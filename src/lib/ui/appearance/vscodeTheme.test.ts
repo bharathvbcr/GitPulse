@@ -192,7 +192,7 @@ describe("importVsCodeThemeText", () => {
         type: "light",
         colors: {
           "editor.background": "#00000010",
-          "focusBorder": "#1d4ed8",
+          focusBorder: "#1d4ed8",
         },
       }),
     );
@@ -210,7 +210,7 @@ describe("importVsCodeThemeText", () => {
         type: "dark",
         colors: {
           "editor.background": "#ff00ff",
-          "focusBorder": "#ff00ff",
+          focusBorder: "#ff00ff",
           "editorError.foreground": "#ff00ff",
         },
       }),
@@ -234,7 +234,9 @@ describe("importVsixBytes", () => {
         content: JSON.stringify({
           displayName: "Tokyo Pack",
           contributes: {
-            themes: [{ label: "Tokyo Night Clean", uiTheme: "vs-dark", path: "./themes/tokyo.json" }],
+            themes: [
+              { label: "Tokyo Night Clean", uiTheme: "vs-dark", path: "./themes/tokyo.json" },
+            ],
           },
         }),
       },
@@ -259,9 +261,7 @@ describe("importVsixBytes", () => {
   });
 
   it("refuses path-traversal entries inside .vsix archives", async () => {
-    const vsix = buildZipArchive([
-      { name: "extension/../../etc/passwd", content: "root:x:0:0" },
-    ]);
+    const vsix = buildZipArchive([{ name: "extension/../../etc/passwd", content: "root:x:0:0" }]);
     const result = await importVsixBytes(vsix);
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -309,7 +309,7 @@ describe("importVsixBytes", () => {
       {
         name: "extension/themes/dark.json",
         content: JSON.stringify({
-          colors: { "editor.background": "#0f172a", "focusBorder": "#60a5fa" },
+          colors: { "editor.background": "#0f172a", focusBorder: "#60a5fa" },
         }),
       },
       {
@@ -348,9 +348,7 @@ describe("importVsixBytes", () => {
     expect(circularRes.reason).toContain("Circular");
 
     // Flip encrypted general-purpose bit flag (offset cd + 8) in valid archive
-    const encVsix = buildZipArchive([
-      { name: "extension/package.json", content: "{}" },
-    ]);
+    const encVsix = buildZipArchive([{ name: "extension/package.json", content: "{}" }]);
     const encView = new DataView(encVsix.buffer);
     const cdOffset = encView.getUint32(encVsix.length - 6, true);
     encView.setUint16(cdOffset + 8, 0x0001, true);

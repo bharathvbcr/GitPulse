@@ -251,9 +251,7 @@ export async function initializeDevcouncil(
  * without one the report says health was not checked rather than reporting
  * none.
  */
-export async function getDevcouncilSuite(
-  repoPath?: string | null,
-): Promise<SuiteReport> {
+export async function getDevcouncilSuite(repoPath?: string | null): Promise<SuiteReport> {
   return parseSuiteReport(
     await invoke("cmd_devcouncil_suite_status", { repoPath: repoPath ?? null }),
     "cmd_devcouncil_suite_status",

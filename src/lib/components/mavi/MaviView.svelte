@@ -170,11 +170,13 @@
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
     const covered = () => !!viewEl?.closest("[inert]");
-    const visible = () => maviStore.setViewing(document.visibilityState === "visible" && !covered());
+    const visible = () =>
+      maviStore.setViewing(document.visibilityState === "visible" && !covered());
     visible();
     document.addEventListener("visibilitychange", visible);
     const pane = viewEl?.closest(".gp-view");
-    const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
+    const watch =
+      typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
     if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
     return () => {
       document.removeEventListener("visibilitychange", visible);
@@ -215,7 +217,9 @@
   async function openInSplit(key: string | null = null) {
     const id = await maviStore.split(key);
     if (id === null) {
-      toastStore.info(`Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`);
+      toastStore.info(
+        `Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`,
+      );
       return;
     }
     focusPath = null;

@@ -9,12 +9,23 @@ vi.mock("../stores/harnessStore", () => ({
   verdictLabel: () => "",
 }));
 
-import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "../ipc/githubContext";
+import {
+  invalidateGitHubContext,
+  invalidateOnReturn,
+  readGitHubContext,
+} from "../ipc/githubContext";
 import { confirmAndRunPrAction } from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
-const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
-const merge = { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: "c".repeat(40) } as const;
+const contextReads = () =>
+  invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
+const merge = {
+  kind: "merge",
+  number: 7,
+  method: "squash",
+  delete_branch: false,
+  head_oid: "c".repeat(40),
+} as const;
 
 beforeEach(() => {
   invoke.mockReset();
@@ -43,7 +54,9 @@ describe("a pull-request action invalidates the shared GitHub context", () => {
       if (command === "cmd_github_pr_action") throw new Error("merge conflict");
       return context;
     });
-    await expect(confirmAndRunPrAction("/repo", merge, "o/r", {})).rejects.toThrow("merge conflict");
+    await expect(confirmAndRunPrAction("/repo", merge, "o/r", {})).rejects.toThrow(
+      "merge conflict",
+    );
     await readGitHubContext("/repo");
     expect(contextReads()).toBe(2);
   });

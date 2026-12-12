@@ -81,7 +81,13 @@ describe("terminal pill copy", () => {
 
   it("prefers the session title and a non-running lifecycle status the registry published", () => {
     const view = terminalPillView(
-      [shell({ title: "Fix importer", status: "starting", checkout: "/repo/app/.claude/worktrees/fix" })],
+      [
+        shell({
+          title: "Fix importer",
+          status: "starting",
+          checkout: "/repo/app/.claude/worktrees/fix",
+        }),
+      ],
       { open: true, repoPath: "/repo/app", identity },
     );
     expect(view.summary).toBe("Fix importer · Starting");
@@ -92,9 +98,18 @@ describe("terminal pill copy", () => {
 
   it("lists every session when several are alive, current repository first, and focuses only a single revealable one", () => {
     const here = shell({ key: "here", label: "Shell" });
-    const elsewhere = shell({ key: "else", repoPath: "/repo/other", label: "Claude", title: "Review" });
+    const elsewhere = shell({
+      key: "else",
+      repoPath: "/repo/other",
+      label: "Claude",
+      title: "Review",
+    });
     const hidden = shell({ key: "hidden", canReveal: false });
-    const many = terminalPillView([elsewhere, here], { open: true, repoPath: "/repo/app", identity });
+    const many = terminalPillView([elsewhere, here], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+    });
     expect(many.alive).toBe(2);
     expect(many.summary).toBeNull();
     expect(many.detail).toBe("2 sessions");
@@ -187,7 +202,13 @@ describe("terminal pill copy", () => {
       repoPath: "/repo/GitPulse",
       identity,
       activity: {
-        "wt-1": { process: "claude", busy: false, jobs: true, cwd: "/repo/GitPulse/.claude/worktrees/fix-sidebar", repo_dir: "" },
+        "wt-1": {
+          process: "claude",
+          busy: false,
+          jobs: true,
+          cwd: "/repo/GitPulse/.claude/worktrees/fix-sidebar",
+          repo_dir: "",
+        },
       },
       checkouts: [
         { path: "/repo/GitPulse", label: "GitPulse" },
@@ -266,7 +287,13 @@ describe("terminal pill copy", () => {
       repoPath: "/repo/GitPulse",
       identity,
       activity: {
-        "gen-claude": { process: "claude", busy: false, jobs: true, cwd: "/repo/GitPulse", repo_dir: "" },
+        "gen-claude": {
+          process: "claude",
+          busy: false,
+          jobs: true,
+          cwd: "/repo/GitPulse",
+          repo_dir: "",
+        },
       },
     });
     expect(pill.summary).toBe("Claude");
@@ -397,12 +424,22 @@ describe("terminal pill copy", () => {
       }) as never;
     const queued = shell({ sessionId: "term-b" });
     const queue = [waiter("term-a"), waiter("term-b")];
-    const view = terminalPillView([queued], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
+    const view = terminalPillView([queued], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+      buildQueue: queue,
+    });
     expect(view.sessions[0].phrase).toBe("Waiting for a build slot (2nd)");
     expect(view.summary).toContain("Waiting for a build slot (2nd)");
     const unread = terminalPillView([queued], { open: true, repoPath: "/repo/app", identity });
     expect(unread.sessions[0].phrase).toBeNull();
-    const other = terminalPillView([shell({ sessionId: "term-z" })], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
+    const other = terminalPillView([shell({ sessionId: "term-z" })], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+      buildQueue: queue,
+    });
     expect(other.sessions[0].phrase).toBeNull();
   });
 });

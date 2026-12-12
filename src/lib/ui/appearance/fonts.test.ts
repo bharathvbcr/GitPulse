@@ -79,7 +79,8 @@ describe("isFamilyInstalled", () => {
       measureText() {
         const first = /^72px "([^"]+)"/.exec(state.font)?.[1];
         const generic = /(monospace|serif|sans-serif)$/.exec(state.font)?.[1] ?? "";
-        const base = { monospace: 100, serif: 120, "sans-serif": 110 }[generic as "monospace"] ?? 100;
+        const base =
+          { monospace: 100, serif: 120, "sans-serif": 110 }[generic as "monospace"] ?? 100;
         return { width: first && installed.has(first) ? base + 17 : base };
       },
     } as unknown as CanvasRenderingContext2D;

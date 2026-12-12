@@ -71,7 +71,9 @@ describe("PulseView honesty contracts", () => {
     // untracked, so nothing it writes can re-run it — the job a hand-kept
     // `loadedPath` used to do.
     expect(source).not.toContain("loadedPath");
-    expect(source).toContain("$effect(() => {\n    const path = $currentRepoPath;\n    untrack(() => {\n      if (!path) {\n        pulseStore.reset();");
+    expect(source).toContain(
+      "$effect(() => {\n    const path = $currentRepoPath;\n    untrack(() => {\n      if (!path) {\n        pulseStore.reset();",
+    );
   });
 
   it("resets the author filter without tracking that write from the load effect", () => {

@@ -23,7 +23,9 @@ const loadPlugin = (): Promise<Autostart> => import("@tauri-apps/plugin-autostar
 
 const fromEnabled = (enabled: boolean): LaunchAtLogin => ({ state: enabled ? "on" : "off" });
 
-export async function readLaunchAtLogin(load: () => Promise<Autostart> = loadPlugin): Promise<LaunchAtLogin> {
+export async function readLaunchAtLogin(
+  load: () => Promise<Autostart> = loadPlugin,
+): Promise<LaunchAtLogin> {
   try {
     return fromEnabled(await (await load()).isEnabled());
   } catch (error) {
@@ -45,7 +47,10 @@ export function describeLaunchAtLogin(value: LaunchAtLogin): {
     case "unknown":
       return {
         disabled: true,
-        note: { tone: "warn", text: `Open at login is unknown: it couldn't be read (${value.error}).` },
+        note: {
+          tone: "warn",
+          text: `Open at login is unknown: it couldn't be read (${value.error}).`,
+        },
       };
     default:
       return {
@@ -65,7 +70,10 @@ export function describeLaunchAtLogin(value: LaunchAtLogin): {
  * change fails the answer is the state actually read back (or `unknown` when
  * even that cannot be read) with the failure attached, never a guess.
  */
-export async function writeLaunchAtLogin(next: boolean, load: () => Promise<Autostart> = loadPlugin): Promise<LaunchAtLogin> {
+export async function writeLaunchAtLogin(
+  next: boolean,
+  load: () => Promise<Autostart> = loadPlugin,
+): Promise<LaunchAtLogin> {
   try {
     const plugin = await load();
     if (next) await plugin.enable();

@@ -42,9 +42,9 @@ describe("stripMarkupTags", () => {
   });
 
   it("can leave a gap where a tag was so neighbouring words stay apart", () => {
-    expect(stripMarkupTags("<span>Net</span><span>+100</span>", " ").replace(/\s+/g, " ").trim()).toBe(
-      "Net +100",
-    );
+    expect(
+      stripMarkupTags("<span>Net</span><span>+100</span>", " ").replace(/\s+/g, " ").trim(),
+    ).toBe("Net +100");
   });
 });
 

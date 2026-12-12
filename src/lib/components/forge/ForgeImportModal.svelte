@@ -1,6 +1,15 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import {
+    Check,
+    ExternalLink,
+    GitPullRequest,
+    Import,
+    LoaderCircle,
+    MessageSquarePlus,
+    RefreshCw,
+    X,
+  } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -195,7 +204,12 @@
     error = null;
     notice = null;
     try {
-      const { imported, failed } = await importTasksToWorkbench(chosen, repositoryId, putTask, newID);
+      const { imported, failed } = await importTasksToWorkbench(
+        chosen,
+        repositoryId,
+        putTask,
+        newID,
+      );
       if (imported.length > 0) {
         onImported?.(imported);
       }

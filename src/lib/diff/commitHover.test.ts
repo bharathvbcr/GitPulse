@@ -6,9 +6,13 @@ import { createCommitHover, type CommitHoverDeps } from "./commitHover";
 function harness(over: Partial<CommitHoverDeps> = {}) {
   const timers: Array<{ fn: () => void; cleared: boolean }> = [];
   const bodies = new Map<string, { resolve: (v: string) => void; reject: (e: unknown) => void }>();
-  const notes = new Map<string, { resolve: (v: string | null) => void; reject: (e: unknown) => void }>();
+  const notes = new Map<
+    string,
+    { resolve: (v: string | null) => void; reject: (e: unknown) => void }
+  >();
   const readBody = vi.fn(
-    (_repo: string, id: string) => new Promise<string>((resolve, reject) => bodies.set(id, { resolve, reject })),
+    (_repo: string, id: string) =>
+      new Promise<string>((resolve, reject) => bodies.set(id, { resolve, reject })),
   );
   const readNote = vi.fn(
     (_repo: string, id: string) =>
@@ -39,7 +43,11 @@ describe("createCommitHover", () => {
   it("shows the row at once and reads only after the pointer rests", async () => {
     const h = harness();
     h.hover.show("/r", "c1");
-    expect(get(h.hover)).toMatchObject({ commitId: "c1", body: { state: "loading" }, note: { state: "loading" } });
+    expect(get(h.hover)).toMatchObject({
+      commitId: "c1",
+      body: { state: "loading" },
+      note: { state: "loading" },
+    });
     expect(h.readBody).not.toHaveBeenCalled();
     h.fire();
     expect(h.readBody).toHaveBeenCalledWith("/r", "c1");

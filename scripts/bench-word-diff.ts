@@ -29,7 +29,11 @@ for (let i = 0; i < pairs; i += 1) raw.push(`-${line(i)}`);
 for (let i = 0; i < pairs; i += 1) raw.push(`+${line(i + 1)}`);
 const text = raw.join("\n") + "\n";
 
-function measure(label: string, n: number, run: (lines: ReturnType<typeof parseUnifiedDiff>) => void) {
+function measure(
+  label: string,
+  n: number,
+  run: (lines: ReturnType<typeof parseUnifiedDiff>) => void,
+) {
   let best = Infinity;
   let annotated = 0;
   for (let i = 0; i < n; i += 1) {
@@ -47,7 +51,7 @@ function measure(label: string, n: number, run: (lines: ReturnType<typeof parseU
       runs: n,
       min_ms: Number(best.toFixed(2)),
       pairs_annotated: annotated,
-    })
+    }),
   );
 }
 

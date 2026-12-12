@@ -8,12 +8,41 @@
   import { formatRelativeTime } from "../format";
   import { buriedUnread, notificationPile, pileToggleLabel } from "../ui/notificationPile";
   import { X } from "@lucide/svelte";
-  import { automaticUpdates, explainError, sameAutomaticUpdate, getAttention, listAttention, type Attention, type AttentionFilter, type AttentionRow, type AutomaticUpdate, type Page, type Scope } from "../workbench/client";
-  import { createAttentionDismiss, withAttentionUpdate, type DismissAction } from "../workbench/attentionDismiss";
+  import {
+    automaticUpdates,
+    explainError,
+    sameAutomaticUpdate,
+    getAttention,
+    listAttention,
+    type Attention,
+    type AttentionFilter,
+    type AttentionRow,
+    type AutomaticUpdate,
+    type Page,
+    type Scope,
+  } from "../workbench/client";
+  import {
+    createAttentionDismiss,
+    withAttentionUpdate,
+    type DismissAction,
+  } from "../workbench/attentionDismiss";
 
-  let { scope, active = true, onopen, onchange }: { scope: Scope; active?: boolean; onopen: (taskID: string) => Promise<void>; onchange?: () => void } = $props();
-  let filter = $state<AttentionFilter>("active"), result = $state<Page<AttentionRow> | null>(null);
-  let busy = $state(false), error = $state(""), notice = $state("");
+  let {
+    scope,
+    active = true,
+    onopen,
+    onchange,
+  }: {
+    scope: Scope;
+    active?: boolean;
+    onopen: (taskID: string) => Promise<void>;
+    onchange?: () => void;
+  } = $props();
+  let filter = $state<AttentionFilter>("active"),
+    result = $state<Page<AttentionRow> | null>(null);
+  let busy = $state(false),
+    error = $state(""),
+    notice = $state("");
   let visible = $state(liveOnScreen());
   let expanded = $state(false);
   let pileKey = "";
@@ -21,18 +50,29 @@
     canRun: () => active && visible,
     read: async (cursor, isCurrent) => {
       const next = await listAttention(scope, filter, cursor);
-      if (isCurrent()) { result = next; error = ""; }
+      if (isCurrent()) {
+        result = next;
+        error = "";
+      }
     },
-    onError: (cause) => { error = explainError(cause); },
+    onError: (cause) => {
+      error = explainError(cause);
+    },
   });
   const load = loader.load;
   const schedule = loader.schedule;
   onMount(() => {
     const listeners = createListenerTracker();
-    listeners.track(loader.connect({
-      onVisibility: (next) => { visible = next; },
-      onUnavailable: (message) => { notice = `Live updates unavailable: ${message}. Use Refresh inbox.`; },
-    }));
+    listeners.track(
+      loader.connect({
+        onVisibility: (next) => {
+          visible = next;
+        },
+        onUnavailable: (message) => {
+          notice = `Live updates unavailable: ${message}. Use Refresh inbox.`;
+        },
+      }),
+    );
     // The load effect reads once on mount; the status poll then republishes
     // every 2 s, and only a change in what it says re-reads the inbox.
     let lastAutomatic: AutomaticUpdate | null = null;
@@ -42,48 +82,88 @@
       if (changed) schedule();
     });
     listeners.track(automatic);
-    return () => { loader.dispose(); listeners.dispose(); };
+    return () => {
+      loader.dispose();
+      listeners.dispose();
+    };
   });
   $effect(() => {
-    const key = scope.kind === "global" ? `global:${filter}` : `${scope.kind}:${scope.id}:${filter}`;
-    if (key !== pileKey) { pileKey = key; expanded = false; }
+    const key =
+      scope.kind === "global" ? `global:${filter}` : `${scope.kind}:${scope.id}:${filter}`;
+    if (key !== pileKey) {
+      pileKey = key;
+      expanded = false;
+    }
   });
   $effect(() => {
     // Not `visible`: hiding the window pauses loads and showing it refreshes
     // in place (`connect`), instead of emptying the list under the reader.
-    scope; filter; active;
-    loader.reset(); result = null;
-    untrack(() => { void load(); });
+    scope;
+    filter;
+    active;
+    loader.reset();
+    result = null;
+    untrack(() => {
+      void load();
+    });
   });
   const items = $derived(result?.items ?? []);
   const pile = $derived(notificationPile(items.length, expanded));
   const shown = $derived(items.slice(0, pile.shown));
-  const label = $derived(pileToggleLabel(items.length, expanded, buriedUnread(items.map((item) => item.read_at), expanded)));
+  const label = $derived(
+    pileToggleLabel(
+      items.length,
+      expanded,
+      buriedUnread(
+        items.map((item) => item.read_at),
+        expanded,
+      ),
+    ),
+  );
   // Deeper lips first so the nearer one paints above them without a negative
   // z-index, which would slip behind the inbox plate.
   const lips = $derived(Array.from({ length: pile.peeks }, (_, index) => pile.peeks - index));
   async function open(item: Attention) {
     if (busy) return;
-    busy = true; error = "";
+    busy = true;
+    error = "";
     try {
       const current = await getAttention(item.id);
-      if (current.task_id !== item.task_id || current.target_id !== item.target_id || current.target_type !== item.target_type) throw new Error("The notification target changed. Refresh the inbox.");
-      if (current.target_status === "task_deleted" || current.target_status === "unavailable") { notice = "This target is no longer available. Its notification remains in history."; return; }
-      if (current.target_status !== "current") notice = "The task or result has changed. Showing the current task for review.";
+      if (
+        current.task_id !== item.task_id ||
+        current.target_id !== item.target_id ||
+        current.target_type !== item.target_type
+      )
+        throw new Error("The notification target changed. Refresh the inbox.");
+      if (current.target_status === "task_deleted" || current.target_status === "unavailable") {
+        notice = "This target is no longer available. Its notification remains in history.";
+        return;
+      }
+      if (current.target_status !== "current")
+        notice = "The task or result has changed. Showing the current task for review.";
       await onopen(current.task_id);
-    } catch (cause) { error = explainError(cause); } finally { busy = false; }
+    } catch (cause) {
+      error = explainError(cause);
+    } finally {
+      busy = false;
+    }
   }
   const dismissal = createAttentionDismiss();
   async function setDismissed(item: AttentionRow, action: DismissAction) {
     if (busy) return;
-    busy = true; error = "";
+    busy = true;
+    error = "";
     const readFilter = filter;
     try {
       const updated = await dismissal.apply(item, action);
       // A filter switch mid-write reloads the list anyway; folding this receipt into it would apply the old filter.
       if (result && readFilter === filter) result = withAttentionUpdate(result, updated, filter);
       onchange?.();
-    } catch (cause) { error = explainError(cause); } finally { busy = false; }
+    } catch (cause) {
+      error = explainError(cause);
+    } finally {
+      busy = false;
+    }
   }
 </script>
 

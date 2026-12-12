@@ -73,9 +73,7 @@ export async function applyUiScale(
   targets: UiScaleTargets = {},
 ): Promise<UiScaleMode> {
   const value = normalizeUiScale(scale);
-  const root =
-    targets.root ??
-    (typeof document !== "undefined" ? document.documentElement : null);
+  const root = targets.root ?? (typeof document !== "undefined" ? document.documentElement : null);
 
   if (targets.setZoom) {
     try {

@@ -37,7 +37,9 @@ describe("profiles export/import and presets", () => {
     expect(validated.patch.zenMode).toBe(true);
     expect(validated.patch.uiFontScale).toBeUndefined();
     expect(validated.disabledFeatures).toEqual(["view:mavi"]);
-    expect(validated.skippedFields).toEqual(expect.arrayContaining(["uiFontScale", "evilSecretKey"]));
+    expect(validated.skippedFields).toEqual(
+      expect.arrayContaining(["uiFontScale", "evilSecretKey"]),
+    );
     expect((validated.patch as Record<string, unknown>).evilSecretKey).toBeUndefined();
   });
 
@@ -73,7 +75,10 @@ describe("profiles export/import and presets", () => {
     });
     expect(notAList.disabledFeatures).toBeNull();
     expect(notAList.skippedFields).toContain("disabledFeatures");
-    const absent = validateProfileImport({ schema: PROFILE_SCHEMA_ID, settings: { zenMode: true } });
+    const absent = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      settings: { zenMode: true },
+    });
     expect(absent.disabledFeatures).toBeNull();
   });
 
@@ -153,7 +158,7 @@ describe("an imported profile cannot reach the keymap or the stylesheet unchecke
       "x{",
       "url(https://evil.test/a.woff)",
       "a".repeat(200),
-      "x\\\";}",
+      'x\\";}',
       "x\\7d y",
       "Inter, sans-serif",
       42,
@@ -213,7 +218,10 @@ describe("an imported keymap is judged on the real host", () => {
   });
 
   it("reads CmdOrCtrl as the host's own modifier", () => {
-    const doc = { schema: PROFILE_SCHEMA_ID, settings: { keymapOverrides: { "zen.toggle": "CmdOrCtrl+Q" } } };
+    const doc = {
+      schema: PROFILE_SCHEMA_ID,
+      settings: { keymapOverrides: { "zen.toggle": "CmdOrCtrl+Q" } },
+    };
     // Cmd+Q on a Mac and Ctrl+Q elsewhere are both reserved.
     for (const os of ["macos", "linux"] as const) {
       const res = validateProfileImport(doc, os);

@@ -25,12 +25,17 @@ export interface PageSendDeps {
 const liveDeps: PageSendDeps = {
   currentPath: () => get(repoStore).currentPath,
   openDock: () => repoStore.setTerminalOpen(true),
-  request: (repoPath, text, checkout) => terminalLaunchRequests.requestReference(repoPath, text, checkout),
+  request: (repoPath, text, checkout) =>
+    terminalLaunchRequests.requestReference(repoPath, text, checkout),
   report: (message) => toastStore.error(message),
 };
 
 /** Resolves true when the panel inserted `text`; false after reporting why it did not. */
-export async function sendToAgentFromPage(text: string, checkout?: string, deps: PageSendDeps = liveDeps): Promise<boolean> {
+export async function sendToAgentFromPage(
+  text: string,
+  checkout?: string,
+  deps: PageSendDeps = liveDeps,
+): Promise<boolean> {
   const repo = deps.currentPath();
   if (!repo) {
     deps.report("Open a repository first to send to an agent.");

@@ -111,11 +111,14 @@
 
   function handleListKeydown(event: KeyboardEvent) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = [...(listEl?.querySelectorAll<HTMLButtonElement>("button[data-file-history-commit]") ?? [])];
+    const items = [
+      ...(listEl?.querySelectorAll<HTMLButtonElement>("button[data-file-history-commit]") ?? []),
+    ];
     if (items.length === 0) return;
     event.preventDefault();
     const at = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "ArrowDown" ? Math.min(items.length - 1, at + 1) : Math.max(0, at - 1);
+    const next =
+      event.key === "ArrowDown" ? Math.min(items.length - 1, at + 1) : Math.max(0, at - 1);
     items[next]?.focus();
   }
 </script>

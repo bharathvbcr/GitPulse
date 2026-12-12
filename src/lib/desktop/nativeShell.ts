@@ -5,11 +5,7 @@ import { formatError } from "../ui/formatError";
 import { isTauri } from "../platform";
 import { pageZoom } from "../ui/uiScale";
 import { reduceFileDrop } from "./fileDrop";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-  type NativeEvent,
-} from "./nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers, type NativeEvent } from "./nativeActions";
 import { createListenerTracker } from "../dom/listenerTracker";
 
 export async function takePendingOpen(): Promise<string | null> {
@@ -101,11 +97,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
               : [decision.dropped];
           activePaths = [];
           if ("position" in event.payload && event.payload.position) {
-            const cssPoint = physicalToCssPoint(
-              event.payload.position,
-              scaleFactor,
-              get(pageZoom),
-            );
+            const cssPoint = physicalToCssPoint(event.payload.position, scaleFactor, get(pageZoom));
             if (terminalDropZones.dropAtCssPoint(cssPoint, droppedPaths)) {
               if (overlay) {
                 handlers.setDropActive?.(false);
@@ -124,11 +116,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
           "position" in event.payload &&
           event.payload.position
         ) {
-          const cssPoint = physicalToCssPoint(
-            event.payload.position,
-            scaleFactor,
-            get(pageZoom),
-          );
+          const cssPoint = physicalToCssPoint(event.payload.position, scaleFactor, get(pageZoom));
           if (terminalDropZones.hoverCssPoint(cssPoint, activePaths) !== null) {
             wantOverlay = false;
           }

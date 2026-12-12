@@ -2,7 +2,16 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { check, main, MANIFEST, readToml, resolveManifest, sources, VENDOR_DIR, workspaceReference } from "./vendor-crates.mjs";
+import {
+  check,
+  main,
+  MANIFEST,
+  readToml,
+  resolveManifest,
+  sources,
+  VENDOR_DIR,
+  workspaceReference,
+} from "./vendor-crates.mjs";
 
 /**
  * GitPulse must build from a checkout of GitPulse.
@@ -65,7 +74,9 @@ describe("GitPulse builds standalone", () => {
     for (const dep of pathDependencies(manifest)) {
       expect(dep.startsWith(".."), `${dep} reaches outside src-tauri`).toBe(false);
       const resolved = path.resolve(path.dirname(CARGO_TOML), dep);
-      expect(resolved.startsWith(REPO + path.sep), `${dep} resolves outside the repository`).toBe(true);
+      expect(resolved.startsWith(REPO + path.sep), `${dep} resolves outside the repository`).toBe(
+        true,
+      );
       expect(existsSync(path.join(resolved, "Cargo.toml")), `${dep} has no manifest`).toBe(true);
     }
   });
@@ -75,12 +86,17 @@ describe("GitPulse builds standalone", () => {
     // each other. Those
     // are `../<name>`, which is only correct because the copies sit as
     // siblings — vendoring one and not the others would break here.
-    for (const crate of readdirSync(VENDOR_DIR).filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")))) {
+    for (const crate of readdirSync(VENDOR_DIR).filter((e) =>
+      existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")),
+    )) {
       const dir = path.join(VENDOR_DIR, crate);
       for (const dep of pathDependencies(readFileSync(path.join(dir, "Cargo.toml"), "utf8"))) {
         const resolved = path.resolve(dir, dep);
         expect(resolved.startsWith(VENDOR_DIR + path.sep), `${crate} reaches ${dep}`).toBe(true);
-        expect(existsSync(path.join(resolved, "Cargo.toml")), `${crate} depends on missing ${dep}`).toBe(true);
+        expect(
+          existsSync(path.join(resolved, "Cargo.toml")),
+          `${crate} depends on missing ${dep}`,
+        ).toBe(true);
       }
     }
   });
@@ -89,7 +105,9 @@ describe("GitPulse builds standalone", () => {
     // These crates come out of workspaces whose roots are not here. An
     // inherited key that survived would fail at `cargo build` with an error
     // about a manifest this repository appears to own.
-    for (const crate of readdirSync(VENDOR_DIR).filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")))) {
+    for (const crate of readdirSync(VENDOR_DIR).filter((e) =>
+      existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")),
+    )) {
       const text = readFileSync(path.join(VENDOR_DIR, crate, "Cargo.toml"), "utf8");
       expect(workspaceReference(text), `${crate} still inherits from a workspace`).toBeNull();
     }
@@ -109,7 +127,9 @@ describe("GitPulse builds standalone", () => {
 
 describe("the vendored tree matches what was recorded", CHECKER_BUDGET, () => {
   it("records every crate on disk, and no others", () => {
-    const recorded = new Set(JSON.parse(readFileSync(MANIFEST, "utf8")).crates.map((c: { name: string }) => c.name));
+    const recorded = new Set(
+      JSON.parse(readFileSync(MANIFEST, "utf8")).crates.map((c: { name: string }) => c.name),
+    );
     const onDisk = new Set(
       readdirSync(VENDOR_DIR).filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml"))),
     );
@@ -128,7 +148,9 @@ describe("the vendored tree matches what was recorded", CHECKER_BUDGET, () => {
   it("names the upstream commit each crate came from", () => {
     // Without it, "matches upstream" has no upstream to mean anything against.
     for (const crate of JSON.parse(readFileSync(MANIFEST, "utf8")).crates) {
-      expect(crate.origin.commit, `${crate.name} records no upstream commit`).toMatch(/^[0-9a-f]{40}$/);
+      expect(crate.origin.commit, `${crate.name} records no upstream commit`).toMatch(
+        /^[0-9a-f]{40}$/,
+      );
     }
   });
 
@@ -262,7 +284,10 @@ unsafe_code = "forbid"
   it("inlines the workspace's lints rather than dropping them", () => {
     // `[lints] workspace = true` silently discarded would turn `unsafe_code =
     // "forbid"` into permission.
-    const { text } = resolveManifest(`[package]\nname = "a"\nversion.workspace = true\n\n[lints]\nworkspace = true\n`, workspace);
+    const { text } = resolveManifest(
+      `[package]\nname = "a"\nversion.workspace = true\n\n[lints]\nworkspace = true\n`,
+      workspace,
+    );
     expect(text).toContain("[lints.rust]");
     expect(text).toContain(`unsafe_code = "forbid"`);
   });
@@ -299,7 +324,10 @@ unsafe_code = "forbid"
       resolveManifest(`[package]\nname = "a"\nrust-version.workspace = true\n`, workspace),
     ).toThrow(/does not define/);
     expect(() =>
-      resolveManifest(`[package]\nname = "a"\n\n[dependencies]\nmissing.workspace = true\n`, workspace),
+      resolveManifest(
+        `[package]\nname = "a"\n\n[dependencies]\nmissing.workspace = true\n`,
+        workspace,
+      ),
     ).toThrow(/does not declare it/);
   });
 
@@ -320,7 +348,9 @@ describe("the source table", () => {
   });
 
   it("covers every crate that is vendored", () => {
-    const declared = sources().flatMap((s) => s.crates).sort();
+    const declared = sources()
+      .flatMap((s) => s.crates)
+      .sort();
     const onDisk = readdirSync(VENDOR_DIR)
       .filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")))
       .sort();

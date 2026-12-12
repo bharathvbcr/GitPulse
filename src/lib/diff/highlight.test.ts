@@ -59,27 +59,54 @@ describe("segmentRanges", () => {
 
   it("skips zero-length segments rather than emitting empty ranges", () => {
     expect(
-      segmentRanges("ab", [{ kind: "Added", text: "" }, { kind: "Added", text: "ab" }], "Added"),
+      segmentRanges(
+        "ab",
+        [
+          { kind: "Added", text: "" },
+          { kind: "Added", text: "ab" },
+        ],
+        "Added",
+      ),
     ).toEqual([{ start: 0, end: 2 }]);
   });
 });
 
 describe("normalizeRanges", () => {
   it("merges overlapping and touching ranges", () => {
-    expect(normalizeRanges([{ start: 5, end: 9 }, { start: 0, end: 5 }, { start: 7, end: 12 }]))
-      .toEqual([{ start: 0, end: 12 }]);
+    expect(
+      normalizeRanges([
+        { start: 5, end: 9 },
+        { start: 0, end: 5 },
+        { start: 7, end: 12 },
+      ]),
+    ).toEqual([{ start: 0, end: 12 }]);
   });
 
   it("drops empty and inverted ranges", () => {
-    expect(normalizeRanges([{ start: 3, end: 3 }, { start: 8, end: 2 }])).toEqual([]);
+    expect(
+      normalizeRanges([
+        { start: 3, end: 3 },
+        { start: 8, end: 2 },
+      ]),
+    ).toEqual([]);
   });
 
   it("drops non-finite ranges instead of producing NaN boundaries", () => {
-    expect(normalizeRanges([{ start: Number.NaN, end: 4 }, { start: 0, end: Infinity }])).toEqual([]);
+    expect(
+      normalizeRanges([
+        { start: Number.NaN, end: 4 },
+        { start: 0, end: Infinity },
+      ]),
+    ).toEqual([]);
   });
 
   it("keeps disjoint ranges apart", () => {
-    expect(normalizeRanges([{ start: 0, end: 2 }, { start: 5, end: 7 }])).toEqual([
+    expect(
+      normalizeRanges([
+        { start: 0, end: 2 },
+        { start: 5, end: 7 },
+      ]),
+    ).toEqual([
       { start: 0, end: 2 },
       { start: 5, end: 7 },
     ]);
@@ -180,7 +207,7 @@ describe("composeSpans / composeLineSpans", () => {
       ["markdown", "# Title *bold* `code`"],
       ["css", ".cls { color: #fff; }"],
       ["html", '<div class="a">text</div>'],
-      ["shell", "echo \"$HOME\" | grep -q x"],
+      ["shell", 'echo "$HOME" | grep -q x'],
       ["sql", "SELECT * FROM t WHERE a = 1;"],
       ["toml", "[section]\nkey = 1"],
       ["svelte", "{#if ok}<p>{value}</p>{/if}"],
@@ -200,7 +227,7 @@ describe("composeSpans / composeLineSpans", () => {
   it("reproduces hostile lines exactly", () => {
     const hostile = [
       "\t\tindented\twith\ttabs",
-      "unterminated \"string",
+      'unterminated "string',
       "emoji 🚀 and é and 中文",
       "'''",
       "/* unclosed comment",
@@ -237,7 +264,20 @@ describe("tree-sitter and syntect backend highlight owner", () => {
       "shell",
       "typescript",
     ]);
-    for (const lang of ["rust", "go", "svelte", "html", "css", "yaml", "markdown", "c", "cpp", "sql", "toml", "xml"] as const) {
+    for (const lang of [
+      "rust",
+      "go",
+      "svelte",
+      "html",
+      "css",
+      "yaml",
+      "markdown",
+      "c",
+      "cpp",
+      "sql",
+      "toml",
+      "xml",
+    ] as const) {
       expect(usesBackendHighlight(lang), lang).toBe(true);
       expect(usesTreeSitter(lang), lang).toBe(true);
     }
@@ -314,7 +354,9 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     // ft-0ff882a6: the viewer shipped multi-megabyte files across IPC only for
     // the backend to refuse them. The limit is in UTF-8 bytes, as Rust counts.
     vi.mocked(syntaxHighlight).mockClear();
-    await expect(highlightDocument("rust", "a".repeat(MAX_HIGHLIGHT_DOCUMENT_BYTES + 1))).resolves.toBeNull();
+    await expect(
+      highlightDocument("rust", "a".repeat(MAX_HIGHLIGHT_DOCUMENT_BYTES + 1)),
+    ).resolves.toBeNull();
     // 400k three-byte characters: under the limit in UTF-16 units, over it in bytes.
     await expect(highlightDocument("rust", "€".repeat(400_000))).resolves.toBeNull();
     expect(syntaxHighlight).not.toHaveBeenCalled();
@@ -325,9 +367,15 @@ describe("tree-sitter and syntect backend highlight owner", () => {
 
   it("mirrors the backend's MAX_HIGHLIGHT_CODE_BYTES", () => {
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-    const rust = readFileSync(join(repoRoot, "src-tauri", "vendored", "markdev-highlight", "src", "lib.rs"), "utf8");
+    const rust = readFileSync(
+      join(repoRoot, "src-tauri", "vendored", "markdev-highlight", "src", "lib.rs"),
+      "utf8",
+    );
     const match = rust.match(/pub const MAX_HIGHLIGHT_CODE_BYTES: usize = ([\d_ *]+);/);
-    expect(match, "MAX_HIGHLIGHT_CODE_BYTES not found in markdev-highlight/src/lib.rs").not.toBeNull();
+    expect(
+      match,
+      "MAX_HIGHLIGHT_CODE_BYTES not found in markdev-highlight/src/lib.rs",
+    ).not.toBeNull();
     // The declaration is a product of integer literals, e.g. `1024 * 1024`.
     const bytes = match![1]
       .split("*")

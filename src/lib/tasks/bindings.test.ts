@@ -5,7 +5,10 @@ import { loadWorktreeTasks } from "./bindings";
 function deferredCalls() {
   let inFlight = 0;
   let peak = 0;
-  const call = async <T,>(_command: string, args: { repoPath: string; worktreePath: string }): Promise<T> => {
+  const call = async <T>(
+    _command: string,
+    args: { repoPath: string; worktreePath: string },
+  ): Promise<T> => {
     inFlight += 1;
     peak = Math.max(peak, inFlight);
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -30,7 +33,12 @@ describe("loadWorktreeTasks", () => {
     const reads = await loadWorktreeTasks(call, "/repo", ["/wt/bound", "/wt/broken", "/wt/free"]);
     expect(reads).toEqual([
       { path: "/wt/bound", taskId: "TASK-/wt/bound", ok: true },
-      { path: "/wt/broken", taskId: null, ok: false, detail: expect.stringContaining("ledger is locked") },
+      {
+        path: "/wt/broken",
+        taskId: null,
+        ok: false,
+        detail: expect.stringContaining("ledger is locked"),
+      },
       { path: "/wt/free", taskId: null, ok: true },
     ]);
   });

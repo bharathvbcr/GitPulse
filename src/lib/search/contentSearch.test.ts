@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { describeSearchReport, groupByFile } from "./contentSearch";
 import type { ContentMatch, ContentSearchReport } from "./types";
 
-const m = (path: string, line: number): ContentMatch => ({ path, line, column: 1, text: "x", text_clipped: false });
+const m = (path: string, line: number): ContentMatch => ({
+  path,
+  line,
+  column: 1,
+  text: "x",
+  text_clipped: false,
+});
 const report = (over: Partial<ContentSearchReport>): ContentSearchReport => ({
   matches: [m("a.ts", 1), m("a.ts", 4), m("b.ts", 2)],
   files: 2,
@@ -31,11 +37,13 @@ describe("describeSearchReport", () => {
       expect(text).toContain("partial");
       expect(text).toContain("more matches may exist");
     }
-    expect(describeSearchReport(report({ truncated: true, truncated_reason: "cancelled" }))).toContain("canceled");
+    expect(
+      describeSearchReport(report({ truncated: true, truncated_reason: "cancelled" })),
+    ).toContain("canceled");
     // A reason this build does not know is still a partial answer.
-    expect(describeSearchReport(report({ truncated: true, truncated_reason: "new_reason" }))).toContain(
-      "partial: the search stopped early",
-    );
+    expect(
+      describeSearchReport(report({ truncated: true, truncated_reason: "new_reason" })),
+    ).toContain("partial: the search stopped early");
   });
 
   it("names the revision searched", () => {

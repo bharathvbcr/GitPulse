@@ -90,7 +90,9 @@ describe.each(panels)("$name stale-on-failure notice", ({ html, stillShown }) =>
 
   it("omits the age clause when no measurement time is known", () => {
     const body = html({ error: "blame timed out", measuredAt: null });
-    expect(body).toContain("Couldn't refresh the scan. blame timed out. Showing the previous scan.");
+    expect(body).toContain(
+      "Couldn't refresh the scan. blame timed out. Showing the previous scan.",
+    );
     expect(body).not.toContain("scan from");
   });
 
@@ -102,7 +104,8 @@ describe.each(panels)("$name stale-on-failure notice", ({ html, stillShown }) =>
 });
 
 describe("PulseStaleNotice wording", () => {
-  const notice = (props: Props) => render(PulseKnowledgeMap, { props: { knowledge, ...props } }).body;
+  const notice = (props: Props) =>
+    render(PulseKnowledgeMap, { props: { knowledge, ...props } }).body;
 
   it("does not claim a scan from 'just now' that can age while the notice is on screen", () => {
     const body = notice({ error: "blame timed out", measuredAt: Date.now() - 10_000 });
@@ -112,7 +115,9 @@ describe("PulseStaleNotice wording", () => {
 
   it("does not double the full stop when the error already ends in one", () => {
     const body = notice({ error: "blame timed out.", measuredAt: null });
-    expect(body).toContain("Couldn't refresh the scan. blame timed out. Showing the previous scan.");
+    expect(body).toContain(
+      "Couldn't refresh the scan. blame timed out. Showing the previous scan.",
+    );
     expect(body).not.toContain("..");
   });
 });
@@ -140,6 +145,8 @@ describe("knowledge tab announces a failed refresh once", () => {
   it("PulseView scopes the line-change totals to the selected author", () => {
     const view = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
     const lineTrend = view.slice(view.indexOf("<PulseLineTrend"));
-    expect(lineTrend.slice(0, lineTrend.indexOf("/>"))).toContain('scoped={authorFilter !== "all"}');
+    expect(lineTrend.slice(0, lineTrend.indexOf("/>"))).toContain(
+      'scoped={authorFilter !== "all"}',
+    );
   });
 });

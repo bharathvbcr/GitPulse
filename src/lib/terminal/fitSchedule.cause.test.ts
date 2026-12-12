@@ -8,17 +8,47 @@ function rig() {
   const timers = new Map<number, { at: number; run: () => void }>();
   const frames = new Map<number, () => void>();
   const causes: ResizeCause[] = [];
-  const scheduler = createFitScheduler((cause) => { causes.push(cause); }, {
-    now: () => time,
-    setTimer: (run, ms) => { const h = next++; timers.set(h, { at: time + ms, run }); return h; },
-    clearTimer: (h) => { timers.delete(h as number); },
-    raf: (cb) => { const h = next++; frames.set(h, () => cb(time)); return h; },
-    caf: (h) => { frames.delete(h); },
-  });
+  const scheduler = createFitScheduler(
+    (cause) => {
+      causes.push(cause);
+    },
+    {
+      now: () => time,
+      setTimer: (run, ms) => {
+        const h = next++;
+        timers.set(h, { at: time + ms, run });
+        return h;
+      },
+      clearTimer: (h) => {
+        timers.delete(h as number);
+      },
+      raf: (cb) => {
+        const h = next++;
+        frames.set(h, () => cb(time));
+        return h;
+      },
+      caf: (h) => {
+        frames.delete(h);
+      },
+    },
+  );
   return {
-    scheduler, causes,
-    advance(ms: number) { time += ms; for (const [h, t] of [...timers]) if (t.at <= time) { timers.delete(h); t.run(); } },
-    paint() { for (const [h, run] of [...frames]) { frames.delete(h); run(); } },
+    scheduler,
+    causes,
+    advance(ms: number) {
+      time += ms;
+      for (const [h, t] of [...timers])
+        if (t.at <= time) {
+          timers.delete(h);
+          t.run();
+        }
+    },
+    paint() {
+      for (const [h, run] of [...frames]) {
+        frames.delete(h);
+        run();
+      }
+    },
   };
 }
 

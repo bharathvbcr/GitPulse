@@ -13,11 +13,7 @@ import {
 } from "../harnessStore";
 import { MAX_AGENT_ACTIONS } from "../../agents/activity";
 import type { CatchUp } from "../../ingest/types";
-import {
-  ledgerStatus,
-  type LedgerEvent,
-  type LedgerStatus,
-} from "../../ledger/types";
+import { ledgerStatus, type LedgerEvent, type LedgerStatus } from "../../ledger/types";
 
 function verdict(overrides: Partial<PolicyVerdict>): PolicyVerdict {
   return {
@@ -68,12 +64,7 @@ const recording = (repoPath: string): LedgerStatus =>
     error_code: "",
   });
 
-function ledgerEvent(
-  repoPath: string,
-  id: number,
-  ulid: string,
-  label: string,
-): LedgerEvent {
+function ledgerEvent(repoPath: string, id: number, ulid: string, label: string): LedgerEvent {
   return {
     id,
     ulid,
@@ -109,13 +100,9 @@ function ledgerInvoke(
       const cursor = Number(args?.cursor ?? 0);
       const limit = Number(args?.limit ?? 200);
       tailCalls.push({ repoPath, cursor });
-      const after = (ledgers.get(repoPath) ?? []).filter(
-        (event) => event.id > cursor,
-      );
+      const after = (ledgers.get(repoPath) ?? []).filter((event) => event.id > cursor);
       // `newest` is `ledger::tail_newest`: the last `limit` rows, oldest first.
-      return args?.newest === true
-        ? after.slice(-limit)
-        : after.slice(0, limit);
+      return args?.newest === true ? after.slice(-limit) : after.slice(0, limit);
     }
     throw new Error(`unexpected ${cmd}`);
   }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -127,12 +114,7 @@ describe("ledger sync cost", () => {
     // 29,573-row ledger 200 rows at a time was ~148 of them at launch.
     const repo = "/repos/long";
     const row = (id: number) => ({
-      ...ledgerEvent(
-        repo,
-        id,
-        `01L${String(id).padStart(23, "0")}`,
-        `row ${id}`,
-      ),
+      ...ledgerEvent(repo, id, `01L${String(id).padStart(23, "0")}`, `row ${id}`),
       ts_utc: new Date(Date.UTC(2026, 8, 1) + id * 1000).toISOString(),
     });
     const rows = Array.from({ length: 1000 }, (_, i) => row(i + 1));
@@ -165,8 +147,7 @@ describe("ledger sync cost", () => {
     // Both ledger commands authenticate the repository in the backend.
     let authenticated = 0;
     const invoke = (<T>(cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === "cmd_ledger_status" || cmd === "cmd_ledger_tail")
-        authenticated += 1;
+      if (cmd === "cmd_ledger_status" || cmd === "cmd_ledger_tail") authenticated += 1;
       return backend<T>(cmd, args);
     }) as typeof backend;
     const store = createHarnessStore({ invoke });
@@ -174,14 +155,7 @@ describe("ledger sync cost", () => {
 
     const first = store.syncLedger(repo);
     for (let id = 2; id <= 11; id += 1) {
-      rows.push(
-        ledgerEvent(
-          repo,
-          id,
-          `01B${String(id).padStart(23, "0")}`,
-          `row ${id}`,
-        ),
-      );
+      rows.push(ledgerEvent(repo, id, `01B${String(id).padStart(23, "0")}`, `row ${id}`));
       void store.syncLedger(repo);
     }
     const last = store.syncLedger(repo);
@@ -189,9 +163,7 @@ describe("ledger sync cost", () => {
 
     expect(authenticated).toBe(4); // two syncs, a status and a tail each
     expect(get(store).ledgerCursor).toBe(11);
-    expect(get(store).actions.map((action) => action.label)).toContain(
-      "row 11",
-    );
+    expect(get(store).actions.map((action) => action.label)).toContain("row 11");
 
     await store.syncLedger(repo);
     expect(authenticated).toBe(6); // a later request, after the burst, still runs
@@ -223,8 +195,7 @@ function aiWith(model: string, harness: HarnessStatus = harnessOk): AiStatus {
 
 describe("probe token staleness", () => {
   it("ignores a late resolution from an older overlapping probe", async () => {
-    const calls: Array<{ cmd: string; d: ReturnType<typeof deferred<never>> }> =
-      [];
+    const calls: Array<{ cmd: string; d: ReturnType<typeof deferred<never>> }> = [];
     const store = createHarnessStore({
       invoke: (async (cmd: string) => {
         const d = deferred<never>();
@@ -251,8 +222,7 @@ describe("probe token staleness", () => {
   });
 
   it("a stale error resolution does not clobber fresh state", async () => {
-    const calls: Array<{ cmd: string; d: ReturnType<typeof deferred<never>> }> =
-      [];
+    const calls: Array<{ cmd: string; d: ReturnType<typeof deferred<never>> }> = [];
     const store = createHarnessStore({
       invoke: (async (cmd: string) => {
         const d = deferred<never>();
@@ -273,8 +243,7 @@ describe("probe token staleness", () => {
   });
 
   it("reconnect's sidecar handshake cannot be overwritten by a stale refresh", async () => {
-    const calls: Array<{ cmd: string; d: ReturnType<typeof deferred<never>> }> =
-      [];
+    const calls: Array<{ cmd: string; d: ReturnType<typeof deferred<never>> }> = [];
     const store = createHarnessStore({
       invoke: (async (cmd: string) => {
         const d = deferred<never>();
@@ -290,10 +259,7 @@ describe("probe token staleness", () => {
     const reconnect = store.reconnect();
     // refresh() is still waiting on its sidecar handshake, so only two
     // commands are in flight so far.
-    expect(calls.map((c) => c.cmd)).toEqual([
-      "cmd_harness_status",
-      "cmd_harness_reconnect",
-    ]);
+    expect(calls.map((c) => c.cmd)).toEqual(["cmd_harness_status", "cmd_harness_reconnect"]);
 
     // Reconnect finishes its handshake, which chains into its own AI probe.
     calls[1].d.resolve({ ...harnessOk, posture: "reconnected" } as never);
@@ -353,8 +319,7 @@ describe("harness error retention", () => {
       invoke: (async (cmd: string) => {
         if (failing) {
           throw new Error(
-            cmd +
-              " transport unavailable; Authorization: Bearer opaque-status-secret",
+            cmd + " transport unavailable; Authorization: Bearer opaque-status-secret",
           );
         }
         if (cmd === "cmd_harness_status") return harnessOk;
@@ -371,9 +336,7 @@ describe("harness error retention", () => {
 
     expect(get(store).harness?.available).toBe(false);
     expect(get(store).harness?.error).toContain("transport unavailable");
-    expect(get(store).harness?.error).toContain(
-      "Authorization: Bearer <redacted>",
-    );
+    expect(get(store).harness?.error).toContain("Authorization: Bearer <redacted>");
     expect(get(store).harness?.error).not.toContain("opaque-status-secret");
     expect(get(store).error).toContain("transport unavailable");
   });
@@ -389,8 +352,12 @@ describe("harness error retention", () => {
     await store.refresh();
 
     expect(get(store).harness?.available).toBe(false);
-    expect(get(store).harness?.error).toBe("Something went wrong inside Waylode. Details are in Diagnostics.");
-    expect(get(store).error).toBe("Something went wrong inside Waylode. Details are in Diagnostics.");
+    expect(get(store).harness?.error).toBe(
+      "Something went wrong inside Waylode. Details are in Diagnostics.",
+    );
+    expect(get(store).error).toBe(
+      "Something went wrong inside Waylode. Details are in Diagnostics.",
+    );
     expect(JSON.stringify(get(store))).not.toContain("reading 'invoke'");
   });
 });
@@ -428,10 +395,7 @@ describe("repository-scoped ledger projection", () => {
     store.activateRepository(repoA);
     expect(get(store).ledgerCursor).toBe(100);
     expect(get(store).ledger?.path).toBe(`${repoA}/.devcouncil/ledger.sqlite`);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "A five",
-      "A hundred",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["A five", "A hundred"]);
   });
 
   it("clears only the visible journal without replaying durable rows on the next sync", async () => {
@@ -476,18 +440,12 @@ describe("repository-scoped ledger projection", () => {
     const lateA = store.syncLedger(repoA);
     aStatus.resolve(recording(repoA));
     await Promise.resolve();
-    aTail.resolve([
-      ledgerEvent(repoA, 7, "01A00000000000000000000007", "A late"),
-    ]);
+    aTail.resolve([ledgerEvent(repoA, 7, "01A00000000000000000000007", "A late")]);
     await lateA;
 
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "B active",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["B active"]);
     store.activateRepository(repoA);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "A late",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["A late"]);
   });
 
   it("rejects rapid A/B/A catch-up responses that arrive out of order", async () => {
@@ -496,10 +454,7 @@ describe("repository-scoped ledger projection", () => {
       response: ReturnType<typeof deferred<CatchUp>>;
     }> = [];
     const ledgers = new Map([
-      [
-        repoA,
-        [ledgerEvent(repoA, 10, "01A00000000000000000000010", "A fresh")],
-      ],
+      [repoA, [ledgerEvent(repoA, 10, "01A00000000000000000000010", "A fresh")]],
       [repoB, [ledgerEvent(repoB, 3, "01B00000000000000000000003", "B stale")]],
     ]);
     const store = createHarnessStore({
@@ -513,9 +468,7 @@ describe("repository-scoped ledger projection", () => {
         if (cmd === "cmd_ledger_status") return recording(repoPath);
         if (cmd === "cmd_ledger_tail") {
           const cursor = Number(args?.cursor ?? 0);
-          return (ledgers.get(repoPath) ?? []).filter(
-            (event) => event.id > cursor,
-          );
+          return (ledgers.get(repoPath) ?? []).filter((event) => event.id > cursor);
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -529,9 +482,7 @@ describe("repository-scoped ledger projection", () => {
     pending[2].response.resolve(caughtUp(30));
     await secondA;
     expect(get(store).catchUp?.recorded).toBe(30);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "A fresh",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["A fresh"]);
 
     pending[1].response.resolve(caughtUp(20));
     await middleB;
@@ -540,18 +491,13 @@ describe("repository-scoped ledger projection", () => {
 
     expect(get(store).catchUp?.recorded).toBe(30);
     expect(get(store).ledgerCursor).toBe(10);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "A fresh",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["A fresh"]);
   });
 
   it("keeps catch-up metadata when its own append notification starts a ledger sync", async () => {
     const catchUpResponse = deferred<CatchUp>();
     const ledgers = new Map([
-      [
-        repoA,
-        [ledgerEvent(repoA, 4, "01A00000000000000000000004", "caught up")],
-      ],
+      [repoA, [ledgerEvent(repoA, 4, "01A00000000000000000000004", "caught up")]],
     ]);
     const invokeLedger = ledgerInvoke(ledgers);
     const store = createHarnessStore({
@@ -568,9 +514,7 @@ describe("repository-scoped ledger projection", () => {
 
     expect(get(store).catchUp?.recorded).toBe(4);
     expect(get(store).ledgerCursor).toBe(4);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "caught up",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["caught up"]);
   });
 
   it("does not collide an ephemeral action with a durable row using the same numeric id", async () => {
@@ -579,20 +523,13 @@ describe("repository-scoped ledger projection", () => {
     await store.catchUp(repoA);
     store.recordAction({ kind: "commit", label: "ephemeral", ok: true }, 1);
     const ephemeralId = get(store).actions[0].id;
-    ledgers.set(repoA, [
-      ledgerEvent(repoA, ephemeralId, "01A0000000000000000000000E", "durable"),
-    ]);
+    ledgers.set(repoA, [ledgerEvent(repoA, ephemeralId, "01A0000000000000000000000E", "durable")]);
 
     await store.syncLedger(repoA);
 
     const state = get(store);
-    expect(state.actions.map((action) => action.label).sort()).toEqual([
-      "durable",
-      "ephemeral",
-    ]);
-    expect(new Set(state.actions.map((action) => action.identity)).size).toBe(
-      2,
-    );
+    expect(state.actions.map((action) => action.label).sort()).toEqual(["durable", "ephemeral"]);
+    expect(new Set(state.actions.map((action) => action.identity)).size).toBe(2);
   });
 
   it("uses one bucket for normalized spellings of the active canonical path", () => {
@@ -602,9 +539,7 @@ describe("repository-scoped ledger projection", () => {
 
     store.activateRepository(repoA);
 
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "canonical",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["canonical"]);
   });
 
   it("does not republish the journal when the active repository is already that key", () => {
@@ -653,14 +588,7 @@ describe("repository-scoped ledger projection", () => {
         if (cmd === "cmd_ledger_tail") {
           const cursor = Number(args?.cursor ?? 0);
           return exposeEvent && cursor < 8
-            ? [
-                ledgerEvent(
-                  canonical,
-                  8,
-                  "01C00000000000000000000008",
-                  "canonical event",
-                ),
-              ]
+            ? [ledgerEvent(canonical, 8, "01C00000000000000000000008", "canonical event")]
             : [];
         }
         throw new Error(`unexpected ${cmd}`);
@@ -671,9 +599,7 @@ describe("repository-scoped ledger projection", () => {
     exposeEvent = true;
     await store.syncLedger(alias);
 
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "canonical event",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["canonical event"]);
     store.activateRepository(alias);
     expect(get(store).ledgerCursor).toBe(8);
     store.activateRepository(canonical);
@@ -703,17 +629,13 @@ describe("repository-scoped ledger projection", () => {
     });
 
     await store.catchUp(linked);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "linked edit",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["linked edit"]);
     expect(get(store).ledgerCursor).toBe(12);
 
     // A main-checkout notification tails from the shared cursor, rather than
     // replaying the linked row into a second frontend bucket.
     await store.syncLedger(main);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "linked edit",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["linked edit"]);
     expect(tailCalls).toContainEqual({ repoPath: main, cursor: 12 });
 
     store.activateRepository(linked);
@@ -733,9 +655,7 @@ describe("repository-scoped ledger projection", () => {
       invoke: (async (cmd: string, args?: Record<string, unknown>) => {
         const repoPath = String(args?.repoPath ?? "");
         if (cmd === "cmd_ledger_status") {
-          return repoPath === alias
-            ? aliasStatus.promise
-            : canonicalStatus.promise;
+          return repoPath === alias ? aliasStatus.promise : canonicalStatus.promise;
         }
         if (cmd === "cmd_ledger_tail") {
           tailCalls += 1;
@@ -752,16 +672,12 @@ describe("repository-scoped ledger projection", () => {
     await Promise.resolve();
     aliasStatus.resolve(recording(canonical));
     await Promise.resolve();
-    newestTail.resolve([
-      ledgerEvent(canonical, 9, "01C00000000000000000000009", "newest event"),
-    ]);
+    newestTail.resolve([ledgerEvent(canonical, 9, "01C00000000000000000000009", "newest event")]);
     await Promise.all([olderAlias, newerCanonical]);
 
     expect(tailCalls).toBe(1);
     expect(get(store).ledgerCursor).toBe(9);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "newest event",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["newest event"]);
   });
 
   it("retains catch-up metadata when a concurrent sync canonicalizes its repository alias", async () => {
@@ -832,9 +748,7 @@ describe("repository-scoped ledger projection", () => {
 
     expect(get(store).actions).toEqual([]);
     store.activateRepository(repoA);
-    expect(get(store).actions.map((action) => action.label)).toEqual([
-      "late A mutation",
-    ]);
+    expect(get(store).actions.map((action) => action.label)).toEqual(["late A mutation"]);
   });
 
   it("keeps a late A verdict out of B while retaining it for A", () => {
@@ -856,10 +770,7 @@ describe("repository-scoped ledger projection", () => {
 
   it("refuses a backend row whose stored repository identity crosses buckets", async () => {
     const ledgers = new Map([
-      [
-        repoA,
-        [ledgerEvent(repoB, 9, "01B00000000000000000000009", "wrong repo")],
-      ],
+      [repoA, [ledgerEvent(repoB, 9, "01B00000000000000000000009", "wrong repo")]],
     ]);
     const store = createHarnessStore({ invoke: ledgerInvoke(ledgers) });
 
@@ -894,9 +805,7 @@ describe("policy verdict rendering", () => {
       severity: "soft",
       demoted: "serve.posture=host: allowlist not enforced",
     });
-    expect(verdictLabel(demoted)).not.toBe(
-      verdictLabel(verdict({ status: "allowed" })),
-    );
+    expect(verdictLabel(demoted)).not.toBe(verdictLabel(verdict({ status: "allowed" })));
     expect(verdictDetail(demoted)).toContain("allowlist not enforced");
   });
 
@@ -908,9 +817,7 @@ describe("policy verdict rendering", () => {
       reason: "Force pushes are not allowed.",
     });
     expect(verdictLabel(blocked)).toContain("blocked");
-    expect(verdictDetail(blocked)).toBe(
-      "command.force_push: Force pushes are not allowed.",
-    );
+    expect(verdictDetail(blocked)).toBe("command.force_push: Force pushes are not allowed.");
   });
 });
 
@@ -934,8 +841,7 @@ describe("AI endpoint consent", () => {
     const sends: Array<Record<string, unknown>> = [];
     const invokeFn = (async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "cmd_ai_status") return { ready: true };
-      if (cmd !== "cmd_ai_generate_commit_message")
-        throw new Error(`unexpected ${cmd}`);
+      if (cmd !== "cmd_ai_generate_commit_message") throw new Error(`unexpected ${cmd}`);
       if (!args?.baseUrl) throw unconfirmed();
       sends.push(args);
       return { text: "feat: x" };
@@ -995,16 +901,10 @@ describe("AI endpoint consent", () => {
   });
 
   it("reads only the typed kind, never a look-alike message", () => {
-    expect(unconfirmedEndpoint(unconfirmed())?.label).toBe(
-      "Ollama on 127.0.0.1:11434",
-    );
-    expect(
-      unconfirmedEndpoint(new Error("Confirm where to send this: x")),
-    ).toBeNull();
+    expect(unconfirmedEndpoint(unconfirmed())?.label).toBe("Ollama on 127.0.0.1:11434");
+    expect(unconfirmedEndpoint(new Error("Confirm where to send this: x"))).toBeNull();
     const detail = { base_url: "u", model: "m", label: "l" };
-    expect(
-      unconfirmedEndpoint(new IpcError("unclassified", "m", detail)),
-    ).toBeNull();
+    expect(unconfirmedEndpoint(new IpcError("unclassified", "m", detail))).toBeNull();
     expect(
       unconfirmedEndpoint(
         new IpcError("ai_endpoint_unconfirmed", "m", {
@@ -1031,8 +931,7 @@ describe("AI endpoint consent, shared and stale", () => {
     const sends: Array<Record<string, unknown>> = [];
     const invokeFn = (async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "cmd_ai_status") return { ready: true };
-      if (!args?.baseUrl)
-        throw new IpcError("ai_endpoint_unconfirmed", "confirm", detail());
+      if (!args?.baseUrl) throw new IpcError("ai_endpoint_unconfirmed", "confirm", detail());
       sends.push(args);
       return { text: "ok" };
     }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -1058,11 +957,7 @@ describe("AI endpoint consent, shared and stale", () => {
     const invokeFn = (async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "cmd_ai_status") return { ready: true };
       if (args?.baseUrl)
-        throw new IpcError(
-          "ai_endpoint_unconfirmed",
-          "stale",
-          detail({ stale: true }),
-        );
+        throw new IpcError("ai_endpoint_unconfirmed", "stale", detail({ stale: true }));
       return { text: "ok" };
     }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
     let asked = 0;

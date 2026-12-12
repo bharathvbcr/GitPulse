@@ -146,7 +146,8 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
       : null);
   const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearTimer =
-    options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    options.clearTimer ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
   const pending: QueuedChunk[] = [];
   let totalBytes = 0;

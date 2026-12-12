@@ -26,7 +26,9 @@ describe("TaskEditor source contracts", () => {
     // `onEngine`. A hand-written name appears only on screen while a
     // suggestion is running, which a render check would have to time.
     expect(
-      [...source.matchAll(/\bManvi\b/g)].map((match) => source.slice(Math.max(0, match.index - 40), match.index + 40)),
+      [...source.matchAll(/\bManvi\b/g)].map((match) =>
+        source.slice(Math.max(0, match.index - 40), match.index + 40),
+      ),
       "the sheet must not name an engine; read it from onEngine",
     ).toEqual([]);
   });
@@ -41,6 +43,8 @@ describe("TaskEditor source contracts", () => {
     const lastOpen = before.lastIndexOf("disabled={enhancementBusy}");
     const lastClose = before.lastIndexOf("</fieldset>");
     expect(lastOpen, "no enhancement-busy fieldset precedes the assist").toBeGreaterThan(0);
-    expect(lastClose, "the enhancement-busy fieldset still encloses the assist").toBeGreaterThan(lastOpen);
+    expect(lastClose, "the enhancement-busy fieldset still encloses the assist").toBeGreaterThan(
+      lastOpen,
+    );
   });
 });

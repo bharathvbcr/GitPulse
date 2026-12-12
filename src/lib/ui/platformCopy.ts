@@ -326,7 +326,9 @@ export function bundleInstallTip(os: HostOS): string | null {
 }
 
 /** Signing-kind summary and macOS TCC persistence guidance. */
-export function signingGuidanceCopy(kind: "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown"): {
+export function signingGuidanceCopy(
+  kind: "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown",
+): {
   readonly label: string;
   readonly summary: string;
   readonly persistenceNote: string;
@@ -348,7 +350,8 @@ export function signingGuidanceCopy(kind: "developer_id" | "apple_development" |
       return {
         label: "Ad-hoc",
         summary: "Signed locally without a Developer ID certificate.",
-        persistenceNote: "macOS may ask again for privacy approvals after rebuilding or replacing the app.",
+        persistenceNote:
+          "macOS may ask again for privacy approvals after rebuilding or replacing the app.",
       };
     case "unsigned":
       return {
@@ -399,7 +402,11 @@ export const KEEP_AWAKE_COPY = {
 } as const;
 
 /** The confirmation body for relaunching a Chromium browser without occlusion throttling. */
-export function keepAwakeRelaunchBrowserMessage(name: string, bundleId: string, pid: number): string {
+export function keepAwakeRelaunchBrowserMessage(
+  name: string,
+  bundleId: string,
+  pid: number,
+): string {
   return `${name} (${bundleId}, PID ${pid}) was started without Chromium's occlusion-throttling override flags, so macOS will throttle background tabs when the lid is closed. Relaunching quits the browser and reopens it with --disable-backgrounding-occluded-windows and --disable-renderer-backgrounding while preserving your other flags.`;
 }
 

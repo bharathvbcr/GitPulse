@@ -6,7 +6,7 @@ const source = readFileSync(new URL("./PulseExtensionChurn.svelte", import.meta.
 describe("PulseExtensionChurn component", () => {
   it("renders the backend's extension roll-up rather than re-deriving it", () => {
     expect(source).toContain("PulseExtensionChurn");
-    expect(source).not.toContain("split(\".\")");
+    expect(source).not.toContain('split(".")');
   });
 
   it("bounds the rendered list so a polyglot repo cannot blow up the card", () => {

@@ -135,7 +135,9 @@
   const stackState = onboardingStore.stackInstall;
 
   const analysisComponents = $derived(
-    $suiteReport?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
+    $suiteReport?.suite.components.filter((c) =>
+      ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id),
+    ) ?? [],
   );
   const analysisReadyCount = $derived(analysisComponents.filter((c) => c.installed).length);
   const devcouncilReady = $derived(
@@ -155,7 +157,8 @@
   const live = $derived(step !== "welcome" && step !== "ready");
   const selector = $derived.by(() => {
     if (step === "views" && !repositoryVisible) return "[data-tour='unavailable']";
-    if (step === "workspace") return agentsOpen && !fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
+    if (step === "workspace")
+      return agentsOpen && !fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
     if (step === "agents-setup") return "[data-tour='agents']";
     if (step === "permissions") return "[data-tour='settings']";
     if (step === "tips") return "[data-tour='palette']";
@@ -179,9 +182,7 @@
   const activeViewMeta = $derived(VIEW_REGISTRY[activeView]);
   // Only what is turned on: the tour must not walk the reader into a view
   // that Settings → Features closed.
-  const tourViews = $derived(
-    enabledViews($featureStore.disabled).map((id) => VIEW_REGISTRY[id]),
-  );
+  const tourViews = $derived(enabledViews($featureStore.disabled).map((id) => VIEW_REGISTRY[id]));
   const tourViewCount = $derived(
     ["no", "one", "two", "three", "four", "five"][tourViews.length] ?? String(tourViews.length),
   );
@@ -210,8 +211,16 @@
   const targetSystemPane = $derived<SystemSettingsPane>("notifications");
   const checklist = $derived([
     { id: "repository", label: "Repository", done: !!repositoryPath },
-    { id: "views", label: "Views", done: viewsVisited || (!!repositoryPath && repositoryVisible && step === "views") },
-    { id: "workspace", label: "Workspace", done: workspaceVisited || fleetOpen || agentsOpen || terminalOpen },
+    {
+      id: "views",
+      label: "Views",
+      done: viewsVisited || (!!repositoryPath && repositoryVisible && step === "views"),
+    },
+    {
+      id: "workspace",
+      label: "Workspace",
+      done: workspaceVisited || fleetOpen || agentsOpen || terminalOpen,
+    },
     { id: "tasks", label: "Tasks", done: tasksVisited || tasksOpen },
     { id: "permissions", label: "Permissions", done: settingsVisited },
   ]);
@@ -297,8 +306,7 @@
       const mod = await import("../../desktop/permissions");
       await mod.openSystemSettingsPane(targetSystemPane);
     } catch (error) {
-      actionError =
-        error instanceof Error ? error.message : "Couldn't open System Settings.";
+      actionError = error instanceof Error ? error.message : "Couldn't open System Settings.";
     }
   }
 
@@ -306,7 +314,11 @@
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     heading?.focus();
     $effect(() => {
-      if (live) return observeTourTarget(selector, node, (rect, next) => { target = rect; position = next; });
+      if (live)
+        return observeTourTarget(selector, node, (rect, next) => {
+          target = rect;
+          position = next;
+        });
       target = null;
       const trap = trapFocus(node, { autofocus: false });
       return () => trap.destroy();

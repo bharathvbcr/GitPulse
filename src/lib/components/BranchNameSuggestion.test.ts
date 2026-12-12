@@ -20,21 +20,31 @@ describe("BranchNameSuggestion", () => {
   });
 
   it("creates the suggested branch in the repository it was suggested for, and keeps it on failure", () => {
-    expect(functionBody(source, "suggestBranch")).toContain("branchTarget = repoStore.captureTarget();");
+    expect(functionBody(source, "suggestBranch")).toContain(
+      "branchTarget = repoStore.captureTarget();",
+    );
     const create = functionBody(source, "createSuggestedBranch");
     // createBranch resolves {ok:false}; it never throws, so no try can catch it.
     expect(create).not.toContain("try {");
-    expect(create).toContain("await repoStore.createBranch(branchSuggestion, undefined, branchTarget)");
+    expect(create).toContain(
+      "await repoStore.createBranch(branchSuggestion, undefined, branchTarget)",
+    );
     expect(create).toContain("if (outcome.ok)");
     expect(create).toMatch(/branchError = outcome\.error/);
-    expect(create.indexOf('branchSuggestion = ""')).toBeGreaterThan(create.indexOf("if (outcome.ok)"));
+    expect(create.indexOf('branchSuggestion = ""')).toBeGreaterThan(
+      create.indexOf("if (outcome.ok)"),
+    );
   });
 
   it("shows a failed suggestion and the model's warnings", () => {
-    expect(functionBody(source, "suggestBranch")).toContain('branchError = failure("suggest", "a branch name", err);');
+    expect(functionBody(source, "suggestBranch")).toContain(
+      'branchError = failure("suggest", "a branch name", err);',
+    );
     expect(source).toContain("branchWarnings = result.warnings;");
     expect(source).toContain("{#each branchWarnings as warning}");
-    expect(source).toContain('<div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>');
+    expect(source).toContain(
+      '<div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>',
+    );
   });
 
   it("is safe inside the worktree form: no button submits it and Enter does not", () => {
@@ -58,7 +68,9 @@ describe("WorktreesPanel hosts the suggestion beside the new-branch field", () =
     expect(branchField).toBeGreaterThan(-1);
     expect(suggestion).toBeGreaterThan(branchField);
     expect(worktrees.slice(branchField, suggestion)).toContain('placeholder="start point"');
-    expect(worktrees).toContain('const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");');
+    expect(worktrees).toContain(
+      'const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");',
+    );
     expect(worktrees).toContain("onUse: (name: string) => (newBranch = name)");
   });
 });

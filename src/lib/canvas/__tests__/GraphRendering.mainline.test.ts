@@ -174,7 +174,9 @@ describe("pinned mainline on real history (DevPrism, 240 rows)", () => {
         if (first && !first.is_dangling) {
           const target = rows[i + first.to_row_offset];
           expect(target.id).toBe(row.parent_ids[0]);
-          expect(target.is_mainline, `${row.id}'s first parent ${target.id} is off the rail`).toBe(true);
+          expect(target.is_mainline, `${row.id}'s first parent ${target.id} is off the rail`).toBe(
+            true,
+          );
           expect(first.to_lane).toBe(MAINLINE_COLUMN);
         }
       } else {
@@ -187,7 +189,10 @@ describe("pinned mainline on real history (DevPrism, 240 rows)", () => {
       });
       for (const conn of row.connections) {
         if (conn.is_dangling || conn.to_lane !== MAINLINE_COLUMN) continue;
-        expect(rows[i + conn.to_row_offset].is_mainline, `${row.id} lands on column 0 off the rail`).toBe(true);
+        expect(
+          rows[i + conn.to_row_offset].is_mainline,
+          `${row.id} lands on column 0 off the rail`,
+        ).toBe(true);
       }
     });
     // The rail closes with an honest stub at the window cut, never a line

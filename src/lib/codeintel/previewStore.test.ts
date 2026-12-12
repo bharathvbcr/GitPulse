@@ -50,7 +50,10 @@ describe("previewStore.refresh", () => {
   it("does not start a second in-flight preview for the same key", async () => {
     let release!: (value: string) => void;
     vi.mocked(invoke).mockImplementation(
-      () => new Promise((resolve) => { release = resolve; }),
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
     );
     const first = previewStore.refresh("/repo", ["src/a.ts"]);
     await Promise.resolve();
@@ -80,14 +83,18 @@ describe("previewStore.refresh", () => {
     vi.mocked(invoke).mockImplementation((_cmd, args) => {
       const filePath = (args as { filePath: string }).filePath;
       return new Promise((resolve, reject) => {
-        releases.set(filePath, () => (filePath === "src/b.ts" ? reject("permission denied") : resolve(`// ${filePath}\n`)));
+        releases.set(filePath, () =>
+          filePath === "src/b.ts" ? reject("permission denied") : resolve(`// ${filePath}\n`),
+        );
       });
     });
     const paths = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"];
     const done = previewStore.refresh("/repo", paths);
     await Promise.resolve();
     await Promise.resolve();
-    expect(invoke, "every read is in flight before the first answers").toHaveBeenCalledTimes(paths.length);
+    expect(invoke, "every read is in flight before the first answers").toHaveBeenCalledTimes(
+      paths.length,
+    );
     // Answer out of order: the pairs still follow the caller's order.
     for (const path of ["src/d.ts", "src/b.ts", "src/a.ts", "src/c.ts"]) releases.get(path)!();
     await done;
@@ -98,7 +105,9 @@ describe("previewStore.refresh", () => {
       ["src/d.ts", "// src/d.ts\n"],
     ]);
     const unread = get(previewStore).files.filter((file) => !file.available);
-    expect(unread).toEqual([{ file_path: "src/b.ts", available: false, reason: "permission denied", report: null }]);
+    expect(unread).toEqual([
+      { file_path: "src/b.ts", available: false, reason: "permission denied", report: null },
+    ]);
   });
 
   // D8: the backend's cancel flag was the constant `false`, so a superseded

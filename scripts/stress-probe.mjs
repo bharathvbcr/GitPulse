@@ -30,7 +30,10 @@ const reportPath = `/__gp_result/${randomUUID()}`;
 let resolveHtml = () => {};
 /** @type {(error: Error) => void} */
 let rejectHtml = () => {};
-const posted = new Promise((resolve, reject) => { resolveHtml = resolve; rejectHtml = reject; });
+const posted = new Promise((resolve, reject) => {
+  resolveHtml = resolve;
+  rejectHtml = reject;
+});
 /** @type {import("vite").Plugin} */
 const receiver = {
   name: "stress-probe-verdict",
@@ -38,8 +41,13 @@ const receiver = {
     server.middlewares.use(reportPath, (request, response) => {
       let html = "";
       request.setEncoding("utf8");
-      request.on("data", (chunk) => { html += chunk; });
-      request.on("end", () => { response.end("received"); resolveHtml(html); });
+      request.on("data", (chunk) => {
+        html += chunk;
+      });
+      request.on("end", () => {
+        response.end("received");
+        resolveHtml(html);
+      });
     });
   },
 };
@@ -54,7 +62,10 @@ const address = server.httpServer?.address();
 if (!address || typeof address === "string") throw new Error("Vite did not bind a test port");
 const url = `http://127.0.0.1:${address.port}/harness/stress.html?${query}&report=${reportPath}`;
 const browser = startChrome(chromeBinary(), profile, url);
-const timer = setTimeout(() => rejectHtml(new Error(`no verdict within ${seconds}s`)), seconds * 1000);
+const timer = setTimeout(
+  () => rejectHtml(new Error(`no verdict within ${seconds}s`)),
+  seconds * 1000,
+);
 let code = 0;
 try {
   const html = await posted;
@@ -62,11 +73,17 @@ try {
   if (!encoded) throw new Error("the page posted no data-gp-result");
   const result = JSON.parse(decodeURIComponent(encoded));
   const loadAfter = loadavg()[0];
-  console.log(JSON.stringify({
-    armed: result.armed, depthExceeded: result.depthExceeded, mountError: result.mountError, otherCrashes: result.otherCrashes,
-    treebuilds: result.treebuilds,
-    loadBefore, loadAfter,
-  }));
+  console.log(
+    JSON.stringify({
+      armed: result.armed,
+      depthExceeded: result.depthExceeded,
+      mountError: result.mountError,
+      otherCrashes: result.otherCrashes,
+      treebuilds: result.treebuilds,
+      loadBefore,
+      loadAfter,
+    }),
+  );
 } catch (error) {
   console.error(String(error));
   code = 1;

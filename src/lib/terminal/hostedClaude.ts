@@ -72,11 +72,13 @@ export function resolveClaudeForkSource(
     .list()
     .filter(
       (record) =>
-        record.provider === "claude" && sameRepo(effectiveCheckoutPath(record), checkoutPath, options),
+        record.provider === "claude" &&
+        sameRepo(effectiveCheckoutPath(record), checkoutPath, options),
     )
     .sort((a, b) => b.startedAt - a.startedAt);
   const trimmedBackendId = typeof backendSessionId === "string" ? backendSessionId.trim() : "";
-  const validBackendId = trimmedBackendId && isSessionId(trimmedBackendId) ? trimmedBackendId.toLowerCase() : null;
+  const validBackendId =
+    trimmedBackendId && isSessionId(trimmedBackendId) ? trimmedBackendId.toLowerCase() : null;
   const sessionId = validBackendId ?? hostedMatches[0]?.sessionId ?? null;
   const owner = sessionId ? store.get(sessionId) : undefined;
   const mode = owner && owner.provider === "claude" ? owner.mode : null;

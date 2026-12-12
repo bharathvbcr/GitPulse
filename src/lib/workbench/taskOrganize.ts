@@ -37,11 +37,27 @@ export interface CardChrome {
 const SOON_SECONDS = 7 * 24 * 60 * 60;
 
 export function emptyFacet(): TaskFacet {
-  return { priority: "all", kind: "all", owner: "all", label: "all", severity: "all", due: "all", repository: "all" };
+  return {
+    priority: "all",
+    kind: "all",
+    owner: "all",
+    label: "all",
+    severity: "all",
+    due: "all",
+    repository: "all",
+  };
 }
 
 export function facetActive(facet: TaskFacet): boolean {
-  return normalizePriority(facet.priority) !== "all" || facet.kind !== "all" || facet.owner !== "all" || facet.label !== "all" || facet.severity !== "all" || facet.due !== "all" || facet.repository !== "all";
+  return (
+    normalizePriority(facet.priority) !== "all" ||
+    facet.kind !== "all" ||
+    facet.owner !== "all" ||
+    facet.label !== "all" ||
+    facet.severity !== "all" ||
+    facet.due !== "all" ||
+    facet.repository !== "all"
+  );
 }
 
 export function dueState(dueAt: number | null | undefined, nowSec: number): DueState {
@@ -64,7 +80,8 @@ export function dayStartSec(day: string): number | null {
   if (!match) return null;
   const [year, month, date] = [Number(match[1]), Number(match[2]), Number(match[3])];
   const start = new Date(year, month - 1, date);
-  if (start.getFullYear() !== year || start.getMonth() !== month - 1 || start.getDate() !== date) return null;
+  if (start.getFullYear() !== year || start.getMonth() !== month - 1 || start.getDate() !== date)
+    return null;
   const seconds = Math.floor(start.getTime() / 1000);
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
@@ -106,7 +123,11 @@ export function cardMatchesFacet(card: TaskCard, facet: TaskFacet, nowSec: numbe
     if (facet.owner === "" ? owner !== "" : owner !== facet.owner) return false;
   }
   if (facet.label !== "all" && !card.labels.includes(facet.label)) return false;
-  if (facet.severity !== "all" && (card.severity ?? "").trim().toLowerCase() !== facet.severity.trim().toLowerCase()) return false;
+  if (
+    facet.severity !== "all" &&
+    (card.severity ?? "").trim().toLowerCase() !== facet.severity.trim().toLowerCase()
+  )
+    return false;
   if (facet.repository !== "all" && !card.repository_ids.includes(facet.repository)) return false;
   if (facet.due !== "all") {
     const due = dueState(card.due_at, nowSec);
@@ -127,12 +148,19 @@ export function collectFacetOptions(cards: readonly TaskCard[]): FacetOptions {
     if (card.kind.trim()) kinds.add(card.kind);
     if (card.owner?.trim()) owners.add(card.owner.trim());
     const severity = card.severity?.trim();
-    if (severity && !severities.has(severity.toLowerCase())) severities.set(severity.toLowerCase(), severity);
+    if (severity && !severities.has(severity.toLowerCase()))
+      severities.set(severity.toLowerCase(), severity);
     for (const label of card.labels) if (label.trim()) labels.add(label);
     for (const id of card.repository_ids) if (id.trim()) repositories.add(id);
   }
   const sort = (values: Iterable<string>) => [...values].sort((a, b) => a.localeCompare(b));
-  return { kinds: sort(kinds), owners: sort(owners), labels: sort(labels), severities: sort(severities.values()), repositories: sort(repositories) };
+  return {
+    kinds: sort(kinds),
+    owners: sort(owners),
+    labels: sort(labels),
+    severities: sort(severities.values()),
+    repositories: sort(repositories),
+  };
 }
 
 export function allLoadedCards(
@@ -182,7 +210,9 @@ export function hiddenTaskDetails(
   repoName: (id: string) => string | undefined,
 ): HiddenDetail[] {
   const extraRepos = task.repository_ids.slice(1).map((id) => repoName(id) ?? id);
-  const locks = (task.locked_fields ?? []).map((field) => field === "title" ? "Title" : field === "description" ? "Description" : "Acceptance criteria");
+  const locks = (task.locked_fields ?? []).map((field) =>
+    field === "title" ? "Title" : field === "description" ? "Description" : "Acceptance criteria",
+  );
   const due = task.due_at && task.due_at > 0 ? new Date(task.due_at * 1000).toLocaleString() : "";
   const description = line(task.description);
   const criteria = task.acceptance_criteria.map((item) => item.trim()).filter(Boolean);
@@ -236,9 +266,11 @@ export function canQuickEnhance(
   if (!configuration) return { ok: false, reason: "Manvi configuration has not been loaded." };
   const provider = configuration.provider.trim();
   const model = configuration.model.trim();
-  if (!provider || !model) return { ok: false, reason: "Manvi has no provider and model selected." };
+  if (!provider || !model)
+    return { ok: false, reason: "Manvi has no provider and model selected." };
   const fields = enhanceableFields(task);
-  if (fields.length === 0) return { ok: false, reason: "Title and description are locked against enhancement." };
+  if (fields.length === 0)
+    return { ok: false, reason: "Title and description are locked against enhancement." };
   return { ok: true, fields };
 }
 
@@ -259,17 +291,26 @@ export interface TaskLane {
  * lane for cards without a value comes last. Within a lane cards keep the
  * order they were given, which is the board's column order.
  */
-export function partitionLanes(cards: readonly TaskCard[], by: "status" | "owner" | "label", statusLabel: (status: TaskStatus) => string, statusOrder: readonly TaskStatus[]): TaskLane[] {
+export function partitionLanes(
+  cards: readonly TaskCard[],
+  by: "status" | "owner" | "label",
+  statusLabel: (status: TaskStatus) => string,
+  statusOrder: readonly TaskStatus[],
+): TaskLane[] {
   const lanes = new Map<string, TaskLane>();
   for (const card of cards) {
     let key: string, label: string;
-    if (by === "status") { key = `status:${card.status}`; label = statusLabel(card.status); }
-    else if (by === "owner") {
+    if (by === "status") {
+      key = `status:${card.status}`;
+      label = statusLabel(card.status);
+    } else if (by === "owner") {
       const owner = card.owner?.trim() ?? "";
-      key = owner ? `owner:${owner}` : "owner:"; label = owner || "Unassigned";
+      key = owner ? `owner:${owner}` : "owner:";
+      label = owner || "Unassigned";
     } else {
       const first = card.labels.find((entry) => entry.trim()) ?? "";
-      key = first ? `label:${first}` : "label:"; label = first || "No label";
+      key = first ? `label:${first}` : "label:";
+      label = first || "No label";
     }
     const lane = lanes.get(key);
     if (lane) lane.cards.push(card);
@@ -277,7 +318,8 @@ export function partitionLanes(cards: readonly TaskCard[], by: "status" | "owner
   }
   const all = [...lanes.values()];
   if (by === "status") {
-    const rank = (lane: TaskLane) => statusOrder.indexOf(lane.key.slice("status:".length) as TaskStatus);
+    const rank = (lane: TaskLane) =>
+      statusOrder.indexOf(lane.key.slice("status:".length) as TaskStatus);
     return all.sort((a, b) => rank(a) - rank(b));
   }
   const empty = (lane: TaskLane) => lane.key.endsWith(":");
@@ -298,7 +340,10 @@ export function reorderPlan(
 ): { cards: TaskCard[]; positions: Record<string, number> } {
   const cards = items.filter((card) => card.id !== dragged.id);
   cards.splice(Math.max(0, Math.min(cards.length, index)), 0, dragged);
-  return { cards, positions: Object.fromEntries(cards.map((card, i) => [card.id, (i + 1) * 1_048_576])) };
+  return {
+    cards,
+    positions: Object.fromEntries(cards.map((card, i) => [card.id, (i + 1) * 1_048_576])),
+  };
 }
 
 /**
@@ -307,7 +352,14 @@ export function reorderPlan(
  * the loaded count and the count still later in the column.
  */
 export function priorityOrderNote(loaded: number, total: number): string | null {
-  if (!Number.isFinite(loaded) || !Number.isFinite(total) || loaded < 0 || total < 0 || loaded >= total) return null;
+  if (
+    !Number.isFinite(loaded) ||
+    !Number.isFinite(total) ||
+    loaded < 0 ||
+    total < 0 ||
+    loaded >= total
+  )
+    return null;
   const rest = total - loaded;
   const loadedNoun = loaded === 1 ? "card" : "cards";
   const restVerb = rest === 1 ? "card is" : "cards are";
@@ -337,7 +389,10 @@ export type PriorityApplyDecision =
  * fresh revision. A task already at the proposed priority is left alone, so a
  * click does not write a no-op. Any other priority is a move and is refused.
  */
-export function priorityApplyDecision(proposed: OrganizedPriority, current: CurrentPriority): PriorityApplyDecision {
+export function priorityApplyDecision(
+  proposed: OrganizedPriority,
+  current: CurrentPriority,
+): PriorityApplyDecision {
   if (current.id !== proposed.id) return { action: "refuse", reason: "different_task" };
   if (current.revision !== proposed.revision) return { action: "refuse", reason: "edited" };
   if (current.priority === proposed.to) return { action: "unchanged" };
@@ -365,10 +420,23 @@ export async function applyOrganizedPriority<T>(
  * first among equals, and the board's own order for the rest (the sort is
  * stable). A view over the cards; it never writes a position.
  */
-export function sortByPriority<T extends Pick<TaskCard, "priority" | "due_at">>(cards: readonly T[]): T[] {
-  const rank = (card: T) => (numericPriority(card.priority) ?? DEFAULT_PRIORITY);
-  const due = (card: T) => (card.due_at != null && Number.isFinite(card.due_at) && card.due_at > 0 ? card.due_at : Number.POSITIVE_INFINITY);
-  return cards.map((card, index) => ({ card, index })).sort((a, b) => rank(a.card) - rank(b.card) || (due(a.card) < due(b.card) ? -1 : due(a.card) > due(b.card) ? 1 : 0) || a.index - b.index).map((entry) => entry.card);
+export function sortByPriority<T extends Pick<TaskCard, "priority" | "due_at">>(
+  cards: readonly T[],
+): T[] {
+  const rank = (card: T) => numericPriority(card.priority) ?? DEFAULT_PRIORITY;
+  const due = (card: T) =>
+    card.due_at != null && Number.isFinite(card.due_at) && card.due_at > 0
+      ? card.due_at
+      : Number.POSITIVE_INFINITY;
+  return cards
+    .map((card, index) => ({ card, index }))
+    .sort(
+      (a, b) =>
+        rank(a.card) - rank(b.card) ||
+        (due(a.card) < due(b.card) ? -1 : due(a.card) > due(b.card) ? 1 : 0) ||
+        a.index - b.index,
+    )
+    .map((entry) => entry.card);
 }
 
 /**
@@ -376,7 +444,10 @@ export function sortByPriority<T extends Pick<TaskCard, "priority" | "due_at">>(
  * board order, or every card most urgent first whatever its status in
  * priority order (`sortByPriority`, so ties keep the column order).
  */
-export function listRows<T extends Pick<TaskCard, "priority" | "due_at">>(columns: readonly (readonly T[])[], order: "priority" | "board"): T[] {
+export function listRows<T extends Pick<TaskCard, "priority" | "due_at">>(
+  columns: readonly (readonly T[])[],
+  order: "priority" | "board",
+): T[] {
   const rows = columns.flat();
   return order === "priority" ? sortByPriority(rows) : rows;
 }

@@ -93,7 +93,8 @@ describe("double-click on the page hides the terminal dock", () => {
   // The column the dock shares with the view: `contains` walks up, as the DOM's does.
   const column = {
     contains(candidate: unknown) {
-      for (let at = candidate as FakeNode | null; at; at = at.parent) if (at === workspace) return true;
+      for (let at = candidate as FakeNode | null; at; at = at.parent)
+        if (at === workspace) return true;
       return false;
     },
   };
@@ -145,7 +146,9 @@ describe("double-click on the page hides the terminal dock", () => {
     expect(hides(node(["input"], view))).toBe(false);
     expect(hides(node(["input"], viewBar))).toBe(false);
     expect(hides(node(["textarea"], view))).toBe(false);
-    expect(hides(node(["span"], node(['[contenteditable]:not([contenteditable="false"])'], view)))).toBe(false);
+    expect(
+      hides(node(["span"], node(['[contenteditable]:not([contenteditable="false"])'], view))),
+    ).toBe(false);
   });
 
   it("does nothing without a target", () => {
@@ -174,7 +177,9 @@ describe("a double-click the window takes for its zoom", () => {
   it("is a direct hit on a bare drag region", () => {
     expect(isWindowDragDoubleClick([bar])).toBe(true);
     expect(isWindowDragDoubleClick([strip, bar])).toBe(true);
-    expect(isWindowDragDoubleClick([element("DIV", { "data-tauri-drag-region": "true" }), bar])).toBe(true);
+    expect(
+      isWindowDragDoubleClick([element("DIV", { "data-tauri-drag-region": "true" }), bar]),
+    ).toBe(true);
   });
 
   it("is not a hit on something inside a bare drag region", () => {
@@ -196,11 +201,15 @@ describe("a double-click the window takes for its zoom", () => {
   });
 
   it("is not a hit where the region is switched off", () => {
-    expect(isWindowDragDoubleClick([element("DIV", { "data-tauri-drag-region": "false" }), bar])).toBe(false);
+    expect(
+      isWindowDragDoubleClick([element("DIV", { "data-tauri-drag-region": "false" }), bar]),
+    ).toBe(false);
   });
 
   it("is a hit on a clickable element that is itself marked as a drag region", () => {
-    expect(isWindowDragDoubleClick([element("BUTTON", { "data-tauri-drag-region": "" }), bar])).toBe(true);
+    expect(
+      isWindowDragDoubleClick([element("BUTTON", { "data-tauri-drag-region": "" }), bar]),
+    ).toBe(true);
   });
 
   it("is not a hit off any drag region, or with no path at all", () => {

@@ -51,7 +51,7 @@ const NASTY_LINES = [
   "",
   " ",
   "\t\tdeep\tindent",
-  "const s = \"unterminated",
+  'const s = "unterminated',
   "/* unclosed",
   "emoji 🚀 é 中文 \u0000",
   "-- looks like a deletion",
@@ -63,7 +63,12 @@ const NASTY_LINES = [
 ];
 
 /** A random but well-formed multi-file diff. */
-function randomDiff(seed: number, files: number, hunksPerFile: number, linesPerHunk: number): string {
+function randomDiff(
+  seed: number,
+  files: number,
+  hunksPerFile: number,
+  linesPerHunk: number,
+): string {
   const rand = rng(seed);
   const out: string[] = [];
   for (let f = 0; f < files; f += 1) {
@@ -78,7 +83,10 @@ function randomDiff(seed: number, files: number, hunksPerFile: number, linesPerH
       out.push(`@@ -${oldNo},${linesPerHunk} +${newNo},${linesPerHunk} @@ fn f${h}()`);
       for (let l = 0; l < linesPerHunk; l += 1) {
         const roll = rand();
-        const body = rand() < 0.06 ? NASTY_LINES[Math.floor(rand() * NASTY_LINES.length)] : `code ${f}.${h}.${l}`;
+        const body =
+          rand() < 0.06
+            ? NASTY_LINES[Math.floor(rand() * NASTY_LINES.length)]
+            : `code ${f}.${h}.${l}`;
         if (roll < 0.35) {
           out.push(`-${body}`);
           oldNo += 1;
@@ -316,7 +324,11 @@ describe("tones and change stepping", () => {
     const lines = parseUnifiedDiff(randomDiff(91, 4, 4, 30));
     const tones = lineTones(lines);
     const forward: number[] = [];
-    for (let cursor = nextChangeRow(tones, -1, 1); cursor !== null; cursor = nextChangeRow(tones, cursor, 1)) {
+    for (
+      let cursor = nextChangeRow(tones, -1, 1);
+      cursor !== null;
+      cursor = nextChangeRow(tones, cursor, 1)
+    ) {
       forward.push(cursor);
       expect(isChangeTone(tones[cursor])).toBe(true);
       expect(forward.length).toBeLessThan(tones.length + 1);
@@ -519,26 +531,30 @@ describe("search cannot hang or over-report", () => {
     }
   });
 
-  it("stops at a wall-clock deadline instead of freezing the window", () => {
-    // Through the accessor, so two million lines cost no memory: the claim is
-    // that the loop is bounded by time, not that the machine can hold them.
-    const lines = {
-      length: 2_000_000,
-      at: (i: number) => `line ${i} of text with several words in it`,
-    };
-    const started = Date.now();
-    const result = findMatches(lines, "\\bwords?\\b", {
-      regex: true,
-      maxMatches: 10_000_000,
-      maxMillis: 5,
-    });
-    const elapsed = Date.now() - started;
-    expect(result.truncated).toBe(true);
-    expect(result.matches.length).toBeLessThan(2_000_000);
-    // Generous, because the deadline is only checked every 256 lines and the
-    // claim is boundedness rather than precision.
-    expect(elapsed).toBeLessThan(wallClockBudget(5_000));
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "stops at a wall-clock deadline instead of freezing the window",
+    () => {
+      // Through the accessor, so two million lines cost no memory: the claim is
+      // that the loop is bounded by time, not that the machine can hold them.
+      const lines = {
+        length: 2_000_000,
+        at: (i: number) => `line ${i} of text with several words in it`,
+      };
+      const started = Date.now();
+      const result = findMatches(lines, "\\bwords?\\b", {
+        regex: true,
+        maxMatches: 10_000_000,
+        maxMillis: 5,
+      });
+      const elapsed = Date.now() - started;
+      expect(result.truncated).toBe(true);
+      expect(result.matches.length).toBeLessThan(2_000_000);
+      // Generous, because the deadline is only checked every 256 lines and the
+      // claim is boundedness rather than precision.
+      expect(elapsed).toBeLessThan(wallClockBudget(5_000));
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("reports a cap as a floor rather than as a total", () => {
     const lines = Array.from({ length: 10_000 }, () => "aaaaaaaaaa");
@@ -596,7 +612,9 @@ describe("span composition reproduces the line, always", () => {
     for (const language of languages) {
       for (const text of NASTY_LINES) {
         const spans = composeLineSpans(text, language, undefined, "Added", [{ start: 0, end: 3 }]);
-        expect(spans.map((s) => s.text).join(""), `${language}: ${JSON.stringify(text)}`).toBe(text);
+        expect(spans.map((s) => s.text).join(""), `${language}: ${JSON.stringify(text)}`).toBe(
+          text,
+        );
       }
     }
   });

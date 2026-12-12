@@ -5,11 +5,11 @@ import { describe, expect, it } from "vitest";
 
 const repoStore = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "repoStore.ts"),
-  "utf8"
+  "utf8",
 );
 const tabBar = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "../components/RepoTabBar.svelte"),
-  "utf8"
+  "utf8",
 );
 
 describe("repoStore quit flush", () => {
@@ -40,8 +40,7 @@ describe("RepoTabBar active-tab auto-scroll", () => {
     // The effect must track reactive tab state; reading openTabs/isActive
     // makes activation changes re-trigger the scrollIntoView.
     const body = tabBar.slice(effectIdx);
-    const tracksTabs =
-      body.includes("$repoStore.openTabs") || body.includes("isActive");
+    const tracksTabs = body.includes("$repoStore.openTabs") || body.includes("isActive");
     expect(tracksTabs).toBe(true);
   });
 });

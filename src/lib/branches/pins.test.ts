@@ -126,26 +126,30 @@ describe("parsePinned fuzz/stress: hostile storage payloads", () => {
     expect(() => parsePinned(`["a",${"[".repeat(10_000)}]`)).not.toThrow();
   });
 
-  it("handles 100k entries quickly without throwing or losing dedup/sort", () => {
-    const names: string[] = [];
-    for (let i = 0; i < 100_000; i += 1) {
-      names.push(`branch-${i % 40_000}`);
-    }
-    names.push("zz-last");
-    const raw = JSON.stringify(names);
+  it(
+    "handles 100k entries quickly without throwing or losing dedup/sort",
+    () => {
+      const names: string[] = [];
+      for (let i = 0; i < 100_000; i += 1) {
+        names.push(`branch-${i % 40_000}`);
+      }
+      names.push("zz-last");
+      const raw = JSON.stringify(names);
 
-    const startedAt = performance.now();
-    const parsed = parsePinned(raw);
-    const serialized = serializePinned(parsed);
-    const elapsedMs = performance.now() - startedAt;
+      const startedAt = performance.now();
+      const parsed = parsePinned(raw);
+      const serialized = serializePinned(parsed);
+      const elapsedMs = performance.now() - startedAt;
 
-    expectWithinBudget(elapsedMs, 400, "pins");
-    expect(parsed).toHaveLength(40_001);
-    expect(parsed[parsed.length - 1]).toBe("zz-last");
-    expect(parsed[0]).toBe("branch-0");
-    expect(serialized.length).toBeGreaterThan(0);
-    expect(parsePinned(serialized)).toEqual(parsed);
-  }, STRESS_TIMEOUT_MS);
+      expectWithinBudget(elapsedMs, 400, "pins");
+      expect(parsed).toHaveLength(40_001);
+      expect(parsed[parsed.length - 1]).toBe("zz-last");
+      expect(parsed[0]).toBe("branch-0");
+      expect(serialized.length).toBeGreaterThan(0);
+      expect(parsePinned(serialized)).toEqual(parsed);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("tolerates huge single entries (megabyte branch names)", () => {
     const big = "b".repeat(1_000_000);

@@ -56,7 +56,10 @@ describe("CommitComposer", () => {
     const body = fn.slice(0, fn.indexOf("\n  }"));
     expect(body).toContain("await tick();");
     expect(body).toContain("messageEl?.focus(");
-    const prompt = source.slice(source.indexOf("<IdentityPrompt"), source.indexOf("{:else if commitError}"));
+    const prompt = source.slice(
+      source.indexOf("<IdentityPrompt"),
+      source.indexOf("{:else if commitError}"),
+    );
     expect(prompt.match(/void focusMessage\(\)/g)).toHaveLength(2);
     expect(prompt.indexOf("onSaved")).toBeLessThan(prompt.indexOf("void focusMessage()"));
     expect(prompt.indexOf("onDismiss")).toBeLessThan(prompt.lastIndexOf("void focusMessage()"));
@@ -107,9 +110,7 @@ describe("CommitComposer", () => {
     const effect = source.slice(start, source.indexOf("A3: blast radius"));
     expect(effect).toContain("void previewPathsKey");
     expect(effect).toContain("untrack(() => {");
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
-      effect.indexOf("previewStore.refresh"),
-    );
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("previewStore.refresh"));
   });
 
   it("composes staged blast radius with layered impact (no min_rung)", () => {
@@ -178,7 +179,8 @@ describe("CommitComposer", () => {
 
     const split = body.slice(splitAt, sparkAt);
     expect(split).toContain("data-commit-split-divider");
-    const commitButton = split.match(/<button\b[^>]*>[\s\S]*?Commit \(0\)[\s\S]*?<\/button>/)?.[0] ?? "";
+    const commitButton =
+      split.match(/<button\b[^>]*>[\s\S]*?Commit \(0\)[\s\S]*?<\/button>/)?.[0] ?? "";
     expect(commitButton).toContain("flex-1");
     expect(commitButton).toContain("justify-center");
     expect(commitButton).not.toContain("shrink-0");
@@ -243,7 +245,6 @@ describe("CommitComposer", () => {
     }
   });
 
-
   /**
    * `$repoStore.currentPath` read in an effect tracks the whole store, and the
    * store publishes a fresh object on every draft keystroke — so each key
@@ -251,7 +252,9 @@ describe("CommitComposer", () => {
    * effects read a derived repository path, which compares by value.
    */
   it("re-runs the preview and blast-radius effects on repo or staged-key change, not per keystroke", () => {
-    expect(source).toMatch(/import \{ currentRepoPath, repoStore \} from "\.\.\/stores\/repoStore";/);
+    expect(source).toMatch(
+      /import \{ currentRepoPath, repoStore \} from "\.\.\/stores\/repoStore";/,
+    );
     const region = source.slice(
       source.indexOf("// The effects below key on the shared repository path"),
       source.indexOf("$effect(() => () => blastGuard?.cancel());"),

@@ -20,7 +20,12 @@ const invoke: InvokeFn = async (cmd, args) => {
   const path = String(args?.repoPath ?? "");
   switch (cmd) {
     case "cmd_resolve_repo":
-      return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+      return {
+        path,
+        name: path.split("/").pop(),
+        is_bare: false,
+        common_dir: `${path}/.git`,
+      } as never;
     case "cmd_watch_repo":
       return path as never;
     case "cmd_list_tags":
@@ -48,7 +53,12 @@ function makeStore() {
       loadGraph: async () => {},
       evict: (path) => void graphCached.delete(path),
     },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, graphCached };
@@ -57,7 +67,12 @@ function makeStore() {
 type Store = ReturnType<typeof makeStore>["store"];
 
 /** Opens `count` repositories and exercises each so every per-tab record fills. */
-async function openAndExercise(store: Store, prefix: string, count: number, group?: string): Promise<string[]> {
+async function openAndExercise(
+  store: Store,
+  prefix: string,
+  count: number,
+  group?: string,
+): Promise<string[]> {
   const paths: string[] = [];
   for (let i = 0; i < count; i += 1) {
     const path = `/retention/${prefix}${i}`;
@@ -65,7 +80,8 @@ async function openAndExercise(store: Store, prefix: string, count: number, grou
     expect(await store.openRepo(path)).toBe(true);
     if (group) store.setTabGroup(get(store).openTabs.find((tab) => tab.path === path)!.id, group);
     expect((await store.stageFile("a.txt")).ok).toBe(true); // arms the echo window, files a journal action
-    for (const tab of ["work", "code", "history", "insights", "work"] as const) store.setActiveTab(tab);
+    for (const tab of ["work", "code", "history", "insights", "work"] as const)
+      store.setActiveTab(tab);
     await store.refresh(path);
   }
   return paths;
@@ -78,10 +94,34 @@ describe("closing repositories leaves nothing behind", () => {
   afterEach(() => vi.useRealTimers());
 
   const routes: Array<[string, (store: Store) => Promise<void>]> = [
-    ["closeTab", async (store) => { for (const id of ids(store)) await store.closeTab(id); }],
-    ["closeOtherTabs + closeTab", async (store) => { const [keep] = ids(store); await store.closeOtherTabs(keep); await store.closeTab(keep); }],
-    ["closeTabsToTheRight + closeTab", async (store) => { const [keep] = ids(store); await store.closeTabsToTheRight(keep); await store.closeTab(keep); }],
-    ["closeGroup", async (store) => { await store.closeGroup("batch"); }],
+    [
+      "closeTab",
+      async (store) => {
+        for (const id of ids(store)) await store.closeTab(id);
+      },
+    ],
+    [
+      "closeOtherTabs + closeTab",
+      async (store) => {
+        const [keep] = ids(store);
+        await store.closeOtherTabs(keep);
+        await store.closeTab(keep);
+      },
+    ],
+    [
+      "closeTabsToTheRight + closeTab",
+      async (store) => {
+        const [keep] = ids(store);
+        await store.closeTabsToTheRight(keep);
+        await store.closeTab(keep);
+      },
+    ],
+    [
+      "closeGroup",
+      async (store) => {
+        await store.closeGroup("batch");
+      },
+    ],
   ];
 
   for (const [name, close] of routes) {
@@ -92,7 +132,9 @@ describe("closing repositories leaves nothing behind", () => {
       const timers = vi.getTimerCount();
 
       await openAndExercise(store, name.replace(/\W/g, ""), 10, "batch");
-      expect(store.retainedSessionRecords(), "the exercise must fill the records").toBeGreaterThan(records);
+      expect(store.retainedSessionRecords(), "the exercise must fill the records").toBeGreaterThan(
+        records,
+      );
       expect(harnessStore.cachedRepositories()).toBe(journals + 10);
       expect(graphCached.size).toBeGreaterThan(0);
 
@@ -109,11 +151,17 @@ describe("closing repositories leaves nothing behind", () => {
 
   it("holds steady across many open/close cycles", async () => {
     const { store } = makeStore();
-    const baseline = { records: store.retainedSessionRecords(), journals: harnessStore.cachedRepositories() };
+    const baseline = {
+      records: store.retainedSessionRecords(),
+      journals: harnessStore.cachedRepositories(),
+    };
     for (let cycle = 0; cycle < 5; cycle += 1) {
       await openAndExercise(store, `cycle${cycle}-`, 8);
       for (const id of ids(store)) await store.closeTab(id);
-      expect({ records: store.retainedSessionRecords(), journals: harnessStore.cachedRepositories() }).toEqual(baseline);
+      expect({
+        records: store.retainedSessionRecords(),
+        journals: harnessStore.cachedRepositories(),
+      }).toEqual(baseline);
     }
     await vi.runOnlyPendingTimersAsync();
     expect(vi.getTimerCount()).toBe(0);

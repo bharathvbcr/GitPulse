@@ -175,7 +175,11 @@ describe("planCommitReconcile", () => {
     expect(failed.loadDiffId).toBeNull();
     const seen = { repoId: "a", graphId: "a", repoInRows: true };
     const again = planCommitReconcile(
-      input({ ...seen, prev: seen, diff: { loaded: false, pending: false, error: "git exploded" } }),
+      input({
+        ...seen,
+        prev: seen,
+        diff: { loaded: false, pending: false, error: "git exploded" },
+      }),
     );
     expect(again).toEqual({ selectGraphId: null, loadDiffId: null });
   });

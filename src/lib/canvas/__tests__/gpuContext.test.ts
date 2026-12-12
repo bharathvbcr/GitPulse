@@ -32,10 +32,7 @@ describe("gpu canvas context", () => {
 
   it("falls back when desynchronized contexts are refused", () => {
     const ctx = mockContext();
-    const getContext = vi
-      .fn()
-      .mockReturnValueOnce(null)
-      .mockReturnValueOnce(ctx);
+    const getContext = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(ctx);
     const canvas = { getContext } as unknown as HTMLCanvasElement;
 
     expect(acquireGpu2dContext(canvas, true)).toBe(ctx);

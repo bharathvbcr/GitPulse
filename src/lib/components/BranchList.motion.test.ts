@@ -3,7 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),
+  "utf8",
+);
 const markup = source.slice(source.indexOf("</script>"));
 
 /** The class attribute of the first element whose class list starts with `prefix`. */
@@ -23,7 +26,9 @@ describe("BranchList hover motion", () => {
   it("animates what the gp-row primitive animates, and no paint-heavy property", () => {
     // The ring paints through box-shadow, which design-lint rule 9 keeps out
     // of transitions; it lands with the fill because the fill is fast-out.
-    const props = constant("ROW_MOTION").match(/^transition-\[([^\]]+)\]/)![1].split(",");
+    const props = constant("ROW_MOTION")
+      .match(/^transition-\[([^\]]+)\]/)![1]
+      .split(",");
     expect(props.sort()).toEqual(["background-color", "color"]);
   });
 
@@ -61,8 +66,11 @@ describe("BranchList hover motion", () => {
   it("gives every row state a hover step on both fill and ring", () => {
     // The checked-out, selected and keyboard rows painted no hover at all, so
     // the rows a reader hovers most never answered the pointer.
-    const body = source.slice(source.indexOf("function rowSurface("), source.indexOf("let gapChips"));
-    const tones = [...body.matchAll(/return "([^"]+)"/g)].map(m => m[1]);
+    const body = source.slice(
+      source.indexOf("function rowSurface("),
+      source.indexOf("let gapChips"),
+    );
+    const tones = [...body.matchAll(/return "([^"]+)"/g)].map((m) => m[1]);
     expect(tones).toHaveLength(4);
     for (const tone of tones) {
       expect(tone, tone).toMatch(/\bring-[a-z]/i);
@@ -70,12 +78,14 @@ describe("BranchList hover motion", () => {
     }
     // The keyboard row already rests on the hover fill, so its step is the
     // ring; every other state also steps its fill.
-    for (const tone of tones.filter(t => !t.startsWith("bg-surfaceHover"))) {
+    for (const tone of tones.filter((t) => !t.startsWith("bg-surfaceHover"))) {
       expect(tone, tone).toMatch(/\bhover:bg-/);
     }
     // Branch and tag rows both take their surface from the one owner.
     expect(markup).toContain("{rowSurface(branch.is_current, selected, isRowSelected)}");
-    expect(markup).toContain("{rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}");
+    expect(markup).toContain(
+      "{rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}",
+    );
   });
 
   it("leaves no row or reveal on the bare Tailwind transitions", () => {

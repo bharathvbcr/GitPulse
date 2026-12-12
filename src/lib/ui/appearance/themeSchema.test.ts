@@ -91,7 +91,9 @@ describe("validateTheme: accepted themes", () => {
       expect(validateTheme({ ...MINIMAL, colors: { ...MINIMAL.colors, contrast } }).ok).toBe(true);
     }
     for (const gain of [0, 1]) {
-      expect(validateTheme({ ...MINIMAL, field: { hues: ["#000", "#111", "#222", "#333"], gain } }).ok).toBe(true);
+      expect(
+        validateTheme({ ...MINIMAL, field: { hues: ["#000", "#111", "#222", "#333"], gain } }).ok,
+      ).toBe(true);
     }
     for (const radiusScale of [0.5, 1.25]) {
       expect(validateTheme({ ...MINIMAL, shape: { radiusScale } }).ok).toBe(true);
@@ -100,14 +102,23 @@ describe("validateTheme: accepted themes", () => {
 
   it("accepts unicode names and font families", () => {
     expect(validateTheme({ ...MINIMAL, name: "Nacht – Übung" }).ok).toBe(false); // en dash is not a name character
-    expect(validateTheme({ ...MINIMAL, name: "Nacht Übung", fonts: { ui: "Noto Sans JP", mono: "Fira-Code" } }).ok).toBe(true);
+    expect(
+      validateTheme({
+        ...MINIMAL,
+        name: "Nacht Übung",
+        fonts: { ui: "Noto Sans JP", mono: "Fira-Code" },
+      }).ok,
+    ).toBe(true);
   });
 });
 
 describe("validateTheme: required structure", () => {
-  it.each([null, undefined, 0, "theme", true, [], [MINIMAL]])("rejects a non-object root %j", (input) => {
-    expect(validateTheme(input).ok).toBe(false);
-  });
+  it.each([null, undefined, 0, "theme", true, [], [MINIMAL]])(
+    "rejects a non-object root %j",
+    (input) => {
+      expect(validateTheme(input).ok).toBe(false);
+    },
+  );
 
   it("rejects an empty object with every required key named", () => {
     expect(paths({})).toEqual(expect.arrayContaining(["schema", "name", "appearance", "colors"]));
@@ -130,20 +141,36 @@ describe("validateTheme: required structure", () => {
   });
 
   it("requires colors.base and colors.accent", () => {
-    expect(paths({ ...MINIMAL, colors: {} })).toEqual(expect.arrayContaining(["colors.base", "colors.accent"]));
+    expect(paths({ ...MINIMAL, colors: {} })).toEqual(
+      expect.arrayContaining(["colors.base", "colors.accent"]),
+    );
   });
 
   it("requires both halves of field, shape and fonts when the block is present", () => {
     expect(paths({ ...MINIMAL, field: { gain: 0.5 } })).toContain("field.hues");
-    expect(paths({ ...MINIMAL, field: { hues: ["#000", "#000", "#000", "#000"] } })).toContain("field.gain");
+    expect(paths({ ...MINIMAL, field: { hues: ["#000", "#000", "#000", "#000"] } })).toContain(
+      "field.gain",
+    );
     expect(paths({ ...MINIMAL, shape: {} })).toContain("shape.radiusScale");
     expect(paths({ ...MINIMAL, fonts: { ui: "Inter" } })).toContain("fonts.mono");
   });
 
   it("reports every error at once, with paths", () => {
-    const found = paths({ schema: "x", name: "", appearance: 3, colors: { base: "red", accent: 1, contrast: 9 } });
+    const found = paths({
+      schema: "x",
+      name: "",
+      appearance: 3,
+      colors: { base: "red", accent: 1, contrast: 9 },
+    });
     expect(found).toEqual(
-      expect.arrayContaining(["schema", "name", "appearance", "colors.base", "colors.accent", "colors.contrast"]),
+      expect.arrayContaining([
+        "schema",
+        "name",
+        "appearance",
+        "colors.base",
+        "colors.accent",
+        "colors.contrast",
+      ]),
     );
   });
 });
@@ -171,7 +198,9 @@ describe("validateTheme: colors", () => {
     "transparent",
     "currentColor",
   ])("rejects the color %j", (value) => {
-    expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, accent: value } })).toContain("colors.accent");
+    expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, accent: value } })).toContain(
+      "colors.accent",
+    );
   });
 
   it.each([null, 0, 1, {}, [], true, ["#fff"]])("rejects the non-string color %j", (value) => {
@@ -181,28 +210,41 @@ describe("validateTheme: colors", () => {
   it.each([Number.NaN, Number.POSITIVE_INFINITY, -0.001, 1.001, "0.5", null, {}, [0.5]])(
     "rejects contrast %j",
     (value) => {
-      expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, contrast: value } })).toContain("colors.contrast");
+      expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, contrast: value } })).toContain(
+        "colors.contrast",
+      );
     },
   );
 
   it("rejects an explicit undefined-less null for optional hex keys instead of skipping them", () => {
-    expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, text: null } })).toContain("colors.text");
+    expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, text: null } })).toContain(
+      "colors.text",
+    );
   });
 });
 
 describe("validateTheme: numbers", () => {
   it.each([Number.NaN, -1, 1.5, "0.5", Number.POSITIVE_INFINITY])("rejects gain %j", (gain) => {
-    expect(paths({ ...MINIMAL, field: { hues: ["#000", "#000", "#000", "#000"], gain } })).toContain("field.gain");
+    expect(
+      paths({ ...MINIMAL, field: { hues: ["#000", "#000", "#000", "#000"], gain } }),
+    ).toContain("field.gain");
   });
 
-  it.each([0.49, 1.26, 0, -1, Number.NaN, Number.NEGATIVE_INFINITY, "1", null])("rejects radiusScale %j", (radiusScale) => {
-    expect(paths({ ...MINIMAL, shape: { radiusScale } })).toContain("shape.radiusScale");
-  });
+  it.each([0.49, 1.26, 0, -1, Number.NaN, Number.NEGATIVE_INFINITY, "1", null])(
+    "rejects radiusScale %j",
+    (radiusScale) => {
+      expect(paths({ ...MINIMAL, shape: { radiusScale } })).toContain("shape.radiusScale");
+    },
+  );
 
   it("rejects field.hues of the wrong length or content, naming the index", () => {
     expect(paths({ ...MINIMAL, field: { hues: ["#000"], gain: 0 } })).toContain("field.hues");
-    expect(paths({ ...MINIMAL, field: { hues: ["#000", "#000", "#000", "#000", "#000"], gain: 0 } })).toContain("field.hues");
-    expect(paths({ ...MINIMAL, field: { hues: ["#000", "x", "#000", "#000"], gain: 0 } })).toContain("field.hues[1]");
+    expect(
+      paths({ ...MINIMAL, field: { hues: ["#000", "#000", "#000", "#000", "#000"], gain: 0 } }),
+    ).toContain("field.hues");
+    expect(
+      paths({ ...MINIMAL, field: { hues: ["#000", "x", "#000", "#000"], gain: 0 } }),
+    ).toContain("field.hues[1]");
     expect(paths({ ...MINIMAL, field: { hues: "#000", gain: 0 } })).toContain("field.hues");
   });
 });
@@ -276,7 +318,10 @@ describe("validateTheme: strings that could reach CSS", () => {
   });
 
   it("strips matched and stray quotes from a family name", () => {
-    const result = validateTheme({ ...MINIMAL, fonts: { ui: "'SF Pro Text'", mono: '"Fira Code"' } });
+    const result = validateTheme({
+      ...MINIMAL,
+      fonts: { ui: "'SF Pro Text'", mono: '"Fira Code"' },
+    });
     expect(result.ok && result.theme.fonts).toEqual({ ui: "SF Pro Text", mono: "Fira Code" });
   });
 
@@ -286,19 +331,38 @@ describe("validateTheme: strings that could reach CSS", () => {
 });
 
 describe("validateTheme: forbidden and unknown keys", () => {
-  it.each(["zIndex", "z-index", "z_index", "duration", "durations", "transition", "animation", "easing", "filter", "backdropFilter", "blur", "url", "fontUrl", "fontFace", "css", "style", "import"])(
-    "rejects a top-level %s key as an error, not an ignore",
-    (key) => {
-      const result = validateTheme({ ...MINIMAL, [key]: "anything" });
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.errors.map((e) => e.path)).toContain(key);
-    },
-  );
+  it.each([
+    "zIndex",
+    "z-index",
+    "z_index",
+    "duration",
+    "durations",
+    "transition",
+    "animation",
+    "easing",
+    "filter",
+    "backdropFilter",
+    "blur",
+    "url",
+    "fontUrl",
+    "fontFace",
+    "css",
+    "style",
+    "import",
+  ])("rejects a top-level %s key as an error, not an ignore", (key) => {
+    const result = validateTheme({ ...MINIMAL, [key]: "anything" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.map((e) => e.path)).toContain(key);
+  });
 
   it("rejects forbidden keys inside nested blocks", () => {
     expect(paths({ ...MINIMAL, shape: { radiusScale: 1, blur: 4 } })).toContain("shape.blur");
-    expect(paths({ ...MINIMAL, fonts: { ui: "A", mono: "B", url: "https://x" } })).toContain("fonts.url");
-    expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, filter: "blur(4px)" } })).toContain("colors.filter");
+    expect(paths({ ...MINIMAL, fonts: { ui: "A", mono: "B", url: "https://x" } })).toContain(
+      "fonts.url",
+    );
+    expect(paths({ ...MINIMAL, colors: { ...MINIMAL.colors, filter: "blur(4px)" } })).toContain(
+      "colors.filter",
+    );
   });
 
   it("reports and ignores unknown keys, at every level", () => {
@@ -330,7 +394,13 @@ describe("validateTheme: forbidden and unknown keys", () => {
     for (let i = 0; i <= MAX_KEYS_PER_OBJECT; i += 1) input[`k${i}`] = i;
     const errors = failures(input);
     expect(errors.join("\n")).toContain("limit");
-    const nested = { ...clone(MINIMAL), colors: { ...MINIMAL.colors, ...Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`c${i}`, 1])) } };
+    const nested = {
+      ...clone(MINIMAL),
+      colors: {
+        ...MINIMAL.colors,
+        ...Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`c${i}`, 1])),
+      },
+    };
     expect(failures(nested).join("\n")).toContain("colors");
   });
 
@@ -348,27 +418,40 @@ describe("validateTheme: prototype pollution and exotic objects", () => {
     const result = validateTheme(input);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.ignoredKeys).toEqual(expect.arrayContaining(["__proto__", "constructor", "colors.__proto__"]));
+    expect(result.ignoredKeys).toEqual(
+      expect.arrayContaining(["__proto__", "constructor", "colors.__proto__"]),
+    );
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.getPrototypeOf(result.theme)).toBe(Object.prototype);
     expect(Object.hasOwn(result.theme, "polluted")).toBe(false);
   });
 
   it("does not read inherited values as if they were present", () => {
-    const inherited = Object.create({ schema: THEME_SCHEMA_ID, name: "x", appearance: "dark", colors: MINIMAL.colors });
+    const inherited = Object.create({
+      schema: THEME_SCHEMA_ID,
+      name: "x",
+      appearance: "dark",
+      colors: MINIMAL.colors,
+    });
     expect(validateTheme(inherited).ok).toBe(false);
   });
 
   it("does not read through a prototype-supplied color", () => {
     const colors = Object.create({ base: "#000000", accent: "#ffffff" });
-    expect(paths({ ...MINIMAL, colors })).toEqual(expect.arrayContaining(["colors.base", "colors.accent"]));
+    expect(paths({ ...MINIMAL, colors })).toEqual(
+      expect.arrayContaining(["colors.base", "colors.accent"]),
+    );
   });
 
   it.each([
     ["colors as a string", { ...MINIMAL, colors: "#000" }, "colors"],
     ["colors as an array", { ...MINIMAL, colors: [] }, "colors"],
     ["colors as null", { ...MINIMAL, colors: null }, "colors"],
-    ["base as an object", { ...MINIMAL, colors: { base: { value: "#000" }, accent: "#fff" } }, "colors.base"],
+    [
+      "base as an object",
+      { ...MINIMAL, colors: { base: { value: "#000" }, accent: "#fff" } },
+      "colors.base",
+    ],
     ["base as an array", { ...MINIMAL, colors: { base: ["#000"], accent: "#fff" } }, "colors.base"],
     ["name as an object", { ...MINIMAL, name: { toString: "x" } }, "name"],
     ["field as an array", { ...MINIMAL, field: [] }, "field"],
@@ -381,11 +464,24 @@ describe("validateTheme: prototype pollution and exotic objects", () => {
 
   it("never throws on hostile values", () => {
     const hostile: unknown[] = [
-      { ...MINIMAL, name: { toString() { throw new Error("boom"); } } },
+      {
+        ...MINIMAL,
+        name: {
+          toString() {
+            throw new Error("boom");
+          },
+        },
+      },
       { ...MINIMAL, colors: { base: Symbol("x"), accent: 1n } },
       Object.freeze(clone(MINIMAL)),
       new Map(),
-      new Proxy({}, { ownKeys: () => ["schema"], getOwnPropertyDescriptor: () => ({ configurable: true, enumerable: true, value: 1 }) }),
+      new Proxy(
+        {},
+        {
+          ownKeys: () => ["schema"],
+          getOwnPropertyDescriptor: () => ({ configurable: true, enumerable: true, value: 1 }),
+        },
+      ),
     ];
     for (const input of hostile) expect(() => validateTheme(input)).not.toThrow();
   });
@@ -414,7 +510,11 @@ describe("exportTheme", () => {
   });
 
   it("round-trips a minimal theme and normalizes shorthand hex on the way out", () => {
-    const exported = exportTheme({ name: "Mini", appearance: "light", colors: { base: "#fff", accent: "#00f" } });
+    const exported = exportTheme({
+      name: "Mini",
+      appearance: "light",
+      colors: { base: "#fff", accent: "#00f" },
+    });
     expect(exported.ok && exported.theme.colors).toEqual({ base: "#ffffff", accent: "#0000ff" });
   });
 

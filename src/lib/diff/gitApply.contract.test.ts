@@ -124,7 +124,7 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
     expect(hunkPatch.new_path).toBe("plain.txt");
     const hunkText = serializeSelectivePatch(hunkPatch, true);
     expect(hunkText).toBe(
-      "--- a/plain.txt\n+++ b/plain.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
+      "--- a/plain.txt\n+++ b/plain.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n",
     );
     gitApplyToIndex(dir, hunkText);
     expect(git(dir, "show", ":plain.txt")).toBe("alpha\nBETA\ngamma\n");
@@ -139,7 +139,7 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
     const lineText = serializeSelectivePatch(linePatch, true);
     // Unselected deletions ride along as context so git has a full preimage.
     expect(lineText).toBe(
-      "--- a/plain.txt\n+++ b/plain.txt\n@@ -1,3 +1,4 @@\n alpha\n beta\n+BETA\n gamma\n"
+      "--- a/plain.txt\n+++ b/plain.txt\n@@ -1,3 +1,4 @@\n alpha\n beta\n+BETA\n gamma\n",
     );
     gitApplyToIndex(dir, lineText);
     expect(git(dir, "show", ":plain.txt")).toBe("alpha\nbeta\nBETA\ngamma\n");
@@ -168,7 +168,7 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
         "\\ No newline at end of file",
         "+SECOND",
         "\\ No newline at end of file",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
     gitApplyToIndex(dir, text);
     const staged = git(dir, "show", ":eof.txt");
@@ -203,7 +203,7 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
     const patch = buildFilePatchForHunk(lines, "crlf.txt", indexOfHunkHeader(lines))!;
     const text = serializeSelectivePatch(patch, true);
     expect(text).toBe(
-      "--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n"
+      "--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n",
     );
     gitApplyToIndex(dir, text);
     expect(git(dir, "show", ":crlf.txt")).toBe("one\r\nTWO\r\nthree\r\n");
@@ -220,9 +220,7 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
     const patch = buildFilePatchForHunk(lines, "gone.txt", indexOfHunkHeader(lines))!;
     expect(patch.new_path).toBe("/dev/null");
     const text = serializeSelectivePatch(patch, true);
-    expect(text).toBe(
-      "--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-keep me\n-gone soon\n"
-    );
+    expect(text).toBe("--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-keep me\n-gone soon\n");
 
     gitApplyToIndex(dir, text);
     expect(git(dir, "ls-files").split("\n")).not.toContain("gone.txt");
@@ -243,9 +241,7 @@ describe.skipIf(!gitAvailable)("git apply --cached contract (real git)", () => {
 
     // The fresh-file hunk is the second one in the diff (after base.txt's
     // no-op section); find ITS header, not the first.
-    const freshHeader = lines.findIndex(
-      (l) => l.type === "hdr" && l.content.startsWith("@@ -0,0")
-    );
+    const freshHeader = lines.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@ -0,0"));
     expect(freshHeader).toBeGreaterThan(-1);
     const patch = buildFilePatchForHunk(lines, "fresh.txt", freshHeader)!;
     expect(patch.old_path).toBe("/dev/null");

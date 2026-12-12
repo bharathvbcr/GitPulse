@@ -49,7 +49,9 @@ describe("HistoryView", () => {
     expect(suspectsBranch).toBeGreaterThan(-1);
     expect(graphPane.indexOf("<LazyView load={loadSuspects}")).toBeGreaterThan(suspectsBranch);
     // The details pane sits under all three lists.
-    expect(graphPane.indexOf("<CommitDetails />")).toBeGreaterThan(graphPane.indexOf("<CommitTable />"));
+    expect(graphPane.indexOf("<CommitDetails />")).toBeGreaterThan(
+      graphPane.indexOf("<CommitTable />"),
+    );
     expect(historyList).toMatch(/value: "suspects", *\n? *label: "Suspects"/);
   });
 
@@ -59,15 +61,23 @@ describe("HistoryView", () => {
     // stops being the commit filter (it registers no filter there, and the
     // standing "Commits:" chip is withheld). The question lives in the list's
     // own header strip, so the bar does not show two search fields.
-    expect(history).toContain('const asksSuspects = $derived(section === "graph" && list === "suspects")');
-    const bar = history.slice(history.indexOf("<ViewContextBar"), history.indexOf("</ViewContextBar>"));
+    expect(history).toContain(
+      'const asksSuspects = $derived(section === "graph" && list === "suspects")',
+    );
+    const bar = history.slice(
+      history.indexOf("<ViewContextBar"),
+      history.indexOf("</ViewContextBar>"),
+    );
     expect(bar).toContain("<SettingSegment");
     expect(bar).not.toContain("SuspectsQueryBar");
     expect(bar).not.toContain("{#if asksSuspects}");
     expect(bar).not.toContain("<FilterBar");
     expect(history).not.toContain("SuspectsQueryBar from");
     expect(history).not.toContain("<SuspectsQueryBar");
-    const filter = history.slice(history.indexOf('registerPageSearch("history:graph"') - 200, history.indexOf('registerPageSearch("history:graph"'));
+    const filter = history.slice(
+      history.indexOf('registerPageSearch("history:graph"') - 200,
+      history.indexOf('registerPageSearch("history:graph"'),
+    );
     expect(filter).toContain("if (asksSuspects) return;");
     const standing = history.slice(history.indexOf('registerStandingFilter("history"'));
     expect(standing.slice(0, 200)).toContain("if (asksSuspects) return null;");
@@ -82,7 +92,7 @@ describe("HistoryView", () => {
     // `() => import(...)` would be a fresh function each render, and LazyView
     // keys its cache on the loader's identity.
     expect(history).toContain("loadReflog: ViewLoader");
-    expect(history).not.toContain('import ReflogViewer');
+    expect(history).not.toContain("import ReflogViewer");
   });
 
   it("hosts the suspects list on the same lazy contract", () => {
@@ -175,7 +185,9 @@ describe("ViewSectionTabs", () => {
     expect(sectionBar).toContain("data-tip-guide={guideKey}");
     expect(sectionBar).not.toContain('title="{section.label}');
     for (const view of ["work", "code", "history", "insights"] as const) {
-      const body = render(ViewSectionTabs, { props: { view, attention: { conflictedCount: 0, verdictStatus: null } } }).body;
+      const body = render(ViewSectionTabs, {
+        props: { view, attention: { conflictedCount: 0, verdictStatus: null } },
+      }).body;
       for (const section of sectionsFor(view)) {
         const key = tipGuideKey(view, section.id);
         const guide = destinationGuide(key);

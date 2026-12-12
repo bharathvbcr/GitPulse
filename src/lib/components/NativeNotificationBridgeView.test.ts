@@ -43,7 +43,10 @@ const noticeFixture = {
 
 describe("NativeNotificationBridgeView", () => {
   it("compiles cleanly and wraps <Logo in aria-hidden in both receipt and error cards", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "NativeNotificationBridgeView.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "NativeNotificationBridgeView.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toMatch(/import Logo from "\.\/Logo\.svelte";/);
     expect(source.match(/aria-hidden="true"[^>]*><Logo\b/g)).toHaveLength(2);
@@ -64,7 +67,9 @@ describe("NativeNotificationBridgeView", () => {
     expect(body).toContain("Close notification");
     expect(body).toContain("M23.8 9.0A10.5 10.5 0 1 0 26.5 16.0H21.0L16.2 11.6L11.4 18.8");
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
-    expect(body).toMatch(/<span class="receipt-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/);
+    expect(body).toMatch(
+      /<span class="receipt-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/,
+    );
   });
 
   it("falls back to Waylode activity heading when notice is missing or empty", () => {
@@ -89,6 +94,8 @@ describe("NativeNotificationBridgeView", () => {
     expect(body).toContain("Dismiss");
     expect(body).toContain("M23.8 9.0A10.5 10.5 0 1 0 26.5 16.0H21.0L16.2 11.6L11.4 18.8");
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
-    expect(body).toMatch(/<span class="receipt-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/);
+    expect(body).toMatch(
+      /<span class="receipt-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/,
+    );
   });
 });

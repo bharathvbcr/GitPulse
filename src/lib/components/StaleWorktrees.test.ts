@@ -13,7 +13,9 @@ describe("StaleWorktrees source contracts", () => {
   });
 
   it("finds stale worktrees through cmd_storage_stale_worktrees", () => {
-    expect(source).toContain('invoke<StaleWorktreeReport>("cmd_storage_stale_worktrees", { repoPath })');
+    expect(source).toContain(
+      'invoke<StaleWorktreeReport>("cmd_storage_stale_worktrees", { repoPath })',
+    );
     expect(source).toContain("Find stale worktrees");
   });
 

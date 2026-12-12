@@ -15,7 +15,9 @@ describe("MANVI ops helpers", () => {
   });
 
   it("suggests the next beta when only beta tags exist", () => {
-    expect(releaseTagSuggestion(["v1.3.0-beta.1", "v1.3.0-beta.2", "not-a-release"])).toBe("v1.3.0-beta.3");
+    expect(releaseTagSuggestion(["v1.3.0-beta.1", "v1.3.0-beta.2", "not-a-release"])).toBe(
+      "v1.3.0-beta.3",
+    );
     expect(releaseTagSuggestion(["v1.3.0-beta.1", "v1.4.0-beta.1"])).toBe("v1.4.0-beta.2");
   });
 

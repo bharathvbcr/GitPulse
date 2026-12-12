@@ -22,9 +22,7 @@ import {
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-function dependabotAlert(
-  overrides: Partial<DependabotAlertInfo> = {},
-): DependabotAlertInfo {
+function dependabotAlert(overrides: Partial<DependabotAlertInfo> = {}): DependabotAlertInfo {
   return {
     number: 1,
     package: "lodash",
@@ -59,9 +57,7 @@ function dependabotReport(
   };
 }
 
-function codeScanningAlert(
-  overrides: Partial<CodeScanningAlertInfo> = {},
-): CodeScanningAlertInfo {
+function codeScanningAlert(overrides: Partial<CodeScanningAlertInfo> = {}): CodeScanningAlertInfo {
   return {
     number: 1,
     rule_id: "js/sql-injection",
@@ -97,9 +93,7 @@ function codeScanningReport(
   };
 }
 
-function snapshot(
-  overrides: Partial<GithubAlertsSnapshot> = {},
-): GithubAlertsSnapshot {
+function snapshot(overrides: Partial<GithubAlertsSnapshot> = {}): GithubAlertsSnapshot {
   return {
     dependabot: dependabotReport({}, []),
     dependabotRequestFailed: false,
@@ -151,13 +145,10 @@ describe("isProductDisabledMessage", () => {
       new URL("../../../src-tauri/src/github/mod.rs", import.meta.url),
       "utf8",
     );
-    const rustPhrases = quotedStrings(
-      sourceFunctionBody(rust, "fn is_product_disabled_message"),
+    const rustPhrases = quotedStrings(sourceFunctionBody(rust, "fn is_product_disabled_message"));
+    expect(rustPhrases, "is_product_disabled_message must list product-off phrases").not.toEqual(
+      [],
     );
-    expect(
-      rustPhrases,
-      "is_product_disabled_message must list product-off phrases",
-    ).not.toEqual([]);
 
     const js = readFileSync(new URL("./githubAlerts.ts", import.meta.url), "utf8");
     const jsPhrases = quotedStrings(
@@ -167,9 +158,7 @@ describe("isProductDisabledMessage", () => {
 
     for (const phrase of rustPhrases) {
       expect(isProductDisabledMessage(phrase), phrase).toBe(true);
-      expect(isProductDisabledMessage(`  ${phrase.toUpperCase()} (HTTP 404)  `), phrase).toBe(
-        true,
-      );
+      expect(isProductDisabledMessage(`  ${phrase.toUpperCase()} (HTTP 404)  `), phrase).toBe(true);
     }
   });
 });
@@ -216,12 +205,8 @@ describe("describeSeriousGithubAlerts", () => {
   it("names critical and high counts, the slug, and both sources", () => {
     const text = describeSeriousGithubAlerts(
       snapshot({
-        dependabot: dependabotReport({}, [
-          dependabotAlert({ number: 1, severity: "critical" }),
-        ]),
-        codeScanning: codeScanningReport({}, [
-          codeScanningAlert({ number: 7, severity: "error" }),
-        ]),
+        dependabot: dependabotReport({}, [dependabotAlert({ number: 1, severity: "critical" })]),
+        codeScanning: codeScanningReport({}, [codeScanningAlert({ number: 7, severity: "error" })]),
       }),
     );
     expect(text).toBe(
@@ -232,9 +217,7 @@ describe("describeSeriousGithubAlerts", () => {
   it("says at least when either list was truncated", () => {
     const text = describeSeriousGithubAlerts(
       snapshot({
-        dependabot: dependabotReport({ truncated: true }, [
-          dependabotAlert({ severity: "HIGH" }),
-        ]),
+        dependabot: dependabotReport({ truncated: true }, [dependabotAlert({ severity: "HIGH" })]),
       }),
     );
     expect(text).toBe("At least 1 high GitHub alert on acme/repo.");
@@ -345,9 +328,7 @@ describe("loadGithubAlerts production cache", () => {
     await loadGithubAlerts("/cached");
     await loadGithubAlerts("/cached");
     expect(
-      vi
-        .mocked(invoke)
-        .mock.calls.filter(([command]) => command === GITHUB_DEPENDABOT_COMMAND),
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === GITHUB_DEPENDABOT_COMMAND),
     ).toHaveLength(1);
   });
 
@@ -440,8 +421,7 @@ describe("loadGithubAlerts production cache", () => {
 
   it("does not cache a result that is missing severity tiers", async () => {
     mockGithubInvoke({
-      dependabot: async () =>
-        dependabotReport({ truncated: true, partial_tiers: ["high"] }),
+      dependabot: async () => dependabotReport({ truncated: true, partial_tiers: ["high"] }),
     });
     await loadGithubAlerts("/partial");
     expect(githubAlertsCache.get("/partial")).toBeUndefined();
@@ -523,8 +503,16 @@ describe("maybeNotifyGithubAlerts", () => {
       codeScanning: codeScanningReport({ available: false, error: "HTTP 403" }),
     });
     const failuresReported = new Map<string, string>();
-    const a = deps({ repoPath: "/a", load: vi.fn().mockResolvedValue(forbidden), failuresReported });
-    const b = deps({ repoPath: "/b", load: vi.fn().mockResolvedValue(forbidden), failuresReported });
+    const a = deps({
+      repoPath: "/a",
+      load: vi.fn().mockResolvedValue(forbidden),
+      failuresReported,
+    });
+    const b = deps({
+      repoPath: "/b",
+      load: vi.fn().mockResolvedValue(forbidden),
+      failuresReported,
+    });
     await maybeNotifyGithubAlerts(a);
     await maybeNotifyGithubAlerts(b);
     await maybeNotifyGithubAlerts(a);
@@ -582,9 +570,7 @@ describe("maybeNotifyGithubAlerts", () => {
     const d = deps({
       load: vi.fn().mockResolvedValue(
         snapshot({
-          dependabot: dependabotReport({}, [
-            dependabotAlert({ severity: "medium" }),
-          ]),
+          dependabot: dependabotReport({}, [dependabotAlert({ severity: "medium" })]),
         }),
       ),
     });
@@ -597,10 +583,7 @@ describe("maybeNotifyGithubAlerts", () => {
     const d = deps({
       load: vi.fn().mockResolvedValue(
         snapshot({
-          dependabot: dependabotReport(
-            { available: false, error: "HTTP 403" },
-            [],
-          ),
+          dependabot: dependabotReport({ available: false, error: "HTTP 403" }, []),
           codeScanning: codeScanningReport({ available: false, error: "HTTP 403" }),
         }),
       ),
@@ -614,10 +597,9 @@ describe("maybeNotifyGithubAlerts", () => {
     const d = deps({
       load: vi.fn().mockResolvedValue(
         snapshot({
-          dependabot: dependabotReport(
-            { truncated: true, partial_tiers: ["critical", "high"] },
-            [dependabotAlert({ severity: "low" })],
-          ),
+          dependabot: dependabotReport({ truncated: true, partial_tiers: ["critical", "high"] }, [
+            dependabotAlert({ severity: "low" }),
+          ]),
         }),
       ),
     });
@@ -774,7 +756,8 @@ describe("maybeNotifyGithubAlerts", () => {
           ),
           codeScanning: codeScanningReport({
             available: false,
-            error: "Advanced Security must be enabled for this repository to use code scanning. (HTTP 403)",
+            error:
+              "Advanced Security must be enabled for this repository to use code scanning. (HTTP 403)",
             unavailable_reason: "product_disabled",
           }),
         }),
@@ -834,12 +817,15 @@ describe("maybeNotifyGithubAlerts", () => {
     const d = deps({
       load: vi.fn().mockResolvedValue(
         snapshot({
-          dependabot: dependabotReport({
-            available: false,
-            is_github_remote: false,
-            error: null,
-            slug: "",
-          }, []),
+          dependabot: dependabotReport(
+            {
+              available: false,
+              is_github_remote: false,
+              error: null,
+              slug: "",
+            },
+            [],
+          ),
           codeScanning: codeScanningReport({
             available: false,
             is_github_remote: false,
@@ -863,8 +849,6 @@ describe("seriousGithubFingerprint", () => {
     const capped = snapshot({
       dependabot: dependabotReport({ truncated: true }, [dependabotAlert()]),
     });
-    expect(seriousGithubFingerprint(open)).not.toBe(
-      seriousGithubFingerprint(capped),
-    );
+    expect(seriousGithubFingerprint(open)).not.toBe(seriousGithubFingerprint(capped));
   });
 });

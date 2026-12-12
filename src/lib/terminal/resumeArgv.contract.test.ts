@@ -7,7 +7,11 @@ import { stripMarkupComments } from "../dom/markupText";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, "..", "..", "..");
 
-function walkFiles(dir: string, exts: readonly string[], skipDir?: (full: string) => boolean): string[] {
+function walkFiles(
+  dir: string,
+  exts: readonly string[],
+  skipDir?: (full: string) => boolean,
+): string[] {
   const results: string[] = [];
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
@@ -104,22 +108,26 @@ describe("S2-07 single resume-argv owner contract", () => {
       }
     }
 
-    expect(arrayViolations, "frontend must never construct resume/session CLI argv arrays").toEqual([]);
-    expect(literalViolations, "frontend must send typed `resume: { session_id, fork }` instead of CLI flags").toEqual(
+    expect(arrayViolations, "frontend must never construct resume/session CLI argv arrays").toEqual(
       [],
     );
+    expect(
+      literalViolations,
+      "frontend must send typed `resume: { session_id, fork }` instead of CLI flags",
+    ).toEqual([]);
 
-    const terminalSession = readFileSync(join(srcRoot, "lib/components/TerminalSession.svelte"), "utf8");
+    const terminalSession = readFileSync(
+      join(srcRoot, "lib/components/TerminalSession.svelte"),
+      "utf8",
+    );
     expect(terminalSession).toContain("resume: spawnResume");
     expect(terminalSession).toContain("reopenRowId");
   });
 
   it("keeps Rust --resume / --conversation / --session-id / --fork-session argv building exclusively inside src-tauri/src/workbench/terminal_command.rs", () => {
     const rustSrcRoot = join(REPO_ROOT, "src-tauri", "src");
-    const rustProdFiles = walkFiles(
-      rustSrcRoot,
-      [".rs"],
-      (dir) => dir.endsWith(`${sep}tests`),
+    const rustProdFiles = walkFiles(rustSrcRoot, [".rs"], (dir) =>
+      dir.endsWith(`${sep}tests`),
     ).filter((f) => !f.endsWith("_tests.rs"));
 
     const resumeFlagLiteral = /"--(?:resume|conversation|session-id|fork-session)"/g;

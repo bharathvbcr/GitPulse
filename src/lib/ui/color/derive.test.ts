@@ -143,7 +143,9 @@ describe("derive: the contrast input", () => {
 describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appearance) => {
   it("keeps every text, accent and status color at 4.5:1 on all three surfaces", () => {
     const { tokens } = derive(appearance);
-    const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key as TokenKey]));
+    const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) =>
+      triplet(tokens[key as TokenKey]),
+    );
     for (const key of [
       "--c-text",
       "--c-text-muted",
@@ -156,15 +158,27 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
       "--c-unknown",
     ] as const) {
       for (const surface of surfaces) {
-        expect(contrastRatio(triplet(tokens[key]), surface), `${key} on ${surface}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(
+          contrastRatio(triplet(tokens[key]), surface),
+          `${key} on ${surface}`,
+        ).toBeGreaterThanOrEqual(TEXT_MIN);
       }
     }
   });
 
   it("also clears the 3:1 non-text bar for the same roles", () => {
     const { tokens } = derive(appearance);
-    for (const key of ["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"] as const) {
-      expect(contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+    for (const key of [
+      "--c-accent",
+      "--c-ok",
+      "--c-warn",
+      "--c-danger",
+      "--c-info",
+      "--c-unknown",
+    ] as const) {
+      expect(
+        contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"])),
+      ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
     }
   });
 
@@ -180,8 +194,10 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
   it("emits every declared token as an R G B triplet of 0..255", () => {
     const { tokens } = derive(appearance);
     expect(Object.keys(tokens).sort()).toEqual([...TOKEN_KEYS].sort());
-    for (const key of TOKEN_KEYS) expect(tokens[key]).toMatch(/^(?:\d{1,3}) (?:\d{1,3}) (?:\d{1,3})$/);
-    for (const key of TOKEN_KEYS) for (const channel of triplet(tokens[key])) expect(channel).toBeLessThanOrEqual(255);
+    for (const key of TOKEN_KEYS)
+      expect(tokens[key]).toMatch(/^(?:\d{1,3}) (?:\d{1,3}) (?:\d{1,3})$/);
+    for (const key of TOKEN_KEYS)
+      for (const channel of triplet(tokens[key])) expect(channel).toBeLessThanOrEqual(255);
   });
 
   it("gives status colors their spec hues (within gamut-clamp and guard drift) and unknown none", () => {
@@ -196,13 +212,18 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
 
   it("separates the four status colors from each other", () => {
     const { tokens } = derive(appearance);
-    const seen = new Set(["--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map((key) => tokens[key as TokenKey]));
+    const seen = new Set(
+      ["--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map(
+        (key) => tokens[key as TokenKey],
+      ),
+    );
     expect(seen.size).toBe(5);
   });
 
   it("orders faint between muted and the surface", () => {
     const { tokens } = derive(appearance);
-    const ratio = (key: TokenKey): number => contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]));
+    const ratio = (key: TokenKey): number =>
+      contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]));
     expect(ratio("--c-text")).toBeGreaterThan(ratio("--c-text-muted"));
     expect(ratio("--c-text-muted")).toBeGreaterThanOrEqual(ratio("--c-text-faint"));
   });
@@ -219,7 +240,12 @@ describe("derive: accent and overrides", () => {
     const result = derive("light", { accent: "#ffe08a" });
     const entry = result.report.find((e) => e.key === "--c-accent");
     expect(entry?.adjusted).toBe(true);
-    expect(contrastRatio(triplet(result.tokens["--c-accent"]), triplet(result.tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(
+      contrastRatio(
+        triplet(result.tokens["--c-accent"]),
+        triplet(result.tokens["--c-surface-hover"]),
+      ),
+    ).toBeGreaterThanOrEqual(TEXT_MIN);
   });
 
   it("names the key and ratio when the guard refuses", () => {
@@ -235,7 +261,9 @@ describe("derive: accent and overrides", () => {
 
   it("honours a status override and still guards it", () => {
     const result = derive("dark", { ok: "#1a3d24" });
-    expect(contrastRatio(triplet(result.tokens["--c-ok"]), triplet(result.tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(
+      contrastRatio(triplet(result.tokens["--c-ok"]), triplet(result.tokens["--c-surface-hover"])),
+    ).toBeGreaterThanOrEqual(TEXT_MIN);
     expect(result.report.find((e) => e.key === "--c-ok")?.adjusted).toBe(true);
   });
 
@@ -280,13 +308,16 @@ describe("derive: adversarial inputs", () => {
   it("reports every bad input at once", () => {
     const result = bad({ base: "x", accent: "y", contrast: 7 });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.failures.map((f) => f.key).sort()).toEqual(["accent", "base", "contrast"]);
+    if (!result.ok)
+      expect(result.failures.map((f) => f.key).sort()).toEqual(["accent", "base", "contrast"]);
   });
 
   it("handles extreme but valid bases without throwing", () => {
     for (const base of ["#000", "#fff", "#000000", "#ffffff", "#ff00ff", "#00ff00"]) {
       for (const appearance of ["dark", "light"] as const) {
-        expect(() => deriveTokens({ base, accent: "#3355ff", contrast: 0.5 }, appearance)).not.toThrow();
+        expect(() =>
+          deriveTokens({ base, accent: "#3355ff", contrast: 0.5 }, appearance),
+        ).not.toThrow();
       }
     }
   });

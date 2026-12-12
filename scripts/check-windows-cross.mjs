@@ -167,7 +167,9 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
     const arg = argv[i];
     if (arg === "--clippy" || arg === "--tests" || arg === "--check") {
       if (modeFlag !== null && modeFlag !== arg) {
-        throw new Error(`Conflicting mode flags: ${modeFlag} and ${arg} (use at most one of --check, --clippy, --tests)`);
+        throw new Error(
+          `Conflicting mode flags: ${modeFlag} and ${arg} (use at most one of --check, --clippy, --tests)`,
+        );
       }
       modeFlag = arg;
       opts.mode = arg === "--clippy" ? "clippy" : arg === "--tests" ? "tests" : "check";
@@ -200,21 +202,38 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
 export function usage() {
   return formatUsage({
     name: "check-windows-cross",
-    summary: "Cross-check GitPulse's Rust targets (including tests and examples) against Windows MSVC via cargo-xwin.",
+    summary:
+      "Cross-check GitPulse's Rust targets (including tests and examples) against Windows MSVC via cargo-xwin.",
     flags: [
-      { flag: "--arch <x64|arm64>", description: "Windows MSVC target architecture (default: x64)" },
+      {
+        flag: "--arch <x64|arm64>",
+        description: "Windows MSVC target architecture (default: x64)",
+      },
       { flag: "--check", description: "Run `cargo xwin check --all-targets` (default)" },
       { flag: "--clippy", description: "Run `cargo xwin clippy --all-targets -- -D warnings`" },
-      { flag: "--tests", description: "Compile Rust test binaries for Windows (`cargo xwin test --no-run`)" },
-      { flag: "--target-dir <dir>", description: "Scratch Cargo target dir (default: .gitpulse/scratch/target-win-cross)" },
+      {
+        flag: "--tests",
+        description: "Compile Rust test binaries for Windows (`cargo xwin test --no-run`)",
+      },
+      {
+        flag: "--target-dir <dir>",
+        description: "Scratch Cargo target dir (default: .gitpulse/scratch/target-win-cross)",
+      },
       { flag: "--xwin-cache-dir <dir>", description: "Cached Windows SDK / CRT directory" },
       { flag: "--help, -h", description: "Show this message" },
     ],
     environment: [
-      { flag: "XWIN_CACHE_DIR", description: "Default directory for cached Microsoft CRT / Windows SDK files" },
-      { flag: "RC_<target> / RC", description: "Override Windows resource compiler used by tauri-winres (default: llvm-rc)" },
+      {
+        flag: "XWIN_CACHE_DIR",
+        description: "Default directory for cached Microsoft CRT / Windows SDK files",
+      },
+      {
+        flag: "RC_<target> / RC",
+        description: "Override Windows resource compiler used by tauri-winres (default: llvm-rc)",
+      },
     ],
-    exits: "0 Windows cross-check passed · 1 compile/clippy failed · 2 missing cargo-xwin/LLVM/target or bad args",
+    exits:
+      "0 Windows cross-check passed · 1 compile/clippy failed · 2 missing cargo-xwin/LLVM/target or bad args",
   });
 }
 
@@ -302,7 +321,11 @@ export function checkPrerequisites(opts, probe = defaultProbe, env = process.env
   const target = WINDOWS_TARGETS[opts.arch];
   const targets = probe("rustup", ["target", "list", "--installed"]);
   if (targets.error || targets.status !== 0) {
-    reasons.push("`rustup` could not be queried; install rustup and add the target with `rustup target add " + target + "`");
+    reasons.push(
+      "`rustup` could not be queried; install rustup and add the target with `rustup target add " +
+        target +
+        "`",
+    );
   } else {
     const installed = targets.stdout.split(/\r?\n/).map((line) => line.trim());
     if (!installed.includes(target)) {
@@ -373,18 +396,26 @@ export function main(argv = process.argv.slice(2)) {
     return 0;
   }
   if (!existsSync(path.join(REPO_ROOT, "dist", "index.html"))) {
-    console.error("FAIL: dist/index.html is missing (src-tauri embeds ../dist). Run `bun run build` first.");
+    console.error(
+      "FAIL: dist/index.html is missing (src-tauri embeds ../dist). Run `bun run build` first.",
+    );
     return 2;
   }
   if (!existsSync(path.join(REPO_ROOT, "src-tauri", "tests.manifest"))) {
-    console.error("FAIL: src-tauri/tests.manifest is missing (src-tauri/build.rs embeds it for Windows MSVC targets).");
+    console.error(
+      "FAIL: src-tauri/tests.manifest is missing (src-tauri/build.rs embeds it for Windows MSVC targets).",
+    );
     return 2;
   }
   const { env: crossEnv, addedBins } = resolveCrossEnv(process.env);
   if (addedBins.length > 0) {
     console.log(`Auto-discovered Homebrew LLVM tools at ${addedBins.join(", ")}`);
   }
-  const pre = checkPrerequisites(opts, (program, args) => defaultProbe(program, args, crossEnv), crossEnv);
+  const pre = checkPrerequisites(
+    opts,
+    (program, args) => defaultProbe(program, args, crossEnv),
+    crossEnv,
+  );
   if (!pre.ok) {
     console.error("FAIL: Windows cross-check prerequisites missing:");
     for (const reason of pre.reasons) console.error(`  - ${reason}`);
@@ -408,11 +439,15 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   if (result.signal) {
-    console.error(`FAIL: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) terminated by signal ${result.signal}`);
+    console.error(
+      `FAIL: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) terminated by signal ${result.signal}`,
+    );
     return 1;
   }
   if (result.status !== 0) {
-    console.error(`FAIL: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) exited ${result.status}`);
+    console.error(
+      `FAIL: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) exited ${result.status}`,
+    );
     return 1;
   }
   console.log(`OK: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) passed`);

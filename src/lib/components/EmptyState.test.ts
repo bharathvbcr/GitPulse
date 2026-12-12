@@ -34,7 +34,11 @@ describe("EmptyState", () => {
 
   const rendered = (action: Record<string, unknown>) =>
     render(EmptyState, {
-      props: { icon: FolderOpen, title: "No code map", action: { label: "Build index", onClick: () => {}, ...action } },
+      props: {
+        icon: FolderOpen,
+        title: "No code map",
+        action: { label: "Build index", onClick: () => {}, ...action },
+      },
     }).body;
 
   it("leaves an ordinary action enabled, untitled and not busy", () => {

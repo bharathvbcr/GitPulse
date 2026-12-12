@@ -131,7 +131,9 @@ describe("signingGuidance", () => {
   });
 
   it("notes when an app bundle sits outside /Applications or is unbundled", () => {
-    expect(signingGuidance(baseBundle({ in_applications: false })).locationNote).toContain("outside /Applications");
+    expect(signingGuidance(baseBundle({ in_applications: false })).locationNote).toContain(
+      "outside /Applications",
+    );
     expect(signingGuidance(baseBundle({ is_bundled: false })).locationNote).toContain("unbundled");
   });
 });

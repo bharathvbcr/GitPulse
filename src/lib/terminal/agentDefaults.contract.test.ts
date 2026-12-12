@@ -47,7 +47,9 @@ const arms = (() => {
 describe("permission modes", () => {
   it("are exactly the modes the Rust table declares", () => {
     const declared = (() => {
-      const match = rust.match(/pub\(crate\) const PERMISSION_MODES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]*)\]/);
+      const match = rust.match(
+        /pub\(crate\) const PERMISSION_MODES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]*)\]/,
+      );
       expect(match, "PERMISSION_MODES declaration not found in terminal_command.rs").not.toBeNull();
       return [...(match?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((entry) => entry[1]);
     })();

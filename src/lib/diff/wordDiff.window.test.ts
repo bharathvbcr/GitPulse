@@ -142,9 +142,7 @@ describe("annotateAround adversarial inputs", () => {
     const lines = parseUnifiedDiff("@@ -1,2 +1,2 @@\n-\n-foo\n+bar\n+\n");
     annotateAround(lines, 1);
     annotateAround(lines, 2);
-    expect(lines.filter((l) => l.type !== "hdr").every((l) => l.segments !== undefined)).toBe(
-      true
-    );
+    expect(lines.filter((l) => l.type !== "hdr").every((l) => l.segments !== undefined)).toBe(true);
     expect(lines[1].segments?.map((s) => s.text).join("")).toBe("");
   });
 
@@ -189,7 +187,13 @@ describe("annotateAround adversarial inputs", () => {
     for (let i = 1; i < lines.length; i += 1) annotateAround(lines, i);
     const adds = lines.filter((l) => l.type === "add");
     expect(adds.map((l) => l.segments !== undefined)).toEqual([
-      true, true, true, false, false, false, false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
     ]);
     const more = parseUnifiedDiff(replacementDiff(3, 4, 0, 4));
     for (let i = 1; i < more.length; i += 1) annotateAround(more, i);
@@ -205,7 +209,7 @@ describe("annotateAround adversarial inputs", () => {
     const lines = parseUnifiedDiff(out.join("\n") + "\n");
     annotateAround(lines, 150);
     expect(withSegments(lines) / 2).toBeLessThanOrEqual(
-      Math.ceil(WORD_DIFF_CELL_BUDGET / (501 * 501)) + 1
+      Math.ceil(WORD_DIFF_CELL_BUDGET / (501 * 501)) + 1,
     );
     expect(lines[150].segments).toBeDefined();
   });

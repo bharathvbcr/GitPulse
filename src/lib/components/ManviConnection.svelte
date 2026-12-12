@@ -12,7 +12,11 @@
   import { repoStore } from "../stores/repoStore";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import { manviSectionId } from "../ui/manviFocus";
-  import { harnessPermissionMode, harnessPermissionSummary, harnessPostureLabel } from "../harness/availability";
+  import {
+    harnessPermissionMode,
+    harnessPermissionSummary,
+    harnessPostureLabel,
+  } from "../harness/availability";
   import { NOTICE_TONE, scopedRunnerPresentation } from "../harness/policyPresentation";
   import {
     RefreshCw,

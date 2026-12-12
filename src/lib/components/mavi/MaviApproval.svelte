@@ -49,9 +49,13 @@
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
   let subject = $derived(describeTool(tool, root));
-  let command = $derived(tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null);
+  let command = $derived(
+    tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null,
+  );
   let why = $derived(
-    tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
+    tool.name === "Bash" && typeof tool.input.description === "string"
+      ? tool.input.description
+      : null,
   );
 
   async function answer(decision: "allow" | "deny") {

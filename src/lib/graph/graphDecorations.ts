@@ -60,12 +60,12 @@ export function buildRefsByCommit(
           ? "tag"
           : ref.kind === "remote"
             ? "remote-branch"
-            // A ref outside branches, remotes and tags — only ever present
-            // under the "all refs" scope. It gets its own chip rather than
-            // falling through to "local-branch": drawing an agent-harness
-            // checkpoint as a branch is the mislabelling this whole path
-            // exists to prevent.
-            : ref.kind === "other"
+            : // A ref outside branches, remotes and tags — only ever present
+              // under the "all refs" scope. It gets its own chip rather than
+              // falling through to "local-branch": drawing an agent-harness
+              // checkpoint as a branch is the mislabelling this whole path
+              // exists to prevent.
+              ref.kind === "other"
               ? "other"
               : ref.is_head
                 ? "current-branch"

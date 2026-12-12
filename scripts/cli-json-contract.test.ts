@@ -91,7 +91,9 @@ describe("CLI --json contract", { timeout: 30_000 }, () => {
     console.error = () => {};
     let text = "";
     const log = console.log;
-    console.log = (...args: unknown[]) => void (text += args.join(" "));
+    console.log = (...args: unknown[]) => {
+      text += args.join(" ");
+    };
     try {
       const code = checkCoverageFloor.main(["--frontend", "/nonexistent/lcov.info", "--json"]);
       expect(code).toBe(2);

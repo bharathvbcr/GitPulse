@@ -10,9 +10,13 @@ vi.mock("../platform", async (importOriginal) => ({
   isTauri: () => true,
 }));
 
-const { loadAgentDefaults, resetAgentDefaultsForTests } = await import("../stores/agentDefaultsStore");
+const { loadAgentDefaults, resetAgentDefaultsForTests } = await import(
+  "../stores/agentDefaultsStore"
+);
 const { resetHostPlatformForTests } = await import("../stores/platformStore");
-const { keepsTerminalsRunning, withKeepTerminalsRunning } = await import("../terminal/agentDefaults");
+const { keepsTerminalsRunning, withKeepTerminalsRunning } = await import(
+  "../terminal/agentDefaults"
+);
 const { default: KeepTerminalsSetting } = await import("./KeepTerminalsSetting.svelte");
 
 const source = readFileSync(new URL("./KeepTerminalsSetting.svelte", import.meta.url), "utf8");
@@ -25,7 +29,10 @@ beforeEach(() => {
 
 describe("KeepTerminalsSetting", () => {
   it("compiles cleanly without Svelte warnings and wires through agentDefaults helpers", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "KeepTerminalsSetting.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "KeepTerminalsSetting.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toContain("keepsTerminalsRunning(view.defaults)");
     expect(source).toContain("withKeepTerminalsRunning(view.defaults, next)");
@@ -48,7 +55,8 @@ describe("KeepTerminalsSetting", () => {
           managed: {
             requested: true,
             hosted: true,
-            detail: "Managed agent runs are kept running when Waylode quits, and the next launch picks them up.",
+            detail:
+              "Managed agent runs are kept running when Waylode quits, and the next launch picks them up.",
           },
         },
       },
@@ -110,7 +118,9 @@ describe("KeepTerminalsSetting", () => {
       },
     }).body;
     expect(withTrouble).toContain('data-testid="keep-terminals-trouble"');
-    expect(withTrouble).toContain("Another version's terminal host holds 2 sessions (build 1.98.0).");
+    expect(withTrouble).toContain(
+      "Another version's terminal host holds 2 sessions (build 1.98.0).",
+    );
 
     const withError = render(KeepTerminalsSetting, {
       props: {
@@ -137,7 +147,9 @@ describe("KeepTerminalsSetting", () => {
         initialBackend: { backend: "in-process", trouble: [] },
       },
     });
-    expect(body).toContain("On Windows, terminal sessions run inside Waylode and end when Waylode quits.");
+    expect(body).toContain(
+      "On Windows, terminal sessions run inside Waylode and end when Waylode quits.",
+    );
     expect(body).toContain("held in-process (end when Waylode quits)");
     expect(body).not.toContain("Terminal sessions run in a separate host process");
     expect(body).not.toContain("gitpulse-ptyd");

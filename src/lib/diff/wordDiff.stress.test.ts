@@ -36,12 +36,10 @@ function hasLoneSurrogate(text: string): boolean {
  */
 function expectLossless(oldLine: string, newLine: string): IntraLineDiff {
   const diff = computeWordDiff(oldLine, newLine);
-  expect(
-    diff.original_segments.every((s) => s.kind === "Equal" || s.kind === "Removed")
-  ).toBe(true);
-  expect(diff.modified_segments.every((s) => s.kind === "Equal" || s.kind === "Added")).toBe(
-    true
+  expect(diff.original_segments.every((s) => s.kind === "Equal" || s.kind === "Removed")).toBe(
+    true,
   );
+  expect(diff.modified_segments.every((s) => s.kind === "Equal" || s.kind === "Added")).toBe(true);
   expect(diff.original_segments.map((s) => s.text).join("")).toBe(oldLine);
   expect(diff.modified_segments.map((s) => s.text).join("")).toBe(newLine);
   return diff;
@@ -84,7 +82,7 @@ describe("computeWordDiff stress: degenerate inputs", () => {
     expectLossless("same words\r\n", "same words\n");
     const diff = computeWordDiff("same words\r\n", "same words\n");
     expect(diff.original_segments.some((s) => s.kind === "Removed" && s.text.includes("\r"))).toBe(
-      true
+      true,
     );
   });
 });
@@ -163,9 +161,8 @@ describe("computeWordDiff stress: guard boundaries", () => {
     // caps at MAX_TOKENS and pushes each line's remainder as a single tail
     // token. The two tails differ, so exactly one Removed/Added pair appears
     // at the end while everything before reconstructs byte-for-byte.
-    const words = Array.from(
-      { length: MAX_TOKENS / 2 + 1 },
-      (_, i) => String.fromCharCode(97 + (i % 26))
+    const words = Array.from({ length: MAX_TOKENS / 2 + 1 }, (_, i) =>
+      String.fromCharCode(97 + (i % 26)),
     );
     const oldLine = words.join(" ");
     const newLine = `${words.join(" ")} tail`;
@@ -223,35 +220,39 @@ describe("computeWordDiff stress: segment sequences", () => {
 });
 
 describe("parseUnifiedDiff + annotateRange stress: 200-line document", () => {
-  it("annotates every changed pair in one pass well under 2s", () => {
-    const lines: string[] = [];
-    for (let i = 0; i < 200; i += 1) {
-      const body = `line ${i}: ${"lorem ipsum dolor sit amet consectetur".slice(0, 20 + (i % 9))} value=${i}`;
-      if (i % 7 === 0) {
-        lines.push(`-${body}`, `+${body} EDITED`);
-      } else {
-        lines.push(` ${body}`);
+  it(
+    "annotates every changed pair in one pass well under 2s",
+    () => {
+      const lines: string[] = [];
+      for (let i = 0; i < 200; i += 1) {
+        const body = `line ${i}: ${"lorem ipsum dolor sit amet consectetur".slice(0, 20 + (i % 9))} value=${i}`;
+        if (i % 7 === 0) {
+          lines.push(`-${body}`, `+${body} EDITED`);
+        } else {
+          lines.push(` ${body}`);
+        }
       }
-    }
-    const raw = `@@ -1,200 +1,200 @@\n${lines.join("\n")}`;
-    const parsed = parseUnifiedDiff(raw);
+      const raw = `@@ -1,200 +1,200 @@\n${lines.join("\n")}`;
+      const parsed = parseUnifiedDiff(raw);
 
-    const startedAt = performance.now();
-    const annotated = annotateRange(parsed, 0, parsed.length);
-    const elapsedMs = performance.now() - startedAt;
+      const startedAt = performance.now();
+      const annotated = annotateRange(parsed, 0, parsed.length);
+      const elapsedMs = performance.now() - startedAt;
 
-    expectWithinBudget(elapsedMs, 400, "wordDiff stress");
-    const dels = annotated.filter((l) => l.type === "del");
-    const adds = annotated.filter((l) => l.type === "add");
-    expect(dels).toHaveLength(29);
-    expect(adds).toHaveLength(29);
-    for (const del of dels) {
-      expect(del.segments?.length).toBeGreaterThan(0);
-    }
-    for (const add of adds) {
-      expect(add.segments?.length).toBeGreaterThan(0);
-    }
-  }, STRESS_TIMEOUT_MS);
+      expectWithinBudget(elapsedMs, 400, "wordDiff stress");
+      const dels = annotated.filter((l) => l.type === "del");
+      const adds = annotated.filter((l) => l.type === "add");
+      expect(dels).toHaveLength(29);
+      expect(adds).toHaveLength(29);
+      for (const del of dels) {
+        expect(del.segments?.length).toBeGreaterThan(0);
+      }
+      for (const add of adds) {
+        expect(add.segments?.length).toBeGreaterThan(0);
+      }
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -382,31 +383,42 @@ describe("parseUnifiedDiff stress: CR handling", () => {
 });
 
 describe("parseUnifiedDiff stress: performance bounds", () => {
-  it("parses a 1MB single-line addition in under 2000ms", () => {
-    const huge = "+" + "x".repeat(1_000_000);
-    console.time("parseUnifiedDiff:1MB-line");
-    const startedAt = performance.now();
-    const rows = parseUnifiedDiff(huge);
-    const elapsedMs = performance.now() - startedAt;
-    console.timeEnd("parseUnifiedDiff:1MB-line");
-    expect(rows).toHaveLength(1);
-    expect(rows[0].type).toBe("add");
-    expectWithinBudget(elapsedMs, 400, "wordDiff stress");
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "parses a 1MB single-line addition in under 2000ms",
+    () => {
+      const huge = "+" + "x".repeat(1_000_000);
+      console.time("parseUnifiedDiff:1MB-line");
+      const startedAt = performance.now();
+      const rows = parseUnifiedDiff(huge);
+      const elapsedMs = performance.now() - startedAt;
+      console.timeEnd("parseUnifiedDiff:1MB-line");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].type).toBe("add");
+      expectWithinBudget(elapsedMs, 400, "wordDiff stress");
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
-  it("parses a 50k-line payload in under 3000ms", () => {
-    const lines: string[] = ["@@ -1,25000 +1,25000 @@"];
-    for (let i = 0; i < 25_000; i += 1) {
-      lines.push(`-${"lorem ipsum dolor ".repeat(4)}${i}`, `+${"lorem ipsum dolor ".repeat(4)}EDITED`);
-    }
-    const raw = lines.join("\n");
-    const startedAt = performance.now();
-    const rows = parseUnifiedDiff(raw);
-    const elapsedMs = performance.now() - startedAt;
-    expect(rows).toHaveLength(50_001);
-    expect(rows.filter((r) => r.type === "add")).toHaveLength(25_000);
-    expectWithinBudget(elapsedMs, 600, "wordDiff pathological");
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "parses a 50k-line payload in under 3000ms",
+    () => {
+      const lines: string[] = ["@@ -1,25000 +1,25000 @@"];
+      for (let i = 0; i < 25_000; i += 1) {
+        lines.push(
+          `-${"lorem ipsum dolor ".repeat(4)}${i}`,
+          `+${"lorem ipsum dolor ".repeat(4)}EDITED`,
+        );
+      }
+      const raw = lines.join("\n");
+      const startedAt = performance.now();
+      const rows = parseUnifiedDiff(raw);
+      const elapsedMs = performance.now() - startedAt;
+      expect(rows).toHaveLength(50_001);
+      expect(rows.filter((r) => r.type === "add")).toHaveLength(25_000);
+      expectWithinBudget(elapsedMs, 600, "wordDiff pathological");
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 describe("parseUnifiedDiff stress: --- / +++ inside hunk bodies", () => {
@@ -416,7 +428,7 @@ describe("parseUnifiedDiff stress: --- / +++ inside hunk bodies", () => {
     // header classification is gated on being outside any hunk body, so the
     // deletion stays a del row and annotateRange can pair it.
     const rows = parseUnifiedDiff(
-      ["@@ -1,3 +1,2 @@", " title", "---", " body", "+kept"].join("\n")
+      ["@@ -1,3 +1,2 @@", " title", "---", " body", "+kept"].join("\n"),
     );
     expect(rows.map((r) => r.type)).toEqual(["hdr", "ctx", "del", "ctx", "add"]);
   });
@@ -426,7 +438,7 @@ describe("parseUnifiedDiff stress: --- / +++ inside hunk bodies", () => {
     // C++ pre/post-increment sample) renders the patch line "+++ ...",
     // which stays an add row inside the hunk body.
     const rows = parseUnifiedDiff(
-      ["@@ -1,2 +1,3 @@", " title", "+++ bold intro", " body"].join("\n")
+      ["@@ -1,2 +1,3 @@", " title", "+++ bold intro", " body"].join("\n"),
     );
     expect(rows.map((r) => r.type)).toEqual(["hdr", "ctx", "add", "ctx"]);
   });
@@ -450,11 +462,9 @@ describe("parseUnifiedDiff stress: \\ No newline markers", () => {
         "\\ No newline at end of file",
         "+fn b() {}",
         "\\ No newline at end of file",
-      ].join("\n")
+      ].join("\n"),
     );
-    expect(rows.map((r) => r.type)).toEqual([
-      "hdr", "ctx", "del", "hdr", "add", "hdr",
-    ]);
+    expect(rows.map((r) => r.type)).toEqual(["hdr", "ctx", "del", "hdr", "add", "hdr"]);
     // The markers must not disturb the counters feeding neighboring rows.
     expect(rows[2].oldNo).toBe(2);
     expect(rows[4].newNo).toBe(2);
@@ -465,7 +475,13 @@ describe("parseUnifiedDiff stress: \\ No newline markers", () => {
 
   it("never lets a marker flag a row across an intervening row type", () => {
     const rows = parseUnifiedDiff(
-      ["@@ -1,3 +1,3 @@", "-gone", "index 111..222 100644", "+born", "\\ No newline at end of file"].join("\n")
+      [
+        "@@ -1,3 +1,3 @@",
+        "-gone",
+        "index 111..222 100644",
+        "+born",
+        "\\ No newline at end of file",
+      ].join("\n"),
     );
     expect(rows[1].type).toBe("del");
     expect(rows[1].noNewline).toBeUndefined();
@@ -517,7 +533,7 @@ describe("parseUnifiedDiff stress: commit meta interleaved mid-hunk", () => {
     // Deletions only advance oldNo and additions only newNo, so after "-a"
     // (oldNo 20→21) the following "+b" still carries the untouched newNo 20.
     const rows = parseUnifiedDiff(
-      ["@@ -20,3 +20,3 @@", "-a", "index 111..222 100644", "+b"].join("\n")
+      ["@@ -20,3 +20,3 @@", "-a", "index 111..222 100644", "+b"].join("\n"),
     );
     expect(rows.map((r) => r.type)).toEqual(["hdr", "del", "meta", "add"]);
     expect(rows[1].oldNo).toBe(20);
@@ -526,8 +542,14 @@ describe("parseUnifiedDiff stress: commit meta interleaved mid-hunk", () => {
 
   it("closes the hunk on 'diff --git' so prose after files stays meta", () => {
     const rows = parseUnifiedDiff(
-      ["diff --git a/x b/x", "@@ -1 +1 @@", "-a", "+b", "diff --git a/y b/y", "trailing prose"]
-        .join("\n")
+      [
+        "diff --git a/x b/x",
+        "@@ -1 +1 @@",
+        "-a",
+        "+b",
+        "diff --git a/y b/y",
+        "trailing prose",
+      ].join("\n"),
     );
     expect(rows.at(-1)!.type).toBe("meta");
   });
@@ -554,8 +576,20 @@ describe("classifyMetaLine on a multi-file payload", () => {
   it("classifies each file's header block and hunk body without leaking between files", () => {
     const types = parseUnifiedDiff(twoFilePayload).map((r) => r.type);
     expect(types).toEqual([
-      "meta", "meta", "hdr", "hdr", "hdr", "del", "add",
-      "meta", "meta", "hdr", "hdr", "hdr", "del", "add",
+      "meta",
+      "meta",
+      "hdr",
+      "hdr",
+      "hdr",
+      "del",
+      "add",
+      "meta",
+      "meta",
+      "hdr",
+      "hdr",
+      "hdr",
+      "del",
+      "add",
     ]);
   });
 

@@ -28,7 +28,10 @@ describe("platform", () => {
     const origNav = globalThis.navigator;
     try {
       Object.defineProperty(globalThis, "navigator", {
-        value: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+        value: {
+          platform: "MacIntel",
+          userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        },
         configurable: true,
       });
       expect(isMacOS()).toBe(true);
@@ -78,8 +81,9 @@ describe("host OS identity", () => {
       { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
       () => expect(hostOSFromUserAgent()).toBe("macos"),
     );
-    withNavigator({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }, () =>
-      expect(hostOSFromUserAgent()).toBe("windows"),
+    withNavigator(
+      { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+      () => expect(hostOSFromUserAgent()).toBe("windows"),
     );
     withNavigator({ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" }, () =>
       expect(hostOSFromUserAgent()).toBe("linux"),
@@ -129,7 +133,8 @@ describe("host OS identity", () => {
   });
 
   it("recognises exactly the four host names", () => {
-    for (const value of ["macos", "windows", "linux", "unknown"]) expect(isHostOS(value)).toBe(true);
+    for (const value of ["macos", "windows", "linux", "unknown"])
+      expect(isHostOS(value)).toBe(true);
     for (const value of ["darwin", "win32", "MacOS", "", null, undefined, 7])
       expect(isHostOS(value)).toBe(false);
   });

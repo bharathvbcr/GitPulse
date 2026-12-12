@@ -83,7 +83,20 @@ function status(extra: Partial<FileStatus> = {}): FileStatus {
   };
 }
 
-const pr: PullRequestInfo = { number: 7, title: "add caching", head_ref: "feat-cache", base_ref: "main", state: "OPEN", url: "https://example.test/pr/7", is_draft: false, ci_status: "success", created_at: "", updated_at: "", review_decision: "", first_review_at: "" };
+const pr: PullRequestInfo = {
+  number: 7,
+  title: "add caching",
+  head_ref: "feat-cache",
+  base_ref: "main",
+  state: "OPEN",
+  url: "https://example.test/pr/7",
+  is_draft: false,
+  ci_status: "success",
+  created_at: "",
+  updated_at: "",
+  review_decision: "",
+  first_review_at: "",
+};
 
 const BLOCKED = row("blocked", {
   operation: {
@@ -97,7 +110,13 @@ const AGENT = row("agent", {
   worktrees: [{ worktree: worktree("/repo/.claude/worktrees/x-1"), taskId: "", operation: null }],
 });
 const DIRTY = row("dirty", {
-  worktrees: [{ worktree: worktree("/repo/wt", { dirty_files: 4, branch: "feat" }), taskId: "", operation: null }],
+  worktrees: [
+    {
+      worktree: worktree("/repo/wt", { dirty_files: 4, branch: "feat" }),
+      taskId: "",
+      operation: null,
+    },
+  ],
 });
 const WITH_PR = row("pr", { pullRequests: [pr] });
 const ROWS = [BLOCKED, AGENT, DIRTY, WITH_PR];
@@ -115,7 +134,9 @@ describe("rowInFacet", () => {
     // dirty_files null means nobody looked. Folding that into "dirty" would
     // put a worktree nobody scanned into the list of ones known to be dirty.
     const unscanned = row("unscanned", {
-      worktrees: [{ worktree: worktree("/repo/u", { dirty_files: null }), taskId: "", operation: null }],
+      worktrees: [
+        { worktree: worktree("/repo/u", { dirty_files: null }), taskId: "", operation: null },
+      ],
     });
     expect(rowInFacet(unscanned, "dirty")).toBe(false);
   });
@@ -245,9 +266,21 @@ describe("hereSummary", () => {
   });
 });
 
-
 it("keeps detached-checkout changes visible without inventing a branch", () => {
-  const here = hereSummary(null, [], [{ path: "a.ts", status_code: "M", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 }]);
+  const here = hereSummary(
+    null,
+    [],
+    [
+      {
+        path: "a.ts",
+        status_code: "M",
+        is_staged: true,
+        is_conflicted: false,
+        additions: 1,
+        deletions: 0,
+      },
+    ],
+  );
   expect(here?.staged).toBe(1);
   expect(here?.branch).toBeNull();
 });

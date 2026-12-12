@@ -6,7 +6,10 @@ const source = readFileSync(new URL("./TaskContextMenu.svelte", import.meta.url)
 
 describe("TaskContextMenu", () => {
   it("compiles", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "TaskContextMenu.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "TaskContextMenu.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 

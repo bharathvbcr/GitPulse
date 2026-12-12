@@ -27,14 +27,7 @@ describe("canRerunRun", () => {
 
 describe("canCancelRun", () => {
   it("allows every in-flight state and refuses finished ones", () => {
-    for (const status of [
-      "in_progress",
-      "queued",
-      "pending",
-      "waiting",
-      "requested",
-      "QUEUED",
-    ]) {
+    for (const status of ["in_progress", "queued", "pending", "waiting", "requested", "QUEUED"]) {
       expect(canCancelRun({ status }), status).toBe(true);
     }
     for (const status of ["completed", "cancelled", "failure", ""]) {
@@ -70,9 +63,7 @@ describe("isWorkflowDispatchable", () => {
 
 describe("ciLocalVerdict", () => {
   it("fails loudly first, then reports skips, then plain passes", () => {
-    expect(ciLocalVerdict({ passed: 2, failed: 1, skipped: 3 })).toBe(
-      "full suite failed (1 step)",
-    );
+    expect(ciLocalVerdict({ passed: 2, failed: 1, skipped: 3 })).toBe("full suite failed (1 step)");
     expect(ciLocalVerdict({ passed: 1, failed: 2, skipped: 0 })).toBe(
       "full suite failed (2 steps)",
     );
@@ -132,9 +123,7 @@ describe("previewSlice", () => {
       WORKFLOW_PREVIEW_COUNT,
     );
     expect(previewSlice(list(50), true, WORKFLOW_PREVIEW_COUNT)).toHaveLength(50);
-    expect(previewSlice(list(20), false, RUN_PREVIEW_COUNT)).toHaveLength(
-      RUN_PREVIEW_COUNT,
-    );
+    expect(previewSlice(list(20), false, RUN_PREVIEW_COUNT)).toHaveLength(RUN_PREVIEW_COUNT);
   });
 
   it("keeps the first rows, so expanding only ever appends", () => {

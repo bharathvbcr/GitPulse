@@ -60,9 +60,7 @@ export default function SessionDetailScreen() {
             })
           }
         >
-          <Text style={styles.ptyBtnText}>
-            Open Opt-In PTY Drawer (Read-Only Default)
-          </Text>
+          <Text style={styles.ptyBtnText}>Open Opt-In PTY Drawer (Read-Only Default)</Text>
         </Pressable>
       </View>
 

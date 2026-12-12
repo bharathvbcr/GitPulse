@@ -163,12 +163,9 @@ export async function getGitHubIssueSync(
   return expectObject<IssueSyncLink>(response.item, "github_sync.get");
 }
 
-export async function listGitHubIssueSync(filter: {
-  limit?: number;
-  cursor?: string | null;
-  only_pending?: boolean;
-  task_id?: string;
-} = {}): Promise<IssueSyncPage> {
+export async function listGitHubIssueSync(
+  filter: { limit?: number; cursor?: string | null; only_pending?: boolean; task_id?: string } = {},
+): Promise<IssueSyncPage> {
   const payload: Record<string, unknown> = {};
   if (filter.limit !== undefined) payload.limit = filter.limit;
   if (filter.cursor !== undefined && filter.cursor !== null) payload.cursor = filter.cursor;
@@ -176,7 +173,10 @@ export async function listGitHubIssueSync(filter: {
   if (filter.task_id !== undefined) payload.task_id = filter.task_id;
   const response = await hostRequest("github_sync.list", payload);
   if (!Array.isArray(response.items)) {
-    throw new WorkbenchError("protocol_error", "The GitHub sync list reply omitted the items array.");
+    throw new WorkbenchError(
+      "protocol_error",
+      "The GitHub sync list reply omitted the items array.",
+    );
   }
   return {
     items: response.items as IssueSyncLink[],
@@ -312,13 +312,15 @@ export async function getOutboxEntry(id: string): Promise<OutboxEntry> {
   return expectObject<OutboxEntry>(response.item, "outbox.get");
 }
 
-export async function listOutboxEntries(filter: {
-  limit?: number;
-  cursor?: string | null;
-  state?: OutboxState;
-  task_id?: string;
-  due_only?: boolean;
-} = {}): Promise<OutboxPage> {
+export async function listOutboxEntries(
+  filter: {
+    limit?: number;
+    cursor?: string | null;
+    state?: OutboxState;
+    task_id?: string;
+    due_only?: boolean;
+  } = {},
+): Promise<OutboxPage> {
   const payload: Record<string, unknown> = {};
   if (filter.limit !== undefined) payload.limit = filter.limit;
   if (filter.cursor !== undefined && filter.cursor !== null) payload.cursor = filter.cursor;

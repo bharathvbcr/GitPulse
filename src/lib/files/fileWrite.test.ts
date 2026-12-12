@@ -11,8 +11,17 @@ import type { FileWriteError } from "./types";
 
 const valid: FileWriteError[] = [
   { code: "already_exists", message: "'a.txt' already exists", path: "a.txt" },
-  { code: "changed_on_disk", message: "changed", path: "a.txt", expected: "3:aa", actual: "absent" },
-  { code: "refused", message: "Git metadata cannot be read or written as a repository file: .git/config" },
+  {
+    code: "changed_on_disk",
+    message: "changed",
+    path: "a.txt",
+    expected: "3:aa",
+    actual: "absent",
+  },
+  {
+    code: "refused",
+    message: "Git metadata cannot be read or written as a repository file: .git/config",
+  },
 ];
 
 describe("readFileWriteError", () => {
@@ -38,7 +47,8 @@ describe("readFileWriteError", () => {
       { code: "refused", message: "   " },
       { code: "exploded", message: "m" },
       { message: "no code" },
-    ]) expect(readFileWriteError(bad), JSON.stringify(bad)).toBeNull();
+    ])
+      expect(readFileWriteError(bad), JSON.stringify(bad)).toBeNull();
   });
 });
 
@@ -68,7 +78,12 @@ describe("newPathProblem", () => {
 
 describe("withAncestors", () => {
   it("adds every folder above each path", () => {
-    expect([...withAncestors(["a/b/c.ts", "d.ts"])].sort()).toEqual(["a", "a/b", "a/b/c.ts", "d.ts"]);
+    expect([...withAncestors(["a/b/c.ts", "d.ts"])].sort()).toEqual([
+      "a",
+      "a/b",
+      "a/b/c.ts",
+      "d.ts",
+    ]);
   });
 });
 

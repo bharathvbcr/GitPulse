@@ -51,7 +51,8 @@ describe("minimumSplitHeight", () => {
     const uneven = splitPane(null, "p1", "p2", "col", "after", 0.25);
     const total = minimumSplitHeight(uneven, "p1");
     const boxes = computeSplitLayout(uneven, "p1").panes;
-    for (const id of ["p1", "p2"]) expect(boxes[id].height * total).toBeGreaterThanOrEqual(min - 1e-9);
+    for (const id of ["p1", "p2"])
+      expect(boxes[id].height * total).toBeGreaterThanOrEqual(min - 1e-9);
     expect(total).toBeCloseTo(min / 0.25);
   });
 
@@ -191,8 +192,15 @@ describe("splitTree", () => {
     });
     expect(raw).not.toBeNull();
     const parsed = mod.parsePersistedSplitWorkspace(raw);
-    expect(parsed?.leaves["old-shell"]).toMatchObject({ launcher: "shell", backendSessionId: "ptyd-42" });
-    expect(parsed?.leaves["old-file"]).toMatchObject({ launcher: "file", filePath: "src/App.svelte", revealLine: 19 });
+    expect(parsed?.leaves["old-shell"]).toMatchObject({
+      launcher: "shell",
+      backendSessionId: "ptyd-42",
+    });
+    expect(parsed?.leaves["old-file"]).toMatchObject({
+      launcher: "file",
+      filePath: "src/App.svelte",
+      revealLine: 19,
+    });
 
     // Round-trips sanitized title metadata (name, launchName, userNamed, title) and ignores bogus types.
     const titledRaw = mod.serializeSplitWorkspace(root, {
@@ -287,10 +295,7 @@ describe("splitTree", () => {
   });
 
   it("summarizes zoomed hidden split sibling attention by priority (blocked > error > done > unread)", async () => {
-    const {
-      splitPane,
-      summarizeHiddenSplitSiblings,
-    } = await import("./splitTree");
+    const { splitPane, summarizeHiddenSplitSiblings } = await import("./splitTree");
     let tree = splitPane(null, "p1", "p2", "row");
     tree = splitPane(tree, "p2", "p3", "col");
     tree = splitPane(tree, "p3", "p4", "row");
@@ -309,12 +314,10 @@ describe("splitTree", () => {
     });
 
     // Done beats unread
-    const doneBeatsUnread = summarizeHiddenSplitSiblings(
-      tree,
-      "p1",
-      new Set(["p2"]),
-      { p4: { state: "done" }, p2: null },
-    );
+    const doneBeatsUnread = summarizeHiddenSplitSiblings(tree, "p1", new Set(["p2"]), {
+      p4: { state: "done" },
+      p2: null,
+    });
     expect(doneBeatsUnread).toMatchObject({
       doneCount: 1,
       unreadCount: 1,
@@ -324,12 +327,10 @@ describe("splitTree", () => {
     });
 
     // Error beats done
-    const errorBeatsDone = summarizeHiddenSplitSiblings(
-      tree,
-      "p1",
-      new Set(),
-      { p3: { state: "error" }, p4: { state: "done" } },
-    );
+    const errorBeatsDone = summarizeHiddenSplitSiblings(tree, "p1", new Set(), {
+      p3: { state: "error" },
+      p4: { state: "done" },
+    });
     expect(errorBeatsDone).toMatchObject({
       errorCount: 1,
       urgentPaneId: "p3",
@@ -338,16 +339,11 @@ describe("splitTree", () => {
     });
 
     // Blocked beats error, done, and unread
-    const blockedWins = summarizeHiddenSplitSiblings(
-      tree,
-      "p1",
-      new Set(["p2"]),
-      {
-        p2: { state: "error" },
-        p3: { state: "blocked", detail: "Approve command?" },
-        p4: { state: "blocked" },
-      },
-    );
+    const blockedWins = summarizeHiddenSplitSiblings(tree, "p1", new Set(["p2"]), {
+      p2: { state: "error" },
+      p3: { state: "blocked", detail: "Approve command?" },
+      p4: { state: "blocked" },
+    });
     expect(blockedWins).toMatchObject({
       blockedCount: 2,
       errorCount: 1,
@@ -445,11 +441,7 @@ describe("splitTree", () => {
   });
 
   it("cycles visible split panes non-destructively and parses cycle, slot-jump, and unsplit chords across layouts", async () => {
-    const {
-      cycleVisibleSplitPane,
-      splitPane,
-      terminalSplitChord,
-    } = await import("./splitTree");
+    const { cycleVisibleSplitPane, splitPane, terminalSplitChord } = await import("./splitTree");
     const tree = splitPane(splitPane(null, "p1", "p2", "row"), "p2", "p3", "col");
     expect(cycleVisibleSplitPane(tree, "p1", 1)).toBe("p2");
     expect(cycleVisibleSplitPane(tree, "p3", 1)).toBe("p1");
@@ -458,13 +450,27 @@ describe("splitTree", () => {
     // macOS Option-modified characters often produce curly quotes or symbols in event.key, so event.code fallback is essential
     expect(
       terminalSplitChord(
-        { key: "‘", code: "BracketRight", ctrlKey: false, metaKey: true, altKey: true, shiftKey: false },
+        {
+          key: "‘",
+          code: "BracketRight",
+          ctrlKey: false,
+          metaKey: true,
+          altKey: true,
+          shiftKey: false,
+        },
         "macos",
       ),
     ).toBe("focus-next-pane");
     expect(
       terminalSplitChord(
-        { key: "“", code: "BracketLeft", ctrlKey: false, metaKey: true, altKey: true, shiftKey: false },
+        {
+          key: "“",
+          code: "BracketLeft",
+          ctrlKey: false,
+          metaKey: true,
+          altKey: true,
+          shiftKey: false,
+        },
         "macos",
       ),
     ).toBe("focus-prev-pane");
@@ -482,7 +488,14 @@ describe("splitTree", () => {
     ).toBe("unsplit");
     expect(
       terminalSplitChord(
-        { key: "]", code: "BracketRight", ctrlKey: true, metaKey: false, altKey: true, shiftKey: false },
+        {
+          key: "]",
+          code: "BracketRight",
+          ctrlKey: true,
+          metaKey: false,
+          altKey: true,
+          shiftKey: false,
+        },
         "windows",
       ),
     ).toBe("focus-next-pane");
@@ -499,13 +512,20 @@ describe("splitTree", () => {
     const tree1 = mod.splitPane(null, "t1", "t2", "row", "after", 0.5)!;
     const tree2 = mod.splitPane(null, "t3", "t4", "col", "after", 0.4)!;
     let groups = mod.upsertSplitGroup([], tree1, { groupId: "pair-1", activePaneId: "t2" });
-    groups = mod.upsertSplitGroup(groups, tree2, { groupId: "pair-2", name: "Build Pair", activePaneId: "t3" });
+    groups = mod.upsertSplitGroup(groups, tree2, {
+      groupId: "pair-2",
+      name: "Build Pair",
+      activePaneId: "t3",
+    });
     expect(groups).toHaveLength(2);
     expect([...mod.allGroupedPaneIds(groups)]).toEqual(["t1", "t2", "t3", "t4"]);
 
     // Prevent cross-group duplicate leaves: moving t2 into pair-2 via split/replace dissolves pair-1 cleanly (< 2 leaves).
     const movedTree2 = mod.splitPane(groups[1].tree, "t3", "t2", "row", "after", 0.5)!;
-    const afterMove = mod.upsertSplitGroup(groups, movedTree2, { groupId: "pair-2", activePaneId: "t2" });
+    const afterMove = mod.upsertSplitGroup(groups, movedTree2, {
+      groupId: "pair-2",
+      activePaneId: "t2",
+    });
     expect(afterMove).toHaveLength(1);
     expect(afterMove[0].id).toBe("pair-2");
     expect(mod.leafPaneIds(afterMove[0].tree)).toEqual(["t3", "t2", "t4"]);
@@ -518,11 +538,11 @@ describe("splitTree", () => {
     expect(mod.coLocateTabsForGroups(coLocated, groups)).toBe(coLocated);
 
     const segments = mod.buildTabStripSegments(coLocated, groups);
-    expect(segments.map((s) => (s.kind === "group" ? `${s.group.id}:${s.tabs.map((t) => t.id).join("+")}` : s.tab.id))).toEqual([
-      "pair-2:t3+t4",
-      "solo",
-      "pair-1:t1+t2",
-    ]);
+    expect(
+      segments.map((s) =>
+        s.kind === "group" ? `${s.group.id}:${s.tabs.map((t) => t.id).join("+")}` : s.tab.id,
+      ),
+    ).toEqual(["pair-2:t3+t4", "solo", "pair-1:t1+t2"]);
 
     // Moving a tab inside a group swaps within the group; moving across outer boundary swaps whole segment.
     const orderedPairs = mod.orderGroupsByTabOrder(groups, coLocated);
@@ -534,17 +554,37 @@ describe("splitTree", () => {
     expect(jumpSoloPastGroup.tabs.map((t) => t.id)).toEqual(["solo", "t3", "t4", "t1", "t2"]);
 
     // Cycling pairs remembers each pair's activePaneId and wraps cleanly.
-    expect(mod.cycleSplitGroup(orderedPairs, null, 1)).toMatchObject({ group: { id: "pair-2" }, targetPaneId: "t3" });
-    expect(mod.cycleSplitGroup(orderedPairs, "pair-2", 1)).toMatchObject({ group: { id: "pair-1" }, targetPaneId: "t2" });
-    expect(mod.cycleSplitGroup(orderedPairs, "pair-1", 1)).toMatchObject({ group: { id: "pair-2" }, targetPaneId: "t3" });
-    expect(mod.cycleSplitGroup(orderedPairs, "pair-2", -1)).toMatchObject({ group: { id: "pair-1" }, targetPaneId: "t2" });
+    expect(mod.cycleSplitGroup(orderedPairs, null, 1)).toMatchObject({
+      group: { id: "pair-2" },
+      targetPaneId: "t3",
+    });
+    expect(mod.cycleSplitGroup(orderedPairs, "pair-2", 1)).toMatchObject({
+      group: { id: "pair-1" },
+      targetPaneId: "t2",
+    });
+    expect(mod.cycleSplitGroup(orderedPairs, "pair-1", 1)).toMatchObject({
+      group: { id: "pair-2" },
+      targetPaneId: "t3",
+    });
+    expect(mod.cycleSplitGroup(orderedPairs, "pair-2", -1)).toMatchObject({
+      group: { id: "pair-1" },
+      targetPaneId: "t2",
+    });
 
     // Group rename + display labels + attention summary when backgrounded.
     const renamed = mod.renameSplitGroup(orderedPairs, "pair-2", "Review\u0007 Pair");
     expect(mod.splitGroupDisplayLabel(renamed[0], 0, 2)).toBe("Review Pair");
     expect(mod.splitGroupDisplayLabel(renamed[1], 1, 2)).toBe("Pair 2");
-    expect(mod.summarizeSplitGroupAttention(renamed[1], true, new Set(["t1"]), { t2: { state: "blocked" } }).badgeLabel).toBeNull();
-    expect(mod.summarizeSplitGroupAttention(renamed[1], false, new Set(["t1"]), { t2: { state: "blocked" } })).toMatchObject({
+    expect(
+      mod.summarizeSplitGroupAttention(renamed[1], true, new Set(["t1"]), {
+        t2: { state: "blocked" },
+      }).badgeLabel,
+    ).toBeNull();
+    expect(
+      mod.summarizeSplitGroupAttention(renamed[1], false, new Set(["t1"]), {
+        t2: { state: "blocked" },
+      }),
+    ).toMatchObject({
       urgentPaneId: "t2",
       badgeLabel: "Needs input",
       tone: "warn",
@@ -583,19 +623,40 @@ describe("splitTree", () => {
     // Pair-switching chords across macOS and Windows/Linux without breaking Ctrl+Shift+Alt+D.
     expect(
       mod.terminalSplitChord(
-        { key: "’", code: "BracketRight", ctrlKey: false, metaKey: true, altKey: true, shiftKey: true },
+        {
+          key: "’",
+          code: "BracketRight",
+          ctrlKey: false,
+          metaKey: true,
+          altKey: true,
+          shiftKey: true,
+        },
         "macos",
       ),
     ).toBe("focus-next-group");
     expect(
       mod.terminalSplitChord(
-        { key: "“", code: "BracketLeft", ctrlKey: false, metaKey: true, altKey: true, shiftKey: true },
+        {
+          key: "“",
+          code: "BracketLeft",
+          ctrlKey: false,
+          metaKey: true,
+          altKey: true,
+          shiftKey: true,
+        },
         "macos",
       ),
     ).toBe("focus-prev-group");
     expect(
       mod.terminalSplitChord(
-        { key: "}", code: "BracketRight", ctrlKey: true, metaKey: false, altKey: true, shiftKey: true },
+        {
+          key: "}",
+          code: "BracketRight",
+          ctrlKey: true,
+          metaKey: false,
+          altKey: true,
+          shiftKey: true,
+        },
         "linux",
       ),
     ).toBe("focus-next-group");
@@ -668,28 +729,51 @@ describe("splitTree", () => {
     expect(detachedToBeforeB.tabs.map((t: { id: string }) => t.id)).toEqual(["d", "b", "c", "a"]);
 
     // 7. Detaching a grouped tab onto the open strip tail removes it from its split group and moves it to the end.
-    const detachedTail = mod.detachTabToStripEnd(detachedToBeforeB.tabs, detachedToBeforeB.groups, "c");
+    const detachedTail = mod.detachTabToStripEnd(
+      detachedToBeforeB.tabs,
+      detachedToBeforeB.groups,
+      "c",
+    );
     expect(detachedTail.groups).toHaveLength(0); // 2-leaf group dissolved cleanly when c detached
     expect(detachedTail.tabs.map((t: { id: string }) => t.id)).toEqual(["d", "b", "a", "c"]);
 
     // 8. Reordering entire SplitGroup pair capsules relative to other groups/tabs.
-    const gA = mod.upsertSplitGroup([], mod.splitPane(null, "t1", "t2", "row")!, { groupId: "ga" })[0];
-    const gB = mod.upsertSplitGroup([], mod.splitPane(null, "t3", "t4", "row")!, { groupId: "gb" })[0];
+    const gA = mod.upsertSplitGroup([], mod.splitPane(null, "t1", "t2", "row")!, {
+      groupId: "ga",
+    })[0];
+    const gB = mod.upsertSplitGroup([], mod.splitPane(null, "t3", "t4", "row")!, {
+      groupId: "gb",
+    })[0];
     const multiTabs = [{ id: "t1" }, { id: "t2" }, { id: "solo" }, { id: "t3" }, { id: "t4" }];
     const movedGroup = mod.reorderSplitGroupInStrip(multiTabs, [gA, gB], "gb", "ga", "before");
-    expect(movedGroup.tabs.map((t: { id: string }) => t.id)).toEqual(["t3", "t4", "t1", "t2", "solo"]);
+    expect(movedGroup.tabs.map((t: { id: string }) => t.id)).toEqual([
+      "t3",
+      "t4",
+      "t1",
+      "t2",
+      "solo",
+    ]);
     expect(movedGroup.groups.map((g: { id: string }) => g.id)).toEqual(["gb", "ga"]);
 
     // 9. Moving a SplitGroup capsule to the end of the strip (e.g. dropping Pair badge onto empty strip tail).
     const tailMoved = mod.moveSplitGroupToStripEnd(movedGroup.tabs, movedGroup.groups, "gb");
-    expect(tailMoved.tabs.map((t: { id: string }) => t.id)).toEqual(["t1", "t2", "solo", "t3", "t4"]);
+    expect(tailMoved.tabs.map((t: { id: string }) => t.id)).toEqual([
+      "t1",
+      "t2",
+      "solo",
+      "t3",
+      "t4",
+    ]);
     expect(tailMoved.groups.map((g: { id: string }) => g.id)).toEqual(["ga", "gb"]);
 
     // 10. Reordering within a 3-pane mixed row+col SplitGroup (Full-Stack layout) preserves col direction + custom ratios,
     //     and a drop that leaves leaf order unchanged is a pure no-op!
     const baseRow = mod.splitPane(null, "agent", "shell", "row", "after", 0.35)!;
     const fullStackTree = mod.splitPane(baseRow, "shell", "browser", "col", "after", 0.6)!;
-    const fsGroup = mod.upsertSplitGroup([], fullStackTree, { groupId: "fs", activePaneId: "agent" });
+    const fsGroup = mod.upsertSplitGroup([], fullStackTree, {
+      groupId: "fs",
+      activePaneId: "agent",
+    });
     const fsTabs = [{ id: "agent" }, { id: "shell" }, { id: "browser" }];
 
     // Dropping "shell" "after" "agent" keeps ["agent", "shell", "browser"] — must NOT mutate tree or reset ratios
@@ -873,7 +957,14 @@ describe("pair join targets", () => {
 
   it("leaves out a pair at the pane limit", async () => {
     const mod = await import("./splitTree");
-    let tree: ReturnType<typeof mod.splitPane> = mod.splitPane(null, "p0", "p1", "row", "after", 0.5);
+    let tree: ReturnType<typeof mod.splitPane> = mod.splitPane(
+      null,
+      "p0",
+      "p1",
+      "row",
+      "after",
+      0.5,
+    );
     for (let i = 2; i < mod.MAX_SPLIT_PANES; i += 1) {
       tree = mod.splitPane(tree, `p${i - 1}`, `p${i}`, "row", "after", 0.5);
     }
@@ -908,23 +999,33 @@ describe("split runs: equalize, resize and branch identity", () => {
     const root = run(3, "row", "right");
     const equalized = equalizeSplits(root);
     expect(equalized).not.toBe(root);
-    for (const width of Object.values(extent(equalized!, "row"))) expect(width).toBeCloseTo(1 / 3, 6);
+    for (const width of Object.values(extent(equalized!, "row")))
+      expect(width).toBeCloseTo(1 / 3, 6);
   });
 
-  it.each([2, 3, 4, 5, 6])("equalizes a run of %i panes either way, nested either side", (count) => {
-    for (const direction of ["row", "col"] as const) {
-      for (const nest of ["right", "left"] as const) {
-        const sizes = Object.values(extent(equalizeSplits(run(count, direction, nest))!, direction));
-        expect(sizes).toHaveLength(count);
-        for (const size of sizes) expect(size).toBeCloseTo(1 / count, 6);
+  it.each([2, 3, 4, 5, 6])(
+    "equalizes a run of %i panes either way, nested either side",
+    (count) => {
+      for (const direction of ["row", "col"] as const) {
+        for (const nest of ["right", "left"] as const) {
+          const sizes = Object.values(
+            extent(equalizeSplits(run(count, direction, nest))!, direction),
+          );
+          expect(sizes).toHaveLength(count);
+          for (const size of sizes) expect(size).toBeCloseTo(1 / count, 6);
+        }
       }
-    }
-  });
+    },
+  );
 
   it("keeps a mixed A | (B / C) at halves on both axes", () => {
     let root = splitPane(null, "a", "b", "row") as SplitNode;
     root = splitPane(root, "b", "c", "col") as SplitNode;
-    const skewed = resizeBranch(resizeBranch(root, branchIds(root)[0], 0.3)!, branchIds(root)[1], 0.7)!;
+    const skewed = resizeBranch(
+      resizeBranch(root, branchIds(root)[0], 0.3)!,
+      branchIds(root)[1],
+      0.7,
+    )!;
     const panes = computeSplitLayout(equalizeSplits(skewed), null).panes;
     expect(panes.a.width).toBeCloseTo(0.5, 6);
     expect(panes.b.width).toBeCloseTo(0.5, 6);
@@ -995,7 +1096,9 @@ describe("split runs: equalize, resize and branch identity", () => {
     const before = extent(root, "row");
     const dragged = resizeBranch(root, outer, 0.3)!;
     expect(dragged.kind === "branch" && dragged.ratio).toBeCloseTo(0.3, 9);
-    expect(dragged.kind === "branch" && dragged.b.kind === "branch" && dragged.b.ratio).toBe(SPLIT_RATIO_MAX);
+    expect(dragged.kind === "branch" && dragged.b.kind === "branch" && dragged.b.ratio).toBe(
+      SPLIT_RATIO_MAX,
+    );
     const after = extent(dragged, "row");
     expect(after.p3).toBeCloseTo(0.7 * (1 - SPLIT_RATIO_MAX), 6);
     expect(after.p3).toBeGreaterThan(before.p3);
@@ -1010,7 +1113,11 @@ describe("split runs: equalize, resize and branch identity", () => {
 
     // Two moves in a row both land, as successive pointermoves of one drag do.
     const first = resizeBranch(normalizeSplitGroups(written)[0].tree, ids[0], 0.4)!;
-    const second = resizeBranch(normalizeSplitGroups(upsertSplitGroup(written, first, { groupId: "g1" }))[0].tree, ids[0], 0.45)!;
+    const second = resizeBranch(
+      normalizeSplitGroups(upsertSplitGroup(written, first, { groupId: "g1" }))[0].tree,
+      ids[0],
+      0.45,
+    )!;
     expect(second.kind === "branch" && second.ratio).toBeCloseTo(0.45, 6);
   });
 
@@ -1021,7 +1128,14 @@ describe("split runs: equalize, resize and branch identity", () => {
       direction: "row",
       ratio: 0.5,
       a: { kind: "leaf", paneId: "a" },
-      b: { kind: "branch", id: "dup", direction: "row", ratio: 0.5, a: { kind: "leaf", paneId: "b" }, b: { kind: "leaf", paneId: "c" } },
+      b: {
+        kind: "branch",
+        id: "dup",
+        direction: "row",
+        ratio: 0.5,
+        a: { kind: "leaf", paneId: "b" },
+        b: { kind: "leaf", paneId: "c" },
+      },
     };
     const map = new Map(["a", "b", "c"].map((id) => [id, id]));
     const ids = branchIds(remapSplitTree(shared, map)!);

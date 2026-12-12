@@ -25,8 +25,7 @@ function escapeRegExp(value: string): string {
  * backslashes a Rust `{:?}` prints). The name ends at a separator, a quote or
  * whitespace.
  */
-const GENERIC_HOME =
-  /(?:[A-Za-z]:[\\/]+Users[\\/]+|\/Users\/|\/home\/)[^\\/\s"'`:;,)\]}<>|]+/gi;
+const GENERIC_HOME = /(?:[A-Za-z]:[\\/]+Users[\\/]+|\/Users\/|\/home\/)[^\\/\s"'`:;,)\]}<>|]+/gi;
 
 /** A home that is spelled the Windows way, so a log may use any letter case. */
 function isWindowsHome(home: string): boolean {
@@ -54,7 +53,10 @@ export function scrubHomeDir(text: string, homeDir: string): string {
     const back = home.replace(/\//g, "\\");
     const variants = new Set([home, forward, back, back.replace(/\\/g, "\\\\")]);
     for (const variant of variants) {
-      scrubbed = scrubbed.replace(new RegExp(`${escapeRegExp(variant)}(?![A-Za-z0-9_-])`, flags), "~");
+      scrubbed = scrubbed.replace(
+        new RegExp(`${escapeRegExp(variant)}(?![A-Za-z0-9_-])`, flags),
+        "~",
+      );
     }
   }
   return scrubbed.replace(GENERIC_HOME, "~");
@@ -99,7 +101,8 @@ export function logFilesNotices(report: LogFilesReport): LogFilesNotice[] {
 /** The retention line: "Kept for 7 days, up to 50 MB." */
 export function retentionLabel(report: LogFilesReport | null): string {
   const days = report?.retention_days ?? LOG_RETENTION_DAYS;
-  const cap = report && report.max_total_bytes > 0 ? `, up to ${formatLogBytes(report.max_total_bytes)}` : "";
+  const cap =
+    report && report.max_total_bytes > 0 ? `, up to ${formatLogBytes(report.max_total_bytes)}` : "";
   return `Kept for ${days} days${cap}.`;
 }
 
@@ -137,7 +140,9 @@ export function buildIssueReport(input: IssueReportInput): string {
       ? [
           `Log files: ${logs.files.length}, ${formatLogBytes(logs.total_bytes)}${logs.oldest_retained_utc ? `, oldest ${logs.oldest_retained_utc}` : ""}`,
           `Detailed logging: ${logs.detailed ? "on" : "off"}`,
-          ...logFilesNotices(logs).filter((n) => n.tone === "warn").map((n) => `Log note: ${n.text}`),
+          ...logFilesNotices(logs)
+            .filter((n) => n.tone === "warn")
+            .map((n) => `Log note: ${n.text}`),
         ]
       : []),
     "",

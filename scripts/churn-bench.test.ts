@@ -20,7 +20,9 @@ describe("the slow-switching context bench report", () => {
 
   it("names the tier, the pool, each schedule's creations and forced losses, and the idle pane's end state", () => {
     const table = renderTables(summary);
-    expect(table).toContain("compact tier, one pane receiving steady output (cap 2, hold 15 s, window max 8)");
+    expect(table).toContain(
+      "compact tier, one pane receiving steady output (cap 2, hold 15 s, window max 8)",
+    );
     expect(table).toContain("| every 20 s for 10 min | 30 | 30 | 0 | none |");
     expect(table).toContain("| every 30 s for 10 min | 20 | 21 | 1 | idle |");
     expect(table).toContain("idle pane final renderer: reset (its context is lost)");

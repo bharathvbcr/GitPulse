@@ -24,7 +24,9 @@ function offer(overrides: Partial<SessionLedgerOffer>): SessionLedgerOffer {
   };
 }
 
-afterEach(() => setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0 }));
+afterEach(() =>
+  setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0 }),
+);
 
 describe("InterruptedAgentsNotice", () => {
   it("renders nothing when no agent was interrupted", () => {
@@ -36,7 +38,13 @@ describe("InterruptedAgentsNotice", () => {
       offers: [
         offer({ row_id: "a", repo_path: "/work/a" }),
         offer({ row_id: "b", repo_path: "/work/b" }),
-        offer({ row_id: "c", repo_path: "/work/c", resumable: false, native_id: null, reason: "gone" }),
+        offer({
+          row_id: "c",
+          repo_path: "/work/c",
+          resumable: false,
+          native_id: null,
+          reason: "gone",
+        }),
       ],
       reopenable_count: 2,
       unreadable_count: 0,

@@ -74,7 +74,15 @@ describe("editorSections", () => {
     first.reverse();
     first[0]!.heading = "mutated";
     first.pop();
-    expect(ids(true)).toEqual(["repositories", "title", "criteria", "assist", "logs", "schedule", "relations"]);
+    expect(ids(true)).toEqual([
+      "repositories",
+      "title",
+      "criteria",
+      "assist",
+      "logs",
+      "schedule",
+      "relations",
+    ]);
     expect(editorSections(true)[0]?.heading).toBe("Repositories");
   });
 
@@ -131,29 +139,59 @@ describe("assistFoldStatus", () => {
 
 describe("logsDisclosure", () => {
   it("never folds a draft's paste surface", () => {
-    expect(logsDisclosure({ saved: false, hasLogs: false, opened: false })).toEqual({ collapsible: false, open: true });
+    expect(logsDisclosure({ saved: false, hasLogs: false, opened: false })).toEqual({
+      collapsible: false,
+      open: true,
+    });
   });
 
   it("folds empty logs on a saved task and keeps a dump that already exists", () => {
-    expect(logsDisclosure({ saved: true, hasLogs: false, opened: false })).toEqual({ collapsible: true, open: false });
-    expect(logsDisclosure({ saved: true, hasLogs: false, opened: true })).toEqual({ collapsible: true, open: true });
-    expect(logsDisclosure({ saved: true, hasLogs: true, opened: false })).toEqual({ collapsible: false, open: true });
-    expect(logsDisclosure({ saved: "yes", hasLogs: false })).toEqual({ collapsible: false, open: true });
+    expect(logsDisclosure({ saved: true, hasLogs: false, opened: false })).toEqual({
+      collapsible: true,
+      open: false,
+    });
+    expect(logsDisclosure({ saved: true, hasLogs: false, opened: true })).toEqual({
+      collapsible: true,
+      open: true,
+    });
+    expect(logsDisclosure({ saved: true, hasLogs: true, opened: false })).toEqual({
+      collapsible: false,
+      open: true,
+    });
+    expect(logsDisclosure({ saved: "yes", hasLogs: false })).toEqual({
+      collapsible: false,
+      open: true,
+    });
   });
 });
 
 describe("assistDisclosure", () => {
   it("never folds a draft, even if opened is false", () => {
-    expect(assistDisclosure({ saved: false, opened: false })).toEqual({ collapsible: false, open: true });
-    expect(assistDisclosure({ saved: false, opened: true })).toEqual({ collapsible: false, open: true });
+    expect(assistDisclosure({ saved: false, opened: false })).toEqual({
+      collapsible: false,
+      open: true,
+    });
+    expect(assistDisclosure({ saved: false, opened: true })).toEqual({
+      collapsible: false,
+      open: true,
+    });
     expect(assistDisclosure({})).toEqual({ collapsible: false, open: true });
   });
 
   it("folds a saved task until something opens it", () => {
-    expect(assistDisclosure({ saved: true, opened: false })).toEqual({ collapsible: true, open: false });
+    expect(assistDisclosure({ saved: true, opened: false })).toEqual({
+      collapsible: true,
+      open: false,
+    });
     expect(assistDisclosure({ saved: true })).toEqual({ collapsible: true, open: false });
-    expect(assistDisclosure({ saved: true, opened: true })).toEqual({ collapsible: true, open: true });
-    expect(assistDisclosure({ saved: true, opened: "yes" })).toEqual({ collapsible: true, open: false });
+    expect(assistDisclosure({ saved: true, opened: true })).toEqual({
+      collapsible: true,
+      open: true,
+    });
+    expect(assistDisclosure({ saved: true, opened: "yes" })).toEqual({
+      collapsible: true,
+      open: false,
+    });
   });
 });
 

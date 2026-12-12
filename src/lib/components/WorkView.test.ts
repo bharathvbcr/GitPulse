@@ -18,7 +18,7 @@ const mockRepo = vi.hoisted(() => ({
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../stores/repoStore")>();
-  const fieldStore = <T,>(read: () => T) => ({
+  const fieldStore = <T>(read: () => T) => ({
     subscribe: (run: (value: T) => void) => {
       run(read());
       return () => {};
@@ -55,7 +55,12 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
 });
 
 afterEach(() => {
-  Object.assign(mockRepo, { currentPath: null, isBare: false, probeFailed: false, conflicted: false });
+  Object.assign(mockRepo, {
+    currentPath: null,
+    isBare: false,
+    probeFailed: false,
+    conflicted: false,
+  });
 });
 
 const source = readFileSync(
@@ -71,7 +76,9 @@ describe("WorkView", () => {
   });
 
   it("hydrates the cached projection before refetching on remount", () => {
-    expect(source).toContain("createRepoPanelCache<{ projection: WorkProjection; loadedAt: number }>()");
+    expect(source).toContain(
+      "createRepoPanelCache<{ projection: WorkProjection; loadedAt: number }>()",
+    );
     expect(source).toContain("workCache.set(repo, { projection: result, loadedAt: time });");
     expect(source).toContain("workCache.get(repo)");
   });
@@ -106,7 +113,8 @@ describe("WorkView", () => {
   });
 
   it("gives both could-not-check banners a Rescan that is the header's own refresh", () => {
-    const banner = (needle: string) => source.slice(source.indexOf(needle), source.indexOf("</div>", source.indexOf(needle)));
+    const banner = (needle: string) =>
+      source.slice(source.indexOf(needle), source.indexOf("</div>", source.indexOf(needle)));
     for (const needle of ["Couldn't check overlapping files", "<span>{degraded}</span>"]) {
       const body = banner(needle);
       expect(body).toContain(">Rescan</button>");
@@ -163,7 +171,9 @@ describe("WorkView", () => {
     // never seen, for a reason that scrolled off screen with the old repo.
     // Keyed on the repository path store, which notifies only on a switch.
     expect(source).toMatch(/facet = "all";\s+query = "";/);
-    const start = source.indexOf("$effect(() => {\n    void $currentRepoPath;\n    untrack(() => {\n      facet = \"all\";");
+    const start = source.indexOf(
+      '$effect(() => {\n    void $currentRepoPath;\n    untrack(() => {\n      facet = "all";',
+    );
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, start + 200);
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf('facet = "all"'));
@@ -270,7 +280,10 @@ describe("WorkView", () => {
     const headerActionStart = source.indexOf('data-testid="overview-conflicts-btn"');
     expect(headerActionStart).toBeGreaterThan(-1);
     expect(source.indexOf("{#if $repoStore.currentPath}")).toBeGreaterThan(headerActionStart);
-    const headerButtonTag = source.slice(source.lastIndexOf("<button", headerActionStart), source.indexOf(">", headerActionStart) + 1);
+    const headerButtonTag = source.slice(
+      source.lastIndexOf("<button", headerActionStart),
+      source.indexOf(">", headerActionStart) + 1,
+    );
     expect(headerButtonTag).toContain("aria-expanded=");
     expect(headerButtonTag).toContain("aria-controls=");
     expect(headerButtonTag).toContain("aria-label=");
@@ -278,15 +291,17 @@ describe("WorkView", () => {
 
     const repoButtons = source.match(/data-testid="overview-repo-conflicts-btn"/g);
     expect(repoButtons).toHaveLength(2);
-    expect(source).toContain("data-testid=\"overview-probe-failed-conflicts-btn\"");
-    expect(source).toContain("data-testid=\"work-row-resolve-current\"");
+    expect(source).toContain('data-testid="overview-probe-failed-conflicts-btn"');
+    expect(source).toContain('data-testid="work-row-resolve-current"');
     expect(source).toContain("const { conflictedCount, statuses } = repoStore;");
     expect(source).toContain("conflictsPanelOpen");
   });
 
   it("refreshes when repository status generation changes", () => {
     expect(source).toContain("const generation = $derived($repoStore.generation);");
-    const start = source.indexOf("$effect(() => {\n    const repo = $currentRepoPath;\n    void generation;");
+    const start = source.indexOf(
+      "$effect(() => {\n    const repo = $currentRepoPath;\n    void generation;",
+    );
     expect(start).toBeGreaterThan(-1);
     expect(source.slice(start, start + 220)).toContain("if (repo) refresh(repo);");
     // The hydration from cache keys on the repository alone and is declared
@@ -383,7 +398,9 @@ describe("WorkView deep links", () => {
     // Cards above the target grow as their data arrives; without the second
     // pass the reader lands just under the heading they asked for.
     expect(source).toContain("const REALIGN_DELAYS_MS = [0, 250];");
-    expect(source).toContain("window.addEventListener(event, clearRealign, { once: true, passive: true });");
+    expect(source).toContain(
+      "window.addEventListener(event, clearRealign, { once: true, passive: true });",
+    );
   });
 
   it("flashes the landing cue for 1.6 s, then drops it with its timers and listeners on teardown", () => {

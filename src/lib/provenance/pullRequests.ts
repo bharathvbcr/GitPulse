@@ -55,7 +55,9 @@ export function prRevisions(
   prs: readonly { head_ref: string; is_cross_repository?: boolean }[],
 ): string[] {
   return [
-    ...new Set(prs.filter((pr) => !isForkPr(pr)).flatMap((pr) => prRevisionCandidates(pr.head_ref))),
+    ...new Set(
+      prs.filter((pr) => !isForkPr(pr)).flatMap((pr) => prRevisionCandidates(pr.head_ref)),
+    ),
   ];
 }
 

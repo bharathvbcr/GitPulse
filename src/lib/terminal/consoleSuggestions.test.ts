@@ -40,13 +40,33 @@ function makeContext(overrides: Partial<ConsoleContext> = {}): ConsoleContext {
       ...overrides.code_map,
     },
     scripts: overrides.scripts ?? [
-      { command: "bun run check", label: "Typecheck", source: "package.json", kind: "verify", long_running: false },
-      { command: "bun run build", label: "Build", source: "package.json", kind: "build", long_running: false },
-      { command: "bun run dev", label: "Dev server", source: "package.json", kind: "dev", long_running: true },
+      {
+        command: "bun run check",
+        label: "Typecheck",
+        source: "package.json",
+        kind: "verify",
+        long_running: false,
+      },
+      {
+        command: "bun run build",
+        label: "Build",
+        source: "package.json",
+        kind: "build",
+        long_running: false,
+      },
+      {
+        command: "bun run dev",
+        label: "Dev server",
+        source: "package.json",
+        kind: "dev",
+        long_running: true,
+      },
     ],
     ...(overrides.repo_path ? { repo_path: overrides.repo_path } : {}),
     ...(overrides.stacks ? { stacks: overrides.stacks } : {}),
-    ...(overrides.package_manager !== undefined ? { package_manager: overrides.package_manager } : {}),
+    ...(overrides.package_manager !== undefined
+      ? { package_manager: overrides.package_manager }
+      : {}),
   };
 }
 
@@ -264,10 +284,20 @@ describe("filterConsoleSuggestions & matchConsoleAutocomplete", () => {
   });
 
   it("filters by category and multi-term query", () => {
-    expect(filterConsoleSuggestions(suggestions, { category: "recommended" }).every((s) => s.recommended)).toBe(true);
-    expect(filterConsoleSuggestions(suggestions, { category: "verify" }).map((s) => s.command)).toContain("bun run check");
-    expect(filterConsoleSuggestions(suggestions, { category: "pinned" }).map((s) => s.command)).toEqual(["git log -n 10 --oneline"]);
-    expect(filterConsoleSuggestions(suggestions, { query: "staged diff" }).map((s) => s.command)).toEqual(["git diff --cached --stat"]);
+    expect(
+      filterConsoleSuggestions(suggestions, { category: "recommended" }).every(
+        (s) => s.recommended,
+      ),
+    ).toBe(true);
+    expect(
+      filterConsoleSuggestions(suggestions, { category: "verify" }).map((s) => s.command),
+    ).toContain("bun run check");
+    expect(
+      filterConsoleSuggestions(suggestions, { category: "pinned" }).map((s) => s.command),
+    ).toEqual(["git log -n 10 --oneline"]);
+    expect(
+      filterConsoleSuggestions(suggestions, { query: "staged diff" }).map((s) => s.command),
+    ).toEqual(["git diff --cached --stat"]);
   });
 
   it("returns empty autocomplete for blank input and ranks prefix matches first", () => {

@@ -26,10 +26,18 @@
     busy?: string | null;
     /** The approvals have not been read yet (not the same as "couldn't be read"). */
     pending?: boolean;
-    onGrant: (runnerId: string, tier: ApprovalTier, remotePath: string | null) => void | Promise<void>;
+    onGrant: (
+      runnerId: string,
+      tier: ApprovalTier,
+      remotePath: string | null,
+    ) => void | Promise<void>;
     onRevoke: (approvalId: string) => void | Promise<void>;
     /** `account`: the named sign-in account to hand over, null for the unnamed token. */
-    onToggleSignin: (approvalId: string, enabled: boolean, account: string | null) => void | Promise<void>;
+    onToggleSignin: (
+      approvalId: string,
+      enabled: boolean,
+      account: string | null,
+    ) => void | Promise<void>;
     /** `account`: the name to save the token under, null for the unnamed token. */
     onSaveToken: (token: string, account: string | null) => void | Promise<void>;
     onRemoveToken: (account: string | null) => void | Promise<void>;
@@ -43,11 +51,15 @@
   let pickedAccount = $state<Record<string, string>>({});
 
   const namedAccounts = $derived(list?.signin_accounts ?? []);
-  const tokenAccountError = $derived(tokenAccount.trim() ? signinAccountNameError(tokenAccount) : null);
+  const tokenAccountError = $derived(
+    tokenAccount.trim() ? signinAccountNameError(tokenAccount) : null,
+  );
 
   /** The account a row shows: the one in use while the switch is on, else the one picked for turning it on. */
   function rowAccount(approval: ApprovalView): string {
-    return approval.use_mac_signin ? (approval.mac_signin_account ?? "") : (pickedAccount[approval.id] ?? "");
+    return approval.use_mac_signin
+      ? (approval.mac_signin_account ?? "")
+      : (pickedAccount[approval.id] ?? "");
   }
 
   function pickAccount(approval: ApprovalView, value: string) {

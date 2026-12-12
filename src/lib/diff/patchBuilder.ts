@@ -96,7 +96,7 @@ function extractSourceHeaders(lines: AnnotatedDiffLine[]): SourceHeaders {
 export function buildFilePatchFromLines(
   lines: AnnotatedDiffLine[],
   filePath: string,
-  selectedLineIndices: Set<number>
+  selectedLineIndices: Set<number>,
 ): FilePatch | null {
   const hunks: UnifiedDiffHunk[] = [];
 
@@ -156,8 +156,8 @@ export function buildFilePatchFromLines(
 
   const hasAnySelected = hunks.some((h) =>
     h.lines.some(
-      (l) => l.is_selected && (l.line_type === "Addition" || l.line_type === "Deletion")
-    )
+      (l) => l.is_selected && (l.line_type === "Addition" || l.line_type === "Deletion"),
+    ),
   );
 
   if (!hasAnySelected) {
@@ -208,7 +208,7 @@ export function buildFilePatchFromLines(
 export function buildFilePatchForHunk(
   lines: AnnotatedDiffLine[],
   filePath: string,
-  hunkHeaderIndex: number
+  hunkHeaderIndex: number,
 ): FilePatch | null {
   const selectedIndices = new Set<number>();
   let inTargetHunk = false;

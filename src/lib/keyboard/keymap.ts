@@ -35,22 +35,139 @@ export interface KeybindingSpec {
 }
 
 export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
-  { id: "palette.open", label: "Open Command Palette", category: "Navigation", defaultMac: "⌘K", defaultOther: "Ctrl+K", allowInInput: true },
-  { id: "shortcuts.open", label: "Keyboard Shortcuts", category: "Navigation", defaultMac: "⌘/", defaultOther: "Ctrl+/", allowInInput: true },
-  { id: "settings.open", label: "Open Settings", category: "Workspace", defaultMac: "⌘,", defaultOther: "Ctrl+,", allowInInput: true },
-  { id: "dock.toggle", label: "Toggle Terminal Dock", category: "Workspace", defaultMac: "⌃`", defaultOther: "Ctrl+`", allowInInput: true, feature: "hide:terminal" },
-  { id: "search.find", label: "Find in Page / Commit Search", category: "Navigation", defaultMac: "⌘F", defaultOther: "Ctrl+F", allowInInput: true },
-  { id: "zoom.in", label: "Zoom In", category: "Appearance", defaultMac: "⌘+", defaultOther: "Ctrl+=", allowInInput: true },
-  { id: "zoom.out", label: "Zoom Out", category: "Appearance", defaultMac: "⌘-", defaultOther: "Ctrl+-", allowInInput: true },
-  { id: "zoom.reset", label: "Actual Size (Reset Zoom)", category: "Appearance", defaultMac: "⌘0", defaultOther: "Ctrl+0", allowInInput: true },
-  { id: "zen.toggle", label: "Toggle Zen Mode", category: "Appearance", defaultMac: "⌥⇧Z", defaultOther: "Alt+Shift+Z" },
-  { id: "surface.fleet", label: "Open Fleet", category: "Views", defaultMac: "⌘⇧F", defaultOther: "Ctrl+Shift+F", feature: "surface:fleet" },
-  { id: "surface.agents", label: "Open Agents", category: "Views", defaultMac: "⌘⇧A", defaultOther: "Ctrl+Shift+A", feature: "surface:agents" },
-  { id: "view.work", label: "Open Work", category: "Views", defaultMac: "F10", defaultOther: "F10", feature: "view:work", nativeMenuId: "tab-work" },
-  { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:code", nativeMenuId: "tab-code" },
-  { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
-  { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
-  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  {
+    id: "palette.open",
+    label: "Open Command Palette",
+    category: "Navigation",
+    defaultMac: "⌘K",
+    defaultOther: "Ctrl+K",
+    allowInInput: true,
+  },
+  {
+    id: "shortcuts.open",
+    label: "Keyboard Shortcuts",
+    category: "Navigation",
+    defaultMac: "⌘/",
+    defaultOther: "Ctrl+/",
+    allowInInput: true,
+  },
+  {
+    id: "settings.open",
+    label: "Open Settings",
+    category: "Workspace",
+    defaultMac: "⌘,",
+    defaultOther: "Ctrl+,",
+    allowInInput: true,
+  },
+  {
+    id: "dock.toggle",
+    label: "Toggle Terminal Dock",
+    category: "Workspace",
+    defaultMac: "⌃`",
+    defaultOther: "Ctrl+`",
+    allowInInput: true,
+    feature: "hide:terminal",
+  },
+  {
+    id: "search.find",
+    label: "Find in Page / Commit Search",
+    category: "Navigation",
+    defaultMac: "⌘F",
+    defaultOther: "Ctrl+F",
+    allowInInput: true,
+  },
+  {
+    id: "zoom.in",
+    label: "Zoom In",
+    category: "Appearance",
+    defaultMac: "⌘+",
+    defaultOther: "Ctrl+=",
+    allowInInput: true,
+  },
+  {
+    id: "zoom.out",
+    label: "Zoom Out",
+    category: "Appearance",
+    defaultMac: "⌘-",
+    defaultOther: "Ctrl+-",
+    allowInInput: true,
+  },
+  {
+    id: "zoom.reset",
+    label: "Actual Size (Reset Zoom)",
+    category: "Appearance",
+    defaultMac: "⌘0",
+    defaultOther: "Ctrl+0",
+    allowInInput: true,
+  },
+  {
+    id: "zen.toggle",
+    label: "Toggle Zen Mode",
+    category: "Appearance",
+    defaultMac: "⌥⇧Z",
+    defaultOther: "Alt+Shift+Z",
+  },
+  {
+    id: "surface.fleet",
+    label: "Open Fleet",
+    category: "Views",
+    defaultMac: "⌘⇧F",
+    defaultOther: "Ctrl+Shift+F",
+    feature: "surface:fleet",
+  },
+  {
+    id: "surface.agents",
+    label: "Open Agents",
+    category: "Views",
+    defaultMac: "⌘⇧A",
+    defaultOther: "Ctrl+Shift+A",
+    feature: "surface:agents",
+  },
+  {
+    id: "view.work",
+    label: "Open Work",
+    category: "Views",
+    defaultMac: "F10",
+    defaultOther: "F10",
+    feature: "view:work",
+    nativeMenuId: "tab-work",
+  },
+  {
+    id: "view.code",
+    label: "Open Code",
+    category: "Views",
+    defaultMac: "⌥⌘1",
+    defaultOther: "Ctrl+Shift+1",
+    feature: "view:code",
+    nativeMenuId: "tab-code",
+  },
+  {
+    id: "view.history",
+    label: "Open History",
+    category: "Views",
+    defaultMac: "⌥⌘2",
+    defaultOther: "Ctrl+Shift+2",
+    feature: "view:history",
+    nativeMenuId: "tab-history",
+  },
+  {
+    id: "view.insights",
+    label: "Open Insights",
+    category: "Views",
+    defaultMac: "⌥⌘3",
+    defaultOther: "Ctrl+Shift+3",
+    feature: "view:insights",
+    nativeMenuId: "tab-insights",
+  },
+  {
+    id: "view.mavi",
+    label: "Open Mavi",
+    category: "Views",
+    defaultMac: "⌥⌘4",
+    defaultOther: "Ctrl+Shift+4",
+    feature: "view:mavi",
+    nativeMenuId: "tab-mavi",
+  },
 ];
 
 export interface ParsedChord {
@@ -97,10 +214,26 @@ export function parseChord(chord: string, os: HostOS = "macos"): ParsedChord | n
   // Symbolic modifier prefixes
   if (/[⌘⌥⌃⇧]/.test(remainder)) {
     for (;;) {
-      if (remainder.startsWith("⌘")) { meta = true; remainder = remainder.slice(1); continue; }
-      if (remainder.startsWith("⌥")) { alt = true; remainder = remainder.slice(1); continue; }
-      if (remainder.startsWith("⌃")) { ctrl = true; remainder = remainder.slice(1); continue; }
-      if (remainder.startsWith("⇧")) { shift = true; remainder = remainder.slice(1); continue; }
+      if (remainder.startsWith("⌘")) {
+        meta = true;
+        remainder = remainder.slice(1);
+        continue;
+      }
+      if (remainder.startsWith("⌥")) {
+        alt = true;
+        remainder = remainder.slice(1);
+        continue;
+      }
+      if (remainder.startsWith("⌃")) {
+        ctrl = true;
+        remainder = remainder.slice(1);
+        continue;
+      }
+      if (remainder.startsWith("⇧")) {
+        shift = true;
+        remainder = remainder.slice(1);
+        continue;
+      }
       break;
     }
     const key = normalizeKeyName(remainder);
@@ -108,7 +241,10 @@ export function parseChord(chord: string, os: HostOS = "macos"): ParsedChord | n
     return { meta, ctrl, alt, shift, key };
   }
 
-  const parts = input.split("+").map((p) => p.trim()).filter(Boolean);
+  const parts = input
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
   if (parts.length === 0) return null;
   const rawKey = parts.pop()!;
   for (const mod of parts) {
@@ -178,13 +314,18 @@ export function eventMatchesChord(
   const eventKey = normalizeKeyName(event.key);
   if (eventKey === parsed.key) return true;
   if (parsed.key.length === 1 && /^[a-z0-9]$/i.test(parsed.key)) {
-    const expectedCode = /^[0-9]$/.test(parsed.key) ? `Digit${parsed.key}` : `Key${parsed.key.toUpperCase()}`;
+    const expectedCode = /^[0-9]$/.test(parsed.key)
+      ? `Digit${parsed.key}`
+      : `Key${parsed.key.toUpperCase()}`;
     return event.code === expectedCode;
   }
   return false;
 }
 
-type KeyEventLike = Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key" | "code">;
+type KeyEventLike = Pick<
+  KeyboardEvent,
+  "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key" | "code"
+>;
 
 /**
  * What the app has always accepted for these built-in defaults, on every host:
@@ -202,7 +343,11 @@ const LENIENT_DEFAULTS: Readonly<Record<string, (event: KeyEventLike) => boolean
 };
 
 /** Whether a keydown triggers a resolved binding: exactly, or, for an un-overridden built-in, as it always has. */
-export function eventMatchesBinding(event: KeyEventLike, binding: ResolvedKeybinding, os: HostOS): boolean {
+export function eventMatchesBinding(
+  event: KeyEventLike,
+  binding: ResolvedKeybinding,
+  os: HostOS,
+): boolean {
   if (eventMatchesChord(event, binding.chord, os)) return true;
   return !binding.overridden && (LENIENT_DEFAULTS[binding.id]?.(event) ?? false);
 }
@@ -215,7 +360,14 @@ export function chordToTauriAccelerator(chord: string, os: HostOS = "macos"): st
   if (parsed.alt) parts.push("Alt");
   if (parsed.shift) parts.push("Shift");
   if (parsed.meta) parts.push(os === "macos" ? "Super" : "CmdOrCtrl");
-  const key = parsed.key === "+" ? "Plus" : parsed.key === "-" ? "Minus" : parsed.key === "=" ? "Equal" : parsed.key.toUpperCase();
+  const key =
+    parsed.key === "+"
+      ? "Plus"
+      : parsed.key === "-"
+        ? "Minus"
+        : parsed.key === "="
+          ? "Equal"
+          : parsed.key.toUpperCase();
   parts.push(key);
   return parts.join("+");
 }
@@ -315,7 +467,7 @@ export function overrideProblem(
   if (spec.allowInInput && !meta && !ctrl && !BARE_FUNCTION_KEY.test(key)) {
     return "this shortcut works while typing, so it needs Cmd or Ctrl";
   }
-  const onlyPrimary = (meta !== ctrl) && !alt && !shift;
+  const onlyPrimary = meta !== ctrl && !alt && !shift;
   if (onlyPrimary && RESERVED_PRIMARY_LETTERS.has(key)) {
     return "reserved for quit, close window and text editing";
   }
@@ -342,7 +494,10 @@ export function effectiveChordKeys(
   return bound;
 }
 
-export function takenByOthers(bound: ReadonlyMap<string, string>, actionId: string): Map<string, string> {
+export function takenByOthers(
+  bound: ReadonlyMap<string, string>,
+  actionId: string,
+): Map<string, string> {
   const taken = new Map<string, string>();
   for (const [id, key] of bound) if (id !== actionId) taken.set(key, id);
   return taken;

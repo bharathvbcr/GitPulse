@@ -19,8 +19,14 @@ import {
 
 describe("toggleHistoryView", () => {
   it("opens a collapsed rail straight onto History, whichever tab it had", () => {
-    expect(toggleHistoryView({ open: false, tab: "files" })).toEqual({ open: true, tab: "history" });
-    expect(toggleHistoryView({ open: false, tab: "history" })).toEqual({ open: true, tab: "history" });
+    expect(toggleHistoryView({ open: false, tab: "files" })).toEqual({
+      open: true,
+      tab: "history",
+    });
+    expect(toggleHistoryView({ open: false, tab: "history" })).toEqual({
+      open: true,
+      tab: "history",
+    });
     expect(toggleHistoryView({ open: true, tab: "turns" })).toEqual({ open: true, tab: "history" });
   });
 
@@ -72,7 +78,9 @@ describe("gutterLayout", () => {
       [60, 0],
       [60, Number.NaN],
     ]) {
-      expect(gutterLayout(measured, rail).width, `${measured}/${rail}`).toBeGreaterThanOrEqual(MIN_GUTTER_WIDTH);
+      expect(gutterLayout(measured, rail).width, `${measured}/${rail}`).toBeGreaterThanOrEqual(
+        MIN_GUTTER_WIDTH,
+      );
     }
   });
 });
@@ -83,7 +91,10 @@ describe("resolveRowAction", () => {
   const orderOf = (id: string) => order.indexOf(id);
 
   it("opens a commit on a plain click", () => {
-    expect(resolveRowAction("mid", null, false, orderOf)).toEqual({ kind: "open", commitId: "mid" });
+    expect(resolveRowAction("mid", null, false, orderOf)).toEqual({
+      kind: "open",
+      commitId: "mid",
+    });
   });
 
   it("arms a base on the compare gesture", () => {
@@ -95,18 +106,37 @@ describe("resolveRowAction", () => {
   });
 
   it("opens the armed commit on a plain click of it, rather than comparing it with itself", () => {
-    expect(resolveRowAction("mid", "mid", false, orderOf)).toEqual({ kind: "open", commitId: "mid" });
+    expect(resolveRowAction("mid", "mid", false, orderOf)).toEqual({
+      kind: "open",
+      commitId: "mid",
+    });
   });
 
   it("compares older..newer whichever was picked first", () => {
-    expect(resolveRowAction("new", "old", false, orderOf)).toEqual({ kind: "compare", base: "old", target: "new" });
-    expect(resolveRowAction("old", "new", false, orderOf)).toEqual({ kind: "compare", base: "old", target: "new" });
+    expect(resolveRowAction("new", "old", false, orderOf)).toEqual({
+      kind: "compare",
+      base: "old",
+      target: "new",
+    });
+    expect(resolveRowAction("old", "new", false, orderOf)).toEqual({
+      kind: "compare",
+      base: "old",
+      target: "new",
+    });
     // The compare gesture on the second pick compares too.
-    expect(resolveRowAction("old", "new", true, orderOf)).toEqual({ kind: "compare", base: "old", target: "new" });
+    expect(resolveRowAction("old", "new", true, orderOf)).toEqual({
+      kind: "compare",
+      base: "old",
+      target: "new",
+    });
   });
 
   it("keeps the pick order when either commit is not in the graph", () => {
-    expect(resolveRowAction("gone", "new", false, orderOf)).toEqual({ kind: "compare", base: "new", target: "gone" });
+    expect(resolveRowAction("gone", "new", false, orderOf)).toEqual({
+      kind: "compare",
+      base: "new",
+      target: "gone",
+    });
   });
 });
 
@@ -147,7 +177,13 @@ describe("stepRow", () => {
 });
 
 describe("shouldLoadMore", () => {
-  const base = { viewportHeight: 10 * 26, total: 100, rowHeight: 26, hasMore: true, loading: false };
+  const base = {
+    viewportHeight: 10 * 26,
+    total: 100,
+    rowHeight: 26,
+    hasMore: true,
+    loading: false,
+  };
 
   it("asks for older history before the reader reaches the end", () => {
     const nearEnd = (100 - LOAD_MORE_WITHIN_ROWS) * 26 - base.viewportHeight;
@@ -190,6 +226,7 @@ describe("indexOfCommit / sameCommit", () => {
 describe("commitLabel", () => {
   it("uses the summary, and names an empty message rather than rendering a blank row", () => {
     expect(commitLabel("Add parser")).toBe("Add parser");
-    for (const summary of ["", "   ", "\n"]) expect(commitLabel(summary)).toBe("(no commit message)");
+    for (const summary of ["", "   ", "\n"])
+      expect(commitLabel(summary)).toBe("(no commit message)");
   });
 });

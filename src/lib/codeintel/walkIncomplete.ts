@@ -99,10 +99,7 @@ export function firstClause(
 }
 
 /** Clip assembled title text (not a walk essay) to the tooltip budget. */
-export function boundText(
-  text: string,
-  maxChars = WALK_INCOMPLETE_TOOLTIP_CHARS,
-): string {
+export function boundText(text: string, maxChars = WALK_INCOMPLETE_TOOLTIP_CHARS): string {
   return clipText(text, Math.max(1, maxChars));
 }
 
@@ -120,10 +117,7 @@ export function boundedJoin(
   const shown = cleaned.slice(0, Math.max(1, maxItems));
   const omitted = cleaned.length - shown.length;
   // Put the real total first so a tight clip cannot drop it.
-  const out =
-    omitted > 0
-      ? `${cleaned.length} total: ${shown.join(", ")}, …`
-      : shown.join(", ");
+  const out = omitted > 0 ? `${cleaned.length} total: ${shown.join(", ")}, …` : shown.join(", ");
   return clipText(out, Math.max(1, maxChars));
 }
 

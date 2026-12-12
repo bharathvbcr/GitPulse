@@ -7,7 +7,10 @@ import LiveSpendHud from "./LiveSpendHud.svelte";
 import PolicyActivity from "./PolicyActivity.svelte";
 import CodeStackViewer from "./CodeStackViewer.svelte";
 import StatusBar from "./StatusBar.svelte";
-import { TERMINAL_AGENT_SCROLLBACK_DEFAULT, TERMINAL_SCROLLBACK_DEFAULT } from "../terminal/viewControls";
+import {
+  TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  TERMINAL_SCROLLBACK_DEFAULT,
+} from "../terminal/viewControls";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(join(here, rel), "utf8");

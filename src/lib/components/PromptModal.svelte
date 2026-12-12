@@ -23,7 +23,7 @@
   // A refusal from `validate` replaces the opening error; typing clears both.
   let typed = $state(false);
   let problem = $derived(
-    typed ? null : $promptError ?? (options?.mode === "text" ? options.error ?? null : null),
+    typed ? null : ($promptError ?? (options?.mode === "text" ? (options.error ?? null) : null)),
   );
 
   $effect(() => {
@@ -33,7 +33,7 @@
       previousFocus = null;
       return;
     }
-    value = current.options.mode === "text" ? current.options.initialValue ?? "" : "";
+    value = current.options.mode === "text" ? (current.options.initialValue ?? "") : "";
     typed = false;
     // Focus lands after the DOM update; the prior holder is restored on close.
     previousFocus = document.activeElement;

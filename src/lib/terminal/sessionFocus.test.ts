@@ -10,7 +10,14 @@ import { focusTerminalSession, type RepoFocusActions } from "./sessionFocus";
  * Asserting the final state alone would pass for all six orderings.
  */
 function stub(
-  openTabs: { id: string; path: string; family?: string | null; familyRoot?: string | null; trustRequired?: boolean; missing?: boolean }[],
+  openTabs: {
+    id: string;
+    path: string;
+    family?: string | null;
+    familyRoot?: string | null;
+    trustRequired?: boolean;
+    missing?: boolean;
+  }[],
   activeTabId: string | null,
   overrides: Partial<RepoFocusActions> = {},
 ) {
@@ -127,7 +134,10 @@ describe("focusTerminalSession", () => {
   it("treats a missing record as no session, touching nothing", async () => {
     const { actions, calls } = stub(TABS, "alpha");
     expect(await focusTerminalSession(null, actions)).toEqual({ ok: false, reason: "no-session" });
-    expect(await focusTerminalSession(undefined, actions)).toEqual({ ok: false, reason: "no-session" });
+    expect(await focusTerminalSession(undefined, actions)).toEqual({
+      ok: false,
+      reason: "no-session",
+    });
     expect(calls).toEqual([]);
   });
 
@@ -136,13 +146,22 @@ describe("focusTerminalSession", () => {
     // here sent a session whose path differed by case (a case-insensitive
     // volume) or a trailing separator to `openRepo`, which opened a second
     // tab — or failed — instead of switching to the one already open.
-    const tabs = [{ id: "alpha", path: "/r/alpha" }, { id: "beta", path: "/Work/Beta" }];
+    const tabs = [
+      { id: "alpha", path: "/r/alpha" },
+      { id: "beta", path: "/Work/Beta" },
+    ];
     for (const spelling of ["/work/beta", "/Work/Beta/", "/WORK//beta"]) {
       const { actions, calls } = stub(tabs, "alpha", { identity: { caseInsensitive: true } });
       const reveal = vi.fn(() => void calls.push("reveal"));
       const outcome = await focusTerminalSession({ repoPath: spelling, reveal }, actions);
       expect(outcome, spelling).toEqual({ ok: true, switchedRepo: true, openedDock: true });
-      expect(calls, spelling).toEqual(["surface", "activate:beta", "dock:true", "render", "reveal"]);
+      expect(calls, spelling).toEqual([
+        "surface",
+        "activate:beta",
+        "dock:true",
+        "render",
+        "reveal",
+      ]);
     }
     // On a case-sensitive volume a different case IS a different directory.
     const { actions, calls } = stub(tabs, "alpha", { identity: { caseInsensitive: false } });
@@ -169,14 +188,20 @@ describe("a session left running in a worktree with no tab of its own", () => {
   it("is shown in its repository's open checkout, where its reveal is hosted, without opening a tab", async () => {
     const { actions, calls } = stub(tabs, "other");
     const reveal = vi.fn();
-    const outcome = await focusTerminalSession({ repoPath: "/repo/.gitpulse/worktrees/a", family: FAMILY, reveal }, actions);
+    const outcome = await focusTerminalSession(
+      { repoPath: "/repo/.gitpulse/worktrees/a", family: FAMILY, reveal },
+      actions,
+    );
     expect(outcome).toEqual({ ok: true, switchedRepo: true, openedDock: true });
     expect(calls).toEqual(["surface", "activate:main", "dock:true", "render"]);
     expect(reveal).toHaveBeenCalledTimes(1);
   });
 
   it("still opens its own checkout when it has no family, or none of its repository is open", async () => {
-    for (const record of [{ repoPath: "/repo/.gitpulse/worktrees/a" }, { repoPath: "/x/.gitpulse/worktrees/a", family: "/x/.git" }]) {
+    for (const record of [
+      { repoPath: "/repo/.gitpulse/worktrees/a" },
+      { repoPath: "/x/.gitpulse/worktrees/a", family: "/x/.git" },
+    ]) {
       const { actions, calls } = stub(tabs, "other");
       await focusTerminalSession({ ...record, reveal: () => {} }, actions);
       expect(calls).toContain(`open:${record.repoPath}`);

@@ -87,7 +87,11 @@ export const ATTENTION_EVENTS = {
   idle_prompt: { kind: "finished", urgency: "informational", label: "Waiting for you" },
   agent_needs_input: { kind: "needs-you", urgency: "blocking", label: "Needs your input" },
   elicitation_dialog: { kind: "needs-you", urgency: "blocking", label: "Asking you a question" },
-  elicitation_url_dialog: { kind: "needs-you", urgency: "blocking", label: "Asking you to open a link" },
+  elicitation_url_dialog: {
+    kind: "needs-you",
+    urgency: "blocking",
+    label: "Asking you to open a link",
+  },
   agent_completed: { kind: "finished", urgency: "informational", label: "Finished its work" },
   turn_finished: { kind: "finished", urgency: "informational", label: "Finished its turn" },
   error: { kind: "error", urgency: "error", label: "Stopped on an error" },

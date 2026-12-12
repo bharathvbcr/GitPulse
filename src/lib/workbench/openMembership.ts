@@ -1,9 +1,4 @@
-import {
-  identityKey,
-  normalizeRepoPath,
-  sameRepo,
-  type PathIdentityOptions,
-} from "../repos/paths";
+import { identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { getWorkspace, newID, putWorkspace, workspaceDraft, type Workspace } from "./client";
 
 const LOCAL_PREFIX = "local:";
@@ -47,14 +42,19 @@ export function registeredIdForPath(
   repositories: readonly RegisteredRef[],
   options: PathIdentityOptions,
 ): string | null {
-  return repositories.find((repo) => tabMatchesRegistered(path, repo.identity_key, options))?.id ?? null;
+  return (
+    repositories.find((repo) => tabMatchesRegistered(path, repo.identity_key, options))?.id ?? null
+  );
 }
 
 export function withRepositoryId(ids: readonly string[], id: string): string[] {
   return ids.includes(id) ? [...ids] : [...ids, id];
 }
 
-export function membershipAfterAttach(current: readonly string[], incoming: readonly string[]): string[] {
+export function membershipAfterAttach(
+  current: readonly string[],
+  incoming: readonly string[],
+): string[] {
   let ids = [...current];
   for (const id of incoming) ids = withRepositoryId(ids, id);
   return ids;

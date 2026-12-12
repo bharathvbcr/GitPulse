@@ -47,7 +47,9 @@ export function gitpulseIgnoreNestedWorktrees() {
     config(userConfig) {
       const root = path.resolve(userConfig.root ?? process.cwd());
       return {
-        server: { watch: { ignored: [(/** @type {string} */ file) => isNestedAgentWorktree(root, file)] } },
+        server: {
+          watch: { ignored: [(/** @type {string} */ file) => isNestedAgentWorktree(root, file)] },
+        },
       };
     },
   };

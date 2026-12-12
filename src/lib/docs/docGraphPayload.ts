@@ -60,10 +60,7 @@ export function docGraphToVizPayload(graph: DocGraph): GraphVizPayload {
   };
 }
 
-export function docGraphToLoad(
-  graph: DocGraph | null,
-  reason: string | null,
-): GraphVizLoad {
+export function docGraphToLoad(graph: DocGraph | null, reason: string | null): GraphVizLoad {
   if (!graph) {
     return {
       available: false,

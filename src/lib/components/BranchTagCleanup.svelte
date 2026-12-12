@@ -15,11 +15,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
   import { offerBranchUndo } from "../repos/branchUndo";
-  import {
-    splitBranchCleanup,
-    type BranchCleanupPlan,
-    type TagCleanupPlan,
-  } from "../ops/model";
+  import { splitBranchCleanup, type BranchCleanupPlan, type TagCleanupPlan } from "../ops/model";
   import { manviSectionId } from "../ui/manviFocus";
 
   /**

@@ -13,7 +13,10 @@ import {
  */
 function recordingContext() {
   const calls: Array<{ op: string; args: number[] }> = [];
-  const record = (op: string) => (...args: number[]) => calls.push({ op, args });
+  const record =
+    (op: string) =>
+    (...args: number[]) =>
+      calls.push({ op, args });
   const ctx = {
     save: vi.fn(),
     restore: vi.fn(),
@@ -154,7 +157,13 @@ describe("graph smoothing", () => {
         lane: 2,
         is_merge: true,
         connections: [
-          connection({ from_lane: 2, to_lane: 0, to_row_offset: 4, is_merge: true, color_index: 1 }),
+          connection({
+            from_lane: 2,
+            to_lane: 0,
+            to_row_offset: 4,
+            is_merge: true,
+            color_index: 1,
+          }),
         ],
       }),
       row({ id: "a", lane: 2 }),
@@ -392,17 +401,33 @@ describe("graph smoothing", () => {
     const renderer = new GraphRenderer();
     const rows = [row({ id: "a" })];
 
-    renderer.render(ctx as unknown as CanvasRenderingContext2D, rows, 0, rows.length, 0, undefined, {
-      theme: { ...DEFAULT_THEME, background: null },
-    });
+    renderer.render(
+      ctx as unknown as CanvasRenderingContext2D,
+      rows,
+      0,
+      rows.length,
+      0,
+      undefined,
+      {
+        theme: { ...DEFAULT_THEME, background: null },
+      },
+    );
     expect(composites).toContain("destination-out");
     // The mode is restored, or every later fill on the frame erases too.
     expect(ctx.globalCompositeOperation).toBe("source-over");
 
     composites.length = 0;
-    renderer.render(ctx as unknown as CanvasRenderingContext2D, rows, 0, rows.length, 0, undefined, {
-      theme: { ...DEFAULT_THEME },
-    });
+    renderer.render(
+      ctx as unknown as CanvasRenderingContext2D,
+      rows,
+      0,
+      rows.length,
+      0,
+      undefined,
+      {
+        theme: { ...DEFAULT_THEME },
+      },
+    );
     expect(composites).not.toContain("destination-out");
   });
 
@@ -519,9 +544,7 @@ describe("graph smoothing", () => {
     const xFrom = renderer.getLaneX(0);
     const xTo = renderer.getLaneX(8);
     const parentY = renderer.getRowY(1, 0);
-    const started = calls.some(
-      (c) => c.op === "moveTo" && Math.abs(c.args[0] - xFrom) < 0.5,
-    );
+    const started = calls.some((c) => c.op === "moveTo" && Math.abs(c.args[0] - xFrom) < 0.5);
     const turned = calls.some(
       (c) =>
         c.op === "bezierCurveTo" &&
@@ -531,9 +554,7 @@ describe("graph smoothing", () => {
     );
     const arrived = calls.some(
       (c) =>
-        c.op === "lineTo" &&
-        Math.abs(c.args[0] - xTo) < 0.5 &&
-        Math.abs(c.args[1] - parentY) < 0.5,
+        c.op === "lineTo" && Math.abs(c.args[0] - xTo) < 0.5 && Math.abs(c.args[1] - parentY) < 0.5,
     );
     expect(started, "edge must leave from the child's column").toBe(true);
     expect(turned, "edge must turn onto the parent's row with a single corner").toBe(true);
@@ -559,9 +580,7 @@ describe("graph smoothing", () => {
       row({ id: "b", lane: 0, active_lanes: [0] }),
     ]);
     expect(hop).toBeGreaterThan(linear);
-    expect(hop).toBe(
-      renderer.measureWidth([row({ id: "c", lane: 8, active_lanes: [8] })]),
-    );
+    expect(hop).toBe(renderer.measureWidth([row({ id: "c", lane: 8, active_lanes: [8] })]));
   });
 
   it("peels a merged-in branch once and descends its own stable column", () => {
@@ -599,9 +618,7 @@ describe("graph smoothing", () => {
     );
     const arrived = calls.some(
       (c) =>
-        c.op === "lineTo" &&
-        Math.abs(c.args[0] - x8) < 0.5 &&
-        Math.abs(c.args[1] - parentY) < 0.5,
+        c.op === "lineTo" && Math.abs(c.args[0] - x8) < 0.5 && Math.abs(c.args[1] - parentY) < 0.5,
     );
     expect(peeled, "merge edge must bend onto its column just below the merge").toBe(true);
     expect(arrived, "merge edge must descend to the parent on one column").toBe(true);

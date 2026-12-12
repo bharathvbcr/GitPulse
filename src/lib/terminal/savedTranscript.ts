@@ -93,7 +93,12 @@ export interface TranscriptReadOptions {
 
 export interface TranscriptDeps {
   /** `cmd_terminal_transcript`. */
-  readonly read: (args: { sessionId: string; maxBytes: number; redact: boolean; runId: string | null }) => Promise<unknown>;
+  readonly read: (args: {
+    sessionId: string;
+    maxBytes: number;
+    redact: boolean;
+    runId: string | null;
+  }) => Promise<unknown>;
   readonly deadlineMs: number;
 }
 
@@ -135,7 +140,8 @@ function nonNegativeInteger(value: unknown): number | null {
 
 /** Validates the host's answer at the boundary. A malformed answer is `failed`. */
 export function parseSavedTranscript(raw: unknown): SavedTranscript {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return failed("The terminal host's answer was not an object.");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return failed("The terminal host's answer was not an object.");
   const record = raw as Record<string, unknown>;
   switch (record.state) {
     case "missing":
@@ -164,14 +170,25 @@ function parseFound(record: Record<string, unknown>): SavedTranscript {
     return failed("The terminal host's transcript was malformed.");
   }
   const flags = ["truncated", "rotated", "clipped", "redacted", "live", "settled"] as const;
-  if (typeof record.data_b64 !== "string" || bytes === null || retained === null || gapMarkers === null || unrecordedBytes === null) {
+  if (
+    typeof record.data_b64 !== "string" ||
+    bytes === null ||
+    retained === null ||
+    gapMarkers === null ||
+    unrecordedBytes === null
+  ) {
     return failed("The terminal host's transcript was malformed.");
   }
   for (const flag of flags) {
-    if (typeof record[flag] !== "boolean") return failed("The terminal host's transcript was malformed.");
+    if (typeof record[flag] !== "boolean")
+      return failed("The terminal host's transcript was malformed.");
   }
   const recordingError = record.recording_error;
-  if (recordingError !== null && recordingError !== undefined && typeof recordingError !== "string") {
+  if (
+    recordingError !== null &&
+    recordingError !== undefined &&
+    typeof recordingError !== "string"
+  ) {
     return failed("The terminal host's transcript was malformed.");
   }
   const runId = record.run_id;
@@ -221,7 +238,9 @@ function decodeBase64Utf8(data: string): Uint8Array | null {
 export function transcriptNotices(found: FoundTranscript): string[] {
   const notices: string[] = [];
   if (found.rotated) {
-    notices.push("Earlier output was rotated away to keep the saved transcript within its size limit.");
+    notices.push(
+      "Earlier output was rotated away to keep the saved transcript within its size limit.",
+    );
   }
   if (found.clipped) {
     // `bytes` is counted after masking and `retained` before it, so with
@@ -242,9 +261,11 @@ export function transcriptNotices(found: FoundTranscript): string[] {
       `${found.unrecordedBytes.toLocaleString("en-US")} more byte${found.unrecordedBytes === 1 ? " was" : "s were"} dropped because the host couldn't save output fast enough, and the text does not mark where.`,
     );
   }
-  if (found.recordingError) notices.push(`The saved output may be incomplete: ${found.recordingError}`);
+  if (found.recordingError)
+    notices.push(`The saved output may be incomplete: ${found.recordingError}`);
   if (found.live) notices.push("This session is still running; more output may follow.");
-  if (!found.settled) notices.push("The host was still writing output when it answered; the end may be missing.");
+  if (!found.settled)
+    notices.push("The host was still writing output when it answered; the end may be missing.");
   if (found.redacted) notices.push("Secrets were masked.");
   return notices;
 }
@@ -253,6 +274,7 @@ export function transcriptNotices(found: FoundTranscript): string[] {
 // DCS/SOS/PM/APC strings ended by ST, and the two-byte escapes.
 const ESCAPES =
   // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[PX^_][^\u001b]*\u001b\\|\u001b[@-Z\\-_]|\u001b[ -/]+[0-~]/g;
 
 /**
@@ -279,6 +301,7 @@ export function transcriptPlainText(text: string): string {
       return eraseBackspaces(shown[shown.length - 1] ?? "");
     });
   // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   return lines.join("\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
 }
 

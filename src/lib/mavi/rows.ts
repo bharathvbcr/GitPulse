@@ -24,14 +24,24 @@ export type Row =
       readonly editedFiles: readonly string[];
     };
 
-export type ToolVerb = "read" | "edit" | "command" | "search" | "web" | "agent" | "plan" | "ask" | "other";
+export type ToolVerb =
+  | "read"
+  | "edit"
+  | "command"
+  | "search"
+  | "web"
+  | "agent"
+  | "plan"
+  | "ask"
+  | "other";
 
 const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
 
 export function verbOf(name: string): ToolVerb {
   if (name === "Read" || name === "NotebookRead") return "read";
   if (EDIT_TOOLS.has(name)) return "edit";
-  if (name === "Bash" || name === "BashOutput" || name === "KillShell" || name === "KillBash") return "command";
+  if (name === "Bash" || name === "BashOutput" || name === "KillShell" || name === "KillBash")
+    return "command";
   if (name === "Grep" || name === "Glob" || name === "LS") return "search";
   if (name === "WebFetch" || name === "WebSearch") return "web";
   if (name === "Task" || name === "Agent") return "agent";

@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  AVATAR_STYLES,
-  AVATAR_HIT_SLOP,
-  GraphRenderer,
-} from "../GraphRenderer";
+import { AVATAR_STYLES, AVATAR_HIT_SLOP, GraphRenderer } from "../GraphRenderer";
 import { authorIdentity } from "../../authors/authorIdentity";
 import { makeRecordingCtx, row } from "./recordingCtx";
 
@@ -30,7 +26,9 @@ describe("author-avatar column rendering", () => {
     });
 
     const identity = authorIdentity("Ada Lovelace", "ada@example.com");
-    const discs = calls.filter((c) => c.op === "arc" && Math.abs((c.x as number) - AVATAR_X) < 0.01);
+    const discs = calls.filter(
+      (c) => c.op === "arc" && Math.abs((c.x as number) - AVATAR_X) < 0.01,
+    );
     // Outer ring + body per row.
     expect(discs.length).toBe(rows.length * 2);
     const labels = calls.filter((c) => c.op === "fillText");
@@ -46,15 +44,29 @@ describe("author-avatar column rendering", () => {
     const rows = [row({ id: "a" })];
 
     const off = makeRecordingCtx();
-    renderer.render(off.ctx, rows, 0, 1, 0, undefined, { theme: THEME, viewportHeight: 800, showAvatars: false, avatarX: AVATAR_X });
+    renderer.render(off.ctx, rows, 0, 1, 0, undefined, {
+      theme: THEME,
+      viewportHeight: 800,
+      showAvatars: false,
+      avatarX: AVATAR_X,
+    });
     expect(off.calls.filter((c) => c.op === "fillText")).toHaveLength(0);
 
     const noX = makeRecordingCtx();
-    renderer.render(noX.ctx, rows, 0, 1, 0, undefined, { theme: THEME, viewportHeight: 800, showAvatars: true });
+    renderer.render(noX.ctx, rows, 0, 1, 0, undefined, {
+      theme: THEME,
+      viewportHeight: 800,
+      showAvatars: true,
+    });
     expect(noX.calls.filter((c) => c.op === "fillText")).toHaveLength(0);
 
     const nanX = makeRecordingCtx();
-    renderer.render(nanX.ctx, rows, 0, 1, 0, undefined, { theme: THEME, viewportHeight: 800, showAvatars: true, avatarX: Number.NaN });
+    renderer.render(nanX.ctx, rows, 0, 1, 0, undefined, {
+      theme: THEME,
+      viewportHeight: 800,
+      showAvatars: true,
+      avatarX: Number.NaN,
+    });
     expect(nanX.calls.filter((c) => c.op === "fillText")).toHaveLength(0);
   });
 
@@ -116,9 +128,25 @@ describe("avatar hit-testing", () => {
     const avatarX = 200;
     const r = AVATAR_STYLES.spacious.radius;
     const y = renderer.getRowY(0, 0);
-    const edge = renderer.getCommitAtPoint(avatarX + r + AVATAR_HIT_SLOP - 0.5, y, rows, 0, 1, 0, avatarX);
+    const edge = renderer.getCommitAtPoint(
+      avatarX + r + AVATAR_HIT_SLOP - 0.5,
+      y,
+      rows,
+      0,
+      1,
+      0,
+      avatarX,
+    );
     expect(edge?.id).toBe("a");
-    const outside = renderer.getCommitAtPoint(avatarX + r + AVATAR_HIT_SLOP + 6, y, rows, 0, 1, 0, avatarX);
+    const outside = renderer.getCommitAtPoint(
+      avatarX + r + AVATAR_HIT_SLOP + 6,
+      y,
+      rows,
+      0,
+      1,
+      0,
+      avatarX,
+    );
     expect(outside).toBeNull();
   });
 
@@ -147,7 +175,10 @@ describe("author-avatar profile pictures", () => {
     const renderer = new GraphRenderer();
     const image = {} as CanvasImageSource;
     const { ctx, calls } = makeRecordingCtx();
-    renderer.render(ctx, [row({ id: "a" })], 0, 1, 0, undefined, { ...opts, avatarImageFor: () => image });
+    renderer.render(ctx, [row({ id: "a" })], 0, 1, 0, undefined, {
+      ...opts,
+      avatarImageFor: () => image,
+    });
     expect(calls.filter((c) => c.op === "fillText")).toHaveLength(0);
     const idx = calls.findIndex((c) => c.op === "drawImage");
     expect(idx).toBeGreaterThan(0);
@@ -157,19 +188,33 @@ describe("author-avatar profile pictures", () => {
     expect(draw.w).toBe(r * 2);
     expect(draw.x).toBe(AVATAR_X - r);
     // A clip to the avatar circle immediately precedes the draw.
-    const clipIdx = calls.slice(0, idx).map((c) => c.op).lastIndexOf("clip");
+    const clipIdx = calls
+      .slice(0, idx)
+      .map((c) => c.op)
+      .lastIndexOf("clip");
     expect(clipIdx).toBeGreaterThan(-1);
-    const arcBeforeClip = calls.slice(0, clipIdx).filter((c) => c.op === "arc").pop();
+    const arcBeforeClip = calls
+      .slice(0, clipIdx)
+      .filter((c) => c.op === "arc")
+      .pop();
     expect(arcBeforeClip).toMatchObject({ x: AVATAR_X, r });
   });
 
   it("falls back to initials for rows whose image is not ready", () => {
     const renderer = new GraphRenderer();
     const { ctx, calls } = makeRecordingCtx();
-    renderer.render(ctx, [row({ id: "a" }), row({ id: "b", author_email: "bo@example.com", author_name: "Bo Peep" })], 0, 2, 0, undefined, {
-      ...opts,
-      avatarImageFor: (r) => (r.id === "a" ? ({} as CanvasImageSource) : null),
-    });
+    renderer.render(
+      ctx,
+      [row({ id: "a" }), row({ id: "b", author_email: "bo@example.com", author_name: "Bo Peep" })],
+      0,
+      2,
+      0,
+      undefined,
+      {
+        ...opts,
+        avatarImageFor: (r) => (r.id === "a" ? ({} as CanvasImageSource) : null),
+      },
+    );
     expect(calls.filter((c) => c.op === "drawImage")).toHaveLength(1);
     const labels = calls.filter((c) => c.op === "fillText");
     expect(labels).toHaveLength(1);
@@ -179,8 +224,14 @@ describe("author-avatar profile pictures", () => {
   it("keeps the ring when it draws a picture", () => {
     const renderer = new GraphRenderer();
     const { ctx, calls } = makeRecordingCtx();
-    renderer.render(ctx, [row({ id: "a" })], 0, 1, 0, undefined, { ...opts, avatarImageFor: () => ({}) as CanvasImageSource });
-    const ring = calls.find((c) => c.op === "arc" && c.x === AVATAR_X && (c.r as number) > renderer.getAvatarStyle().radius);
+    renderer.render(ctx, [row({ id: "a" })], 0, 1, 0, undefined, {
+      ...opts,
+      avatarImageFor: () => ({}) as CanvasImageSource,
+    });
+    const ring = calls.find(
+      (c) =>
+        c.op === "arc" && c.x === AVATAR_X && (c.r as number) > renderer.getAvatarStyle().radius,
+    );
     expect(ring).toBeTruthy();
   });
 });

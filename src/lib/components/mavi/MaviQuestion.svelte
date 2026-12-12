@@ -38,7 +38,9 @@
     const current = pickOf(index);
     let labels: string[];
     if (multi) {
-      labels = current.labels.includes(label) ? current.labels.filter((l) => l !== label) : [...current.labels, label];
+      labels = current.labels.includes(label)
+        ? current.labels.filter((l) => l !== label)
+        : [...current.labels, label];
     } else {
       labels = [label];
     }
@@ -47,10 +49,18 @@
   }
   function typeOther(index: number, value: string, multi: boolean) {
     const current = pickOf(index);
-    picks[index] = { labels: multi ? current.labels : value.trim() ? [] : current.labels, other: value };
+    picks[index] = {
+      labels: multi ? current.labels : value.trim() ? [] : current.labels,
+      other: value,
+    };
   }
 
-  let answers = $derived(buildAnswers(questions, questions.map((_, i) => picks[i])));
+  let answers = $derived(
+    buildAnswers(
+      questions,
+      questions.map((_, i) => picks[i]),
+    ),
+  );
 
   async function run(action: () => Promise<void>) {
     if (busy) return;

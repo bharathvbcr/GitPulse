@@ -16,7 +16,14 @@ function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
 describe("export then import", () => {
   it("round-trips the window as it is", () => {
     const exported = exportCurrentTheme(
-      prefs({ radiusScale: 1.25, fontUi: "Inter", fontMono: "JetBrains Mono", fieldHue: 40, fieldLevel: "subtle", customAccent: "#3b5bdb" }),
+      prefs({
+        radiusScale: 1.25,
+        fontUi: "Inter",
+        fontMono: "JetBrains Mono",
+        fieldHue: 40,
+        fieldLevel: "subtle",
+        customAccent: "#3b5bdb",
+      }),
       "dark",
       "Round and blue",
     );
@@ -52,7 +59,10 @@ describe("export then import", () => {
   it("carries an applied theme's palette through, so it imports back to the same palette", () => {
     const first = exportCurrentTheme(prefs(), "dark", "Seed");
     if (!first.ok) throw new Error("fixture");
-    const custom = { ...first.theme, colors: { ...first.theme.colors, base: "#101a2b", contrast: 0.6 } };
+    const custom = {
+      ...first.theme,
+      colors: { ...first.theme.colors, base: "#101a2b", contrast: 0.6 },
+    };
     const again = exportCurrentTheme(prefs({ customTheme: custom }), "dark", "Again");
     expect(again.ok).toBe(true);
     if (!again.ok) return;
@@ -75,7 +85,10 @@ describe("importing an untrusted file", () => {
   });
 
   it.each([
-    ["a CSS string in a colour", { ...good, colors: { ...good.colors, accent: "red; background: url(//evil)" } }],
+    [
+      "a CSS string in a colour",
+      { ...good, colors: { ...good.colors, accent: "red; background: url(//evil)" } },
+    ],
     ["url() in the name", { ...good, name: "url(https://evil.example/x)" }],
     ["a filter key", { ...good, filter: "blur(4px)" }],
     ["a blur key", { ...good, blur: 40 }],
@@ -113,7 +126,9 @@ describe("importing an untrusted file", () => {
   });
 
   it("never half-applies: a failed import returns no theme at all", () => {
-    const result = importThemeText(JSON.stringify({ ...good, colors: { base: "#14101f", accent: 7 } }));
+    const result = importThemeText(
+      JSON.stringify({ ...good, colors: { base: "#14101f", accent: 7 } }),
+    );
     expect(result.ok).toBe(false);
     expect("theme" in result).toBe(false);
   });
@@ -147,7 +162,10 @@ describe("themeToPatch", () => {
       colors: { base: "#14101f", accent: "#c08cff" },
     });
     if (!parsed.ok) throw new Error("fixture");
-    const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
+    const plan = planAppearance(prefs(themeToPatch(parsed.theme)), {
+      theme: "dark",
+      nativeMaterial: true,
+    });
     expect(plan.vars["--c-bg"]).toBeDefined();
   });
 });

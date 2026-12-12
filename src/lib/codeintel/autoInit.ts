@@ -42,11 +42,7 @@
  */
 
 import { writable } from "svelte/store";
-import {
-  isDeferredUnderLoad,
-  jitteredRetryDelayMs,
-  MAX_DEFERRED_RETRIES,
-} from "../async/deferral";
+import { isDeferredUnderLoad, jitteredRetryDelayMs, MAX_DEFERRED_RETRIES } from "../async/deferral";
 import type { BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { initializeDevcouncil } from "./client";

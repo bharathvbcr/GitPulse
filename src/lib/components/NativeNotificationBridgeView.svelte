@@ -9,7 +9,13 @@
   import { backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import Logo from "./Logo.svelte";
-  import type { Attention, NotificationDelivery, Repository, Task, WorkspaceCard } from "../workbench/client";
+  import type {
+    Attention,
+    NotificationDelivery,
+    Repository,
+    Task,
+    WorkspaceCard,
+  } from "../workbench/client";
   let {
     initialCurrent = null,
     initialNotice = null,
@@ -19,14 +25,23 @@
     initialNotice?: Attention | null;
     initialError?: string;
   } = $props();
-  let current = $state<NotificationDelivery | null>(untrack(() => initialCurrent)), notice = $state<Attention | null>(untrack(() => initialNotice)), task = $state<Task | null>(null);
-  let repositories = $state<Repository[]>([]), workspaces = $state<WorkspaceCard[]>([]);
+  let current = $state<NotificationDelivery | null>(untrack(() => initialCurrent)),
+    notice = $state<Attention | null>(untrack(() => initialNotice)),
+    task = $state<Task | null>(null);
+  let repositories = $state<Repository[]>([]),
+    workspaces = $state<WorkspaceCard[]>([]);
   let Editor = $state<typeof import("./TaskEditor.svelte").default | null>(null);
-  let error = $state(untrack(() => initialError)), busy = $state(false);
-  let disposed = false, loading = false, again = false;
+  let error = $state(untrack(() => initialError)),
+    busy = $state(false);
+  let disposed = false,
+    loading = false,
+    again = false;
   async function receive() {
     if (disposed || current || !isTauri()) return;
-    if (loading) { again = true; return; }
+    if (loading) {
+      again = true;
+      return;
+    }
     loading = true;
     try {
       const client = await import("../workbench/client");
@@ -35,45 +50,90 @@
       // The read worked, so an earlier failure's card no longer describes anything.
       error = "";
       if (!activation) return;
-      current = activation; error = "";
+      current = activation;
+      error = "";
       const latest = await client.getAttention(activation.id);
       if (disposed) return;
-      if (latest.task_id !== activation.task_id) throw new Error("Notification target does not match its saved delivery.");
+      if (latest.task_id !== activation.task_id)
+        throw new Error("Notification target does not match its saved delivery.");
       notice = latest;
       if (latest.target_status === "task_deleted" || latest.target_status === "unavailable") return;
       const value = await client.getTask(latest.task_id);
       const [repos, workspace, editor] = await Promise.all([
         Promise.all(value.repository_ids.map((id) => client.getRepository(id))),
-        value.home_workspace_id ? client.getWorkspace(value.home_workspace_id) : Promise.resolve(null),
+        value.home_workspace_id
+          ? client.getWorkspace(value.home_workspace_id)
+          : Promise.resolve(null),
         import("./TaskEditor.svelte"),
       ]);
       if (disposed) return;
-      task = value; repositories = repos; workspaces = workspace ? [{ ...workspace, repository_count: workspace.repository_ids.length }] : []; Editor = editor.default;
-    } catch (cause) { if (!disposed) error = cause instanceof Error ? describeError(cause, "notification-bridge") : "Couldn't open the saved notification. Open the activity inbox."; }
-    finally { loading = false; if (again) { again = false; void receive(); } }
+      task = value;
+      repositories = repos;
+      workspaces = workspace
+        ? [{ ...workspace, repository_count: workspace.repository_ids.length }]
+        : [];
+      Editor = editor.default;
+    } catch (cause) {
+      if (!disposed)
+        error =
+          cause instanceof Error
+            ? describeError(cause, "notification-bridge")
+            : "Couldn't open the saved notification. Open the activity inbox.";
+    } finally {
+      loading = false;
+      if (again) {
+        again = false;
+        void receive();
+      }
+    }
   }
   async function close() {
-    if (!current || busy) return; busy = true; error = "";
+    if (!current || busy) return;
+    busy = true;
+    error = "";
     try {
       const { acknowledgeNotification } = await import("../workbench/client");
       await acknowledgeNotification(current.id);
       if (disposed) return;
-      current = null; task = null; notice = null; Editor = null;
+      current = null;
+      task = null;
+      notice = null;
+      Editor = null;
       await receive();
-    } catch (cause) { if (!disposed) error = cause instanceof Error ? describeError(cause, "notification-bridge") : "Couldn't acknowledge this notification. Try closing again."; }
-    finally { if (!disposed) busy = false; }
+    } catch (cause) {
+      if (!disposed)
+        error =
+          cause instanceof Error
+            ? describeError(cause, "notification-bridge")
+            : "Couldn't acknowledge this notification. Try closing again.";
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
   onMount(() => {
     if (!isTauri()) return;
     const listeners = createListenerTracker();
     void receive();
-    void listen("workbench-notification-open", () => { void receive(); }).then((unlisten) => {
-      listeners.track(unlisten);
-      if (!listeners.disposed) void receive();
-    }).catch(() => { if (!disposed) error = "Native activation updates are unavailable. Open the activity inbox."; });
-    const focus = () => { void receive(); }; window.addEventListener("focus", focus);
+    void listen("workbench-notification-open", () => {
+      void receive();
+    })
+      .then((unlisten) => {
+        listeners.track(unlisten);
+        if (!listeners.disposed) void receive();
+      })
+      .catch(() => {
+        if (!disposed)
+          error = "Native activation updates are unavailable. Open the activity inbox.";
+      });
+    const focus = () => {
+      void receive();
+    };
+    window.addEventListener("focus", focus);
     listeners.track(() => window.removeEventListener("focus", focus));
-    return () => { disposed = true; listeners.dispose(); };
+    return () => {
+      disposed = true;
+      listeners.dispose();
+    };
   });
 </script>
 

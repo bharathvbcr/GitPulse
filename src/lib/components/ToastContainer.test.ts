@@ -76,7 +76,9 @@ describe("the live region exists before the content lands in it", () => {
     expect(cards).not.toContain("aria-live");
     expect(source).toContain('aria-live="assertive"');
     expect(source).toContain('aria-live="polite"');
-    expect(source.indexOf('aria-live="assertive"')).toBeLessThan(source.indexOf('data-testid="toast-pile"'));
+    expect(source.indexOf('aria-live="assertive"')).toBeLessThan(
+      source.indexOf('data-testid="toast-pile"'),
+    );
   });
 
   it("announces errors assertively and everything else politely", () => {
@@ -94,11 +96,25 @@ describe("the live region exists before the content lands in it", () => {
 
     // Walk the rendered markup with an ancestor stack: a button whose ancestor
     // is aria-hidden is focusable-but-invisible to assistive tech.
-    const VOID = new Set(["br", "hr", "img", "input", "meta", "link", "path", "circle", "line", "rect", "polyline"]);
+    const VOID = new Set([
+      "br",
+      "hr",
+      "img",
+      "input",
+      "meta",
+      "link",
+      "path",
+      "circle",
+      "line",
+      "rect",
+      "polyline",
+    ]);
     const stack: { tag: string; hidden: boolean }[] = [];
     const buttonsUnderHidden: string[] = [];
     const hiddenText: string[] = [];
-    for (const m of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>|([^<]+)/g)) {
+    for (const m of html.matchAll(
+      /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>|([^<]+)/g,
+    )) {
       if (m[0].startsWith("<!--")) continue;
       if (m[5] !== undefined) {
         if (stack.some((s) => s.hidden) && m[5].trim()) hiddenText.push(m[5].trim());
@@ -110,7 +126,8 @@ describe("the live region exists before the content lands in it", () => {
         continue;
       }
       const hidden = /aria-hidden="true"/.test(attrs);
-      if (tag === "button" && (hidden || stack.some((s) => s.hidden))) buttonsUnderHidden.push(attrs);
+      if (tag === "button" && (hidden || stack.some((s) => s.hidden)))
+        buttonsUnderHidden.push(attrs);
       if (!selfClose && !VOID.has(tag)) stack.push({ tag, hidden });
     }
     expect(buttonsUnderHidden).toEqual([]);
@@ -119,7 +136,12 @@ describe("the live region exists before the content lands in it", () => {
     expect(hiddenText).not.toContain("Undo");
 
     const pile = body.slice(body.indexOf('data-testid="toast-pile"'));
-    expect(body.slice(body.lastIndexOf("<div", body.indexOf('data-testid="toast-pile"')), body.indexOf('data-testid="toast-pile"'))).not.toContain("aria-hidden");
+    expect(
+      body.slice(
+        body.lastIndexOf("<div", body.indexOf('data-testid="toast-pile"')),
+        body.indexOf('data-testid="toast-pile"'),
+      ),
+    ).not.toContain("aria-hidden");
     expect(pile).toContain('aria-label="Undo: Created branch topic"');
     // Stacked toasts must not offer identical, context-free Dismiss buttons.
     expect(pile).toContain('aria-label="Dismiss: Created branch topic"');
@@ -142,15 +164,22 @@ describe("the live region exists before the content lands in it", () => {
     expect(source).toContain("onfocusout={release}");
     expect(source).toContain("toastStore.pauseAll()");
     expect(source).toContain("toastStore.resumeAll()");
-    expect(source).toContain('event.type === "focusout" && focusStayedInside(pile, event.relatedTarget)');
+    expect(source).toContain(
+      'event.type === "focusout" && focusStayedInside(pile, event.relatedTarget)',
+    );
     expect(source).toContain('event.type === "mouseleave" && focusStayedInside(pile, active)');
     expect(source).toContain("toasts.slice(-stack.shown)");
     const style = source.slice(source.indexOf("<style>"));
-    expect(style).not.toMatch(/background(?:-color)?:\s*rgb\(var\(--c-(?:bg|surface|surface-hover)\)\)/);
+    expect(style).not.toMatch(
+      /background(?:-color)?:\s*rgb\(var\(--c-(?:bg|surface|surface-hover)\)\)/,
+    );
   });
 
   it("keeps an action's toast when the action reports it did not complete", () => {
-    const handler = source.slice(source.indexOf("async function handleAction"), source.indexOf("let expanded"));
+    const handler = source.slice(
+      source.indexOf("async function handleAction"),
+      source.indexOf("let expanded"),
+    );
     expect(handler).toContain("=== false");
     expect(handler).toMatch(/if \(!keep\)\s*{?\s*toastStore\.dismiss\(toast\.id\)/);
   });

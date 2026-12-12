@@ -82,7 +82,10 @@ export interface ResourceBudgetTargets {
  * skipped, so one bad value from a backend cannot stop the others applying;
  * counts are floored and never below one, a grace never below zero.
  */
-export function applyResourceBudgets(budgets: ResourceBudgets, targets: ResourceBudgetTargets): void {
+export function applyResourceBudgets(
+  budgets: ResourceBudgets,
+  targets: ResourceBudgetTargets,
+): void {
   if (Number.isFinite(budgets.gpu_contexts)) {
     targets.slots.setCap(Math.max(1, Math.floor(budgets.gpu_contexts)));
   }
@@ -103,5 +106,7 @@ export function bindResourceBudgets(
   profile: { subscribe(run: (value: { budgets: ResourceBudgets } | null) => void): () => void },
   targets: ResourceBudgetTargets,
 ): () => void {
-  return profile.subscribe((value) => applyResourceBudgets(value?.budgets ?? COMPACT_BUDGETS, targets));
+  return profile.subscribe((value) =>
+    applyResourceBudgets(value?.budgets ?? COMPACT_BUDGETS, targets),
+  );
 }

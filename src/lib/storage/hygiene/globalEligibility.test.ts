@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { cleanupAllowed, coverageNotice, itemStatusLabel, runRowsSummary, scheduledWaitNotice } from "./globalEligibility";
+import {
+  cleanupAllowed,
+  coverageNotice,
+  itemStatusLabel,
+  runRowsSummary,
+  scheduledWaitNotice,
+} from "./globalEligibility";
 import type { CleanerCandidate, CleanerInventory, CleanerRun } from "./globalTypes";
 
 const candidate: CleanerCandidate = {
@@ -69,8 +75,16 @@ describe("coverageNotice", () => {
 
 describe("run rows", () => {
   const run = (over: Partial<CleanerRun> = {}): CleanerRun => ({
-    id: "r", trigger: "scheduled", started_at: 0, finished_at: 1, status: "completed_with_skips",
-    repositories: 3, partial: false, issues: [], items: [], ...over,
+    id: "r",
+    trigger: "scheduled",
+    started_at: 0,
+    finished_at: 1,
+    status: "completed_with_skips",
+    repositories: 3,
+    partial: false,
+    issues: [],
+    items: [],
+    ...over,
   });
   it("never shows a check the host shed as a refusal", () => {
     expect(itemStatusLabel("unexamined")).toBe("couldn't examine");

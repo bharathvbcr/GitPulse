@@ -8,7 +8,12 @@
  * when the host said the foreground is busy.
  */
 
-import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
+import {
+  displayName,
+  isCaseInsensitiveFs,
+  sameRepo,
+  type PathIdentityOptions,
+} from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import { waitingLabel } from "../health/leases";
 import type { LeaseWaiter } from "../stores/hostLoadStore";
@@ -127,7 +132,10 @@ function processBaseName(process: string | null | undefined): string {
 function inferLauncherKind(session: Pick<PillSession, "launcher" | "label">): TabKind {
   if (session.launcher) return session.launcher;
   const lower = session.label.trim().toLowerCase();
-  return LAUNCHERS.find((item) => item.label.toLowerCase() === lower || item.kind === lower)?.kind ?? "shell";
+  return (
+    LAUNCHERS.find((item) => item.label.toLowerCase() === lower || item.kind === lower)?.kind ??
+    "shell"
+  );
 }
 
 /** Session title when meaningful, else the registry label. Never a command. */
@@ -247,7 +255,10 @@ export function terminalPillView(
   const views = ranked.map((session): PillSessionView => {
     const context = input.activity?.[session.key] ?? null;
     const launcherKind = inferLauncherKind(session);
-    const waiting = session.sessionId && input.buildQueue ? waitingLabel(input.buildQueue, session.sessionId) : null;
+    const waiting =
+      session.sessionId && input.buildQueue
+        ? waitingLabel(input.buildQueue, session.sessionId)
+        : null;
     const phrase = waiting ?? activityPhrase(session.status, context, launcherKind);
     const place = placeOf(context?.cwd ?? session.checkout, context?.repo_dir);
     const agentLabel = launcherLabel(launcherKind);
@@ -257,8 +268,13 @@ export function terminalPillView(
         ? stripLeadingStatusIcon(rawTitle)
         : "";
     const displayTitle = meaningfulTitle ? clip(meaningfulTitle, 56) : null;
-    const checkoutDesc = describeCheckout(session.checkout ?? session.repoPath, checkouts, identity);
-    let repository = checkoutDesc.repository || displayName(session.repoPath).trim() || "Repository";
+    const checkoutDesc = describeCheckout(
+      session.checkout ?? session.repoPath,
+      checkouts,
+      identity,
+    );
+    let repository =
+      checkoutDesc.repository || displayName(session.repoPath).trim() || "Repository";
     let rawCheckoutName = checkoutDesc.checkout;
     if (
       !rawCheckoutName &&

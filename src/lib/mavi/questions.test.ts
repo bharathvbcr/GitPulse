@@ -50,7 +50,9 @@ describe("parseQuestions", () => {
     expect(parseQuestions({})).toBeNull();
     expect(parseQuestions({ questions: [] })).toBeNull();
     expect(parseQuestions({ questions: [{ header: "x" }] })).toBeNull();
-    expect(parseQuestions({ questions: Array.from({ length: 5 }, () => ({ question: "q" })) })).toBeNull();
+    expect(
+      parseQuestions({ questions: Array.from({ length: 5 }, () => ({ question: "q" })) }),
+    ).toBeNull();
   });
 });
 
@@ -72,7 +74,10 @@ describe("answers", () => {
     const picks = [{ labels: ["Quick"], other: "" }, undefined];
     expect(buildAnswers([single, multi], picks)).toBeNull();
     picks[1] = { labels: ["lint"], other: "" };
-    expect(buildAnswers([single, multi], picks)).toEqual({ "Which scope?": "Quick", "Which checks?": "lint" });
+    expect(buildAnswers([single, multi], picks)).toEqual({
+      "Which scope?": "Quick",
+      "Which checks?": "lint",
+    });
   });
 
   it("encodes only the answers, never an updatedInput", () => {
@@ -81,7 +86,8 @@ describe("answers", () => {
   });
 
   it("reads the answers back out of the tool result", () => {
-    const result = 'User has answered your questions: "Which scope?"="Full", "Which checks?"="lint, tests". You can now continue.';
+    const result =
+      'User has answered your questions: "Which scope?"="Full", "Which checks?"="lint, tests". You can now continue.';
     expect(answersFromResult(result)).toEqual([
       { question: "Which scope?", answer: "Full" },
       { question: "Which checks?", answer: "lint, tests" },
@@ -104,7 +110,16 @@ describe("the timeline", () => {
               type: "tool_use",
               id: "t1",
               name: "AskUserQuestion",
-              input: { questions: [{ question: "Which scope?", header: "Scope", multiSelect: false, options: [{ label: "A" }, { label: "B" }] }] },
+              input: {
+                questions: [
+                  {
+                    question: "Which scope?",
+                    header: "Scope",
+                    multiSelect: false,
+                    options: [{ label: "A" }, { label: "B" }],
+                  },
+                ],
+              },
             },
           ],
         },
@@ -127,7 +142,12 @@ describe("the timeline", () => {
       JSON.stringify({
         type: "control_request",
         request_id: "q1",
-        request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: "t1", input: {} },
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "AskUserQuestion",
+          tool_use_id: "t1",
+          input: {},
+        },
       }),
     );
     expect(toRows(state.items, "/repo").map((r) => r.kind)).toEqual(["approval"]);

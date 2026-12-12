@@ -27,7 +27,11 @@ describe("peerInbox", () => {
   beforeEach(() => invoke.mockReset());
 
   it("reads a wake and refuses a payload that names no message", () => {
-    expect(parsePeerWake(wire())).toMatchObject({ msgId: "m1", sessionId: "term-1", fromPeer: "claude:other" });
+    expect(parsePeerWake(wire())).toMatchObject({
+      msgId: "m1",
+      sessionId: "term-1",
+      fromPeer: "claude:other",
+    });
     expect(parsePeerWake(wire({ msg_id: undefined }))).toBeNull();
     expect(parsePeerWake(null)).toBeNull();
     expect(parsePeerWake("x")).toBeNull();
@@ -36,8 +40,12 @@ describe("peerInbox", () => {
   it("matches a wake by terminal id or by conversation id regardless of case", () => {
     const wake = parsePeerWake(wire())!;
     expect(peerWakeMatchesTab(wake, { sessionId: "term-1", providerSessionId: null })).toBe(true);
-    expect(peerWakeMatchesTab(wake, { sessionId: "term-9", providerSessionId: "aaaa-1111" })).toBe(true);
-    expect(peerWakeMatchesTab(wake, { sessionId: "term-9", providerSessionId: "bbbb" })).toBe(false);
+    expect(peerWakeMatchesTab(wake, { sessionId: "term-9", providerSessionId: "aaaa-1111" })).toBe(
+      true,
+    );
+    expect(peerWakeMatchesTab(wake, { sessionId: "term-9", providerSessionId: "bbbb" })).toBe(
+      false,
+    );
     expect(peerWakeMatchesTab(wake, { sessionId: null, providerSessionId: null })).toBe(false);
   });
 
@@ -55,10 +63,16 @@ describe("peerInbox", () => {
 
   it("picks the newest wake that is for the tab", () => {
     const pending = parsePeerInboxPending({
-      wakes: [wire({ msg_id: "old" }), wire({ msg_id: "other", session_id: "term-2", provider_session_id: null }), wire({ msg_id: "new" })],
+      wakes: [
+        wire({ msg_id: "old" }),
+        wire({ msg_id: "other", session_id: "term-2", provider_session_id: null }),
+        wire({ msg_id: "new" }),
+      ],
       auto_wake: null,
     });
-    expect(newestWakeFor(pending, { sessionId: "term-1", providerSessionId: null })?.msgId).toBe("new");
+    expect(newestWakeFor(pending, { sessionId: "term-1", providerSessionId: null })?.msgId).toBe(
+      "new",
+    );
     expect(newestWakeFor(pending, { sessionId: "none", providerSessionId: null })).toBeNull();
   });
 
@@ -77,6 +91,10 @@ describe("peerInbox", () => {
   it("persists the toggle through cmd_peer_set_auto_wake", async () => {
     invoke.mockResolvedValue(true);
     await expect(persistPeerAutoWake("/r", "term-1", true)).resolves.toBe(true);
-    expect(invoke).toHaveBeenCalledWith("cmd_peer_set_auto_wake", { repoPath: "/r", sessionId: "term-1", enabled: true });
+    expect(invoke).toHaveBeenCalledWith("cmd_peer_set_auto_wake", {
+      repoPath: "/r",
+      sessionId: "term-1",
+      enabled: true,
+    });
   });
 });

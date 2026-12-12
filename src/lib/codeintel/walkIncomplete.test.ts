@@ -55,28 +55,20 @@ describe("summarizeWalkIncomplete", () => {
   });
 
   it("keeps genuinely distinct qualifications", () => {
-    const text = summarizeWalkIncomplete([
-      "parse loss",
-      "depth capped",
-      "parse loss",
-    ])!;
+    const text = summarizeWalkIncomplete(["parse loss", "depth capped", "parse loss"])!;
     expect(text).toContain("parse loss");
     expect(text).toContain("depth capped");
     expect(text.split("parse loss").length - 1).toBe(1);
   });
 
   it("is stable when run twice on its own output", () => {
-    const first = summarizeWalkIncomplete(
-      Array.from({ length: 8 }, (_, i) => seedWalk(80 + i)),
-    )!;
+    const first = summarizeWalkIncomplete(Array.from({ length: 8 }, (_, i) => seedWalk(80 + i)))!;
     const second = summarizeWalkIncomplete([first]);
     expect(second).toBe(first);
   });
 
   it("keeps merging when a prior summary is appended with a new walk", () => {
-    const prior = summarizeWalkIncomplete(
-      Array.from({ length: 10 }, (_, i) => seedWalk(100 + i)),
-    )!;
+    const prior = summarizeWalkIncomplete(Array.from({ length: 10 }, (_, i) => seedWalk(100 + i)))!;
     const text = summarizeWalkIncomplete([prior, seedWalk(5000)])!;
     expect(text).toContain("11 seeds");
     expect(text).toContain("100\u20135000");
@@ -108,10 +100,7 @@ describe("summarizeWalkIncomplete", () => {
       "overflow 9007199254740994 traversed",
     ])!;
     expect(first).toContain("2 similar");
-    const text = summarizeWalkIncomplete([
-      first,
-      "overflow 9007199254740995 traversed",
-    ])!;
+    const text = summarizeWalkIncomplete([first, "overflow 9007199254740995 traversed"])!;
     expect(text).toContain("3 similar");
     expect(text.split("overflow").length - 1).toBe(1);
   });
@@ -133,13 +122,7 @@ describe("summarizeWalkIncomplete", () => {
   });
 
   it("survives mixed joiners, unicode, empty slots, and a leading separator", () => {
-    const text = summarizeWalkIncomplete([
-      " · a; ; b · ",
-      "a",
-      "café 12",
-      "café 99",
-      "\n\tb\n",
-    ])!;
+    const text = summarizeWalkIncomplete([" · a; ; b · ", "a", "café 12", "café 99", "\n\tb\n"])!;
     expect(text).toContain("a");
     expect(text).toContain("b");
     expect(text).toContain("café 12\u201399");
@@ -158,9 +141,7 @@ describe("summarizeWalkIncomplete", () => {
   });
 
   it("bounds a tooltip independently of the display budget", () => {
-    const text = tooltipWalkIncomplete(
-      Array.from({ length: 30 }, (_, i) => seedWalk(1_000 + i)),
-    )!;
+    const text = tooltipWalkIncomplete(Array.from({ length: 30 }, (_, i) => seedWalk(1_000 + i)))!;
     expect(text.length).toBeLessThanOrEqual(WALK_INCOMPLETE_TOOLTIP_CHARS);
     expect(text.split("repository-wide counts").length - 1).toBeLessThanOrEqual(1);
   });
@@ -178,9 +159,7 @@ describe("summarizeWalkIncomplete", () => {
   });
 
   it("does not double-count a summary concatenated with itself", () => {
-    const first = summarizeWalkIncomplete(
-      Array.from({ length: 8 }, (_, i) => seedWalk(80 + i)),
-    )!;
+    const first = summarizeWalkIncomplete(Array.from({ length: 8 }, (_, i) => seedWalk(80 + i)))!;
     const twice = summarizeWalkIncomplete([first, first])!;
     expect(twice).toBe(first);
     expect(twice).toContain("8 seeds");

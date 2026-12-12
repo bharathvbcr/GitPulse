@@ -78,15 +78,21 @@ beforeEach(() => {
     unreachable_total: 1,
     gaining_total: 0,
   } as unknown as ResetPreview;
-  for (const fn of [createBranch, resetTo, askText, askConfirm, invoke, captureTarget]) fn.mockClear();
+  for (const fn of [createBranch, resetTo, askText, askConfirm, invoke, captureTarget])
+    fn.mockClear();
 });
 
 describe("createBranchAt", () => {
   it("names the repository before asking, then creates the branch there", async () => {
     expect(await createBranchAt(OID, "HEAD@{1}")).toBe(true);
     expect(order.slice(0, 2)).toEqual(["capture", "askText"]);
-    expect(createBranch).toHaveBeenCalledWith("recovered/work", OID, { tabId: "tab-a", path: "/r/a" });
-    expect(String((askText.mock.calls[0]![0] as { message: string }).message)).toContain("HEAD@{1}");
+    expect(createBranch).toHaveBeenCalledWith("recovered/work", OID, {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+    expect(String((askText.mock.calls[0]![0] as { message: string }).message)).toContain(
+      "HEAD@{1}",
+    );
   });
 
   it("does nothing when the prompt is cancelled or blank", async () => {

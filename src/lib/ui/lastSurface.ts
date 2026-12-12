@@ -31,7 +31,7 @@ export function classifySurface(target: unknown): Surface | null {
 /** Events only a person produces; `focusin` is deliberately absent (see `createLastSurface`). */
 const USER_EVENTS = ["pointerdown", "keyup"] as const;
 
-type ListenerHost =Pick<Document, "addEventListener" | "removeEventListener">;
+type ListenerHost = Pick<Document, "addEventListener" | "removeEventListener">;
 
 /**
  * The surface the user last interacted with, null until they have. Only what a
@@ -59,4 +59,6 @@ export function createLastSurface(host: ListenerHost | undefined): Readable<Surf
   });
 }
 
-export const lastSurface = createLastSurface(typeof document === "undefined" ? undefined : document);
+export const lastSurface = createLastSurface(
+  typeof document === "undefined" ? undefined : document,
+);

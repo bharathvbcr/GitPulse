@@ -89,7 +89,11 @@ function fakeHost() {
   };
 
   return {
-    doc: doc as unknown as EventTarget & { hidden: boolean; visibilityState: string; hasFocus: () => boolean },
+    doc: doc as unknown as EventTarget & {
+      hidden: boolean;
+      visibilityState: string;
+      hasFocus: () => boolean;
+    },
     win: win as unknown as EventTarget,
     blur() {
       focused = false;

@@ -5,13 +5,20 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { buildMenuState } from "./menuState";
 import { createMenuSync } from "./menuSync";
 
-const state = () => buildMenuState(get(createRepoStore({ storage: null })), get(interfaceStore), "system", {}, false);
+const state = () =>
+  buildMenuState(get(createRepoStore({ storage: null })), get(interfaceStore), "system", {}, false);
 afterEach(() => vi.useRealTimers());
 describe("serialized native menu updates", () => {
   it("coalesces scalar presentation values without dropping zero", async () => {
     let release: () => void = () => {};
-    const send = vi.fn<(value: number) => Promise<void>>()
-      .mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }))
+    const send = vi
+      .fn<(value: number) => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      )
       .mockResolvedValue(undefined);
     const sync = createMenuSync(send, vi.fn());
     sync.update(400);
@@ -23,7 +30,15 @@ describe("serialized native menu updates", () => {
   });
   it("coalesces a burst to its latest state and does not apply unchanged snapshots", async () => {
     let release: () => void = () => {};
-    const send = vi.fn().mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; })).mockResolvedValue(undefined);
+    const send = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockResolvedValue(undefined);
     const sync = createMenuSync(send, vi.fn());
     const first = state();
     sync.update(first);
@@ -65,9 +80,16 @@ describe("serialized native menu updates", () => {
   it("delivers a newer snapshot queued while the last retry fails", async () => {
     vi.useFakeTimers();
     let rejectLast: (error: Error) => void = () => {};
-    const send = vi.fn().mockRejectedValueOnce(new Error("offline"))
+    const send = vi
+      .fn()
       .mockRejectedValueOnce(new Error("offline"))
-      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectLast = reject; }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectLast = reject;
+          }),
+      )
       .mockResolvedValue(undefined);
     const sync = createMenuSync(send, vi.fn());
     sync.update(state());

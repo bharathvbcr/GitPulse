@@ -80,9 +80,7 @@ describe("backoff", () => {
 
   it("returns the base interval for values that are not counts", () => {
     for (const failures of [Number.NaN, Number.POSITIVE_INFINITY, -1, -1e9]) {
-      expect(backoffDelayMs(failures, LIMITS), `failures=${failures}`).toBe(
-        LIMITS.baseIntervalMs,
-      );
+      expect(backoffDelayMs(failures, LIMITS), `failures=${failures}`).toBe(LIMITS.baseIntervalMs);
     }
   });
 

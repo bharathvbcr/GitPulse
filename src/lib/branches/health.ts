@@ -115,11 +115,7 @@ export function branchHealth(
   //    The same rule as the backend's `is_ancestry_merged`: the base has moved
   //    past the branch. One sitting at the base's own tip is as likely a fresh
   //    branch as a finished one, so it is not called merged.
-  if (
-    branch.commits_ahead_of_base === 0 &&
-    branch.commits_behind_base > 0 &&
-    branch.compared_to
-  ) {
+  if (branch.commits_ahead_of_base === 0 && branch.commits_behind_base > 0 && branch.compared_to) {
     return {
       code: "merged",
       level: "info",

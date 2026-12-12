@@ -4,7 +4,11 @@ import { mockIPCWithEvents } from "../../../harness/tauriMocks";
 import { invoke } from "../../../src/lib/ipc/invoke";
 import StatusPopover from "../../../src/lib/desktop/StatusPopover.svelte";
 import type { MenuAgentRequest, MenuState } from "../../../src/lib/desktop/menuState";
-import { makeMenuAgentRequest, makeMenuState, makeMenuStateWithRequests } from "../helpers/fixtures";
+import {
+  makeMenuAgentRequest,
+  makeMenuState,
+  makeMenuStateWithRequests,
+} from "../helpers/fixtures";
 
 const LOGO_TRUNK_FRAGMENT = "M23.8 9.0A10.5";
 
@@ -67,7 +71,9 @@ function buildScenarioSnapshot(): MenuState {
     });
   }
   if (scenario === "overflow") {
-    const requests = Array.from({ length: 8 }, (_, i) => sampleReq(i + 1, i % 2 === 0 ? "claude" : "agy"));
+    const requests = Array.from({ length: 8 }, (_, i) =>
+      sampleReq(i + 1, i % 2 === 0 ? "claude" : "agy"),
+    );
     return makeMenuStateWithRequests(requests, {
       agentsRunning: 2,
       agentsInformational: 1,
@@ -165,12 +171,16 @@ try {
   dataSummary.renderedRequestButtons = focusRequestButtons.length;
 
   if (scenario === "none") {
-    check("when no agents are waiting, no waiting-for-action request buttons render", () =>
-      focusRequestButtons.length === 0,
+    check(
+      "when no agents are waiting, no waiting-for-action request buttons render",
+      () => focusRequestButtons.length === 0,
     );
   } else {
-    check("waiting-for-action agent request items are rendered in StatusPopover", () =>
-      focusRequestButtons.length === snapshot.agentRequests.length && focusRequestButtons.length > 0,
+    check(
+      "waiting-for-action agent request items are rendered in StatusPopover",
+      () =>
+        focusRequestButtons.length === snapshot.agentRequests.length &&
+        focusRequestButtons.length > 0,
     );
 
     const firstReq = snapshot.agentRequests[0];
@@ -201,20 +211,21 @@ try {
 
     check("clicking an agent request dispatches cmd_status_action with focus-agent:<id>", () =>
       Boolean(
-        firstReq &&
-          dispatchedActions.some((entry) => entry.id === `focus-agent:${firstReq.id}`),
+        firstReq && dispatchedActions.some((entry) => entry.id === `focus-agent:${firstReq.id}`),
       ),
     );
 
     if (scenario === "overflow") {
-      check("overflow scenario indicates hidden agent requests without exceeding 640px height", () =>
-        Boolean(
-          shellRect &&
-            shellRect.height <= 640 &&
-            (stage.textContent?.includes("3 more") ||
-              stage.textContent?.includes("+3") ||
-              stage.textContent?.includes("hidden")),
-        ),
+      check(
+        "overflow scenario indicates hidden agent requests without exceeding 640px height",
+        () =>
+          Boolean(
+            shellRect &&
+              shellRect.height <= 640 &&
+              (stage.textContent?.includes("3 more") ||
+                stage.textContent?.includes("+3") ||
+                stage.textContent?.includes("hidden")),
+          ),
       );
     }
 
@@ -233,14 +244,18 @@ try {
   );
 
   if (scenario === "conflict-jump") {
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", bubbles: true, cancelable: true }));
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "3", bubbles: true, cancelable: true }),
+    );
     await settle(25);
     check("pressing 3 when conflicts exist dispatches section:work:overview", () =>
       dispatchedActions.some((entry) => entry.id === "section:work:overview"),
     );
   }
 
-  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+  );
   await settle(25);
   check("pressing Escape dispatches dismiss action", () =>
     dispatchedActions.some((entry) => entry.id === "dismiss"),
@@ -275,9 +290,13 @@ const payload = {
   diagnostics: JSON.stringify(dataSummary),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
-document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
+document.documentElement.setAttribute(
+  "data-gp-result",
+  encodeURIComponent(JSON.stringify(payload)),
+);
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {
   await fetch(report, { method: "POST", body: document.documentElement.outerHTML });

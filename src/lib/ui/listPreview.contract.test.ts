@@ -67,7 +67,9 @@ describe("list preview contract", () => {
   it("draws the shared control, and slices with the shared helper", () => {
     for (const { file, slices } of CONVERTED) {
       const source = read(file);
-      expect(source, file).toMatch(/import ListPreviewToggle from "\.{1,2}\/ListPreviewToggle\.svelte"/);
+      expect(source, file).toMatch(
+        /import ListPreviewToggle from "\.{1,2}\/ListPreviewToggle\.svelte"/,
+      );
       expect(source, file).toContain("<ListPreviewToggle");
       if (slices) {
         // The GitHub rail reaches it through `runActions`, which re-exports it.

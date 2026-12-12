@@ -194,9 +194,7 @@ export function describeControlCapabilities(
       ? "Queued (next turn)"
       : "Active steering";
 
-  const idleWakeLabel = caps.supports_idle_wake
-    ? "Supported"
-    : "Queued (next turn)";
+  const idleWakeLabel = caps.supports_idle_wake ? "Supported" : "Queued (next turn)";
 
   return {
     channel: caps.approval_channel,

@@ -8,11 +8,27 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import {
+    Columns2,
+    Plus,
+    Server,
+    Laptop,
+    Trash2,
+    Pencil,
+    Search,
+    X,
+    MessagesSquare,
+  } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    statusTone,
+    targetLabel,
+    type ThreadRecord,
+  } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -20,7 +36,8 @@
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } =
+    $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
@@ -44,9 +61,13 @@
       byTarget.set(key, group);
     }
     // Each status once, not once per comparison.
-    const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
+    const rank = new Map(
+      maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]),
+    );
     for (const group of byTarget.values()) {
-      group.records.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
+      group.records.sort(
+        (a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt,
+      );
     }
     return [...byTarget.values()];
   });
@@ -122,7 +143,9 @@
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
         ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        (record.conversationId
+          ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.`
+          : "."),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);

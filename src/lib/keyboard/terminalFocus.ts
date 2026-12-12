@@ -14,7 +14,9 @@
 function closestOf(target: unknown): ((selector: string) => unknown) | null {
   if (!target || typeof target !== "object") return null;
   const closest = (target as { closest?: unknown }).closest;
-  return typeof closest === "function" ? (closest as (selector: string) => unknown).bind(target) : null;
+  return typeof closest === "function"
+    ? (closest as (selector: string) => unknown).bind(target)
+    : null;
 }
 
 /** The event is aimed at a live terminal's input (xterm's helper textarea or the grid). */
@@ -42,8 +44,12 @@ export function isEditingElsewhere(active: unknown, host: unknown): boolean {
   if (!active || typeof active !== "object") return false;
   const element = active as { tagName?: unknown; isContentEditable?: unknown };
   const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
-  const editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || element.isContentEditable === true;
+  const editable =
+    tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || element.isContentEditable === true;
   if (!editable) return false;
-  const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
-  return !(typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active));
+  const contains =
+    host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
+  return !(
+    typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active)
+  );
 }

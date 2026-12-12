@@ -68,10 +68,7 @@ export function createRepositoryRefreshTimer(
   };
 }
 
-const STATUS_CLASSES: Record<
-  StatusTone,
-  Pick<StatusPresentation, "cardClass" | "badgeClass">
-> = {
+const STATUS_CLASSES: Record<StatusTone, Pick<StatusPresentation, "cardClass" | "badgeClass">> = {
   ready: {
     cardClass: "border-ok/35 bg-ok/5",
     badgeClass: "text-ok",
@@ -98,11 +95,7 @@ export const NOTICE_TONE: Record<StatusTone, "ok" | "warn" | "danger" | "unknown
   neutral: "unknown",
 };
 
-function presentation(
-  label: string,
-  detail: string,
-  tone: StatusTone,
-): StatusPresentation {
+function presentation(label: string, detail: string, tone: StatusTone): StatusPresentation {
   return { label, detail, tone, ...STATUS_CLASSES[tone] };
 }
 

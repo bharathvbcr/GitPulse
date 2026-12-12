@@ -1,20 +1,6 @@
-import {
-  identityKey,
-  sameRepo,
-  normalizeRepoPath,
-  type PathIdentityOptions,
-} from "./paths";
-import {
-  MAX_COLLAPSED_GROUPS,
-  normalizeGroupName,
-  parentFolderName,
-} from "./tabGroups";
-import {
-  lookupGroupColor,
-  normalizeTabColor,
-  type GroupColor,
-  type TabColor,
-} from "./tabColors";
+import { identityKey, sameRepo, normalizeRepoPath, type PathIdentityOptions } from "./paths";
+import { MAX_COLLAPSED_GROUPS, normalizeGroupName, parentFolderName } from "./tabGroups";
+import { lookupGroupColor, normalizeTabColor, type GroupColor, type TabColor } from "./tabColors";
 
 /**
  * The most repositories the workspace holds open, which is what it can
@@ -53,7 +39,14 @@ export type OpenTabResult =
   | { ok: false; reason: "invalid" | "capacity"; workspace: WorkspaceTabs };
 
 export function emptyWorkspace(): WorkspaceTabs {
-  return { tabs: [], activeId: null, recents: [], lastClosed: [], collapsedGroups: [], groupColors: [] };
+  return {
+    tabs: [],
+    activeId: null,
+    recents: [],
+    lastClosed: [],
+    collapsedGroups: [],
+    groupColors: [],
+  };
 }
 
 export function assertWorkspaceInvariants(ws: WorkspaceTabs, options: PathIdentityOptions): void {
@@ -116,7 +109,10 @@ export function assertWorkspaceInvariants(ws: WorkspaceTabs, options: PathIdenti
   }
 }
 
-function cleanCollapsedGroups(tabs: readonly TabRecord[], collapsed: readonly string[] = []): string[] {
+function cleanCollapsedGroups(
+  tabs: readonly TabRecord[],
+  collapsed: readonly string[] = [],
+): string[] {
   if (collapsed.length === 0) return [];
   const activeGroups = liveGroupNames(tabs);
   return collapsed.filter((g) => activeGroups.has(g));
@@ -200,7 +196,10 @@ function renameGroupColors(
  * screen, unless the tab is pinned, because a collapse never hides a pinned tab
  * (`computeTabLayout`), and opening the group would undo the collapse for nothing.
  */
-function revealTab(collapsed: string[], tab: Pick<TabRecord, "group" | "pinned"> | undefined): string[] {
+function revealTab(
+  collapsed: string[],
+  tab: Pick<TabRecord, "group" | "pinned"> | undefined,
+): string[] {
   const group = tab?.group;
   if (!group || tab.pinned || !collapsed.includes(group)) return collapsed;
   return collapsed.filter((g) => g !== group);
@@ -209,14 +208,22 @@ function revealTab(collapsed: string[], tab: Pick<TabRecord, "group" | "pinned">
 function expandGroupForTab(ws: WorkspaceTabs, tabId: string | null): string[] {
   const collapsed = ws.collapsedGroups ?? [];
   if (!tabId || collapsed.length === 0) return collapsed;
-  return revealTab(collapsed, ws.tabs.find((t) => t.id === tabId));
+  return revealTab(
+    collapsed,
+    ws.tabs.find((t) => t.id === tabId),
+  );
 }
 
 export function openTab(
   ws: WorkspaceTabs,
   rawPath: string,
   options: PathIdentityOptions,
-  extras: { pinned?: boolean; activate?: boolean; group?: string | null; color?: TabColor | null } = {},
+  extras: {
+    pinned?: boolean;
+    activate?: boolean;
+    group?: string | null;
+    color?: TabColor | null;
+  } = {},
 ): OpenTabResult {
   const normalized = normalizeRepoPath(rawPath);
   if (!normalized) {
@@ -226,9 +233,8 @@ export function openTab(
   const shouldActivate = extras.activate !== false;
   const existing = ws.tabs.find((tab) => tab.id === id);
   if (existing) {
-    const tabGroup = extras.group !== undefined
-      ? normalizeGroupName(extras.group)
-      : (existing.group ?? null);
+    const tabGroup =
+      extras.group !== undefined ? normalizeGroupName(extras.group) : (existing.group ?? null);
     const colorProvided = extras.color !== undefined;
     const tabs = ws.tabs.map((tab) =>
       tab.id === id
@@ -242,7 +248,12 @@ export function openTab(
         : tab,
     );
     const cleaned = cleanCollapsedGroups(tabs, ws.collapsedGroups ?? []);
-    const collapsedGroups = shouldActivate ? revealTab(cleaned, tabs.find((tab) => tab.id === id)) : cleaned;
+    const collapsedGroups = shouldActivate
+      ? revealTab(
+          cleaned,
+          tabs.find((tab) => tab.id === id),
+        )
+      : cleaned;
     return {
       ok: true,
       created: false,
@@ -281,7 +292,7 @@ export function openTab(
       {
         ...ws,
         tabs,
-        activeId: shouldActivate ? id : ws.activeId ?? id,
+        activeId: shouldActivate ? id : (ws.activeId ?? id),
         ...withGroupState(tabs, collapsedGroups, ws.groupColors),
       },
       normalized,
@@ -429,10 +440,7 @@ export function removeRecent(
   return { ...ws, recents };
 }
 
-export function reopenLastClosed(
-  ws: WorkspaceTabs,
-  options: PathIdentityOptions,
-): OpenTabResult {
+export function reopenLastClosed(ws: WorkspaceTabs, options: PathIdentityOptions): OpenTabResult {
   const next = ws.lastClosed[0];
   if (!next) {
     return { ok: false, reason: "invalid", workspace: ws };
@@ -487,7 +495,11 @@ export function setTabColor(ws: WorkspaceTabs, id: string, rawColor: unknown): W
  * Renaming the group carries the color. The destination keeps its own color
  * when two groups fold together.
  */
-export function setGroupColor(ws: WorkspaceTabs, rawGroup: string, rawColor: unknown): WorkspaceTabs {
+export function setGroupColor(
+  ws: WorkspaceTabs,
+  rawGroup: string,
+  rawColor: unknown,
+): WorkspaceTabs {
   const group = normalizeGroupName(rawGroup);
   if (!group || !liveGroupNames(ws.tabs).has(group)) return ws;
   const color = interpretColorEdit(rawColor);
@@ -703,5 +715,3 @@ export function expandAllGroups(ws: WorkspaceTabs): WorkspaceTabs {
   if (!ws.collapsedGroups || ws.collapsedGroups.length === 0) return ws;
   return { ...ws, collapsedGroups: [] };
 }
-
-

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyNotesToDraft, canAskManvi, composeFromNotes, sanitizeNotes, titleFromNotes } from "./taskCompose";
+import {
+  applyNotesToDraft,
+  canAskManvi,
+  composeFromNotes,
+  sanitizeNotes,
+  titleFromNotes,
+} from "./taskCompose";
 
 const ABBREVIATIONS = ["Dr", "Mr", "Mrs", "Ms", "Prof", "vs", "etc", "e.g", "i.e", "U.S"] as const;
 
@@ -26,7 +32,7 @@ describe("notes extraction adversarial corpus", () => {
       "Must keep E42. Do not drop the reproduction steps across both repos.",
       "1. Fix pkg/api/handler.go for #21\nNever invent a passing test.",
       "日本語の再現手順を残す. Must keep E42.",
-      "😀 Keep the original \"invalid value\" in both links.",
+      '😀 Keep the original "invalid value" in both links.',
       "# Restore https://example.com/issue/21 in the description",
       "- [x] Preserve `src/main.go` and E42",
       "A.\nSecond line holds the real work for E42.",
@@ -52,22 +58,31 @@ describe("notes extraction adversarial corpus", () => {
       expect(consumed.extracted).toBe(true);
       // A checklist line moves to the criteria; nothing the author wrote is lost
       // between the three fields.
-      const kept = [consumed.title, consumed.description, ...consumed.acceptance_criteria].join("\n");
-      for (const id of notes.match(/E\d+|#\d+|[\w./]+\.go/g) ?? []) expect(kept, notes).toContain(id);
+      const kept = [consumed.title, consumed.description, ...consumed.acceptance_criteria].join(
+        "\n",
+      );
+      for (const id of notes.match(/E\d+|#\d+|[\w./]+\.go/g) ?? [])
+        expect(kept, notes).toContain(id);
       expect(canAskManvi({ title: "", repository_ids: ["r"] }, notes)).toBeNull();
     }
-    expect(canAskManvi({ title: "Keep", repository_ids: ["r"] }, "界".repeat(22_000))).toMatch(/64 KB/);
+    expect(canAskManvi({ title: "Keep", repository_ids: ["r"] }, "界".repeat(22_000))).toMatch(
+      /64 KB/,
+    );
   });
 
   it("does not invent titles or drop notes under empty, hostile, and duplicate input", () => {
     expect(titleFromNotes("")).toBe("");
     expect(titleFromNotes("\u0000\u0007\n")).toBe("");
-    expect(applyNotesToDraft({ title: "Keep E42", description: "Keep E42" }, "Keep E42")).toMatchObject({
+    expect(
+      applyNotesToDraft({ title: "Keep E42", description: "Keep E42" }, "Keep E42"),
+    ).toMatchObject({
       title: "Keep E42",
       description: "Keep E42",
       extracted: true,
     });
     const once = composeFromNotes({ title: "", description: "" }, "Preserve repository scope.");
-    expect(composeFromNotes({ title: once.title, description: once.description }, once.notes).extracted).toBe(false);
+    expect(
+      composeFromNotes({ title: once.title, description: once.description }, once.notes).extracted,
+    ).toBe(false);
   });
 });

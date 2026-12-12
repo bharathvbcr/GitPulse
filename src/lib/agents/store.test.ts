@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import type { InsightsSnapshot } from "../insights/types";
 import { MAX_AGENT_REPOS } from "./plane";
-import { AGENT_SWEEP_CONCURRENCY, AGENT_SWEEP_DEADLINE_MS, createAgentPlaneStore, sweepTargets } from "./store";
+import {
+  AGENT_SWEEP_CONCURRENCY,
+  AGENT_SWEEP_DEADLINE_MS,
+  createAgentPlaneStore,
+  sweepTargets,
+} from "./store";
 
 function deferred<T>() {
   let resolve: (value: T) => void = () => {};
@@ -18,23 +23,32 @@ const snap = { repo_path: "/repo" } as InsightsSnapshot;
 
 describe("sweepTargets", () => {
   it("reads one repository once, from its own checkout", () => {
-    expect(sweepTargets([
-      { path: "/repo/.claude/worktrees/alpha", label: "alpha", family: "git", familyRoot: "/repo" },
-      { path: "/repo", label: "Repo", family: "git", familyRoot: "/repo" },
-      { path: "/repo/.claude/worktrees/beta", label: "beta", family: "git", familyRoot: "/repo" },
-      { path: "/other", label: "Other", family: "other-git", familyRoot: "/other" },
-      { path: "", label: "blank", family: "git", familyRoot: "/repo" },
-    ])).toEqual([
+    expect(
+      sweepTargets([
+        {
+          path: "/repo/.claude/worktrees/alpha",
+          label: "alpha",
+          family: "git",
+          familyRoot: "/repo",
+        },
+        { path: "/repo", label: "Repo", family: "git", familyRoot: "/repo" },
+        { path: "/repo/.claude/worktrees/beta", label: "beta", family: "git", familyRoot: "/repo" },
+        { path: "/other", label: "Other", family: "other-git", familyRoot: "/other" },
+        { path: "", label: "blank", family: "git", familyRoot: "/repo" },
+      ]),
+    ).toEqual([
       { path: "/repo", label: "Repo" },
       { path: "/other", label: "Other" },
     ]);
   });
 
   it("does not merge checkouts whose family was not read", () => {
-    expect(sweepTargets([
-      { path: "/repo", label: "Repo", family: null, familyRoot: null },
-      { path: "/repo-wt", label: "wt", family: null, familyRoot: null },
-    ])).toEqual([
+    expect(
+      sweepTargets([
+        { path: "/repo", label: "Repo", family: null, familyRoot: null },
+        { path: "/repo-wt", label: "wt", family: null, familyRoot: null },
+      ]),
+    ).toEqual([
       { path: "/repo", label: "Repo" },
       { path: "/repo-wt", label: "wt" },
     ]);
@@ -117,7 +131,8 @@ describe("createAgentPlaneStore", () => {
     // A read that resolves to nothing is not a snapshot. Stored as one with
     // no error, it reached the page as the generic "could not be read".
     const store = createAgentPlaneStore({
-      snapshot: async (path) => (path === "/empty" ? (null as unknown as InsightsSnapshot) : { ...snap, repo_path: path }),
+      snapshot: async (path) =>
+        path === "/empty" ? (null as unknown as InsightsSnapshot) : { ...snap, repo_path: path },
       paths: { caseInsensitive: false },
     });
     await store.refresh([
@@ -147,7 +162,11 @@ describe("createAgentPlaneStore", () => {
     expect(seen).toHaveLength(MAX_AGENT_REPOS);
     const probes = get(store).probes;
     expect(probes.filter((probe) => probe.skipReason === "cap")).toHaveLength(3);
-    expect(probes.filter((probe) => probe.skipReason === "cap").every((probe) => probe.snapshot === null)).toBe(true);
+    expect(
+      probes
+        .filter((probe) => probe.skipReason === "cap")
+        .every((probe) => probe.snapshot === null),
+    ).toBe(true);
   });
 
   it("does not start a snapshot once the deadline has passed, and lets one already started finish", async () => {
@@ -177,7 +196,9 @@ describe("createAgentPlaneStore", () => {
     await pending;
     const probes = get(store).probes;
     expect(probes.filter((probe) => probe.skipReason === "deadline").length).toBeGreaterThan(0);
-    expect(probes.filter((probe) => probe.error === "" && !probe.skipped).length).toBe(AGENT_SWEEP_CONCURRENCY);
+    expect(probes.filter((probe) => probe.error === "" && !probe.skipped).length).toBe(
+      AGENT_SWEEP_CONCURRENCY,
+    );
     expect(get(store).scanning).toBe(false);
   });
 

@@ -29,16 +29,34 @@ export function isUntrackedStatusCode(code: string): boolean {
 
 /** Porcelain's index and working-tree columns are independent. */
 export function hasUnstagedChanges(status: Pick<StatusLike, "is_staged" | "status_code">): boolean {
-  return !status.is_staged || (status.status_code.length === 2
-    && status.status_code[1] !== " " && status.status_code[1] !== "?");
+  return (
+    !status.is_staged ||
+    (status.status_code.length === 2 &&
+      status.status_code[1] !== " " &&
+      status.status_code[1] !== "?")
+  );
 }
 
 /** Project an existing record for a side-specific list without duplicating
  * repository-wide status rows or counting the combined churn on both sides. */
-export function statusForSide<T extends Pick<StatusLike, "is_staged" | "additions" | "deletions" | "staged_additions" | "staged_deletions" | "unstaged_additions" | "unstaged_deletions">>(status: T, staged: boolean): T {
-  return { ...status, is_staged: staged,
+export function statusForSide<
+  T extends Pick<
+    StatusLike,
+    | "is_staged"
+    | "additions"
+    | "deletions"
+    | "staged_additions"
+    | "staged_deletions"
+    | "unstaged_additions"
+    | "unstaged_deletions"
+  >,
+>(status: T, staged: boolean): T {
+  return {
+    ...status,
+    is_staged: staged,
     additions: (staged ? status.staged_additions : status.unstaged_additions) ?? status.additions,
-    deletions: (staged ? status.staged_deletions : status.unstaged_deletions) ?? status.deletions };
+    deletions: (staged ? status.staged_deletions : status.unstaged_deletions) ?? status.deletions,
+  };
 }
 
 /**
@@ -66,7 +84,10 @@ export function classifyFileChange(status: StatusLike | null | undefined): FileC
   return "unstaged";
 }
 
-export function statusMatchesScope(status: StatusLike | undefined, scope: FileStatusScope): boolean {
+export function statusMatchesScope(
+  status: StatusLike | undefined,
+  scope: FileStatusScope,
+): boolean {
   if (scope === "all") return true;
   if (!status) return false;
   const kind = classifyFileChange(status);

@@ -39,7 +39,11 @@ function makeHarness() {
       const surface: FakeSurface = {
         id,
         canvas: { width: Math.round(w * dpr), height: Math.round(h * dpr) } as HTMLCanvasElement,
-        ctx: { setTransform() {}, fillRect() {}, fillStyle: "" } as unknown as CanvasRenderingContext2D,
+        ctx: {
+          setTransform() {},
+          fillRect() {},
+          fillStyle: "",
+        } as unknown as CanvasRenderingContext2D,
         release: () => releases.push(id),
         paintRequests: [],
       };
@@ -56,13 +60,19 @@ describe("avatar toggle in the strip-cache key", () => {
   it("flipping showAvatars drops every live strip", () => {
     const h = makeHarness();
     h.cache.sync(inputs(), { rowHeight: 10, totalRows: 8 });
-    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, { contentTopCss: 0, viewportHeightCss: 40 });
+    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, {
+      contentTopCss: 0,
+      viewportHeightCss: 40,
+    });
     expect(h.cache.stats().liveStrips).toBeGreaterThan(0);
 
     h.cache.sync(inputs({ showAvatars: true }), { rowHeight: 10, totalRows: 8 });
     // Next paint must re-render strips, not reuse avatar-less tiles.
     const before = h.paints.length;
-    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, { contentTopCss: 0, viewportHeightCss: 40 });
+    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, {
+      contentTopCss: 0,
+      viewportHeightCss: 40,
+    });
     expect(h.paints.length).toBe(before + 1);
   });
 
@@ -75,10 +85,16 @@ describe("avatar toggle in the strip-cache key", () => {
   it("released surfaces are never resurrected after the toggle", () => {
     const h = makeHarness();
     h.cache.sync(inputs(), { rowHeight: 10, totalRows: 8 });
-    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, { contentTopCss: 0, viewportHeightCss: 80 });
+    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, {
+      contentTopCss: 0,
+      viewportHeightCss: 80,
+    });
     h.cache.sync(inputs({ showAvatars: true }), { rowHeight: 10, totalRows: 8 });
     const releasesAfterInvalidate = h.releases.length;
-    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, { contentTopCss: 0, viewportHeightCss: 80 });
+    h.cache.paint({ drawImage() {} } as unknown as CanvasRenderingContext2D, {
+      contentTopCss: 0,
+      viewportHeightCss: 80,
+    });
     // Fresh surfaces allocated; old ones released exactly once.
     expect(h.releases.length).toBeGreaterThanOrEqual(releasesAfterInvalidate);
     for (const surface of h.surfaces) {

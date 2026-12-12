@@ -6,14 +6,17 @@ const source = readFileSync(new URL("./TaskManviAssist.svelte", import.meta.url)
 
 describe("TaskManviAssist", () => {
   it("compiles", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "TaskManviAssist.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "TaskManviAssist.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
   it("gates Ask on manviGate and uses the shared local model selection", () => {
     expect(source).toContain("!manviGate.ok");
     expect(source).toContain("effectiveSelection");
-    expect(source).toContain("openManviFocus(\"model\")");
+    expect(source).toContain('openManviFocus("model")');
     expect(source).toContain("Pick a local model in Local model servers");
     expect(source).toContain("enhancementConfiguration(liveSelection)");
     expect(source).not.toContain("bind:value={configuration.model}");
@@ -26,7 +29,9 @@ describe("TaskManviAssist", () => {
     // that has to be running, Apple's about a Mac setting or a size limit.
     // Reporting Manvi's reason while Apple is selected would send the reader
     // to the wrong settings pane.
-    expect(source).toContain('error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)');
+    expect(source).toContain(
+      'error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)',
+    );
   });
 
   // Rendered in harness/tasksChecks.js: the engine is offered beside Manvi on
@@ -42,13 +47,19 @@ describe("TaskManviAssist", () => {
   it("checks for one live attempt before branching on the engine", () => {
     // Both engines create the proposal in the same store; the fixture never
     // holds a live attempt while the on-device engine is chosen.
-    expect(source).toMatch(/const existing = await bounded\(latestEnhancement\(saved\.id, LIVE_ENHANCEMENT_STATES\)\)[\s\S]*?runAppleEnhancement/);
+    expect(source).toMatch(
+      /const existing = await bounded\(latestEnhancement\(saved\.id, LIVE_ENHANCEMENT_STATES\)\)[\s\S]*?runAppleEnhancement/,
+    );
   });
   it("sends the on-device model the notes as asked, read before the save consumes them", () => {
     // Saving a draft turns the notes into fields and clears them, so reading
     // `notes` after `prepareTask()` asked the model about an empty box.
-    expect(source).toMatch(/const asked = \{ kind: askKind, notes \};[\s\S]*?await prepareTask\(\)/);
-    expect(source).toMatch(/runAppleEnhancement\([\s\S]*?kind: asked\.kind,\s*notes: asked\.notes,/);
+    expect(source).toMatch(
+      /const asked = \{ kind: askKind, notes \};[\s\S]*?await prepareTask\(\)/,
+    );
+    expect(source).toMatch(
+      /runAppleEnhancement\([\s\S]*?kind: asked\.kind,\s*notes: asked\.notes,/,
+    );
   });
   it("fills the fields from the notes on Cmd+Enter when no model can draft", () => {
     // Rendered on a draft in harness/tasksChecks.js ("Cmd+Enter in the notes
@@ -56,10 +67,14 @@ describe("TaskManviAssist", () => {
     // fill is tried only when no model is there, and asking is the default.
     // A reader who unticked every field is refused, not filled for
     // ("empty field selection cannot widen through the keyboard shortcut").
-    expect(source).toMatch(/event\.key === "Enter"\) \{\s*event\.preventDefault\(\);\s*if \(noModel && onFillNotes\?\.\(\)\) return;\s*void generate\(\);/);
+    expect(source).toMatch(
+      /event\.key === "Enter"\) \{\s*event\.preventDefault\(\);\s*if \(noModel && onFillNotes\?\.\(\)\) return;\s*void generate\(\);/,
+    );
     // The on-device side reads the model's own state, never `appleAsk.ok`,
     // which is also false for an empty field selection.
-    expect(source).toMatch(/const noModel = \$derived\(\s*!disabled && !acting && !liveAttempt\s*&& \(engine === "apple" \? apple !== null && apple\.state !== "available" : !configPending && !manviReady\),/);
+    expect(source).toMatch(
+      /const noModel = \$derived\(\s*!disabled && !acting && !liveAttempt\s*&& \(engine === "apple" \? apple !== null && apple\.state !== "available" : !configPending && !manviReady\),/,
+    );
   });
   // Compose copy on a new task and improve copy on a saved one are rendered
   // in harness/tasksChecks.js ("a new task's assist asks what is needed...",
@@ -74,8 +89,12 @@ describe("TaskManviAssist", () => {
     // things crossing it are the flash and the status.
     expect(source).toContain("onFlash?: (fields: EnhancementField[]) => void");
     expect(source).toContain("$effect(() => { onFlash([...flash]); })");
-    expect(source).toContain("onStatus?: (status: { state: string | null; uncertain: boolean }) => void");
-    expect(source).toContain("onStatus({ state: proposal?.state ?? null, uncertain: needsReconcile })");
+    expect(source).toContain(
+      "onStatus?: (status: { state: string | null; uncertain: boolean }) => void",
+    );
+    expect(source).toContain(
+      "onStatus({ state: proposal?.state ?? null, uncertain: needsReconcile })",
+    );
   });
   it("keeps quick enhance, suggestion history, and field locks in one section", () => {
     expect(source).toContain("startQuickEnhance");
@@ -95,7 +114,9 @@ describe("TaskManviAssist", () => {
      * result rather than the selection it sent, because the flash is a claim
      * about what changed.
      */
-    expect(source).toMatch(/if \(method === "enhancements\.accept"\) \{[\s\S]*?flash = \[\.\.\.changed\]/);
+    expect(source).toMatch(
+      /if \(method === "enhancements\.accept"\) \{[\s\S]*?flash = \[\.\.\.changed\]/,
+    );
     expect(source).toContain("const changed = proposal.accepted_fields.filter(");
     expect(source).toMatch(/flashTimer = setTimeout\(\(\) => \{ flash = \[\]; \}, 1600\)/);
     // And exactly one function writes it.
@@ -108,8 +129,12 @@ describe("TaskManviAssist", () => {
   // selection not dirtying the task are rendered in the same harness.
   it("says why a suggestion for an older revision is refused, from the same expression as the button", () => {
     // The fixture never serves a suggestion for an older revision.
-    expect(source).toContain("This suggestion is for an older task revision. Ask again to apply it.");
-    expect(source).toContain("disabled={Boolean(acceptBlock) || disabled || controlsLocked || !selected.length}");
+    expect(source).toContain(
+      "This suggestion is for an older task revision. Ask again to apply it.",
+    );
+    expect(source).toContain(
+      "disabled={Boolean(acceptBlock) || disabled || controlsLocked || !selected.length}",
+    );
   });
   it("says why a selected suggestion cannot be applied, instead of hiding the button", () => {
     // Picking an older entry and finding no Apply was the drawer's quietest
@@ -155,15 +180,21 @@ describe("TaskManviAssist", () => {
     // history (two requests) whether or not anything changed.
     expect(source).toContain("if (!enhancementMoved(proposal, next)) return;");
     expect(source).toContain("void follow(id); }, 2000)");
-    expect(source).toContain("if (disposed || latestActive?.id !== id || !enhancementMoved(latestActive, next)) return;");
+    expect(source).toContain(
+      "if (disposed || latestActive?.id !== id || !enhancementMoved(latestActive, next)) return;",
+    );
     // Both loops stay on the visibility-aware timer.
     expect(source).not.toMatch(/\bsetInterval\(/);
     expect(source).toContain("return createAdaptiveTimer(() => { void poll(id); }, 1000);");
-    expect(source).toContain("return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);");
+    expect(source).toContain(
+      "return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);",
+    );
   });
 
   it("keeps typing in a revised suggestion from marking the task sheet dirty", () => {
     // The sheet marks itself dirty from any input inside its form, and dirty blocks Accept.
-    expect(source).toContain("<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea");
+    expect(source).toContain(
+      "<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea",
+    );
   });
 });

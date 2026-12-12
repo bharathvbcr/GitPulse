@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import { IpcError } from "../ipc/invoke";
-import { createMutationRunner, MUTATION_NOT_TRUSTED, type MutationRunnerDeps } from "./mutationRunner";
+import {
+  createMutationRunner,
+  MUTATION_NOT_TRUSTED,
+  type MutationRunnerDeps,
+} from "./mutationRunner";
 import type { RepoSession } from "./storeTypes";
 
-const session = { id: "tab-1", path: "/repo", generation: 1, hasHydrated: true, operation: { operation: null, probeFailed: false } } as unknown as RepoSession;
+const session = {
+  id: "tab-1",
+  path: "/repo",
+  generation: 1,
+  hasHydrated: true,
+  operation: { operation: null, probeFailed: false },
+} as unknown as RepoSession;
 
 function runner(requestTrust?: MutationRunnerDeps["requestTrust"]) {
   const applied: Array<Partial<RepoSession>> = [];
@@ -27,7 +37,11 @@ function runner(requestTrust?: MutationRunnerDeps["requestTrust"]) {
 }
 
 const refusal = () =>
-  new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: Open /repo in Waylode and trust it", { path: "/repo" });
+  new IpcError(
+    "repository_trust_required",
+    "REPOSITORY_TRUST_REQUIRED: Open /repo in Waylode and trust it",
+    { path: "/repo" },
+  );
 
 // A repository that opened as inert reads fine and refuses the writes that run
 // its code. The refusal names the app the person is already in, so the way
@@ -69,7 +83,9 @@ describe("a mutation the backend refuses because the repository is not trusted",
     const { run } = runner(requestTrust);
     const action = vi
       .fn()
-      .mockRejectedValueOnce(new IpcError("repository_trust_required", "refused", { path: "/repo/sub" }))
+      .mockRejectedValueOnce(
+        new IpcError("repository_trust_required", "refused", { path: "/repo/sub" }),
+      )
       .mockResolvedValueOnce(undefined);
     await run("stage", "a.txt", action);
     expect(requestTrust).toHaveBeenCalledWith("/repo/sub");
@@ -80,7 +96,9 @@ describe("a mutation the backend refuses because the repository is not trusted",
     const { run } = runner(requestTrust);
     const action = vi
       .fn()
-      .mockRejectedValueOnce(new IpcError("repository_trust_required", "refused", { path: "/other" }))
+      .mockRejectedValueOnce(
+        new IpcError("repository_trust_required", "refused", { path: "/other" }),
+      )
       .mockResolvedValueOnce(undefined);
     await run("stage", "a.txt", action);
     expect(requestTrust).toHaveBeenCalledTimes(1);
@@ -90,7 +108,10 @@ describe("a mutation the backend refuses because the repository is not trusted",
   it("does not ask for any other failure, including one that only says the same words", async () => {
     const requestTrust = vi.fn(async (path: string) => path);
     const { run } = runner(requestTrust);
-    for (const error of [new IpcError("unclassified", "REPOSITORY_TRUST_REQUIRED: Open /repo"), new Error("REPOSITORY_TRUST_REQUIRED")]) {
+    for (const error of [
+      new IpcError("unclassified", "REPOSITORY_TRUST_REQUIRED: Open /repo"),
+      new Error("REPOSITORY_TRUST_REQUIRED"),
+    ]) {
       const outcome = await run("stage", "a.txt", vi.fn().mockRejectedValue(error));
       expect(outcome.ok).toBe(false);
     }

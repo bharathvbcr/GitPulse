@@ -11,6 +11,7 @@ export const MAX_SCROLLBACK_SNAPSHOT_BYTES = 256 * 1024;
 export const MAX_SCROLLBACK_SNAPSHOT_ENTRIES = 32;
 
 const SGR_RESET_PREFIX = "\u001b[0m";
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const ANSI_ESCAPE = /\u001b\[[0-9;:?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: false });

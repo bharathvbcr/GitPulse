@@ -53,10 +53,12 @@ beforeEach(() => {
   listen.mockReset();
   invoke.mockReset();
   unlisten.mockReset();
-  listen.mockImplementation(async (_event: string, handler: (e: { payload: AccessibilityDisplay }) => void) => {
-    pushEvent = (payload) => handler({ payload });
-    return unlisten;
-  });
+  listen.mockImplementation(
+    async (_event: string, handler: (e: { payload: AccessibilityDisplay }) => void) => {
+      pushEvent = (payload) => handler({ payload });
+      return unlisten;
+    },
+  );
   vi.stubGlobal("document", { documentElement: root });
   vi.stubGlobal("window", {
     addEventListener: (name: string, fn: () => void) => {

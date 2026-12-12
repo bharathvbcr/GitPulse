@@ -1,10 +1,7 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
   import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
-  import {
-    previewWorkspaceImport,
-    type WorkspaceImportPreview,
-  } from "../../settings/platformOps";
+  import { previewWorkspaceImport, type WorkspaceImportPreview } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";

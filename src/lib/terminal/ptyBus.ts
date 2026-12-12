@@ -89,11 +89,15 @@ export const MAX_PTY_TOMBSTONES = MAX_PENDING_IDS * 4;
 export const MAX_FORGOTTEN_SESSIONS = MAX_PENDING_IDS * 32;
 
 const CHUNK_LIMIT = "Terminal output is incomplete: early output exceeded its buffer limit";
-const DISCARDED = "Terminal output is incomplete: early output was discarded before the session was ready";
+const DISCARDED =
+  "Terminal output is incomplete: early output was discarded before the session was ready";
 const FORGOTTEN_EXIT = "Terminal exit was discarded before the session was ready";
 
 /** Keep every distinct loss. A later exit must not replace an earlier one. */
-export function mergeTerminalNotice(current: string | null, extra: string | null | undefined): string | null {
+export function mergeTerminalNotice(
+  current: string | null,
+  extra: string | null | undefined,
+): string | null {
   if (!extra) return current;
   if (!current) return extra;
   if (current.includes(extra)) return current;
@@ -181,12 +185,21 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
         reject(new Error(`Timed out listening for ${event}`));
       }, 5000);
       try {
-        void listen<T>(event, handler).then((release) => {
-          clearTimeout(timer);
-          if (expired) safely(release);
-          else resolve(release);
-        }, (error: unknown) => { clearTimeout(timer); reject(error); });
-      } catch (error) { clearTimeout(timer); reject(error); }
+        void listen<T>(event, handler).then(
+          (release) => {
+            clearTimeout(timer);
+            if (expired) safely(release);
+            else resolve(release);
+          },
+          (error: unknown) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        );
+      } catch (error) {
+        clearTimeout(timer);
+        reject(error);
+      }
     });
   }
 
@@ -263,7 +276,10 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
    * same ordered channel, the exit is an event that does not.
    */
   const unfinished = new Set<string>();
-  const heldExits = new Map<string, { event: TerminalExitEvent; timer: ReturnType<typeof setTimeout> }>();
+  const heldExits = new Map<
+    string,
+    { event: TerminalExitEvent; timer: ReturnType<typeof setTimeout> }
+  >();
 
   function outputFinished(id: string) {
     unfinished.delete(id);
@@ -275,11 +291,19 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
   }
 
   function handleExit(payload: TerminalExitEvent) {
-    if (!payload || typeof payload.id !== "string" || typeof payload.signal !== "string" ||
-        typeof payload.reaped !== "boolean" || (!payload.reaped && (typeof payload.error !== "string" || !payload.error.trim())) ||
-        typeof payload.ended_by_gitpulse !== "boolean" ||
-        !(payload.exit_code === null || (Number.isInteger(payload.exit_code) && Number.isFinite(payload.exit_code))) ||
-        (payload.error != null && typeof payload.error !== "string")) {
+    if (
+      !payload ||
+      typeof payload.id !== "string" ||
+      typeof payload.signal !== "string" ||
+      typeof payload.reaped !== "boolean" ||
+      (!payload.reaped && (typeof payload.error !== "string" || !payload.error.trim())) ||
+      typeof payload.ended_by_gitpulse !== "boolean" ||
+      !(
+        payload.exit_code === null ||
+        (Number.isInteger(payload.exit_code) && Number.isFinite(payload.exit_code))
+      ) ||
+      (payload.error != null && typeof payload.error !== "string")
+    ) {
       report("Invalid terminal exit event");
       return;
     }
@@ -294,7 +318,10 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
       // that never delivers its marker (a page that lost it) must not hold
       // the exit for good.
       const id = payload.id;
-      heldExits.set(id, { event: payload, timer: setTimeout(() => outputFinished(id), EXIT_FENCE_MS) });
+      heldExits.set(id, {
+        event: payload,
+        timer: setTimeout(() => outputFinished(id), EXIT_FENCE_MS),
+      });
       return;
     }
     deliverExit(payload);
@@ -321,7 +348,12 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
   }
 
   function handleLoss(payload: TerminalLossEvent) {
-    if (!payload || typeof payload.id !== "string" || typeof payload.message !== "string" || !payload.message.trim()) {
+    if (
+      !payload ||
+      typeof payload.id !== "string" ||
+      typeof payload.message !== "string" ||
+      !payload.message.trim()
+    ) {
       report("Invalid terminal loss event");
       return;
     }
@@ -336,14 +368,18 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
     const attempt = Promise.allSettled([
       boundedListen<TerminalExitEvent>("terminal-exit", (e) => handleExit(e.payload)),
       boundedListen<TerminalLossEvent>("terminal-loss", (e) => handleLoss(e.payload)),
-    ]).then((results) => {
-      const releases = results.flatMap((r) => r.status === "fulfilled" ? [r.value] : []);
-      const failure = results.find((r) => r.status === "rejected");
-      if (failure || !wanted()) {
-        for (const release of releases) safely(release);
-        if (failure?.status === "rejected") throw failure.reason;
-      } else unlisteners = releases;
-    }).finally(() => { attaching = null; });
+    ])
+      .then((results) => {
+        const releases = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+        const failure = results.find((r) => r.status === "rejected");
+        if (failure || !wanted()) {
+          for (const release of releases) safely(release);
+          if (failure?.status === "rejected") throw failure.reason;
+        } else unlisteners = releases;
+      })
+      .finally(() => {
+        attaching = null;
+      });
     attaching = attempt;
     return attempt;
   }
@@ -377,15 +413,22 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
         if (id !== null) outputFinished(id);
         return;
       }
-      const bytes = message instanceof ArrayBuffer
-        ? new Uint8Array(message)
-        : ArrayBuffer.isView(message)
-          ? new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
-          : null;
+      const bytes =
+        message instanceof ArrayBuffer
+          ? new Uint8Array(message)
+          : ArrayBuffer.isView(message)
+            ? new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+            : null;
       if (!bytes) return;
-      if (id !== null) { handleOutput(id, bytes); return; }
+      if (id !== null) {
+        handleOutput(id, bytes);
+        return;
+      }
       early.push(bytes);
-      if (early.length > MAX_EARLY_MESSAGES) { early.shift(); lostEarly = true; }
+      if (early.length > MAX_EARLY_MESSAGES) {
+        early.shift();
+        lostEarly = true;
+      }
     });
     return {
       channel,
@@ -417,8 +460,13 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
         preparing -= 1;
         detach();
       };
-      try { await attach(); return release; }
-      catch (error) { release(); throw error; }
+      try {
+        await attach();
+        return release;
+      } catch (error) {
+        release();
+        throw error;
+      }
     },
     subscribe(id, session) {
       liveLoss.delete(id);

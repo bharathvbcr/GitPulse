@@ -75,7 +75,9 @@ describe("parseTagList", () => {
     expect(parseTagList({ tags: [], truncated: "yes" }).failed).toBe(true);
     expect(parseTagList({ truncated: false }).failed).toBe(true);
     expect(parseTagList(null).failed).toBe(true);
-    expect(parseTagList({ tags: [{ name: 1, commit_id: "x" }], truncated: false }).failed).toBe(true);
+    expect(parseTagList({ tags: [{ name: 1, commit_id: "x" }], truncated: false }).failed).toBe(
+      true,
+    );
   });
 
   it("carries the truncated flag through", () => {

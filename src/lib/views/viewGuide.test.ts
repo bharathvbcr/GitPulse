@@ -3,12 +3,7 @@ import { REGISTERED_VIEWS, sectionsFor } from "./viewRegistry";
 import { sectionForChord } from "./viewShortcuts";
 import { sectionFeatureId } from "../features/catalog";
 import { sectionOff } from "../features/clamp";
-import {
-  destinationGuide,
-  parseTipGuideKey,
-  tipGuideDescId,
-  tipGuideKey,
-} from "./viewGuide";
+import { destinationGuide, parseTipGuideKey, tipGuideDescId, tipGuideKey } from "./viewGuide";
 
 describe("destination guides", () => {
   it("resolves every registered view and section", () => {
@@ -29,9 +24,7 @@ describe("destination guides", () => {
         expect(lens?.title).toBe(section.label);
         expect(lens?.summary.length ?? 0).toBeGreaterThan(section.label.length);
         expect(lens?.summary).not.toBe(section.label);
-        expect(lens?.chips.some((chip) => chip.id === section.id && chip.active)).toBe(
-          true,
-        );
+        expect(lens?.chips.some((chip) => chip.id === section.id && chip.active)).toBe(true);
       }
     }
   });
@@ -70,7 +63,9 @@ describe("destination guides", () => {
     // ⌥N selects the Nth section of whichever view is open. The header flyout
     // shows the cards of a view that is not open, where ⌥2 would select the
     // open view's second section instead of the one on the card.
-    expect(destinationGuide("work:remote", "macos", { activeView: "history" })?.shortcut).toBeNull();
+    expect(
+      destinationGuide("work:remote", "macos", { activeView: "history" })?.shortcut,
+    ).toBeNull();
     // An unknown open view is not a licence to print it.
     expect(destinationGuide("work:remote")?.shortcut).toBeNull();
     expect(destinationGuide("work:remote", "macos", { activeView: "work" })?.shortcut).toBe("⌥2");
@@ -104,7 +99,10 @@ describe("destination guides", () => {
           if (shortcut === null || shortcut === undefined) {
             // Only past the ninth digit is there no chord to print.
             const on = all.filter((entry) => !sectionOff(view.id, entry.id, disabled));
-            expect(on.findIndex((entry) => entry.id === section.id), `${view.id}:${section.id}`).toBeGreaterThanOrEqual(9);
+            expect(
+              on.findIndex((entry) => entry.id === section.id),
+              `${view.id}:${section.id}`,
+            ).toBeGreaterThanOrEqual(9);
             continue;
           }
           const digit = /(\d+)$/.exec(shortcut)?.[1];
@@ -113,7 +111,10 @@ describe("destination guides", () => {
             { alt: true, ctrl: false, meta: false, shift: false, code: `Digit${digit}` },
             disabled,
           );
-          expect(chosen?.id, `${view.id}:${section.id} with ${disabled.join(",") || "nothing"} off`).toBe(section.id);
+          expect(
+            chosen?.id,
+            `${view.id}:${section.id} with ${disabled.join(",") || "nothing"} off`,
+          ).toBe(section.id);
           if (disabled.length > 0) exercised += 1;
         }
       }
@@ -126,7 +127,9 @@ describe("destination guides", () => {
     const view = REGISTERED_VIEWS.find((entry) => sectionsFor(entry.id).length >= 3)!;
     const [landing, hidden, other] = sectionsFor(view.id);
     const chips = (context: Parameters<typeof destinationGuide>[2]) =>
-      destinationGuide(tipGuideKey(view.id, other.id), "macos", context)?.chips.map((chip) => chip.id);
+      destinationGuide(tipGuideKey(view.id, other.id), "macos", context)?.chips.map(
+        (chip) => chip.id,
+      );
     // Hidden in Settings → Views: off the map.
     expect(chips({ hiddenSections: [`${view.id}:${hidden.id}`] })).not.toContain(hidden.id);
     // The control: with nothing hidden it is on the map.

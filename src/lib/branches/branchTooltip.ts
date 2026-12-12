@@ -41,7 +41,8 @@ export function branchTooltip(
     .join(" · ");
   if (attribution) lines.push(attribution);
 
-  const upstream = branch.upstream?.trim() || (branch.is_remote ? branch.remote_name?.trim() || null : null);
+  const upstream =
+    branch.upstream?.trim() || (branch.is_remote ? branch.remote_name?.trim() || null : null);
   const counts: string[] = [];
   const ab = aheadBehind(branch);
   if (ab) counts.push(ab);

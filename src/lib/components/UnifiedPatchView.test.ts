@@ -7,7 +7,9 @@ const source = readFileSync(new URL("./UnifiedPatchView.svelte", import.meta.url
 
 function buildLargePatch(lines: number): string {
   const header = `diff --git a/big.ts b/big.ts\n--- a/big.ts\n+++ b/big.ts\n@@ -1,1 +1,${lines} @@\n`;
-  const body = Array.from({ length: lines }, (_, i) => `+const line${i + 1} = ${i + 1};`).join("\n");
+  const body = Array.from({ length: lines }, (_, i) => `+const line${i + 1} = ${i + 1};`).join(
+    "\n",
+  );
   return `${header}${body}`;
 }
 

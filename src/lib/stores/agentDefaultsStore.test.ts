@@ -171,7 +171,9 @@ describe("saveAgentDefaults", () => {
 
 describe("the terminal session limit", () => {
   it("is mirrored from every state the store takes: loaded, saved and reset", async () => {
-    const { currentSessionLimit, DEFAULT_TERMINAL_SESSIONS } = await import("../terminal/sessionLimit");
+    const { currentSessionLimit, DEFAULT_TERMINAL_SESSIONS } = await import(
+      "../terminal/sessionLimit"
+    );
     expect(currentSessionLimit()).toBe(DEFAULT_TERMINAL_SESSIONS);
     invoke.mockResolvedValueOnce({
       defaults: { permission: {}, max_terminal_sessions: 48 },

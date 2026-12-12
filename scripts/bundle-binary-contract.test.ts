@@ -22,7 +22,9 @@ import { describe, expect, it } from "vitest";
  */
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CARGO = readFileSync(path.join(REPO, "src-tauri", "Cargo.toml"), "utf8");
-const TAURI_CONF = JSON.parse(readFileSync(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+const TAURI_CONF = JSON.parse(
+  readFileSync(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"),
+);
 
 /** Every `[[bin]]` block's name and path. */
 function declaredBinaries(): { name: string; path: string }[] {

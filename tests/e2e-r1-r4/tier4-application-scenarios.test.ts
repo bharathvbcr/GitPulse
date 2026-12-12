@@ -8,10 +8,7 @@ import StatusPopover from "../../src/lib/desktop/StatusPopover.svelte";
 import { canDispatchMenuEvent, type MenuAgentRequest } from "../../src/lib/desktop/menuState";
 import { sendableMenuState } from "../../src/lib/desktop/menuContract";
 import { nativeMenuState } from "../../src/lib/desktop/menuStateStore";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-} from "../../src/lib/desktop/nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../../src/lib/desktop/nativeActions";
 import { repoStore } from "../../src/lib/stores/repoStore";
 import { interfaceStore } from "../../src/lib/stores/interfaceStore";
 import {

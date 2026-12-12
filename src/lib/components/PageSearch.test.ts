@@ -15,7 +15,10 @@ import {
   type FindProvider,
 } from "../search/pageSearch.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PageSearch.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "PageSearch.svelte"),
+  "utf8",
+);
 
 /** The place the field reads, from the store as the field itself reads it. */
 function currentScope() {
@@ -23,7 +26,10 @@ function currentScope() {
   return pageScope(state.activeTab, activeSectionFor(state.activeTab, state.viewSections));
 }
 
-function findProvider(query: string, status = { text: "2 of 5", invalid: false, hasMatches: true }): FindProvider {
+function findProvider(
+  query: string,
+  status = { text: "2 of 5", invalid: false, hasMatches: true },
+): FindProvider {
   return {
     kind: "find",
     label: "Find in this diff",
@@ -100,7 +106,9 @@ describe("PageSearch", () => {
     try {
       const { body } = render(PageSearch);
       expect(body).toMatch(/class="[^"]*text-danger[^"]*"[^>]*data-find-status[^>]*>bad pattern/);
-      expect(body).toMatch(/disabled[^>]*aria-label="Previous match"|aria-label="Previous match"[^>]*disabled/);
+      expect(body).toMatch(
+        /disabled[^>]*aria-label="Previous match"|aria-label="Previous match"[^>]*disabled/,
+      );
     } finally {
       dispose();
     }
@@ -112,7 +120,11 @@ describe("PageSearch", () => {
     const view = get(repoStore).activeTab;
     const disposers = [
       registerPageSearch(currentScope(), findProvider("")),
-      registerStandingFilter(view, () => ({ label: "Commits: “fix”", title: "The commit filter applied in Graph. Clear it", clear: () => {} })),
+      registerStandingFilter(view, () => ({
+        label: "Commits: “fix”",
+        title: "The commit filter applied in Graph. Clear it",
+        clear: () => {},
+      })),
     ];
     try {
       const { body } = render(PageSearch);

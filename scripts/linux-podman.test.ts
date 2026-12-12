@@ -54,26 +54,48 @@ describe("linux-podman harness", () => {
 
   it("generates accurate X11 and Wayland commands for gtk-runtime, webview, e2e, and sharded rust-test", () => {
     const gtk = buildContainerScript(parseArgs(["gtk-runtime"]), "wayland");
-    expect(gtk).toContain("with-display wayland cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime");
+    expect(gtk).toContain(
+      "with-display wayland cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime",
+    );
 
     const webview = buildContainerScript(parseArgs(["webview", "--harness", "terminal"]), "x11");
-    expect(webview).toContain("cargo build --manifest-path src-tauri/Cargo.toml --locked --example webview_regressions");
+    expect(webview).toContain(
+      "cargo build --manifest-path src-tauri/Cargo.toml --locked --example webview_regressions",
+    );
     expect(webview).toContain("/workspace/public");
     expect(webview).toContain("ln -s /workspace/src-tauri/src /tmp/gp-web/src-tauri/src");
     expect(webview).toContain("WEBKIT_DISABLE_DMABUF_RENDERER=");
     expect(webview).toContain("WEBKIT_DMABUF_RENDERER_FORCE_SHM=");
     expect(webview).toContain("WEBKIT_SKIA_ENABLE_CPU_RENDERING=");
     expect(webview).toContain("GITPULSE_VITE_CACHE_DIR=/tmp/gp-web/.vite-cache");
-    expect(webview).toContain("with-display x11 node scripts/browser-regressions.mjs --native --harness 'terminal'");
+    expect(webview).toContain(
+      "with-display x11 node scripts/browser-regressions.mjs --native --harness 'terminal'",
+    );
 
     const webviewAll = buildContainerScript(parseArgs(["webview", "--all"]), "wayland");
     expect(webviewAll).toContain("--native --all");
 
     const e2e = buildContainerScript(parseArgs(["e2e"]), "wayland");
-    expect(e2e).toContain("--features tauri/custom-protocol --bin waylode --bin waylode-ptyd --example e2e_seed_trust");
-    expect(e2e).toContain("with-display wayland node scripts/e2e-driver-smoke.mjs --artifacts /e2e-artifacts/linux-wayland");
+    expect(e2e).toContain(
+      "--features tauri/custom-protocol --bin waylode --bin waylode-ptyd --example e2e_seed_trust",
+    );
+    expect(e2e).toContain(
+      "with-display wayland node scripts/e2e-driver-smoke.mjs --artifacts /e2e-artifacts/linux-wayland",
+    );
 
-    const test = buildContainerScript(parseArgs(["rust-test", "--lib", "--test", "git_environment_pins", "--shard", "2/3", "--filter", "test(foo)"]), "x11");
+    const test = buildContainerScript(
+      parseArgs([
+        "rust-test",
+        "--lib",
+        "--test",
+        "git_environment_pins",
+        "--shard",
+        "2/3",
+        "--filter",
+        "test(foo)",
+      ]),
+      "x11",
+    );
     expect(test).toContain("--lib");
     expect(test).toContain("--test 'git_environment_pins'");
     expect(test).toContain("--partition 'hash:2/3'");
@@ -83,7 +105,9 @@ describe("linux-podman harness", () => {
 
   it("requires the private-group live test wherever the container user is not root", () => {
     const test = buildContainerScript(parseArgs(["rust-test"]), "x11");
-    const guard = test.indexOf('if [ "$(id -u)" != 0 ]; then export WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1; fi');
+    const guard = test.indexOf(
+      'if [ "$(id -u)" != 0 ]; then export WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1; fi',
+    );
     expect(guard).toBeGreaterThan(-1);
     expect(guard).toBeLessThan(test.indexOf("cargo nextest run"));
   });
@@ -104,7 +128,21 @@ describe("linux-podman harness", () => {
     expect(cf).toContain(`ARG DEVMAP_REV=${devmapRev}`);
     expect(manviRev).toBeTruthy();
     expect(cf).toContain(`ARG MANVI_REV=${manviRev}`);
-    for (const tool of ["libwebkit2gtk-4.1-dev", "webkit2gtk-driver", "xvfb", "weston", "dbus-x11", "tauri-driver", "openssh-client", "lsof", "sqlite3", "git-core/ppa", "worktree list --porcelain -z", "devmap --version", "manvi --version"]) {
+    for (const tool of [
+      "libwebkit2gtk-4.1-dev",
+      "webkit2gtk-driver",
+      "xvfb",
+      "weston",
+      "dbus-x11",
+      "tauri-driver",
+      "openssh-client",
+      "lsof",
+      "sqlite3",
+      "git-core/ppa",
+      "worktree list --porcelain -z",
+      "devmap --version",
+      "manvi --version",
+    ]) {
       expect(cf).toContain(tool);
     }
     expect(cf).not.toMatch(/curl[^|\n]*\|\s*(?:ba)?sh/);

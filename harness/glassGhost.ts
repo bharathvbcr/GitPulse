@@ -71,15 +71,19 @@ const FONT = "Menlo, 'DejaVu Sans Mono', monospace";
 function rng(seed: number): () => number {
   let state = (seed * 2654435761) >>> 0 || 1;
   return () => {
-    state ^= state << 13; state >>>= 0;
+    state ^= state << 13;
+    state >>>= 0;
     state ^= state >>> 17;
-    state ^= state << 5; state >>>= 0;
+    state ^= state << 5;
+    state >>>= 0;
     return state / 0x100000000;
   };
 }
 
-const WORDS = ("the quick brown fox jumps over a lazy dog while streaming tokens into the terminal " +
-  "diff hunk render frame cell glyph atlas texture row column buffer scroll alt screen redraw").split(" ");
+const WORDS = (
+  "the quick brown fox jumps over a lazy dog while streaming tokens into the terminal " +
+  "diff hunk render frame cell glyph atlas texture row column buffer scroll alt screen redraw"
+).split(" ");
 
 /** Frames of a Claude-Code-like session: diff blocks with 48;2 backgrounds, Ink
  * boxes that are drawn with a 48;5 background and later erased and redrawn in
@@ -87,11 +91,14 @@ const WORDS = ("the quick brown fox jumps over a lazy dog while streaming tokens
  * background colours, and the odd alt-screen round trip. */
 export function workload(seed: number, frames: number, opsMax = 3, distinct = 0): string[] {
   const rand = rng(seed);
-  const pick = <T,>(items: readonly T[]): T => items[Math.floor(rand() * items.length)];
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)];
   const int = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
   // `distinct` caps how many colours the stream draws from: a real session uses
   // a handful, a stress stream uses the whole space.
-  const col = (lo: number, hi: number) => (distinct > 0 ? lo + Math.floor((int(0, distinct - 1) * (hi - lo)) / Math.max(1, distinct - 1)) : int(lo, hi));
+  const col = (lo: number, hi: number) =>
+    distinct > 0
+      ? lo + Math.floor((int(0, distinct - 1) * (hi - lo)) / Math.max(1, distinct - 1))
+      : int(lo, hi);
   const words = (n: number) => Array.from({ length: n }, () => pick(WORDS)).join(" ");
   const out: string[] = [];
   let box = 0;
@@ -107,12 +114,14 @@ export function workload(seed: number, frames: number, opsMax = 3, distinct = 0)
           s += `\x1b[48;2;${bg}m\x1b[38;2;${col(150, 255)};${col(150, 255)};${col(150, 255)}m${words(int(4, 12))}\x1b[K\x1b[0m\r\n`;
         }
       } else if (op < 0.5) {
-        for (let i = int(1, 4); i > 0; i--) s += `\x1b[38;5;${col(16, 231)}m${words(int(6, 16))}\x1b[0m\r\n`;
+        for (let i = int(1, 4); i > 0; i--)
+          s += `\x1b[38;5;${col(16, 231)}m${words(int(6, 16))}\x1b[0m\r\n`;
       } else if (op < 0.7) {
         if (box === 0) {
           // Draw an Ink-style box, then (next time) erase it and redraw it plain.
           box = int(3, 6);
-          for (let i = 0; i < box; i++) s += `\x1b[48;5;${col(232, 250)}m\x1b[38;5;${col(16, 231)}m ${words(int(3, 8))}\x1b[K\x1b[0m\r\n`;
+          for (let i = 0; i < box; i++)
+            s += `\x1b[48;5;${col(232, 250)}m\x1b[38;5;${col(16, 231)}m ${words(int(3, 8))}\x1b[K\x1b[0m\r\n`;
         } else {
           s += `\x1b[${box}F`;
           for (let i = 0; i < box; i++) s += `\x1b[2K${i === box - 1 ? "" : "\r\n"}`;
@@ -132,9 +141,11 @@ export function workload(seed: number, frames: number, opsMax = 3, distinct = 0)
         s += `${line}\r\n`;
       } else {
         s += "\x1b[?1049h\x1b[2J";
-        for (let i = 0; i < ROWS; i++) s += `\x1b[${i + 1};1H\x1b[48;5;${col(232, 255)}m ${words(4)}\x1b[K`;
+        for (let i = 0; i < ROWS; i++)
+          s += `\x1b[${i + 1};1H\x1b[48;5;${col(232, 255)}m ${words(4)}\x1b[K`;
         s += "\x1b[0m";
-        out.push(s); s = "";
+        out.push(s);
+        s = "";
         s += "\x1b[?1049l";
       }
     }
@@ -173,8 +184,15 @@ function open(arm: Arm, label: string, webgl: boolean): Live {
   host.style.cssText = "position:absolute;left:0;top:0;";
   document.body.appendChild(host);
   const term = new Terminal({
-    cols: COLS, rows: ROWS, fontFamily: FONT, fontSize: 13, lineHeight: 1.15, scrollback: 2000,
-    cursorBlink: false, allowTransparency: arm.allowTransparency, allowProposedApi: true,
+    cols: COLS,
+    rows: ROWS,
+    fontFamily: FONT,
+    fontSize: 13,
+    lineHeight: 1.15,
+    scrollback: 2000,
+    cursorBlink: false,
+    allowTransparency: arm.allowTransparency,
+    allowProposedApi: true,
     theme: { background: arm.background, foreground: "#e9edf8" },
   });
   term.open(host);
@@ -183,7 +201,9 @@ function open(arm: Arm, label: string, webgl: boolean): Live {
     const addon = new WebglAddon();
     term.loadAddon(addon);
     live.addon = addon;
-    addon.onContextLoss(() => { live.lost = true; });
+    addon.onContextLoss(() => {
+      live.lost = true;
+    });
     live.canvas = host.querySelector<HTMLCanvasElement>("canvas:not([class])") as HTMLCanvasElement;
     live.gl = live.canvas.getContext("webgl2") as WebGL2RenderingContext;
     term.onRender(() => {
@@ -194,11 +214,15 @@ function open(arm: Arm, label: string, webgl: boolean): Live {
       live.latest = px;
     });
   }
-  live.dispose = () => { term.dispose(); host.remove(); };
+  live.dispose = () => {
+    term.dispose();
+    host.remove();
+  };
   return live;
 }
 
-const write = (live: Live, data: string) => new Promise<void>((resolve) => live.term.write(data, resolve));
+const write = (live: Live, data: string) =>
+  new Promise<void>((resolve) => live.term.write(data, resolve));
 
 /** Let xterm's debounced render land, then read it. The last render after the
  * last write is the picture of the final buffer. */
@@ -250,18 +274,32 @@ function strip(px: Uint8Array, width: number, height: number, row: number): stri
   return out.toDataURL("image/png");
 }
 
-export async function measure(arm: Arm, seed: number, frames: number, pace = 1, opsMax = 3, debug = false, distinct = 0, clearEvery = 0, scrollBack = false): Promise<Measure> {
+export async function measure(
+  arm: Arm,
+  seed: number,
+  frames: number,
+  pace = 1,
+  opsMax = 3,
+  debug = false,
+  distinct = 0,
+  clearEvery = 0,
+  scrollBack = false,
+): Promise<Measure> {
   const script = workload(seed, frames, opsMax, distinct);
 
   const streamed = open(arm, "streamed", true);
   await settle(streamed);
   streamed.capture = false;
   for (let i = 0; i < script.length; i++) {
-    if (i === script.length - 1) { streamed.capture = true; streamed.latest = null; }
+    if (i === script.length - 1) {
+      streamed.capture = true;
+      streamed.latest = null;
+    }
     await write(streamed, script[i]);
     // Phased by half a period so the last clear is not at the very end of the
     // stream: a terminal cleared one chunk before the picture is trivially clean.
-    if (clearEvery > 0 && (i + 1 + Math.floor(clearEvery / 2)) % clearEvery === 0) streamed.addon.clearTextureAtlas();
+    if (clearEvery > 0 && (i + 1 + Math.floor(clearEvery / 2)) % clearEvery === 0)
+      streamed.addon.clearTextureAtlas();
     // Several frames can land in one render, as a busy PTY's do.
     if ((i + 1) % pace === 0) await frame();
   }
@@ -271,8 +309,10 @@ export async function measure(arm: Arm, seed: number, frames: number, pace = 1, 
     streamed.term.scrollToTop();
     await frame();
     for (let k = 0; k < SCROLL_ROUNDS; k++) {
-      streamed.term.scrollLines(13); await frame();
-      streamed.term.scrollLines(-5); await frame();
+      streamed.term.scrollLines(13);
+      await frame();
+      streamed.term.scrollLines(-5);
+      await frame();
     }
   }
   const streamedPx = await settle(streamed, false);
@@ -285,7 +325,10 @@ export async function measure(arm: Arm, seed: number, frames: number, pace = 1, 
     twin.capture = false;
     await write(twin, script.join(""));
     // The streamed terminal's viewport ends 8 lines per round below the top.
-    if (scrollBack) { twin.term.scrollToTop(); twin.term.scrollLines(SCROLL_ROUNDS * 8); }
+    if (scrollBack) {
+      twin.term.scrollToTop();
+      twin.term.scrollLines(SCROLL_ROUNDS * 8);
+    }
     const px = await settle(twin);
     const size = { width: twin.canvas.width, height: twin.canvas.height };
     twin.dispose();
@@ -335,7 +378,8 @@ export async function measure(arm: Arm, seed: number, frames: number, pace = 1, 
     for (let x = 0; x < width; x++) {
       const at = y * stride + x * 4;
       if (blank[row] && hex(streamedPx, at) !== reference) {
-        blankPixels++; dirtyRows.add(row);
+        blankPixels++;
+        dirtyRows.add(row);
         const key = hex(streamedPx, at);
         histogram.set(key, (histogram.get(key) ?? 0) + 1);
       }
@@ -347,8 +391,14 @@ export async function measure(arm: Arm, seed: number, frames: number, pace = 1, 
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         const at = y * stride + x * 4;
-        if (a[at] !== b[at] || a[at + 1] !== b[at + 1] || a[at + 2] !== b[at + 2] || a[at + 3] !== b[at + 3]) {
-          pixels++; rows.add(rowOf(y, height, ROWS));
+        if (
+          a[at] !== b[at] ||
+          a[at + 1] !== b[at + 1] ||
+          a[at + 2] !== b[at + 2] ||
+          a[at + 3] !== b[at + 3]
+        ) {
+          pixels++;
+          rows.add(rowOf(y, height, ROWS));
         }
       }
     }
@@ -359,17 +409,34 @@ export async function measure(arm: Arm, seed: number, frames: number, pace = 1, 
   const healedRefresh = differ(afterRefresh, twinPx);
   const healedAtlas = differ(afterAtlas, twinPx);
   const result: Measure = {
-    arm: arm.name, seed, frames, cols: COLS, rows: ROWS, dpr: devicePixelRatio,
-    blankRows: blank.filter(Boolean).length, blankPixels, blankRowsDirty: dirtyRows.size,
-    twinPixels: vsTwin.pixels, twinRows: vsTwin.rows.length, twinRowList: vsTwin.rows.join(","),
-    twinRepeatPixels: twinRepeat.pixels, afterRefreshPixels: healedRefresh.pixels, afterAtlasPixels: healedAtlas.pixels,
+    arm: arm.name,
+    seed,
+    frames,
+    cols: COLS,
+    rows: ROWS,
+    dpr: devicePixelRatio,
+    blankRows: blank.filter(Boolean).length,
+    blankPixels,
+    blankRowsDirty: dirtyRows.size,
+    twinPixels: vsTwin.pixels,
+    twinRows: vsTwin.rows.length,
+    twinRowList: vsTwin.rows.join(","),
+    twinRepeatPixels: twinRepeat.pixels,
+    afterRefreshPixels: healedRefresh.pixels,
+    afterAtlasPixels: healedAtlas.pixels,
     webgl: !streamed.lost && !!streamed.canvas?.isConnected,
     cleanPixel: reference,
     sig: `${Terminal.toString().length}/${WebglAddon.toString().length}`,
-    blankTop: [...histogram].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k}x${v}`).join(" "),
+    blankTop: [...histogram]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([k, v]) => `${k}x${v}`)
+      .join(" "),
   };
   if (debug && vsTwin.rows.length) {
-    result.strips = vsTwin.rows.slice(0, 3).flatMap((row) => [strip(streamedPx, width, height, row), strip(twinPx, width, height, row)]);
+    result.strips = vsTwin.rows
+      .slice(0, 3)
+      .flatMap((row) => [strip(streamedPx, width, height, row), strip(twinPx, width, height, row)]);
   }
   streamed.dispose();
   return result;

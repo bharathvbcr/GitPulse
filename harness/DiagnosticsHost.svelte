@@ -9,10 +9,16 @@
   let { crashes, reports }: { crashes: string[]; reports: string[] } = $props();
   let mode = $state("blame");
   let rows = $state<string[]>([]);
-  const reporter = createPaneCrashReporter({ error: (_source, detail) => reports.push(String(detail)) },
-    () => ({ view: "code", section: mode, repo: "/r/diagnostics", file: "A.md" }));
-  export function show(next: string) { mode = next; }
-  export function setRows(next: string[]) { rows = next; }
+  const reporter = createPaneCrashReporter(
+    { error: (_source, detail) => reports.push(String(detail)) },
+    () => ({ view: "code", section: mode, repo: "/r/diagnostics", file: "A.md" }),
+  );
+  export function show(next: string) {
+    mode = next;
+  }
+  export function setRows(next: string[]) {
+    rows = next;
+  }
 </script>
 
 {#key mode}

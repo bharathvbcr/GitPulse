@@ -23,24 +23,46 @@ const release = {
 
 describe("ReleasePublish", () => {
   it("renders Push release tag… with the latest release named", () => {
-    const { body } = render(ReleasePublish, { props: { releases: [release], runs: [], onPublished: () => {} } });
+    const { body } = render(ReleasePublish, {
+      props: { releases: [release], runs: [], onPublished: () => {} },
+    });
     expect(body).toContain("Push release tag…");
     expect(body).toContain("v1.2.3");
   });
 
   it("says so when no release exists", () => {
-    const { body } = render(ReleasePublish, { props: { releases: [], runs: [], onPublished: () => {} } });
+    const { body } = render(ReleasePublish, {
+      props: { releases: [], runs: [], onPublished: () => {} },
+    });
     expect(body).toContain("No release has been published yet.");
   });
 
   it("keeps the form closed until asked", () => {
-    const { body } = render(ReleasePublish, { props: { releases: [], runs: [], onPublished: () => {} } });
+    const { body } = render(ReleasePublish, {
+      props: { releases: [], runs: [], onPublished: () => {} },
+    });
     expect(body).not.toContain("I confirm the working tree is ready.");
   });
 
   it("shows the most recent workflow runs the pane already read", () => {
-    const run: WorkflowRunInfo = { outcome: asRunOutcome("success"), id: 1, name: "Release", title: "Release v1.2.3", status: "completed", conclusion: "success", url: "u", head_branch: "main", created_at: "", started_at: "", updated_at: "", head_sha: "", event: "push" };
-    const { body } = render(ReleasePublish, { props: { releases: [release], runs: [run], onPublished: () => {} } });
+    const run: WorkflowRunInfo = {
+      outcome: asRunOutcome("success"),
+      id: 1,
+      name: "Release",
+      title: "Release v1.2.3",
+      status: "completed",
+      conclusion: "success",
+      url: "u",
+      head_branch: "main",
+      created_at: "",
+      started_at: "",
+      updated_at: "",
+      head_sha: "",
+      event: "push",
+    };
+    const { body } = render(ReleasePublish, {
+      props: { releases: [release], runs: [run], onPublished: () => {} },
+    });
     expect(body).toContain("Recent workflow activity");
     expect(body).toContain("success");
   });
@@ -51,7 +73,10 @@ describe("ReleasePublish after a repository switch", () => {
     // The old panel always reported the outcome; dropping it when the reader
     // switched tabs mid-push would leave a pushed tag with no word about it.
     const body = source.slice(source.indexOf("async function publishRelease"));
-    const switched = body.slice(body.indexOf("if ($repoStore.currentPath !== repo) {"), body.indexOf("if (!outcome.ok)"));
+    const switched = body.slice(
+      body.indexOf("if ($repoStore.currentPath !== repo) {"),
+      body.indexOf("if (!outcome.ok)"),
+    );
     expect(switched).toContain("toastStore.success(");
     expect(switched).toContain("toastStore.error(");
     expect(switched).toContain("return;");
@@ -59,14 +84,19 @@ describe("ReleasePublish after a repository switch", () => {
 
   it("lets the next release's message follow its tag again", () => {
     const body = source.slice(source.indexOf("async function publishRelease"));
-    const success = body.slice(body.indexOf("releaseConfirmed = false;"), body.indexOf("onPublished("));
+    const success = body.slice(
+      body.indexOf("releaseConfirmed = false;"),
+      body.indexOf("onPublished("),
+    );
     expect(success).toContain("messageEdited = false;");
   });
 });
 
 describe("ReleasePublish after the secret scan refused the tag's push", () => {
   it("offers Publish anyway only under that refusal, and only that button sends the override", () => {
-    expect(source).toContain('secretScanBlocked = ipcErrorKind(outcome.cause) === "secret_scan_blocked";');
+    expect(source).toContain(
+      'secretScanBlocked = ipcErrorKind(outcome.cause) === "secret_scan_blocked";',
+    );
     const offer = source.slice(source.indexOf("{#if secretScanBlocked}"));
     expect(offer.indexOf("onclick={() => void publishRelease(true)}")).toBeGreaterThan(0);
     expect(offer.indexOf("Publish anyway")).toBeGreaterThan(0);
@@ -74,13 +104,17 @@ describe("ReleasePublish after the secret scan refused the tag's push", () => {
     expect(source.match(/publishRelease\(true\)/g)).toHaveLength(1);
     expect(source).toContain("onclick={() => void publishRelease()}");
     expect(source).not.toContain("onclick={publishRelease}");
-    expect(source).toContain("repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets)");
+    expect(source).toContain(
+      "repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets)",
+    );
   });
 });
 
 describe("ReleasePublish contracts", () => {
   it("cannot push without the confirmation and a tag", () => {
-    expect(source).toContain('const canPush = $derived(releaseConfirmed && releaseTag.trim() !== "" && !publishing);');
+    expect(source).toContain(
+      'const canPush = $derived(releaseConfirmed && releaseTag.trim() !== "" && !publishing);',
+    );
     expect(source).toContain("if (!canPush) return;");
     expect(source).toContain("disabled={!canPush}");
   });
@@ -92,7 +126,9 @@ describe("ReleasePublish contracts", () => {
   });
 
   it("states what the gate will still require", () => {
-    expect(source).toContain("Waylode will still require a clean, fully synchronized default branch and will refuse duplicate remote tags.");
+    expect(source).toContain(
+      "Waylode will still require a clean, fully synchronized default branch and will refuse duplicate remote tags.",
+    );
   });
 
   it("suggests the next tag from the tag list without overwriting one the person typed", () => {

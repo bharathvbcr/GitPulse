@@ -28,7 +28,9 @@ describe("Splash hand-off", () => {
     expect(DURATION_MS.emphasis).toBe(480);
     const el = plate();
     const scheduled: { callback: () => void; ms: number }[] = [];
-    expect(handOffSplash(el, DURATION_MS.emphasis, (callback, ms) => scheduled.push({ callback, ms }))).toBe(true);
+    expect(
+      handOffSplash(el, DURATION_MS.emphasis, (callback, ms) => scheduled.push({ callback, ms })),
+    ).toBe(true);
     expect(el.style.transitionDuration).toBe("480ms");
     expect(el.attributes["data-leaving"]).toBe("");
     expect(el.removed).toBe(false);

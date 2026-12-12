@@ -139,7 +139,6 @@ describe("activate and reorder", () => {
     expect(moveTabTo(ws, a.id, 1)).toBe(ws);
     expect(moveTabTo(ws, a.id, 8)).toBe(ws);
   });
-
 });
 
 describe("pin close-others and recents", () => {
@@ -421,7 +420,6 @@ describe("adversarial stress", () => {
     }
   });
 });
-
 
 describe("pinned tabs in collapsed groups", () => {
   function collapsedWithPin() {

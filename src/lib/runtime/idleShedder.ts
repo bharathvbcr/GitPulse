@@ -71,7 +71,9 @@ export interface WakeSkeletonHint {
 
 export function writeWakeSkeletonHint(
   hint: WakeSkeletonHint,
-  storage: Pick<Storage, "setItem"> | null = typeof localStorage === "undefined" ? null : localStorage,
+  storage: Pick<Storage, "setItem"> | null = typeof localStorage === "undefined"
+    ? null
+    : localStorage,
 ): void {
   if (!storage) return;
   try {
@@ -82,7 +84,9 @@ export function writeWakeSkeletonHint(
 }
 
 export function clearWakeSkeletonHint(
-  storage: Pick<Storage, "removeItem"> | null = typeof localStorage === "undefined" ? null : localStorage,
+  storage: Pick<Storage, "removeItem"> | null = typeof localStorage === "undefined"
+    ? null
+    : localStorage,
 ): void {
   if (!storage) return;
   try {
@@ -153,7 +157,8 @@ export function createIdleShedder(
   } = {},
 ): IdleShedder {
   const timers = deps.timers ?? realTimers;
-  const doc = deps.doc === undefined ? (typeof document === "undefined" ? null : document) : deps.doc;
+  const doc =
+    deps.doc === undefined ? (typeof document === "undefined" ? null : document) : deps.doc;
   const win = deps.win === undefined ? (typeof window === "undefined" ? null : window) : deps.win;
 
   let mode: IdleMemoryMode = deps.initialMode ?? "balanced";
@@ -328,10 +333,13 @@ export function createIdleShedder(
         }
         enterSoftShed();
       } else if (softTimer === null) {
-        softTimer = timers.setTimeout(() => {
-          softTimer = null;
-          if (!stopped && isUnfocused()) enterSoftShed();
-        }, Math.max(0, schedule.softShedMs - elapsed));
+        softTimer = timers.setTimeout(
+          () => {
+            softTimer = null;
+            if (!stopped && isUnfocused()) enterSoftShed();
+          },
+          Math.max(0, schedule.softShedMs - elapsed),
+        );
       }
     }
 
@@ -358,16 +366,21 @@ export function createIdleShedder(
         }
         enterDeepShed();
       } else if (deepTimer === null) {
-        deepTimer = timers.setTimeout(() => {
-          deepTimer = null;
-          if (!stopped && isHidden()) enterDeepShed();
-        }, Math.max(0, schedule.deepShedMs - hiddenElapsed));
+        deepTimer = timers.setTimeout(
+          () => {
+            deepTimer = null;
+            if (!stopped && isHidden()) enterDeepShed();
+          },
+          Math.max(0, schedule.deepShedMs - hiddenElapsed),
+        );
       }
     }
 
     if (stage !== "hibernating") {
       if (
-        (critical && schedule.hibernateOnCriticalWhenHidden && (hibernateTimer === null || metricsState.lastDeferReason === null)) ||
+        (critical &&
+          schedule.hibernateOnCriticalWhenHidden &&
+          (hibernateTimer === null || metricsState.lastDeferReason === null)) ||
         (hiddenElapsed >= schedule.hibernateMs && hibernateTimer === null)
       ) {
         if (hibernateTimer !== null) {
@@ -376,10 +389,13 @@ export function createIdleShedder(
         }
         void attemptHibernate();
       } else if (hibernateTimer === null) {
-        hibernateTimer = timers.setTimeout(() => {
-          hibernateTimer = null;
-          void attemptHibernate();
-        }, Math.max(0, schedule.hibernateMs - hiddenElapsed));
+        hibernateTimer = timers.setTimeout(
+          () => {
+            hibernateTimer = null;
+            void attemptHibernate();
+          },
+          Math.max(0, schedule.hibernateMs - hiddenElapsed),
+        );
       }
     }
   };

@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  DOC_GRAPH_EXTENT,
-  docGraphToLoad,
-  docGraphToVizPayload,
-} from "./docGraphPayload";
+import { DOC_GRAPH_EXTENT, docGraphToLoad, docGraphToVizPayload } from "./docGraphPayload";
 import type { DocGraph } from "./client";
 import { buildCodeGraphModel, buildGraphIndex, filterGraphNodes } from "../codeintel/codeMap";
 
@@ -37,7 +33,7 @@ describe("docGraphToVizPayload", () => {
   it("carries the note classification through to the visibility filter without changing coverage", () => {
     const payload = docGraphToVizPayload(sample);
     const model = buildCodeGraphModel(payload);
-    expect(filterGraphNodes(model,buildGraphIndex(model),{hideNotes:true})).toEqual([]);
+    expect(filterGraphNodes(model, buildGraphIndex(model), { hideNotes: true })).toEqual([]);
     expect(payload.counts?.nodes_total).toBe(10);
     expect(payload.counts?.nodes_truncated).toBe(true);
   });

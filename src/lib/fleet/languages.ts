@@ -64,9 +64,11 @@ export function foldFleetLanguages(
  * twenty-one repositories is not a picture of the fleet, and the caller has to
  * be able to say so.
  */
-export function mergeLanguageStats(
-  perRepo: readonly (readonly FleetLanguageStat[])[],
-): { stats: FleetLanguageStat[]; totalLines: number; counted: number } {
+export function mergeLanguageStats(perRepo: readonly (readonly FleetLanguageStat[])[]): {
+  stats: FleetLanguageStat[];
+  totalLines: number;
+  counted: number;
+} {
   const merged = new Map<string, FleetLanguageStat>();
   let totalLines = 0;
   let counted = 0;

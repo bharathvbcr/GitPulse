@@ -8,7 +8,9 @@ function row(id: string) {
 }
 
 /** Two commits a repository, named after it, so a restored graph proves which repository it is. */
-function fakeInvoke(calls: { graph: { path: string; maxCommits: number }[] } = { graph: [] }): InvokeFn {
+function fakeInvoke(
+  calls: { graph: { path: string; maxCommits: number }[] } = { graph: [] },
+): InvokeFn {
   return async (cmd, args) => {
     if (cmd === "cmd_get_commit_graph") {
       const path = String(args?.repoPath);

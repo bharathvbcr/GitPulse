@@ -153,7 +153,13 @@ describe("toAttachmentInputs", () => {
       sizeBytes: 50,
     });
     expect(toAttachmentInputs([diskImage, pastedImage])).toEqual([
-      { path: "/repo/img.png", name: "img.png", kind: "image", mimeType: "image/png", sizeBytes: 100 },
+      {
+        path: "/repo/img.png",
+        name: "img.png",
+        kind: "image",
+        mimeType: "image/png",
+        sizeBytes: 100,
+      },
       {
         path: null,
         name: "paste.png",
@@ -170,7 +176,12 @@ describe("formatAttachmentsForPlainPrompt & fallbackTitleForAttachments", () => 
   it("formats relative files, directories, and images cleanly", () => {
     expect(formatAttachmentsForPlainPrompt("  hello  ", [], "/repo")).toBe("hello");
     const drafts = [
-      makeDraft({ path: "/repo/src/main.ts", relativePath: "src/main.ts", name: "main.ts", kind: "file" }),
+      makeDraft({
+        path: "/repo/src/main.ts",
+        relativePath: "src/main.ts",
+        name: "main.ts",
+        kind: "file",
+      }),
       makeDraft({ path: "/repo/src/lib", relativePath: "src/lib", name: "lib", kind: "directory" }),
       makeDraft({ path: "/outside/pic.png", relativePath: null, name: "pic.png", kind: "image" }),
       makeDraft({ path: null, relativePath: null, name: "clipboard.png", kind: "image" }),
@@ -194,10 +205,12 @@ describe("formatAttachmentsForPlainPrompt & fallbackTitleForAttachments", () => 
   it("builds fallback titles for empty, single, and multiple attachments", () => {
     expect(fallbackTitleForAttachments(undefined)).toBe("");
     expect(fallbackTitleForAttachments([])).toBe("");
-    expect(fallbackTitleForAttachments([makeDraft({ name: "screen.png" })])).toBe("Attached screen.png");
-    expect(fallbackTitleForAttachments([makeDraft({ name: "a.png" }), makeDraft({ name: "b.png" })])).toBe(
-      "Attached 2 files",
+    expect(fallbackTitleForAttachments([makeDraft({ name: "screen.png" })])).toBe(
+      "Attached screen.png",
     );
+    expect(
+      fallbackTitleForAttachments([makeDraft({ name: "a.png" }), makeDraft({ name: "b.png" })]),
+    ).toBe("Attached 2 files");
   });
 });
 

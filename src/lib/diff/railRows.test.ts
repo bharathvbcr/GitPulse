@@ -43,11 +43,7 @@ describe("disambiguatePaths", () => {
   });
 
   it("goes deeper only for the paths that need it", () => {
-    const map = disambiguatePaths([
-      "a/deep/thing/mod.rs",
-      "b/deep/thing/mod.rs",
-      "solo/other.rs",
-    ]);
+    const map = disambiguatePaths(["a/deep/thing/mod.rs", "b/deep/thing/mod.rs", "solo/other.rs"]);
     expect(map.get("a/deep/thing/mod.rs")).toBe("a/deep/thing");
     expect(map.get("b/deep/thing/mod.rs")).toBe("b/deep/thing");
     // Unique from the first round: it never grew a prefix it did not need.
@@ -177,14 +173,19 @@ describe("buildRailRows tree mode", () => {
       mode: "tree",
       query: "",
     });
-    expect(result.rows.map((row) => [row.kind, row.kind === "dir" ? row.path : row.entry.path, row.depth]))
-      .toEqual([
-        ["file", "README.md", 0],
-        ["dir", "src", 0],
-        ["file", "src/a.ts", 1],
-        ["dir", "src/nested", 1],
-        ["file", "src/nested/b.ts", 2],
-      ]);
+    expect(
+      result.rows.map((row) => [
+        row.kind,
+        row.kind === "dir" ? row.path : row.entry.path,
+        row.depth,
+      ]),
+    ).toEqual([
+      ["file", "README.md", 0],
+      ["dir", "src", 0],
+      ["file", "src/a.ts", 1],
+      ["dir", "src/nested", 1],
+      ["file", "src/nested/b.ts", 2],
+    ]);
   });
 
   it("sums churn onto each ancestor directory", () => {
@@ -318,8 +319,8 @@ describe("entryMatchesQuery / filterNote", () => {
 
 describe("row names", () => {
   const nameOf = (over: Partial<RailEntry>) =>
-    (buildRailRows({ entries: [entry("x", over)], mode: "list", query: "" })
-      .rows[0] as RailFileRow).name;
+    (buildRailRows({ entries: [entry("x", over)], mode: "list", query: "" }).rows[0] as RailFileRow)
+      .name;
 
   it("names a file by its basename", () => {
     expect(nameOf({ path: "src/lib/a.ts" })).toBe("a.ts");

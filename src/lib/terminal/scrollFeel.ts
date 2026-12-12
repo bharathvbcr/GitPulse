@@ -65,7 +65,10 @@ const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
 /** The person asked the system for less motion. */
 export function prefersReducedMotion(): boolean {
   try {
-    return typeof globalThis.matchMedia === "function" && globalThis.matchMedia(REDUCED_MOTION).matches === true;
+    return (
+      typeof globalThis.matchMedia === "function" &&
+      globalThis.matchMedia(REDUCED_MOTION).matches === true
+    );
   } catch {
     return false;
   }
@@ -134,7 +137,9 @@ export interface WheelSample {
  * must not keep a glide on). Deciding per gesture, not per event, is what
  * keeps the duration from toggling mid-scroll.
  */
-export function createGestureClassifier(gapMs: number = GESTURE_GAP_MS): (event: WheelLike, at: number) => WheelSample {
+export function createGestureClassifier(
+  gapMs: number = GESTURE_GAP_MS,
+): (event: WheelLike, at: number) => WheelSample {
   let last = Number.NEGATIVE_INFINITY;
   let gesture = false;
   return (event, at) => {
@@ -154,7 +159,10 @@ export function createGestureClassifier(gapMs: number = GESTURE_GAP_MS): (event:
 }
 
 /** The last `limit` wheel samples, for the opt-in diagnostic. */
-export function createWheelLog(limit: number = WHEEL_LOG_LIMIT): { push(sample: WheelSample): void; samples(): WheelSample[] } {
+export function createWheelLog(limit: number = WHEEL_LOG_LIMIT): {
+  push(sample: WheelSample): void;
+  samples(): WheelSample[];
+} {
   const kept: WheelSample[] = [];
   return {
     push(sample) {
@@ -178,13 +186,18 @@ export interface ScrollGuardTerminal {
  * bottom now: it is pinned there, there is history, the program is not
  * reading the wheel itself (mouse tracking), and this is the normal buffer.
  */
-export function shouldLeaveBottom(deltaY: number, terminal: Pick<ScrollGuardTerminal, "buffer" | "modes">): boolean {
+export function shouldLeaveBottom(
+  deltaY: number,
+  terminal: Pick<ScrollGuardTerminal, "buffer" | "modes">,
+): boolean {
   const buffer = terminal.buffer.active;
-  return deltaY < 0
-    && buffer.type !== "alternate"
-    && terminal.modes.mouseTrackingMode === "none"
-    && buffer.baseY > 0
-    && !isScrolledBack(buffer);
+  return (
+    deltaY < 0 &&
+    buffer.type !== "alternate" &&
+    terminal.modes.mouseTrackingMode === "none" &&
+    buffer.baseY > 0 &&
+    !isScrolledBack(buffer)
+  );
 }
 
 export interface ScrollFeelConfig {
@@ -205,7 +218,10 @@ export interface ScrollFeel {
  * follows the reduced-motion preference. A terminal that is not open yet has
  * nothing to guard.
  */
-export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFeelConfig = {}): ScrollFeel {
+export function createScrollFeel(
+  terminal: ScrollGuardTerminal,
+  config: ScrollFeelConfig = {},
+): ScrollFeel {
   const element = terminal.element;
   if (!element) return { refresh: () => {}, detach: () => {} };
   const enabled = config.enabled ?? (() => true);
@@ -213,7 +229,8 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
   let gestureNotch = true;
   const wanted = () => (gestureNotch ? glideDuration(enabled()) : 0);
   const apply = (duration: number) => {
-    if (terminal.options.smoothScrollDuration !== duration) terminal.options.smoothScrollDuration = duration;
+    if (terminal.options.smoothScrollDuration !== duration)
+      terminal.options.smoothScrollDuration = duration;
   };
   const onWheel = (event: WheelEvent) => {
     const sample = classify(event, event.timeStamp ?? Date.now());
@@ -235,8 +252,10 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
   let media: MediaQueryList | null = null;
   const onMotionChange = () => apply(wanted());
   try {
-    media = typeof globalThis.matchMedia === "function" ? globalThis.matchMedia(REDUCED_MOTION) : null;
-    if (typeof media?.addEventListener === "function") media.addEventListener("change", onMotionChange);
+    media =
+      typeof globalThis.matchMedia === "function" ? globalThis.matchMedia(REDUCED_MOTION) : null;
+    if (typeof media?.addEventListener === "function")
+      media.addEventListener("change", onMotionChange);
   } catch {
     media = null;
   }
@@ -244,12 +263,16 @@ export function createScrollFeel(terminal: ScrollGuardTerminal, config: ScrollFe
     refresh: () => apply(wanted()),
     detach: () => {
       element.removeEventListener("wheel", onWheel, { capture: true });
-      if (typeof media?.removeEventListener === "function") media.removeEventListener("change", onMotionChange);
+      if (typeof media?.removeEventListener === "function")
+        media.removeEventListener("change", onMotionChange);
     },
   };
 }
 
 /** `createScrollFeel` for a caller that only needs to take it down again. */
-export function attachScrollGuard(terminal: ScrollGuardTerminal, config: ScrollFeelConfig = {}): () => void {
+export function attachScrollGuard(
+  terminal: ScrollGuardTerminal,
+  config: ScrollFeelConfig = {},
+): () => void {
   return createScrollFeel(terminal, config).detach;
 }

@@ -62,13 +62,17 @@ export function withDeadline<T>(
       settle();
     }
     // `Infinity` waits for the signal alone; `setTimeout` would fire it at once.
-    if (Number.isFinite(ms)) timer = setTimeout(() => finish(() => reject(timeoutError(message, ms))), ms);
+    if (Number.isFinite(ms))
+      timer = setTimeout(() => finish(() => reject(timeoutError(message, ms))), ms);
     signal?.addEventListener("abort", onAbort, { once: true });
     // `finish` is idempotent in effect: a settled promise ignores later
     // resolve/reject calls, and the late rejection is consumed here.
     Promise.resolve()
       .then(typeof work === "function" ? work : () => work)
-      .then((value) => finish(() => resolve(value)), (error: unknown) => finish(() => reject(error)));
+      .then(
+        (value) => finish(() => resolve(value)),
+        (error: unknown) => finish(() => reject(error)),
+      );
   });
 }
 

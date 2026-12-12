@@ -17,10 +17,7 @@ import {
   type MenuState,
 } from "../../src/lib/desktop/menuState";
 import { nativeMenuState } from "../../src/lib/desktop/menuStateStore";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-} from "../../src/lib/desktop/nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../../src/lib/desktop/nativeActions";
 import StatusPopover from "../../src/lib/desktop/StatusPopover.svelte";
 import { interfaceStore } from "../../src/lib/stores/interfaceStore";
 import { repoStore } from "../../src/lib/stores/repoStore";
@@ -352,7 +349,10 @@ describe("[Tier 1] [R4] F7 — Claude Code Attention vs Informational Classifica
     });
 
     for (const ev of ["idle_prompt", "turn_finished", "agent_completed"] as const) {
-      const parsed = parseAttention({ session: "term-f7-idle-3", channel: "hook", event: ev }, 1_000);
+      const parsed = parseAttention(
+        { session: "term-f7-idle-3", channel: "hook", event: ev },
+        1_000,
+      );
       expect(parsed?.attention, ev).not.toBeNull();
       const att = parsed!.attention as unknown as Record<string, unknown>;
       expect(att.urgency, `${ev} urgency`).toBe("informational");
@@ -484,7 +484,9 @@ describe("[Tier 1] [R4] F7 — Claude Code Attention vs Informational Classifica
   }, 300_000);
 
   it("Cargo agent_notify_socket integration suite passes independently", async () => {
-    const socketRes = await execCargoSuite(["--test", "agent_notify_socket"], { timeoutMs: 300_000 });
+    const socketRes = await execCargoSuite(["--test", "agent_notify_socket"], {
+      timeoutMs: 300_000,
+    });
     assertCargoPassed(socketRes, "cargo test --test agent_notify_socket");
   }, 300_000);
 });
@@ -511,16 +513,28 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
     ];
 
     for (const event of requiredEvents) {
-      expect(embedded.gitpulse[event], `plugins/gitpulse/hooks.json missing ${event}`).toBeDefined();
-      expect(agyPlugin.gitpulse[event], `plugins/gitpulse-agy/hooks.json missing ${event}`).toBeDefined();
+      expect(
+        embedded.gitpulse[event],
+        `plugins/gitpulse/hooks.json missing ${event}`,
+      ).toBeDefined();
+      expect(
+        agyPlugin.gitpulse[event],
+        `plugins/gitpulse-agy/hooks.json missing ${event}`,
+      ).toBeDefined();
     }
 
     // Antigravity (`agy plugin validate --strict`) recognizes only SessionStart, PreInvocation,
     // PostInvocation, Stop, PreToolUse, PostToolUse; Notification/SessionEnd fail strict validation,
     // and PreToolUse is intentionally omitted (Antigravity IDE 2.32.1 denies non-"allow" answers).
     for (const disallowed of ["PreToolUse", "Notification", "SessionEnd"]) {
-      expect(embedded.gitpulse[disallowed], `plugins/gitpulse/hooks.json unexpected ${disallowed}`).toBeUndefined();
-      expect(agyPlugin.gitpulse[disallowed], `plugins/gitpulse-agy/hooks.json unexpected ${disallowed}`).toBeUndefined();
+      expect(
+        embedded.gitpulse[disallowed],
+        `plugins/gitpulse/hooks.json unexpected ${disallowed}`,
+      ).toBeUndefined();
+      expect(
+        agyPlugin.gitpulse[disallowed],
+        `plugins/gitpulse-agy/hooks.json unexpected ${disallowed}`,
+      ).toBeUndefined();
     }
 
     const extractCommands = (root: Record<string, unknown[]>, event: string) => {
@@ -544,29 +558,61 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
       return out;
     };
 
-    expect(extractCommands(embedded.gitpulse, "SessionStart").some((c) => c.command.includes("session-brief"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) => c.command.includes("session-brief"))).toBe(true);
-    expect(extractCommands(embedded.gitpulse, "SessionStart").some((c) => c.command.includes("peer-inbox"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) => c.command.includes("peer-inbox"))).toBe(true);
+    expect(
+      extractCommands(embedded.gitpulse, "SessionStart").some((c) =>
+        c.command.includes("session-brief"),
+      ),
+    ).toBe(true);
+    expect(
+      extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) =>
+        c.command.includes("session-brief"),
+      ),
+    ).toBe(true);
+    expect(
+      extractCommands(embedded.gitpulse, "SessionStart").some((c) =>
+        c.command.includes("peer-inbox"),
+      ),
+    ).toBe(true);
+    expect(
+      extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) =>
+        c.command.includes("peer-inbox"),
+      ),
+    ).toBe(true);
 
     // PreInvocation & PostInvocation run peer-inbox (emitting prompt_submitted only on fresh turns).
     for (const invocationEvent of ["PreInvocation", "PostInvocation"] as const) {
       expect(
-        extractCommands(embedded.gitpulse, invocationEvent).some((c) => c.command.includes("peer-inbox")),
+        extractCommands(embedded.gitpulse, invocationEvent).some((c) =>
+          c.command.includes("peer-inbox"),
+        ),
         `plugins/gitpulse/hooks.json ${invocationEvent} missing peer-inbox`,
       ).toBe(true);
       expect(
-        extractCommands(agyPlugin.gitpulse, invocationEvent).some((c) => c.command.includes("peer-inbox")),
+        extractCommands(agyPlugin.gitpulse, invocationEvent).some((c) =>
+          c.command.includes("peer-inbox"),
+        ),
         `plugins/gitpulse-agy/hooks.json ${invocationEvent} missing peer-inbox`,
       ).toBe(true);
     }
 
-    expect(extractCommands(embedded.gitpulse, "PostToolUse").some((c) => c.command.includes("notify tool_finished"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "PostToolUse").some((c) => c.command.includes("notify tool_finished"))).toBe(true);
+    expect(
+      extractCommands(embedded.gitpulse, "PostToolUse").some((c) =>
+        c.command.includes("notify tool_finished"),
+      ),
+    ).toBe(true);
+    expect(
+      extractCommands(agyPlugin.gitpulse, "PostToolUse").some((c) =>
+        c.command.includes("notify tool_finished"),
+      ),
+    ).toBe(true);
 
     // Stop must run stop-or-notify on both manifests.
-    expect(extractCommands(embedded.gitpulse, "Stop").some((c) => c.command.includes("stop-or-notify"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "Stop").some((c) => c.command.includes("stop-or-notify"))).toBe(true);
+    expect(
+      extractCommands(embedded.gitpulse, "Stop").some((c) => c.command.includes("stop-or-notify")),
+    ).toBe(true);
+    expect(
+      extractCommands(agyPlugin.gitpulse, "Stop").some((c) => c.command.includes("stop-or-notify")),
+    ).toBe(true);
 
     // Embedded hooks.json uses --host=agy consistently; gitpulse-agy uses GITPULSE_HOST=antigravity.
     for (const event of requiredEvents) {
@@ -744,9 +790,10 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
       const hasCommand = matching.some((entry) =>
         entry.hooks.some((h) => String(h.command ?? "").includes(`notify ${route.event}`)),
       );
-      expect(hasCommand, `hooks.json missing route ${route.hook}/${route.matcher} -> ${route.event}`).toBe(
-        true,
-      );
+      expect(
+        hasCommand,
+        `hooks.json missing route ${route.hook}/${route.matcher} -> ${route.event}`,
+      ).toBe(true);
     }
   });
 });
@@ -993,7 +1040,13 @@ describe("[Tier 1] [R2] F10 — Menu Bar Agent Requests, Waiting States & FocusA
   });
 
   it("MenuState projection includes agentRequests, agentRequestsHidden, agentsRunning, agentsInformational, and agentsWaiting for blocking/error only", async () => {
-    const tracked = ["t1-f10-block", "t1-f10-err", "t1-f10-info-1", "t1-f10-info-2", "t1-f10-quiet"];
+    const tracked = [
+      "t1-f10-block",
+      "t1-f10-err",
+      "t1-f10-info-1",
+      "t1-f10-info-2",
+      "t1-f10-quiet",
+    ];
     try {
       await withMockedLoadedRepo("/Projects/GitPulse", () => {
         sessionActivity.announce({

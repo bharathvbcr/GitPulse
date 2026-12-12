@@ -11,7 +11,17 @@
     animated = true,
     hold = false,
   }: {
-    variant?: "text" | "rect" | "circle" | "card" | "tree-row" | "code-lines" | "graph-rows" | "diff-hunks" | "terminal-replay" | "pane-shell";
+    variant?:
+      | "text"
+      | "rect"
+      | "circle"
+      | "card"
+      | "tree-row"
+      | "code-lines"
+      | "graph-rows"
+      | "diff-hunks"
+      | "terminal-replay"
+      | "pane-shell";
     count?: number;
     width?: string;
     height?: string;

@@ -101,7 +101,10 @@ describe("groupBranches", () => {
   it("puts tags in their own section", () => {
     const sections = groupBranches(
       [branch({ name: "main", is_default: true })],
-      [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }, { name: "v0.9.0", commit_id: "bbb", commits_ahead_of_base: 0, commits_behind_base: 0 }]
+      [
+        { name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 },
+        { name: "v0.9.0", commit_id: "bbb", commits_ahead_of_base: 0, commits_behind_base: 0 },
+      ],
     );
     const tags = sections.find((s) => s.kind === "tags")!;
     expect(tags.tags.map((t) => t.name)).toEqual(["v1.0.0", "v0.9.0"]);
@@ -153,52 +156,56 @@ describe("branch name helpers", () => {
 });
 
 describe("groupBranches at scale", () => {
-  it("groups and filters 20k mixed-depth branches without quadratic blowup", () => {
-    const branches: BranchInfo[] = [];
-    for (let i = 0; i < 20_000; i++) {
-      // Cycle nesting depths so folder fan-out and reuse are both exercised.
-      const depth = (i % 4) + 1;
-      const folders = Array.from({ length: depth }, (_, d) => `lvl${d}`).join("/");
-      const isRemote = i % 5 === 4;
-      branches.push(
-        branch({
-          name: `${folders}/br${i}`,
-          is_remote: isRemote,
-          remote_name: isRemote ? "origin" : null,
-        })
-      );
-    }
+  it(
+    "groups and filters 20k mixed-depth branches without quadratic blowup",
+    () => {
+      const branches: BranchInfo[] = [];
+      for (let i = 0; i < 20_000; i++) {
+        // Cycle nesting depths so folder fan-out and reuse are both exercised.
+        const depth = (i % 4) + 1;
+        const folders = Array.from({ length: depth }, (_, d) => `lvl${d}`).join("/");
+        const isRemote = i % 5 === 4;
+        branches.push(
+          branch({
+            name: `${folders}/br${i}`,
+            is_remote: isRemote,
+            remote_name: isRemote ? "origin" : null,
+          }),
+        );
+      }
 
-    const t0 = performance.now();
-    const sections = groupBranches(branches);
-    const filtered = filterBranchSections(sections, "br19999");
-    const elapsedMs = performance.now() - t0;
+      const t0 = performance.now();
+      const sections = groupBranches(branches);
+      const filtered = filterBranchSections(sections, "br19999");
+      const elapsedMs = performance.now() - t0;
 
-    // Generous bound purely to catch accidental quadratic behavior.
-    expectWithinBudget(elapsedMs, 400, "groupBranches");
+      // Generous bound purely to catch accidental quadratic behavior.
+      expectWithinBudget(elapsedMs, 400, "groupBranches");
 
-    // Correctness spot checks: every branch lands in exactly one section.
-    const totalGrouped = sections.reduce((n, s) => n + s.branchCount, 0);
-    expect(totalGrouped).toBe(20_000);
-    const local = sections.find((s) => s.id === "local")!;
-    const origin = sections.find((s) => s.id === "remote:origin")!;
-    expect(local.branchCount).toBe(16_000);
-    expect(origin.branchCount).toBe(4_000);
+      // Correctness spot checks: every branch lands in exactly one section.
+      const totalGrouped = sections.reduce((n, s) => n + s.branchCount, 0);
+      expect(totalGrouped).toBe(20_000);
+      const local = sections.find((s) => s.id === "local")!;
+      const origin = sections.find((s) => s.id === "remote:origin")!;
+      expect(local.branchCount).toBe(16_000);
+      expect(origin.branchCount).toBe(4_000);
 
-    // "br19999" substring-matches exactly one branch (i=19999, a remote,
-    // depth-4 branch); subsequence matching cannot reach any other leaf
-    // because no other name carries five ordered nines after its last "1".
-    expect(filtered).toHaveLength(1);
-    expect(filtered[0].id).toBe("remote:origin");
-    expect(filtered[0].branchCount).toBe(1);
-    let deepest: BranchSection | BranchFolder = filtered[0];
-    for (const label of ["lvl0", "lvl1", "lvl2", "lvl3"]) {
-      const next = deepest.folders.find((f) => f.label === label);
-      expect(next).toBeDefined();
-      deepest = next!;
-    }
-    expect(deepest.branches.map((b) => b.name)).toEqual(["lvl0/lvl1/lvl2/lvl3/br19999"]);
-  }, STRESS_TIMEOUT_MS);
+      // "br19999" substring-matches exactly one branch (i=19999, a remote,
+      // depth-4 branch); subsequence matching cannot reach any other leaf
+      // because no other name carries five ordered nines after its last "1".
+      expect(filtered).toHaveLength(1);
+      expect(filtered[0].id).toBe("remote:origin");
+      expect(filtered[0].branchCount).toBe(1);
+      let deepest: BranchSection | BranchFolder = filtered[0];
+      for (const label of ["lvl0", "lvl1", "lvl2", "lvl3"]) {
+        const next = deepest.folders.find((f) => f.label === label);
+        expect(next).toBeDefined();
+        deepest = next!;
+      }
+      expect(deepest.branches.map((b) => b.name)).toEqual(["lvl0/lvl1/lvl2/lvl3/br19999"]);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("supports pinned branches and tab filtering", () => {
     const branches = [
@@ -207,7 +214,9 @@ describe("groupBranches at scale", () => {
       branch({ name: "legacy/old", last_commit_timestamp: 1_500_000_000 }),
       branch({ name: "origin/feat/auth", is_remote: true, remote_name: "origin" }),
     ];
-    const tags = [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }];
+    const tags = [
+      { name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 },
+    ];
     const pinned = new Set(["feat/auth"]);
 
     const sections = groupBranches(branches, tags, pinned);
@@ -231,6 +240,8 @@ describe("groupBranches at scale", () => {
     const activeTab = filterBranchSections(sections, "", "active", now);
     const staleTab = filterBranchSections(sections, "", "stale", now);
     expect(activeTab.some((s) => s.branchCount > 0)).toBe(true);
-    expect(staleTab.some((s) => s.folders.some((f) => f.branches.some((b) => b.name === "legacy/old")))).toBe(true);
+    expect(
+      staleTab.some((s) => s.folders.some((f) => f.branches.some((b) => b.name === "legacy/old"))),
+    ).toBe(true);
   });
 });

@@ -37,11 +37,17 @@ describe("describePrAction", () => {
     for (const action of [
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
-      { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
+      {
+        kind: "merge",
+        number: 7,
+        method: "squash",
+        delete_branch: false,
+        head_oid: pr.head_oid,
+      } as const,
     ]) {
-      expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
-        "published on GitHub (acme/gitpulse)",
-      );
+      expect(
+        describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message,
+      ).toContain("published on GitHub (acme/gitpulse)");
     }
   });
 
@@ -52,7 +58,9 @@ describe("describePrAction", () => {
       { pr },
     );
     expect(confirmation.destructive).toBe(true);
-    expect(confirmation.message).toContain("Merge #7 Add search from feat/search into main as one squashed commit?");
+    expect(confirmation.message).toContain(
+      "Merge #7 Add search from feat/search into main as one squashed commit?",
+    );
     expect(confirmation.message).toContain("Only if its head is still ccccccc");
     expect(confirmation.message).toContain("deleted on GitHub and locally");
     expect(confirmation.message).toContain("cannot be undone");
@@ -119,7 +127,13 @@ describe("describePrWorktree", () => {
         path: opened.path,
         cache_error: "node_modules: permission denied",
         hook_error: "exit 1",
-        low_disk: { cause: "below_floor", free_bytes: 1, floor_bytes: 2, cap_bytes: null, skipped: ["target"] },
+        low_disk: {
+          cause: "below_floor",
+          free_bytes: 1,
+          floor_bytes: 2,
+          cap_bytes: null,
+          skipped: ["target"],
+        },
         disk_unknown: true,
         devmap: { status: "failed", error: "no store" },
       },

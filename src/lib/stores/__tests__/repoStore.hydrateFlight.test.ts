@@ -35,32 +35,57 @@ function branch(name: string, tip: string, extra: Partial<BranchInfo> = {}): Bra
   } as BranchInfo;
 }
 
-function harness(options: { statusMs?: number | ((path: string) => number); tips?: () => Record<string, string> } = {}) {
+function harness(
+  options: {
+    statusMs?: number | ((path: string) => number);
+    tips?: () => Record<string, string>;
+  } = {},
+) {
   const counters: Counters = { calls: {}, statusInFlight: 0, statusPeak: 0, statusStarts: [] };
-  const statuses = [{ path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];
+  const statuses = [
+    {
+      path: "README.md",
+      status_code: "M",
+      is_staged: false,
+      is_conflicted: false,
+      additions: 1,
+      deletions: 0,
+    },
+  ];
   const tips = options.tips ?? (() => ({ main: "aaa", topic: "bbb" }));
   const invoke: InvokeFn = async (cmd, args) => {
     counters.calls[cmd] = (counters.calls[cmd] ?? 0) + 1;
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo":
-        return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+        return {
+          path,
+          name: path.split("/").pop(),
+          is_bare: false,
+          common_dir: `${path}/.git`,
+        } as never;
       case "cmd_get_status": {
         counters.statusStarts.push(Date.now());
         counters.statusInFlight += 1;
         counters.statusPeak = Math.max(counters.statusPeak, counters.statusInFlight);
-        const wait = typeof options.statusMs === "function" ? options.statusMs(path) : options.statusMs;
+        const wait =
+          typeof options.statusMs === "function" ? options.statusMs(path) : options.statusMs;
         if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
         counters.statusInFlight -= 1;
         return statuses as never;
       }
       case "cmd_list_branches":
         return Object.entries(tips()).map(([name, tip]) => branch(name, tip)) as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_last_fetch_at": return null as never;
-      case "cmd_watch_repo": return path as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_last_fetch_at":
+        return null as never;
+      case "cmd_watch_repo":
+        return path as never;
       case "cmd_branch_stats":
         return {
           compared_to: "main",
@@ -82,7 +107,8 @@ function harness(options: { statusMs?: number | ((path: string) => number); tips
           capped: false,
           compute_failures: 0,
         } as never;
-      default: return undefined as never;
+      default:
+        return undefined as never;
     }
   };
   const store = createRepoStore({
@@ -90,7 +116,12 @@ function harness(options: { statusMs?: number | ((path: string) => number); tips
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, counters };
@@ -133,9 +164,14 @@ describe("hydrate is single-flight per repository", () => {
 
     const asks = Array.from({ length: 30 }, () => store.refresh());
     await vi.advanceTimersByTimeAsync(10);
-    expect((counters.calls.cmd_list_branches ?? 0) - before, "thirty asks, one read started").toBe(1);
+    expect((counters.calls.cmd_list_branches ?? 0) - before, "thirty asks, one read started").toBe(
+      1,
+    );
     await vi.advanceTimersByTimeAsync(4_100);
-    expect((counters.calls.cmd_list_branches ?? 0) - before, "the one owed behind it has started").toBe(2);
+    expect(
+      (counters.calls.cmd_list_branches ?? 0) - before,
+      "the one owed behind it has started",
+    ).toBe(2);
     await vi.advanceTimersByTimeAsync(4_100);
     await Promise.all(asks);
     expect((counters.calls.cmd_list_branches ?? 0) - before, "and nothing further").toBe(2);
@@ -156,9 +192,14 @@ describe("activating a tab that was just read", () => {
     const { store, counters, aId } = await twoTabs();
     await vi.advanceTimersByTimeAsync(1_000);
     const reads = () =>
-      ["cmd_get_status", "cmd_list_branches", "cmd_list_tags", "cmd_repo_operation", "cmd_stash_list", "cmd_last_fetch_at"].map(
-        (cmd) => counters.calls[cmd] ?? 0,
-      );
+      [
+        "cmd_get_status",
+        "cmd_list_branches",
+        "cmd_list_tags",
+        "cmd_repo_operation",
+        "cmd_stash_list",
+        "cmd_last_fetch_at",
+      ].map((cmd) => counters.calls[cmd] ?? 0);
     const before = reads();
 
     await store.activateTab(aId);
@@ -246,7 +287,9 @@ describe("the poll's rest follows the tab on screen", () => {
     await vi.advanceTimersByTimeAsync(7_000);
 
     // The activation's own snapshot is the first status read; the poll is the second.
-    expect(counters.statusStarts.filter((at) => at >= switchedAt && at - switchedAt <= 7_000).length).toBeGreaterThanOrEqual(2);
+    expect(
+      counters.statusStarts.filter((at) => at >= switchedAt && at - switchedAt <= 7_000).length,
+    ).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -255,7 +298,9 @@ describe("branch churn is asked for only when a tip moved", () => {
     const { store, counters } = harness();
     await store.openRepo("/r/churn");
     await vi.waitFor(() => expect(counters.calls.cmd_branch_stats ?? 0).toBe(1));
-    await vi.waitFor(() => expect(get(store).branches.find((b) => b.name === "topic")?.compared_to).toBe("main"));
+    await vi.waitFor(() =>
+      expect(get(store).branches.find((b) => b.name === "topic")?.compared_to).toBe("main"),
+    );
 
     await store.refresh();
     await store.refresh();
@@ -269,7 +314,9 @@ describe("branch churn is asked for only when a tip moved", () => {
     const { store, counters } = harness({ tips: () => tips });
     await store.openRepo("/r/moved");
     await vi.waitFor(() => expect(counters.calls.cmd_branch_stats ?? 0).toBe(1));
-    await vi.waitFor(() => expect(get(store).branches.find((b) => b.name === "topic")?.compared_to).toBe("main"));
+    await vi.waitFor(() =>
+      expect(get(store).branches.find((b) => b.name === "topic")?.compared_to).toBe("main"),
+    );
 
     tips = { main: "aaa", topic: "ccc" };
     await store.refresh();
@@ -277,7 +324,9 @@ describe("branch churn is asked for only when a tip moved", () => {
 
     // Only the default moved: topic's own tip is the same, but what it is
     // measured against is not.
-    await vi.waitFor(() => expect(get(store).branches.find((b) => b.name === "topic")?.tip_commit_id).toBe("ccc"));
+    await vi.waitFor(() =>
+      expect(get(store).branches.find((b) => b.name === "topic")?.tip_commit_id).toBe("ccc"),
+    );
     tips = { main: "ddd", topic: "ccc" };
     await store.refresh();
     await vi.waitFor(() => expect(counters.calls.cmd_branch_stats).toBe(3));

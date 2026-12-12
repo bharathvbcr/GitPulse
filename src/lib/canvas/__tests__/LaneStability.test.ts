@@ -35,14 +35,8 @@ function pathRecordingContext() {
       beginPath: start,
       moveTo: push,
       lineTo: push,
-      bezierCurveTo: (
-        _a: number,
-        _b: number,
-        _c: number,
-        _d: number,
-        x: number,
-        y: number,
-      ) => push(x, y),
+      bezierCurveTo: (_a: number, _b: number, _c: number, _d: number, x: number, y: number) =>
+        push(x, y),
       arc: () => {},
       fill: () => {},
       stroke: () => {
@@ -179,7 +173,13 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
 
     // Row 3: lane 1 is dead, lane 2 still alive. Hovering the branch's own
     // column must resolve to its occupant (c5), on every row it crosses.
-    const hit = renderer.getCommitAtPoint(lane2X, 3 * rowHeight + rowHeight / 2, rows, 0, rows.length);
+    const hit = renderer.getCommitAtPoint(
+      lane2X,
+      3 * rowHeight + rowHeight / 2,
+      rows,
+      0,
+      rows.length,
+    );
     expect(hit?.id, "branch not hittable at its own stable column").toBe("c5");
   });
 
@@ -249,10 +249,9 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
         0,
         rows.length,
       );
-      expect(
-        hit?.id,
-        `hovering lane 1 at row ${probeRow} must resolve the far occupant`,
-      ).toBe("far");
+      expect(hit?.id, `hovering lane 1 at row ${probeRow} must resolve the far occupant`).toBe(
+        "far",
+      );
     }
   });
 
@@ -311,9 +310,7 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
         N,
       );
       const expected = rows[probe].lane === 1 ? rows[probe].id : bruteForce(probe);
-      expect(hit?.id ?? null, `probe at row ${probe} diverged from reference`).toBe(
-        expected,
-      );
+      expect(hit?.id ?? null, `probe at row ${probe} diverged from reference`).toBe(expected);
     }
   });
 
@@ -399,17 +396,13 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     const strokesNear = (y: number) =>
       paths.filter(
         (p) =>
-          p.points.length >= 2 &&
-          p.points.every((pt) => pt.y >= y - 0.5 && pt.y <= y + rowHeight),
+          p.points.length >= 2 && p.points.every((pt) => pt.y >= y - 0.5 && pt.y <= y + rowHeight),
       ).length;
     expect(
       strokesNear(y0),
       "row 0's stub is fully covered by the promoted live line and must not draw",
     ).toBe(0);
-    expect(
-      strokesNear(y2),
-      "row 2's stub is uncovered and must still draw",
-    ).toBeGreaterThan(0);
+    expect(strokesNear(y2), "row 2's stub is uncovered and must still draw").toBeGreaterThan(0);
   });
 
   it("draws a connector between stable columns with exactly one bend", () => {
@@ -437,7 +430,13 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
         is_root: true,
       }),
       baseRow(2, { lane: 0, active_lanes: [0, 3], active_lane_colors: [0, 3] }),
-      baseRow(3, { lane: 3, color_index: 3, active_lanes: [0, 3], active_lane_colors: [0, 3], is_root: true }),
+      baseRow(3, {
+        lane: 3,
+        color_index: 3,
+        active_lanes: [0, 3],
+        active_lane_colors: [0, 3],
+        is_root: true,
+      }),
       baseRow(4, { lane: 0, active_lanes: [0], active_lane_colors: [0], is_root: true }),
     ];
     const { ctx, paths } = pathRecordingContext();

@@ -213,11 +213,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
             : { statusPollFailures: 0, statusUnavailableSince: null },
         );
         const live = deps.sessionById(sessionId);
-        if (
-          live &&
-          live.generation === generation &&
-          statusesEqual(statuses, live.statuses)
-        ) {
+        if (live && live.generation === generation && statusesEqual(statuses, live.statuses)) {
           return;
         }
         const before = live && live.generation === generation ? live.statuses : [];
@@ -225,7 +221,10 @@ export function createStatusPoller(deps: StatusPollerDeps) {
         const polled = changeFromStatusPoll(before, statuses);
         if (polled) for (const listener of polledChangeListeners) listener(path, polled);
       } catch (error) {
-        diagnostics.warn("repo", `publishing the status of ${path} failed: ${formatErrorRaw(error)}`);
+        diagnostics.warn(
+          "repo",
+          `publishing the status of ${path} failed: ${formatErrorRaw(error)}`,
+        );
       }
     } finally {
       if (deps.getPollRun(sessionId) === currentRun) deps.deletePollRun(sessionId);

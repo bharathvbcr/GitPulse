@@ -20,8 +20,19 @@
  * dock was showing are in no strip of this dock, so they stay in Sessions.
  */
 
-import { LAUNCHERS, openAttachedChildTab, setTabTitle, type LauncherKind, type TabState, type TerminalTab } from "./tabs";
-import { MAX_PERSISTED_SNIPPET_CHARS, parsePersistedLeaves, type PersistedSplitLeafMeta } from "./splitTree";
+import {
+  LAUNCHERS,
+  openAttachedChildTab,
+  setTabTitle,
+  type LauncherKind,
+  type TabState,
+  type TerminalTab,
+} from "./tabs";
+import {
+  MAX_PERSISTED_SNIPPET_CHARS,
+  parsePersistedLeaves,
+  type PersistedSplitLeafMeta,
+} from "./splitTree";
 
 /** The tab strip as saved: order, the focused tab, and each tab's own record. */
 export interface PersistedTabStrip {
@@ -46,7 +57,11 @@ function isSessionLauncher(launcher: string): launcher is LauncherKind {
 }
 
 /** What a tab saves about itself, for a split leaf or a strip entry alike. */
-export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: string | null | undefined): PersistedSplitLeafMeta {
+export function leafMetaForTab(
+  tab: TerminalTab,
+  slotIndex: number,
+  backendId: string | null | undefined,
+): PersistedSplitLeafMeta {
   return {
     launcher: tab.launcher,
     slotIndex,
@@ -61,7 +76,12 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
     ...(tab.revealLine != null ? { revealLine: tab.revealLine } : {}),
     ...(tab.revealColumn != null ? { revealColumn: tab.revealColumn } : {}),
     ...(tab.snippet
-      ? { snippet: { title: tab.snippet.title, content: tab.snippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS) } }
+      ? {
+          snippet: {
+            title: tab.snippet.title,
+            content: tab.snippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS),
+          },
+        }
       : {}),
     ...(tab.url ? { url: tab.url } : {}),
     ...(tab.checkout ? { checkout: tab.checkout } : {}),
@@ -91,7 +111,11 @@ export function buildTabStrip(
     leaves[tab.id] = leafMetaForTab(tab, slotIndex, backendId);
   });
   if (order.length === 0) return null;
-  return { activeId: activeId !== null && order.includes(activeId) ? activeId : null, order, leaves };
+  return {
+    activeId: activeId !== null && order.includes(activeId) ? activeId : null,
+    order,
+    leaves,
+  };
 }
 
 /**
@@ -99,7 +123,10 @@ export function buildTabStrip(
  * The split parser reads a groupless value as "no split layout", so a strip
  * alone never invents a split.
  */
-export function composeWorkspaceWithStrip(serialized: string | null, strip: PersistedTabStrip | null): string | null {
+export function composeWorkspaceWithStrip(
+  serialized: string | null,
+  strip: PersistedTabStrip | null,
+): string | null {
   if (!strip) return serialized;
   let payload: Record<string, unknown>;
   try {
@@ -132,12 +159,20 @@ export function parsePersistedTabStrip(raw: string | null | undefined): Persiste
   const order: string[] = [];
   if (Array.isArray(record.order)) {
     for (const id of record.order.slice(0, MAX_STRIP_ENTRIES)) {
-      if (typeof id !== "string" || !id || id.length > MAX_ID_LENGTH || order.includes(id) || !leaves[id]) continue;
+      if (
+        typeof id !== "string" ||
+        !id ||
+        id.length > MAX_ID_LENGTH ||
+        order.includes(id) ||
+        !leaves[id]
+      )
+        continue;
       order.push(id);
     }
   }
   if (order.length === 0) return null;
-  const activeId = typeof record.activeId === "string" && order.includes(record.activeId) ? record.activeId : null;
+  const activeId =
+    typeof record.activeId === "string" && order.includes(record.activeId) ? record.activeId : null;
   return { activeId, order, leaves };
 }
 
@@ -179,7 +214,8 @@ export function planReloadRestore(input: {
   const { strip, available, belongsHere, splitLeafIds, maxTabs } = input;
   if (!strip) return { tabs: [], activeOldId: null, dropped: [] };
   const bySession = new Map<string, AdoptedFact>();
-  for (const fact of available) if (!bySession.has(fact.sessionId)) bySession.set(fact.sessionId, fact);
+  for (const fact of available)
+    if (!bySession.has(fact.sessionId)) bySession.set(fact.sessionId, fact);
 
   const kept: Array<{ oldId: string; fact: AdoptedFact; meta: PersistedSplitLeafMeta }> = [];
   const dropped: string[] = [];
@@ -188,7 +224,13 @@ export function planReloadRestore(input: {
   for (const oldId of strip.order) {
     const meta = strip.leaves[oldId];
     const sessionId = meta?.backendSessionId;
-    if (!meta || !sessionId || usedOldIds.has(oldId) || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
+    if (
+      !meta ||
+      !sessionId ||
+      usedOldIds.has(oldId) ||
+      usedSessions.has(sessionId) ||
+      !isSessionLauncher(meta.launcher)
+    ) {
       dropped.push(oldId);
       continue;
     }
@@ -204,7 +246,9 @@ export function planReloadRestore(input: {
   if (kept.length === 0) return { tabs: [], activeOldId: null, dropped };
 
   const activeOldId =
-    strip.activeId !== null && kept.some((entry) => entry.oldId === strip.activeId) ? strip.activeId : kept[0].oldId;
+    strip.activeId !== null && kept.some((entry) => entry.oldId === strip.activeId)
+      ? strip.activeId
+      : kept[0].oldId;
   return {
     activeOldId,
     dropped,
@@ -287,7 +331,12 @@ export function restoreStep(input: {
 }): RestoreStep {
   if (!input.pending) return "wait";
   if (input.settled) return "restore";
-  if ((input.timedOut || input.failed) && !input.hasTabs && !input.requestWillOpenFirstTab && !input.fallbackOpened) {
+  if (
+    (input.timedOut || input.failed) &&
+    !input.hasTabs &&
+    !input.requestWillOpenFirstTab &&
+    !input.fallbackOpened
+  ) {
     return "open-fallback-shell";
   }
   return "wait";
@@ -309,7 +358,11 @@ export function mergeRestoredTabs(
   const tabs = [...restored.tabs, ...existing.tabs].slice(0, maxTabs);
   const keepExisting = existing.activeId !== null && existing.activeId !== fallbackShellId;
   const wanted = keepExisting ? existing.activeId : (restored.activeId ?? existing.activeId);
-  return { tabs, activeId: wanted !== null && tabs.some((tab) => tab.id === wanted) ? wanted : (tabs[0]?.id ?? null) };
+  return {
+    tabs,
+    activeId:
+      wanted !== null && tabs.some((tab) => tab.id === wanted) ? wanted : (tabs[0]?.id ?? null),
+  };
 }
 
 /** Whether a saved strip is worth holding the dock empty for until adoption has listed sessions. */

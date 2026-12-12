@@ -51,12 +51,7 @@ describe("runAcrossRepos", () => {
       },
       { concurrency: 4 },
     );
-    expect(report.results.map((r) => r.label)).toEqual([
-      "repo-0",
-      "repo-1",
-      "repo-2",
-      "repo-3",
-    ]);
+    expect(report.results.map((r) => r.label)).toEqual(["repo-0", "repo-1", "repo-2", "repo-3"]);
   });
 
   it("keeps going when one repository throws", async () => {
@@ -195,17 +190,13 @@ describe("runAcrossRepos", () => {
 
   it("reports progress once per repository, in settle order", async () => {
     const seen: number[] = [];
-    await runAcrossRepos(
-      targets(5),
-      async () => {},
-      {
-        concurrency: 1,
-        onProgress: (done, total) => {
-          seen.push(done);
-          expect(total).toBe(5);
-        },
+    await runAcrossRepos(targets(5), async () => {}, {
+      concurrency: 1,
+      onProgress: (done, total) => {
+        seen.push(done);
+        expect(total).toBe(5);
       },
-    );
+    });
     expect(seen).toEqual([1, 2, 3, 4, 5]);
   });
 
@@ -298,11 +289,9 @@ describe("runAcrossRepos", () => {
     );
     expect(report.results[0].durationMs).toBe(250);
     // A skipped repository has no duration to report.
-    const skipReport = await runAcrossRepos(
-      targets(1),
-      async () => ({ skip: "nope" }),
-      { now: clock.now },
-    );
+    const skipReport = await runAcrossRepos(targets(1), async () => ({ skip: "nope" }), {
+      now: clock.now,
+    });
     expect(skipReport.results[0].durationMs).toBe(0);
   });
 });

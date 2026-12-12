@@ -47,7 +47,12 @@ export interface TerminalBackendStatus {
 export function parseManagedHosting(raw: unknown): ManagedHosting | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const row = raw as Record<string, unknown>;
-  if (typeof row.requested !== "boolean" || typeof row.hosted !== "boolean" || typeof row.detail !== "string") return null;
+  if (
+    typeof row.requested !== "boolean" ||
+    typeof row.hosted !== "boolean" ||
+    typeof row.detail !== "string"
+  )
+    return null;
   return { requested: row.requested, hosted: row.hosted, detail: row.detail.slice(0, 600) };
 }
 
@@ -66,7 +71,9 @@ export function parseBackendStatus(raw: unknown): TerminalBackendStatus | null {
   return status;
 }
 
-export async function readTerminalBackend(invoke: Invoke = tauriInvoke as Invoke): Promise<TerminalBackendStatus> {
+export async function readTerminalBackend(
+  invoke: Invoke = tauriInvoke as Invoke,
+): Promise<TerminalBackendStatus> {
   const status = parseBackendStatus(await invoke<unknown>("cmd_terminal_backend"));
   if (!status) throw new Error("The terminal backend answered in a form this page cannot read.");
   return status;
@@ -107,9 +114,11 @@ export function quitQuestion(
     .join("\n");
   const omitted = count !== null && count > LISTED ? `\n…and ${count - LISTED} more` : "";
   const what =
-    count === null ? "Terminal sessions may still be running (Waylode couldn't list them)."
-      : count === 1 ? "A terminal session is still running:"
-      : `${count} terminal sessions are still running:`;
+    count === null
+      ? "Terminal sessions may still be running (Waylode couldn't list them)."
+      : count === 1
+        ? "A terminal session is still running:"
+        : `${count} terminal sessions are still running:`;
   return {
     title: count === 1 ? "Leave the Terminal Running?" : "Leave the Terminals Running?",
     message: `${what}${listed ? `\n${listed}${omitted}` : ""}\nLeft running, they keep working while Waylode is closed, and the next launch shows them again with what they printed. Stopped, they end now, with whatever they are in the middle of.`,
@@ -200,13 +209,17 @@ export function quitManagedQuestion(
     what = "Managed agent runs may still be working (Waylode couldn't list them).";
     title = "Quit While Managed Runs May Be Working?";
   } else if (!complete) {
-    what = count === 0
-      ? "The list of managed agent runs couldn't be read in full, so some may still be working."
-      : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} will be stopped:`;
+    what =
+      count === 0
+        ? "The list of managed agent runs couldn't be read in full, so some may still be working."
+        : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} will be stopped:`;
     title = "Quit While Managed Runs May Be Working?";
   } else {
     what = `${count} ${noun(count)} will be stopped:`;
-    title = count === 1 ? "Quit While a Managed Run Is Working?" : `Quit While ${count} Managed Runs Are Working?`;
+    title =
+      count === 1
+        ? "Quit While a Managed Run Is Working?"
+        : `Quit While ${count} Managed Runs Are Working?`;
   }
   return {
     title,
@@ -248,11 +261,13 @@ export function quitManagedHostedQuestion(
   const omitted = count !== null && count > LISTED ? `\n…and ${count - LISTED} more` : "";
   const noun = (n: number) => (n === 1 ? "managed run is" : "managed runs are");
   let what: string;
-  if (count === null) what = "Managed agent runs may still be working (Waylode couldn't list them).";
+  if (count === null)
+    what = "Managed agent runs may still be working (Waylode couldn't list them).";
   else if (!complete) {
-    what = count === 0
-      ? "The list of managed agent runs couldn't be read in full, so some may still be working."
-      : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} still working:`;
+    what =
+      count === 0
+        ? "The list of managed agent runs couldn't be read in full, so some may still be working."
+        : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} still working:`;
   } else what = `${count} ${noun(count)} still working:`;
   const plural = count !== 1;
   return {
@@ -287,7 +302,11 @@ export async function decideQuitManagedRuns(deps: {
   ask: AskStop;
   askHosted?: Ask;
   hosted?: () => Promise<boolean>;
-  listRuns: () => Promise<{ runs: readonly TaskRun[]; complete: boolean; workingComplete?: boolean }>;
+  listRuns: () => Promise<{
+    runs: readonly TaskRun[];
+    complete: boolean;
+    workingComplete?: boolean;
+  }>;
   displayName?: (path: string) => string;
   onError?: (what: string, error: unknown) => void;
 }): Promise<QuitManagedDecision> {
@@ -302,7 +321,8 @@ export async function decideQuitManagedRuns(deps: {
     report("the managed runs", error);
     working = null;
   }
-  if (working !== null && working.length === 0 && complete) return { cancelled: false, stopping: 0 };
+  if (working !== null && working.length === 0 && complete)
+    return { cancelled: false, stopping: 0 };
   let hosted = false;
   if (deps.hosted && deps.askHosted) {
     try {
@@ -312,12 +332,16 @@ export async function decideQuitManagedRuns(deps: {
     }
   }
   if (hosted && deps.askHosted) {
-    const answer = await deps.askHosted(quitManagedHostedQuestion(working, complete, deps.displayName));
+    const answer = await deps.askHosted(
+      quitManagedHostedQuestion(working, complete, deps.displayName),
+    );
     if (answer === null) return { cancelled: true };
     return answer === "confirm"
       ? { cancelled: false, stopping: 0, managed: "leave" }
       : { cancelled: false, stopping: working?.length ?? null, managed: "stop" };
   }
   const stop = await deps.ask(quitManagedQuestion(working, complete, deps.displayName));
-  return stop ? { cancelled: false, stopping: working?.length ?? null, managed: "stop" } : { cancelled: true };
+  return stop
+    ? { cancelled: false, stopping: working?.length ?? null, managed: "stop" }
+    : { cancelled: true };
 }

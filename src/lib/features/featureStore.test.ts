@@ -29,7 +29,11 @@ describe("featureStore", () => {
     expect(storage.getItem(FEATURES_CACHE_KEY)).toBeNull();
     await store.load();
     expect(invoke).toHaveBeenCalledWith("cmd_features");
-    expect(get(store)).toMatchObject({ disabled: ["view:code"], unknown: ["view:zzz"], loaded: true });
+    expect(get(store)).toMatchObject({
+      disabled: ["view:code"],
+      unknown: ["view:zzz"],
+      loaded: true,
+    });
     expect(JSON.parse(storage.getItem(FEATURES_CACHE_KEY) ?? "null")).toEqual(["view:code"]);
   });
 
@@ -59,7 +63,9 @@ describe("featureStore", () => {
   });
 
   it("refuses to save while the block is unreadable, without calling Rust", async () => {
-    const invoke = vi.fn().mockResolvedValueOnce(answer({ unreadable: true, error: "not an object" }));
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(answer({ unreadable: true, error: "not an object" }));
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
     expect(await store.save(["view:mavi"])).toBe(false);
@@ -107,7 +113,9 @@ describe("featureStore", () => {
       .fn()
       .mockResolvedValueOnce(answer({ disabled: [] }))
       .mockImplementationOnce(() => new Promise<FeaturesView>((resolve) => (finishFirst = resolve)))
-      .mockImplementationOnce(async (_cmd: string, args: { disabled: string[] }) => answer({ disabled: args.disabled }));
+      .mockImplementationOnce(async (_cmd: string, args: { disabled: string[] }) =>
+        answer({ disabled: args.disabled }),
+      );
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
     const first = store.setFeature("view:mavi", false);
@@ -116,7 +124,9 @@ describe("featureStore", () => {
     finishFirst(answer({ disabled: ["view:mavi"] }));
     expect(await first).toBe(true);
     expect(await second).toBe(true);
-    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi", "bg:ci-watch"] });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", {
+      disabled: ["view:mavi", "bg:ci-watch"],
+    });
     expect(get(store).disabled).toEqual(["view:mavi", "bg:ci-watch"]);
   });
 

@@ -75,4 +75,3 @@ export function row(overrides: Partial<VisualCommitRow> & { id: string }): Visua
     ...overrides,
   };
 }
-

@@ -144,24 +144,14 @@ export interface ApprovalTicket {
 export interface ApprovalResolvedEvent {
   readonly ticket_id: string;
   readonly host_id: string;
-  readonly outcome:
-    | "applied"
-    | "not_applied"
-    | "expired"
-    | "cancelled"
-    | "rejected"
-    | "revoked";
+  readonly outcome: "applied" | "not_applied" | "expired" | "cancelled" | "rejected" | "revoked";
   readonly applied_decision?: ApprovalDecisionKind;
   readonly resolved_by?: string;
   readonly reason?: string;
   readonly resolved_at: number;
 }
 
-export type SteeringDeliveryMode =
-  | "immediate"
-  | "queued_next_turn"
-  | "wake_resume"
-  | "unsupported";
+export type SteeringDeliveryMode = "immediate" | "queued_next_turn" | "wake_resume" | "unsupported";
 
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SteeringPreviewReq/Resp` (board #18). */
 export interface SteeringPreviewReq {
@@ -373,12 +363,7 @@ export type ControlPlaneEvent =
 export interface BannerAlert {
   readonly id: string;
   readonly severity: "info" | "warning" | "error";
-  readonly kind:
-    | "not_applied"
-    | "steering_expired"
-    | "cursor_gap"
-    | "revoked"
-    | "pty_locked";
+  readonly kind: "not_applied" | "steering_expired" | "cursor_gap" | "revoked" | "pty_locked";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;

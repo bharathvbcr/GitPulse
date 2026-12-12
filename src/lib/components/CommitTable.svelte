@@ -8,7 +8,11 @@
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
+  import {
+    avatarUrlFor,
+    githubAvatarsVersion,
+    requestAuthorAvatars,
+  } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
     AVATAR_STYLES,
@@ -30,10 +34,7 @@
   import { formatTimestamp } from "../ui/timestampStyle";
   import { acquireGpu2dContext } from "../canvas/gpuContext";
   import { diagnostics } from "../diagnostics/diagnostics";
-  import {
-    createGraphStaticCache,
-    createOffscreenSurface,
-  } from "../canvas/graphCache";
+  import { createGraphStaticCache, createOffscreenSurface } from "../canvas/graphCache";
   import { paintGraphFrame } from "../canvas/graphComposite";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { observeResize } from "../dom/observeResize";
@@ -60,11 +61,7 @@
     type TooltipPlacement,
   } from "../canvas/graphInteraction";
   import { portal } from "../dom/portal";
-  import {
-    clampScrollTop,
-    computeWindow,
-    ensureNonEmptyWindow,
-  } from "../dom/virtualWindow";
+  import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
 
   /**
    * Rows drawn beyond the viewport on each side.
@@ -281,16 +278,19 @@
     }
     const missing = missingParentsOf(row);
     if (missing.length > 0) {
-      const which = missing.length === 1
-        ? `Parent ${missing[0].slice(0, 7)} is`
-        : `Parent ${missing[0].slice(0, 7)} and ${missing.length - 1} more are`;
+      const which =
+        missing.length === 1
+          ? `Parent ${missing[0].slice(0, 7)} is`
+          : `Parent ${missing[0].slice(0, 7)} and ${missing.length - 1} more are`;
       parts.push(
         `${which} outside the loaded history${$graphStore.hasMore ? "; load older history to follow it" : ""}.`,
       );
     }
     const count = authorCountFor(row);
     if (count !== null && count > 0) {
-      parts.push(`${count} ${count === 1 ? "commit" : "commits"} by this author in the loaded history.`);
+      parts.push(
+        `${count} ${count === 1 ? "commit" : "commits"} by this author in the loaded history.`,
+      );
     }
     return parts.join(" ");
   }
@@ -301,11 +301,7 @@
    * focus (`keyboardVisible` false) only announces; the pointer already
    * has its own affordance and a second card would double the UI.
    */
-  function handleRowFocus(
-    row: VisualCommitRow,
-    element: HTMLElement,
-    keyboardVisible: boolean,
-  ) {
+  function handleRowFocus(row: VisualCommitRow, element: HTMLElement, keyboardVisible: boolean) {
     focusAnnouncement = composeFocusAnnouncement(row);
     if (!keyboardVisible || !root) return;
     tooltipSource = "focus";
@@ -383,34 +379,31 @@
    * once per data/width/density/theme/dpr change; scroll frames just blit the
    * visible strips and stroke the live emphasis rings on top.
    */
-  const graphCache = createGraphStaticCache(
-    (req) => {
-      // Prime with LOOKBACK_ROWS so short connectors crossing strip seams stay
-      // continuous; render() culls to the strip's own height. Long connectors
-      // are excluded here on purpose — paintGraphFrame draws them whole in the
-      // live overlay, since a span beyond the primed lookback cannot be baked
-      // into a tile without a mid-edge seam clip.
-      const range = primedRowRange(req.firstRow, req.rowCount, filteredRows.length);
-      renderer.render(
-        req.ctx,
-        filteredRows,
-        range.from,
-        range.to,
-        req.stripTopCss,
-        undefined,
-        {
-          theme: currentTheme(),
-          viewportHeight: req.viewportCssHeight,
-          skipLongConnectors: true,
-          showAvatars,
-          avatarX: avatarCenterX,
-          avatarImageFor,
-        },
-        null,
-      );
-    },
-    createOffscreenSurface,
-  );
+  const graphCache = createGraphStaticCache((req) => {
+    // Prime with LOOKBACK_ROWS so short connectors crossing strip seams stay
+    // continuous; render() culls to the strip's own height. Long connectors
+    // are excluded here on purpose — paintGraphFrame draws them whole in the
+    // live overlay, since a span beyond the primed lookback cannot be baked
+    // into a tile without a mid-edge seam clip.
+    const range = primedRowRange(req.firstRow, req.rowCount, filteredRows.length);
+    renderer.render(
+      req.ctx,
+      filteredRows,
+      range.from,
+      range.to,
+      req.stripTopCss,
+      undefined,
+      {
+        theme: currentTheme(),
+        viewportHeight: req.viewportCssHeight,
+        skipLongConnectors: true,
+        showAvatars,
+        avatarX: avatarCenterX,
+        avatarImageFor,
+      },
+      null,
+    );
+  }, createOffscreenSurface);
 
   function currentTheme(): GraphTheme {
     if (!cachedTheme) cachedTheme = themeFromCss(canvas);
@@ -612,10 +605,7 @@
   function handleCanvasMouseMove(e: PointerEvent) {
     lastPointer = { x: e.clientX, y: e.clientY };
     if (gutterPan && graphViewport && (e.buttons & 1) !== 0) {
-      if (
-        !gutterPan.moved &&
-        isGraphPanGesture(gutterPan.x, gutterPan.y, e.clientX, e.clientY)
-      ) {
+      if (!gutterPan.moved && isGraphPanGesture(gutterPan.x, gutterPan.y, e.clientX, e.clientY)) {
         gutterPan.moved = true;
         graphPanning = true;
         tooltipRow = null;
@@ -623,11 +613,7 @@
         hoveredCommitId = null;
       }
       if (gutterPan.moved) {
-        const next = graphDragScrollLeft(
-          gutterPan.scrollLeft,
-          gutterPan.x,
-          e.clientX,
-        );
+        const next = graphDragScrollLeft(gutterPan.scrollLeft, gutterPan.x, e.clientX);
         panGraphHorizontally(graphViewport, next - graphViewport.scrollLeft);
         return;
       }
@@ -712,11 +698,7 @@
     // object, so reading and writing `scrollLeft` here is the same loop as
     // `scanned.path = path` — and subpixel rounding can keep the write live.
     untrack(() => {
-      const next = clampGraphScrollLeft(
-        viewport.scrollLeft,
-        graphViewportWidth,
-        graphContentWidth,
-      );
+      const next = clampGraphScrollLeft(viewport.scrollLeft, graphViewportWidth, graphContentWidth);
       if (viewport.scrollLeft !== next) viewport.scrollLeft = next;
       if (graphScrollLeft !== next) graphScrollLeft = next;
     });

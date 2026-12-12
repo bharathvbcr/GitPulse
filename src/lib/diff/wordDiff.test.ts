@@ -118,7 +118,7 @@ describe("parseUnifiedDiff", () => {
         "\\ No newline at end of file",
         "+new tail",
         "\\ No newline at end of file",
-      ].join("\n")
+      ].join("\n"),
     );
     const del = both.find((l) => l.type === "del");
     const add = both.find((l) => l.type === "add");
@@ -204,8 +204,10 @@ describe("parseUnifiedDiff", () => {
     it("flags only the last hunk when the marker is in it", () => {
       expect(
         flags(
-          ["@@ -1,2 +1,2 @@", " a", "-b", "+c", "@@ -9,2 +9,2 @@", "-x", "+y", " z", MARK].join("\n")
-        )
+          ["@@ -1,2 +1,2 @@", " a", "-b", "+c", "@@ -9,2 +9,2 @@", "-x", "+y", " z", MARK].join(
+            "\n",
+          ),
+        ),
       ).toEqual(["ctx:-", "del:-", "add:-", "del:-", "add:-", "ctx:nn"]);
     });
 
@@ -247,7 +249,7 @@ describe("parseUnifiedDiff", () => {
       "literal 987",
       "ZcmZo&Np^1WdXe@#YvU2rS3tM4nB5cD6f00000",
       "",
-      ].join("\n");
+    ].join("\n");
     const rows = parseUnifiedDiff(binaryPatch);
     expect(rows[0].type).toBe("meta");
     expect(rows.find((l) => l.content === "GIT binary patch")?.type).toBe("binary");
@@ -269,9 +271,7 @@ describe("parseUnifiedDiff", () => {
       "diff --git a/a.bin b/a.bin\nGIT binary patch\nliteral 10\n+payload\n" +
       "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y";
     const rows = parseUnifiedDiff(twoFiles);
-    const secondFileStart = rows.findIndex(
-      (l) => l.content === "diff --git a/b.txt b/b.txt"
-    );
+    const secondFileStart = rows.findIndex((l) => l.content === "diff --git a/b.txt b/b.txt");
     expect(rows[secondFileStart].type).toBe("meta");
     expect(rows[secondFileStart + 4]).toMatchObject({ type: "del", oldNo: 1 });
     expect(rows[secondFileStart + 5]).toMatchObject({ type: "add", newNo: 1 });
@@ -414,9 +414,15 @@ describe("annotateRange", () => {
 
   it("pairs a multi-line replacement block, not only the first adjacent pair", () => {
     const parsed = parseUnifiedDiff(
-      ["@@ -1,3 +1,3 @@", "-alpha one", "-beta two", "-gamma three", "+ALPHA one", "+BETA two", "+GAMMA three"].join(
-        "\n"
-      )
+      [
+        "@@ -1,3 +1,3 @@",
+        "-alpha one",
+        "-beta two",
+        "-gamma three",
+        "+ALPHA one",
+        "+BETA two",
+        "+GAMMA three",
+      ].join("\n"),
     );
     annotateRange(parsed, 0, parsed.length);
     const dels = parsed.filter((l) => l.type === "del");
@@ -425,7 +431,9 @@ describe("annotateRange", () => {
     expect(adds).toHaveLength(3);
     expect(dels.every((l) => l.segments && l.segments.length > 0)).toBe(true);
     expect(adds.every((l) => l.segments && l.segments.length > 0)).toBe(true);
-    expect(dels[1].segments?.some((s) => s.kind === "Removed" && s.text.includes("beta"))).toBe(true);
+    expect(dels[1].segments?.some((s) => s.kind === "Removed" && s.text.includes("beta"))).toBe(
+      true,
+    );
     expect(adds[1].segments?.some((s) => s.kind === "Added" && s.text.includes("BETA"))).toBe(true);
   });
 
@@ -484,7 +492,9 @@ describe("parseUnifiedDiff meta classification", () => {
 
   it("never counts meta or binary rows toward content stats", () => {
     const lines = parseUnifiedDiff(gitShowPayload);
-    const contentRows = lines.filter((l) => l.type === "add" || l.type === "del" || l.type === "ctx");
+    const contentRows = lines.filter(
+      (l) => l.type === "add" || l.type === "del" || l.type === "ctx",
+    );
     expect(contentRows.map((l) => l.content)).toEqual([
       " fn main() {",
       "+    parser::run();",

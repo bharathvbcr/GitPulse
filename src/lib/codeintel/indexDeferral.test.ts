@@ -5,10 +5,13 @@ import { deferredStripText, formatAge, isStatusDeferred, lastGoodText } from "./
 import type { DevmapCliStatus } from "./types";
 
 /** What `cmd_devmap_status` answers when the spawn gate shed the probe, after a reading was taken. */
-function deferredStatus(overrides: Partial<NonNullable<DevmapCliStatus["deferral"]>> = {}): DevmapCliStatus {
+function deferredStatus(
+  overrides: Partial<NonNullable<DevmapCliStatus["deferral"]>> = {},
+): DevmapCliStatus {
   return {
     available: false,
-    reason: "devmap deferred under load after 0.000s: background work is shed while the git spawn rate budget is low",
+    reason:
+      "devmap deferred under load after 0.000s: background work is shed while the git spawn rate budget is low",
     status: null,
     deferral: {
       last_good: {
@@ -27,7 +30,11 @@ function deferredStatus(overrides: Partial<NonNullable<DevmapCliStatus["deferral
 describe("a deferred devmap status", () => {
   it("is recognised by the typed field, not by the wording of its reason", () => {
     expect(isStatusDeferred(deferredStatus())).toBe(true);
-    const sameWords: DevmapCliStatus = { available: false, reason: deferredStatus().reason, status: null };
+    const sameWords: DevmapCliStatus = {
+      available: false,
+      reason: deferredStatus().reason,
+      status: null,
+    };
     expect(isStatusDeferred(sameWords)).toBe(false);
     expect(isStatusDeferred({ available: true, status: { is_fresh: true } })).toBe(false);
     expect(isStatusDeferred(null)).toBe(false);
@@ -39,7 +46,11 @@ describe("a deferred devmap status", () => {
     // installed" over a healthy index, because every unavailable status was no_cli.
     expect(classifyMapFailure({ cliAvailable: false, mapAvailable: true })).toBe("no_cli");
     expect(
-      classifyMapFailure({ cliAvailable: cli.available, cliDeferred: isStatusDeferred(cli), mapAvailable: true }),
+      classifyMapFailure({
+        cliAvailable: cli.available,
+        cliDeferred: isStatusDeferred(cli),
+        mapAvailable: true,
+      }),
     ).toBe("other");
     expect(mapFailureMessage("other", undefined)).not.toContain("not installed");
     // The panel's `cliKnownAbsent` is false for it, so Build is not blocked as "tool missing".
@@ -61,7 +72,9 @@ describe("a deferred devmap status", () => {
     const none = deferredStripText({ last_good: null });
     expect(none.detail).toContain("No earlier reading");
     expect(none.detail).not.toMatch(/generation/);
-    expect(lastGoodText({ generation_id: null, age_ms: 0, fresh: null, fresh_reason: "" })).toContain("generation unknown");
+    expect(
+      lastGoodText({ generation_id: null, age_ms: 0, fresh: null, fresh_reason: "" }),
+    ).toContain("generation unknown");
   });
 
   it("formats an age without rounding up", () => {

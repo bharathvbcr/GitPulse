@@ -1,11 +1,7 @@
 import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
 import type { VisualCommitRow } from "../../canvas/GraphRenderer";
-import {
-  createGraphStore,
-  type CommitGraphPayload,
-  type InvokeFn,
-} from "../graphStore";
+import { createGraphStore, type CommitGraphPayload, type InvokeFn } from "../graphStore";
 
 function row(id: string): VisualCommitRow {
   return {
@@ -170,8 +166,6 @@ describe("graphStore graph payload warnings", () => {
 
     await store.loadGraph("/repo");
 
-    expect(calls).toEqual([
-      ["graph-details", "/repo/a: details traversal failed"],
-    ]);
+    expect(calls).toEqual([["graph-details", "/repo/a: details traversal failed"]]);
   });
 });

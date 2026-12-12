@@ -26,9 +26,7 @@ describe("clampTerminalDockHeight", () => {
     // A persisted NaN would otherwise render a zero-pixel dock: present in
     // the DOM, invisible on screen, and with no separator left to grab.
     expect(clampTerminalDockHeight(Number.NaN)).toBe(TERMINAL_DOCK_DEFAULT_HEIGHT);
-    expect(clampTerminalDockHeight(Number.POSITIVE_INFINITY)).toBe(
-      TERMINAL_DOCK_DEFAULT_HEIGHT,
-    );
+    expect(clampTerminalDockHeight(Number.POSITIVE_INFINITY)).toBe(TERMINAL_DOCK_DEFAULT_HEIGHT);
   });
 
   it("snaps to whole pixels so sub-pixel drags cannot shimmer the layout", () => {

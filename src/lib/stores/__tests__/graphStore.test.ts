@@ -16,7 +16,6 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-
 /** The verdict for a commit with no signature, for mocks that do not care about signing. */
 const NO_SIGNATURE = { signature: "none", status: "none", key: "", signer: "" } as const;
 
@@ -56,7 +55,13 @@ describe("graphStore generation", () => {
         return payload("b") as never;
       }
       if (cmd === "cmd_get_commit_details") {
-        return { id: args?.commitId, summary: "d", changed_files: [], total_additions: 0, total_deletions: 0 } as never;
+        return {
+          id: args?.commitId,
+          summary: "d",
+          changed_files: [],
+          total_additions: 0,
+          total_deletions: 0,
+        } as never;
       }
       throw new Error(cmd);
     };
@@ -75,7 +80,8 @@ describe("graphStore generation", () => {
   it("restores a cached graph immediately on showRepo", async () => {
     const invoke: InvokeFn = async (cmd, args) => {
       if (cmd === "cmd_get_commit_graph") return payload(String(args?.repoPath)) as never;
-      if (cmd === "cmd_get_commit_details") return { id: "x", summary: "d", changed_files: [] } as never;
+      if (cmd === "cmd_get_commit_details")
+        return { id: "x", summary: "d", changed_files: [] } as never;
       throw new Error(cmd);
     };
     const store = createGraphStore({ invoke });
@@ -94,7 +100,8 @@ describe("graphStore generation", () => {
         if (failNext) throw new Error("index.lock held");
         return payload(String(args?.repoPath)) as never;
       }
-      if (cmd === "cmd_get_commit_details") return { id: "x", summary: "d", changed_files: [] } as never;
+      if (cmd === "cmd_get_commit_details")
+        return { id: "x", summary: "d", changed_files: [] } as never;
       throw new Error(cmd);
     };
     const store = createGraphStore({ invoke });
@@ -163,7 +170,13 @@ describe("graphStore generation", () => {
         return payload("fresh") as never;
       }
       if (cmd === "cmd_get_commit_details") {
-        return { id: args?.commitId, summary: "d", changed_files: [], total_additions: 0, total_deletions: 0 } as never;
+        return {
+          id: args?.commitId,
+          summary: "d",
+          changed_files: [],
+          total_additions: 0,
+          total_deletions: 0,
+        } as never;
       }
       throw new Error(cmd);
     };
@@ -214,19 +227,15 @@ describe("graphStore generation", () => {
       });
       store.showRepo("/r/a");
       await store.loadGraph("/r/a");
-      expect(get(store).warnings).toEqual([
-        "ref decorations unavailable: fatal: broken ref",
-      ]);
-      expect(warned).toEqual([
-        ["graph", "/r/a: ref decorations unavailable: fatal: broken ref"],
-      ]);
+      expect(get(store).warnings).toEqual(["ref decorations unavailable: fatal: broken ref"]);
+      expect(warned).toEqual([["graph", "/r/a: ref decorations unavailable: fatal: broken ref"]]);
       // A second load of the same warning set is not news, and must not add a
       // second breadcrumb through any channel.
       await store.loadGraph("/r/a");
       expect(warned).toHaveLength(1);
       expect(
         consoleWarned.filter((w) => w.includes("ref decorations unavailable")),
-        "the graph warning must reach diagnostics only, never a second console channel"
+        "the graph warning must reach diagnostics only, never a second console channel",
       ).toEqual([]);
     } finally {
       console.warn = originalWarn;
@@ -249,10 +258,7 @@ describe("graphStore generation", () => {
 
 describe("graphStore payload signature", () => {
   const full = () => ({
-    rows: [
-      grow("a"),
-      grow("b", { lane: 1, parent_ids: ["a"] }),
-    ],
+    rows: [grow("a"), grow("b", { lane: 1, parent_ids: ["a"] })],
     head_id: "a",
     // Typed as the payload contract (RefDecoration) rather than left to local
     // inference: the "changes whenever rendered history changes" case adds a
@@ -286,7 +292,8 @@ describe("graphStore payload signature", () => {
     let call = 0;
     const invoke: InvokeFn = async (cmd) => {
       if (cmd === "cmd_get_commit_graph") return { rows: pages[call++], head_id: "c0" } as never;
-      if (cmd === "cmd_get_commit_details") return { id: "c0", summary: "d", changed_files: [] } as never;
+      if (cmd === "cmd_get_commit_details")
+        return { id: "c0", summary: "d", changed_files: [] } as never;
       throw new Error(cmd);
     };
     const store = createGraphStore({ invoke });
@@ -319,7 +326,10 @@ describe("graphStore payload signature", () => {
     expect(graphPayloadSignature(grew)).not.toBe(base);
 
     const refAdded = full();
-    refAdded.refs = [...refAdded.refs, { name: "v1", kind: "tag", commit_id: "b", is_head: false } satisfies RefDecoration];
+    refAdded.refs = [
+      ...refAdded.refs,
+      { name: "v1", kind: "tag", commit_id: "b", is_head: false } satisfies RefDecoration,
+    ];
     expect(graphPayloadSignature(refAdded)).not.toBe(base);
   });
 
@@ -404,7 +414,13 @@ describe("graphStore background reload stability", () => {
     has_more: false,
   });
   const details: InvokeFn = async (_cmd, args) =>
-    ({ id: args?.commitId, summary: "d", changed_files: [], total_additions: 0, total_deletions: 0 }) as never;
+    ({
+      id: args?.commitId,
+      summary: "d",
+      changed_files: [],
+      total_additions: 0,
+      total_deletions: 0,
+    }) as never;
   const flushMicro = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
   it("an identical background reload emits nothing and preserves row identity", async () => {
@@ -574,9 +590,14 @@ describe("graphStore background load failure breadcrumb", () => {
   });
 });
 
-
 describe("graphStore loadGraph query forwarding", () => {
-  const details = { id: "a", summary: "d", changed_files: [], total_additions: 0, total_deletions: 0 };
+  const details = {
+    id: "a",
+    summary: "d",
+    changed_files: [],
+    total_additions: 0,
+    total_deletions: 0,
+  };
 
   it("forwards every query to cmd_get_commit_graph in canonical form", async () => {
     // The backend owns the filter language (author, sha, type, text, path)
@@ -643,7 +664,6 @@ describe("graphStore loadGraph query forwarding", () => {
     expect(get(store).isLoading).toBe(false);
   });
 });
-
 
 describe("graph ref scope", () => {
   /**
@@ -843,7 +863,7 @@ describe("graphStore signature verification", () => {
   it("drops a verdict that arrives after another commit was selected", async () => {
     const slow = deferred<typeof check>();
     const { store, row } = await selecting((id) =>
-      id === "c1" ? slow.promise : new Promise(() => {})
+      id === "c1" ? slow.promise : new Promise(() => {}),
     );
     await store.selectCommit(row, "/r/a");
     await store.selectCommit({ ...row, id: "c2" }, "/r/a");
@@ -945,7 +965,8 @@ describe("graphStore signature label when the details never load", () => {
     const { signatureLabel } = await import("../../format");
     const invoke: InvokeFn = async (cmd, args) => {
       if (cmd === "cmd_get_commit_graph") return payload("c1") as never;
-      if (cmd === "cmd_get_commit_details") throw new Error(`no details for ${String(args?.commitId)}`);
+      if (cmd === "cmd_get_commit_details")
+        throw new Error(`no details for ${String(args?.commitId)}`);
       if (cmd === "cmd_verify_commit_signature") throw new Error("never asked");
       throw new Error(cmd);
     };

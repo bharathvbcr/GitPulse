@@ -104,14 +104,16 @@
       locState = { status: "idle" };
       return;
     }
-    return untrack(() => locMetric.subscribe(path, (snap) => {
-      locState = toLocState(snap);
-      // Only a complete, current measurement is worth recording as a history
-      // point; a truncated or stale one would put a false dip in the trend.
-      if (snap.value && snap.stale === null && snap.value.truncated !== true) {
-        void pulseStore.recordSnapshot(totalCodeLines(snap.value) ?? 0);
-      }
-    }));
+    return untrack(() =>
+      locMetric.subscribe(path, (snap) => {
+        locState = toLocState(snap);
+        // Only a complete, current measurement is worth recording as a history
+        // point; a truncated or stale one would put a false dip in the trend.
+        if (snap.value && snap.stale === null && snap.value.truncated !== true) {
+          void pulseStore.recordSnapshot(totalCodeLines(snap.value) ?? 0);
+        }
+      }),
+    );
   });
 
   // One shared coverage measurement. This view and CoverageViewer used to
@@ -224,7 +226,9 @@
     return report.commits.filter((c) => c.author_email === authorFilter);
   });
 
-  const locValue = $derived(locState.status === "ok" || locState.status === "partial" ? locState.value : 0);
+  const locValue = $derived(
+    locState.status === "ok" || locState.status === "partial" ? locState.value : 0,
+  );
   const locKnown = $derived(locState.status === "ok" || locState.status === "partial");
   const hygiene = $derived(computeHygiene(visibleCommits));
 
@@ -249,9 +253,7 @@
   );
 
   const canDeepen = $derived(
-    Boolean(report?.truncated) &&
-      !report?.payload_truncated &&
-      $pulseStore.maxCommits < 25_000,
+    Boolean(report?.truncated) && !report?.payload_truncated && $pulseStore.maxCommits < 25_000,
   );
 </script>
 

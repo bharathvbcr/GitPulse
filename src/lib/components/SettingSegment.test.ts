@@ -10,7 +10,9 @@ const options = [
 
 describe("SettingSegment size", () => {
   it("leaves the group unmarked at the default size", () => {
-    const { body } = render(SettingSegment, { props: { ariaLabel: "Search in", options, value: "names" } });
+    const { body } = render(SettingSegment, {
+      props: { ariaLabel: "Search in", options, value: "names" },
+    });
     expect(body).toContain('class="gp-segmented"');
     expect(body).not.toContain("data-size");
   });
@@ -24,7 +26,10 @@ describe("SettingSegment size", () => {
 
   it("styles a compact group's buttons in metadata type, keeping the 24px target", () => {
     const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
-    const segButton = css.slice(css.indexOf("@utility gp-seg-btn {"), css.indexOf("@utility gp-field {"));
+    const segButton = css.slice(
+      css.indexOf("@utility gp-seg-btn {"),
+      css.indexOf("@utility gp-field {"),
+    );
     expect(segButton).toContain("min-height: 24px;");
     expect(segButton).toMatch(/\[data-size='sm'\] > & \{\s*@apply px-2 text-meta;/);
   });
@@ -34,7 +39,10 @@ describe("SettingSegment size", () => {
   // compact size's caller now.
   it("is the compact size in Reflog's source switch", () => {
     const reflog = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
-    const segment = reflog.slice(reflog.indexOf("<SettingSegment"), reflog.indexOf("/>", reflog.indexOf("<SettingSegment")));
+    const segment = reflog.slice(
+      reflog.indexOf("<SettingSegment"),
+      reflog.indexOf("/>", reflog.indexOf("<SettingSegment")),
+    );
     expect(segment).toContain('ariaLabel="Reflog source"');
     expect(segment).toContain('size="sm"');
   });

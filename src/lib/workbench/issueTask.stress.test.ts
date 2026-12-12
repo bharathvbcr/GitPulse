@@ -94,6 +94,7 @@ describe("issueTask adversarial stress testing", () => {
       // Invariant 1: Title bounds and non-empty
       expect(draft.title.length).toBeGreaterThan(0);
       expect(draft.title.length).toBeLessThanOrEqual(MAX_ISSUE_TASK_TITLE);
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       expect(/[\x00-\x1F\x7F]/.test(draft.title)).toBe(false);
 
       // Invariant 2: Description byte bounds
@@ -106,6 +107,7 @@ describe("issueTask adversarial stress testing", () => {
       for (const label of draft.labels) {
         expect(label.length).toBeGreaterThan(0);
         expect(label.length).toBeLessThanOrEqual(MAX_LABEL_LENGTH);
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
         expect(/[\x00-\x1F\x7F]/.test(label)).toBe(false);
       }
 
@@ -150,7 +152,9 @@ describe("issueTask adversarial stress testing", () => {
       repository_ids: ["repo-1"],
       primary_repository_id: "repo-1",
       home_workspace_id: null,
-      position: idx, archived: false, completed_at: null,
+      position: idx,
+      archived: false,
+      completed_at: null,
     }));
 
     for (const num of issues) {
@@ -191,7 +195,9 @@ describe("issueTask adversarial stress testing", () => {
         repository_ids: ["repo-1"],
         primary_repository_id: "repo-1",
         home_workspace_id: null,
-        position: 0, archived: false, completed_at: null,
+        position: 0,
+        archived: false,
+        completed_at: null,
       },
       {
         id: "task-142",
@@ -208,7 +214,9 @@ describe("issueTask adversarial stress testing", () => {
         repository_ids: ["repo-1"],
         primary_repository_id: "repo-1",
         home_workspace_id: null,
-        position: 1, archived: false, completed_at: null,
+        position: 1,
+        archived: false,
+        completed_at: null,
       },
     ];
 
@@ -242,6 +250,7 @@ describe("issueTask adversarial stress testing", () => {
     expect(sanitized).toContain("bug");
     expect(sanitized).toContain("feature");
     expect(sanitized.every((l) => l.trim().length > 0)).toBe(true);
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     expect(sanitized.every((l) => !/[\x00-\x1F\x7F]/.test(l))).toBe(true);
   });
 
@@ -268,7 +277,9 @@ describe("issueTask adversarial stress testing", () => {
         repository_ids: ["repo-1"],
         primary_repository_id: "repo-1",
         home_workspace_id: null,
-        position: i, archived: false, completed_at: null,
+        position: i,
+        archived: false,
+        completed_at: null,
       });
     }
 

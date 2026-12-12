@@ -83,7 +83,8 @@ export function readHiddenDocument(): boolean {
  * its own cancellation after the await.
  */
 export function whenDocumentShown(signal?: AbortSignal): Promise<void> {
-  if (typeof document === "undefined" || !readHiddenDocument() || signal?.aborted) return Promise.resolve();
+  if (typeof document === "undefined" || !readHiddenDocument() || signal?.aborted)
+    return Promise.resolve();
   return new Promise((resolve) => {
     const done = () => {
       document.removeEventListener("visibilitychange", onChange);
@@ -99,7 +100,10 @@ export function whenDocumentShown(signal?: AbortSignal): Promise<void> {
   });
 }
 
-const wrappers = new WeakMap<() => void, Map<string, { target: EventTarget; wrapped: () => void }>>();
+const wrappers = new WeakMap<
+  () => void,
+  Map<string, { target: EventTarget; wrapped: () => void }>
+>();
 
 /**
  * Subscribe to one foreground event.
@@ -172,7 +176,11 @@ export function createForegroundBinding(onChange: () => void): ForegroundBinding
   return {
     bind() {
       if (release !== null || typeof document === "undefined") return;
-      release = bindForegroundChanges(document, typeof window === "undefined" ? null : window, onChange);
+      release = bindForegroundChanges(
+        document,
+        typeof window === "undefined" ? null : window,
+        onChange,
+      );
     },
     unbind() {
       if (release === null) return;

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { formatDate, formatRelativeTime, shortHash, signatureLabel, withoutTrailingPeriod } from "./format";
+import {
+  formatDate,
+  formatRelativeTime,
+  shortHash,
+  signatureLabel,
+  withoutTrailingPeriod,
+} from "./format";
 import type { CommitSignatureCheck } from "./pulse/types";
 
 describe("formatRelativeTime", () => {
@@ -91,7 +97,7 @@ describe("shortHash", () => {
 describe("signatureLabel", () => {
   const check = (
     signature: CommitSignatureCheck["signature"],
-    status: CommitSignatureCheck["status"]
+    status: CommitSignatureCheck["status"],
   ): CommitSignatureCheck => ({ signature, status, key: "", signer: "" });
 
   it("never calls a commit that carries a signature unsigned because the verifier could not run", () => {
@@ -118,7 +124,13 @@ describe("signatureLabel", () => {
 
   it("passes only a good signature", () => {
     expect(signatureLabel(check("ssh", "good"))).toEqual({ text: "Verified", ok: true });
-    for (const status of ["bad", "good_unknown_validity", "expired", "expired_key", "revoked"] as const) {
+    for (const status of [
+      "bad",
+      "good_unknown_validity",
+      "expired",
+      "expired_key",
+      "revoked",
+    ] as const) {
       expect(signatureLabel(check("pgp", status)).ok).toBe(false);
     }
   });
@@ -166,15 +178,27 @@ describe("signatureLabel adversarial matrix", () => {
   });
 
   it("never passes a commit the object says is unsigned, whatever the verifier claims", () => {
-    expect(signatureLabel({ signature: "none", status: "good", key: "K", signer: "S" }).ok).toBe(false);
+    expect(signatureLabel({ signature: "none", status: "good", key: "K", signer: "S" }).ok).toBe(
+      false,
+    );
   });
 
   it("does not throw on an unexpected status or signature from a newer or older backend", () => {
-    const odd = { signature: "pgp", status: "future_status", key: "", signer: "" } as unknown as CommitSignatureCheck;
+    const odd = {
+      signature: "pgp",
+      status: "future_status",
+      key: "",
+      signer: "",
+    } as unknown as CommitSignatureCheck;
     expect(() => signatureLabel(odd)).not.toThrow();
     expect(signatureLabel(odd).ok).toBe(false);
     expect(signatureLabel(odd).text).toBeTruthy();
-    const alien = { signature: "gpg2", status: "good", key: "", signer: "" } as unknown as CommitSignatureCheck;
+    const alien = {
+      signature: "gpg2",
+      status: "good",
+      key: "",
+      signer: "",
+    } as unknown as CommitSignatureCheck;
     expect(() => signatureLabel(alien)).not.toThrow();
   });
 });

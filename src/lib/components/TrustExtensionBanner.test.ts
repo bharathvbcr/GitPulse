@@ -88,6 +88,6 @@ describe("where the banner sits", () => {
 
   it("re-reads its notice and rehydrates when a grant is made anywhere else", () => {
     expect(source).toContain("$trustGranted");
-    expect(source).toContain("hydrateFacet(repo, \"all\")");
+    expect(source).toContain('hydrateFacet(repo, "all")');
   });
 });

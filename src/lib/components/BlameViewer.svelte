@@ -238,7 +238,10 @@
     const parentPath = line.previous_path;
     if (!repo || !parent || !parentPath) return;
     if (revisionTrail.length === 0) trailOrigin = $repoStore.selectedFilePath;
-    revisionTrail = [...revisionTrail, { revision: parent, path: parentPath, from: line.commit_id }];
+    revisionTrail = [
+      ...revisionTrail,
+      { revision: parent, path: parentPath, from: line.commit_id },
+    ];
     void loadBlameFor(repo, parentPath, parent);
   }
 
@@ -262,7 +265,12 @@
   }
 
   $effect(() => {
-    return () => { disposed = true; queued = null; inflight?.cancel(); detailScope.dispose(); };
+    return () => {
+      disposed = true;
+      queued = null;
+      inflight?.cancel();
+      detailScope.dispose();
+    };
   });
 
   // Selection- and freshness-driven blame load, memoized on a fingerprint of
@@ -273,14 +281,11 @@
   const blameFingerprint = $derived.by(() => {
     const selected = $repoStore.selectedFilePath;
     const repo = $currentRepoPath;
-    const fileStatus = selected
-      ? $repoStore.statuses.find((s) => s.path === selected)
-      : undefined;
+    const fileStatus = selected ? $repoStore.statuses.find((s) => s.path === selected) : undefined;
     const statusCode = fileStatus
       ? `${fileStatus.status_code}:${fileStatus.is_staged}:${fileStatus.additions}:${fileStatus.deletions}`
       : "";
-    const tip =
-      $repoStore.branches.find((b) => b.is_current)?.tip_commit_id ?? "";
+    const tip = $repoStore.branches.find((b) => b.is_current)?.tip_commit_id ?? "";
     const revision = repo ? ($contentRevisions[repo] ?? "") : "";
     return `${repo ?? ""}\u0000${selected ?? ""}\u0000${statusCode}\u0000${tip}\u0000${revision}`;
   });
@@ -422,7 +427,13 @@
     }
     const topRow = Math.max(
       0,
-      Math.floor(untrack(() => listScroll) / Math.max(1, untrack(() => ROW))),
+      Math.floor(
+        untrack(() => listScroll) /
+          Math.max(
+            1,
+            untrack(() => ROW),
+          ),
+      ),
     );
     const anchor = firstMatchFrom(blameMatches, topRow);
     const nextIdx = anchor < 0 ? 0 : anchor;
@@ -480,7 +491,14 @@
       void blameFindFieldRef?.openLine();
       return;
     }
-    if (e.key === "F3" && !e.metaKey && !e.ctrlKey && !e.altKey && blameSearchOpen && blameMatches.length > 0) {
+    if (
+      e.key === "F3" &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      blameSearchOpen &&
+      blameMatches.length > 0
+    ) {
       e.preventDefault();
       e.stopPropagation();
       stepBlameMatch(e.shiftKey ? -1 : 1);

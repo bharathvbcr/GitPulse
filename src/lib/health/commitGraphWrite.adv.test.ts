@@ -13,7 +13,15 @@ const OUTCOME = {
   cancelled: false,
   joined: false,
   elapsed_ms: 1,
-  report: { state: "present", layout: "single", layers: 1, commits: 1, bloom: true, head_covered: true, note: null },
+  report: {
+    state: "present",
+    layout: "single",
+    layers: 1,
+    commits: 1,
+    bloom: true,
+    head_covered: true,
+    note: null,
+  },
 };
 
 type Handler = (args: Record<string, unknown>) => unknown;
@@ -66,7 +74,10 @@ describe("adv: commit-graph write flow", () => {
   it("a plan gone stale (graph appeared) fails closed with the backend's refusal", async () => {
     const t = build(
       { path: "/a" },
-      { cmd_commit_graph_write: () => Promise.reject(new Error("No commit-graph write is offered here")) },
+      {
+        cmd_commit_graph_write: () =>
+          Promise.reject(new Error("No commit-graph write is offered here")),
+      },
     );
     await t.flow.open();
     await t.flow.confirm();

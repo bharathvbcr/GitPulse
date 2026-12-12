@@ -163,7 +163,9 @@ export function releaseTagSuggestion(tags: string[]): string {
         !bestBeta ||
         candidate[0] > bestBeta[0] ||
         (candidate[0] === bestBeta[0] && candidate[1] > bestBeta[1]) ||
-        (candidate[0] === bestBeta[0] && candidate[1] === bestBeta[1] && candidate[2] > bestBeta[2]) ||
+        (candidate[0] === bestBeta[0] &&
+          candidate[1] === bestBeta[1] &&
+          candidate[2] > bestBeta[2]) ||
         (candidate[0] === bestBeta[0] &&
           candidate[1] === bestBeta[1] &&
           candidate[2] === bestBeta[2] &&

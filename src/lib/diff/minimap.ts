@@ -30,14 +30,7 @@ export interface ViewportBand {
   heightPct: number;
 }
 
-import {
-  TONE_ADD,
-  TONE_DEL,
-  TONE_FILE,
-  TONE_HUNK,
-  TONE_MOD,
-  TONE_NONE,
-} from "./rowModel";
+import { TONE_ADD, TONE_DEL, TONE_FILE, TONE_HUNK, TONE_MOD, TONE_NONE } from "./rowModel";
 
 /**
  * How many buckets the strip is divided into.

@@ -27,7 +27,12 @@ export interface NavigationProbe {
   stop(): void;
 }
 
-interface Sample { label: string; cold: boolean; firstFrameMs: number; settledMs: number }
+interface Sample {
+  label: string;
+  cold: boolean;
+  firstFrameMs: number;
+  settledMs: number;
+}
 
 function percentile(sorted: number[], p: number): number {
   return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)];
@@ -71,14 +76,28 @@ export function installNavigationDiagnostics(
   } = {},
 ): NavigationProbe {
   const now = deps.now ?? (() => performance.now());
-  const frame: Frame = deps.frame ?? ((callback) => { requestAnimationFrame(() => callback()); });
-  const observe = deps.observe ?? ((onChange) => {
-    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return () => {};
-    const observer = new MutationObserver(onChange);
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
-    return () => observer.disconnect();
-  });
-  const visible = deps.visible ?? (() => typeof document === "undefined" || document.visibilityState === "visible");
+  const frame: Frame =
+    deps.frame ??
+    ((callback) => {
+      requestAnimationFrame(() => callback());
+    });
+  const observe =
+    deps.observe ??
+    ((onChange) => {
+      if (typeof MutationObserver === "undefined" || typeof document === "undefined")
+        return () => {};
+      const observer = new MutationObserver(onChange);
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+      });
+      return () => observer.disconnect();
+    });
+  const visible =
+    deps.visible ??
+    (() => typeof document === "undefined" || document.visibilityState === "visible");
 
   const seen = new Set<string>();
   const cold: number[] = [];
@@ -205,11 +224,13 @@ export function installNavigationDiagnostics(
         }, SETTLE_LIMIT_MS),
         disconnect,
       };
-      frame(() => frame(() => {
-        if (!pending || pending.generation !== mine) return;
-        pending.firstFrame = now();
-        quietFrom(Math.max(pending.lastChange, pending.firstFrame));
-      }));
+      frame(() =>
+        frame(() => {
+          if (!pending || pending.generation !== mine) return;
+          pending.firstFrame = now();
+          quietFrom(Math.max(pending.lastChange, pending.firstFrame));
+        }),
+      );
     },
     stop() {
       stopped = true;

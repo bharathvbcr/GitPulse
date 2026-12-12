@@ -34,7 +34,12 @@
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
-  import { DOCK_SECTIONS, dockSectionChordLabel, type DockSection, type DockStatus } from "../terminal/dockSections";
+  import {
+    DOCK_SECTIONS,
+    dockSectionChordLabel,
+    type DockSection,
+    type DockStatus,
+  } from "../terminal/dockSections";
   import type { TabKind } from "../terminal/tabs";
   import type { HostOS } from "../platform";
 
@@ -147,8 +152,14 @@
     menuOpen = $bindable(false),
   }: Props = $props();
 
-  const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
-  const SECTION_ICONS = { shell: SquareTerminal, agents: Bot, files: FolderTree, console: ListChecks } as const;
+  const FOCUS_RING =
+    "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+  const SECTION_ICONS = {
+    shell: SquareTerminal,
+    agents: Bot,
+    files: FolderTree,
+    console: ListChecks,
+  } as const;
 
   /** Lenses are pressed while showing; the Explorer toggle while its tree is on screen. */
   function pressed(id: DockSection): boolean {
@@ -171,7 +182,11 @@
     return `${entry.hint} (${chord})`;
   }
 
-  const contextParts = $derived([repoName ?? "No repository", checkoutLabel, branch].filter((part): part is string => Boolean(part)));
+  const contextParts = $derived(
+    [repoName ?? "No repository", checkoutLabel, branch].filter((part): part is string =>
+      Boolean(part),
+    ),
+  );
   const STATUS_TESTID = {
     conflict: "terminal-conflict-pill",
     collision: "terminal-collision-pill",
@@ -179,14 +194,17 @@
   } as const;
   const statusTitle = $derived.by(() => {
     if (!status.primary) return "";
-    const lines = [statusDetail ? `${status.primary.label} — ${statusDetail}` : status.primary.label];
+    const lines = [
+      statusDetail ? `${status.primary.label} — ${statusDetail}` : status.primary.label,
+    ];
     for (const other of status.others) lines.push(other.label);
     return lines.join("\n");
   });
 
   const hasClearItem = $derived(section === "shell" || (section === "console" && canClearOutput));
   const showReturnChip = $derived(
-    Boolean(activeSession) && (section === "console" || (section === "agents" && !activeSessionListed)),
+    Boolean(activeSession) &&
+      (section === "console" || (section === "agents" && !activeSessionListed)),
   );
 
   const menuPopover = $derived({
@@ -220,7 +238,9 @@
 
   function focusFirstItem(node: HTMLElement) {
     void tick().then(() => {
-      node.querySelector<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+      node
+        .querySelector<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)')
+        ?.focus({ preventScroll: true });
     });
   }
 
@@ -235,10 +255,18 @@
       closeMenu(true);
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    )
+      return;
     const items = Array.from(
       event.currentTarget instanceof HTMLElement
-        ? event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)')
+        ? event.currentTarget.querySelectorAll<HTMLButtonElement>(
+            'button[role^="menuitem"]:not(:disabled)',
+          )
         : [],
     );
     if (items.length === 0) return;

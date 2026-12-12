@@ -21,14 +21,24 @@
  * end so a noisy run is visible. "ratio" is arm / baseline, below 1 is faster.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cpus, loadavg } from "node:os";
 import { performance } from "node:perf_hooks";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const scratchRoot = process.env.BENCH_TMP ? resolve(process.env.BENCH_TMP) : resolve(here, "..", "tmp");
+const scratchRoot = process.env.BENCH_TMP
+  ? resolve(process.env.BENCH_TMP)
+  : resolve(here, "..", "tmp");
 mkdirSync(scratchRoot, { recursive: true });
 const work = mkdtempSync(join(scratchRoot, "bench-tuning-"));
 const cleanup = () => rmSync(work, { recursive: true, force: true });
@@ -50,7 +60,13 @@ const GIT_ENV = {
  * @returns {string}
  */
 function git(cwd, args, input) {
-  const r = spawnSync("git", args, { cwd, env: GIT_ENV, input, encoding: "utf8", maxBuffer: 1 << 28 });
+  const r = spawnSync("git", args, {
+    cwd,
+    env: GIT_ENV,
+    input,
+    encoding: "utf8",
+    maxBuffer: 1 << 28,
+  });
   if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
   return r.stdout;
 }
@@ -102,7 +118,9 @@ function importStream(commits, files, perCommit) {
   let seed = 12345;
   const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
   for (let c = 0; c < commits; c++) {
-    out.push(`commit refs/heads/main\ncommitter b <b@x> ${1700000000 + c} +0000\ndata 3\nc${c % 10}\n`);
+    out.push(
+      `commit refs/heads/main\ncommitter b <b@x> ${1700000000 + c} +0000\ndata 3\nc${c % 10}\n`,
+    );
     const touched = c === 0 ? files : perCommit;
     for (let i = 0; i < touched; i++) {
       const f = c === 0 ? i : rnd() % files;
@@ -153,7 +171,12 @@ function explode(dir) {
     const bytes = readFileSync(join(packDir, name));
     rmSync(join(packDir, name));
     rmSync(join(packDir, name.replace(/\.pack$/, ".idx")));
-    const un = spawnSync("git", ["unpack-objects", "-q"], { cwd: dir, env: GIT_ENV, input: bytes, maxBuffer: 1 << 28 });
+    const un = spawnSync("git", ["unpack-objects", "-q"], {
+      cwd: dir,
+      env: GIT_ENV,
+      input: bytes,
+      maxBuffer: 1 << 28,
+    });
     if (un.status !== 0) throw new Error(`unpack-objects: ${un.stderr}`);
   }
 }
@@ -190,7 +213,8 @@ function splitIntoPacks(dir, count) {
 function looseCount(dir) {
   const objects = join(dir, ".git/objects");
   let n = 0;
-  for (const d of readdirSync(objects)) if (/^[0-9a-f]{2}$/.test(d)) n += readdirSync(join(objects, d)).length;
+  for (const d of readdirSync(objects))
+    if (/^[0-9a-f]{2}$/.test(d)) n += readdirSync(join(objects, d)).length;
   return n;
 }
 
@@ -223,7 +247,10 @@ function race(arms, ops, rounds) {
     }
   }
   return Object.fromEntries(
-    Object.entries(results).map(([op, byArm]) => [op, Object.fromEntries(Object.entries(byArm).map(([k, v]) => [k, summarize(v)]))]),
+    Object.entries(results).map(([op, byArm]) => [
+      op,
+      Object.fromEntries(Object.entries(byArm).map(([k, v]) => [k, summarize(v)])),
+    ]),
   );
 }
 
@@ -249,7 +276,14 @@ const mode = process.argv[2];
 const sizes = (arg("sizes", "") || "").split(",").filter(Boolean).map(Number);
 const rounds = Number(arg("rounds", "7"));
 /** @type {any} */
-const report = { mode, rounds, git: git(work, ["--version"]).trim(), cpus: cpus().length, load_start: loadavg(), runs: [] };
+const report = {
+  mode,
+  rounds,
+  git: git(work, ["--version"]).trim(),
+  cpus: cpus().length,
+  load_start: loadavg(),
+  runs: [],
+};
 
 if (mode === "packs") {
   // `sizes` are pack counts; the history is the same in every arm.
@@ -279,7 +313,13 @@ if (mode === "packs") {
       { name: "one-pack", dir: one },
     ];
     const result = race(arms, READ_OPS, rounds);
-    report.runs.push({ packs: packCount(many), packs_after_maintenance: packCount(kept), commits, files, result });
+    report.runs.push({
+      packs: packCount(many),
+      packs_after_maintenance: packCount(kept),
+      commits,
+      files,
+      result,
+    });
   }
 } else if (mode === "loose") {
   // `sizes` are commit counts; loose objects are about commits * (1 + 5).
@@ -302,7 +342,14 @@ if (mode === "packs") {
       { name: "packed", dir: packed },
     ];
     const result = race(arms, READ_OPS, rounds);
-    report.runs.push({ loose_objects: looseCount(loose), loose_after_maintenance: looseCount(kept), packs_after_maintenance: packCount(kept), commits, files, result });
+    report.runs.push({
+      loose_objects: looseCount(loose),
+      loose_after_maintenance: looseCount(kept),
+      packs_after_maintenance: packCount(kept),
+      commits,
+      files,
+      result,
+    });
   }
 } else if (mode === "files") {
   // Arm A is a plain repository, arm B the same repository with
@@ -338,7 +385,10 @@ if (mode === "packs") {
     const ops = [
       { name: "status", args: ["status", "--porcelain"] },
       // GitPulse's own invocation (`GitReader::STATUS_ARGV`): all untracked files, NUL-separated.
-      { name: "status (GitPulse argv)", args: ["-c", "core.quotepath=off", "status", "--porcelain=v1", "-u", "-z"] },
+      {
+        name: "status (GitPulse argv)",
+        args: ["-c", "core.quotepath=off", "status", "--porcelain=v1", "-u", "-z"],
+      },
       { name: "status -u (all untracked)", args: ["status", "--porcelain", "-u"] },
       { name: "status -z", args: ["status", "--porcelain", "-z"] },
       { name: "ls-files", args: ["ls-files", "--stage"] },
@@ -353,7 +403,9 @@ if (mode === "packs") {
     });
   }
 } else {
-  console.error("usage: bench-git-tuning.mjs <packs|loose|files> [--sizes a,b] [--rounds N] [--json file]");
+  console.error(
+    "usage: bench-git-tuning.mjs <packs|loose|files> [--sizes a,b] [--rounds N] [--json file]",
+  );
   process.exit(2);
 }
 
@@ -365,16 +417,23 @@ if (jsonPath) writeFileSync(jsonPath, JSON.stringify(report, null, 2));
 const fmt = (x) => x.toFixed(1);
 for (const run of report.runs) {
   const head = Object.entries(run).filter(([k]) => k !== "result" && typeof run[k] !== "object");
-  console.log(`\n## ${head.map(([k, v]) => `${k}=${v}`).join(" ")}${run.index_bytes ? ` index_bytes=${JSON.stringify(run.index_bytes)}` : ""}`);
+  console.log(
+    `\n## ${head.map(([k, v]) => `${k}=${v}`).join(" ")}${run.index_bytes ? ` index_bytes=${JSON.stringify(run.index_bytes)}` : ""}`,
+  );
   console.log("| operation | arm | min ms | p50 ms | min ratio vs baseline |");
   console.log("| --- | --- | --- | --- | --- |");
   for (const [op, byArm] of Object.entries(run.result)) {
     const arms = Object.keys(byArm);
-    const baseName = report.mode === "files" ? "default" : arms.includes("one-pack") ? "one-pack" : "packed";
+    const baseName =
+      report.mode === "files" ? "default" : arms.includes("one-pack") ? "one-pack" : "packed";
     for (const arm of arms) {
       const s = byArm[arm];
-      console.log(`| ${op} | ${arm} | ${fmt(s.min)} | ${fmt(s.p50)} | ${(s.min / byArm[baseName].min).toFixed(2)} |`);
+      console.log(
+        `| ${op} | ${arm} | ${fmt(s.min)} | ${fmt(s.p50)} | ${(s.min / byArm[baseName].min).toFixed(2)} |`,
+      );
     }
   }
 }
-console.log(`\ngit ${report.git}; ${report.cpus} cpus; load ${report.load_start.map((/** @type {number} */ x) => x.toFixed(1))} -> ${report.load_end.map((/** @type {number} */ x) => x.toFixed(1))}; rounds ${rounds}`);
+console.log(
+  `\ngit ${report.git}; ${report.cpus} cpus; load ${report.load_start.map((/** @type {number} */ x) => x.toFixed(1))} -> ${report.load_end.map((/** @type {number} */ x) => x.toFixed(1))}; rounds ${rounds}`,
+);

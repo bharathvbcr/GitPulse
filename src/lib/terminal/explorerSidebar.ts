@@ -131,6 +131,10 @@ export function resolveDockRail(opts: {
 }
 
 /** A moved tree stays pinned until the rail is closed or another tab is picked. */
-export function keepsRailPin(opts: { open: boolean; activeId: string | null; pinnedFor: string | null }): boolean {
+export function keepsRailPin(opts: {
+  open: boolean;
+  activeId: string | null;
+  pinnedFor: string | null;
+}): boolean {
   return opts.open && opts.activeId === opts.pinnedFor;
 }

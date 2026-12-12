@@ -234,8 +234,10 @@ export class WebglContextLostAttachError extends Error {
 
 export function isRecoverableWebglAttachError(error: unknown): boolean {
   return (
-    error instanceof WebglContextLostAttachError
-    || (typeof error === "object" && error !== null && (error as { recoverable?: unknown }).recoverable === true)
+    error instanceof WebglContextLostAttachError ||
+    (typeof error === "object" &&
+      error !== null &&
+      (error as { recoverable?: unknown }).recoverable === true)
   );
 }
 
@@ -363,8 +365,8 @@ export function attachWebglAddon<
   const host = terminal.screenElement ?? terminal.element;
   const canvases = [...(host?.querySelectorAll("canvas") ?? [])];
   const canvas =
-    canvases.find((node) => !before.has(node) && !isLayerCanvas(node))
-    ?? canvases.find((node) => !isLayerCanvas(node));
+    canvases.find((node) => !before.has(node) && !isLayerCanvas(node)) ??
+    canvases.find((node) => !isLayerCanvas(node));
   return {
     canvas,
     dispose: () => addon.dispose(),
@@ -670,7 +672,11 @@ export function createGpuRenderer(deps: {
     if (next === state) return;
     const previous = state;
     state = next;
-    deps.onChange?.(next, previous, next === "reset" || (next === "dom" && wanted && !final && !closed));
+    deps.onChange?.(
+      next,
+      previous,
+      next === "reset" || (next === "dom" && wanted && !final && !closed),
+    );
   };
 
   const clearHold = () => {
@@ -801,7 +807,10 @@ export function createGpuRenderer(deps: {
     // A page creating contexts fast makes its engine force-lose the one drawn
     // least recently, whichever pane that is: the loss is the pool's doing, not
     // this session's, so it is not counted, and the session attaches again.
-    if (slots.recentCreations() >= GPU_CHURN_FORGIVE_AT && forgiven.length < GPU_LOSS_FORGIVEN_MAX) {
+    if (
+      slots.recentCreations() >= GPU_CHURN_FORGIVE_AT &&
+      forgiven.length < GPU_LOSS_FORGIVEN_MAX
+    ) {
       forgiven.push(now);
     } else {
       losses.push(now);
@@ -848,14 +857,15 @@ export function createGpuRenderer(deps: {
     else withdraw();
   };
 
-  const stopSuspend = slots.onSuspend?.(() => {
-    if (closed) return;
-    const shouldReattach = wanted && !final;
-    toDom();
-    if (shouldReattach) {
-      stopWaiting ??= slots.wait(retry);
-    }
-  }) ?? null;
+  const stopSuspend =
+    slots.onSuspend?.(() => {
+      if (closed) return;
+      const shouldReattach = wanted && !final;
+      toDom();
+      if (shouldReattach) {
+        stopWaiting ??= slots.wait(retry);
+      }
+    }) ?? null;
 
   return {
     sync(want, enabled = true) {

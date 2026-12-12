@@ -155,7 +155,9 @@ const store = writable<SessionAlertsView>({
  * tell the two apart. A later successful read clears it.
  */
 const loadErrorStore = writable<string | null>(null);
-export const sessionAlertsLoadError: Readable<string | null> = { subscribe: loadErrorStore.subscribe };
+export const sessionAlertsLoadError: Readable<string | null> = {
+  subscribe: loadErrorStore.subscribe,
+};
 
 let loaded = false;
 let inFlight: Promise<SessionAlertsView> | null = null;

@@ -63,7 +63,9 @@ describe("ShortcutsModal", () => {
     expect(body).not.toMatch(/<kbd[^>]*>Alt<\/kbd>\s*<kbd[^>]*>1–9<\/kbd>/);
     const source = readFileSync(new URL("./ShortcutsModal.svelte", import.meta.url), "utf8");
     expect(source).not.toContain('"Ctrl", "Alt", "1–9"');
-    expect(source).toContain('{ keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" }');
+    expect(source).toContain(
+      '{ keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" }',
+    );
   });
 
   it("documents the diff's own chords, which have no menu entry to find them by", () => {

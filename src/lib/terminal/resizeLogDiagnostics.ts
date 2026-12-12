@@ -36,7 +36,9 @@ export function installResizeLogForwarding(
   if (!(deps.enabled ?? isTauri())) return () => {};
   const now = deps.now ?? (() => Date.now());
   const forwarder = createLogForwarder({ send: deps.send ?? forwardFrontendLogs });
-  attachResizeLogSink((line) => forwarder.enqueue({ level: "info", source: RESIZE_LOG_SOURCE, message: line, at_ms: now() }));
+  attachResizeLogSink((line) =>
+    forwarder.enqueue({ level: "info", source: RESIZE_LOG_SOURCE, message: line, at_ms: now() }),
+  );
   return () => {
     attachResizeLogSink(undefined);
     forwarder.stop();

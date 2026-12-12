@@ -26,7 +26,18 @@ export type ResizeCause =
   | "unknown";
 
 export const RESIZE_CAUSES: readonly ResizeCause[] = [
-  "reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "zoom", "unzoom", "notice", "unknown",
+  "reveal",
+  "observer",
+  "font",
+  "dpr",
+  "swap",
+  "drag-settle",
+  "window-resize",
+  "spawn",
+  "zoom",
+  "unzoom",
+  "notice",
+  "unknown",
 ];
 
 /** Entries kept; the oldest is dropped first and counted. */
@@ -40,7 +51,15 @@ export interface GridSize {
 }
 
 export type ResizeLogEntry =
-  | { kind: "resize"; at: number; sessionId: string; cause: ResizeCause; from: GridSize | null; to: GridSize; renderer: string }
+  | {
+      kind: "resize";
+      at: number;
+      sessionId: string;
+      cause: ResizeCause;
+      from: GridSize | null;
+      to: GridSize;
+      renderer: string;
+    }
   | { kind: "renderer"; at: number; sessionId: string; from: string; to: string; reason: string }
   | { kind: "context-loss"; at: number; sessionId: string; renderer: string }
   | { kind: "flicker"; at: number; note: string };
@@ -53,7 +72,13 @@ export interface ResizeLogDeps {
 }
 
 export interface ResizeLog {
-  resize(entry: { sessionId: string; cause: ResizeCause; from: GridSize | null; to: GridSize; renderer: string }): void;
+  resize(entry: {
+    sessionId: string;
+    cause: ResizeCause;
+    from: GridSize | null;
+    to: GridSize;
+    renderer: string;
+  }): void;
   renderer(entry: { sessionId: string; from: string; to: string; reason: string }): void;
   contextLoss(entry: { sessionId: string; renderer: string }): void;
   /** Stamps the moment the owner saw a flicker. Returns the report for the last minute. */
@@ -72,7 +97,10 @@ function size(value: GridSize | null): string {
 export function formatEntry(entry: ResizeLogEntry, origin: number | null): string {
   // The app log stamps whole seconds, so a sink line carries its own wall-clock millisecond:
   // the gap between two resizes (width, then height) is read from the difference.
-  const t = origin === null ? `term@${Math.round(entry.at)}` : `+${((entry.at - origin) / 1000).toFixed(3)}s`;
+  const t =
+    origin === null
+      ? `term@${Math.round(entry.at)}`
+      : `+${((entry.at - origin) / 1000).toFixed(3)}s`;
   switch (entry.kind) {
     case "resize":
       return `${t} resize ${entry.sessionId} cause=${entry.cause} ${size(entry.from)} -> ${size(entry.to)} renderer=${entry.renderer}`;
@@ -98,7 +126,11 @@ export function createResizeLog(deps: ResizeLogDeps = {}): ResizeLog {
       dropped += 1;
     }
     if (entry.kind !== "flicker") {
-      try { deps.sink?.(formatEntry(entry, null)); } catch { /* the log never fails its caller */ }
+      try {
+        deps.sink?.(formatEntry(entry, null));
+      } catch {
+        /* the log never fails its caller */
+      }
     }
   }
 
@@ -108,8 +140,11 @@ export function createResizeLog(deps: ResizeLogDeps = {}): ResizeLog {
     const window = ring.filter((entry) => entry.at >= from);
     const lines = window.map((entry) => formatEntry(entry, end));
     const resizes = window.filter((entry) => entry.kind === "resize").length;
-    const head = `Terminal resize log: ${resizes} resize(s), ${window.length} event(s) in the last ${Math.round(windowMs / 1000)} s (times relative to now)` +
-      (dropped > 0 ? `; ${dropped} older entr${dropped === 1 ? "y" : "ies"} dropped from a ${capacity}-entry ring` : "");
+    const head =
+      `Terminal resize log: ${resizes} resize(s), ${window.length} event(s) in the last ${Math.round(windowMs / 1000)} s (times relative to now)` +
+      (dropped > 0
+        ? `; ${dropped} older entr${dropped === 1 ? "y" : "ies"} dropped from a ${capacity}-entry ring`
+        : "");
     return [head, ...lines].join("\n");
   }
 
@@ -124,7 +159,10 @@ export function createResizeLog(deps: ResizeLogDeps = {}): ResizeLog {
     entries: () => ring,
     dropped: () => dropped,
     report,
-    clear() { ring = []; dropped = 0; },
+    clear() {
+      ring = [];
+      dropped = 0;
+    },
   };
 }
 

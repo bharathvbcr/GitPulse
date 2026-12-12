@@ -15,7 +15,10 @@ import { describe, expect, it } from "vitest";
  * `readBackgroundDocument`, listed here with the reason.
  */
 const SELF_GUARDED: ReadonlyMap<string, string> = new Map([
-  ["lib/components/TaskAgentPanel.svelte", "starts and stops its own interval from bindForegroundChanges"],
+  [
+    "lib/components/TaskAgentPanel.svelte",
+    "starts and stops its own interval from bindForegroundChanges",
+  ],
 ]);
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
@@ -25,7 +28,8 @@ function sources(dir: string): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) out.push(...sources(path));
-    else if (/\.(svelte|ts)$/.test(entry.name) && !/\.(test|spec)\.ts$/.test(entry.name)) out.push(path);
+    else if (/\.(svelte|ts)$/.test(entry.name) && !/\.(test|spec)\.ts$/.test(entry.name))
+      out.push(path);
   }
   return out;
 }

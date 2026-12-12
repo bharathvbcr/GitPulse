@@ -6,11 +6,7 @@
 import { writable, derived, get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { cancelCodeintelQuery, newCodeintelCancelToken, previewDevmapEdits } from "./client";
-import {
-  CODEINTEL_FANOUT_CAP,
-  capFanout,
-  omittedPreviewFile,
-} from "./fanout";
+import { CODEINTEL_FANOUT_CAP, capFanout, omittedPreviewFile } from "./fanout";
 import { normalizePreviewFileResult } from "./previewNormalize";
 import {
   markersByPath,
@@ -204,11 +200,7 @@ export const previewStore = {
         };
       }
 
-      const files = [
-        ...fromPreview,
-        ...unread,
-        ...omitted.map(omittedPreviewFile),
-      ];
+      const files = [...fromPreview, ...unread, ...omitted.map(omittedPreviewFile)];
       update(() => ({
         repoPath,
         pathsKey: key,
@@ -229,11 +221,7 @@ export const previewStore = {
     } catch (err: unknown) {
       if (!generation.isCurrent(token)) return;
       const message =
-        typeof err === "string"
-          ? err
-          : err instanceof Error
-            ? err.message
-            : "preview failed";
+        typeof err === "string" ? err : err instanceof Error ? err.message : "preview failed";
       update((s) => ({
         ...s,
         loading: false,

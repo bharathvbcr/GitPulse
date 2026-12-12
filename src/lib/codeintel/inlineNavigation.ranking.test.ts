@@ -13,7 +13,12 @@ vi.mock("./client", () => ({
   getNeighbors: mocks.getNeighbors,
 }));
 
-const hit = (symbol_name: string, file_path: string, span_start_line: number, kind = "function") => ({
+const hit = (
+  symbol_name: string,
+  file_path: string,
+  span_start_line: number,
+  kind = "function",
+) => ({
   symbol_name,
   file_path,
   kind,
@@ -52,7 +57,10 @@ describe("Go-to-Definition ranking", () => {
   it("takes a qualified symbol whose last segment is the name when nothing matches exactly", async () => {
     mocks.searchSymbols.mockResolvedValue({
       available: true,
-      items: [hit("PolicyEngine.evaluate", "src/policy.ts", 31, "method"), hit("Evaluate", "src/x.ts", 2)],
+      items: [
+        hit("PolicyEngine.evaluate", "src/policy.ts", 31, "method"),
+        hit("Evaluate", "src/x.ts", 2),
+      ],
     });
     await expect(resolveSymbolDefinition("/repo", "evaluate")).resolves.toEqual({
       symbolName: "PolicyEngine.evaluate",
@@ -66,7 +74,10 @@ describe("Go-to-Definition ranking", () => {
     mocks.searchSymbols.mockRejectedValueOnce(new Error("devmap down"));
     await expect(resolveSymbolDefinition("/repo", "runAudit")).resolves.toBeNull();
 
-    mocks.searchSymbols.mockResolvedValue({ available: true, items: [hit("runAudit", "src/audit.ts", 0)] });
+    mocks.searchSymbols.mockResolvedValue({
+      available: true,
+      items: [hit("runAudit", "src/audit.ts", 0)],
+    });
     mocks.symbolsForFile.mockRejectedValue(new Error("index busy"));
     await expect(resolveSymbolDefinition("/repo", "runAudit")).resolves.toEqual({
       symbolName: "runAudit",
@@ -83,8 +94,20 @@ describe("file symbol outline", () => {
       available: true,
       head_matches: false,
       items: [
-        { symbol_name: "second", qualified_name: "", kind: "function", span_start_line: 40, span_end_line: 50 },
-        { symbol_name: "first", qualified_name: "mod::first", kind: "function", span_start_line: 5, span_end_line: 9 },
+        {
+          symbol_name: "second",
+          qualified_name: "",
+          kind: "function",
+          span_start_line: 40,
+          span_end_line: 50,
+        },
+        {
+          symbol_name: "first",
+          qualified_name: "mod::first",
+          kind: "function",
+          span_start_line: 5,
+          span_end_line: 9,
+        },
       ],
     });
     mocks.getNeighbors.mockRejectedValue(new Error("timeout"));
@@ -93,7 +116,9 @@ describe("file symbol outline", () => {
     expect(intel.available).toBe(true);
     expect(intel.headMatches).toBe(false);
     expect(intel.entries.map((entry) => entry.symbol.symbol_name)).toEqual(["first", "second"]);
-    expect(intel.entries.every((entry) => entry.callerCount === 0 && entry.calleeCount === 0)).toBe(true);
+    expect(intel.entries.every((entry) => entry.callerCount === 0 && entry.calleeCount === 0)).toBe(
+      true,
+    );
     expect(intel.byStartLine.get(40)?.symbol.symbol_name).toBe("second");
   });
 });

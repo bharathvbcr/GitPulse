@@ -19,6 +19,7 @@ export const MAX_EDITOR_TABS = 40;
 export const MAX_EDITOR_REPOS = 24;
 
 const MAX_PATH = 1024;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CONTROL = /[\u0000-\u001F\u007F]/;
 
 export interface PersistedEditorTab {
@@ -79,13 +80,15 @@ function readBlob(storage: StorageLike): EditorBlob {
         }
       }
       const active = cleanPath(record.active);
-      const epoch = typeof record.epoch === "number" && Number.isInteger(record.epoch) && record.epoch >= 0
-        ? record.epoch
-        : 0;
+      const epoch =
+        typeof record.epoch === "number" && Number.isInteger(record.epoch) && record.epoch >= 0
+          ? record.epoch
+          : 0;
       out.repos[repoPath] = {
         epoch,
         tabs,
-        active: active && tabs.some((tab) => tab.path === active) ? active : tabs[0]?.path ?? null,
+        active:
+          active && tabs.some((tab) => tab.path === active) ? active : (tabs[0]?.path ?? null),
       };
     }
     return out;
@@ -146,7 +149,7 @@ export function savePersistedEditorTabs(
   blob.repos[key] = {
     epoch: (previous?.epoch ?? 0) + (lost ? 1 : 0),
     tabs: nextTabs,
-    active: active && seen.has(active) ? active : nextTabs[0]?.path ?? null,
+    active: active && seen.has(active) ? active : (nextTabs[0]?.path ?? null),
   };
   const repos = Object.keys(blob.repos);
   if (repos.length > MAX_EDITOR_REPOS) {

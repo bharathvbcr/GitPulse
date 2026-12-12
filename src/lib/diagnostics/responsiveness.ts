@@ -9,7 +9,8 @@ const SUSPEND_GAP_MS = 30_000;
 /** Distinct causes tallied per report; the rest are counted together. */
 const MAX_CAUSES = 8;
 
-type VisibilityTarget = Pick<Document,
+type VisibilityTarget = Pick<
+  Document,
   "visibilityState" | "addEventListener" | "removeEventListener"
 >;
 
@@ -39,12 +40,9 @@ export function installResponsivenessDiagnostics(
   } = {},
 ): () => void {
   const injected = deps.document !== undefined;
-  const target = injected
-    ? deps.document : typeof document === "undefined" ? null : document;
+  const target = injected ? deps.document : typeof document === "undefined" ? null : document;
   if (!target) return () => {};
-  const win = injected
-    ? (deps.window ?? null)
-    : typeof window === "undefined" ? null : window;
+  const win = injected ? (deps.window ?? null) : typeof window === "undefined" ? null : window;
   const now = deps.now ?? (() => performance.now());
   const log = deps.activity ?? sharedActivity;
   const view = deps.view ?? (() => "unknown");
@@ -60,13 +58,13 @@ export function installResponsivenessDiagnostics(
   let suspended = 0;
   let maxGap = 0;
   let stopped = false;
-  let focused = win === null
-    ? true
-    : (deps.focused?.() ?? (
-      !injected && typeof document !== "undefined" && typeof document.hasFocus === "function"
-        ? document.hasFocus()
-        : true
-    ));
+  let focused =
+    win === null
+      ? true
+      : (deps.focused?.() ??
+        (!injected && typeof document !== "undefined" && typeof document.hasFocus === "function"
+          ? document.hasFocus()
+          : true));
 
   function observing(): boolean {
     return !stopped && target!.visibilityState === "visible" && focused;
@@ -84,7 +82,11 @@ export function installResponsivenessDiagnostics(
 
   function attribute(at: number): StallAttribution {
     let name = "unknown";
-    try { name = view() || "unknown"; } catch { /* a broken getter must not stop the probe */ }
+    try {
+      name = view() || "unknown";
+    } catch {
+      /* a broken getter must not stop the probe */
+    }
     return log.attribute(armedAt, at, name);
   }
 
@@ -106,15 +108,20 @@ export function installResponsivenessDiagnostics(
     if (delayed > 0) {
       parts.push(`${delayed} delayed UI timer sample(s); max_delay_ms=${Math.round(maxLag)}`);
       if (worst) parts.push(`worst: ${describe(worst)}`);
-      const tally = [...causes].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      const tally = [...causes]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([cause, n]) => `${cause}x${n}`);
       if (otherCauses > 0) tally.push(`other x${otherCauses}`);
       parts.push(`causes: ${tally.join(", ")}`);
     }
-    if (suspended > 0) parts.push(`${suspended} long observation gap(s); max_gap_ms=${Math.round(maxGap)} (may include system sleep or suspension)`);
-    const note = delayed > 0
-      ? "Causes are what the UI thread handled during each late interval, a correlation rather than a profile."
-      : "This measures event-loop scheduling delay, not a specific cause.";
+    if (suspended > 0)
+      parts.push(
+        `${suspended} long observation gap(s); max_gap_ms=${Math.round(maxGap)} (may include system sleep or suspension)`,
+      );
+    const note =
+      delayed > 0
+        ? "Causes are what the UI thread handled during each late interval, a correlation rather than a profile."
+        : "This measures event-loop scheduling delay, not a specific cause.";
     sink.warn("performance:ui", `${parts.join("; ")}. ${note}`);
     discardSamples();
     lastReport = at;

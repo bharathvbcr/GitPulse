@@ -193,22 +193,25 @@ describe("no-gap oracle: production frame composition", () => {
       const range = primedRowRange(stripFirstRow, rowCount, rows.length);
       const stripTopCss = stripFirstRow * ROW_HEIGHT;
       const { ctx, paths } = pathRecordingContext();
-      renderer.render(
-        ctx,
-        rows,
-        range.from,
-        stripFirstRow + rowCount - 1,
-        stripTopCss,
-        undefined,
-        { viewportHeight: rowCount * ROW_HEIGHT, skipLongConnectors: true },
-      );
+      renderer.render(ctx, rows, range.from, stripFirstRow + rowCount - 1, stripTopCss, undefined, {
+        viewportHeight: rowCount * ROW_HEIGHT,
+        skipLongConnectors: true,
+      });
       passes.push({ offset: stripTopCss, paths: paths.filter((p) => p.points.length >= 2) });
     }
 
     // Live overlay pass (graphComposite.ts, staticBlitted branch):
     {
       const { ctx, paths } = pathRecordingContext();
-      renderer.drawLongConnectors(ctx, rows, winStart, winEnd, viewTopCss, viewBottomCss - viewTopCss, {});
+      renderer.drawLongConnectors(
+        ctx,
+        rows,
+        winStart,
+        winEnd,
+        viewTopCss,
+        viewBottomCss - viewTopCss,
+        {},
+      );
       passes.push({ offset: viewTopCss, paths: paths.filter((p) => p.points.length >= 2) });
     }
 
@@ -366,10 +369,18 @@ describe("no-gap oracle: production frame composition", () => {
 
     // Strip-only pass over a window containing a span-777 edge's parent.
     const winStart = 700;
-    renderer.render(ctx, rows, winStart - LOOKBACK_ROWS, winStart + 20, winStart * ROW_HEIGHT, undefined, {
-      viewportHeight: 720,
-      skipLongConnectors: true,
-    });
+    renderer.render(
+      ctx,
+      rows,
+      winStart - LOOKBACK_ROWS,
+      winStart + 20,
+      winStart * ROW_HEIGHT,
+      undefined,
+      {
+        viewportHeight: 720,
+        skipLongConnectors: true,
+      },
+    );
 
     for (const p of paths.filter((q) => q.points.length >= 2)) {
       const span = Math.abs(p.points[p.points.length - 1].y - p.points[0].y) / ROW_HEIGHT;

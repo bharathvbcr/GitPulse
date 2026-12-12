@@ -118,7 +118,9 @@ describe("ft-0ff882a6 interfaceStore.patch no-op check", () => {
     expect(storage.setItem).not.toHaveBeenCalled();
     vi.advanceTimersByTime(INTERFACE_PERSIST_DELAY_MS);
     expect(storage.setItem).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}").terminalDockHeight).toBe(249);
+    expect(JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}").terminalDockHeight).toBe(
+      249,
+    );
     unsub();
   });
 
@@ -132,7 +134,9 @@ describe("ft-0ff882a6 interfaceStore.patch no-op check", () => {
     expect(storage.setItem).not.toHaveBeenCalled();
     win.emit("pagehide");
     expect(storage.setItem).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}").terminalDockHeight).toBe(321);
+    expect(JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}").terminalDockHeight).toBe(
+      321,
+    );
   });
 });
 
@@ -152,6 +156,8 @@ describe("ft-0ff882a6 exit flush", () => {
     expect(storage.setItem).not.toHaveBeenCalled();
     expect(flushPendingWrites()).toEqual([]);
     expect(storage.getItem(DIAGNOSTIC_STORAGE_KEY)).toContain("recorded just before a native quit");
-    expect(JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}").terminalDockHeight).toBe(333);
+    expect(JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}").terminalDockHeight).toBe(
+      333,
+    );
   });
 });

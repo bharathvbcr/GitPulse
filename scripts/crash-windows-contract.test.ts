@@ -42,7 +42,9 @@ const table = JSON.parse(readFileSync(TABLE_PATH, "utf8")) as Table;
 /** Every `.rs` file the table's scope names, directories walked recursively. */
 function scopeFiles(scope: Table["scope"]): string[] {
   const walked = scope.dirs.flatMap((dir) =>
-    filesUnder(path.join(ROOT, dir), (name) => name.endsWith(".rs")).map((file) => path.relative(ROOT, file).replaceAll("\\", "/")),
+    filesUnder(path.join(ROOT, dir), (name) => name.endsWith(".rs")).map((file) =>
+      path.relative(ROOT, file).replaceAll("\\", "/"),
+    ),
   );
   return [...new Set([...walked, ...scope.files])].sort();
 }
@@ -65,7 +67,11 @@ function load(files: string[]): Record<string, string> {
 }
 
 const SCOPE = scopeFiles(table.scope);
-const SOURCES = load([...SCOPE, ...cited(table.rows), ...table.ignoredHooks.map((hook) => hook.file)]);
+const SOURCES = load([
+  ...SCOPE,
+  ...cited(table.rows),
+  ...table.ignoredHooks.map((hook) => hook.file),
+]);
 const REPORT = checkTable(table, SOURCES, SCOPE);
 
 describe("crash-window table", () => {
@@ -101,7 +107,9 @@ describe("crash-window table", () => {
   });
 
   it("keeps a window uncovered rather than hiding it when it has no injection point", () => {
-    const hidden = table.rows.filter((row) => row.status === "covered" && row.injection.kind === "none");
+    const hidden = table.rows.filter(
+      (row) => row.status === "covered" && row.injection.kind === "none",
+    );
     expect(hidden.map((row) => row.id)).toEqual([]);
   });
 });

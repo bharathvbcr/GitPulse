@@ -19,10 +19,8 @@ import {
 } from "./e2e-driver-smoke.mjs";
 
 const TINY_PNG_BASE64 = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
 ]).toString("base64");
 
 describe("e2e-driver-smoke", () => {
@@ -51,7 +49,11 @@ describe("e2e-driver-smoke", () => {
     expect(linux.GIT_CONFIG_NOSYSTEM).toBe("1");
     expect(linux.WEBKIT_DISABLE_DMABUF_RENDERER).toBe("1");
 
-    const win = buildIsolatedEnv("C:\\temp\\e2e-p", { PATH: "C:\\Windows", WEBVIEW2_USER_DATA_FOLDER: "C:\\runner\\wv2" }, "win32");
+    const win = buildIsolatedEnv(
+      "C:\\temp\\e2e-p",
+      { PATH: "C:\\Windows", WEBVIEW2_USER_DATA_FOLDER: "C:\\runner\\wv2" },
+      "win32",
+    );
     expect(win.USERPROFILE).toBe(path.join("C:\\temp\\e2e-p", "home"));
     // AppData sits where the known-folder lookup finds it under USERPROFILE.
     expect(win.APPDATA).toBe(path.join("C:\\temp\\e2e-p", "home", "AppData", "Roaming"));
@@ -59,15 +61,29 @@ describe("e2e-driver-smoke", () => {
     // The profile is the driver's to place (webviewOptions.userDataFolder);
     // the env override, set here or inherited, made session creation hang.
     expect("WEBVIEW2_USER_DATA_FOLDER" in win).toBe(false);
-    expect(webviewOptionsFor("C:\\temp\\e2e-p", "win32")).toEqual({ userDataFolder: path.join("C:\\temp\\e2e-p", "webview2") });
+    expect(webviewOptionsFor("C:\\temp\\e2e-p", "win32")).toEqual({
+      userDataFolder: path.join("C:\\temp\\e2e-p", "webview2"),
+    });
     expect(webviewOptionsFor("/tmp/e2e-p", "linux")).toBeUndefined();
   });
 
   it("detects display backend accurately across X11, Wayland, Windows, and headless Linux", () => {
     expect(detectDisplayBackend("linux", { DISPLAY: ":99" })).toBe("x11");
     expect(detectDisplayBackend("linux", { WAYLAND_DISPLAY: "wayland-0" })).toBe("wayland");
-    expect(detectDisplayBackend("linux", { DISPLAY: ":99", WAYLAND_DISPLAY: "wayland-0", GDK_BACKEND: "x11" })).toBe("x11");
-    expect(detectDisplayBackend("linux", { DISPLAY: ":99", WAYLAND_DISPLAY: "wayland-0", GDK_BACKEND: "wayland" })).toBe("wayland");
+    expect(
+      detectDisplayBackend("linux", {
+        DISPLAY: ":99",
+        WAYLAND_DISPLAY: "wayland-0",
+        GDK_BACKEND: "x11",
+      }),
+    ).toBe("x11");
+    expect(
+      detectDisplayBackend("linux", {
+        DISPLAY: ":99",
+        WAYLAND_DISPLAY: "wayland-0",
+        GDK_BACKEND: "wayland",
+      }),
+    ).toBe("wayland");
     expect(detectDisplayBackend("linux", {})).toBe("none");
     expect(detectDisplayBackend("win32", {})).toBe("win32");
   });
@@ -77,13 +93,23 @@ describe("e2e-driver-smoke", () => {
     expect(decoded[0]).toBe(0x89);
     expect(decoded[1]).toBe(0x50);
     expect(() => decodeAndVerifyPng("")).toThrow(/empty|truncated/);
-    expect(() => decodeAndVerifyPng(Buffer.from("not-a-png-at-all-definitely-invalid-bytes").toString("base64"))).toThrow(/valid PNG/);
+    expect(() =>
+      decodeAndVerifyPng(
+        Buffer.from("not-a-png-at-all-definitely-invalid-bytes").toString("base64"),
+      ),
+    ).toThrow(/valid PNG/);
   });
 
   it("resolves default binaries honoring CARGO_TARGET_DIR and rejects bad ports/timeouts", () => {
-    expect(defaultAppBinary("linux", {}, "/repo")).toBe(path.join("/repo", "src-tauri", "target", "debug", "waylode"));
-    expect(defaultAppBinary("win32", {}, "/repo")).toBe(path.join("/repo", "src-tauri", "target", "debug", "waylode.exe"));
-    expect(defaultSeedBinary("linux", { CARGO_TARGET_DIR: "/target" }, "/repo")).toBe(path.resolve("/target", "debug", "examples", "e2e_seed_trust"));
+    expect(defaultAppBinary("linux", {}, "/repo")).toBe(
+      path.join("/repo", "src-tauri", "target", "debug", "waylode"),
+    );
+    expect(defaultAppBinary("win32", {}, "/repo")).toBe(
+      path.join("/repo", "src-tauri", "target", "debug", "waylode.exe"),
+    );
+    expect(defaultSeedBinary("linux", { CARGO_TARGET_DIR: "/target" }, "/repo")).toBe(
+      path.resolve("/target", "debug", "examples", "e2e_seed_trust"),
+    );
     expect(() => parseArgs(["--port", "0"])).toThrow(/1\.\.65535/);
     expect(() => parseArgs(["--timeout", "5"])).toThrow(/30 and 900/);
   });
@@ -94,7 +120,9 @@ describe("e2e-driver-smoke", () => {
       const log = path.join(dir, "msedgedriver.log");
       const wrapper = windowsLoggingDriver("C:\\drivers\\msedgedriver.exe", dir, log);
       expect(wrapper).toBe(path.join(dir, "msedgedriver-logged.cmd"));
-      expect(readFileSync(wrapper, "utf8")).toBe(`@echo off\r\n"C:\\drivers\\msedgedriver.exe" %* --verbose "--log-path=${log}"\r\n`);
+      expect(readFileSync(wrapper, "utf8")).toBe(
+        `@echo off\r\n"C:\\drivers\\msedgedriver.exe" %* --verbose "--log-path=${log}"\r\n`,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -110,7 +138,17 @@ describe("e2e-driver-smoke", () => {
     const webviewOptions = webviewOptionsFor("C:\\p", "win32");
     expect(await client.createSession("C:\\gp\\gitpulse", [], webviewOptions)).toBe("sess-w");
     expect(bodies).toEqual([
-      { capabilities: { alwaysMatch: { "tauri:options": { application: "C:\\gp\\gitpulse", args: [], webviewOptions: { userDataFolder: path.join("C:\\p", "webview2") } } } } },
+      {
+        capabilities: {
+          alwaysMatch: {
+            "tauri:options": {
+              application: "C:\\gp\\gitpulse",
+              args: [],
+              webviewOptions: { userDataFolder: path.join("C:\\p", "webview2") },
+            },
+          },
+        },
+      },
     ]);
   });
 
@@ -133,7 +171,11 @@ describe("e2e-driver-smoke", () => {
     const base = "http://127.0.0.1:4444";
     const client = new WebDriverClient(base, fakeFetch);
     expect(await client.createSession("/bin/gitpulse", ["/tmp/repo"])).toBe("sess-123");
-    expect(seen.find(s => s.url.endsWith("/session"))?.body).toEqual({ capabilities: { alwaysMatch: { "tauri:options": { application: "/bin/gitpulse", args: ["/tmp/repo"] } } } });
+    expect(seen.find((s) => s.url.endsWith("/session"))?.body).toEqual({
+      capabilities: {
+        alwaysMatch: { "tauri:options": { application: "/bin/gitpulse", args: ["/tmp/repo"] } },
+      },
+    });
     expect(await client.executeScript("return 1", [])).toEqual({ ok: true });
     const dir = mkdtempSync(path.join(tmpdir(), "gp-e2e-unit-"));
     try {
@@ -160,7 +202,10 @@ describe("e2e-driver-smoke", () => {
     // navigation, the app's page still loading, then loaded.
     const answers: Array<{ status: number; value: unknown }> = [
       { status: 200, value: { href: "about:blank", ready: "complete" } },
-      { status: 500, value: { error: "javascript error", message: "Execution context was destroyed." } },
+      {
+        status: 500,
+        value: { error: "javascript error", message: "Execution context was destroyed." },
+      },
       { status: 200, value: { href: "http://tauri.localhost/", ready: "loading" } },
       { status: 200, value: { href: "http://tauri.localhost/", ready: "complete" } },
     ];
@@ -172,7 +217,9 @@ describe("e2e-driver-smoke", () => {
     const client = new WebDriverClient("http://127.0.0.1:4444", fakeFetch);
     client.sessionId = "sess-w";
     const pauses: number[] = [];
-    const state = await client.waitForAppDocument(20_000, async (ms) => { pauses.push(ms); });
+    const state = await client.waitForAppDocument(20_000, async (ms) => {
+      pauses.push(ms);
+    });
     expect(state).toEqual({ href: "http://tauri.localhost/", ready: "complete" });
     expect(looks).toBe(4);
     expect(pauses).toHaveLength(3);
@@ -180,11 +227,16 @@ describe("e2e-driver-smoke", () => {
 
   it("names the last answer when the app's page never loads, instead of probing a blank document", async () => {
     const fakeFetch: typeof fetch = async () =>
-      new Response(JSON.stringify({ value: { href: "about:blank", ready: "complete" } }), { status: 200 });
+      new Response(JSON.stringify({ value: { href: "about:blank", ready: "complete" } }), {
+        status: 200,
+      });
     const client = new WebDriverClient("http://127.0.0.1:4444", fakeFetch);
     client.sessionId = "sess-w";
-    await expect(client.waitForAppDocument(30, async () => { await new Promise((r) => setTimeout(r, 10)); }))
-      .rejects.toThrow(/did not load in the webview within 30 ms \(last: .*about:blank/);
+    await expect(
+      client.waitForAppDocument(30, async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      }),
+    ).rejects.toThrow(/did not load in the webview within 30 ms \(last: .*about:blank/);
   });
 
   it("enforces the overall --timeout budget on WebDriver requests", async () => {
@@ -192,7 +244,9 @@ describe("e2e-driver-smoke", () => {
     expect(remainingBudgetMs(10_000, 5_000, 8_500)).toBe(1_500);
     expect(() => remainingBudgetMs(10_000, 5_000, 10_000)).toThrow(/overall timeout exceeded/i);
     const expiredClient = new WebDriverClient("http://127.0.0.1:4444", fetch, Date.now() - 10);
-    await expect(expiredClient.request("GET", "/status")).rejects.toThrow(/overall timeout exceeded/i);
+    await expect(expiredClient.request("GET", "/status")).rejects.toThrow(
+      /overall timeout exceeded/i,
+    );
   });
 
   it("builds PTY/ConPTY probe commands that cannot match local echo alone", () => {
@@ -203,7 +257,9 @@ describe("e2e-driver-smoke", () => {
     expect(unix.join("")).not.toContain(marker);
     expect(unix[0].endsWith("\n")).toBe(true);
 
-    const winCmd = buildPtyProbeCommand(prefix, suffix, "win32", { COMSPEC: "C:\\Windows\\System32\\cmd.exe" });
+    const winCmd = buildPtyProbeCommand(prefix, suffix, "win32", {
+      COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+    });
     expect(winCmd.join("")).not.toContain(marker);
     expect(winCmd.every((line) => line.endsWith("\r") && !line.endsWith("\r\n"))).toBe(true);
 
@@ -216,9 +272,13 @@ describe("e2e-driver-smoke", () => {
     // Windows spells it `ComSpec`; a copied environment object is not
     // case-insensitive, and the probe fell back to PowerShell syntax for the
     // cmd.exe the app started (E2E run on 17e968915).
-    const viaComSpec = buildPtyProbeCommand("P_", "s", "win32", { ComSpec: "C:\\Windows\\system32\\cmd.exe" });
+    const viaComSpec = buildPtyProbeCommand("P_", "s", "win32", {
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+    });
     expect(viaComSpec).toEqual(ptyProbeForShell("P_", "s", "win32", "cmd.exe"));
-    expect(buildPtyProbeCommand("P_", "s", "win32", {})).toEqual(ptyProbeForShell("P_", "s", "win32", "powershell.exe"));
+    expect(buildPtyProbeCommand("P_", "s", "win32", {})).toEqual(
+      ptyProbeForShell("P_", "s", "win32", "powershell.exe"),
+    );
   });
 
   it("types for the shell the app reports it started", () => {
@@ -231,7 +291,10 @@ describe("e2e-driver-smoke", () => {
   });
 
   it("matches every CLI invocation in .github/workflows/e2e-desktop.yml", () => {
-    const workflow = readFileSync(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url), "utf8");
+    const workflow = readFileSync(
+      new URL("../.github/workflows/e2e-desktop.yml", import.meta.url),
+      "utf8",
+    );
     const calls = [...workflow.matchAll(/node scripts\/e2e-driver-smoke\.mjs([^\n]*)/g)];
     expect(calls.length).toBeGreaterThanOrEqual(3);
     for (const match of calls) {

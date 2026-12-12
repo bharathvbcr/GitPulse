@@ -1,14 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { summarize } from "./glass-atlas-repro.mjs";
 
-const row = (arm: string, seed: number, twinPixels: number, afterAtlasPixels = 0, afterRefreshPixels = twinPixels) => ({
-  arm, seed, dpr: 2, sig: "1/2", blankPixels: 0, twinPixels, twinRows: twinPixels ? 1 : 0, twinRepeatPixels: 0,
-  afterRefreshPixels, afterAtlasPixels, webgl: true,
+const row = (
+  arm: string,
+  seed: number,
+  twinPixels: number,
+  afterAtlasPixels = 0,
+  afterRefreshPixels = twinPixels,
+) => ({
+  arm,
+  seed,
+  dpr: 2,
+  sig: "1/2",
+  blankPixels: 0,
+  twinPixels,
+  twinRows: twinPixels ? 1 : 0,
+  twinRepeatPixels: 0,
+  afterRefreshPixels,
+  afterAtlasPixels,
+  webgl: true,
 });
 
 describe("glass atlas repro summary", () => {
   it("counts a run as corrupt only when it differs from the single-frame render", () => {
-    const [line] = summarize([row("glass-a0", 1, 0), row("glass-a0", 2, 900), row("glass-a0", 3, 40)]);
+    const [line] = summarize([
+      row("glass-a0", 1, 0),
+      row("glass-a0", 2, 900),
+      row("glass-a0", 3, 40),
+    ]);
     expect(line).toContain("corrupt=2/3");
     expect(line).toContain("px[min/med/max]=0/40/900");
   });

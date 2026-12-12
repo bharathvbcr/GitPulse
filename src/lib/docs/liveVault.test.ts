@@ -8,7 +8,9 @@ vi.mock("../diagnostics/diagnostics", () => ({ diagnostics: { warn } }));
 
 function deferred() {
   let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
   return { promise, resolve };
 }
 

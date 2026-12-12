@@ -51,10 +51,14 @@ describe("PulseHotspotMap rescan action", () => {
   it("offers Rescan on a failed coverage scan, only when the parent can rescan", () => {
     const props = { topFiles: [], coverageReport: null, coverageFailed: true };
     expect(render(PulseHotspotMap, { props }).body).not.toContain("Rescan");
-    expect(render(PulseHotspotMap, { props: { ...props, onRescanCoverage: () => {} } }).body).toContain("Rescan");
+    expect(
+      render(PulseHotspotMap, { props: { ...props, onRescanCoverage: () => {} } }).body,
+    ).toContain("Rescan");
     // A scan that has not failed has nothing to rescan.
     expect(
-      render(PulseHotspotMap, { props: { ...props, coverageFailed: false, onRescanCoverage: () => {} } }).body,
+      render(PulseHotspotMap, {
+        props: { ...props, coverageFailed: false, onRescanCoverage: () => {} },
+      }).body,
     ).not.toContain("Rescan");
   });
 

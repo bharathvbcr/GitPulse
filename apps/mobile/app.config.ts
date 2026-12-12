@@ -25,9 +25,11 @@ export interface WaylodeMobileConfig extends ExpoConfig {
 export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): WaylodeMobileConfig {
   const base = context.config ?? {};
   const updatesUrl =
-    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ?? "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
+    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ??
+    "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
   const codeSigningCert =
-    envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ?? WAYLODE_CODE_SIGNING_CERT_PATH;
+    envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ??
+    WAYLODE_CODE_SIGNING_CERT_PATH;
 
   const config: WaylodeMobileConfig = {
     ...base,
@@ -105,8 +107,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
       [
         "expo-camera",
         {
-          cameraPermission:
-            "Waylode uses the camera to scan desktop QR pairing codes.",
+          cameraPermission: "Waylode uses the camera to scan desktop QR pairing codes.",
         },
       ],
       [
@@ -136,7 +137,9 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
  */
 export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): void {
   if (config.newArchEnabled !== true) {
-    throw new Error("SECURITY VIOLATION: React Native New Architecture (newArchEnabled: true) is mandatory.");
+    throw new Error(
+      "SECURITY VIOLATION: React Native New Architecture (newArchEnabled: true) is mandatory.",
+    );
   }
 
   const updates = config.updates;
@@ -163,9 +166,9 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
     );
   }
 
-  const iosGroups = (
-    config.ios?.entitlements as Record<string, unknown> | undefined
-  )?.["com.apple.security.application-groups"];
+  const iosGroups = (config.ios?.entitlements as Record<string, unknown> | undefined)?.[
+    "com.apple.security.application-groups"
+  ];
   if (!Array.isArray(iosGroups) || !iosGroups.includes(WAYLODE_IOS_APP_GROUP)) {
     throw new Error(
       `SECURITY VIOLATION (Opus M2): iOS entitlements must include App Group ${WAYLODE_IOS_APP_GROUP}.`,
@@ -174,9 +177,7 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
 
   const androidPerms = config.android?.permissions ?? [];
   if (androidPerms.includes("android.permission.USE_FULL_SCREEN_INTENT")) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M5): Android USE_FULL_SCREEN_INTENT is forbidden.",
-    );
+    throw new Error("SECURITY VIOLATION (Opus M5): Android USE_FULL_SCREEN_INTENT is forbidden.");
   }
 }
 

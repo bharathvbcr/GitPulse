@@ -9,7 +9,10 @@
     focusThreadKey?: string | null;
     focusSeq?: number;
     onopenTask?: (taskId: string) => Promise<void>;
-    onkickoff?: (directive: MobileKickoffDirective, thread: AgentInboxThread) => Promise<void> | void;
+    onkickoff?: (
+      directive: MobileKickoffDirective,
+      thread: AgentInboxThread,
+    ) => Promise<void> | void;
   }
 
   let {

@@ -88,7 +88,12 @@ export function duePartsOf(dueAt: number | null | undefined): { day: DueDay; tim
  * preserve the chosen local hour/minute and round-trip through `duePartsOf`.
  */
 export function composeDue(day: DueDay, time: unknown): number | null {
-  if (!Number.isSafeInteger(day.year) || !Number.isSafeInteger(day.month) || !Number.isSafeInteger(day.day)) return null;
+  if (
+    !Number.isSafeInteger(day.year) ||
+    !Number.isSafeInteger(day.month) ||
+    !Number.isSafeInteger(day.day)
+  )
+    return null;
   let hour = QUICK_ADD_DUE_HOUR;
   let minute = 0;
   if (typeof time === "string") {
@@ -96,7 +101,10 @@ export function composeDue(day: DueDay, time: unknown): number | null {
     if (match) {
       const h = Number(match[1]);
       const m = Number(match[2]);
-      if (h <= 23 && m <= 59) { hour = h; minute = m; }
+      if (h <= 23 && m <= 59) {
+        hour = h;
+        minute = m;
+      }
     }
   }
   const date = new Date(day.year, day.month, day.day, hour, minute, 0, 0);
@@ -158,7 +166,10 @@ export function monthGrid(view: DueView, selected: DueDay | null, nowMs = Date.n
 
 /** Month and year, for the grid's heading. */
 export function monthLabel(view: DueView, locale?: string): string {
-  return new Date(view.year, view.month, 1).toLocaleDateString(locale, { month: "long", year: "numeric" });
+  return new Date(view.year, view.month, 1).toLocaleDateString(locale, {
+    month: "long",
+    year: "numeric",
+  });
 }
 
 /** The trigger's own text: the deadline written out, or why there is none. */
@@ -166,7 +177,13 @@ export function dueLabel(dueAt: number | null | undefined, locale?: string): str
   if (!validDue(dueAt)) return "No due date";
   const date = new Date(dueAt * 1000);
   if (!Number.isFinite(date.getTime())) return "No due date";
-  return date.toLocaleString(locale, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleString(locale, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 /**
@@ -234,6 +251,9 @@ export function readDuePhrase(
   // means Friday at five, not today at five.
   const parts = duePartsOf(current);
   if (!parts) return null;
-  const withDay = parseQuickAddDue(`${parts.day.year}-${pad(parts.day.month + 1)}-${pad(parts.day.day)} ${trimmed}`, nowMs);
+  const withDay = parseQuickAddDue(
+    `${parts.day.year}-${pad(parts.day.month + 1)}-${pad(parts.day.day)} ${trimmed}`,
+    nowMs,
+  );
   return withDay;
 }

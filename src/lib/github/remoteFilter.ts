@@ -42,7 +42,9 @@ export const PR_FACET_LABELS: Readonly<Record<PrFacet, string>> = {
  */
 export function prIsFailing(pr: Pick<PullRequestInfo, "ci_status">): boolean {
   const status = pr.ci_status.trim().toLowerCase();
-  return status === "failure" || status === "failing" || status === "error" || status === "timed_out";
+  return (
+    status === "failure" || status === "failing" || status === "error" || status === "timed_out"
+  );
 }
 
 /** True when `pr` belongs to `facet`. */
@@ -60,9 +62,7 @@ export function prInFacet(pr: PullRequestInfo, facet: PrFacet): boolean {
 }
 
 /** How many open pull requests each facet would show. */
-export function prFacetCounts(
-  pullRequests: readonly PullRequestInfo[],
-): Record<PrFacet, number> {
+export function prFacetCounts(pullRequests: readonly PullRequestInfo[]): Record<PrFacet, number> {
   const counts = { all: 0, awaitingReview: 0, failing: 0, drafts: 0 } as Record<PrFacet, number>;
   for (const facet of PR_FACETS) {
     counts[facet] = pullRequests.filter((pr) => prInFacet(pr, facet)).length;
@@ -99,7 +99,10 @@ export function filterIssues(issues: readonly IssueInfo[], query: string): Issue
   return issues.filter((issue) => issueSearchText(issue).includes(needle));
 }
 
-export function filterReleases(releases: readonly ReleaseInfo[], latestOnly: boolean): ReleaseInfo[] {
+export function filterReleases(
+  releases: readonly ReleaseInfo[],
+  latestOnly: boolean,
+): ReleaseInfo[] {
   return releases.filter((release) => !latestOnly || release.is_latest);
 }
 
@@ -110,10 +113,7 @@ export function filterReleases(releases: readonly ReleaseInfo[], latestOnly: boo
  * repository whose runs all carry a head branch would otherwise go blank the
  * moment HEAD is detached.
  */
-export function runsOnBranch(
-  runs: readonly WorkflowRunInfo[],
-  branch: string,
-): WorkflowRunInfo[] {
+export function runsOnBranch(runs: readonly WorkflowRunInfo[], branch: string): WorkflowRunInfo[] {
   if (branch.trim() === "") return [...runs];
   return runs.filter((run) => run.head_branch === branch);
 }

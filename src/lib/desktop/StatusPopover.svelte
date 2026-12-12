@@ -1,16 +1,59 @@
 <script lang="ts">
   import { slide } from "svelte/transition";
-  import { AlertCircle, Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
+  import {
+    AlertCircle,
+    Archive,
+    ArrowDown,
+    ArrowUp,
+    ArrowUpRight,
+    Bell,
+    Bot,
+    Check,
+    ChevronDown,
+    ChevronRight,
+    CircleAlert,
+    Command,
+    Copy,
+    FileDiff,
+    FolderOpen,
+    GitBranch,
+    Globe,
+    HeartPulse,
+    History,
+    Layers,
+    LayoutGrid,
+    Moon,
+    Power,
+    RefreshCw,
+    Settings2,
+    ShieldAlert,
+    Sun,
+    Terminal,
+  } from "@lucide/svelte";
   import Logo from "../components/Logo.svelte";
   import LauncherIcon from "../components/LauncherIcon.svelte";
   import type { TabKind } from "../terminal/tabs";
   import { formatAge } from "../storage/format";
   import type { MenuState } from "./menuState";
-  import { formatFetchAge, statusDetailRows, statusInsights, statusKeyAction, statusShortcuts } from "./menuState";
+  import {
+    formatFetchAge,
+    statusDetailRows,
+    statusInsights,
+    statusKeyAction,
+    statusShortcuts,
+  } from "./menuState";
   import { formatRemainingSecs } from "../awake/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  let { snapshot, error = null, pending = false, material = "opaque", onaction }: {
-    snapshot: MenuState | null; error?: string | null; pending?: boolean;
+  let {
+    snapshot,
+    error = null,
+    pending = false,
+    material = "opaque",
+    onaction,
+  }: {
+    snapshot: MenuState | null;
+    error?: string | null;
+    pending?: boolean;
     material?: "opaque" | "preview" | "native";
     onaction: (id: string) => void;
   } = $props();
@@ -20,7 +63,9 @@
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let clock = $state(Date.now());
   $effect(() => {
-    return createAdaptiveTimer(() => { clock = Date.now(); }, 30_000);
+    return createAdaptiveTimer(() => {
+      clock = Date.now();
+    }, 30_000);
   });
   const card = $derived(snapshot?.status);
   const hasRepo = $derived(!!snapshot?.activePath);
@@ -50,7 +95,14 @@
   }
   function launcherKindFor(provider: string): TabKind {
     const k = provider.trim().toLowerCase();
-    if (k === "claude" || k === "agy" || k === "codex" || k === "manvi" || k === "grok" || k === "shell") {
+    if (
+      k === "claude" ||
+      k === "agy" ||
+      k === "codex" ||
+      k === "manvi" ||
+      k === "grok" ||
+      k === "shell"
+    ) {
       return k;
     }
     return "shell";
@@ -73,18 +125,31 @@
   const metrics = $derived([
     { label: "Changed", value: card?.changed, icon: FileDiff, action: "section:work:overview" },
     { label: "Staged", value: card?.staged, icon: Layers, action: "section:work:overview" },
-    { label: "Conflicts", value: card?.conflicts, icon: CircleAlert, action: "section:work:overview" },
+    {
+      label: "Conflicts",
+      value: card?.conflicts,
+      icon: CircleAlert,
+      action: "section:work:overview",
+    },
   ]);
   const shortcutIcon = $derived<Record<string, typeof History>>({
-    "section:history:graph": History, "section:insights:pulse": HeartPulse, fleet: LayoutGrid, agents: Bot,
-    "terminal-dock": Terminal, "copy-branch": Copy, "reveal-repo": FolderOpen, "open-remote": Globe,
+    "section:history:graph": History,
+    "section:insights:pulse": HeartPulse,
+    fleet: LayoutGrid,
+    agents: Bot,
+    "terminal-dock": Terminal,
+    "copy-branch": Copy,
+    "reveal-repo": FolderOpen,
+    "open-remote": Globe,
     "toggle-theme": dark ? Sun : Moon,
   });
   function act(id: string) {
     if (id.startsWith("copy-")) {
       copied = id;
       clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => { copied = null; }, 1400);
+      copiedTimer = setTimeout(() => {
+        copied = null;
+      }, 1400);
     }
     onaction(id);
   }

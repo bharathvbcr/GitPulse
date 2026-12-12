@@ -182,9 +182,14 @@ describe("RepoMapPanel template honesty", () => {
   });
 
   it("keeps the indexed-note count when only the links read fails", () => {
-    const reload = source.slice(source.indexOf("async function reloadDocs"), source.indexOf("async function runDocsSearch"));
+    const reload = source.slice(
+      source.indexOf("async function reloadDocs"),
+      source.indexOf("async function runDocsSearch"),
+    );
     expect(reload.indexOf("docsStatus = status;")).toBeGreaterThan(-1);
-    expect(reload.indexOf("docsStatus = status;")).toBeLessThan(reload.indexOf("await docsBrokenLinks"));
+    expect(reload.indexOf("docsStatus = status;")).toBeLessThan(
+      reload.indexOf("await docsBrokenLinks"),
+    );
     // ...but a refresh that itself failed clears the previous run's count.
     expect(reload).toContain("statusCommitted = true;");
     expect(reload).toContain("if (!statusCommitted) docsStatus = null;");
@@ -220,12 +225,19 @@ describe("RepoMapPanel build gating", () => {
     expect(empty).toContain('title="No code map yet"');
     expect(empty).toContain('title: buildBlockedReason ?? "Build the map index"');
     expect(empty).toContain('busy: building && buildKind === "build"');
-    expect(empty).toContain("disabled: building || !$repoStore.currentPath || buildBlockedReason != null");
+    expect(empty).toContain(
+      "disabled: building || !$repoStore.currentPath || buildBlockedReason != null",
+    );
     expect(template).not.toContain("No repository map");
   });
 
   it("calls the map the code map in the copy it writes", () => {
-    for (const retired of ["repo map unavailable", "devmap ${kind} failed", "Copy DevMap logs", "Could not copy"]) {
+    for (const retired of [
+      "repo map unavailable",
+      "devmap ${kind} failed",
+      "Copy DevMap logs",
+      "Could not copy",
+    ]) {
       expect(source).not.toContain(retired);
     }
   });
@@ -246,9 +258,14 @@ describe("RepoMapPanel build feedback", () => {
 
   it("fades only success notes and clears the timer on teardown", () => {
     expect(source).toContain("SUCCESS_NOTE_MS");
-    expect(source).toContain('if (kind === "ok") noteTimer = window.setTimeout(clearNote, SUCCESS_NOTE_MS);');
+    expect(source).toContain(
+      'if (kind === "ok") noteTimer = window.setTimeout(clearNote, SUCCESS_NOTE_MS);',
+    );
     expect(source).toContain('if (actionNoteKind === "ok") clearNote();');
-    const destroy = source.slice(source.indexOf("onDestroy(() => {"), source.indexOf("onDestroy(detailScope.dispose)"));
+    const destroy = source.slice(
+      source.indexOf("onDestroy(() => {"),
+      source.indexOf("onDestroy(detailScope.dispose)"),
+    );
     expect(destroy).toContain("window.clearTimeout(noteTimer)");
     // The only scheduled fade is the success one.
     expect(source.match(/window\.setTimeout\(/g)).toHaveLength(1);
@@ -283,13 +300,18 @@ describe("RepoMapPanel docs search", () => {
   });
 
   it("keeps the earlier hits when a search fails and shows the failure", () => {
-    const run = source.slice(source.indexOf("async function runDocsSearch"), source.indexOf("function rememberDocsSearch"));
+    const run = source.slice(
+      source.indexOf("async function runDocsSearch"),
+      source.indexOf("function rememberDocsSearch"),
+    );
     const failed = run.slice(run.indexOf("} catch (err) {"), run.indexOf("} finally {"));
     expect(failed).toContain('docsError = reportMapFailure("search"');
     expect(failed).not.toContain("docsHits = []");
     expect(failed).not.toContain("searchedQuery = ");
     expect(template).toContain('data-testid="docs-search-error"');
-    expect(template).toMatch(/\{#if docsError\}\s*<p[^>]*role="alert"[^>]*data-testid="docs-search-error"/);
+    expect(template).toMatch(
+      /\{#if docsError\}\s*<p[^>]*role="alert"[^>]*data-testid="docs-search-error"/,
+    );
   });
 
   it("restores the query, the hits and what they answer when the panel remounts", () => {
@@ -298,7 +320,10 @@ describe("RepoMapPanel docs search", () => {
   });
 
   it("keeps earlier results (dimmed) while the query is edited", () => {
-    const effect = source.slice(source.indexOf("const query = docsQuery.trim();"), source.indexOf("function reloadView"));
+    const effect = source.slice(
+      source.indexOf("const query = docsQuery.trim();"),
+      source.indexOf("function reloadView"),
+    );
     expect(effect).toContain('if (query === "")');
     expect(effect).toContain("docsError = null;");
     // The unconditional wipe is gone: docsHits is only cleared inside the empty-query branch.
@@ -307,7 +332,9 @@ describe("RepoMapPanel docs search", () => {
   });
 
   it("disables Search for an empty query", () => {
-    expect(template).toContain("disabled={docsSearching || !$repoStore.currentPath || !docsQuery.trim()}");
+    expect(template).toContain(
+      "disabled={docsSearching || !$repoStore.currentPath || !docsQuery.trim()}",
+    );
   });
 });
 
@@ -332,7 +359,10 @@ describe("RepoMapPanel map view tablist", () => {
 
   it("scrolls the seven views as tabs instead of a wrapping 11px text row", () => {
     const labels = ["Navigator", "Files", "Symbols", "Subsystems", "Doc graph", "Docs", "Links"];
-    const views = source.slice(source.indexOf("const MAP_VIEWS"), source.indexOf("const CODE_GRAPH_VIEWS"));
+    const views = source.slice(
+      source.indexOf("const MAP_VIEWS"),
+      source.indexOf("const CODE_GRAPH_VIEWS"),
+    );
     const positions = labels.map((label) => views.indexOf(`label: "${label}"`));
     expect(positions.every((at) => at >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
@@ -340,9 +370,10 @@ describe("RepoMapPanel map view tablist", () => {
     const marker = template.indexOf('aria-label="Map views"');
     const open = template.lastIndexOf("<div", marker);
     const tablistTag = template.slice(open, template.indexOf(">", marker) + 1);
-    const classSource = tablistTag.match(/class=\{(\[[\s\S]*?\])\}/)?.[1]
-      ?? tablistTag.match(/class="([^"]*)"/)?.[1]
-      ?? "";
+    const classSource =
+      tablistTag.match(/class=\{(\[[\s\S]*?\])\}/)?.[1] ??
+      tablistTag.match(/class="([^"]*)"/)?.[1] ??
+      "";
     const tokens = classSource.split(/[\s'"]+/).filter(Boolean);
     // The old row was `flex flex-wrap ... text-[11px]`. `flex-nowrap` is a
     // different token and must not be mistaken for the wrapping class.
@@ -568,7 +599,10 @@ describe("RepoMapPanel view switching", () => {
 
 describe("RepoMapPanel navigator tree", () => {
   const template = source.slice(source.lastIndexOf("</script>"));
-  const nav = template.slice(template.indexOf('aria-label="Subsystems"'), template.indexOf("<!-- Detail -->"));
+  const nav = template.slice(
+    template.indexOf('aria-label="Subsystems"'),
+    template.indexOf("<!-- Detail -->"),
+  );
 
   it("renders the area tree, not the flat subsystem list keyed by area string", () => {
     expect(source).toContain("buildAreaTree(map.subsystems)");
@@ -612,7 +646,9 @@ describe("RepoMapPanel navigator tree", () => {
 
   it("keeps the cap line as a visible chip that names what was dropped", () => {
     expect(nav).toContain('data-testid="map-subsystems-cap"');
-    expect(nav).toContain("Showing {doc.liveness_meta.subsystems.shown} of {doc.liveness_meta.subsystems.total}");
+    expect(nav).toContain(
+      "Showing {doc.liveness_meta.subsystems.shown} of {doc.liveness_meta.subsystems.total}",
+    );
     expect(nav).toContain("dropped (no area)");
   });
 
@@ -625,14 +661,20 @@ describe("RepoMapPanel navigator tree", () => {
   });
 
   it("selecting a neighbor opens whatever hides it", () => {
-    const select = source.slice(source.indexOf("function selectKey"), source.indexOf("function toggleRow"));
+    const select = source.slice(
+      source.indexOf("function selectKey"),
+      source.indexOf("function toggleRow"),
+    );
     expect(select).toContain("ancestorKeys(areaRows, key)");
     expect(select).toContain('treeFilter = "";');
     expect(select).toContain("selectedKey = key;");
   });
 
   it("Show on map switches to the subsystems view and hands the canvas the node id", () => {
-    const show = source.slice(source.indexOf("function showOnMap"), source.indexOf("function openFile"));
+    const show = source.slice(
+      source.indexOf("function showOnMap"),
+      source.indexOf("function openFile"),
+    );
     expect(show).toContain("focusNodeId = subsystemNodeId(sub.area);");
     expect(show).toContain('setView("subsystems");');
     expect(template).toContain("onclick={() => showOnMap(selected)}");
@@ -646,7 +688,10 @@ describe("RepoMapPanel navigator tree", () => {
     expect(template).not.toMatch(/\b(?:text|bg|border)-(?:amber|rose|emerald|red|green|yellow)-\d/);
     expect(template).not.toMatch(/dark:/);
     // The view tablist is another owner's block (header segmented tabs).
-    const outsideTablist = template.replace(/<!-- View switcher[\s\S]*?(?=\n  \{#if actionNote\})/, "");
+    const outsideTablist = template.replace(
+      /<!-- View switcher[\s\S]*?(?=\n  \{#if actionNote\})/,
+      "",
+    );
     expect(outsideTablist.length).toBeLessThan(template.length);
     expect(outsideTablist).not.toMatch(/(?:^|\s)border-[btlr](?:\s|")/);
   });
@@ -658,7 +703,9 @@ describe("RepoMapPanel navigator tree", () => {
     expect(template).not.toContain("Loading…");
     expect(template).not.toContain(">Retry<");
     expect(template).toContain(">Try again<");
-    expect(template).not.toMatch(/title="(?:schema_outdated|coverage_gaps|generation_id|devmap status is_fresh)"/);
+    expect(template).not.toMatch(
+      /title="(?:schema_outdated|coverage_gaps|generation_id|devmap status is_fresh)"/,
+    );
     expect(template).not.toContain("devmap CLI missing");
   });
 });
@@ -703,10 +750,16 @@ describe("RepoMapPanel long lists preview five rows", () => {
       expect(template, key).toContain(`previewSlice(`);
       expect(template, key).toContain(`bind:expanded={expandedLists.${key}}`);
     }
-    expect(template).toContain("previewSlice(selected.neighbors, expandedLists.neighbors, LIST_PREVIEW_ROWS)");
+    expect(template).toContain(
+      "previewSlice(selected.neighbors, expandedLists.neighbors, LIST_PREVIEW_ROWS)",
+    );
     expect(template).toContain("previewSlice(docsHits, expandedLists.hits, LIST_PREVIEW_ROWS)");
-    expect(template).toContain("previewSlice(brokenDisplay.shown, expandedLists.broken, LIST_PREVIEW_ROWS)");
-    expect(template).toContain("previewSlice(linkResult.links, expandedLists.links, LIST_PREVIEW_ROWS)");
+    expect(template).toContain(
+      "previewSlice(brokenDisplay.shown, expandedLists.broken, LIST_PREVIEW_ROWS)",
+    );
+    expect(template).toContain(
+      "previewSlice(linkResult.links, expandedLists.links, LIST_PREVIEW_ROWS)",
+    );
   });
 
   it("hands each toggle the rows the list holds, never the index's total", () => {
@@ -717,7 +770,9 @@ describe("RepoMapPanel long lists preview five rows", () => {
     expect(template).toContain("total={brokenDisplay.shown.length}");
     expect(template).toContain("total={linkResult.links.length}");
     // The caps stay as their own visible text beside the collapsed list.
-    expect(template).toContain("Sample of {tests.paths.length}; {tests.total} total for this area.");
+    expect(template).toContain(
+      "Sample of {tests.paths.length}; {tests.total} total for this area.",
+    );
     expect(template).toContain("brokenDisplay.honesty");
   });
 
@@ -744,11 +799,16 @@ describe("RepoMapPanel long lists preview five rows", () => {
     expect(source).not.toMatch(/void selectedKey;/);
     const repoEffect = source.slice(source.indexOf("cancelRequests();\n      load = null;"));
     expect(repoEffect.slice(0, 400)).toContain("expandedLists = collapsedLists();");
-    expect(source).toMatch(/void searchedQuery;\s*untrack\(\(\) => \{\s*expandedLists\.hits = false;/);
+    expect(source).toMatch(
+      /void searchedQuery;\s*untrack\(\(\) => \{\s*expandedLists\.hits = false;/,
+    );
   });
 
   it("starts every list collapsed", () => {
-    const collapsed = source.slice(source.indexOf("const collapsedLists"), source.indexOf("let expandedLists"));
+    const collapsed = source.slice(
+      source.indexOf("const collapsedLists"),
+      source.indexOf("let expandedLists"),
+    );
     expect(collapsed.match(/: false/g)).toHaveLength(11);
     expect(collapsed).not.toContain("true");
   });
@@ -778,11 +838,15 @@ describe("RepoMapPanel states say plainly what happened", () => {
     expect(source).toContain("map.liveness_meta?.unavailable");
     expect(template).toContain('data-testid="map-unavailable"');
     // In words, never the producer's snake_case key (design-lint cannot see a dynamic string).
-    expect(template).toContain("Couldn't check {unavailableAnalyses.map(([name]) => unavailableAnalysisLabel(name)).join(\", \")}.");
+    expect(template).toContain(
+      'Couldn\'t check {unavailableAnalyses.map(([name]) => unavailableAnalysisLabel(name)).join(", ")}.',
+    );
     expect(template).toContain("{unavailableAnalysisLabel(name)}: {boundStrip(reason)}");
     expect(template).not.toMatch(/\{name\}:/);
     // The unreachable list already says it is hidden; the notice does not repeat it.
-    expect(source).toContain('name === "unreachable_files" && map.liveness_unreachable_unreliable === true');
+    expect(source).toContain(
+      'name === "unreachable_files" && map.liveness_unreachable_unreliable === true',
+    );
   });
 
   it("shows a fresh index's degraded reason too, so a current index never reads as clean", () => {
@@ -797,7 +861,10 @@ describe("RepoMapPanel states say plainly what happened", () => {
     // per-list cap meta, so their headings carry no number: the toggle already
     // names the rows it reveals.
     for (const id of ["map-entry-points", "map-critical", "map-neighbors"]) {
-      const heading = template.slice(template.indexOf(`id="${id}"`), template.indexOf("</h3>", template.indexOf(`id="${id}"`)));
+      const heading = template.slice(
+        template.indexOf(`id="${id}"`),
+        template.indexOf("</h3>", template.indexOf(`id="${id}"`)),
+      );
       expect(heading, id).not.toContain("{");
     }
     expect(template).not.toContain("{deadLists.unreachable.length}");
@@ -831,7 +898,9 @@ describe("RepoMapPanel states say plainly what happened", () => {
     expect(source).toContain('stat("Important files", meta.important_files)');
     expect(source).toContain('{ label: "Languages"');
     // The overview comes before the selected subsystem's own header.
-    expect(template.indexOf('data-testid="map-overview"')).toBeLessThan(template.indexOf("{#if selected}"));
+    expect(template.indexOf('data-testid="map-overview"')).toBeLessThan(
+      template.indexOf("{#if selected}"),
+    );
     // Repository-wide candidates are labelled as such, apart from the subsystem.
     expect(template).toContain("Across the repository");
   });
@@ -853,7 +922,8 @@ describe("RepoMapPanel layout follows the pane", () => {
     for (const tag of template.matchAll(/<[A-Za-z][^<>]*>/g)) {
       if (/data-width-cap="[^"]+"/.test(tag[0])) continue;
       for (const token of tag[0].matchAll(/(?<![\w-])(?:[\w@-]+:)*(max-w-[^\s"'{}`]+)/g)) {
-        if (!/^max-w-(?:full|none|min|max|fit|0|\[\d*\.?\d+%\])$/.test(token[1])) caps.push(token[1]);
+        if (!/^max-w-(?:full|none|min|max|fit|0|\[\d*\.?\d+%\])$/.test(token[1]))
+          caps.push(token[1]);
       }
     }
     expect(caps).toEqual([]);

@@ -24,7 +24,11 @@ import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
 import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
-import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
+import {
+  TRANSPARENCY_ATTRIBUTE,
+  applyTransparency,
+  setUserTransparencyReduced,
+} from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
@@ -86,7 +90,9 @@ describe("planAppearance: float blur", () => {
 
   it("writes the radius for anything between, and nothing at the shipped 34", () => {
     expect(planAppearance(prefs({ floatBlur: 20 }), mac).vars["--gp-float-blur"]).toBe("20px");
-    expect(planAppearance(prefs({ floatBlur: FLOAT_BLUR_MAX }), mac).vars["--gp-float-blur"]).toBe("40px");
+    expect(planAppearance(prefs({ floatBlur: FLOAT_BLUR_MAX }), mac).vars["--gp-float-blur"]).toBe(
+      "40px",
+    );
     expect(planAppearance(prefs({ floatBlur: 34 }), mac).vars["--gp-float-blur"]).toBeUndefined();
   });
 
@@ -110,32 +116,53 @@ describe("planAppearance: material intensity", () => {
   });
 
   it("passes a higher intensity through unchanged", () => {
-    expect(planAppearance(prefs({ materialIntensity: both(0.6) }), mac).vars["--gp-material"]).toBe("0.6");
-    expect(planAppearance(prefs({ materialIntensity: both(5) }), mac).vars["--gp-material"]).toBe("1");
+    expect(planAppearance(prefs({ materialIntensity: both(0.6) }), mac).vars["--gp-material"]).toBe(
+      "0.6",
+    );
+    expect(planAppearance(prefs({ materialIntensity: both(5) }), mac).vars["--gp-material"]).toBe(
+      "1",
+    );
   });
 });
 
 describe("material intensity is stored per appearance", () => {
   it("lets light sit at its floor while dark keeps its own value", () => {
     const stored = prefs({ materialIntensity: { light: 0, dark: 0.6 } });
-    expect(Number(planAppearance(stored, macLight).vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    expect(Number(planAppearance(stored, macLight).vars["--gp-material"])).toBeCloseTo(
+      MATERIAL_FLOOR.light,
+      5,
+    );
     expect(planAppearance(stored, mac).vars["--gp-material"]).toBe("0.6");
   });
 
   it("seeds both appearances from the single number older builds stored", () => {
-    expect(sanitizeAppearance({ materialIntensity: 0.7 }).materialIntensity).toEqual({ light: 0.7, dark: 0.7 });
+    expect(sanitizeAppearance({ materialIntensity: 0.7 }).materialIntensity).toEqual({
+      light: 0.7,
+      dark: 0.7,
+    });
   });
 
   it("clamps each half of a stored pair on its own and ignores junk", () => {
-    expect(sanitizeAppearance({ materialIntensity: { light: 9, dark: "x" } }).materialIntensity).toEqual({ light: 1, dark: 0 });
-    expect(sanitizeAppearance({ materialIntensity: null }).materialIntensity).toEqual({ light: 0, dark: 0 });
+    expect(
+      sanitizeAppearance({ materialIntensity: { light: 9, dark: "x" } }).materialIntensity,
+    ).toEqual({ light: 1, dark: 0 });
+    expect(sanitizeAppearance({ materialIntensity: null }).materialIntensity).toEqual({
+      light: 0,
+      dark: 0,
+    });
   });
 });
 
 describe("planAppearance: capability gating", () => {
   it("writes no glass token where the host has no native material", () => {
     const plan = planAppearance(
-      prefs({ materialIntensity: both(0.8), floatBlur: 0, fieldLevel: "off", fieldHue: 90, reduceTransparency: true }),
+      prefs({
+        materialIntensity: both(0.8),
+        floatBlur: 0,
+        fieldLevel: "off",
+        fieldHue: 90,
+        reduceTransparency: true,
+      }),
       elsewhere,
     );
     expect(plan.vars).toEqual({});
@@ -144,7 +171,10 @@ describe("planAppearance: capability gating", () => {
   });
 
   it("still applies density, corner style and fonts everywhere", () => {
-    const plan = planAppearance(prefs({ density: "compact", radiusScale: 0.5, fontUi: "Inter" }), elsewhere);
+    const plan = planAppearance(
+      prefs({ density: "compact", radiusScale: 0.5, fontUi: "Inter" }),
+      elsewhere,
+    );
     expect(plan.attributes["data-density"]).toBe("compact");
     expect(plan.vars["--gp-radius-scale"]).toBe("0.5");
     expect(plan.attributes["data-radius-scale"]).toBe("0.5");
@@ -154,11 +184,15 @@ describe("planAppearance: capability gating", () => {
 
 describe("planAppearance: background field", () => {
   it("never exceeds the shipped gain, and scales it by level", () => {
-    expect(planAppearance(prefs({ fieldLevel: "vivid" }), mac).vars["--mac-hue-gain"]).toBeUndefined();
+    expect(
+      planAppearance(prefs({ fieldLevel: "vivid" }), mac).vars["--mac-hue-gain"],
+    ).toBeUndefined();
     expect(planAppearance(prefs({ fieldLevel: "subtle" }), mac).vars["--mac-hue-gain"]).toBe("0.5");
     expect(planAppearance(prefs({ fieldLevel: "off" }), mac).vars["--mac-hue-gain"]).toBe("0");
     // Light ships at 0.5; vivid is that, subtle half of it.
-    expect(planAppearance(prefs({ fieldLevel: "subtle" }), macLight).vars["--mac-hue-gain"]).toBe("0.25");
+    expect(planAppearance(prefs({ fieldLevel: "subtle" }), macLight).vars["--mac-hue-gain"]).toBe(
+      "0.25",
+    );
   });
 
   it("rotates all four hues together and keeps them in gamut", () => {
@@ -195,7 +229,10 @@ describe("planAppearance: background field", () => {
 
 describe("planAppearance: type and shape", () => {
   it("drops a font name that is not a family name", () => {
-    const plan = planAppearance(prefs({ fontUi: "x; background:url(//e)", fontMono: "JetBrains Mono" }), mac);
+    const plan = planAppearance(
+      prefs({ fontUi: "x; background:url(//e)", fontMono: "JetBrains Mono" }),
+      mac,
+    );
     expect(plan.vars["--gp-font-ui"]).toBeUndefined();
     expect(plan.vars["--gp-font-mono"]).toBe(
       '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
@@ -203,8 +240,12 @@ describe("planAppearance: type and shape", () => {
   });
 
   it("scales the radius ladder only off the shipped 1", () => {
-    expect(planAppearance(prefs({ radiusScale: 1.25 }), mac).vars["--gp-radius-scale"]).toBe("1.25");
-    expect(planAppearance(prefs({ radiusScale: 1 }), mac).vars["--gp-radius-scale"]).toBeUndefined();
+    expect(planAppearance(prefs({ radiusScale: 1.25 }), mac).vars["--gp-radius-scale"]).toBe(
+      "1.25",
+    );
+    expect(
+      planAppearance(prefs({ radiusScale: 1 }), mac).vars["--gp-radius-scale"],
+    ).toBeUndefined();
     expect(planAppearance(prefs({ radiusScale: 9 }), mac).vars["--gp-radius-scale"]).toBe("1.25");
   });
 });
@@ -221,7 +262,11 @@ describe("accent through the contrast guard", () => {
     expect(outcome.status).toBe("adjusted");
     if (outcome.status !== "adjusted") return;
     const resolved = parseHex(outcome.resolved)!;
-    for (const surface of [SHIPPED_LADDER.dark.bg, SHIPPED_LADDER.dark.surface, SHIPPED_LADDER.dark.surfaceHover]) {
+    for (const surface of [
+      SHIPPED_LADDER.dark.bg,
+      SHIPPED_LADDER.dark.surface,
+      SHIPPED_LADDER.dark.surfaceHover,
+    ]) {
       expect(contrastRatio(resolved, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
     }
     const plan = planAppearance(prefs({ customAccent: "#1d2a52" }), mac);
@@ -282,7 +327,11 @@ describe("imported theme", () => {
   });
 
   it("is refused, with the reason, when the guard cannot honour it", () => {
-    const mid = exportTheme({ name: "Mid", appearance: "dark", colors: { base: "#808080", accent: "#808080" } });
+    const mid = exportTheme({
+      name: "Mid",
+      appearance: "dark",
+      colors: { base: "#808080", accent: "#808080" },
+    });
     if (!mid.ok) throw new Error("fixture theme invalid");
     const plan = planAppearance(prefs({ customTheme: mid.theme }), mac);
     expect(plan.vars["--c-bg"]).toBeUndefined();
@@ -295,7 +344,13 @@ describe("imported theme", () => {
 describe("writeAppearance", () => {
   it("sets what the plan sets and clears what it no longer sets", () => {
     const root = new FakeRoot();
-    writeAppearance(planAppearance(prefs({ floatBlur: 0, materialIntensity: both(0.5), density: "compact" }), mac), root);
+    writeAppearance(
+      planAppearance(
+        prefs({ floatBlur: 0, materialIntensity: both(0.5), density: "compact" }),
+        mac,
+      ),
+      root,
+    );
     expect(root.attributes.get("data-float-blur")).toBe("off");
     expect(root.values.get("--gp-material")).toBe("0.5");
     expect(root.attributes.get("data-density")).toBe("compact");
@@ -352,9 +407,15 @@ describe("reduced transparency still wins", () => {
 
   it("keeps the opaque overrides in the stylesheet and the inputs out of them", () => {
     // The outputs are computed from inputs in the normal blocks...
-    expect(css).toContain("--mac-fill-surface: rgb(var(--c-surface) / calc(0.5 + 0.5 * var(--gp-material, 0)))");
+    expect(css).toContain(
+      "--mac-fill-surface: rgb(var(--c-surface) / calc(0.5 + 0.5 * var(--gp-material, 0)))",
+    );
     // ...and the reduced blocks redeclare them as opaque colours, which an input cannot override.
-    const reduced = css.slice(css.indexOf('html.macos[data-transparency="reduced"],\nhtml.macos.light[data-transparency="reduced"] {'));
+    const reduced = css.slice(
+      css.indexOf(
+        'html.macos[data-transparency="reduced"],\nhtml.macos.light[data-transparency="reduced"] {',
+      ),
+    );
     expect(reduced).toMatch(/--mac-fill-surface: rgb\(var\(--c-surface\)\);/);
     expect(reduced).not.toMatch(/--gp-material/);
     // Float blur 0 only ever adds a `none`.
@@ -371,7 +432,12 @@ describe("sanitizeAppearance", () => {
     const read = sanitizeAppearance({
       accent: "nope",
       customAccent: "javascript:1",
-      customTheme: { schema: "gitpulse-theme/1", name: "x", appearance: "dark", colors: { base: "url(x)", accent: "#fff" } },
+      customTheme: {
+        schema: "gitpulse-theme/1",
+        name: "x",
+        appearance: "dark",
+        colors: { base: "url(x)", accent: "#fff" },
+      },
       fontUi: "a;b",
       fontMono: 5,
       density: "huge",
@@ -397,7 +463,11 @@ describe("sanitizeAppearance", () => {
   });
 
   it("re-validates a stored theme", () => {
-    const ok = exportTheme({ name: "Ok", appearance: "light", colors: { base: "#f3f4fa", accent: "#3040af" } });
+    const ok = exportTheme({
+      name: "Ok",
+      appearance: "light",
+      colors: { base: "#f3f4fa", accent: "#3040af" },
+    });
     if (!ok.ok) throw new Error("fixture invalid");
     expect(sanitizeAppearance({ customTheme: ok.theme }).customTheme?.name).toBe("Ok");
   });
@@ -461,7 +531,9 @@ describe("the wallpaper", () => {
     expect(backdropDim(0)).toBe(Number((1 - WALLPAPER_INTENSITY_RANGE.min).toFixed(3)));
     expect(backdropDim(Number.NaN)).toBe(0);
     expect(sanitizeAppearance({ wallpaperIntensity: 7 }).wallpaperIntensity).toBe(1);
-    expect(sanitizeAppearance({ wallpaperIntensity: -1 }).wallpaperIntensity).toBe(WALLPAPER_INTENSITY_RANGE.min);
+    expect(sanitizeAppearance({ wallpaperIntensity: -1 }).wallpaperIntensity).toBe(
+      WALLPAPER_INTENSITY_RANGE.min,
+    );
     expect(sanitizeAppearance({ wallpaperIntensity: "loud" }).wallpaperIntensity).toBe(1);
     expect(sanitizeAppearance({}).wallpaperMotion).toBe(false);
     expect(sanitizeAppearance({ wallpaperMotion: "yes" }).wallpaperMotion).toBe(false);
@@ -480,7 +552,10 @@ describe("the wallpaper", () => {
   });
 
   it("draws the reader's image only once it is ready, and says so when it is gone", () => {
-    const loading = planAppearance(prefs({ backdrop: "custom" }), { ...mac, customBackdrop: { status: "loading" } });
+    const loading = planAppearance(prefs({ backdrop: "custom" }), {
+      ...mac,
+      customBackdrop: { status: "loading" },
+    });
     expect(loading.vars["--gp-backdrop"]).toBeUndefined();
     expect(loading.notes).toEqual([]);
     const ready = planAppearance(prefs({ backdrop: "custom" }), {
@@ -490,13 +565,16 @@ describe("the wallpaper", () => {
     expect(ready.vars["--gp-backdrop"]).toBe('url("blob:http://localhost/abc-123")');
     expect(ready.attributes["data-backdrop"]).toBe("custom");
     for (const status of ["none", "unavailable"] as const) {
-      const gone = planAppearance(prefs({ backdrop: "custom" }), { ...mac, customBackdrop: { status } });
+      const gone = planAppearance(prefs({ backdrop: "custom" }), {
+        ...mac,
+        customBackdrop: { status },
+      });
       expect(gone.vars["--gp-backdrop"]).toBeUndefined();
       expect(gone.notes.map((note) => note.id)).toContain("backdrop-missing");
     }
   });
 
-  it("never writes a URL that could break out of url(\"…\")", () => {
+  it('never writes a URL that could break out of url("…")', () => {
     const plan = planAppearance(prefs({ backdrop: "custom" }), {
       ...mac,
       customBackdrop: { status: "ready", url: 'blob:x") ; background: red' },
@@ -506,14 +584,18 @@ describe("the wallpaper", () => {
 
   it("tells the reader when reduced transparency or an opaque material hides it", () => {
     expect(
-      planAppearance(prefs({ backdrop: "neural", reduceTransparency: true }), mac).notes.map((note) => note.id),
+      planAppearance(prefs({ backdrop: "neural", reduceTransparency: true }), mac).notes.map(
+        (note) => note.id,
+      ),
     ).toContain("backdrop-hidden");
     expect(
-      planAppearance(prefs({ backdrop: "neural", materialIntensity: both(1) }), mac).notes.map((note) => note.id),
+      planAppearance(prefs({ backdrop: "neural", materialIntensity: both(1) }), mac).notes.map(
+        (note) => note.id,
+      ),
     ).toContain("backdrop-hidden");
-    expect(planAppearance(prefs({ backdrop: "neural" }), mac).notes.map((note) => note.id)).not.toContain(
-      "backdrop-hidden",
-    );
+    expect(
+      planAppearance(prefs({ backdrop: "neural" }), mac).notes.map((note) => note.id),
+    ).not.toContain("backdrop-hidden");
   });
 
   it("reads a stored choice it does not know as none, and keeps saved themes validated", () => {
@@ -530,32 +612,56 @@ describe("the wallpaper", () => {
     expect(draw).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-shell[^{]*\{[^}]*--gp-backdrop/);
     // The solid-surface preferences remove it with the same selector, later in the cascade.
-    const media = css.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {");
+    const media = css.indexOf(
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {",
+    );
     const hide = css.indexOf(`  ${selector}\n    background-image: none;`, media);
     expect(media).toBeGreaterThan(draw);
     expect(hide).toBeGreaterThan(media);
     // And the in-app choice, keyed on the attribute (more specific, so it wins anywhere).
-    expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop] body {\n  background-image: none;');
+    expect(css).toContain(
+      'html.macos[data-transparency="reduced"][data-backdrop] body {\n  background-image: none;',
+    );
   });
 
   it("removes the faded and the moving forms under the same preferences", () => {
     // The fade's selector is more specific than the plain hide, so it needs its own.
-    const media = css.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {");
-    expect(css.indexOf("  html.macos[data-backdrop][data-backdrop-dim] body {\n    background-image: none;", media)).toBeGreaterThan(media);
-    expect(css.indexOf("  html.macos .gp-wallpaper-motion {\n    display: none;", media)).toBeGreaterThan(media);
-    expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;');
-    expect(css).toContain('html.macos[data-transparency="reduced"] .gp-wallpaper-motion {\n  display: none;');
+    const media = css.indexOf(
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {",
+    );
+    expect(
+      css.indexOf(
+        "  html.macos[data-backdrop][data-backdrop-dim] body {\n    background-image: none;",
+        media,
+      ),
+    ).toBeGreaterThan(media);
+    expect(
+      css.indexOf("  html.macos .gp-wallpaper-motion {\n    display: none;", media),
+    ).toBeGreaterThan(media);
+    expect(css).toContain(
+      'html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;',
+    );
+    expect(css).toContain(
+      'html.macos[data-transparency="reduced"] .gp-wallpaper-motion {\n  display: none;',
+    );
     // The moving layer sits under body, below every in-flow box, and moves only transform and opacity.
     const layer = /\.gp-wallpaper-motion \{([^}]*)\}/.exec(css)?.[1] ?? "";
     expect(layer).toMatch(/position: fixed;/);
     expect(layer).toMatch(/z-index: -1;/);
     for (const [, name, body] of css.matchAll(/@keyframes (gp-wp-[a-z]+) \{([\s\S]*?)\n\}/g)) {
       const properties = [...body.matchAll(/^\s*([a-z-]+):/gm)].map((match) => match[1]);
-      expect(properties.every((property) => property === "transform" || property === "opacity"), name).toBe(true);
+      expect(
+        properties.every((property) => property === "transform" || property === "opacity"),
+        name,
+      ).toBe(true);
     }
     // Movement is declared only where motion is welcome.
-    const motionBlock = css.indexOf("html:not([data-motion=\"reduced\"]) .gp-wallpaper-motion > .gp-wp-drift");
-    expect(css.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock)).toBeGreaterThan(-1);
+    const motionBlock = css.indexOf(
+      'html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-drift',
+    );
+    expect(
+      css.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock),
+    ).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-wallpaper-motion[^{]*\{[^}]*\bfilter:/);
   });
 });
@@ -567,9 +673,16 @@ describe("the material floor follows the palette in force", () => {
     // A pure black palette: its veil and plates are black, so over a white
     // desktop the thin glass lifts the ground toward its muted ink. The
     // shipped dark floor (0) would let the slider reach a stack that fails AA.
-    const black = exportTheme({ name: "Black", appearance: "dark", colors: { base: "#000000", accent: "#d4d4d8" } });
+    const black = exportTheme({
+      name: "Black",
+      appearance: "dark",
+      colors: { base: "#000000", accent: "#d4d4d8" },
+    });
     if (!black.ok) throw new Error("fixture invalid");
-    const plan = planAppearance(prefs({ customTheme: black.theme, materialIntensity: both(0) }), mac);
+    const plan = planAppearance(
+      prefs({ customTheme: black.theme, materialIntensity: both(0) }),
+      mac,
+    );
     expect(plan.materialFloor).toBeGreaterThan(MATERIAL_FLOOR.dark);
     // And the window is held there, with the note the reader is owed.
     expect(Number(plan.vars["--gp-material"])).toBe(plan.materialFloor);

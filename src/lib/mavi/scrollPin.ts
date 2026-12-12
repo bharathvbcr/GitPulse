@@ -84,7 +84,12 @@ function nextPillVisible(
     distanceFromBottom: number;
   },
 ): boolean {
-  if (params.pinned || params.jumping || !params.overflows || params.distanceFromBottom <= PILL_HIDE_THRESHOLD_PX) {
+  if (
+    params.pinned ||
+    params.jumping ||
+    !params.overflows ||
+    params.distanceFromBottom <= PILL_HIDE_THRESHOLD_PX
+  ) {
     return false;
   }
   if (params.distanceFromBottom > PILL_SHOW_THRESHOLD_PX) {
@@ -93,14 +98,20 @@ function nextPillVisible(
   return prev;
 }
 
-export function createScrollPinState(options: {
-  autoScroll?: boolean;
-  initialMetrics?: ScrollMetrics;
-} = {}): ScrollPinState {
+export function createScrollPinState(
+  options: { autoScroll?: boolean; initialMetrics?: ScrollMetrics } = {},
+): ScrollPinState {
   const autoScroll = options.autoScroll ?? true;
   const m = options.initialMetrics
     ? normalizeMetrics(options.initialMetrics)
-    : { scrollTop: 0, scrollHeight: 0, clientHeight: 0, maxScrollTop: 0, distanceFromBottom: 0, overflows: false };
+    : {
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        maxScrollTop: 0,
+        distanceFromBottom: 0,
+        overflows: false,
+      };
 
   const pillVisible = nextPillVisible(false, {
     pinned: autoScroll,
@@ -157,7 +168,9 @@ export function onUserIntent(
     pillVisible,
     jumpExpiresAt: 0,
     programmaticSuppressUntil: 0,
-    cooldownUntil: upward ? Math.max(state.cooldownUntil, now + USER_SCROLL_COOLDOWN_MS) : state.cooldownUntil,
+    cooldownUntil: upward
+      ? Math.max(state.cooldownUntil, now + USER_SCROLL_COOLDOWN_MS)
+      : state.cooldownUntil,
   };
 }
 
@@ -346,7 +359,12 @@ export function onScroll(
   let pinned = state.pinned;
   if (!autoScroll) {
     pinned = false;
-  } else if (!pinned && scrolledDown && m.distanceFromBottom <= REPIN_THRESHOLD_PX && cooldownExpired) {
+  } else if (
+    !pinned &&
+    scrolledDown &&
+    m.distanceFromBottom <= REPIN_THRESHOLD_PX &&
+    cooldownExpired
+  ) {
     pinned = true;
   }
 
@@ -546,5 +564,11 @@ export function shouldAutoScrollOnResize(
   working: boolean,
   tailRecentlyGrew: boolean,
 ): boolean {
-  return autoScroll && state.pinned && !state.pointerActive && !state.jumping && (working || tailRecentlyGrew);
+  return (
+    autoScroll &&
+    state.pinned &&
+    !state.pointerActive &&
+    !state.jumping &&
+    (working || tailRecentlyGrew)
+  );
 }

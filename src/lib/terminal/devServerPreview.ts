@@ -60,7 +60,13 @@ export function urlPort(url: string): number | null {
   } catch {
     return null;
   }
-  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : parsed.protocol === "http:" ? 80 : NaN;
+  const port = parsed.port
+    ? Number(parsed.port)
+    : parsed.protocol === "https:"
+      ? 443
+      : parsed.protocol === "http:"
+        ? 80
+        : NaN;
   return validPort(port) ? port : null;
 }
 

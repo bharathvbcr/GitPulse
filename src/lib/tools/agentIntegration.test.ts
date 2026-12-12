@@ -85,9 +85,7 @@ describe("applyConfirmText", () => {
   });
 
   it("says which guides will be left alone", () => {
-    const text = applyConfirmText(
-      plan({ repo_changes: 1, protected: ["/w/project/AGENTS.md"] }),
-    );
+    const text = applyConfirmText(plan({ repo_changes: 1, protected: ["/w/project/AGENTS.md"] }));
     expect(text).toContain("Left alone because you wrote it");
     expect(text).toContain("/w/project/AGENTS.md");
   });

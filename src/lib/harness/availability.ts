@@ -1,19 +1,13 @@
 import type { HarnessStatus } from "../stores/harnessStore";
 
-export type HarnessPermissionMode =
-  | "not-probed"
-  | "connected"
-  | "unguarded"
-  | "blocked";
+export type HarnessPermissionMode = "not-probed" | "connected" | "unguarded" | "blocked";
 
 /**
  * Mirrors the native gate's permission boundary. A deliberately absent MANVI
  * installation is the sole condition that may proceed unchecked; a sidecar
  * that exists but is busy, wedged, timed out, or incompatible fails closed.
  */
-export function harnessPermissionMode(
-  status: HarnessStatus | null,
-): HarnessPermissionMode {
+export function harnessPermissionMode(status: HarnessStatus | null): HarnessPermissionMode {
   if (!status) return "not-probed";
   if (status.available) return "connected";
   return status.error_code === "not_installed" ? "unguarded" : "blocked";

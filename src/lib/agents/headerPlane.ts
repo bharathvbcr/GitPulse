@@ -27,7 +27,12 @@ export interface HeaderPlane {
 const paths = () => ({ caseInsensitive: isCaseInsensitiveFs() });
 
 const EMPTY: HeaderPlane = {
-  plane: projectAgentPlane({ probes: [], terminals: [], tasks: null, paths: { caseInsensitive: false } }),
+  plane: projectAgentPlane({
+    probes: [],
+    terminals: [],
+    tasks: null,
+    paths: { caseInsensitive: false },
+  }),
   probes: [],
 };
 
@@ -59,10 +64,22 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
   };
 
   const stops = [
-    terminalSessions.subscribe((value) => { sessions = value; refresh(); }),
-    sessionActivity.subscribeStructural((value) => { activity = value; refresh(); }),
-    agentDirectories.subscribe((value) => { directories = value; refresh(); }),
-    agentPlaneStore.subscribe((value) => { probes = value.probes; refresh(); }),
+    terminalSessions.subscribe((value) => {
+      sessions = value;
+      refresh();
+    }),
+    sessionActivity.subscribeStructural((value) => {
+      activity = value;
+      refresh();
+    }),
+    agentDirectories.subscribe((value) => {
+      directories = value;
+      refresh();
+    }),
+    agentPlaneStore.subscribe((value) => {
+      probes = value.probes;
+      refresh();
+    }),
   ];
   started = true;
   refresh();

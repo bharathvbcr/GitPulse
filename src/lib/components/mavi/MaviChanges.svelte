@@ -12,8 +12,27 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import {
+    FileCode2,
+    FilePlus2,
+    FileMinus2,
+    ShieldQuestion,
+    Ban,
+    TriangleAlert,
+    LoaderCircle,
+    ExternalLink,
+    GitCompareArrows,
+    Pencil,
+    PanelRightClose,
+  } from "@lucide/svelte";
+  import {
+    changedTurns,
+    collectChanges,
+    describeCode,
+    parsePatch,
+    type ChangeScope,
+    type FileChange,
+  } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
@@ -42,28 +61,42 @@
   let wholeThread = $state(false);
   let turns = $derived(changedTurns(thread));
   let shownTurn = $derived(turn ?? turns[0] ?? thread.turn);
-  let scope = $derived<ChangeScope>(wholeThread ? { kind: "thread" } : { kind: "turn", turn: shownTurn });
+  let scope = $derived<ChangeScope>(
+    wholeThread ? { kind: "thread" } : { kind: "turn", turn: shownTurn },
+  );
   let changes = $derived(collectChanges(thread, root, scope));
   let totals = $derived({
     added: changes.reduce((n, c) => n + c.added, 0),
     removed: changes.reduce((n, c) => n + c.removed, 0),
   });
-  let turnFiles = $derived(wholeThread ? null : thread.turnFiles[shownTurn] ?? null);
-  let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
+  let turnFiles = $derived(wholeThread ? null : (thread.turnFiles[shownTurn] ?? null));
+  let liveTurn = $derived(
+    !wholeThread &&
+      shownTurn === thread.turn &&
+      !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn),
+  );
 
   /**
    * Patches of unattributed files, read on demand. Keyed by session, path and
    * the last turn that moved the file, so a later turn reads it again.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<
+    Record<
+      string,
+      { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading"
+    >
+  >({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
     const target = focus;
     if (!target) return;
     untrack(() => {
-      const change = collectChanges(thread, root, { kind: "thread" }).find((c) => c.path === target);
-      if (change && !wholeThread && !change.turns.includes(shownTurn)) turn = change.turns[change.turns.length - 1] ?? null;
+      const change = collectChanges(thread, root, { kind: "thread" }).find(
+        (c) => c.path === target,
+      );
+      if (change && !wholeThread && !change.turns.includes(shownTurn))
+        turn = change.turns[change.turns.length - 1] ?? null;
     });
   });
 
@@ -98,7 +131,9 @@
 
   function split(path: string): { dir: string; name: string } {
     const at = path.lastIndexOf("/");
-    return at < 0 ? { dir: "", name: path } : { dir: path.slice(0, at + 1), name: path.slice(at + 1) };
+    return at < 0
+      ? { dir: "", name: path }
+      : { dir: path.slice(0, at + 1), name: path.slice(at + 1) };
   }
 
   let canOpen = $derived(Boolean(root));

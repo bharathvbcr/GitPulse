@@ -103,8 +103,18 @@ const COLOR = {
 const EM_DASH = "—";
 const EN_DASH = "–";
 const MONTHS = [
-  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
 ] as const;
 
 interface Chip {
@@ -195,7 +205,10 @@ function formatDay(iso: string | null | undefined): string | null {
   return `${day} ${MONTHS[month - 1]} ${match[1]}`;
 }
 
-function formatRange(start: string | null | undefined, end: string | null | undefined): string | null {
+function formatRange(
+  start: string | null | undefined,
+  end: string | null | undefined,
+): string | null {
   const from = formatDay(start);
   const to = formatDay(end);
   if (from && to) return from === to ? from : `${from} ${EN_DASH} ${to}`;
@@ -393,7 +406,10 @@ export function generatePulseSvgCard(options: ExportCardOptions): string {
   const description =
     `Pulse summary card for ${repoName}. ${buildScopeLine(options)}. ` +
     [...logRow, ...codeRow]
-      .map((tile) => `${tile.label}: ${tile.value}${tile.unit ? ` ${tile.unit}` : ""}. ${tile.meaning}`)
+      .map(
+        (tile) =>
+          `${tile.label}: ${tile.value}${tile.unit ? ` ${tile.unit}` : ""}. ${tile.meaning}`,
+      )
       .join(" ");
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${CARD_WIDTH} ${CARD_HEIGHT}" width="${CARD_WIDTH}" height="${CARD_HEIGHT}" class="gp-pulse-card" role="img" aria-label="${xmlText(title)}">

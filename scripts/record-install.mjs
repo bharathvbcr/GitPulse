@@ -89,7 +89,9 @@ function main() {
   if (missing.length > 0) {
     console.error("cargo install reported success but these are not on disk:");
     for (const entry of missing) console.error(`  ${entry}`);
-    console.error("\nNothing was recorded. The doctor will report that it cannot verify the install.");
+    console.error(
+      "\nNothing was recorded. The doctor will report that it cannot verify the install.",
+    );
     process.exit(1);
   }
 

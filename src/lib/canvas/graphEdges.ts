@@ -151,10 +151,7 @@ const longEdgeCache = new WeakMap<VisualCommitRow[], LongEdge[]>();
  */
 const longEdgeCacheThreshold = new WeakMap<VisualCommitRow[], number>();
 
-export function collectLongEdges(
-  rows: VisualCommitRow[],
-  lookbackRows: number,
-): LongEdge[] {
+export function collectLongEdges(rows: VisualCommitRow[], lookbackRows: number): LongEdge[] {
   const cached = longEdgeCache.get(rows);
   if (cached) {
     const cachedThreshold = longEdgeCacheThreshold.get(rows);

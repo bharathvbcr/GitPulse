@@ -41,7 +41,10 @@ describe("conflict file authorization", () => {
     expect(body).not.toBeNull();
     const call = /guard_file\(\s*&repo_path\s*,\s*(\w+)\s*,\s*([^)]+?)\)/s.exec(body!);
     expect(call, "cmd_save_conflict no longer reaches guard_file").not.toBeNull();
-    expect(call![2].trim(), "a quoted operation here would gate every conflict save as one fixed act").not.toMatch(/^"/);
+    expect(
+      call![2].trim(),
+      "a quoted operation here would gate every conflict save as one fixed act",
+    ).not.toMatch(/^"/);
   });
 });
 
@@ -84,12 +87,12 @@ interface FileGateSite {
 function fileGateSites(): FileGateSite[] {
   const source = production(COMMANDS);
   const sites: FileGateSite[] = [];
-  for (const match of source.matchAll(
-    /pub async fn (cmd_\w+)\s*\(/g,
-  )) {
+  for (const match of source.matchAll(/pub async fn (cmd_\w+)\s*\(/g)) {
     const body = fnBody(source, match[1]);
     if (!body) continue;
-    for (const call of body.matchAll(/guard_file\(\s*&repo_path\s*,\s*&file_path\s*,\s*([^)]+?)\)/gs)) {
+    for (const call of body.matchAll(
+      /guard_file\(\s*&repo_path\s*,\s*&file_path\s*,\s*([^)]+?)\)/gs,
+    )) {
       sites.push({
         command: match[1],
         op: call[1].trim(),

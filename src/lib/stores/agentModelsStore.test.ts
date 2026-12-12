@@ -15,8 +15,10 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 const tauri = vi.fn(() => true);
 vi.mock("../platform", () => ({ isTauri: () => tauri() }));
 
-const { agentDefaults, loadAgentDefaults, saveAgentDefaults, resetAgentDefaultsForTests } = await import("./agentDefaultsStore");
-const { EFFORT_LEVELS, MODEL_FIELDS_BY_LAUNCHER, PERMISSION_LAUNCHERS, PERMISSION_MODES } = await import("../terminal/agentDefaults");
+const { agentDefaults, loadAgentDefaults, saveAgentDefaults, resetAgentDefaultsForTests } =
+  await import("./agentDefaultsStore");
+const { EFFORT_LEVELS, MODEL_FIELDS_BY_LAUNCHER, PERMISSION_LAUNCHERS, PERMISSION_MODES } =
+  await import("../terminal/agentDefaults");
 
 const answer = (extra: Record<string, unknown>) => ({
   defaults: { permission: {} },
@@ -33,14 +35,24 @@ beforeEach(() => {
 
 describe("model fields", () => {
   it("adopts the backend's map", async () => {
-    invoke.mockResolvedValue(answer({ model_fields: { claude: ["model", "effort", "fallback", "advisor"], codex: ["model"] }, effort_levels: [...EFFORT_LEVELS] }));
+    invoke.mockResolvedValue(
+      answer({
+        model_fields: { claude: ["model", "effort", "fallback", "advisor"], codex: ["model"] },
+        effort_levels: [...EFFORT_LEVELS],
+      }),
+    );
     const view = await loadAgentDefaults();
-    expect(view.modelFields).toEqual({ claude: ["model", "effort", "fallback", "advisor"], codex: ["model"] });
+    expect(view.modelFields).toEqual({
+      claude: ["model", "effort", "fallback", "advisor"],
+      codex: ["model"],
+    });
     expect(view.effortLevels).toEqual([...EFFORT_LEVELS]);
   });
 
   it("offers an older backend that sends no map no model controls at all", async () => {
-    invoke.mockResolvedValue(answer({ defaults: { permission: {}, models: { claude: { model: "opus" } } } }));
+    invoke.mockResolvedValue(
+      answer({ defaults: { permission: {}, models: { claude: { model: "opus" } } } }),
+    );
     const view = await loadAgentDefaults();
     expect(view.modelFields).toEqual({});
     // And a stored model that backend could not have written is not adopted.
@@ -50,7 +62,12 @@ describe("model fields", () => {
   it("drops launchers and fields this build cannot render, keeping its own order", async () => {
     invoke.mockResolvedValue(
       answer({
-        model_fields: { claude: ["advisor", "teleport", "model"], hal9000: ["model"], shell: "model", grok: [] },
+        model_fields: {
+          claude: ["advisor", "teleport", "model"],
+          hal9000: ["model"],
+          shell: "model",
+          grok: [],
+        },
         effort_levels: ["high", "ludicrous", 7],
       }),
     );
@@ -62,7 +79,13 @@ describe("model fields", () => {
   it("narrows stored models by the map the backend sent, not the built-in one", async () => {
     invoke.mockResolvedValue(
       answer({
-        defaults: { permission: {}, models: { claude: { model: "opus", effort: "high" }, agy: { model: "gemini-3.8-flash-high" } } },
+        defaults: {
+          permission: {},
+          models: {
+            claude: { model: "opus", effort: "high" },
+            agy: { model: "gemini-3.8-flash-high" },
+          },
+        },
         model_fields: { claude: ["model"] },
       }),
     );
@@ -91,7 +114,13 @@ describe("model fields", () => {
     invoke.mockResolvedValue(
       answer({
         model_fields: { claude: ["model"], agy: ["model", "effort"], codex: ["model"] },
-        model_listing: { claude: "known", agy: "listed", codex: "teleport", grok: "listed", hal9000: "listed" },
+        model_listing: {
+          claude: "known",
+          agy: "listed",
+          codex: "teleport",
+          grok: "listed",
+          hal9000: "listed",
+        },
       }),
     );
     const view = await loadAgentDefaults();
@@ -105,11 +134,16 @@ describe("model fields", () => {
 
   it("publishes the saved models the backend read back, not the draft", async () => {
     invoke.mockResolvedValue(
-      answer({ defaults: { permission: {}, models: { claude: { model: "sonnet" } } }, model_fields: { claude: ["model", "effort"] } }),
+      answer({
+        defaults: { permission: {}, models: { claude: { model: "sonnet" } } },
+        model_fields: { claude: ["model", "effort"] },
+      }),
     );
     const view = await saveAgentDefaults({ permission: {}, models: { claude: { model: "opus" } } });
     expect(view.defaults.models).toEqual({ claude: { model: "sonnet" } });
     expect(agentDefaults().defaults.models).toEqual({ claude: { model: "sonnet" } });
-    expect(invoke).toHaveBeenCalledWith("cmd_agent_defaults_save", { defaults: { permission: {}, models: { claude: { model: "opus" } } } });
+    expect(invoke).toHaveBeenCalledWith("cmd_agent_defaults_save", {
+      defaults: { permission: {}, models: { claude: { model: "opus" } } },
+    });
   });
 });

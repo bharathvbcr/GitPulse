@@ -31,7 +31,13 @@ describe("splitRecipes", () => {
     };
     const tabs: TerminalTab[] = [
       { id: "tab-1", launcher: "claude", title: "Planner", checkout: "/repo" },
-      { id: "tab-2", launcher: "shell", title: "Tests", initialCommand: "cargo test", checkout: "/repo" },
+      {
+        id: "tab-2",
+        launcher: "shell",
+        title: "Tests",
+        initialCommand: "cargo test",
+        checkout: "/repo",
+      },
       { id: "tab-3", launcher: "shell", title: "Logs", checkout: "/repo" },
     ];
 
@@ -45,7 +51,11 @@ describe("splitRecipes", () => {
     ]);
 
     let seq = 0;
-    const materialized = materializeRecipeTree(recipe!.tree, ["new-1", "new-2", "new-3"], () => `m-${++seq}`);
+    const materialized = materializeRecipeTree(
+      recipe!.tree,
+      ["new-1", "new-2", "new-3"],
+      () => `m-${++seq}`,
+    );
     expect(materialized).toEqual({
       kind: "branch",
       id: "m-1",
@@ -68,7 +78,13 @@ describe("splitRecipes", () => {
       {
         id: "r1",
         name: "Pair",
-        tree: { kind: "branch", direction: "row", ratio: 0.5, a: { kind: "leaf", slot: 0 }, b: { kind: "leaf", slot: 1 } },
+        tree: {
+          kind: "branch",
+          direction: "row",
+          ratio: 0.5,
+          a: { kind: "leaf", slot: 0 },
+          b: { kind: "leaf", slot: 1 },
+        },
         panes: [
           { slot: 0, label: "Shell", launcher: "shell" },
           { slot: 1, label: "Claude", launcher: "claude" },

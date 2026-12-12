@@ -155,11 +155,9 @@ export async function getWorkQueue(id: string): Promise<WorkQueueEntry> {
   return expectItem(await hostRequest("queue.get", { id }), "queue.get");
 }
 
-export async function listWorkQueue(filter: {
-  limit?: number;
-  cursor?: string | null;
-  state?: QueueState;
-} = {}): Promise<WorkQueuePage> {
+export async function listWorkQueue(
+  filter: { limit?: number; cursor?: string | null; state?: QueueState } = {},
+): Promise<WorkQueuePage> {
   const payload: Record<string, unknown> = {};
   if (filter.limit !== undefined) payload.limit = filter.limit;
   if (filter.cursor !== undefined && filter.cursor !== null) payload.cursor = filter.cursor;
@@ -192,10 +190,7 @@ export async function transitionQueueMember(input: {
     state: input.state,
   };
   if (input.run_id !== undefined) payload.run_id = input.run_id;
-  return expectItem(
-    await hostRequest("queue.member.update", payload),
-    "queue.member.update",
-  );
+  return expectItem(await hostRequest("queue.member.update", payload), "queue.member.update");
 }
 
 export async function verifyWorkQueueCombined(input: {
@@ -220,10 +215,7 @@ export async function verifyWorkQueueCombined(input: {
   };
   if (input.checkouts !== undefined) payload.checkouts = input.checkouts;
   if (input.results !== undefined) payload.results = input.results.map((r) => ({ ...r }));
-  return expectItem(
-    await hostRequest("queue.verify_combined", payload),
-    "queue.verify_combined",
-  );
+  return expectItem(await hostRequest("queue.verify_combined", payload), "queue.verify_combined");
 }
 
 export async function cancelWorkQueue(input: {

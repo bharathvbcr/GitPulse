@@ -257,14 +257,23 @@ export function projectWork(input: WorkInputs): WorkProjection {
   // arbitrarily assigned to one.
   const keysByBranch = new Map<string, Set<string>>();
   for (const worktree of uniqueBy(input.worktrees ?? [], (w) => w.path)) {
-    const taskId = Object.hasOwn(input.bindings, worktree.path) ? input.bindings[worktree.path] : UNBOUND_ROW_ID;
+    const taskId = Object.hasOwn(input.bindings, worktree.path)
+      ? input.bindings[worktree.path]
+      : UNBOUND_ROW_ID;
     // In worktree mode the worktree IS the row, so it never lands in the
     // catch-all: a repository with no task store still shows one row per
     // place work is happening.
     const key = byTask ? taskId : worktree.path;
     const row = rowFor(key, byTask ? "task" : "worktree");
-    const parked = Object.hasOwn(input.operations, worktree.path) ? input.operations[worktree.path] : null;
-    row.worktrees.push({ worktree, taskId, operation: parked, operationChecked: worktree.is_bare || Object.hasOwn(input.operations, worktree.path) });
+    const parked = Object.hasOwn(input.operations, worktree.path)
+      ? input.operations[worktree.path]
+      : null;
+    row.worktrees.push({
+      worktree,
+      taskId,
+      operation: parked,
+      operationChecked: worktree.is_bare || Object.hasOwn(input.operations, worktree.path),
+    });
     // A parked operation belongs to the worktree, not to the row kind. Task
     // mode used to skip this assignment, so a DevCouncil repository mid-rebase
     // rendered as idle — the exact screen the banner exists to prevent.
@@ -300,7 +309,11 @@ export function projectWork(input: WorkInputs): WorkProjection {
       const owners = foreign(item) ? undefined : keysByBranch.get(branch(item));
       possibleLinks += owners?.size ?? 1;
       if (shownLinks >= MAX_ROW_LINKS) continue;
-      if (!owners) { bucket(unbound()).push(item); shownLinks += 1; continue; }
+      if (!owners) {
+        bucket(unbound()).push(item);
+        shownLinks += 1;
+        continue;
+      }
       for (const key of owners) {
         if (shownLinks >= MAX_ROW_LINKS) break;
         bucket(rowFor(key, rowKind)).push(item);
@@ -308,13 +321,30 @@ export function projectWork(input: WorkInputs): WorkProjection {
       }
     }
   }
-  distribute(uniqueBy(input.pullRequests ?? [], pr => pr.number), pr => pr.head_ref, row => row.pullRequests, isForkPr);
-  distribute(uniqueBy(input.runs ?? [], run => run.id), run => run.head_branch, row => row.runs);
+  distribute(
+    uniqueBy(input.pullRequests ?? [], (pr) => pr.number),
+    (pr) => pr.head_ref,
+    (row) => row.pullRequests,
+    isForkPr,
+  );
+  distribute(
+    uniqueBy(input.runs ?? [], (run) => run.id),
+    (run) => run.head_branch,
+    (row) => row.runs,
+  );
   const sources = { ...input.sources };
-  if (shownLinks < possibleLinks) sources.github = {
-    ...sources.github, ok: false, present: true,
-    detail: [sources.github.detail, `${shownLinks} of ${possibleLinks} GitHub row associations shown (display limit)`].filter(Boolean).join("; "),
-  };
+  if (shownLinks < possibleLinks)
+    sources.github = {
+      ...sources.github,
+      ok: false,
+      present: true,
+      detail: [
+        sources.github.detail,
+        `${shownLinks} of ${possibleLinks} GitHub row associations shown (display limit)`,
+      ]
+        .filter(Boolean)
+        .join("; "),
+    };
 
   for (const grant of input.grants ?? []) {
     // A grant is scoped to a task and to nothing else, so in worktree mode it
@@ -368,7 +398,7 @@ function weight(row: WorkRow): number {
 /** Preserve identity once when a source repeats records. */
 function uniqueBy<T>(items: readonly T[], key: (item: T) => string | number): T[] {
   const seen = new Set<string | number>();
-  return items.filter(item => {
+  return items.filter((item) => {
     const id = key(item);
     if (seen.has(id)) return false;
     seen.add(id);
@@ -466,7 +496,10 @@ export function latestRuns(row: WorkRow): WorkflowRunInfo[] {
   for (const run of row.runs) {
     const key = JSON.stringify([run.head_branch, run.name]);
     const previous = latest.get(key);
-    if (!previous) { latest.set(key, run); continue; }
+    if (!previous) {
+      latest.set(key, run);
+      continue;
+    }
     const heads = headsOnBranch(row, run.head_branch);
     const onHead = runOnHead(run, heads);
     const previousOnHead = runOnHead(previous, heads);
@@ -484,10 +517,18 @@ export function latestRuns(row: WorkRow): WorkflowRunInfo[] {
  */
 export function rowNeedsAttention(row: WorkRow): boolean {
   const dirty = dirtySummary(row);
-  return row.operation !== null || dirty.files > 0 || dirty.scanned < dirty.total ||
-    row.worktrees.some(binding => binding.operationChecked === false) ||
-    row.pullRequests.some(pr => pr.ci_status.toLowerCase() === "failure" || pr.review_decision.toUpperCase() === "CHANGES_REQUESTED") ||
-    latestRuns(row).some(run => !isStaleRun(row, run) && runNeedsAttention(run));
+  return (
+    row.operation !== null ||
+    dirty.files > 0 ||
+    dirty.scanned < dirty.total ||
+    row.worktrees.some((binding) => binding.operationChecked === false) ||
+    row.pullRequests.some(
+      (pr) =>
+        pr.ci_status.toLowerCase() === "failure" ||
+        pr.review_decision.toUpperCase() === "CHANGES_REQUESTED",
+    ) ||
+    latestRuns(row).some((run) => !isStaleRun(row, run) && runNeedsAttention(run))
+  );
 }
 
 /**
@@ -618,7 +659,13 @@ export function insightSummary(projection: WorkProjection): WorkInsightSummary {
  * rather than printing the same sentence five times.
  */
 export function degradedSummary(sources: WorkSources): string {
-  const order: readonly (keyof WorkSources)[] = ["tasks", "worktrees", "github", "ledger", "grants"];
+  const order: readonly (keyof WorkSources)[] = [
+    "tasks",
+    "worktrees",
+    "github",
+    "ledger",
+    "grants",
+  ];
   const byReason = new Map<string, string[]>();
   for (const name of order) {
     const state = sources[name];

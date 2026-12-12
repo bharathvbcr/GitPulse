@@ -53,17 +53,21 @@ describe("scanChunkForServerUrl", () => {
       "Fetched https://api.github.com:443/repos",
       "Invalid port http://localhost:99999/",
     ]) {
-      expect(scanChunkForServerUrl(enc.encode(text), open, decoder)).toBe(extractLoopbackServerUrl(text));
+      expect(scanChunkForServerUrl(enc.encode(text), open, decoder)).toBe(
+        extractLoopbackServerUrl(text),
+      );
     }
-    expect(scanChunkForServerUrl(enc.encode("ready http://127.0.0.1:8080/app"), open, decoder)).toBe(
-      "http://127.0.0.1:8080/app",
-    );
+    expect(
+      scanChunkForServerUrl(enc.encode("ready http://127.0.0.1:8080/app"), open, decoder),
+    ).toBe("http://127.0.0.1:8080/app");
   });
 
   it("does not look once a URL is known, while the pane is off screen, or without browser sessions", () => {
     const { decoder, calls } = countingDecoder();
     const chunk = enc.encode("Local: http://localhost:5173/");
-    expect(scanChunkForServerUrl(chunk, { ...open, devServerUrl: "http://localhost:3000/" }, decoder)).toBeNull();
+    expect(
+      scanChunkForServerUrl(chunk, { ...open, devServerUrl: "http://localhost:3000/" }, decoder),
+    ).toBeNull();
     expect(scanChunkForServerUrl(chunk, { ...open, onscreen: false }, decoder)).toBeNull();
     expect(scanChunkForServerUrl(chunk, { ...open, browserSessions: false }, decoder)).toBeNull();
     expect(calls).toEqual([]);

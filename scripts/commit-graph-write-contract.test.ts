@@ -46,9 +46,12 @@ describe("the frontend reaches the write from one place", () => {
   const frontend = sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name));
 
   it("only the write flow invokes cmd_commit_graph_write, and only the component builds the flow", () => {
-    const code = (file: string) => read(file).replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, "");
+    const code = (file: string) =>
+      read(file).replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, "");
     const invokers = frontend.filter((file) => WRITE.test(code(file)));
-    expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual(["lib/health/commitGraphWrite.ts"]);
+    expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual([
+      "lib/health/commitGraphWrite.ts",
+    ]);
     const builders = frontend.filter((file) => read(file).includes("createCommitGraphWriteFlow("));
     expect(builders.map((file) => relative("src", file).split(sep).join("/")).sort()).toEqual([
       "lib/components/CommitGraphWrite.svelte",
@@ -112,7 +115,10 @@ describe("the backend exposes the write to the webview only", () => {
 
   it("neither ingest, hooks, the timers nor the harness name it", () => {
     for (const dir of ["ingest", "hooks", "harness", "terminal", "alerts", "insights"]) {
-      for (const file of sources(`src-tauri/src/${dir}`, (name) => name.endsWith(".rs") && !isTest(name))) {
+      for (const file of sources(
+        `src-tauri/src/${dir}`,
+        (name) => name.endsWith(".rs") && !isTest(name),
+      )) {
         expect(read(file), `${file} must not reach the commit-graph writer`).not.toMatch(
           /commit_graph_write|CommitGraphWrite/,
         );
@@ -130,7 +136,10 @@ describe("the backend exposes the write to the webview only", () => {
       "guard(&repo_path",
       "GitWriter::commit_graph_write(&repo_path, &argv)",
     ].map((needle) => body.indexOf(needle));
-    expect(order.every((index) => index >= 0), `missing step in ${order}`).toBe(true);
+    expect(
+      order.every((index) => index >= 0),
+      `missing step in ${order}`,
+    ).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(body).not.toMatch(/"git"|guard_background/);
   });

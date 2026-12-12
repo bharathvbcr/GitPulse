@@ -130,9 +130,9 @@ describe("MarkDevViewer", () => {
     expect(rawTag).toContain("min-w-[260px]");
     expect(rawTag).toContain("layout.splitDirection === 'vertical'");
     // Mutually exclusive min-* branches: static class before the split expression must not set min-h-0 or min-w-0.
-    expect(rawTag.slice(rawTag.indexOf('class="'), rawTag.indexOf("{layout.splitDirection"))).not.toMatch(
-      /\bmin-[hw]-0\b/,
-    );
+    expect(
+      rawTag.slice(rawTag.indexOf('class="'), rawTag.indexOf("{layout.splitDirection")),
+    ).not.toMatch(/\bmin-[hw]-0\b/);
 
     const previewTag = source.slice(
       source.lastIndexOf("<div", source.indexOf("data-markdev-split-preview")),
@@ -144,13 +144,13 @@ describe("MarkDevViewer", () => {
     // scroller contains overscroll, so the wheel would never reach it.
     expect(source).toContain("? 'flex-col overflow-hidden'");
     expect(source).not.toContain("flex-col overflow-y-auto overflow-x-hidden");
-    expect(previewTag.slice(previewTag.indexOf('class="'), previewTag.indexOf("{layout.splitDirection"))).not.toMatch(
-      /\bmin-[hw]-0\b/,
-    );
+    expect(
+      previewTag.slice(previewTag.indexOf('class="'), previewTag.indexOf("{layout.splitDirection")),
+    ).not.toMatch(/\bmin-[hw]-0\b/);
   });
 
   it("provides inline search and go-to-line in rendered markdown mode", () => {
-    expect(source).toContain("import FindField from \"../FindField.svelte\"");
+    expect(source).toContain('import FindField from "../FindField.svelte"');
     expect(source).toContain("applyDomHighlights");
     expect(source).toContain("mdFindFieldRef");
     expect(source).toContain("handleMarkDevKeydown");

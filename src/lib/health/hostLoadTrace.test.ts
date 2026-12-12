@@ -68,20 +68,24 @@ describe("previousBootLines", () => {
   });
 
   it("says unreadable for a reading that could not be taken, never zero", () => {
-    const text = previousBootLines(previous({ peaks: peaks({ max_swap_used: null, max_load_1m: null, min_free_disk: null }) })).join("\n");
+    const text = previousBootLines(
+      previous({ peaks: peaks({ max_swap_used: null, max_load_1m: null, min_free_disk: null }) }),
+    ).join("\n");
     expect(text).toContain("Swap used, at most unreadable");
     expect(text).toContain("1-minute load, at most unreadable");
     expect(text).toContain("Free disk, at least unreadable");
   });
 
   it("names a trace that could not be read instead of showing an empty one", () => {
-    expect(previousBootLines(previous({ error: "short file", records: [], ended_wall_s: null }))).toEqual([
-      "The last boot's trace couldn't be read: short file.",
-    ]);
+    expect(
+      previousBootLines(previous({ error: "short file", records: [], ended_wall_s: null })),
+    ).toEqual(["The last boot's trace couldn't be read: short file."]);
   });
 
   it("says an empty trace holds no readings", () => {
-    expect(previousBootLines(previous({ records: [], ended_wall_s: null }))).toEqual(["The last boot's trace holds no readings."]);
+    expect(previousBootLines(previous({ records: [], ended_wall_s: null }))).toEqual([
+      "The last boot's trace holds no readings.",
+    ]);
   });
 });
 
@@ -94,7 +98,17 @@ describe("traceRow", () => {
   });
 
   it("shows unreadable values as unreadable", () => {
-    const row = traceRow(record({ pressure: null, tier: null, binding: null, swap_used: null, load_1m: null, free_disk: null, launched_sessions: null }));
+    const row = traceRow(
+      record({
+        pressure: null,
+        tier: null,
+        binding: null,
+        swap_used: null,
+        load_1m: null,
+        free_disk: null,
+        launched_sessions: null,
+      }),
+    );
     expect(row[1]).toBe("unreadable");
     expect(row[2]).toBe("unknown");
     expect(row.slice(3)).toEqual(["unreadable", "unreadable", "unreadable", "unreadable"]);

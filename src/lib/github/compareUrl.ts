@@ -28,11 +28,7 @@ export function isCompareRef(value: string): boolean {
  * the URL would be a lie: missing repo, identical sides, or a ref that would
  * break the delimiter.
  */
-export function pullRequestCreateUrl(
-  htmlUrl: string,
-  base: string,
-  head: string,
-): string | null {
+export function pullRequestCreateUrl(htmlUrl: string, base: string, head: string): string | null {
   const repo = htmlUrl.trim().replace(/\/+$/, "");
   if (!REPO_URL.test(repo)) return null;
   if (!isCompareRef(base) || !isCompareRef(head)) return null;

@@ -27,7 +27,7 @@ describe("ReflogViewer interaction contract", () => {
     expect(row).toContain("focus-visible:ring-accent");
     expect(row).not.toContain('tabindex="0"');
     expect(row).not.toContain("onkeydown=");
-    expect(row).not.toContain('<tr\n                aria-label=');
+    expect(row).not.toContain("<tr\n                aria-label=");
   });
 
   it("leaves branch-here and reset-here to the details pane below", () => {
@@ -55,7 +55,9 @@ describe("ReflogViewer interaction contract", () => {
     // entry; the list used to reload only on its own row actions.
     expect(source).toContain("const head = $graphStore.headId;");
     // Not on the graph's first head after a cold mount: that is a load, not a move.
-    expect(source).toContain("if (prev && prev.repo === repo && prev.head && head && prev.head !== head) void load();");
+    expect(source).toContain(
+      "if (prev && prev.repo === repo && prev.head && head && prev.head !== head) void load();",
+    );
   });
 
   it("discloses when the 200-entry request ceiling may hide older history", () => {
@@ -75,6 +77,6 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("confirm_dirty: confirmDirty");
     expect(source).toContain("<Checkbox");
     expect(source).toContain("checked={confirmDirty}");
-    expect(source).toContain('onclick={confirmUndo}');
+    expect(source).toContain("onclick={confirmUndo}");
   });
 });

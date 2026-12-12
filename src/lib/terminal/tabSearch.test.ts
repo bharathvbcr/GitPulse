@@ -23,7 +23,9 @@ function manyTabs(count: number): TerminalTab[] {
 describe("normalizeTerminalSearchQuery", () => {
   it("trims, strips control characters, and bounds length", () => {
     expect(normalizeTerminalSearchQuery("  Claude\u0000\n  ")).toBe("Claude");
-    expect(normalizeTerminalSearchQuery("x".repeat(10_000))).toHaveLength(TERMINAL_SEARCH_QUERY_LIMIT);
+    expect(normalizeTerminalSearchQuery("x".repeat(10_000))).toHaveLength(
+      TERMINAL_SEARCH_QUERY_LIMIT,
+    );
     expect(normalizeTerminalSearchQuery("\x1b[31mred")).toBe("[31mred");
   });
 
@@ -54,7 +56,9 @@ describe("matchesTerminalSearch", () => {
   it("matches multi-token queries across separate fields regardless of word order", () => {
     expect(matchesTerminalSearch("devcouncil claude", "DevCouncil", "Claude")).toBe(true);
     expect(matchesTerminalSearch("claude devcouncil", "DevCouncil", "Claude")).toBe(true);
-    expect(matchesTerminalSearch("gitpulse sidebar claude", "GitPulse", "fix-sidebar", "Claude")).toBe(true);
+    expect(
+      matchesTerminalSearch("gitpulse sidebar claude", "GitPulse", "fix-sidebar", "Claude"),
+    ).toBe(true);
     expect(matchesTerminalSearch("devcouncil codex", "DevCouncil", "Claude")).toBe(false);
     expect(matchesTerminalSearch("devcouncil claude", "", null, undefined)).toBe(false);
   });
@@ -69,7 +73,9 @@ describe("matchesTerminalSearch", () => {
     expect(fieldSearchRank("ul", "GitPulse")).toBe(2);
     expect(fieldSearchRank("cl", "DevCouncil")).toBe(1);
     expect(fieldSearchRank("zz", "DevCouncil")).toBe(0);
-    expect(terminalSearchRank("cl", "Claude")).toBeGreaterThan(terminalSearchRank("cl", "DevCouncil"));
+    expect(terminalSearchRank("cl", "Claude")).toBeGreaterThan(
+      terminalSearchRank("cl", "DevCouncil"),
+    );
     expect(terminalSearchRank("dc cl", "DevCouncil", "Claude")).toBe(3);
   });
 });
@@ -99,7 +105,9 @@ describe("filterTerminalTabs", () => {
     };
     const shell = createTab("shell");
     expect(filterTerminalTabs([claude, shell], "claude").map((tab) => tab.id)).toEqual([claude.id]);
-    expect(filterTerminalTabs([claude, shell], "Preserve").map((tab) => tab.id)).toEqual([claude.id]);
+    expect(filterTerminalTabs([claude, shell], "Preserve").map((tab) => tab.id)).toEqual([
+      claude.id,
+    ]);
     expect(filterTerminalTabs([claude, shell], "cargo").map((tab) => tab.id)).toEqual([claude.id]);
     expect(
       filterTerminalTabs([claude, shell], "Auditing splitTree", {
@@ -141,8 +149,20 @@ describe("filterLaunchers / filterSessionRecords", () => {
 
   it("filters global sessions by repository, label, and status", () => {
     const sessions: TerminalSessionRecord[] = [
-      { key: "a", repoPath: "/repos/GitPulse", label: "Shell", status: "ready", close: async () => {} },
-      { key: "b", repoPath: "/repos/Other", label: "Claude", status: "error", close: async () => {} },
+      {
+        key: "a",
+        repoPath: "/repos/GitPulse",
+        label: "Shell",
+        status: "ready",
+        close: async () => {},
+      },
+      {
+        key: "b",
+        repoPath: "/repos/Other",
+        label: "Claude",
+        status: "error",
+        close: async () => {},
+      },
     ];
     expect(filterSessionRecords(sessions, "other").map((row) => row.key)).toEqual(["b"]);
     expect(filterSessionRecords(sessions, "error").map((row) => row.key)).toEqual(["b"]);
@@ -150,10 +170,24 @@ describe("filterLaunchers / filterSessionRecords", () => {
     expect(filterSessionRecords(sessions, "nope")).toEqual([]);
   });
 
-  it("finds a session by the task it is working on, not only by \"Claude\"", () => {
+  it('finds a session by the task it is working on, not only by "Claude"', () => {
     const sessions: TerminalSessionRecord[] = [
-      { key: "a", repoPath: "/repos/GitPulse", label: "Claude", title: "Fix the importer", taskRunId: "run-1", status: "running", close: async () => {} },
-      { key: "b", repoPath: "/repos/GitPulse", label: "Claude", status: "running", close: async () => {} },
+      {
+        key: "a",
+        repoPath: "/repos/GitPulse",
+        label: "Claude",
+        title: "Fix the importer",
+        taskRunId: "run-1",
+        status: "running",
+        close: async () => {},
+      },
+      {
+        key: "b",
+        repoPath: "/repos/GitPulse",
+        label: "Claude",
+        status: "running",
+        close: async () => {},
+      },
     ];
     expect(filterSessionRecords(sessions, "importer").map((row) => row.key)).toEqual(["a"]);
     expect(filterSessionRecords(sessions, "claude").map((row) => row.key)).toEqual(["a", "b"]);

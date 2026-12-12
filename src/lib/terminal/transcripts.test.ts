@@ -21,10 +21,18 @@ describe("readTranscripts", () => {
   });
 
   it("never reads a missing or unreadable answer as absent", () => {
-    for (const raw of [null, {}, [], [{ session_id: A, transcript: "maybe" }], [{ session_id: "someone-else", transcript: "found" }]]) {
+    for (const raw of [
+      null,
+      {},
+      [],
+      [{ session_id: A, transcript: "maybe" }],
+      [{ session_id: "someone-else", transcript: "found" }],
+    ]) {
       expect(readTranscripts(raw, [A]).get(A)?.state).toBe("unknown");
     }
-    expect(readTranscripts([{ session_id: A, transcript: "absent", reason: "ignored" }], [A]).get(A)).toEqual({ state: "absent", reason: null });
+    expect(
+      readTranscripts([{ session_id: A, transcript: "absent", reason: "ignored" }], [A]).get(A),
+    ).toEqual({ state: "absent", reason: null });
   });
 });
 
@@ -36,10 +44,15 @@ describe("checkTranscripts", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_terminal_conversations", { sessionIds: [A] });
     expect(answers.get(A)?.state).toBe("found");
 
-    const many = Array.from({ length: MAX_TRANSCRIPT_QUERIES + 5 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
+    const many = Array.from(
+      { length: MAX_TRANSCRIPT_QUERIES + 5 },
+      (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    );
     const bounded = vi.fn(async () => []);
     await checkTranscripts(many, bounded as never);
-    expect((bounded.mock.calls[0] as unknown[])[1]).toEqual({ sessionIds: many.slice(0, MAX_TRANSCRIPT_QUERIES) });
+    expect((bounded.mock.calls[0] as unknown[])[1]).toEqual({
+      sessionIds: many.slice(0, MAX_TRANSCRIPT_QUERIES),
+    });
   });
 
   it("a call that fails answers unknown, with the failure, for every id", async () => {
@@ -58,7 +71,10 @@ describe("checkTranscripts", () => {
 
   it("matches the backend's bound", async () => {
     const { readFileSync } = await import("node:fs");
-    const source = readFileSync(new URL("../../../src-tauri/src/workbench/conversation.rs", import.meta.url), "utf8");
+    const source = readFileSync(
+      new URL("../../../src-tauri/src/workbench/conversation.rs", import.meta.url),
+      "utf8",
+    );
     const backend = /pub\(crate\) const MAX_TRANSCRIPT_QUERIES: usize = (\d+);/.exec(source);
     expect(backend, "MAX_TRANSCRIPT_QUERIES not found in conversation.rs").not.toBeNull();
     expect(MAX_TRANSCRIPT_QUERIES).toBe(Number(backend?.[1]));

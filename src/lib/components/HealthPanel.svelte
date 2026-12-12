@@ -1,11 +1,7 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { createScanJoin } from "../runtime/autoScan";
-  import type {
-    DepsHealthReport,
-    DependabotReport,
-    CodeScanningReport,
-  } from "../health/types";
+  import type { DepsHealthReport, DependabotReport, CodeScanningReport } from "../health/types";
 
   export interface DependabotFreshness {
     iso: string;

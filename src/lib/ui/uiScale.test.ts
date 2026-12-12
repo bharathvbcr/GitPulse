@@ -1,10 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  applyUiScale,
-  MAX_UI_SCALE,
-  MIN_UI_SCALE,
-  normalizeUiScale,
-} from "./uiScale";
+import { applyUiScale, MAX_UI_SCALE, MIN_UI_SCALE, normalizeUiScale } from "./uiScale";
 
 function fakeRoot() {
   const props = new Map<string, string>();
@@ -89,9 +84,7 @@ describe("the stylesheet contract the fallback depends on", () => {
     // The regression: `body { font-size: calc(12px * var(--ui-font-scale)) }`
     // read the variable on an ANCESTOR of the element that declared it.
     const bodyBlock = css.slice(css.indexOf("  body {"));
-    expect(bodyBlock.slice(0, bodyBlock.indexOf("}"))).not.toContain(
-      "--ui-font-scale",
-    );
+    expect(bodyBlock.slice(0, bodyBlock.indexOf("}"))).not.toContain("--ui-font-scale");
     expect(css).toMatch(/html\s*\{[^}]*font-size:\s*calc\([^)]*--ui-font-scale/);
   });
 });

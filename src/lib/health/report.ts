@@ -38,8 +38,11 @@ export function formatDeadCodeStatus(item: DeadCodeFinding): string {
 /** Fail closed for legacy or unspecified cap provenance. */
 export function inventoryOnlyTruncation(report: DepsHealthReport): boolean {
   const notices = report.limit_notices ?? [];
-  return report.truncated && notices.length > 0
-    && notices.every((notice) => notice.inventory_only === true);
+  return (
+    report.truncated &&
+    notices.length > 0 &&
+    notices.every((notice) => notice.inventory_only === true)
+  );
 }
 
 /**
@@ -222,9 +225,10 @@ export function formatHealthReport(
   const auditsRan = (report.scanners_ran ?? []).length > 0;
   const auditComplete = report.audit_complete === true;
   const outdatedTotal = observedTotal(report, "outdated npm packages", report.outdated.length);
-  const auditSummary = auditsRan || auditComplete
-    ? formatAuditCounts(report.audit, { complete: auditComplete, ran: auditsRan })
-    : `audit did not run${skipped.length > 0 ? ` (CLI missing: ${skipped.join(", ")})` : ""}`;
+  const auditSummary =
+    auditsRan || auditComplete
+      ? formatAuditCounts(report.audit, { complete: auditComplete, ran: auditsRan })
+      : `audit did not run${skipped.length > 0 ? ` (CLI missing: ${skipped.join(", ")})` : ""}`;
   out.push(`Audit summary: ${auditSummary}; ${outdatedTotal} outdated npm package(s).`);
   const coverageLine = formatAuditCoverage(report.audit_coverage);
   if (coverageLine) out.push(`Audit coverage: ${coverageLine}.`);
@@ -283,12 +287,20 @@ export function formatHealthReport(
     );
   }
   if (incompleteWalk) {
-    out.push(`NOTE: dead-code analysis is incomplete: ${safeText(incompleteWalk)}. Missing callers can produce false positives; this is not an all-clear.`);
+    out.push(
+      `NOTE: dead-code analysis is incomplete: ${safeText(incompleteWalk)}. Missing callers can produce false positives; this is not an all-clear.`,
+    );
   }
   if (inventoryOnlyTruncation(report)) {
-    out.push("NOTE: Inventory display was capped; audit target coverage is reported separately above.");
+    out.push(
+      "NOTE: Inventory display was capped; audit target coverage is reported separately above.",
+    );
   }
-  if ((report.truncated && !inventoryOnlyTruncation(report)) || dependabot?.truncated || codeScanning?.truncated) {
+  if (
+    (report.truncated && !inventoryOnlyTruncation(report)) ||
+    dependabot?.truncated ||
+    codeScanning?.truncated
+  ) {
     out.push("NOTE: the scan was capped; findings below are not complete coverage.");
   }
   for (const notice of report.limit_notices ?? []) {
@@ -306,7 +318,10 @@ export function formatHealthReport(
   }
 
   if (report.vulnerabilities.length > 0) {
-    out.push("", `## Vulnerabilities (${report.audit.total}${cappedSuffix(report.audit.total, report.vulnerabilities.length)})`);
+    out.push(
+      "",
+      `## Vulnerabilities (${report.audit.total}${cappedSuffix(report.audit.total, report.vulnerabilities.length)})`,
+    );
     for (const vuln of report.vulnerabilities) {
       out.push(
         `- [${safeText(vuln.severity)}] ${safeText(vuln.ecosystem)}/${safeText(vuln.name)}${vuln.range ? ` ${safeText(vuln.range)}` : ""} — ${safeText(vuln.title)}`,
@@ -320,7 +335,10 @@ export function formatHealthReport(
   }
 
   if (dependabot?.available && dependabot.alerts.length > 0) {
-    out.push("", `## GitHub Dependabot alerts (${dependabot.truncated ? "at least " : ""}${dependabot.alerts.length})`);
+    out.push(
+      "",
+      `## GitHub Dependabot alerts (${dependabot.truncated ? "at least " : ""}${dependabot.alerts.length})`,
+    );
     for (const alert of dependabot.alerts) {
       const ids = [alert.advisory_id, alert.cve_id].filter(Boolean).map(safeText).join(", ");
       out.push(
@@ -365,7 +383,10 @@ export function formatHealthReport(
   }
 
   if (report.outdated.length > 0) {
-    out.push("", `## Outdated npm packages (${outdatedTotal}${cappedSuffix(outdatedTotal, report.outdated.length)})`);
+    out.push(
+      "",
+      `## Outdated npm packages (${outdatedTotal}${cappedSuffix(outdatedTotal, report.outdated.length)})`,
+    );
     for (const pkg of report.outdated) {
       out.push(
         `- ${safeText(pkg.name)}: ${safeText(pkg.current)} -> ${safeText(pkg.latest)} (wanted ${safeText(pkg.wanted)}, ${safeText(pkg.dep_type) || "dep"})${

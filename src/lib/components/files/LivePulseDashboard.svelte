@@ -86,9 +86,18 @@
   });
   let agentEdits = $derived($currentRepoPath ? maviStore.touchedIn($currentRepoPath) : []);
   let agentThreads = $derived.by(() => {
-    const byKey = new Map<string, { key: string; title: string; working: boolean; files: number; waiting: boolean }>();
+    const byKey = new Map<
+      string,
+      { key: string; title: string; working: boolean; files: number; waiting: boolean }
+    >();
     for (const edit of agentEdits) {
-      const entry = byKey.get(edit.key) ?? { key: edit.key, title: edit.title, working: edit.working, files: 0, waiting: false };
+      const entry = byKey.get(edit.key) ?? {
+        key: edit.key,
+        title: edit.title,
+        working: edit.working,
+        files: 0,
+        waiting: false,
+      };
       entry.files += 1;
       byKey.set(edit.key, entry);
     }
@@ -109,7 +118,10 @@
   // Files an agent is editing right now lead the list.
   let statuses = $derived(
     agentEdits.some((e) => e.working)
-      ? [...rawStatuses].sort((a, b) => Number(!!agentByPath.get(b.path)?.working) - Number(!!agentByPath.get(a.path)?.working))
+      ? [...rawStatuses].sort(
+          (a, b) =>
+            Number(!!agentByPath.get(b.path)?.working) - Number(!!agentByPath.get(a.path)?.working),
+        )
       : rawStatuses,
   );
   let dash = $derived(summarizeStatuses(statuses));
@@ -186,10 +198,7 @@
     try {
       // 1. Language detection
       try {
-        const langInfo = await invoke<LanguageInfo>(
-          "cmd_detect_language",
-          { filePath: path }
-        );
+        const langInfo = await invoke<LanguageInfo>("cmd_detect_language", { filePath: path });
         if (guard.isLive()) detectedLang = langInfo;
       } catch {
         if (guard.isLive()) detectedLang = null;

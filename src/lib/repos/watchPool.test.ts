@@ -10,7 +10,8 @@ describe("createWatchPool", () => {
 
   it("admits up to capacity in the background, then parks", () => {
     const pool = createWatchPool(3);
-    for (const key of ["a", "b", "c"]) expect(pool.admit(key, false)).toEqual({ admitted: true, evicted: null });
+    for (const key of ["a", "b", "c"])
+      expect(pool.admit(key, false)).toEqual({ admitted: true, evicted: null });
     expect(pool.admit("d", false)).toEqual({ admitted: false, evicted: null });
     expect(pool.keys()).toEqual(["a", "b", "c"]);
   });

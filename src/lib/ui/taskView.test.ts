@@ -10,7 +10,9 @@ import {
   sanitizeCardFields,
   sanitizeHiddenStatuses,
   toggleHiddenStatus,
-  visibleBoardStatuses, canHideStatus} from "./taskView";
+  visibleBoardStatuses,
+  canHideStatus,
+} from "./taskView";
 
 describe("preference guards", () => {
   it("accepts only the layouts and densities the board can render", () => {
@@ -39,7 +41,11 @@ describe("sanitizeCardFields", () => {
   });
 
   it("normalizes order and duplicates so a stored list cannot reshuffle a card", () => {
-    expect(sanitizeCardFields(["labels", "repo", "labels", "owner"])).toEqual(["repo", "owner", "labels"]);
+    expect(sanitizeCardFields(["labels", "repo", "labels", "owner"])).toEqual([
+      "repo",
+      "owner",
+      "labels",
+    ]);
     expect(sanitizeCardFields([...TASK_CARD_FIELDS].reverse())).toEqual([...TASK_CARD_FIELDS]);
   });
 
@@ -69,7 +75,10 @@ describe("sanitizeHiddenStatuses", () => {
   });
 
   it("keeps status order and removes duplicates and unknown names", () => {
-    expect(sanitizeHiddenStatuses(["done", "backlog", "done", "archived"])).toEqual(["backlog", "done"]);
+    expect(sanitizeHiddenStatuses(["done", "backlog", "done", "archived"])).toEqual([
+      "backlog",
+      "done",
+    ]);
   });
 
   it("reads a hidden inbox as a hidden backlog only when backlog was hidden too", () => {
@@ -79,7 +88,12 @@ describe("sanitizeHiddenStatuses", () => {
     expect(sanitizeHiddenStatuses(["inbox", "done"])).toEqual(["done"]);
     expect(sanitizeHiddenStatuses(["inbox", "backlog"])).toEqual(["backlog"]);
     expect(sanitizeHiddenStatuses(["backlog", "inbox", "done"])).toEqual(["backlog", "done"]);
-    expect(sanitizeHiddenStatuses(["inbox", "ready", "in_progress", "review", "done"])).toEqual(["ready", "in_progress", "review", "done"]);
+    expect(sanitizeHiddenStatuses(["inbox", "ready", "in_progress", "review", "done"])).toEqual([
+      "ready",
+      "in_progress",
+      "review",
+      "done",
+    ]);
   });
 
   it("refuses a stored value that would leave the board with no columns", () => {
@@ -187,12 +201,16 @@ describe("hiddenColumnReport", () => {
   });
 
   it("lists three or more hidden columns as a readable sentence", () => {
-    expect(hiddenColumnReport(["backlog", "review", "done"], { backlog: 1, review: 1, done: 1 })?.summary)
-      .toBe("3 tasks in Backlog, Review and Done");
+    expect(
+      hiddenColumnReport(["backlog", "review", "done"], { backlog: 1, review: 1, done: 1 })
+        ?.summary,
+    ).toBe("3 tasks in Backlog, Review and Done");
   });
 
   it("treats a negative or sub-task count as no work rather than inventing some", () => {
-    expect(hiddenColumnReport(["done"], { done: -4 } as Partial<Record<TaskStatus, number>>)).toBeNull();
+    expect(
+      hiddenColumnReport(["done"], { done: -4 } as Partial<Record<TaskStatus, number>>),
+    ).toBeNull();
     // 0.4 is not a task. Truncating to 0 must report nothing, not "0 tasks".
     expect(hiddenColumnReport(["done"], { done: 0.4 })).toBeNull();
     expect(hiddenColumnReport(["done"], { done: 1.9 })).toEqual({

@@ -122,7 +122,9 @@ export const LOCATION_COPY: Record<
 
 export type LocationFilter = SecretLocation | "all";
 
-export function countByLocation(findings: readonly SecretFinding[]): Record<SecretLocation, number> {
+export function countByLocation(
+  findings: readonly SecretFinding[],
+): Record<SecretLocation, number> {
   const counts = Object.fromEntries(LOCATION_ORDER.map((l) => [l, 0])) as Record<
     SecretLocation,
     number
@@ -213,7 +215,8 @@ export function verdict(report: SecretsReport): Verdict {
       return {
         tone: "neutral",
         title: "No known secret shapes matched",
-        detail: `${report.engine || "The in-process scan"} read every file in scope. ${secondOpinionNote(report) ?? ""}`.trim(),
+        detail:
+          `${report.engine || "The in-process scan"} read every file in scope. ${secondOpinionNote(report) ?? ""}`.trim(),
       };
     }
     const partial = report.completeness === "partial";
@@ -259,7 +262,9 @@ function findingsDetail(report: SecretsReport): string {
   if (second) parts.push(second);
   const lost = report.findings_unreadable;
   if (lost > 0) {
-    parts.push(`${plural(lost, "finding")} couldn't be read and ${lost === 1 ? "is" : "are"} not listed.`);
+    parts.push(
+      `${plural(lost, "finding")} couldn't be read and ${lost === 1 ? "is" : "are"} not listed.`,
+    );
   }
   if (!report.git_status_known) {
     parts.push(
@@ -305,7 +310,9 @@ export function scopeNotes(report: SecretsReport): string[] {
       "Inline kingfisher:ignore comments are honored. Symbolic links are not followed.",
     );
   } else if (second.state === "unavailable") {
-    notes.push("Kingfisher was asked for a second opinion and did not finish; nothing here comes from it.");
+    notes.push(
+      "Kingfisher was asked for a second opinion and did not finish; nothing here comes from it.",
+    );
   }
   return notes;
 }

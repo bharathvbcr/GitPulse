@@ -34,9 +34,11 @@ export interface TaskEditorTabDescriptor {
   hint: string;
 }
 
-export const TASK_TAB_HINT_DRAFT = "What the work is, how it is scheduled, and the model's help with it.";
+export const TASK_TAB_HINT_DRAFT =
+  "What the work is, how it is scheduled, and the model's help with it.";
 export const TASK_TAB_HINT_SAVED = "What the work is and how it is scheduled.";
-export const AGENT_TAB_HINT = "Start coding agents on this saved revision, and follow the ones working on it.";
+export const AGENT_TAB_HINT =
+  "Start coding agents on this saved revision, and follow the ones working on it.";
 
 const ALL_SAVED: readonly TaskEditorTabDescriptor[] = Object.freeze([
   { id: "task", label: "Task", hint: TASK_TAB_HINT_SAVED },
@@ -118,5 +120,7 @@ export function editorTabHint(tab: TaskEditorTab, saved: boolean = true): string
  */
 export function editorTabBadge(tab: TaskEditorTab, counts: { working?: number }): number {
   const value = tab === "agent" ? counts.working : 0;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), 99) : 0;
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.min(Math.floor(value), 99)
+    : 0;
 }

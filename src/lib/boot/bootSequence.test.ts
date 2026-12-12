@@ -30,7 +30,9 @@ function createHarness(overrides: Partial<BootStepDeps> = {}) {
       log.push(`sync-recent-menu:[${paths.join("|")}]`);
     },
     handleRepoChanged: (path, change) => {
-      log.push(`handle-repo-changed:${path ?? "undefined"}${change ? `:${change.kinds.join("+")}` : ""}`);
+      log.push(
+        `handle-repo-changed:${path ?? "undefined"}${change ? `:${change.kinds.join("+")}` : ""}`,
+      );
     },
     listenRepoChanged: async (handler) => {
       log.push("listen-repo-changed");
@@ -209,7 +211,11 @@ describe("runBootSequence", () => {
     await runBootSequence(h.deps, [], {} as never);
     h.repoChangedHandler?.("/repos/live");
     h.repoChangedHandler?.(undefined);
-    h.repoChangedHandler?.("/repos/live", { kinds: ["refs", "objects"], paths: [], paths_truncated: false });
+    h.repoChangedHandler?.("/repos/live", {
+      kinds: ["refs", "objects"],
+      paths: [],
+      paths_truncated: false,
+    });
     expect(h.log).toContain("handle-repo-changed:/repos/live");
     // What moved travels with the event; dropping it here would refresh
     // every view for every event again.

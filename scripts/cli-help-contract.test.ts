@@ -28,7 +28,9 @@ const ENTRY_POINTS: Array<[string, { main: (argv: string[]) => number | Promise<
   ["vendor-crates", vendorCrates],
 ];
 
-async function captureLog(run: () => number | Promise<number>): Promise<{ code: number; text: string }> {
+async function captureLog(
+  run: () => number | Promise<number>,
+): Promise<{ code: number; text: string }> {
   const logged: string[] = [];
   const original = console.log;
   console.log = (...args: unknown[]) => void logged.push(args.join(" "));

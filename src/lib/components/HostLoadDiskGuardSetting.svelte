@@ -17,7 +17,13 @@
     type DiskGuard,
     type InputMode,
   } from "../stores/hostLoadStore";
-  import { GUARD_SPECS, MODE_LABELS, coverageProblem, fillProblem, type GuardId } from "../health/hostLoadInputs";
+  import {
+    GUARD_SPECS,
+    MODE_LABELS,
+    coverageProblem,
+    fillProblem,
+    type GuardId,
+  } from "../health/hostLoadInputs";
   import { fillRateLine } from "../health/hostLoad";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { loadOnce } from "../settings/loadOnce";
@@ -28,7 +34,8 @@
   const settings = $derived($hostLoadSettings);
   const stored = $derived(settings?.thresholds.disk_guard[guard]);
   const isDefault = $derived(
-    stored !== undefined && JSON.stringify(stored) === JSON.stringify(DEFAULT_THRESHOLDS.disk_guard[guard]),
+    stored !== undefined &&
+      JSON.stringify(stored) === JSON.stringify(DEFAULT_THRESHOLDS.disk_guard[guard]),
   );
 
   let busy = $state(false);
@@ -63,7 +70,10 @@
     error = "";
     try {
       await updateHostLoadSettings({
-        thresholds: { ...settings.thresholds, disk_guard: { ...settings.thresholds.disk_guard, [guard]: next } },
+        thresholds: {
+          ...settings.thresholds,
+          disk_guard: { ...settings.thresholds.disk_guard, [guard]: next },
+        },
       });
     } catch (cause) {
       error = explainError(cause);
@@ -75,7 +85,10 @@
 
   function chooseMode(select: HTMLSelectElement) {
     const mode = select.value as InputMode;
-    void save({ ...stored, mode } as DiskGuard[GuardId], () => (select.value = stored?.mode ?? "off"));
+    void save(
+      { ...stored, mode } as DiskGuard[GuardId],
+      () => (select.value = stored?.mode ?? "off"),
+    );
   }
 
   type Field = "elevated_within_min" | "severe_within_min" | "headroom_gib";
@@ -85,7 +98,9 @@
     const value = input.value.trim() === "" ? Number.NaN : Number(input.value);
     const next = { ...stored, [field]: value } as DiskGuard[GuardId];
     const problem =
-      guard === "fill" ? fillProblem(next as DiskGuard["fill"]) : coverageProblem(next as DiskGuard["coverage"]);
+      guard === "fill"
+        ? fillProblem(next as DiskGuard["fill"])
+        : coverageProblem(next as DiskGuard["coverage"]);
     const before = (stored as unknown as Record<Field, number>)[field];
     if (problem) {
       error = problem;
@@ -98,10 +113,27 @@
   const fields = $derived<readonly { field: Field; label: string; unit: string; step: number }[]>(
     guard === "fill"
       ? [
-          { field: "elevated_within_min", label: "Slow background work under", unit: "min to the floor", step: 5 },
-          { field: "severe_within_min", label: "Refuse launches under", unit: "min to the floor", step: 5 },
+          {
+            field: "elevated_within_min",
+            label: "Slow background work under",
+            unit: "min to the floor",
+            step: 5,
+          },
+          {
+            field: "severe_within_min",
+            label: "Refuse launches under",
+            unit: "min to the floor",
+            step: 5,
+          },
         ]
-      : [{ field: "headroom_gib", label: "Refuse a coverage build below", unit: "GiB free", step: 5 }],
+      : [
+          {
+            field: "headroom_gib",
+            label: "Refuse a coverage build below",
+            unit: "GiB free",
+            step: 5,
+          },
+        ],
   );
 </script>
 

@@ -227,7 +227,10 @@ describe(${JSON.stringify(suiteName)}, () => {
     expect(badJsonArg.exitCode).not.toBe(0);
     assertSandboxClean(sandbox);
 
-    const blockedOutputCases: Array<{ fileName: string; buildArgs: (outPath: string) => string[] }> = [
+    const blockedOutputCases: Array<{
+      fileName: string;
+      buildArgs: (outPath: string) => string[];
+    }> = [
       {
         fileName: "blocked-kebab-eq.json",
         buildArgs: (outPath) => ["--", `--output-file=${outPath}`],

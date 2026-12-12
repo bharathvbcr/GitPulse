@@ -6,7 +6,15 @@
    * line; a call with output expands again to show it.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
+  import {
+    ChevronRight,
+    LoaderCircle,
+    TriangleAlert,
+    FileCode2,
+    Ban,
+    Copy,
+    Check,
+  } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
   import { copyText } from "../../desktop/clipboard";

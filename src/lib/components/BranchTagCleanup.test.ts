@@ -40,7 +40,9 @@ describe("BranchTagCleanup tag retention", () => {
     // A tag is usually kept deliberately, so deletion is a per-row choice.
     const scan = functionBody(source, "scanTags");
     expect(scan).toContain("selectedTags = [];");
-    expect(source).toContain("selectedBranches = next.candidates.map((candidate) => candidate.name);");
+    expect(source).toContain(
+      "selectedBranches = next.candidates.map((candidate) => candidate.name);",
+    );
   });
 });
 
@@ -105,7 +107,9 @@ describe("BranchTagCleanup cleanup runs against the repository it asked about", 
   ])("%s names its repository before the confirm and stops on a refusal", (name, call) => {
     const body = functionBody(source, name);
     expect(body.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(body.indexOf("repoStore.captureTarget()")).toBeLessThan(body.indexOf("await askConfirm("));
+    expect(body.indexOf("repoStore.captureTarget()")).toBeLessThan(
+      body.indexOf("await askConfirm("),
+    );
     expect(body).toContain(call);
     expect(body).toContain("outcome.refused");
     expect(body).not.toMatch(/\$repoStore\.currentPath !== repo\) break/);

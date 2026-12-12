@@ -6,12 +6,7 @@
   import LazyMount from "./LazyMount.svelte";
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
@@ -94,8 +89,17 @@
     writeLaunchAtLogin,
     type LaunchAtLogin,
   } from "../desktop/launchAtLogin";
-  import { launchAtLoginMechanism, shortcutTextLabel, statusIconLocationName, statusIconSettingLabel } from "../ui/platformCopy";
-  import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
+  import {
+    launchAtLoginMechanism,
+    shortcutTextLabel,
+    statusIconLocationName,
+    statusIconSettingLabel,
+  } from "../ui/platformCopy";
+  import {
+    appleIntelligenceStatus,
+    appleReady,
+    type AppleIntelligenceStatus,
+  } from "../ai/appleIntelligence";
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
   import type { RefScope } from "../graph/refScope";
@@ -103,11 +107,7 @@
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
   import type { CodePercentageMode } from "../language/barStats";
-  import {
-    TAB_WIDTHS,
-    type DiffLayout,
-    type TabWidth,
-  } from "../ui/codeDisplay";
+  import { TAB_WIDTHS, type DiffLayout, type TabWidth } from "../ui/codeDisplay";
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
@@ -179,7 +179,10 @@
   // two CLIs the install ladder manages.
   const FIRST_AGENT_TOOL = "waylode_insights";
   // Backend setting keys the two limit rows write; `AgentLimitSetting` owns the IPC.
-  const LIMIT_FIELDS = { liveRuns: "max_live_runs", terminalSessions: "max_terminal_sessions" } as const;
+  const LIMIT_FIELDS = {
+    liveRuns: "max_live_runs",
+    terminalSessions: "max_terminal_sessions",
+  } as const;
   // The catalog ids of the host-load input rows, one per governor input.
   const HOST_LOAD_INPUT_ROWS = [
     "host-load-swap",
@@ -398,10 +401,11 @@
   $effect(() => {
     if (railSections.length === 0) return;
     if (!railSections.some((entry) => entry.id === activeSection)) {
-      untrack(() => { activeSection = railSections[0].id; });
+      untrack(() => {
+        activeSection = railSections[0].id;
+      });
     }
   });
-
 
   // --- Manvi deep links ----------------------------------------------------
   // A control elsewhere in the app that says "open Manvi" names a card, not a
@@ -555,7 +559,8 @@
       spyHeld = false;
     };
     body.addEventListener("scroll", onScroll, { passive: true });
-    for (const event of SPY_RELEASE_EVENTS) body.addEventListener(event, release, { passive: true });
+    for (const event of SPY_RELEASE_EVENTS)
+      body.addEventListener(event, release, { passive: true });
     return () => {
       cancelAnimationFrame(frame);
       body.removeEventListener("scroll", onScroll);
@@ -670,16 +675,12 @@
     displayedUpdate ? describeUpdateCheck(displayedUpdate) : null,
   );
   let updateUrl = $derived(displayedUpdate?.releaseUrl ?? "");
-  let installGuidance = $derived(
-    displayedUpdate ? describeInstallGuidance(displayedUpdate) : null,
-  );
+  let installGuidance = $derived(displayedUpdate ? describeInstallGuidance(displayedUpdate) : null);
   let checksumsCommand = $derived(
     displayedUpdate ? formatChecksumsCommand(displayedUpdate, $hostPlatform.os) : null,
   );
   let updateAlreadySkipped = $derived(
-    displayedUpdate
-      ? isDismissed(displayedUpdate, $interfaceStore.dismissedUpdateVersion)
-      : false,
+    displayedUpdate ? isDismissed(displayedUpdate, $interfaceStore.dismissedUpdateVersion) : false,
   );
   let installedBuildChannel = $derived(isBetaVersion(APP_VERSION) ? "beta" : "stable");
   let lastCheckedLabel = $derived(
@@ -738,7 +739,10 @@
     }
   }
 
-  function buildHostMcpConfig(host: "cursor" | "antigravity" | "opencode", binaryPath: string): string {
+  function buildHostMcpConfig(
+    host: "cursor" | "antigravity" | "opencode",
+    binaryPath: string,
+  ): string {
     if (!binaryPath) return "";
     if (host === "opencode") {
       return `${JSON.stringify({ mcp: { waylode: { type: "local", command: [binaryPath] } } }, null, 2)}\n`;
@@ -844,9 +848,17 @@
   }
 
   const GRAPH_WIDTH_OPTIONS: readonly { value: GraphWidthMode; label: string; title: string }[] = [
-    { value: "balanced", label: "Balanced", title: "Balanced width keeps commit messages prominent" },
+    {
+      value: "balanced",
+      label: "Balanced",
+      title: "Balanced width keeps commit messages prominent",
+    },
     { value: "wide", label: "Wide", title: "Wide graph viewport with more visible branch lanes" },
-    { value: "full", label: "Full", title: "Use all safe graph space while preserving commit details" },
+    {
+      value: "full",
+      label: "Full",
+      title: "Use all safe graph space while preserving commit details",
+    },
   ];
 
   const REF_SCOPE_OPTIONS: readonly { value: RefScope; label: string; title: string }[] = [
@@ -875,8 +887,16 @@
     label: string;
     title: string;
   }[] = [
-    { value: "auto", label: "Automatic", title: "Show words on header buttons when the window is wide enough" },
-    { value: "icons", label: "Icons only", title: "Keep header buttons to their icons at every width" },
+    {
+      value: "auto",
+      label: "Automatic",
+      title: "Show words on header buttons when the window is wide enough",
+    },
+    {
+      value: "icons",
+      label: "Icons only",
+      title: "Keep header buttons to their icons at every width",
+    },
   ];
 
   const DIAGNOSTICS_OPTIONS: readonly {
@@ -928,7 +948,6 @@
       label: String(width),
       title: `Render a tab as ${width} columns`,
     }));
-
 </script>
 
 {#if isOpen}

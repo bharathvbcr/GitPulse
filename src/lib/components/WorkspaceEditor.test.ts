@@ -6,7 +6,10 @@ const source = readFileSync(new URL("./WorkspaceEditor.svelte", import.meta.url)
 
 describe("WorkspaceEditor", () => {
   it("compiles", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "WorkspaceEditor.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "WorkspaceEditor.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
@@ -32,8 +35,12 @@ describe("WorkspaceEditor", () => {
   });
 
   it("keeps Save workspace in unpainted sheet chrome so glass cannot composite a black bar", () => {
-    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\{([^}]*)\}/)?.[1];
-    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
+    const header = source
+      .slice(source.indexOf("<style>"))
+      .match(/(?:^|})\s*header\{([^}]*)\}/)?.[1];
+    const footer = source
+      .slice(source.indexOf("<style>"))
+      .match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
     expect(header).toBeDefined();
     expect(footer).toBeDefined();
     expect(header).not.toContain("position:sticky");

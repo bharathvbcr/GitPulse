@@ -8,12 +8,18 @@ const queue = createPacedQueue({
   maxWaitMs: 1_000,
   restMs: 1_000,
   capacity: 64,
-  run: async (repoPath) => { await docsRefresh(repoPath, { background: true }); },
+  run: async (repoPath) => {
+    await docsRefresh(repoPath, { background: true });
+  },
   onError: (repoPath, error) => {
     const detail = error instanceof Error ? error.message : String(error);
     diagnostics.warn("docs-refresh", `${repoPath}: ${detail}`);
   },
-  onOverflow: () => diagnostics.warn("docs-refresh", "Background document refresh queue is full (64 repositories); additional repositories were not refreshed."),
+  onOverflow: () =>
+    diagnostics.warn(
+      "docs-refresh",
+      "Background document refresh queue is full (64 repositories); additional repositories were not refreshed.",
+    ),
 });
 
 export function onDocsRepoChanged(repoPath: string): void {

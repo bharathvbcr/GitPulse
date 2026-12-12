@@ -19,7 +19,9 @@ describe("background feature parity with Rust", () => {
     new URL("../../../src-tauri/src/tool_config.rs", import.meta.url),
     "utf8",
   );
-  const literal = /pub const KNOWN_BACKGROUND_FEATURES:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]/.exec(source);
+  const literal = /pub const KNOWN_BACKGROUND_FEATURES:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]/.exec(
+    source,
+  );
 
   it("finds the Rust constant", () => {
     expect(literal, "KNOWN_BACKGROUND_FEATURES is not in tool_config.rs").not.toBeNull();
@@ -53,7 +55,9 @@ function rustIds(name: string): string[] | null {
     new URL("../../../src-tauri/src/tool_config.rs", import.meta.url),
     "utf8",
   );
-  const found = new RegExp(`pub const ${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([^\\]]*)\\]`).exec(source);
+  const found = new RegExp(`pub const ${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([^\\]]*)\\]`).exec(
+    source,
+  );
   return found === null ? null : [...found[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }
 

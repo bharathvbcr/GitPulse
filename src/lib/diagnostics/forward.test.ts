@@ -182,7 +182,9 @@ describe("installLogForwarding", () => {
     second.error("ipc", "new failure");
     await vi.advanceTimersByTimeAsync(FORWARD_FLUSH_MS);
     expect(send).toHaveBeenCalledTimes(1);
-    expect((send.mock.calls[0][0] as FrontendLogEntry[]).map((e) => e.message)).toEqual(["new failure"]);
+    expect((send.mock.calls[0][0] as FrontendLogEntry[]).map((e) => e.message)).toEqual([
+      "new failure",
+    ]);
     stop();
   });
 

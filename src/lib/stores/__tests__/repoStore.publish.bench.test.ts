@@ -30,7 +30,12 @@ const invoke: InvokeFn = async (cmd, args) => {
   const path = String(args?.repoPath ?? "");
   switch (cmd) {
     case "cmd_resolve_repo":
-      return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+      return {
+        path,
+        name: path.split("/").pop(),
+        is_bare: false,
+        common_dir: `${path}/.git`,
+      } as never;
     case "cmd_list_branches":
     case "cmd_get_status":
       return [] as never;
@@ -52,7 +57,12 @@ async function storeWith(count: number) {
   savePersistedWorkspace(storage, {
     version: WORKSPACE_VERSION,
     tabs: Array.from({ length: count }, (_, i) => ({
-      path: `/code/r${i}`, pinned: false, viewTab: "work" as const, terminalOpen: false, searchQuery: "", selectedBranch: null,
+      path: `/code/r${i}`,
+      pinned: false,
+      viewTab: "work" as const,
+      terminalOpen: false,
+      searchQuery: "",
+      selectedBranch: null,
     })),
     activePath: "/code/r0",
     recents: [],
@@ -63,7 +73,12 @@ async function storeWith(count: number) {
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   await store.restoreWorkspace();
@@ -92,24 +107,31 @@ afterEach(() => {
 });
 
 describe("repoStore publish", () => {
-  it("stays cheap at 50 tabs, and the numbers are on record", async () => {
-    const SIZES = [1, 50, 500];
-    const PER_SAMPLE = 400;
-    const stores = await Promise.all(SIZES.map((count) => storeWith(count)));
-    for (const store of stores) publishes(store, PER_SAMPLE);
-    const best = SIZES.map(() => Infinity);
-    for (let round = 0; round < 15; round += 1) {
-      stores.forEach((store, index) => {
-        best[index] = Math.min(best[index], cpuMs(() => publishes(store, PER_SAMPLE)));
-      });
-    }
-    const perPublishUs = best.map((ms) => (ms * 1000) / PER_SAMPLE);
-    // Written to stdout directly: the runner hides the console of a passing test.
-    process.stdout.write(
-      `repoStore publish, min of 15 x ${PER_SAMPLE}: ${SIZES.map((count, i) => `${count} tabs ${perPublishUs[i].toFixed(1)} us`).join(", ")}\n`,
-    );
-    // Measured ~12 us at 50 tabs. 100 us is 8x that: slack for a loaded host,
-    // and well under what a per-tab serialisation or re-projection costs.
-    expect(perPublishUs[1]).toBeLessThan(100);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "stays cheap at 50 tabs, and the numbers are on record",
+    async () => {
+      const SIZES = [1, 50, 500];
+      const PER_SAMPLE = 400;
+      const stores = await Promise.all(SIZES.map((count) => storeWith(count)));
+      for (const store of stores) publishes(store, PER_SAMPLE);
+      const best = SIZES.map(() => Infinity);
+      for (let round = 0; round < 15; round += 1) {
+        stores.forEach((store, index) => {
+          best[index] = Math.min(
+            best[index],
+            cpuMs(() => publishes(store, PER_SAMPLE)),
+          );
+        });
+      }
+      const perPublishUs = best.map((ms) => (ms * 1000) / PER_SAMPLE);
+      // Written to stdout directly: the runner hides the console of a passing test.
+      process.stdout.write(
+        `repoStore publish, min of 15 x ${PER_SAMPLE}: ${SIZES.map((count, i) => `${count} tabs ${perPublishUs[i].toFixed(1)} us`).join(", ")}\n`,
+      );
+      // Measured ~12 us at 50 tabs. 100 us is 8x that: slack for a loaded host,
+      // and well under what a per-tab serialisation or re-projection costs.
+      expect(perPublishUs[1]).toBeLessThan(100);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });

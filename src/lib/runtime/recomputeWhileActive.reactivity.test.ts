@@ -29,7 +29,11 @@ function run(name: string, source: string): Record<string, unknown> {
   const compiled = compileModule(source, { generate: "client", filename: `${name}.svelte.js` });
   const file = join(work, `${name}.mjs`);
   writeFileSync(file, compiled.js.code);
-  const out = execFileSync(process.execPath, ["--conditions=browser", file], { cwd: ROOT, encoding: "utf8", timeout: 60_000 });
+  const out = execFileSync(process.execPath, ["--conditions=browser", file], {
+    cwd: ROOT,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
   return JSON.parse(out.trim().split("\n").at(-1) ?? "{}");
 }
 
@@ -49,7 +53,9 @@ const fleetNow = fromStore(fleet);
 
 describe("derived work under Svelte's reactivity runtime", () => {
   it("control: a plain derived recomputes on every publish, so the harness can see work", () => {
-    const result = run("control", `${STORES}
+    const result = run(
+      "control",
+      `${STORES}
       const counts = { facts: 0 };
       const seen = [];
       const stop = $effect.root(() => {
@@ -60,12 +66,15 @@ describe("derived work under Svelte's reactivity runtime", () => {
       for (let i = 0; i < 5; i++) { publishRepo(); flushSync(); }
       console.log(JSON.stringify({ counts, seen }));
       stop();
-    `);
+    `,
+    );
     expect(result).toEqual({ counts: { facts: 6 }, seen: [1, 2, 3, 4, 5, 6] });
   });
 
   it("a hidden Fleet-shaped chain does no work on publishes, and is current the moment it is shown", () => {
-    const result = run("fleet", `${STORES}
+    const result = run(
+      "fleet",
+      `${STORES}
       import { recomputeWhileActive } from "${HELPER}";
       const view = $state({ active: false });
       const counts = { facts: 0, recents: 0, rows: 0 };
@@ -91,7 +100,8 @@ describe("derived work under Svelte's reactivity runtime", () => {
       const hiddenAgain = { ...counts };
       console.log(JSON.stringify({ mounted, hidden, shown, live, hiddenAgain, seen }));
       stop();
-    `);
+    `,
+    );
     // Mounted hidden: each derived computed once, so the view is not empty.
     expect(result.mounted).toEqual({ facts: 1, recents: 1, rows: 1 });
     // Ten publishes while hidden: nothing recomputed.
@@ -99,7 +109,11 @@ describe("derived work under Svelte's reactivity runtime", () => {
     // Shown: each recomputed once, from the latest data (tabs 6, snapshot 6).
     expect(result.shown).toEqual({ facts: 2, recents: 2, rows: 2 });
     // What the view showed: the mount, the moment it was shown (latest data), the live publish; nothing while hidden.
-    expect(result.seen).toEqual([[1, 11, 1], [6, 66, 6], [7, 77, 6]]);
+    expect(result.seen).toEqual([
+      [1, 11, 1],
+      [6, 66, 6],
+      [7, 77, 6],
+    ]);
     // Live while shown: a publish recomputes the chain that reads it.
     expect((result.live as Record<string, number>).facts).toBe(3);
     // Hidden again: quiet again.

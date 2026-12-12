@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { createFitScheduler, FIT_BURST_MAX_WAIT_MS, FIT_BURST_QUIET_MS, FIT_DRAG_SETTLE_MS, FIT_MIN_INTERVAL_MS } from "./fitSchedule";
+import {
+  createFitScheduler,
+  FIT_BURST_MAX_WAIT_MS,
+  FIT_BURST_QUIET_MS,
+  FIT_DRAG_SETTLE_MS,
+  FIT_MIN_INTERVAL_MS,
+} from "./fitSchedule";
 
 /** A clock, timers and animation frames that only move when the test says so. */
 function rig(minIntervalMs?: number) {
@@ -13,25 +19,63 @@ function rig(minIntervalMs?: number) {
   let size = 0;
   const fitted: number[] = [];
   const fitTimes: number[] = [];
-  const scheduler = createFitScheduler(() => { runs++; fitted.push(size); fitTimes.push(time); }, {
-    minIntervalMs,
-    now: () => time,
-    setTimer: (run, ms) => { const handle = nextHandle++; timers.set(handle, { at: time + ms, run }); return handle; },
-    clearTimer: (handle) => { timers.delete(handle as number); },
-    raf: (callback) => { const handle = nextHandle++; frames.set(handle, () => callback(time)); return handle; },
-    caf: (handle) => { frames.delete(handle); },
-  });
+  const scheduler = createFitScheduler(
+    () => {
+      runs++;
+      fitted.push(size);
+      fitTimes.push(time);
+    },
+    {
+      minIntervalMs,
+      now: () => time,
+      setTimer: (run, ms) => {
+        const handle = nextHandle++;
+        timers.set(handle, { at: time + ms, run });
+        return handle;
+      },
+      clearTimer: (handle) => {
+        timers.delete(handle as number);
+      },
+      raf: (callback) => {
+        const handle = nextHandle++;
+        frames.set(handle, () => callback(time));
+        return handle;
+      },
+      caf: (handle) => {
+        frames.delete(handle);
+      },
+    },
+  );
   const advance = (ms: number) => {
     time += ms;
     for (const [handle, timer] of [...timers]) {
-      if (timer.at <= time) { timers.delete(handle); timer.run(); }
+      if (timer.at <= time) {
+        timers.delete(handle);
+        timer.run();
+      }
     }
   };
   const paint = () => {
-    for (const [handle, run] of [...frames]) { frames.delete(handle); run(); }
+    for (const [handle, run] of [...frames]) {
+      frames.delete(handle);
+      run();
+    }
   };
-  const resize = (next: number) => { size = next; scheduler.observed(); };
-  return { scheduler, advance, paint, resize, fitted, fitTimes, runs: () => runs, pendingTimers: () => timers.size, pendingFrames: () => frames.size };
+  const resize = (next: number) => {
+    size = next;
+    scheduler.observed();
+  };
+  return {
+    scheduler,
+    advance,
+    paint,
+    resize,
+    fitted,
+    fitTimes,
+    runs: () => runs,
+    pendingTimers: () => timers.size,
+    pendingFrames: () => frames.size,
+  };
 }
 
 describe("fit scheduler: layout requests", () => {
@@ -44,7 +88,10 @@ describe("fit scheduler: layout requests", () => {
   it("coalesces a burst inside the interval into one trailing fit", () => {
     const r = rig();
     r.scheduler.request();
-    for (let i = 0; i < 5; i++) { r.advance(4); r.scheduler.request(); }
+    for (let i = 0; i < 5; i++) {
+      r.advance(4);
+      r.scheduler.request();
+    }
     expect(r.runs()).toBe(1);
     expect(r.pendingTimers()).toBe(1);
     r.advance(FIT_MIN_INTERVAL_MS);
@@ -55,7 +102,10 @@ describe("fit scheduler: layout requests", () => {
   it("never fits more often than the interval during a sustained drag", () => {
     const r = rig();
     // 60 frames of 16 ms, a request on each.
-    for (let frame = 0; frame < 60; frame++) { r.scheduler.request(); r.advance(16); }
+    for (let frame = 0; frame < 60; frame++) {
+      r.scheduler.request();
+      r.advance(16);
+    }
     r.advance(FIT_MIN_INTERVAL_MS);
     const elapsed = 60 * 16;
     expect(r.runs()).toBeLessThanOrEqual(Math.ceil(elapsed / FIT_MIN_INTERVAL_MS) + 1);
@@ -100,7 +150,11 @@ describe("fit scheduler: observer-driven size changes", () => {
 
   it("holds a continuing burst and fits it once after it goes quiet", () => {
     const r = rig();
-    for (let frame = 0; frame < 50; frame++) { r.scheduler.observed(); r.advance(16); r.paint(); }
+    for (let frame = 0; frame < 50; frame++) {
+      r.scheduler.observed();
+      r.advance(16);
+      r.paint();
+    }
     // The first change fitted; the other 49 were held, not throttled into a run every 32 ms.
     expect(r.runs()).toBe(1);
     r.advance(FIT_BURST_QUIET_MS);
@@ -117,8 +171,13 @@ describe("fit scheduler: observer-driven size changes", () => {
     // burst's second change: the hold must run to the end of the burst, not to the quiet
     // interval after its second change, or the PTY is told size 7 and then size 8.
     r.resize(1);
-    for (let size = 2; size <= 7; size++) { r.advance(16); r.resize(size); }
-    r.advance(20); r.paint(); r.resize(8);
+    for (let size = 2; size <= 7; size++) {
+      r.advance(16);
+      r.resize(size);
+    }
+    r.advance(20);
+    r.paint();
+    r.resize(8);
     r.advance(FIT_BURST_QUIET_MS);
     r.paint();
     // The first change was fitted at once; the burst after it is one fit, of the last size.
@@ -147,7 +206,11 @@ describe("fit scheduler: observer-driven size changes", () => {
     r.scheduler.request("spawn");
     r.advance(16);
     r.resize(1);
-    for (let size = 2; size <= 20; size++) { r.advance(16); r.resize(size); r.paint(); }
+    for (let size = 2; size <= 20; size++) {
+      r.advance(16);
+      r.resize(size);
+      r.paint();
+    }
     expect(r.runs()).toBeLessThanOrEqual(4);
     r.advance(FIT_BURST_QUIET_MS);
     r.paint();
@@ -216,7 +279,11 @@ describe("fit scheduler: observer-driven size changes", () => {
       const r = rig();
       r.scheduler.request("spawn");
       r.advance(150);
-      for (let size = 1; size <= 30; size++) { r.resize(size); r.advance(frameMs); r.paint(); }
+      for (let size = 1; size <= 30; size++) {
+        r.resize(size);
+        r.advance(frameMs);
+        r.paint();
+      }
       r.advance(FIT_BURST_QUIET_MS * 2);
       r.paint();
       expect(r.fitted, `frame ${frameMs} ms`).toEqual([0, 1, 30]);
@@ -227,7 +294,11 @@ describe("fit scheduler: observer-driven size changes", () => {
     // The WebKit harness runs rAF at 33 ms: 51 frames take 1.7 s, then the final jump.
     for (const frameMs of [16, 33]) {
       const r = rig();
-      for (let frame = 0; frame < 51; frame++) { r.resize(1300 - frame * 12); r.advance(frameMs); r.paint(); }
+      for (let frame = 0; frame < 51; frame++) {
+        r.resize(1300 - frame * 12);
+        r.advance(frameMs);
+        r.paint();
+      }
       r.resize(560);
       r.advance(400);
       r.paint();
@@ -250,7 +321,11 @@ describe("fit scheduler: observer-driven size changes", () => {
       r.resize(560);
       r.advance(400);
       r.paint();
-      expect(r.fitted, `stalls at ${stalls.join(", ")}`).toEqual([1300, ...stalls.flatMap((at) => [width(at), width(at + 1)]), 560]);
+      expect(r.fitted, `stalls at ${stalls.join(", ")}`).toEqual([
+        1300,
+        ...stalls.flatMap((at) => [width(at), width(at + 1)]),
+        560,
+      ]);
     }
   });
 
@@ -258,14 +333,20 @@ describe("fit scheduler: observer-driven size changes", () => {
     const r = rig();
     // One change every 50 ms for 10 s: nothing announces it (no drag, no window event).
     const changes = 201;
-    for (let step = 0; step < changes; step++) { r.resize(step + 1); r.advance(50); r.paint(); }
+    for (let step = 0; step < changes; step++) {
+      r.resize(step + 1);
+      r.advance(50);
+      r.paint();
+    }
     const burstEnd = 1000 + changes * 50;
     const during = r.fitTimes.filter((at) => at < burstEnd);
     // The first change fits at once; then the burst is fitted each time the cap runs out,
     // not only at its two ends...
     expect(during.length).toBeGreaterThanOrEqual(3);
     // ...but never faster than the cap, so a normal drag is still not a stream of resizes.
-    expect(during.length).toBeLessThanOrEqual(2 + Math.floor(changes * 50 / FIT_BURST_MAX_WAIT_MS));
+    expect(during.length).toBeLessThanOrEqual(
+      2 + Math.floor((changes * 50) / FIT_BURST_MAX_WAIT_MS),
+    );
     for (let i = 2; i < during.length; i++) {
       expect(during[i] - during[i - 1]).toBeGreaterThanOrEqual(FIT_BURST_MAX_WAIT_MS);
     }
@@ -279,7 +360,11 @@ describe("fit scheduler: observer-driven size changes", () => {
 
   it("does not cap a burst that is shorter than FIT_BURST_MAX_WAIT_MS", () => {
     const r = rig();
-    for (let step = 0; step < 40; step++) { r.resize(step + 1); r.advance(16); r.paint(); }
+    for (let step = 0; step < 40; step++) {
+      r.resize(step + 1);
+      r.advance(16);
+      r.paint();
+    }
     expect(r.fitted).toEqual([1]);
     r.advance(FIT_BURST_QUIET_MS);
     r.paint();
@@ -348,7 +433,10 @@ describe("fit scheduler: settling on show", () => {
     const frames: Array<() => void> = [];
     const scheduler = createFitScheduler(() => order.push("fit"), {
       now: () => time,
-      raf: (callback) => { frames.push(() => callback(time)); return frames.length; },
+      raf: (callback) => {
+        frames.push(() => callback(time));
+        return frames.length;
+      },
       caf: () => {},
     });
     const after = () => order.push("after");
@@ -366,7 +454,9 @@ describe("fit scheduler: teardown", () => {
     r.scheduler.request();
     r.advance(5);
     r.scheduler.request();
-    r.scheduler.settle(() => { throw new Error("after must not run"); });
+    r.scheduler.settle(() => {
+      throw new Error("after must not run");
+    });
     r.scheduler.cancel();
     expect(r.pendingTimers()).toBe(0);
     expect(r.pendingFrames()).toBe(0);

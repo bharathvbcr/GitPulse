@@ -14,7 +14,10 @@ afterEach(() => {
 
 describe("consoleLaunchRequests", () => {
   it("queues and consumes one command", () => {
-    enqueueConsoleLaunch({ command: "cargo install --git x --locked --force devmap-cli", label: "Install" });
+    enqueueConsoleLaunch({
+      command: "cargo install --git x --locked --force devmap-cli",
+      label: "Install",
+    });
     expect(get(consoleLaunchRequests)).toHaveLength(1);
     const got = consumeConsoleLaunch();
     expect(got?.label).toBe("Install");
@@ -32,9 +35,9 @@ describe("consoleLaunchRequests", () => {
   });
 
   it("refuses a command larger than the console bound", () => {
-    expect(() =>
-      enqueueConsoleLaunch({ command: "x".repeat(9000), label: "big" }),
-    ).toThrow(/bound|long|large/i);
+    expect(() => enqueueConsoleLaunch({ command: "x".repeat(9000), label: "big" })).toThrow(
+      /bound|long|large/i,
+    );
   });
 
   it("caps the waiting queue at two", () => {

@@ -114,9 +114,11 @@ function parseArgs(argv) {
   if (out.repos.length === 0 && out.synthetic === 0) {
     throw new Error("pass at least one --repo <clone source> or --synthetic <files>");
   }
-  if (!Number.isInteger(out.synthetic) || out.synthetic < 0) throw new Error("--synthetic must be >= 0");
+  if (!Number.isInteger(out.synthetic) || out.synthetic < 0)
+    throw new Error("--synthetic must be >= 0");
   if (!Number.isInteger(out.rounds) || out.rounds < 1) throw new Error("--rounds must be >= 1");
-  if (!Number.isInteger(out.untracked) || out.untracked < 0) throw new Error("--untracked must be >= 0");
+  if (!Number.isInteger(out.untracked) || out.untracked < 0)
+    throw new Error("--untracked must be >= 0");
   return out;
 }
 
@@ -147,7 +149,12 @@ function insideScratch(path) {
  * @param {NodeJS.ProcessEnv} [env]
  */
 function git(cwd, args, env = gitEnv()) {
-  const result = spawnSync("git", args, { cwd, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  const result = spawnSync("git", args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+  });
   if (result.error) throw result.error;
   return result;
 }
@@ -159,7 +166,8 @@ function git(cwd, args, env = gitEnv()) {
  * @param {string} value
  */
 function setLocalConfig(cloneDir, key, value) {
-  if (!insideScratch(cloneDir)) throw new Error(`refusing to write config outside the scratch root: ${cloneDir}`);
+  if (!insideScratch(cloneDir))
+    throw new Error(`refusing to write config outside the scratch root: ${cloneDir}`);
   const result = git(cloneDir, ["config", "--local", key, value]);
   if (result.status !== 0) throw new Error(`git config ${key} failed: ${result.stderr}`);
 }
@@ -212,7 +220,8 @@ function timeStatus(cloneDir, mode) {
   const started = performance.now();
   const result = git(cloneDir, argv, env);
   const elapsed = performance.now() - started;
-  if (result.status !== 0) throw new Error(`git ${argv.join(" ")} failed in ${cloneDir}: ${result.stderr}`);
+  if (result.status !== 0)
+    throw new Error(`git ${argv.join(" ")} failed in ${cloneDir}: ${result.stderr}`);
   const entries = result.stdout.split("\0").filter(Boolean).length;
   return { ms: elapsed, entries };
 }
@@ -233,7 +242,12 @@ function quantile(sorted, q) {
  */
 function summarize(samples) {
   const sorted = [...samples].sort((a, b) => a - b);
-  return { n: sorted.length, min: sorted[0], p50: quantile(sorted, 0.5), max: sorted[sorted.length - 1] };
+  return {
+    n: sorted.length,
+    min: sorted[0],
+    p50: quantile(sorted, 0.5),
+    max: sorted[sorted.length - 1],
+  };
 }
 
 /**
@@ -242,7 +256,9 @@ function summarize(samples) {
  */
 function processCost(pids) {
   if (pids.length === 0) return { processes: 0, rss_kb: 0, cpu_seconds: 0 };
-  const result = spawnSync("ps", ["-o", "rss=,cputime=", "-p", pids.join(",")], { encoding: "utf8" });
+  const result = spawnSync("ps", ["-o", "rss=,cputime=", "-p", pids.join(",")], {
+    encoding: "utf8",
+  });
   let rss = 0;
   let cpu = 0;
   for (const line of (result.stdout ?? "").split("\n")) {
@@ -271,7 +287,9 @@ function idleWakeups(pids, seconds) {
       ["-l", "2", "-s", String(seconds), "-pid", String(pid), "-stats", "pid,idlew"],
       { encoding: "utf8" },
     );
-    const lines = (result.stdout ?? "").split("\n").filter((line) => new RegExp(`^${pid}\\s`).test(line.trim()));
+    const lines = (result.stdout ?? "")
+      .split("\n")
+      .filter((line) => new RegExp(`^${pid}\\s`).test(line.trim()));
     const last = lines[lines.length - 1];
     if (!last) return null;
     const value = Number(last.trim().split(/\s+/)[1]);
@@ -315,26 +333,43 @@ function makeSyntheticRepo(dir, files) {
     GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
     GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
   });
-  for (const args of [["init", "--quiet"], ["config", "--local", "commit.gpgsign", "false"], ["config", "--local", "gc.auto", "0"], ["config", "--local", "maintenance.auto", "false"]]) {
-    if (git(dir, args, env).status !== 0) throw new Error(`git ${args.join(" ")} failed in the synthetic source`);
+  for (const args of [
+    ["init", "--quiet"],
+    ["config", "--local", "commit.gpgsign", "false"],
+    ["config", "--local", "gc.auto", "0"],
+    ["config", "--local", "maintenance.auto", "false"],
+  ]) {
+    if (git(dir, args, env).status !== 0)
+      throw new Error(`git ${args.join(" ")} failed in the synthetic source`);
   }
   const perDir = 200;
   for (let group = 0; group < Math.ceil(files / perDir); group += 1) {
     const sub = join(dir, "src", `pkg${String(group).padStart(4, "0")}`);
     mkdirSync(sub, { recursive: true });
     for (let i = 0; i < Math.min(perDir, files - group * perDir); i += 1) {
-      writeFileSync(join(sub, `file${i}.rs`), `pub fn f${group}_${i}() -> u32 { ${group * 1000 + i} }\n`);
+      writeFileSync(
+        join(sub, `file${i}.rs`),
+        `pub fn f${group}_${i}() -> u32 { ${group * 1000 + i} }\n`,
+      );
     }
   }
-  for (const args of [["add", "-A"], ["commit", "--quiet", "-m", "synthetic"]]) {
-    if (git(dir, args, env).status !== 0) throw new Error(`git ${args.join(" ")} failed in the synthetic source`);
+  for (const args of [
+    ["add", "-A"],
+    ["commit", "--quiet", "-m", "synthetic"],
+  ]) {
+    if (git(dir, args, env).status !== 0)
+      throw new Error(`git ${args.join(" ")} failed in the synthetic source`);
   }
 }
 
 /** @param {string} cloneDir */
 function stopDaemon(cloneDir) {
   // `stop` on a clone with no daemon exits non-zero; that is fine.
-  spawnSync("git", ["fsmonitor--daemon", "stop"], { cwd: cloneDir, env: gitEnv(), encoding: "utf8" });
+  spawnSync("git", ["fsmonitor--daemon", "stop"], {
+    cwd: cloneDir,
+    env: gitEnv(),
+    encoding: "utf8",
+  });
 }
 
 async function main() {
@@ -374,7 +409,10 @@ async function main() {
   let failure = null;
   try {
     /** @type {Array<{ path: string, label: string }>} */
-    const sources = args.repos.map((path) => ({ path, label: path.split(sep).filter(Boolean).pop() ?? path }));
+    const sources = args.repos.map((path) => ({
+      path,
+      label: path.split(sep).filter(Boolean).pop() ?? path,
+    }));
     if (args.synthetic > 0) {
       const path = join(workDir, "synthetic-source");
       makeSyntheticRepo(path, args.synthetic);
@@ -408,7 +446,12 @@ async function main() {
       // Cold: the first GitPulse-style status after configuration, before any priming.
       for (const { variant, dir } of variantClones) {
         const cold = timeStatus(dir, "gitpulse");
-        row.variants[variant.name] = { cold_ms: cold.ms, entries: cold.entries, gitpulse: [], plain: [] };
+        row.variants[variant.name] = {
+          cold_ms: cold.ms,
+          entries: cold.entries,
+          gitpulse: [],
+          plain: [],
+        };
       }
 
       // The user's own `git status` runs (twice) prime the untracked cache and start the daemon.
@@ -418,7 +461,9 @@ async function main() {
       }
       // Is the untracked cache really in effect? Its index extension is `UNTR`.
       for (const { variant, dir } of variantClones) {
-        row.variants[variant.name].index_has_untracked_cache = readFileSync(join(dir, ".git", "index")).includes("UNTR");
+        row.variants[variant.name].index_has_untracked_cache = readFileSync(
+          join(dir, ".git", "index"),
+        ).includes("UNTR");
       }
       // Give a freshly started daemon a moment to finish its initial scan.
       await new Promise((done) => setTimeout(done, 1500));
@@ -428,7 +473,9 @@ async function main() {
         for (let round = 0; round < args.rounds; round += 1) {
           for (let k = 0; k < variantClones.length; k += 1) {
             const { variant, dir } = variantClones[(k + round) % variantClones.length];
-            /** @type {number[]} */ (row.variants[variant.name][mode]).push(timeStatus(dir, mode).ms);
+            /** @type {number[]} */ (row.variants[variant.name][mode]).push(
+              timeStatus(dir, mode).ms,
+            );
           }
         }
       }
@@ -472,7 +519,9 @@ async function main() {
   printReport(report);
   if (args.json) writeFileSync(args.json, `${JSON.stringify(report, null, 2)}\n`);
   if (leaked.length > 0) {
-    console.error(`FAIL: ${leaked.length} fsmonitor daemon(s) outlived the run: ${leaked.join(", ")}`);
+    console.error(
+      `FAIL: ${leaked.length} fsmonitor daemon(s) outlived the run: ${leaked.join(", ")}`,
+    );
     process.exitCode = 1;
   }
 }
@@ -489,8 +538,12 @@ function printReport(report) {
       `${report.host.cpus} cpus, load average ${report.host.loadavg_start[0].toFixed(1)} at start`,
   );
   for (const row of report.repos) {
-    console.log(`\n${row.repo} (${row.tracked_files} tracked files). ms, min / p50 of warm rounds; cold = first status`);
-    console.log("variant         cold   gitpulse(min/p50)   plain(min/p50)   (* = UNTR extension present in the index)");
+    console.log(
+      `\n${row.repo} (${row.tracked_files} tracked files). ms, min / p50 of warm rounds; cold = first status`,
+    );
+    console.log(
+      "variant         cold   gitpulse(min/p50)   plain(min/p50)   (* = UNTR extension present in the index)",
+    );
     const base = row.variants.default;
     for (const [name, result] of Object.entries(row.variants)) {
       const warm = /** @type {{ gitpulse: Summary, plain: Summary }} */ (result);
@@ -510,7 +563,9 @@ function printReport(report) {
       );
     }
   }
-  console.log(`\nfsmonitor daemons before: ${report.daemons_before}; leaked after cleanup: ${report.daemons_leaked}`);
+  console.log(
+    `\nfsmonitor daemons before: ${report.daemons_before}; leaked after cleanup: ${report.daemons_leaked}`,
+  );
 }
 
 await main();

@@ -59,7 +59,7 @@ function runeFiles(dir: string): string[] {
  * that string reads exactly like a variable read. Every such false positive is
  * a check that eventually gets deleted for crying wolf.
  */
-export function blankNonCode(src: string): string {
+function blankNonCode(src: string): string {
   const out = src.split("");
   let i = 0;
   const blank = (from: number, to: number) => {
@@ -100,7 +100,7 @@ export function blankNonCode(src: string): string {
 }
 
 /** Text of the balanced pair starting at `open`. */
-export function balanced(src: string, open: number, o = "(", c = ")"): string {
+function balanced(src: string, open: number, o = "(", c = ")"): string {
   let i = open;
   let depth = 0;
   do {
@@ -124,23 +124,34 @@ const word = (name: string) => escapeRegExp(name);
 const OWN = String.raw`(?<![\w$])(?<!(?:^|[^.])\.\s*)`;
 const END = String.raw`(?![\w$])`;
 
-export function countWrites(region: string, name: string): { plain: number; compound: number } {
+function countWrites(region: string, name: string): { plain: number; compound: number } {
   const n = `${OWN}${word(name)}`;
   const prop = `(?:\\.[A-Za-z_$][\\w$]*|\\[[^\\]]+\\])+`;
   const plain = [...region.matchAll(new RegExp(`(?<![=!<>+\\-*/%&|^])${n}\\s*=(?!=)`, "g"))].length;
   const compound =
-    [...region.matchAll(new RegExp(`${n}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)=)`, "g"))].length +
+    [
+      ...region.matchAll(
+        new RegExp(`${n}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)=)`, "g"),
+      ),
+    ].length +
     [...region.matchAll(new RegExp(`(?:\\+\\+|--)\\s*${n}${END}`, "g"))].length +
     // `$state` is a proxy: `scanned.path = x` reads and writes the same
     // binding. Counting only `scanned =` missed the HealthPanel shape.
-    [...region.matchAll(new RegExp(`${n}${prop}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)?=(?!=))`, "g"))].length +
+    [
+      ...region.matchAll(
+        new RegExp(
+          `${n}${prop}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)?=(?!=))`,
+          "g",
+        ),
+      ),
+    ].length +
     [...region.matchAll(new RegExp(`(?:\\+\\+|--)\\s*${n}${prop}`, "g"))].length;
   return { plain, compound };
 }
 
 /** Occurrences that are not a plain assignment target — i.e. tracked reads.
  *  A compound assignment counts as a read, because it is one. */
-export function countReads(region: string, name: string): number {
+function countReads(region: string, name: string): number {
   const all = [...region.matchAll(new RegExp(`${OWN}${word(name)}${END}`, "g"))].length;
   return all - countWrites(region, name).plain;
 }
@@ -159,7 +170,7 @@ function stripUntracked(region: string): string {
 
 /** Blank the argument lists of synchronous-callback APIs so a subscribe /
  *  map body stays check (1) and is not also reported as an effect-body loop. */
-export function stripSyncCallbackArgs(region: string): string {
+function stripSyncCallbackArgs(region: string): string {
   const out = region.split("");
   const re = new RegExp(SYNC_CALLBACK_APIS.source, "g");
   for (const sc of region.matchAll(re)) {
@@ -173,7 +184,7 @@ export function stripSyncCallbackArgs(region: string): string {
 }
 
 /** `$foo` auto-subscriptions that are Svelte runes, not stores. */
-export const SVELTE_RUNES = new Set([
+const SVELTE_RUNES = new Set([
   "state",
   "derived",
   "effect",
@@ -183,7 +194,10 @@ export const SVELTE_RUNES = new Set([
   "host",
 ]);
 
-const STORE_WRITE = new RegExp(String.raw`${OWN}([A-Za-z_$][\w$]*)\.(set|update|setError)\s*\(`, "g");
+const STORE_WRITE = new RegExp(
+  String.raw`${OWN}([A-Za-z_$][\w$]*)\.(set|update|setError)\s*\(`,
+  "g",
+);
 
 /** `$name` auto-subscriptions, by store name. */
 const STORE_READ = new RegExp(String.raw`${OWN}\$([A-Za-z_$][\w$]*)`, "g");
@@ -252,7 +266,10 @@ function collectFromScript(
   raw: string,
   code: string,
   offset: number,
-): Pick<ScanResult, "violations" | "effects" | "callbackSites" | "storeSites" | "statesSeen" | "runeModules"> {
+): Pick<
+  ScanResult,
+  "violations" | "effects" | "callbackSites" | "storeSites" | "statesSeen" | "runeModules"
+> {
   const violations: Violation[] = [];
   let effects = 0;
   let callbackSites = 0;
@@ -329,7 +346,8 @@ function collectFromScript(
       const name = wm[1];
       const method = wm[2];
       if (!storeReads.has(name)) continue;
-      const reads = [...storeRegion.matchAll(new RegExp(`${OWN}\\$${word(name)}${END}`, "g"))].length;
+      const reads = [...storeRegion.matchAll(new RegExp(`${OWN}\\$${word(name)}${END}`, "g"))]
+        .length;
       violations.push({
         file: fileName,
         line,
@@ -344,7 +362,7 @@ function collectFromScript(
   return { violations, effects, callbackSites, storeSites, statesSeen, runeModules };
 }
 
-export function scanSnippet(src: string): ScanResult {
+function scanSnippet(src: string): ScanResult {
   const code = blankNonCode(src);
   const part = collectFromScript("snippet.svelte.ts", src, code, 0);
   return {
@@ -358,7 +376,7 @@ export function scanSnippet(src: string): ScanResult {
   };
 }
 
-export function scan(): ScanResult {
+function scan(): ScanResult {
   const violations: Violation[] = [];
   let effects = 0;
   let callbackSites = 0;
@@ -379,7 +397,15 @@ export function scan(): ScanResult {
       runeModules += part.runeModules;
     }
   }
-  return { violations, files: files.length, runeModules, effects, callbackSites, storeSites, statesSeen };
+  return {
+    violations,
+    files: files.length,
+    runeModules,
+    effects,
+    callbackSites,
+    storeSites,
+    statesSeen,
+  };
 }
 
 function formatViolation(v: Violation): string {
@@ -483,7 +509,9 @@ describe("no $effect reads the state it writes through a synchronous callback", 
     const pulse = scanSnippet(pulseLoaded);
     expect(pulse.violations.some((v) => v.api === "body" && v.state === "loadedPath")).toBe(true);
     const storage = scanSnippet(storageBody);
-    expect(storage.violations.some((v) => v.api === "body" && v.state === "historyVersion")).toBe(true);
+    expect(storage.violations.some((v) => v.api === "body" && v.state === "historyVersion")).toBe(
+      true,
+    );
     const fixed = scanSnippet(`
       let loadedPath = null;
       $effect(() => {
@@ -528,7 +556,9 @@ describe("no $effect reads the state it writes through a synchronous callback", 
     expect(setShape.violations.some((v) => v.state === "items" && v.api === "set")).toBe(true);
     const updateShape = scanSnippet(`
       $effect(() => { const v = $items; items.update((n) => n); });`);
-    expect(updateShape.violations.some((v) => v.state === "items" && v.api === "update")).toBe(true);
+    expect(updateShape.violations.some((v) => v.state === "items" && v.api === "update")).toBe(
+      true,
+    );
   });
 
   it("flags $state property mutation in an $effect body", () => {

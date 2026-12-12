@@ -6,11 +6,9 @@ import {
   type GuardElementLike,
 } from "./shortcutGuards";
 
-function el(opts: {
-  tagName?: string;
-  isContentEditable?: boolean;
-  matchesClosest?: string[];
-} = {}): GuardElementLike {
+function el(
+  opts: { tagName?: string; isContentEditable?: boolean; matchesClosest?: string[] } = {},
+): GuardElementLike {
   const selectors = opts.matchesClosest ?? [];
   return {
     tagName: opts.tagName ?? "DIV",
@@ -43,11 +41,29 @@ describe("shortcutGuards", () => {
 
     expect(isSurfaceShortcutEligible(visibleRoot, el({ tagName: "BODY" }), cleanDoc)).toBe(true);
     expect(isSurfaceShortcutEligible(visibleRoot, el({ tagName: "INPUT" }), cleanDoc)).toBe(false);
-    expect(isSurfaceShortcutEligible(visibleRoot, el({ tagName: "TEXTAREA" }), cleanDoc)).toBe(false);
+    expect(isSurfaceShortcutEligible(visibleRoot, el({ tagName: "TEXTAREA" }), cleanDoc)).toBe(
+      false,
+    );
     expect(isSurfaceShortcutEligible(visibleRoot, el({ tagName: "SELECT" }), cleanDoc)).toBe(false);
-    expect(isSurfaceShortcutEligible(visibleRoot, el({ isContentEditable: true }), cleanDoc)).toBe(false);
-    expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[data-terminal-dock]"] }), cleanDoc)).toBe(false);
-    expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[role='dialog']"] }), cleanDoc)).toBe(false);
-    expect(isSurfaceShortcutEligible(el({ matchesClosest: [".hidden"] }), el({ tagName: "BODY" }), cleanDoc)).toBe(false);
+    expect(isSurfaceShortcutEligible(visibleRoot, el({ isContentEditable: true }), cleanDoc)).toBe(
+      false,
+    );
+    expect(
+      isSurfaceShortcutEligible(
+        visibleRoot,
+        el({ matchesClosest: ["[data-terminal-dock]"] }),
+        cleanDoc,
+      ),
+    ).toBe(false);
+    expect(
+      isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[role='dialog']"] }), cleanDoc),
+    ).toBe(false);
+    expect(
+      isSurfaceShortcutEligible(
+        el({ matchesClosest: [".hidden"] }),
+        el({ tagName: "BODY" }),
+        cleanDoc,
+      ),
+    ).toBe(false);
   });
 });

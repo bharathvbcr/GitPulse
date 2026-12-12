@@ -3,7 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { COMPACT_BUDGETS } from "../resourceBudgets";
 import { gpuPolicy, gpuSlots } from "../terminal/gpuRenderer";
 import { graphStore } from "./graphStore";
-import { refreshHostLoad, resetHostLoadForTests, type HostLoadStatus, type ResourceProfile } from "./hostLoadStore";
+import {
+  refreshHostLoad,
+  resetHostLoadForTests,
+  type HostLoadStatus,
+  type ResourceProfile,
+} from "./hostLoadStore";
 import { startResourceBudgets, stopResourceBudgetsForTests } from "./resourceBudgetWiring";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -13,7 +18,10 @@ vi.mock("../platform", async (importOriginal) => ({
   isTauri: () => true,
 }));
 
-const profile = (tier: ResourceProfile["tier"], budgets: ResourceProfile["budgets"]): ResourceProfile => ({
+const profile = (
+  tier: ResourceProfile["tier"],
+  budgets: ResourceProfile["budgets"],
+): ResourceProfile => ({
   tier,
   basis: "memory",
   memory_bytes: 8 * 2 ** 30,

@@ -57,7 +57,10 @@ function validPayload(value: unknown): value is ChildStatePayload {
     p.thread_id !== "" &&
     typeof p.child_session_id === "string" &&
     p.child_session_id !== "" &&
-    (p.state === "needs_input" || p.state === "cleared" || p.state === "ended" || p.state === "done")
+    (p.state === "needs_input" ||
+      p.state === "cleared" ||
+      p.state === "ended" ||
+      p.state === "done")
   );
 }
 
@@ -75,7 +78,8 @@ export function applyChild(
   const before = cards.find((c) => c.sessionId === payload.child_session_id);
   const rest = cards.filter((c) => c.sessionId !== payload.child_session_id);
   if (payload.state === "cleared") {
-    if (before && before.state === "needs_input") return { cards: rest, card: null, announce: false };
+    if (before && before.state === "needs_input")
+      return { cards: rest, card: null, announce: false };
     return { cards: [...cards], card: null, announce: false };
   }
   if (before && before.state !== "needs_input" && payload.state === "needs_input") {
@@ -128,7 +132,9 @@ class ChildTabs {
     const out = applyChild(this.byThread[key] ?? [], payload, this.#now());
     if (out.cards.length) this.byThread[key] = out.cards;
     else delete this.byThread[key];
-    if (out.card) for (const listener of this.#listeners) listener({ threadKey: key, card: out.card, announce: out.announce });
+    if (out.card)
+      for (const listener of this.#listeners)
+        listener({ threadKey: key, card: out.card, announce: out.announce });
   }
 
   dismiss(key: string, sessionId: string): void {

@@ -86,7 +86,10 @@ function fixture() {
     for (const crate of source.crates) {
       const crateDir = path.join(sourceRoot, source.crateBase, crate);
       mkdirSync(path.join(crateDir, "src"), { recursive: true });
-      writeFileSync(path.join(crateDir, "Cargo.toml"), `[package]\nname = "${crate}"\nversion.workspace = true\n`);
+      writeFileSync(
+        path.join(crateDir, "Cargo.toml"),
+        `[package]\nname = "${crate}"\nversion.workspace = true\n`,
+      );
       writeFileSync(path.join(crateDir, "src", "lib.rs"), `pub const NAME: &str = "${crate}";\n`);
     }
   }
@@ -123,7 +126,10 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
       const libraryPath = path.join(f.vendorDir, "dc-redact", "src", "lib.rs");
       const oldManifest = readFileSync(manifestPath, "utf8");
       const oldLibrary = readFileSync(libraryPath, "utf8");
-      writeFileSync(path.join(f.roots.devcouncil, "rust", "dc-redact", "src", "lib.rs"), "changed before failure\n");
+      writeFileSync(
+        path.join(f.roots.devcouncil, "rust", "dc-redact", "src", "lib.rs"),
+        "changed before failure\n",
+      );
       // The last source refreshed, so its failure lands after the first
       // source's crates have already been staged.
       writeFileSync(
@@ -153,7 +159,9 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
 
       const result = f.run("--check");
       expect(result.status, result.stderr).toBe(1);
-      const crate = JSON.parse(result.stdout).crates.find((entry: { name: string }) => entry.name === "dc-redact");
+      const crate = JSON.parse(result.stdout).crates.find(
+        (entry: { name: string }) => entry.name === "dc-redact",
+      );
       expect(crate.upstream).toBe("drifted");
       expect(crate.drifted).toEqual(expect.arrayContaining(["Cargo.toml", "src/lib.rs"]));
       expect(crate.edited).toEqual([]);
@@ -165,10 +173,15 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
   it("keeps local edits separate from upstream drift", () => {
     const f = fixture();
     try {
-      writeFileSync(path.join(f.vendorDir, "dc-redact", "src", "lib.rs"), "edited only in GitPulse\n");
+      writeFileSync(
+        path.join(f.vendorDir, "dc-redact", "src", "lib.rs"),
+        "edited only in GitPulse\n",
+      );
       const result = f.run("--check");
       expect(result.status, result.stderr).toBe(1);
-      const crate = JSON.parse(result.stdout).crates.find((entry: { name: string }) => entry.name === "dc-redact");
+      const crate = JSON.parse(result.stdout).crates.find(
+        (entry: { name: string }) => entry.name === "dc-redact",
+      );
       expect(crate.edited).toEqual(["src/lib.rs"]);
       expect(crate.upstream).toBe("matches");
       expect(crate.drifted).toEqual([]);
@@ -199,7 +212,9 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
         },
       );
       expect(result.status, result.stderr).toBe(0);
-      expect(readFileSync(path.join(f.vendorDir, "dc-redact", "src", "lib.rs"), "utf8")).toContain("GENERATION");
+      expect(readFileSync(path.join(f.vendorDir, "dc-redact", "src", "lib.rs"), "utf8")).toContain(
+        "GENERATION",
+      );
       expect(readFileSync(untouched, "utf8")).toBe(oldUntouched);
     } finally {
       f.cleanup();
@@ -222,19 +237,27 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
       ]) {
         mkdirSync(path.join(f.vendorDir, name, "src"), { recursive: true });
         writeFileSync(path.join(f.vendorDir, name, "src", "lib.rs"), body);
-        manifest.crates.push({ name, origin: { repo, path: "core", commit: "" }, files: { "src/lib.rs": hash } });
+        manifest.crates.push({
+          name,
+          origin: { repo, path: "core", commit: "" },
+          files: { "src/lib.rs": hash },
+        });
       }
       writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
       const checked = f.run("--check");
       expect(checked.status, checked.stderr).toBe(1);
-      const retired = JSON.parse(checked.stdout).crates.find((entry: { name: string }) => entry.name === "markdev");
+      const retired = JSON.parse(checked.stdout).crates.find(
+        (entry: { name: string }) => entry.name === "markdev",
+      );
       expect(retired.upstream).toBe("drifted");
       expect(retired.reason).toContain("no longer provides markdev");
 
       const refreshed = f.run("--crate=markdev-html");
       expect(refreshed.status, refreshed.stderr).toBe(0);
-      const names = JSON.parse(readFileSync(manifestPath, "utf8")).crates.map((entry: { name: string }) => entry.name);
+      const names = JSON.parse(readFileSync(manifestPath, "utf8")).crates.map(
+        (entry: { name: string }) => entry.name,
+      );
       expect(names).not.toContain("markdev");
       expect(existsSync(path.join(f.vendorDir, "markdev"))).toBe(false);
       expect(names).toContain("foreign");
@@ -245,22 +268,28 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
     }
   });
 
-  it.runIf(process.platform !== "win32")("rejects source symlinks before replacing the live snapshot", () => {
-    const f = fixture();
-    try {
-      const manifest = path.join(f.vendorDir, "VENDOR.json");
-      const before = readFileSync(manifest, "utf8");
-      const outside = path.join(f.root, "outside.rs");
-      writeFileSync(outside, "external bytes\n");
-      symlinkSync(outside, path.join(f.roots.devcouncil, "rust", "dc-redact", "src", "escape.rs"));
-      const result = f.run();
-      expect(result.status).toBe(2);
-      expect(result.stderr).toMatch(/symbolic link|symlink/i);
-      expect(readFileSync(manifest, "utf8")).toBe(before);
-    } finally {
-      f.cleanup();
-    }
-  });
+  it.runIf(process.platform !== "win32")(
+    "rejects source symlinks before replacing the live snapshot",
+    () => {
+      const f = fixture();
+      try {
+        const manifest = path.join(f.vendorDir, "VENDOR.json");
+        const before = readFileSync(manifest, "utf8");
+        const outside = path.join(f.root, "outside.rs");
+        writeFileSync(outside, "external bytes\n");
+        symlinkSync(
+          outside,
+          path.join(f.roots.devcouncil, "rust", "dc-redact", "src", "escape.rs"),
+        );
+        const result = f.run();
+        expect(result.status).toBe(2);
+        expect(result.stderr).toMatch(/symbolic link|symlink/i);
+        expect(readFileSync(manifest, "utf8")).toBe(before);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 
   it("rejects a concurrent refresh without changing the recorded snapshot", () => {
     const f = fixture();
@@ -326,7 +355,10 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
     try {
       const cargo = path.join(f.roots.devcouncil, "rust", "Cargo.toml");
       const prefix = `${readFileSync(cargo, "utf8")}\n#`;
-      writeFileSync(cargo, `${prefix}${"x".repeat(MAX_MANIFEST_BYTES - Buffer.byteLength(prefix))}`);
+      writeFileSync(
+        cargo,
+        `${prefix}${"x".repeat(MAX_MANIFEST_BYTES - Buffer.byteLength(prefix))}`,
+      );
       expect(lstatSync(cargo).size).toBe(MAX_MANIFEST_BYTES);
       const result = f.run();
       expect(result.status, result.stderr).toBe(0);
@@ -350,14 +382,28 @@ describe("sibling discovery", () => {
       execFileSync("git", ["init", "-q", canonical]);
       writeFileSync(path.join(canonical, "seed"), "seed\n");
       execFileSync("git", ["-C", canonical, "add", "seed"]);
-      execFileSync("git", ["-C", canonical, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed"]);
+      execFileSync("git", [
+        "-C",
+        canonical,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "seed",
+      ]);
       mkdirSync(path.dirname(worktree), { recursive: true });
       execFileSync("git", ["-C", canonical, "worktree", "add", "-q", "--detach", worktree, "HEAD"]);
 
       const moduleUrl = pathToFileURL(path.join(import.meta.dirname, "vendor-crates.mjs")).href;
       const result = spawnSync(
         process.execPath,
-        ["--input-type=module", "-e", `import { sources } from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(sources({}, ${JSON.stringify(worktree)}).map(s => s.root)))`],
+        [
+          "--input-type=module",
+          "-e",
+          `import { sources } from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(sources({}, ${JSON.stringify(worktree)}).map(s => s.root)))`,
+        ],
         { encoding: "utf8" },
       );
       expect(result.status, result.stderr).toBe(0);

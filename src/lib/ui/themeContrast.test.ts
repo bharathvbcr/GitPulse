@@ -67,7 +67,9 @@ describe("light-theme contrast contract", () => {
         if (entry.isDirectory()) walk(child);
         else if (/\.(svelte|ts)$/.test(entry.name) && !/\.test\.ts$/.test(entry.name)) {
           const text = readFileSync(child, "utf8");
-          const hit = text.match(/(?<![\w\-/[])(?:placeholder:)?text-(?:textMuted\/(?:40|50|60|70|80)|accent\/(?:60|70|80))(?![\w/])/);
+          const hit = text.match(
+            /(?<![\w\-/[])(?:placeholder:)?text-(?:textMuted\/(?:40|50|60|70|80)|accent\/(?:60|70|80))(?![\w/])/,
+          );
           if (hit) offenders.push(`${entry.name}: ${hit[0]}`);
         }
       }
@@ -114,18 +116,24 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
 
     it.each([...ROLES, "accent"])("keeps %s text at 4.5:1 on every surface", (role) => {
       for (const surface of surfaces) {
-        expect(contrastRatio(triplet(theme, `c-${role}`), surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(triplet(theme, `c-${role}`), surface)).toBeGreaterThanOrEqual(
+          TEXT_MIN,
+        );
       }
     });
 
     it("keeps faint text at 4.5:1 on every surface", () => {
       for (const surface of surfaces) {
-        expect(contrastRatio(triplet(theme, "c-text-faint"), surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(triplet(theme, "c-text-faint"), surface)).toBeGreaterThanOrEqual(
+          TEXT_MIN,
+        );
       }
     });
 
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
-      expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(
+        contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`)),
+      ).toBeGreaterThanOrEqual(TEXT_MIN);
     });
 
     it.each(ROLES)("keeps %s text readable on its own 10% chip tint over every surface", (role) => {
@@ -139,17 +147,22 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
 
     it("paints every gp-chip and icon-button tint at the 10% this test measures", () => {
       const chip = css.slice(css.indexOf("@utility gp-chip"), css.indexOf("@utility gp-floor"));
-      const iconButton = css.slice(css.indexOf("@utility gp-icon-btn"), css.indexOf("@utility gp-pill"));
-      const tints = [...(chip + iconButton).matchAll(/background-color: rgb\(var\(--c-[a-z]+\) \/ ([\d.]+)\)/g)].map(
-        (match) => match[1],
+      const iconButton = css.slice(
+        css.indexOf("@utility gp-icon-btn"),
+        css.indexOf("@utility gp-pill"),
       );
+      const tints = [
+        ...(chip + iconButton).matchAll(/background-color: rgb\(var\(--c-[a-z]+\) \/ ([\d.]+)\)/g),
+      ].map((match) => match[1]);
       expect(tints.length).toBeGreaterThanOrEqual(7);
       expect([...new Set(tints)]).toEqual(["0.1"]);
     });
 
     it("paints the selected row at the 12% this test measures", () => {
       const row = css.slice(css.indexOf("@utility gp-row"), css.indexOf("@utility gp-label"));
-      expect(row).toMatch(/\[data-selected="true"\]\s*\{\s*background-color: rgb\(var\(--c-accent\) \/ 0\.12\)/);
+      expect(row).toMatch(
+        /\[data-selected="true"\]\s*\{\s*background-color: rgb\(var\(--c-accent\) \/ 0\.12\)/,
+      );
     });
 
     it("keeps accent text readable on a selected row's 12% accent tint over every surface", () => {
@@ -185,7 +198,16 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
 
       const names = [
-        "keyword", "type", "string", "number", "function", "operator", "attribute", "property", "regex", "variable",
+        "keyword",
+        "type",
+        "string",
+        "number",
+        "function",
+        "operator",
+        "attribute",
+        "property",
+        "regex",
+        "variable",
         "punctuation",
       ];
 
@@ -197,20 +219,40 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         }
       });
 
-      it.each(names)("keeps %s at 4.5:1 on the code background, the diff row tints and a selected line", (name) => {
-        const colour = syntaxColour(name);
-        for (const bg of codeBackgrounds) {
-          expect(contrastRatio(colour, bg), `${name} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(TEXT_MIN);
-        }
-      });
+      it.each(names)(
+        "keeps %s at 4.5:1 on the code background, the diff row tints and a selected line",
+        (name) => {
+          const colour = syntaxColour(name);
+          for (const bg of codeBackgrounds) {
+            expect(
+              contrastRatio(colour, bg),
+              `${name} on rgb(${bg.map(Math.round).join(" ")})`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        },
+      );
 
       it("resolves every colour class tokenClass returns to a defined role", () => {
         const types = [
-          "keyword", "type", "string", "comment", "number", "function", "operator", "tag", "attribute",
-          "property", "punctuation", "regex", "variable", "text",
+          "keyword",
+          "type",
+          "string",
+          "comment",
+          "number",
+          "function",
+          "operator",
+          "tag",
+          "attribute",
+          "property",
+          "punctuation",
+          "regex",
+          "variable",
+          "text",
         ] as const;
         for (const type of types) {
-          const colour = tokenClass(type).split(/\s+/).find((token) => token.startsWith("text-"));
+          const colour = tokenClass(type)
+            .split(/\s+/)
+            .find((token) => token.startsWith("text-"));
           const role = colour?.match(/^text-syntax-([a-z]+)$/)?.[1];
           if (role) expect(names, `${type} -> ${colour}`).toContain(role);
           else expect(colour, type).toMatch(/^text-(faint|textPrimary\/90)$/);
@@ -221,21 +263,34 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
     it("keeps the default on-accent ink readable on every preset accent, so a preset needs no ink of its own", () => {
       const ink = triplet(theme, "c-on-accent");
       for (const preset of ACCENTS) {
-        expect(contrastRatio(ink, preset.rgb[theme]), `${preset.id} (${theme})`).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(
+          contrastRatio(ink, preset.rgb[theme]),
+          `${preset.id} (${theme})`,
+        ).toBeGreaterThanOrEqual(TEXT_MIN);
       }
     });
 
     it("is what deriveTokens produces for the shipped base (the CSS has not drifted from the derivation)", () => {
       const result = deriveTokens(
-        { base: SHIPPED_BASE_HEX[theme], accent: formatHex(triplet(theme, "c-accent")), contrast: SHIPPED_CONTRAST },
+        {
+          base: SHIPPED_BASE_HEX[theme],
+          accent: formatHex(triplet(theme, "c-accent")),
+          contrast: SHIPPED_CONTRAST,
+        },
         theme,
       );
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      const names = ["c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
+      const names = [
+        "c-text-faint",
+        "c-on-accent",
+        ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`]),
+      ];
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
-        expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
+        expect(triplet(theme, name).join(" "), `--${name}`).toBe(
+          result.tokens[`--${name}` as TokenKey],
+        );
       }
     });
   });

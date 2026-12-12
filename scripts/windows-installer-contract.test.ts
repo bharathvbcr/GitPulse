@@ -63,14 +63,18 @@ describe("Windows installer upgrade continuity", () => {
     // Autostart Run\GitPulse must respect Windows StartupApproved\Run disabled
     // state (odd leading byte) and migrate enabled entries to Run\Waylode
     // before the legacy uninstaller runs.
-    const readRun = hookText.indexOf('ReadRegStr $R3 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"');
+    const readRun = hookText.indexOf(
+      'ReadRegStr $R3 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"',
+    );
     const checkApproved = hookText.indexOf("advapi32::RegGetValueW");
     const oddByteCheck = hookText.indexOf("IntOp $R5 $R8 & 1");
     const guardEnabled = hookText.indexOf("${If} $R5 == 0");
     const writeRun = hookText.indexOf(
       'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "Waylode" \'"$INSTDIR\\waylode.exe" --background\'',
     );
-    const deleteRun = hookText.indexOf('DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"');
+    const deleteRun = hookText.indexOf(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"',
+    );
     const initRc = hookText.indexOf('StrCpy $R2 "1"');
     const clearErrors = hookText.indexOf("\n        ClearErrors\n");
     const execUninst = hookText.indexOf('ExecWait \'"$R1\\uninstall.exe"');
@@ -81,7 +85,7 @@ describe("Windows installer upgrade continuity", () => {
     expect(guardEnabled).toBeGreaterThan(oddByteCheck);
     expect(writeRun).toBeGreaterThan(guardEnabled);
     expect(deleteRun).toBeGreaterThan(writeRun);
-    expect(hookText).toContain("${If} $R1 != \"\"");
+    expect(hookText).toContain('${If} $R1 != ""');
     expect(initRc).toBeGreaterThan(deleteRun);
     expect(clearErrors).toBeGreaterThan(initRc);
     expect(execUninst).toBeGreaterThan(clearErrors);

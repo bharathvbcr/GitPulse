@@ -28,7 +28,9 @@ export type KillOutcome = "killed" | "skipped_protected";
 /** A close the backend declined because the session is protected from that route. */
 export class ProtectedSkip extends Error {
   constructor(readonly sessionId: string) {
-    super(`session ${sessionId} is protected and was not closed; close its tab directly to stop it`);
+    super(
+      `session ${sessionId} is protected and was not closed; close its tab directly to stop it`,
+    );
     this.name = "ProtectedSkip";
   }
 }

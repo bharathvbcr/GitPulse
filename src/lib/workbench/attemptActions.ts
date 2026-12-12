@@ -20,15 +20,26 @@ export type InflightActions = Readonly<Record<string, string>>;
  *   while another attempt holds the slot; a non-mutating one (stop, cancel,
  *   show, view) never is.
  */
-export function canAct(runId: string, inflight: InflightActions, holder: string | null, mutates: boolean): boolean {
+export function canAct(
+  runId: string,
+  inflight: InflightActions,
+  holder: string | null,
+  mutates: boolean,
+): boolean {
   if (inflight[runId]) return false;
   if (mutates && holder !== null && holder !== runId) return false;
   return true;
 }
 
 /** What the card says while another attempt holds the slot, or null when none does. */
-export function slotHeldNote(runId: string, inflight: InflightActions, holder: string | null): string | null {
+export function slotHeldNote(
+  runId: string,
+  inflight: InflightActions,
+  holder: string | null,
+): string | null {
   if (holder === null || holder === runId) return null;
   const verb = inflight[holder];
-  return verb ? `Waiting: another run is ${verb.toLowerCase()}.` : "Waiting: another run's action is running.";
+  return verb
+    ? `Waiting: another run is ${verb.toLowerCase()}.`
+    : "Waiting: another run's action is running.";
 }

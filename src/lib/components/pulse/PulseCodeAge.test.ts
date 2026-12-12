@@ -52,6 +52,8 @@ describe("PulseCodeAge rescan action", () => {
   it("calls the parent's refresh from the button, and the parent hands it the knowledge refresh", () => {
     expect(source).toContain("onclick={() => onRefresh?.()}");
     const view = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
-    expect(view).toMatch(/<PulseCodeAge[\s\S]*?onRefresh=\{\(\) => pulseStore\.loadKnowledge\(\)\}[\s\S]*?\/>/);
+    expect(view).toMatch(
+      /<PulseCodeAge[\s\S]*?onRefresh=\{\(\) => pulseStore\.loadKnowledge\(\)\}[\s\S]*?\/>/,
+    );
   });
 });

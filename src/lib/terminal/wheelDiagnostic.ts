@@ -22,7 +22,9 @@ interface DiagnosticHost {
 }
 
 /** A sample sink when the flag is on, else undefined. `host` is injectable for tests. */
-export function wheelDiagnostic(host: DiagnosticHost = {}): ((sample: WheelSample) => void) | undefined {
+export function wheelDiagnostic(
+  host: DiagnosticHost = {},
+): ((sample: WheelSample) => void) | undefined {
   let on = false;
   try {
     const storage = host.storage ?? globalThis.localStorage;
@@ -37,6 +39,10 @@ export function wheelDiagnostic(host: DiagnosticHost = {}): ((sample: WheelSampl
   const debug = host.debug ?? ((...args: unknown[]) => console.debug(...args));
   return (sample) => {
     log.push(sample);
-    debug("[gitpulse-terminal]", "wheel", `deltaY=${sample.deltaY} wheelDeltaY=${sample.wheelDeltaY} deltaMode=${sample.deltaMode} notch=${sample.notch} gesture=${sample.gestureNotch ? "notch (glide)" : "direct"}`);
+    debug(
+      "[gitpulse-terminal]",
+      "wheel",
+      `deltaY=${sample.deltaY} wheelDeltaY=${sample.wheelDeltaY} deltaMode=${sample.deltaMode} notch=${sample.notch} gesture=${sample.gestureNotch ? "notch (glide)" : "direct"}`,
+    );
   };
 }

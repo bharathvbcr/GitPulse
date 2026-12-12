@@ -53,7 +53,10 @@ describe("branchTooltip", () => {
     // The dot fades for the hover actions, so its reason must be in the hover text.
     const gone = branchTooltip(branch({ is_gone: true }), 1_700_086_400);
     expect(gone.split("\n").at(-1)).toMatch(/^Upstream gone — /);
-    const fresh = branchTooltip(branch({ upstream: null, commits_ahead_of_base: 0 }), 1_700_000_100);
+    const fresh = branchTooltip(
+      branch({ upstream: null, commits_ahead_of_base: 0 }),
+      1_700_000_100,
+    );
     expect(fresh).not.toMatch(/ — /);
   });
 
@@ -100,7 +103,8 @@ describe("tagTooltip", () => {
       name: "v1.2.3",
       commit_id: "abcdef1234567890",
       message: "Release",
-      commits_ahead_of_base: 0, commits_behind_base: 0,
+      commits_ahead_of_base: 0,
+      commits_behind_base: 0,
     };
     const text = tagTooltip(tag);
     expect(text.split("\n")).toEqual(["Tag v1.2.3", "Release", "abcdef123456"]);
@@ -147,7 +151,17 @@ describe("tagTooltip", () => {
   });
 
   it("handles sparse tags without message or id", () => {
-    expect(tagTooltip({ name: "t", commit_id: "", commits_ahead_of_base: 0, commits_behind_base: 0 })).toBe("Tag t");
-    expect(tagTooltip({ name: "t", commit_id: "x", message: null, commits_ahead_of_base: 0, commits_behind_base: 0 })).toBe("Tag t\nx");
+    expect(
+      tagTooltip({ name: "t", commit_id: "", commits_ahead_of_base: 0, commits_behind_base: 0 }),
+    ).toBe("Tag t");
+    expect(
+      tagTooltip({
+        name: "t",
+        commit_id: "x",
+        message: null,
+        commits_ahead_of_base: 0,
+        commits_behind_base: 0,
+      }),
+    ).toBe("Tag t\nx");
   });
 });

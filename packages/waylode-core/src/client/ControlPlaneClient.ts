@@ -63,10 +63,7 @@ export interface ControlPlaneTransport {
   ): Promise<TResponse>;
 
   /** Opens an authenticated WebSocket tunnel for the given relative URI. */
-  openWebSocket(
-    requestUri: string,
-    headers?: Record<string, string>,
-  ): WebSocketLike;
+  openWebSocket(requestUri: string, headers?: Record<string, string>): WebSocketLike;
 }
 
 export interface TimerAdapter {
@@ -115,10 +112,7 @@ export interface ControlPlaneClientOptions {
   random?: () => number;
   timers?: TimerAdapter;
   /** Optional header provider (e.g. Ed25519 signed headers from native Rust UniFFI). */
-  authHeaders?: (
-    method: string,
-    requestUri: string,
-  ) => Record<string, string> | undefined;
+  authHeaders?: (method: string, requestUri: string) => Record<string, string> | undefined;
   /** Optional id generator for `snapshot_resync_req` correlation IDs. */
   nextId?: () => string;
 }
@@ -135,22 +129,14 @@ export function computeReconnectDelayMs(
   randomValue: number = Math.random(),
 ): number {
   const safeAttempt = Math.max(0, Math.floor(attempt));
-  const clampedRand = Number.isFinite(randomValue)
-    ? Math.min(1, Math.max(0, randomValue))
-    : 0.5;
-  const expCeiling = Math.min(
-    RECONNECT_MAX_MS,
-    RECONNECT_MIN_MS * 2 ** Math.min(safeAttempt, 10),
-  );
+  const clampedRand = Number.isFinite(randomValue) ? Math.min(1, Math.max(0, randomValue)) : 0.5;
+  const expCeiling = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.min(safeAttempt, 10));
   const spread = expCeiling - RECONNECT_MIN_MS;
   return Math.round(RECONNECT_MIN_MS + spread * clampedRand);
 }
 
 /** Builds `/v1/tunnel/ws?role=...&after_epoch=...&after_seq=...`. */
-export function buildTunnelRequestUri(
-  role: "client" | "host",
-  cursor: CursorPosition,
-): string {
+export function buildTunnelRequestUri(role: "client" | "host", cursor: CursorPosition): string {
   const epoch = Math.max(0, Math.floor(cursor.after_epoch));
   const seq = Math.max(0, Math.floor(cursor.after_seq));
   return `/v1/tunnel/ws?role=${role}&after_epoch=${epoch}&after_seq=${seq}`;
@@ -399,8 +385,7 @@ export class ControlPlaneClient {
   private openSocket(): void {
     const uri = buildTunnelRequestUri(this.role, this.cursor);
     const headers = this.authHeaders?.("GET", uri);
-    this.connection =
-      this.reconnectAttempt > 0 ? "reconnecting" : "connecting";
+    this.connection = this.reconnectAttempt > 0 ? "reconnecting" : "connecting";
     this.emitState();
 
     const socket = this.transport.openWebSocket(uri, headers);
@@ -459,10 +444,7 @@ export class ControlPlaneClient {
 
   private scheduleReconnect(): void {
     this.clearReconnectTimer();
-    const delayMs = computeReconnectDelayMs(
-      this.reconnectAttempt,
-      this.random(),
-    );
+    const delayMs = computeReconnectDelayMs(this.reconnectAttempt, this.random());
     this.reconnectAttempt += 1;
     this.connection = "reconnecting";
     this.emitState();

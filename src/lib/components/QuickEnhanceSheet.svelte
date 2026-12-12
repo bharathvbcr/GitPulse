@@ -52,9 +52,15 @@
   let disposed = false;
   const details = $derived(task ? hiddenTaskDetails(task, repoName) : []);
   const visibleDetails = $derived(visibleHiddenDetails(details, showEmpty));
-  onMount(() => { void load(); return () => { disposed = true; }; });
+  onMount(() => {
+    void load();
+    return () => {
+      disposed = true;
+    };
+  });
   async function load() {
-    loading = true; error = "";
+    loading = true;
+    error = "";
     try {
       const loaded = await bounded(getTask(taskId));
       if (!disposed) {
@@ -63,8 +69,11 @@
         description = loaded.description;
         lockedFields = [...(loaded.locked_fields ?? [])];
       }
-    } catch (cause) { if (!disposed) error = explainError(cause); }
-    finally { if (!disposed) loading = false; }
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) loading = false;
+    }
   }
 
   /**
@@ -75,19 +84,30 @@
    */
   export async function canLeave(): Promise<boolean> {
     if (confirming) return false;
-    if (busy && !editing) { error = "Wait for the suggestion to finish before leaving."; return false; }
+    if (busy && !editing) {
+      error = "Wait for the suggestion to finish before leaving.";
+      return false;
+    }
     if (!editing) return true;
     confirming = true;
     try {
-      return await askConfirm({ title: "Discard suggestion edits?", message: "Your edits to the suggestion have not been saved and will be lost.", confirmLabel: "Discard edits", cancelLabel: "Keep editing", destructive: true });
-    } finally { confirming = false; }
+      return await askConfirm({
+        title: "Discard suggestion edits?",
+        message: "Your edits to the suggestion have not been saved and will be lost.",
+        confirmLabel: "Discard edits",
+        cancelLabel: "Keep editing",
+        destructive: true,
+      });
+    } finally {
+      confirming = false;
+    }
   }
   async function requestClose() {
     if (await canLeave()) onClose();
   }
   async function openEditor() {
     const current = task;
-    if (current && await canLeave()) onOpenEditor(current);
+    if (current && (await canLeave())) onOpenEditor(current);
   }
   function onKey(event: KeyboardEvent) {
     if (event.key === "Escape" && (!busy || editing)) {

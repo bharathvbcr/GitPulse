@@ -37,11 +37,13 @@ describe("AttentionInbox", () => {
     expect(source).toContain("notificationPile");
     expect(source).toContain("items.slice(0, pile.shown)");
     expect(source).toContain('data-testid="notification-pile"');
-    expect(source).toContain('aria-expanded={expanded}');
+    expect(source).toContain("aria-expanded={expanded}");
     expect(source).toContain('aria-hidden="true"');
     expect(style).toContain(".peek{position:absolute");
     expect(style).not.toContain("border-top");
-    expect(style).not.toMatch(/background(?:-color)?:\s*rgb\(var\(--c-(?:bg|surface|surface-hover)\)\)/);
+    expect(style).not.toMatch(
+      /background(?:-color)?:\s*rgb\(var\(--c-(?:bg|surface|surface-hover)\)\)/,
+    );
   });
 
   it("renders the Inbox header alongside the current Waylode badge Logo inside aria-hidden", () => {

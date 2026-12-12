@@ -16,7 +16,9 @@ describe("pickNamedFunction", () => {
 
   it("refuses a name that is not on the allowlist even when the table has it", () => {
     const wider = { ...table, secret: () => "nope" };
-    expect(() => pickNamedFunction(wider, "secret", allowed)).toThrow(/unsupported stress component/);
+    expect(() => pickNamedFunction(wider, "secret", allowed)).toThrow(
+      /unsupported stress component/,
+    );
   });
 
   it("does not dispatch through Object.prototype", () => {
@@ -39,7 +41,10 @@ describe("pickNamedFunction", () => {
   });
 
   it("is the dispatch the stress harness uses, not a raw table lookup", () => {
-    const src = readFileSync(fileURLToPath(new URL("../../../harness/stress.html", import.meta.url)), "utf8");
+    const src = readFileSync(
+      fileURLToPath(new URL("../../../harness/stress.html", import.meta.url)),
+      "utf8",
+    );
     expect(src).toContain("pickNamedFunction");
     expect(src).not.toMatch(/LOADERS\[COMPONENT\]\s*\(/);
   });

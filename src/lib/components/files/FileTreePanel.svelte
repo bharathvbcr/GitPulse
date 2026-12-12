@@ -64,7 +64,12 @@
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
   import { requestPin } from "../../files/pinRequests";
   import { requestReveal, requestTreeReveal, REVEAL_TTL_MS } from "../../files/revealRequests";
-  import { consumeSearchFocus, explorerLens, showExplorerRail, type ExplorerRail } from "../../files/explorerLens";
+  import {
+    consumeSearchFocus,
+    explorerLens,
+    showExplorerRail,
+    type ExplorerRail,
+  } from "../../files/explorerLens";
   import {
     CONTENTS_TOGGLE_LABEL,
     contentsToggleTitle,
@@ -330,7 +335,9 @@
 
   let dirtyDirs = $derived.by(() => dirtyAncestorCounts(effectiveStatuses.map((s) => s.path)));
 
-  const pathIntent = $derived(contentMode ? null : classifyExplorerPathInput(query, effectiveRepoPath));
+  const pathIntent = $derived(
+    contentMode ? null : classifyExplorerPathInput(query, effectiveRepoPath),
+  );
   const externalPathIntent = $derived(pathIntent?.kind === "external" ? pathIntent : null);
   let parsedQuery = $derived.by(() => parseFileQuery(debouncedQuery, effectiveRepoPath));
 
@@ -494,9 +501,7 @@
       }
       if (!intent) return;
       const target =
-        pathProbe?.rawPath === intent.rawPath &&
-        pathProbe.status === "resolved" &&
-        pathProbe.target
+        pathProbe?.rawPath === intent.rawPath && pathProbe.status === "resolved" && pathProbe.target
           ? pathProbe.target
           : await resolvePathTarget(intent.rawPath, effectiveRepoPath);
       if (!guard.isLive() || $currentRepoPath !== originRepo) return;
@@ -509,8 +514,7 @@
 
       if (target.gitRoot) {
         const inBaseRepo =
-          baseRepoPath !== null &&
-          sameRepo(target.gitRoot, baseRepoPath, pathOpts);
+          baseRepoPath !== null && sameRepo(target.gitRoot, baseRepoPath, pathOpts);
         if (inBaseRepo) {
           if (isBrowseFolder) clearExplorerBrowseFolder();
           clearNames();
@@ -802,7 +806,7 @@
   let filterTruncated = $derived(filterResult.truncated);
 
   let isFiltering = $derived(
-    debouncedQuery.trim().length > 0 || statusFilter !== "all" || selectedExt !== null
+    debouncedQuery.trim().length > 0 || statusFilter !== "all" || selectedExt !== null,
   );
 
   /**
@@ -841,7 +845,6 @@
   // screen to explain it, so an applied filter forces the shelf open.
   let filtersOpen = $derived(filtersPinned || selectedExt !== null || sortOrder !== "name-asc");
 
-
   // Flattened rows
   // The tree depends only on the listing; a folder toggle re-flattens it
   // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
@@ -868,8 +871,10 @@
     }
     if (sortOrder === "churn") {
       return [...fileRows].sort((a, b) => {
-        const chA = (statusMap.get(a.path)?.additions || 0) + (statusMap.get(a.path)?.deletions || 0);
-        const chB = (statusMap.get(b.path)?.additions || 0) + (statusMap.get(b.path)?.deletions || 0);
+        const chA =
+          (statusMap.get(a.path)?.additions || 0) + (statusMap.get(a.path)?.deletions || 0);
+        const chB =
+          (statusMap.get(b.path)?.additions || 0) + (statusMap.get(b.path)?.deletions || 0);
         return chB - chA;
       });
     }
@@ -972,8 +977,6 @@
     }
   }
 
-
-
   function treeItemId(row: FileRow): string {
     return `file-tree-item-${encodeURIComponent(row.key).replaceAll("%", "_")}`;
   }
@@ -989,16 +992,14 @@
     const eventAnchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const anchor = keyboardAnchor ?? eventAnchor;
     const rect = anchor?.getBoundingClientRect();
-    const x = event instanceof MouseEvent && event.clientX > 0
-      ? event.clientX
-      : (rect?.left ?? 8) + Math.min(rect?.width ?? 0, 32);
-    const y = event instanceof MouseEvent && event.clientY > 0
-      ? event.clientY
-      : (rect?.bottom ?? 8);
+    const x =
+      event instanceof MouseEvent && event.clientX > 0
+        ? event.clientX
+        : (rect?.left ?? 8) + Math.min(rect?.width ?? 0, 32);
+    const y =
+      event instanceof MouseEvent && event.clientY > 0 ? event.clientY : (rect?.bottom ?? 8);
     const active = document.activeElement;
-    contextMenuOpener = active instanceof HTMLElement && active !== document.body
-      ? active
-      : anchor;
+    contextMenuOpener = active instanceof HTMLElement && active !== document.body ? active : anchor;
     contextMenuRow = row;
     menuAnchor = { x, y };
   }
@@ -1050,9 +1051,7 @@
       closeContextMenu({ restoreFocus: true });
       return;
     }
-    const items = menuEl
-      ? [...menuEl.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-      : [];
+    const items = menuEl ? [...menuEl.querySelectorAll<HTMLElement>('[role="menuitem"]')] : [];
     if (items.length === 0) return;
     const current = items.findIndex((item) => item === document.activeElement);
     let next: number | null = null;
@@ -1198,7 +1197,8 @@
     const selected = $repoStore.selectedFilePath;
     await loadFiles(repo, true);
     if (row.kind === "file") chooseFile(to);
-    else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
+    else if (selected && isAtOrUnder(selected, row.path))
+      chooseFile(remapPath(selected, row.path, to));
   }
 
   /**
@@ -1457,8 +1457,6 @@
       });
     }
   });
-
-
 </script>
 
 <div class="@container flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none">

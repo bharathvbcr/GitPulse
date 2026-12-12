@@ -90,10 +90,7 @@ describe("view code splitting follows the registry", () => {
 
       // Every host has at least one section it defers — a host with none has
       // pulled its whole view into the entry chunk.
-      expect(
-        host,
-        `the "${id}" section host renders every pane eagerly`,
-      ).toContain("<LazyView");
+      expect(host, `the "${id}" section host renders every pane eagerly`).toContain("<LazyView");
 
       // A view not on the exemption list may not statically import any pane;
       // an exempt one may import exactly the pane its default section renders.

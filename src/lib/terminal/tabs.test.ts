@@ -26,7 +26,10 @@ import {
   type TabState,
 } from "./tabs";
 
-const chord = (key: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
+const chord = (
+  key: string,
+  mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {},
+) => ({
   key,
   ctrlKey: false,
   metaKey: false,
@@ -39,7 +42,11 @@ describe("terminal tab model", () => {
   it("initializes a task terminal without also opening a shell", () => {
     const state = initialState("codex", { runId: "run-1", title: "Preserve E42" });
     expect(state.tabs).toHaveLength(1);
-    expect(state.tabs[0]).toMatchObject({ launcher: "codex", taskRunId: "run-1", name: "Preserve E42" });
+    expect(state.tabs[0]).toMatchObject({
+      launcher: "codex",
+      taskRunId: "run-1",
+      name: "Preserve E42",
+    });
     expect(state.activeId).toBe(state.tabs[0].id);
   });
   it("focuses a repeated task even at capacity and keeps distinct attempts separate", () => {
@@ -97,7 +104,8 @@ describe("terminal tab model", () => {
     // The strip used to stop at it too, so a repository whose agents had
     // started and ended as many times as the limit could start no more.
     let state = initialState();
-    for (let i = 1; i < DEFAULT_TERMINAL_SESSIONS; i += 1) state = openTab(state, "claude", { runId: `ended-${i}`, title: `Ended ${i}` });
+    for (let i = 1; i < DEFAULT_TERMINAL_SESSIONS; i += 1)
+      state = openTab(state, "claude", { runId: `ended-${i}`, title: `Ended ${i}` });
     expect(state.tabs).toHaveLength(DEFAULT_TERMINAL_SESSIONS);
     const next = openTab(state, "claude", { runId: "fresh", title: "Fresh attempt" });
     expect(next.tabs).toHaveLength(DEFAULT_TERMINAL_SESSIONS + 1);
@@ -105,11 +113,24 @@ describe("terminal tab model", () => {
   });
 
   it("carries the checkout a hosted launch runs in, and never onto a reattached session", () => {
-    const hosted = openTab(initialState(), "claude", { runId: "r", title: "T", checkout: "/repo/.gitpulse/worktrees/a", startDir: "pkg" });
-    expect(hosted.tabs.at(-1)).toMatchObject({ checkout: "/repo/.gitpulse/worktrees/a", startDir: "pkg" });
+    const hosted = openTab(initialState(), "claude", {
+      runId: "r",
+      title: "T",
+      checkout: "/repo/.gitpulse/worktrees/a",
+      startDir: "pkg",
+    });
+    expect(hosted.tabs.at(-1)).toMatchObject({
+      checkout: "/repo/.gitpulse/worktrees/a",
+      startDir: "pkg",
+    });
     const own = openTab(initialState(), "claude", { runId: "r", title: "T" });
     expect(own.tabs.at(-1)).not.toHaveProperty("checkout");
-    const attached = openTab(initialState(), "shell", { runId: "x", title: "T", attach: { sessionId: "s-1" }, checkout: "/elsewhere" });
+    const attached = openTab(initialState(), "shell", {
+      runId: "x",
+      title: "T",
+      attach: { sessionId: "s-1" },
+      checkout: "/elsewhere",
+    });
     expect(attached.tabs.at(-1)).not.toHaveProperty("checkout");
   });
 
@@ -246,9 +267,15 @@ describe("terminal tab model", () => {
 
   describe("keyboard chords", () => {
     it("leaves IME composition untouched and consumes destructive repeats", () => {
-      expect(terminalTabChord({ ...chord("W", { ctrlKey: true, shiftKey: true }), isComposing: true })).toBeNull();
-      expect(terminalTabChord({ ...chord("T", { ctrlKey: true, shiftKey: true }), keyCode: 229 })).toBeNull();
-      expect(terminalTabChord({ ...chord("W", { ctrlKey: true, shiftKey: true }), repeat: true })).toBe("ignore");
+      expect(
+        terminalTabChord({ ...chord("W", { ctrlKey: true, shiftKey: true }), isComposing: true }),
+      ).toBeNull();
+      expect(
+        terminalTabChord({ ...chord("T", { ctrlKey: true, shiftKey: true }), keyCode: 229 }),
+      ).toBeNull();
+      expect(
+        terminalTabChord({ ...chord("W", { ctrlKey: true, shiftKey: true }), repeat: true }),
+      ).toBe("ignore");
     });
 
     it("recognises the four bindings", () => {
@@ -277,17 +304,29 @@ describe("terminal tab model", () => {
   });
 });
 
-
 it("bounds stored titles and consumes repeated tab chords without shell input", () => {
   const state = initialState();
   const next = setTabTitle(state, state.tabs[0].id, "x".repeat(100000));
   expect(next.tabs[0].title?.length).toBeLessThanOrEqual(256);
-  expect(terminalTabChord({key:"W", ctrlKey:true, metaKey:false, shiftKey:true, altKey:false, repeat:true})).toBe("ignore");
+  expect(
+    terminalTabChord({
+      key: "W",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: true,
+      altKey: false,
+      repeat: true,
+    }),
+  ).toBe("ignore");
 });
 
 describe("a resumed conversation's tab", () => {
   const SESSION = "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11";
-  const resume = { runId: "run-1", title: "Fix the importer", resume: { sessionId: SESSION, mode: "inspect" as const } };
+  const resume = {
+    runId: "run-1",
+    title: "Fix the importer",
+    resume: { sessionId: SESSION, mode: "inspect" as const },
+  };
 
   it("is a plain Claude tab carrying the session and the attempt's mode, not the attempt", () => {
     const state = openTab(initialState(), "claude", resume);
@@ -301,7 +340,10 @@ describe("a resumed conversation's tab", () => {
   });
 
   it("is focused rather than opened twice, and never confused with the attempt's own tab", () => {
-    const withAttempt = openTab(initialState(), "claude", { runId: "run-1", title: "Fix the importer" });
+    const withAttempt = openTab(initialState(), "claude", {
+      runId: "run-1",
+      title: "Fix the importer",
+    });
     const resumed = openTab(withAttempt, "claude", resume);
     expect(resumed.tabs).toHaveLength(withAttempt.tabs.length + 1);
     const again = openTab(openTab(resumed, "shell"), "claude", resume);
@@ -316,21 +358,38 @@ describe("a resumed conversation's tab", () => {
     // resume started at the checkout root finds no conversation.
     const state = openTab(initialState(), "claude", { ...resume, startDir: "packages/web" });
     expect(state.tabs.find((item) => item.id === state.activeId)?.startDir).toBe("packages/web");
-    const attempt = openTab(initialState(), "claude", { runId: "run-2", title: "Fix", startDir: "packages/web" });
-    expect(attempt.tabs.find((item) => item.id === attempt.activeId)?.startDir).toBe("packages/web");
+    const attempt = openTab(initialState(), "claude", {
+      runId: "run-2",
+      title: "Fix",
+      startDir: "packages/web",
+    });
+    expect(attempt.tabs.find((item) => item.id === attempt.activeId)?.startDir).toBe(
+      "packages/web",
+    );
     // A directory that climbs or is absolute is one the host refuses; it is
     // not carried.
     for (const startDir of ["../x", "/abs", "a/../../b"]) {
       const opened = openTab(initialState(), "claude", { ...resume, startDir });
-      expect(opened.tabs.find((item) => item.id === opened.activeId)?.resume, startDir).toBeDefined();
-      expect(opened.tabs.find((item) => item.id === opened.activeId)?.startDir, startDir).toBeUndefined();
+      expect(
+        opened.tabs.find((item) => item.id === opened.activeId)?.resume,
+        startDir,
+      ).toBeDefined();
+      expect(
+        opened.tabs.find((item) => item.id === opened.activeId)?.startDir,
+        startDir,
+      ).toBeUndefined();
     }
   });
 
   it("opens nothing for a launcher or session id Claude Code would refuse", () => {
     const start = initialState();
     expect(openTab(start, "codex", resume)).toBe(start);
-    expect(openTab(start, "claude", { ...resume, resume: { sessionId: "run-1", mode: "edit" as const } })).toBe(start);
+    expect(
+      openTab(start, "claude", {
+        ...resume,
+        resume: { sessionId: "run-1", mode: "edit" as const },
+      }),
+    ).toBe(start);
   });
 });
 
@@ -350,7 +409,12 @@ describe("a tab taking over a session a reload left running", () => {
 
   it("refuses a launch that would both resume and attach", () => {
     const start = initialState();
-    expect(openTab(start, "claude", { ...attach, resume: { sessionId: "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11", mode: "edit" as const } })).toBe(start);
+    expect(
+      openTab(start, "claude", {
+        ...attach,
+        resume: { sessionId: "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11", mode: "edit" as const },
+      }),
+    ).toBe(start);
     expect(openTab(start, "claude", { ...attach, attach: { sessionId: "" } })).toBe(start);
   });
 });
@@ -375,7 +439,12 @@ describe("file pane tabs", () => {
     expect(fileTab.revealLine).toBe(42);
     expect(tabLabel(fileTab)).toBe("App.svelte");
 
-    const second = openFileTab(first.state, { filePath: "src/main.ts", line: 10, column: 4, focus: false });
+    const second = openFileTab(first.state, {
+      filePath: "src/main.ts",
+      line: 10,
+      column: 4,
+      focus: false,
+    });
     expect(second.opened).toBe(false);
     expect(second.id).toBe(first.id);
     expect(second.state.tabs).toHaveLength(2);
@@ -383,7 +452,7 @@ describe("file pane tabs", () => {
     expect(updated.filePath).toBe("src/main.ts");
     expect(updated.revealLine).toBe(10);
     expect(updated.revealColumn).toBe(4);
-    expect((updated.revealSeq ?? 0)).toBeGreaterThan(fileTab.revealSeq ?? 0);
+    expect(updated.revealSeq ?? 0).toBeGreaterThan(fileTab.revealSeq ?? 0);
   });
 
   it("isolates worktree checkouts across file tabs and carries subdir fallbackPath", () => {
@@ -535,7 +604,10 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
   it("lets live OSC titles override launch-seeded names while letting manual renames win and clear cleanly", async () => {
     const mod = await import("./tabs");
     // 1. Task-launched tab: starts with task title, then yields primary to live OSC title while keeping launch name as secondary.
-    let taskState = openTab(initialState("shell"), "claude", { runId: "run-42", title: "Preserve E42" });
+    let taskState = openTab(initialState("shell"), "claude", {
+      runId: "run-42",
+      title: "Preserve E42",
+    });
     const taskId = taskState.activeId!;
     expect(tabLabel(taskState.tabs.find((t) => t.id === taskId)!)).toBe("Preserve E42");
     taskState = setTabTitle(taskState, taskId, "✳ Running cargo test");
@@ -598,11 +670,9 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(mod.tabDisplayTitle(unpinnedTab).secondary).toBe("Claude · wt-a");
 
     // Clearing a user rename when title is null reverts to launchName cleanly.
-    const revertedNoOsc = mod.renameTab(
-      mod.renameTab(wt.state, wt.id!, "Temp Name"),
-      wt.id!,
-      "",
-    ).tabs.find((t) => t.id === wt.id!)!;
+    const revertedNoOsc = mod
+      .renameTab(mod.renameTab(wt.state, wt.id!, "Temp Name"), wt.id!, "")
+      .tabs.find((t) => t.id === wt.id!)!;
     expect(revertedNoOsc.userNamed).toBe(false);
     expect(tabLabel(revertedNoOsc)).toBe("Claude · wt-a");
   });
@@ -654,21 +724,17 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     const timers = new Map<number, { fn: () => void; due: number }>();
     let nextTimerId = 1;
     const delivered: string[] = [];
-    const coalescer = mod.createTitleCoalescer(
-      (title) => delivered.push(title),
-      150,
-      {
-        now: () => now,
-        setTimeout: ((fn: () => void, ms?: number) => {
-          const tid = nextTimerId++;
-          timers.set(tid, { fn, due: now + (ms ?? 0) });
-          return tid as unknown as ReturnType<typeof setTimeout>;
-        }) as typeof setTimeout,
-        clearTimeout: ((tid: unknown) => {
-          timers.delete(tid as number);
-        }) as typeof clearTimeout,
-      },
-    );
+    const coalescer = mod.createTitleCoalescer((title) => delivered.push(title), 150, {
+      now: () => now,
+      setTimeout: ((fn: () => void, ms?: number) => {
+        const tid = nextTimerId++;
+        timers.set(tid, { fn, due: now + (ms ?? 0) });
+        return tid as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout,
+      clearTimeout: ((tid: unknown) => {
+        timers.delete(tid as number);
+      }) as typeof clearTimeout,
+    });
 
     coalescer.push("⠋ Phase 1");
     expect(delivered).toEqual(["Phase 1"]);
@@ -719,8 +785,12 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
       fullTitle: "localhost:5173",
       source: "url",
     });
-    expect(mod.tabDisplayTitle(bTab, null, { error: "Connection refused" }).secondary).toBe("Connection refused");
-    const bTitled = setTabTitle(browserOpened.state, bTab.id, "GitPulse Preview").tabs.find((t) => t.id === bTab.id)!;
+    expect(mod.tabDisplayTitle(bTab, null, { error: "Connection refused" }).secondary).toBe(
+      "Connection refused",
+    );
+    const bTitled = setTabTitle(browserOpened.state, bTab.id, "GitPulse Preview").tabs.find(
+      (t) => t.id === bTab.id,
+    )!;
     expect(mod.tabDisplayTitle(bTitled)).toEqual({
       primary: "GitPulse Preview",
       secondary: "localhost:5173",
@@ -758,7 +828,9 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
       source: "file",
     });
 
-    const rootFile = mod.setTabFile(fileAlongside.state, fTab.id, "README.md", 12).tabs.find((t) => t.id === fTab.id)!;
+    const rootFile = mod
+      .setTabFile(fileAlongside.state, fTab.id, "README.md", 12)
+      .tabs.find((t) => t.id === fTab.id)!;
     expect(mod.tabDisplayTitle(rootFile)).toEqual({
       primary: "README.md:12",
       secondary: "L12",
@@ -768,11 +840,15 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
 
     // User rename preserved on same-file line jump, reset when switching to a different file or snippet
     const renamedFileState = mod.renameTab(fileAlongside.state, fTab.id, "App Entry");
-    const sameFileLine = mod.setTabFile(renamedFileState, fTab.id, "src/App.svelte", 99).tabs.find((t) => t.id === fTab.id)!;
+    const sameFileLine = mod
+      .setTabFile(renamedFileState, fTab.id, "src/App.svelte", 99)
+      .tabs.find((t) => t.id === fTab.id)!;
     expect(sameFileLine.userNamed).toBe(true);
     expect(tabLabel(sameFileLine)).toBe("App Entry");
 
-    const switchedFile = mod.setTabFile(renamedFileState, fTab.id, "src/main.ts", 5).tabs.find((t) => t.id === fTab.id)!;
+    const switchedFile = mod
+      .setTabFile(renamedFileState, fTab.id, "src/main.ts", 5)
+      .tabs.find((t) => t.id === fTab.id)!;
     expect(switchedFile.userNamed).toBe(false);
     expect(tabLabel(switchedFile)).toBe("main.ts");
 
@@ -826,7 +902,10 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(mod.isGenericLauncherTitle("OpenAI Codex", "codex")).toBe(true);
     expect(mod.isGenericLauncherTitle("✳ Running cargo test", "claude")).toBe(false);
 
-    let seeded = openTab(initialState("shell"), "claude", { runId: "run-77", title: "Fix sidebar nav" });
+    let seeded = openTab(initialState("shell"), "claude", {
+      runId: "run-77",
+      title: "Fix sidebar nav",
+    });
     const seededId = seeded.activeId!;
     seeded = setTabTitle(seeded, seededId, "✳ Claude Code");
     const seededTab = seeded.tabs.find((t) => t.id === seededId)!;
@@ -834,7 +913,10 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(mod.effectiveSessionTitle(seededTab)).toBe("Fix sidebar nav");
 
     // A task attempt keeps naming its task once the agent sets a title of its own.
-    let attempt = openTab(initialState("shell"), "claude", { runId: "run-78", title: "Preserve E42 when reconnecting" });
+    let attempt = openTab(initialState("shell"), "claude", {
+      runId: "run-78",
+      title: "Preserve E42 when reconnecting",
+    });
     const attemptId = attempt.activeId!;
     attempt = setTabTitle(attempt, attemptId, "Fixing E42");
     const attemptTab = attempt.tabs.find((t) => t.id === attemptId)!;
@@ -860,7 +942,9 @@ describe("setTabPurpose", () => {
   it("marks one tab as a commit launch and ignores an unknown id", () => {
     const opened = openTab(initialState(), "claude");
     const id = opened.activeId!;
-    expect(setTabPurpose(opened, id, "commit").tabs.find((t) => t.id === id)?.purpose).toBe("commit");
+    expect(setTabPurpose(opened, id, "commit").tabs.find((t) => t.id === id)?.purpose).toBe(
+      "commit",
+    );
     expect(setTabPurpose(opened, "missing", "commit")).toBe(opened);
     expect(opened.tabs.find((t) => t.id === id)?.purpose).toBeUndefined();
   });
@@ -870,9 +954,10 @@ describe("setTabInitialCommand", () => {
   it("seeds a trimmed one-shot command on a shell tab and ignores blank or unknown ids", () => {
     const opened = openTab(initialState(), "shell");
     const id = opened.activeId!;
-    expect(setTabInitialCommand(opened, id, "  cargo test --lib  ").tabs.find((t) => t.id === id)?.initialCommand).toBe(
-      "cargo test --lib",
-    );
+    expect(
+      setTabInitialCommand(opened, id, "  cargo test --lib  ").tabs.find((t) => t.id === id)
+        ?.initialCommand,
+    ).toBe("cargo test --lib");
     expect(setTabInitialCommand(opened, id, "   ")).toBe(opened);
     expect(setTabInitialCommand(opened, id, null)).toBe(opened);
     expect(setTabInitialCommand(opened, "missing", "ls")).toBe(opened);
@@ -1012,7 +1097,10 @@ describe("folderMode file tabs", () => {
 });
 
 describe("createTitleCoalescer's default clock", () => {
-  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it("reads the page's wall clock when a title arrives, not the one it was built with", async () => {
     vi.useFakeTimers();

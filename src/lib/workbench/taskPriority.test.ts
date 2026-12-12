@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import cases from "./priority.cases.json" with { type: "json" };
-import { DEFAULT_PRIORITY, PRIORITY_LABELS, numericPriority, parsePriority, priorityLabel } from "./taskPriority";
+import {
+  DEFAULT_PRIORITY,
+  PRIORITY_LABELS,
+  numericPriority,
+  parsePriority,
+  priorityLabel,
+} from "./taskPriority";
 
 describe("parsePriority", () => {
   it("has enough shared cases to matter", () => {
@@ -15,7 +21,8 @@ describe("parsePriority", () => {
 
   it("takes stored numbers 0-3 and nothing else that is not a string", () => {
     expect(parsePriority(2)).toBe(2);
-    for (const bad of [4, -1, 1.5, Number.NaN, true, null, undefined, {}, [1]]) expect(parsePriority(bad)).toBeNull();
+    for (const bad of [4, -1, 1.5, Number.NaN, true, null, undefined, {}, [1]])
+      expect(parsePriority(bad)).toBeNull();
   });
 });
 
@@ -24,7 +31,24 @@ describe("numericPriority", () => {
     expect([0, 1, 2, 3, "0", "1", "2", "3"].map(numericPriority)).toEqual([0, 1, 2, 3, 0, 1, 2, 3]);
   });
   it("refuses everything else", () => {
-    for (const bad of [true, false, 1.5, -1, 4, "4", "", " 1", "01", "high", "p1", Number.NaN, null, undefined, [], [1]]) {
+    for (const bad of [
+      true,
+      false,
+      1.5,
+      -1,
+      4,
+      "4",
+      "",
+      " 1",
+      "01",
+      "high",
+      "p1",
+      Number.NaN,
+      null,
+      undefined,
+      [],
+      [1],
+    ]) {
       expect(numericPriority(bad)).toBeNull();
     }
   });

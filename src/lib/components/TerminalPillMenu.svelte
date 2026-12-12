@@ -7,7 +7,15 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
-  import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
+  import {
+    ChevronDown,
+    ChevronUp,
+    MessagesSquare,
+    Plus,
+    Search,
+    SquareTerminal,
+    X,
+  } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { onDestroy, tick } from "svelte";
   import { portal } from "../dom/portal";
@@ -32,7 +40,12 @@
   } from "../terminal/pillSearch";
   import type { PillSessionView, TerminalPillView } from "../terminal/statusPill";
   import { stepSearchIndex, TERMINAL_SEARCH_QUERY_LIMIT } from "../terminal/tabSearch";
-  import { launcherLabel, offeredSessionKind, sessionTypesFor, type SessionKind } from "../terminal/tabs";
+  import {
+    launcherLabel,
+    offeredSessionKind,
+    sessionTypesFor,
+    type SessionKind,
+  } from "../terminal/tabs";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -116,21 +129,27 @@
   let sessionActionByKey = $derived(
     new Map(
       searchActions.flatMap((action, index) =>
-        action.kind === "session" ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const] : [],
+        action.kind === "session"
+          ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const]
+          : [],
       ),
     ),
   );
   let launchActionByKey = $derived(
     new Map(
       searchActions.flatMap((action, index) =>
-        action.kind === "launch" ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const] : [],
+        action.kind === "launch"
+          ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const]
+          : [],
       ),
     ),
   );
   let activityKey = $derived(
     JSON.stringify(
       searchResults.sessions
-        .flatMap((session) => (session.sessionId ? [[session.key, session.sessionId] as const] : []))
+        .flatMap((session) =>
+          session.sessionId ? [[session.key, session.sessionId] as const] : [],
+        )
         .slice(0, ACTIVITY_READ_LIMIT),
     ),
   );
@@ -248,13 +267,7 @@
       restoreFocusTo(pillEl);
       return;
     }
-    if (
-      event.key === "/" &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      searchInputEl
-    ) {
+    if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && searchInputEl) {
       event.preventDefault();
       searchInputEl.focus();
       searchInputEl.select();
@@ -273,7 +286,8 @@
       searchInputEl.focus();
       return;
     }
-    const next = event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    const next =
+      event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
     event.preventDefault();
     items[next]?.focus();
   }
@@ -308,7 +322,9 @@
       let launchPath = targetPath;
       const current = $repoStore.currentPath;
       if (!current || !sameRepo(targetPath, current, pathOpts)) {
-        const openTab = ($repoStore.openTabs ?? []).find((tab) => sameRepo(tab.path, targetPath, pathOpts));
+        const openTab = ($repoStore.openTabs ?? []).find((tab) =>
+          sameRepo(tab.path, targetPath, pathOpts),
+        );
         if (openTab) {
           interfaceStore.setGlobalSurface("repository");
           if (openTab.id !== $repoStore.activeTabId) {

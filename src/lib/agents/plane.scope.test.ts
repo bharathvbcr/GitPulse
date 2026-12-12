@@ -16,8 +16,19 @@ function plane() {
         snapshot: snapshot({
           repo_path: "/code/api",
           worktrees: listing([
-            worktree({ path: "/code/api", name: "api", agent_kind: "", session_slug: "", is_main: true }),
-            worktree({ path: "/code/api/.claude/worktrees/a", agent_kind: "claude", session_slug: "a", name: "a" }),
+            worktree({
+              path: "/code/api",
+              name: "api",
+              agent_kind: "",
+              session_slug: "",
+              is_main: true,
+            }),
+            worktree({
+              path: "/code/api/.claude/worktrees/a",
+              agent_kind: "claude",
+              session_slug: "a",
+              name: "a",
+            }),
           ]),
         }),
       }),
@@ -26,8 +37,19 @@ function plane() {
         snapshot: snapshot({
           repo_path: "/code/api-v2",
           worktrees: listing([
-            worktree({ path: "/code/api-v2", name: "api-v2", agent_kind: "", session_slug: "", is_main: true }),
-            worktree({ path: "/code/api-v2/.codex/worktrees/b", agent_kind: "codex", session_slug: "b", name: "b" }),
+            worktree({
+              path: "/code/api-v2",
+              name: "api-v2",
+              agent_kind: "",
+              session_slug: "",
+              is_main: true,
+            }),
+            worktree({
+              path: "/code/api-v2/.codex/worktrees/b",
+              agent_kind: "codex",
+              session_slug: "b",
+              name: "b",
+            }),
           ]),
         }),
       }),
@@ -43,7 +65,10 @@ describe("scoping the Agents view to one repository", () => {
     const paths = { caseInsensitive: true };
     for (const scope of ["/code/api", "/CODE/api/", "/code/api/.claude/worktrees/a"]) {
       const rows = scopeToRepository(all, scope, paths);
-      expect(rows.map((row) => row.session), scope).toEqual(["a"]);
+      expect(
+        rows.map((row) => row.session),
+        scope,
+      ).toEqual(["a"]);
     }
   });
 
@@ -51,10 +76,21 @@ describe("scoping the Agents view to one repository", () => {
     const all = plane().rows;
     expect(scopeToRepository(all, null, { caseInsensitive: false })).toHaveLength(all.length);
     expect(scopeToRepository(all, "", { caseInsensitive: false })).toHaveLength(all.length);
-    expect(scopeToRepository(all, "/code/api-v2", { caseInsensitive: false }).every((row) => row.repoPath === "/code/api-v2")).toBe(true);
+    expect(
+      scopeToRepository(all, "/code/api-v2", { caseInsensitive: false }).every(
+        (row) => row.repoPath === "/code/api-v2",
+      ),
+    ).toBe(true);
     const unresolved = { ...all[0], id: "unresolved", repoPath: "", checkoutPath: null };
-    expect(scopeToRepository([...all, unresolved], "/code/api", { caseInsensitive: false }).some((row) => row.id === "unresolved")).toBe(false);
-    expect(scopeToRepository([...all, unresolved], null, { caseInsensitive: false }).some((row) => row.id === "unresolved")).toBe(true);
+    expect(
+      scopeToRepository([...all, unresolved], "/code/api", { caseInsensitive: false }).some(
+        (row) => row.id === "unresolved",
+      ),
+    ).toBe(false);
+    expect(
+      scopeToRepository([...all, unresolved], null, { caseInsensitive: false }).some(
+        (row) => row.id === "unresolved",
+      ),
+    ).toBe(true);
   });
 });
-

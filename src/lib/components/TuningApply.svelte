@@ -11,11 +11,7 @@
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import type { TuningAdvice, TuningChange, TuningScope } from "../storage/types";
-  import {
-    createTuningApplyFlow,
-    offersTuning,
-    type TuningApplyStep,
-  } from "../health/tuningApply";
+  import { createTuningApplyFlow, offersTuning, type TuningApplyStep } from "../health/tuningApply";
 
   let {
     advice,

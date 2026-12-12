@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
-import { clearPin, consumePin, MAX_PIN_PATH, PIN_TTL_MS, pinRequest, requestPin } from "./pinRequests";
+import {
+  clearPin,
+  consumePin,
+  MAX_PIN_PATH,
+  PIN_TTL_MS,
+  pinRequest,
+  requestPin,
+} from "./pinRequests";
 
 afterEach(() => clearPin());
 

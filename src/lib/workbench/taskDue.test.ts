@@ -49,8 +49,12 @@ describe("composeDue", () => {
   });
 
   it("refuses a clock out of range rather than rolling it over", () => {
-    expect(composeDue({ year: 2026, month: 8, day: 18 }, "24:00")).toBe(at(2026, 8, 18, QUICK_ADD_DUE_HOUR, 0));
-    expect(composeDue({ year: 2026, month: 8, day: 18 }, "10:75")).toBe(at(2026, 8, 18, QUICK_ADD_DUE_HOUR, 0));
+    expect(composeDue({ year: 2026, month: 8, day: 18 }, "24:00")).toBe(
+      at(2026, 8, 18, QUICK_ADD_DUE_HOUR, 0),
+    );
+    expect(composeDue({ year: 2026, month: 8, day: 18 }, "10:75")).toBe(
+      at(2026, 8, 18, QUICK_ADD_DUE_HOUR, 0),
+    );
   });
 
   it("refuses a day the Date constructor would roll into the next month", () => {
@@ -184,10 +188,10 @@ describe("DST and non-UTC timezone behaviour", () => {
 
   it("never silently shifts an hour when composeDue succeeds across DST transition dates", () => {
     for (const [year, month, day] of [
-      [2026, 2, 8],   // US spring-forward (23h day in America/New_York)
-      [2026, 3, 5],   // NZ fall-back (25h day in Pacific/Auckland)
-      [2026, 8, 27],  // NZ spring-forward (23h day in Pacific/Auckland)
-      [2026, 10, 1],  // US fall-back (25h day in America/New_York)
+      [2026, 2, 8], // US spring-forward (23h day in America/New_York)
+      [2026, 3, 5], // NZ fall-back (25h day in Pacific/Auckland)
+      [2026, 8, 27], // NZ spring-forward (23h day in Pacific/Auckland)
+      [2026, 10, 1], // US fall-back (25h day in America/New_York)
     ]) {
       for (let hour = 0; hour < 24; hour += 1) {
         const time = `${String(hour).padStart(2, "0")}:30`;

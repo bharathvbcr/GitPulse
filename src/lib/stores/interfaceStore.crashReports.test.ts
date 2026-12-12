@@ -27,9 +27,13 @@ describe("the crash report offer setting", () => {
   });
 
   it("is turned off only by an explicit false, never by a malformed value", async () => {
-    expect(get((await storeWith({ offerCrashReports: false })).interfaceStore).offerCrashReports).toBe(false);
+    expect(
+      get((await storeWith({ offerCrashReports: false })).interfaceStore).offerCrashReports,
+    ).toBe(false);
     for (const junk of ["false", 0, null, "no"]) {
-      expect(get((await storeWith({ offerCrashReports: junk })).interfaceStore).offerCrashReports).toBe(true);
+      expect(
+        get((await storeWith({ offerCrashReports: junk })).interfaceStore).offerCrashReports,
+      ).toBe(true);
     }
   });
 

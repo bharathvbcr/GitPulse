@@ -60,7 +60,10 @@ const settle = () => {
 /** @param {string} fixtureName */
 function measureGraph(fixtureName) {
   const fixture = JSON.parse(
-    readFileSync(new URL(`../src/lib/canvas/__tests__/fixtures/${fixtureName}`, import.meta.url), "utf8"),
+    readFileSync(
+      new URL(`../src/lib/canvas/__tests__/fixtures/${fixtureName}`, import.meta.url),
+      "utf8",
+    ),
   );
   const base = fixture.rows ?? fixture;
   const text = JSON.stringify(base);
@@ -109,7 +112,9 @@ async function measureTerminal(scrollback, cols, visibleRows) {
   term.dispose();
 }
 
-for (const fixture of process.argv[2] ? [process.argv[2]] : ["scholarlmConfluence.json", "devprismMainline.json"]) {
+for (const fixture of process.argv[2]
+  ? [process.argv[2]]
+  : ["scholarlmConfluence.json", "devprismMainline.json"]) {
   measureGraph(fixture);
 }
 for (const scrollback of [5000, 2000, 1000, 500]) await measureTerminal(scrollback, 200, 50);

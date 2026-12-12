@@ -122,9 +122,21 @@ describe("mavi prefs clamping and parsing", () => {
       wide: "66rem",
       full: "100%",
     });
-    expect(MAVI_DENSITY_CSS.compact).toEqual({ turnGap: "16px", rowGap: "6px", bubblePad: "7px 11px" });
-    expect(MAVI_DENSITY_CSS.comfortable).toEqual({ turnGap: "24px", rowGap: "10px", bubblePad: "10px 14px" });
-    expect(MAVI_DENSITY_CSS.spacious).toEqual({ turnGap: "32px", rowGap: "14px", bubblePad: "13px 18px" });
+    expect(MAVI_DENSITY_CSS.compact).toEqual({
+      turnGap: "16px",
+      rowGap: "6px",
+      bubblePad: "7px 11px",
+    });
+    expect(MAVI_DENSITY_CSS.comfortable).toEqual({
+      turnGap: "24px",
+      rowGap: "10px",
+      bubblePad: "10px 14px",
+    });
+    expect(MAVI_DENSITY_CSS.spacious).toEqual({
+      turnGap: "32px",
+      rowGap: "14px",
+      bubblePad: "13px 18px",
+    });
   });
 });
 

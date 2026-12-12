@@ -8,12 +8,32 @@ function advice(over: Partial<TuningAdvice> = {}): TuningAdvice {
     report: {
       maintenance: { registered: false, strategy: null, auto: null },
       midx: false,
-      objects: { packs: 40, loose_objects: 10, loose_exact: true, gc_auto: 6700, loose_over_gc_auto: false },
-      index: { state: "present", version: 2, entries: 50_000, entries_exact: true, skip_hash: false, split_index: false, note: null },
+      objects: {
+        packs: 40,
+        loose_objects: 10,
+        loose_exact: true,
+        gc_auto: 6700,
+        loose_over_gc_auto: false,
+      },
+      index: {
+        state: "present",
+        version: 2,
+        entries: 50_000,
+        entries_exact: true,
+        skip_hash: false,
+        split_index: false,
+        note: null,
+      },
       partial_clone: false,
       sparse_checkout: false,
       keys: [],
-      family: { worktrees: 0, split_index_in: [], unverified_indexes: [], with_worktree_config: [], truncated: false },
+      family: {
+        worktrees: 0,
+        split_index_in: [],
+        unverified_indexes: [],
+        with_worktree_config: [],
+        truncated: false,
+      },
       config_note: null,
       notes: [],
     },
@@ -41,7 +61,11 @@ describe("TuningApply", () => {
       props: props(
         advice({
           offers: [
-            { change: "untracked_cache", title: "Turn on the untracked cache", reason: "50000 tracked files" },
+            {
+              change: "untracked_cache",
+              title: "Turn on the untracked cache",
+              reason: "50000 tracked files",
+            },
             { change: "maintenance", title: "Start background maintenance", reason: "40 packs" },
           ],
         }),

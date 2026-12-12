@@ -23,28 +23,49 @@ afterEach(() => {
   for (const runId of get(attemptNotices).keys()) clearAttemptNotice(runId);
 });
 
-const queue = (runId: string) => enqueueTaskTerminal({ runId, repoPath: `/work/${runId}`, provider: "claude", title: runId });
+const queue = (runId: string) =>
+  enqueueTaskTerminal({ runId, repoPath: `/work/${runId}`, provider: "claude", title: runId });
 
 describe("pruneTaskTerminals", () => {
   it("drops a request whose run, as read, can no longer take a terminal", () => {
-    for (const id of ["ended", "cancelled", "expired", "unresolved", "live", "starting", "running"]) queue(id);
-    const dropped = pruneTaskTerminals([
-      { id: "ended", state: "exited", expires_at: SECONDS + 100 },
-      { id: "cancelled", state: "cancelled", expires_at: SECONDS + 100 },
-      { id: "expired", state: "prepared", expires_at: SECONDS - 1 },
-      { id: "unresolved", state: "unresolved", expires_at: SECONDS + 100 },
-      { id: "live", state: "prepared", expires_at: SECONDS + 100 },
-      { id: "starting", state: "starting", expires_at: SECONDS + 100 },
-      { id: "running", state: "running", expires_at: SECONDS + 100 },
-    ], NOW);
+    for (const id of ["ended", "cancelled", "expired", "unresolved", "live", "starting", "running"])
+      queue(id);
+    const dropped = pruneTaskTerminals(
+      [
+        { id: "ended", state: "exited", expires_at: SECONDS + 100 },
+        { id: "cancelled", state: "cancelled", expires_at: SECONDS + 100 },
+        { id: "expired", state: "prepared", expires_at: SECONDS - 1 },
+        { id: "unresolved", state: "unresolved", expires_at: SECONDS + 100 },
+        { id: "live", state: "prepared", expires_at: SECONDS + 100 },
+        { id: "starting", state: "starting", expires_at: SECONDS + 100 },
+        { id: "running", state: "running", expires_at: SECONDS + 100 },
+      ],
+      NOW,
+    );
     expect(dropped.sort()).toEqual(["cancelled", "ended", "expired", "unresolved"]);
-    expect(get(taskTerminalRequests).map((request) => request.runId)).toEqual(["live", "starting", "running"]);
+    expect(get(taskTerminalRequests).map((request) => request.runId)).toEqual([
+      "live",
+      "starting",
+      "running",
+    ]);
   });
 
   it("never judges a run the read did not return, nor a resume or a reattachment", () => {
     queue("unread");
-    enqueueTaskTerminal({ runId: "ended", repoPath: "/work/x", provider: "claude", title: "x", resume: { sessionId: SESSION, mode: "ask", runId: "ended" } });
-    enqueueTaskTerminal({ runId: "ended", repoPath: "/work/x", provider: "shell", title: "x", attach: { sessionId: "term-1" } });
+    enqueueTaskTerminal({
+      runId: "ended",
+      repoPath: "/work/x",
+      provider: "claude",
+      title: "x",
+      resume: { sessionId: SESSION, mode: "ask", runId: "ended" },
+    });
+    enqueueTaskTerminal({
+      runId: "ended",
+      repoPath: "/work/x",
+      provider: "shell",
+      title: "x",
+      attach: { sessionId: "term-1" },
+    });
     expect(pruneTaskTerminals([{ id: "ended", state: "exited", expires_at: 0 }], NOW)).toEqual([]);
     expect(get(taskTerminalRequests)).toHaveLength(3);
   });
@@ -52,7 +73,13 @@ describe("pruneTaskTerminals", () => {
   it("drops what a dead run's row said about a start in progress, and keeps why it failed", () => {
     noteAttempt("a", "waiting", "Waiting for a to open.", NOW);
     noteAttempt("b", "failed", "claude: command not found", NOW);
-    pruneTaskTerminals([{ id: "a", state: "exited", expires_at: 0 }, { id: "b", state: "exited", expires_at: 0 }], NOW);
+    pruneTaskTerminals(
+      [
+        { id: "a", state: "exited", expires_at: 0 },
+        { id: "b", state: "exited", expires_at: 0 },
+      ],
+      NOW,
+    );
     expect([...get(attemptNotices).keys()]).toEqual(["b"]);
   });
 });
@@ -79,17 +106,29 @@ describe("awaitedTabIds and trust", () => {
     // agent in a repository nobody agreed to.
     const requests = [{ runId: "a", repoPath: "/work/a", provider: "claude" as const, title: "a" }];
     const options = { caseInsensitive: false };
-    expect([...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: true }], requests, options)]).toEqual([]);
-    expect([...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: false }], requests, options)]).toEqual(["t"]);
+    expect([
+      ...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: true }], requests, options),
+    ]).toEqual([]);
+    expect([
+      ...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: false }], requests, options),
+    ]).toEqual(["t"]);
   });
 });
 
 describe("a request waiting for a person's approval", () => {
   const options = { caseInsensitive: false };
-  const waiting = { runId: "a", repoPath: "/work/a", provider: "claude" as const, title: "a", trustPending: true };
+  const waiting = {
+    runId: "a",
+    repoPath: "/work/a",
+    provider: "claude" as const,
+    title: "a",
+    trustPending: true,
+  };
 
   it("is hosted by no panel and taken by none, even for an open unblocked tab", () => {
-    expect([...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: false }], [waiting], options)]).toEqual([]);
+    expect([
+      ...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: false }], [waiting], options),
+    ]).toEqual([]);
     expect(requestFor([waiting], "/work/a", options)).toBeUndefined();
   });
 

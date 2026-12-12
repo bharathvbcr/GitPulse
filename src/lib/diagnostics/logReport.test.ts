@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { LogFilesReport } from "./logFiles";
-import { buildIssueReport, formatLogBytes, logFilesNotices, retentionLabel, scrubHomeDir } from "./logReport";
+import {
+  buildIssueReport,
+  formatLogBytes,
+  logFilesNotices,
+  retentionLabel,
+  scrubHomeDir,
+} from "./logReport";
 
 function logs(overrides: Partial<LogFilesReport> = {}): LogFilesReport {
   return {
@@ -22,12 +28,17 @@ function logs(overrides: Partial<LogFilesReport> = {}): LogFilesReport {
 
 describe("scrubHomeDir", () => {
   it("replaces every occurrence of the home directory with ~", () => {
-    const text = "open /Users/ann/Code/x failed; log /Users/ann/Library/Logs/a.log; again /Users/ann";
-    expect(scrubHomeDir(text, "/Users/ann")).toBe("open ~/Code/x failed; log ~/Library/Logs/a.log; again ~");
+    const text =
+      "open /Users/ann/Code/x failed; log /Users/ann/Library/Logs/a.log; again /Users/ann";
+    expect(scrubHomeDir(text, "/Users/ann")).toBe(
+      "open ~/Code/x failed; log ~/Library/Logs/a.log; again ~",
+    );
   });
 
   it("does not eat a longer name that merely starts the same", () => {
-    expect(scrubHomeDir("/data/annabel/x and /data/ann/x", "/data/ann")).toBe("/data/annabel/x and ~/x");
+    expect(scrubHomeDir("/data/annabel/x and /data/ann/x", "/data/ann")).toBe(
+      "/data/annabel/x and ~/x",
+    );
   });
 
   it("scrubs another account's home too, even when the real home is known", () => {
@@ -41,7 +52,9 @@ describe("scrubHomeDir", () => {
   });
 
   it("scrubs the doubled backslashes a debug-printed Rust string holds", () => {
-    expect(scrubHomeDir('path: "C:\\\\Users\\\\Ann\\\\work"', "C:\\Users\\Ann")).toBe('path: "~\\\\work"');
+    expect(scrubHomeDir('path: "C:\\\\Users\\\\Ann\\\\work"', "C:\\Users\\Ann")).toBe(
+      'path: "~\\\\work"',
+    );
   });
 
   it("applies the generic home shapes when the real home is unknown", () => {
@@ -51,7 +64,9 @@ describe("scrubHomeDir", () => {
   });
 
   it("covers both separators of a Windows home and a trailing slash", () => {
-    expect(scrubHomeDir("C:\\Users\\ann\\a and C:/Users/ann/b", "C:\\Users\\ann\\")).toBe("~\\a and ~/b");
+    expect(scrubHomeDir("C:\\Users\\ann\\a and C:/Users/ann/b", "C:\\Users\\ann\\")).toBe(
+      "~\\a and ~/b",
+    );
   });
 
   it("leaves non-home text alone when the home is unknown or only a root", () => {
@@ -85,7 +100,12 @@ describe("logFilesNotices", () => {
       logs({
         capped_short: true,
         degraded: "could not list the directory",
-        last_prune: { at_utc: "x", removed_files: 0, removed_bytes: 0, errors: ["a.log: busy", "b.log: busy", "c.log: busy", "d.log: busy"] },
+        last_prune: {
+          at_utc: "x",
+          removed_files: 0,
+          removed_bytes: 0,
+          errors: ["a.log: busy", "b.log: busy", "c.log: busy", "d.log: busy"],
+        },
       }),
     );
     const text = notices.map((n) => n.text).join("\n");
@@ -97,7 +117,9 @@ describe("logFilesNotices", () => {
   });
 
   it("states that a build with no log directory keeps none", () => {
-    expect(logFilesNotices(logs({ dir: "", dir_display: "" }))[0].text).toContain("keeps no durable log");
+    expect(logFilesNotices(logs({ dir: "", dir_display: "" }))[0].text).toContain(
+      "keeps no durable log",
+    );
   });
 });
 
@@ -120,7 +142,8 @@ describe("buildIssueReport", () => {
     const text = buildIssueReport({
       ...base,
       logs: logs(),
-      report: "Waylode diagnostics\n[x] ERROR (ipc)\n  failed to open /Users/ann/Code/secret-repo\nDurable backend log (1 line(s) from /Users/ann/Library/Logs/Waylode/waylode.log)",
+      report:
+        "Waylode diagnostics\n[x] ERROR (ipc)\n  failed to open /Users/ann/Code/secret-repo\nDurable backend log (1 line(s) from /Users/ann/Library/Logs/Waylode/waylode.log)",
     });
     expect(text.startsWith("Waylode issue report\n")).toBe(true);
     expect(text).toContain("App version: 0.0.9");
@@ -147,7 +170,11 @@ describe("buildIssueReport", () => {
   });
 
   it("carries capped and detailed state into the header", () => {
-    const text = buildIssueReport({ ...base, logs: logs({ capped_short: true, detailed: true }), report: "r" });
+    const text = buildIssueReport({
+      ...base,
+      logs: logs({ capped_short: true, detailed: true }),
+      report: "r",
+    });
     expect(text).toContain("Detailed logging: on");
     expect(text).toContain("Log note: The size cap");
   });

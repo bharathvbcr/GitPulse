@@ -126,18 +126,34 @@ describe("classifyMapFailure", () => {
   it("maps what the backend reported to the action it needs", () => {
     const failed = { cliAvailable: true, mapAvailable: false } as const;
     expect(classifyMapFailure({ cliAvailable: false, mapAvailable: false })).toBe("no_cli");
-    expect(classifyMapFailure({ cliAvailable: false, mapAvailable: false, mapFailure: "no_sqlite_store" })).toBe("no_cli");
-    expect(classifyMapFailure({ ...failed, mapFailure: "no_sqlite_store" })).toBe("no_sqlite_store");
-    expect(classifyMapFailure({ ...failed, mapFailure: "map_artifact_failed" })).toBe("no_json_artifact");
+    expect(
+      classifyMapFailure({
+        cliAvailable: false,
+        mapAvailable: false,
+        mapFailure: "no_sqlite_store",
+      }),
+    ).toBe("no_cli");
+    expect(classifyMapFailure({ ...failed, mapFailure: "no_sqlite_store" })).toBe(
+      "no_sqlite_store",
+    );
+    expect(classifyMapFailure({ ...failed, mapFailure: "map_artifact_failed" })).toBe(
+      "no_json_artifact",
+    );
     // A refusal before any file was looked at carries no failure.
     expect(classifyMapFailure(failed)).toBe("other");
     expect(classifyMapFailure({ ...failed, mapFailure: null })).toBe("other");
-    expect(classifyMapFailure({ cliAvailable: true, mapAvailable: true, mapFailure: "no_sqlite_store" })).toBe("other");
+    expect(
+      classifyMapFailure({ cliAvailable: true, mapAvailable: true, mapFailure: "no_sqlite_store" }),
+    ).toBe("other");
     expect(classifyMapFailure({ cliAvailable: null, mapAvailable: null })).toBe("other");
   });
 
   it("does not take a mode out of a reason's wording: the input has no reason to read", () => {
-    const input = { cliAvailable: true, mapAvailable: false, mapReason: "no repo map at x; sqlite index has not been built" };
+    const input = {
+      cliAvailable: true,
+      mapAvailable: false,
+      mapReason: "no repo map at x; sqlite index has not been built",
+    };
     expect(classifyMapFailure(input as never)).toBe("other");
   });
 
@@ -233,24 +249,48 @@ describe("IPC wrappers", () => {
   });
 });
 
-
 describe("source checkout trust", () => {
   const denied = {
-    tool: "manvi", ok: false, binary: null, lookup: null, version: null,
-    source_used: "/source", command: "go -C /source install ./cmd/manvi", exit_code: null,
-    stdout: "", stderr: "", timed_out: false, cancelled: false,
-    reason: "REPOSITORY_TRUST_REQUIRED: /source", reason_kind: "repository_trust_required", rung: "local_checkout",
+    tool: "manvi",
+    ok: false,
+    binary: null,
+    lookup: null,
+    version: null,
+    source_used: "/source",
+    command: "go -C /source install ./cmd/manvi",
+    exit_code: null,
+    stdout: "",
+    stderr: "",
+    timed_out: false,
+    cancelled: false,
+    reason: "REPOSITORY_TRUST_REQUIRED: /source",
+    reason_kind: "repository_trust_required",
+    rung: "local_checkout",
   };
-  const preview = { path: "/source", git_dir: "/source/.git", common_dir: "/source/.git", identity: "native-identity", scope: "none", worktrees: 1 };
+  const preview = {
+    path: "/source",
+    git_dir: "/source/.git",
+    common_dir: "/source/.git",
+    identity: "native-identity",
+    scope: "none",
+    worktrees: 1,
+  };
   it("approves the exact native source identity before one bounded retry", async () => {
     vi.mocked(askConfirm).mockResolvedValue(true);
-    vi.mocked(invoke).mockResolvedValueOnce(denied).mockResolvedValueOnce(preview)
-      .mockResolvedValueOnce(undefined).mockResolvedValueOnce({ ...denied, ok: true, reason: null });
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(denied)
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...denied, ok: true, reason: null });
     expect((await installExternalTool("manvi", "local_checkout")).ok).toBe(true);
     expect(invoke).toHaveBeenNthCalledWith(3, "cmd_grant_repository_trust", {
-      repoPath: "/source", expectedIdentity: "native-identity",
+      repoPath: "/source",
+      expectedIdentity: "native-identity",
     });
-    expect(invoke).toHaveBeenNthCalledWith(4, "cmd_external_tool_install", { tool: "manvi", rung: "local_checkout" });
+    expect(invoke).toHaveBeenNthCalledWith(4, "cmd_external_tool_install", {
+      tool: "manvi",
+      rung: "local_checkout",
+    });
     expect(askConfirm).toHaveBeenCalledTimes(1);
   });
   it("cancels without granting or retrying when source trust is declined", async () => {

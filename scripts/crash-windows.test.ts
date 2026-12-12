@@ -127,7 +127,9 @@ describe("a correct table", () => {
   });
 
   it("states its scope and both counts in its summary", () => {
-    const text = summary(checkTable(table([covered("LEDGER-A"), uncovered("OPSLOG-B")]), SOURCES, SCOPE));
+    const text = summary(
+      checkTable(table([covered("LEDGER-A"), uncovered("OPSLOG-B")]), SOURCES, SCOPE),
+    );
     expect(text).toContain("covered 1");
     expect(text).toContain("uncovered 1");
     expect(text).toContain("scanned 1 file");
@@ -159,7 +161,9 @@ describe("an unlisted hook", () => {
   it("accepts an unlisted hook that the table explicitly sets aside with a reason", () => {
     const grown = `${OWNER_SOURCE}\nfn bench_for_test() {}\n`;
     const t = table([covered("LEDGER-A")], {
-      ignoredHooks: [{ kind: "fn", name: "bench_for_test", file: OWNER, reason: "a benchmark, not a fault" }],
+      ignoredHooks: [
+        { kind: "fn", name: "bench_for_test", file: OWNER, reason: "a benchmark, not a fault" },
+      ],
     });
     expect(errors(t, { ...SOURCES, [OWNER]: grown })).toEqual([]);
   });
@@ -214,7 +218,9 @@ fn remove_with(path: &str, delete: &mut dyn FnMut(&Path) -> std::io::Result<()>)
 fn sum_with(a: u32, b: u32) -> u32 { a + b }
 fn merge_and_teardown_with_seams(repo: &str, sleep: &mut dyn FnMut(Duration)) {}
 `;
-    const names = findHooks(OWNER, source).map((hook) => hook.name).sort();
+    const names = findHooks(OWNER, source)
+      .map((hook) => hook.name)
+      .sort();
     expect(names).toEqual(["merge_and_teardown_with_seams", "remove_with"]);
   });
 
@@ -241,7 +247,7 @@ describe("a row that names a hook that is gone", () => {
   });
 
   it("fails when the only trace left is a comment", () => {
-    const commented = "// fn crash_point() { }\n// \"GITPULSE_TEST_KILL_AFTER\"\n";
+    const commented = '// fn crash_point() { }\n// "GITPULSE_TEST_KILL_AFTER"\n';
     const found = errors(table([covered("LEDGER-A")]), { ...SOURCES, [OWNER]: commented });
     expect(found.join("\n")).toMatch(/crash_point.*no longer exists/s);
     expect(found.join("\n")).toMatch(/GITPULSE_TEST_KILL_AFTER.*no longer exists/s);
@@ -255,7 +261,9 @@ describe("a row that names a hook that is gone", () => {
 
 describe("a row that cites a test that is not there", () => {
   it("fails when the test function does not exist in the cited file", () => {
-    const row = covered("LEDGER-A", { tests: [{ file: SUITE, name: "recovers_after_nothing", cfg: [] }] });
+    const row = covered("LEDGER-A", {
+      tests: [{ file: SUITE, name: "recovers_after_nothing", cfg: [] }],
+    });
     expect(errors(table([row])).join("\n")).toMatch(/LEDGER-A.*recovers_after_nothing.*not found/s);
   });
 
@@ -417,7 +425,9 @@ describe("a row that contradicts its own status", () => {
   });
 
   it("fails an uncovered row that lists covering tests", () => {
-    const row = uncovered("OPSLOG-B", { tests: [{ file: SUITE, name: "recovers_after_kill", cfg: [] }] });
+    const row = uncovered("OPSLOG-B", {
+      tests: [{ file: SUITE, name: "recovers_after_kill", cfg: [] }],
+    });
     expect(errors(table([row])).join("\n")).toMatch(/OPSLOG-B.*uncovered.*tests/s);
   });
 
@@ -429,7 +439,9 @@ describe("a row that contradicts its own status", () => {
   });
 
   it("fails an unknown path and an unknown status", () => {
-    expect(errors(table([covered("LEDGER-A", { path: "elsewhere" })])).join("\n")).toMatch(/LEDGER-A.*path/s);
+    expect(errors(table([covered("LEDGER-A", { path: "elsewhere" })])).join("\n")).toMatch(
+      /LEDGER-A.*path/s,
+    );
     const bad = covered("LEDGER-A", { status: "mostly" as Row["status"] });
     expect(errors(table([bad])).join("\n")).toMatch(/LEDGER-A.*status/s);
   });

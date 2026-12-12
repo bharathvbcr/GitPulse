@@ -114,8 +114,14 @@ const HOSTILE_CASES: HostileCase[] = [
     name: "activePath matching nothing",
     raw: payload({ version: 1, tabs: [{ path: "/a" }], activePath: "/nowhere" }),
   },
-  { name: "activePath non-string", raw: payload({ version: 1, tabs: [{ path: "/a" }], activePath: 123 }) },
-  { name: "activePath control char", raw: '{"version":1,"tabs":[{"path":"/a"}],"activePath":"/\\u0000"}' },
+  {
+    name: "activePath non-string",
+    raw: payload({ version: 1, tabs: [{ path: "/a" }], activePath: 123 }),
+  },
+  {
+    name: "activePath control char",
+    raw: '{"version":1,"tabs":[{"path":"/a"}],"activePath":"/\\u0000"}',
+  },
   { name: "version 0", raw: payload({ version: 0, tabs: [{ path: "/legacy" }] }) },
   { name: "version '1' string", raw: payload({ version: "1", tabs: [{ path: "/legacy" }] }) },
   { name: "version 999", raw: payload({ version: 999, tabs: [{ path: "/legacy" }] }) },
@@ -242,15 +248,14 @@ describe("loadPersistedWorkspace fuzz", () => {
           tabs: Array.from({ length: 50 }, () => ({ path: "/same" })),
         }),
       }),
-      opts
+      opts,
     );
     expect(duped.tabs).toHaveLength(1);
   });
 
   it("lands missing, empty, null, and legacy repo viewTabs on Work", () => {
     for (const viewTab of [undefined, null, "", "repo", "DROP TABLE", 12]) {
-      const tab =
-        viewTab === undefined ? { path: "/a" } : { path: "/a", viewTab };
+      const tab = viewTab === undefined ? { path: "/a" } : { path: "/a", viewTab };
       const loaded = loadPersistedWorkspace(
         memoryStorage({
           [STORAGE_KEY_WORKSPACE]: payload({

@@ -44,7 +44,9 @@ describe("the work-in-progress roll-up panel", () => {
   it("lands on the pane that answers the row's worst reason", () => {
     // The destination comes from the tested model, not from a second copy of
     // the mapping written into the markup.
-    expect(source).toContain("wipDestination(wip.repos.find((repo) => repo.path === path)?.severity");
+    expect(source).toContain(
+      "wipDestination(wip.repos.find((repo) => repo.path === path)?.severity",
+    );
     expect(source).toContain("repoStore.setActiveTab(tab, section)");
     // …and the tooltip names that pane from the registry, so a renamed
     // section renames the promise too.
@@ -89,7 +91,9 @@ describe("the work-in-progress roll-up panel", () => {
     // The panel grows with the sweep report, so a full-width Close at the
     // bottom was the first thing to scroll out of reach.
     expect(source).toContain('aria-label="Close workspace status"');
-    expect(source).toMatch(/class="gp-icon-btn shrink-0"\s+data-size="sm"\s+data-tone="danger"\s+onclick=\{\(\) => \(detailsOpen = false\)\}/);
+    expect(source).toMatch(
+      /class="gp-icon-btn shrink-0"\s+data-size="sm"\s+data-tone="danger"\s+onclick=\{\(\) => \(detailsOpen = false\)\}/,
+    );
     expect(source).toContain('title="Close (Esc)"');
     // Replaced, not accumulated: the old bottom button is gone.
     expect(source).not.toContain('class="gp-btn mt-2 py-1! px-2! text-[11px]! w-full"');
@@ -113,7 +117,9 @@ describe("the work-in-progress roll-up panel", () => {
     // without a scrim. gp-menu is the app's floating-panel surface (solid
     // background, pop shadow), and shadow-float hooks it into the macOS float
     // tier blur. The hand-built `bg-surface/95 rounded-xl border` card is gone.
-    expect(source).toMatch(/data-workspace-wip[\s\S]*?class="[^"]*\bgp-menu\b[^"]*\bshadow-float\b/);
+    expect(source).toMatch(
+      /data-workspace-wip[\s\S]*?class="[^"]*\bgp-menu\b[^"]*\bshadow-float\b/,
+    );
     expect(source).not.toMatch(/data-workspace-wip[\s\S]*?class="[^"]*\bgp-card\b[^"]*"/);
     expect(source).not.toContain("bg-surface/95");
     expect(source).not.toMatch(/rounded-(xl|lg)\b/);
@@ -127,11 +133,15 @@ describe("a fetch-all sweep", () => {
     expect(source).toContain('aria-valuemin="0"');
     expect(source).toContain("aria-valuemax={progress.total}");
     expect(source).toContain("aria-valuenow={progress.done}");
-    expect(source).toContain('const runLabel = $derived(running === "pull" ? "Pulling repositories" : "Fetching repositories");');
+    expect(source).toContain(
+      'const runLabel = $derived(running === "pull" ? "Pulling repositories" : "Fetching repositories");',
+    );
     expect(source).toContain('stroke="currentColor"');
     expect(source).toContain("stroke-dasharray={ringDash}");
     // Stop lives inside the pill, which replaces the button while running.
-    expect(source).toMatch(/\{#if running && progress\}[\s\S]*?data-tone="accent"[\s\S]*?Stop[\s\S]*?\{:else\}[\s\S]*?Fetch all/);
+    expect(source).toMatch(
+      /\{#if running && progress\}[\s\S]*?data-tone="accent"[\s\S]*?Stop[\s\S]*?\{:else\}[\s\S]*?Fetch all/,
+    );
     // The dash is set per update: no CSS transition on the ring, and no hex colour.
     expect(source).not.toMatch(/transition/);
     expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
@@ -146,25 +156,34 @@ describe("a fetch-all sweep", () => {
     expect(source).not.toContain("toastStore");
     expect(source).not.toContain("toast");
     // Success and partial sweeps alike land in the panel, led by summarizeRun.
-    expect(source).toContain('sweepLine = summarizeRun(result, kind === "fetch" ? "Fetched" : "Pulled");');
+    expect(source).toContain(
+      'sweepLine = summarizeRun(result, kind === "fetch" ? "Fetched" : "Pulled");',
+    );
     expect(source).toContain("detailsOpen = true;");
     expect(source).toMatch(/\{sweepLine \?\? describeWorkspace\(wip\)\}/);
   });
 
   it("still names every failure and skip in the panel, and announces the summary", () => {
-    expect(source).toContain("report.results.filter((r) => r.status !== \"ok\")");
+    expect(source).toContain('report.results.filter((r) => r.status !== "ok")');
     expect(source).toContain("{result.error ?? result.reason}");
-    expect(source).toContain('data-tone={result.status === \'failed\' ? \'danger\' : \'warn\'}');
-    expect(source).toMatch(/<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">\{sweepLine \?\? ""\}<\/span>/);
+    expect(source).toContain("data-tone={result.status === 'failed' ? 'danger' : 'warn'}");
+    expect(source).toMatch(
+      /<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">\{sweepLine \?\? ""\}<\/span>/,
+    );
   });
 
   it("collapses the status labels to icons below 1100px, keeping their names", () => {
     expect(source.match(/max-\[1099px\]:sr-only/g)?.length).toBeGreaterThanOrEqual(2);
-    expect(source).toContain('aria-label={wip.allClear ? "All clean" : `${wip.repos.length} with work`}');
+    expect(source).toContain(
+      'aria-label={wip.allClear ? "All clean" : `${wip.repos.length} with work`}',
+    );
   });
 
   it("draws Fetch all as an icon at every width, named by its tooltip and accessible name", () => {
-    const fetch = source.slice(source.indexOf('onclick={() => void run("fetch")}') - 120, source.indexOf("</button>", source.indexOf('onclick={() => void run("fetch")}')));
+    const fetch = source.slice(
+      source.indexOf('onclick={() => void run("fetch")}') - 120,
+      source.indexOf("</button>", source.indexOf('onclick={() => void run("fetch")}')),
+    );
     expect(fetch).toContain('class="gp-icon-btn shrink-0"');
     expect(fetch).toContain('aria-label="Fetch all"');
     expect(fetch).toContain('title="Fetch all: fetch every open repository.');

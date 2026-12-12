@@ -9,9 +9,7 @@ import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "../laneDispla
  * hit-testing drift off the drawn pixels.
  */
 
-function row(
-  overrides: Partial<VisualCommitRow> & { id: string },
-): VisualCommitRow {
+function row(overrides: Partial<VisualCommitRow> & { id: string }): VisualCommitRow {
   return {
     parent_ids: [],
     summary: "s",
@@ -158,11 +156,9 @@ describe("maxOccupiedLane", () => {
 
   it("stays zero for empty or NaN-only rows", () => {
     expect(maxOccupiedLane([])).toBe(0);
-    expect(
-      maxOccupiedLane([
-        row({ id: "n", lane: Number.NaN, active_lanes: [Number.NaN] }),
-      ]),
-    ).toBe(0);
+    expect(maxOccupiedLane([row({ id: "n", lane: Number.NaN, active_lanes: [Number.NaN] })])).toBe(
+      0,
+    );
   });
 });
 

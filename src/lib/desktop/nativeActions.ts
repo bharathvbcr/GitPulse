@@ -105,10 +105,7 @@ export interface NativeMenuHandlers {
   setDropActive?: (active: boolean) => void;
 }
 
-export function dispatchNativeMenu(
-  payload: NativeEvent,
-  handlers: NativeMenuHandlers,
-): boolean {
+export function dispatchNativeMenu(payload: NativeEvent, handlers: NativeMenuHandlers): boolean {
   if (handlers.canDispatch && !handlers.canDispatch(payload)) return false;
   switch (payload.id) {
     case "activate-repo":

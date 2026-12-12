@@ -13,9 +13,19 @@ function deferred() {
 
 describe("createOsc7501Origin", () => {
   it("marks a status local only when a local agent holds the foreground", async () => {
-    for (const [fg, local] of [["claude", true], ["antigravity", true], ["ssh", false], ["zsh", false], [null, false]] as const) {
+    for (const [fg, local] of [
+      ["claude", true],
+      ["antigravity", true],
+      ["ssh", false],
+      ["zsh", false],
+      [null, false],
+    ] as const) {
       const shown: Array<AgentOscStatus | null> = [];
-      const origin = createOsc7501Origin({ readForeground: async () => fg, emit: (s) => shown.push(s), isLive: () => true });
+      const origin = createOsc7501Origin({
+        readForeground: async () => fg,
+        emit: (s) => shown.push(s),
+        isLive: () => true,
+      });
       origin.onStatus(blocked);
       await Promise.resolve();
       await Promise.resolve();
@@ -40,7 +50,11 @@ describe("createOsc7501Origin", () => {
   it("reads once for a burst and shows the newest", async () => {
     const { read, release } = deferred();
     const shown: Array<AgentOscStatus | null> = [];
-    const origin = createOsc7501Origin({ readForeground: read, emit: (s) => shown.push(s), isLive: () => true });
+    const origin = createOsc7501Origin({
+      readForeground: read,
+      emit: (s) => shown.push(s),
+      isLive: () => true,
+    });
     origin.onStatus(blocked);
     origin.onStatus(working);
     origin.onStatus(blocked);
@@ -53,7 +67,11 @@ describe("createOsc7501Origin", () => {
   it("shows a clear at once, and a read still running does not bring the status back", async () => {
     const { read, release } = deferred();
     const shown: Array<AgentOscStatus | null> = [];
-    const origin = createOsc7501Origin({ readForeground: read, emit: (s) => shown.push(s), isLive: () => true });
+    const origin = createOsc7501Origin({
+      readForeground: read,
+      emit: (s) => shown.push(s),
+      isLive: () => true,
+    });
     origin.onStatus(blocked);
     origin.onStatus(null);
     expect(shown).toEqual([null]);

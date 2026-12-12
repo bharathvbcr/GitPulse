@@ -7,7 +7,10 @@ import { COMPOSER_MAX_BYTES, COMPOSER_PASTE_SETTLE_MS } from "./agentComposer";
  * The prompt box and the orchestrator's `terminal_send` deliver to the same
  * agents: one settle between paste and Return, one size ceiling.
  */
-const orchestrate = readFileSync(resolve(__dirname, "../../../src-tauri/src/terminal/orchestrate.rs"), "utf8");
+const orchestrate = readFileSync(
+  resolve(__dirname, "../../../src-tauri/src/terminal/orchestrate.rs"),
+  "utf8",
+);
 
 function rustConst(name: string): string {
   const match = new RegExp(`pub const ${name}: (?:u64|usize) = ([^;]+);`).exec(orchestrate);
@@ -16,8 +19,12 @@ function rustConst(name: string): string {
 }
 
 function evaluate(expression: string): number {
-  if (!/^[0-9_ *]+$/.test(expression)) throw new Error(`unexpected constant expression: ${expression}`);
-  return expression.replace(/_/g, "").split("*").reduce((product, factor) => product * Number(factor.trim()), 1);
+  if (!/^[0-9_ *]+$/.test(expression))
+    throw new Error(`unexpected constant expression: ${expression}`);
+  return expression
+    .replace(/_/g, "")
+    .split("*")
+    .reduce((product, factor) => product * Number(factor.trim()), 1);
 }
 
 describe("agent composer constants match the orchestrator", () => {

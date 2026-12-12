@@ -15,8 +15,20 @@
    * page jump itself. The result is rounded to the precision of `step` and
    * `min`, so 0.05 steps do not drift to 1.0000000000000002.
    */
-  export function stepValue(value: number, steps: number, min: number, max: number, step: number): number {
-    if (!Number.isFinite(value) || !Number.isFinite(min) || !Number.isFinite(max) || !(step > 0) || max < min) {
+  export function stepValue(
+    value: number,
+    steps: number,
+    min: number,
+    max: number,
+    step: number,
+  ): number {
+    if (
+      !Number.isFinite(value) ||
+      !Number.isFinite(min) ||
+      !Number.isFinite(max) ||
+      !(step > 0) ||
+      max < min
+    ) {
       return Number.isFinite(value) ? value : min;
     }
     const places = Math.max(decimalsOf(step), decimalsOf(min));

@@ -21,7 +21,10 @@ describe("Slider", () => {
 
   describe("markup and accessibility", () => {
     it("is a native range input carrying min, max, step and value", () => {
-      const tag = rangeTag(render(Slider, { props: { ariaLabel: "Scale", min: 0.75, max: 1.4, step: 0.05, value: 1 } }).body);
+      const tag = rangeTag(
+        render(Slider, { props: { ariaLabel: "Scale", min: 0.75, max: 1.4, step: 0.05, value: 1 } })
+          .body,
+      );
       expect(tag).toContain('min="0.75"');
       expect(tag).toContain('max="1.4"');
       expect(tag).toContain('step="0.05"');
@@ -29,13 +32,17 @@ describe("Slider", () => {
     });
 
     it("names a bare slider by its required aria-label", () => {
-      const html = render(Slider, { props: { ariaLabel: "UI scale", min: 0, max: 10, value: 3 } }).body;
+      const html = render(Slider, {
+        props: { ariaLabel: "UI scale", min: 0, max: 10, value: 3 },
+      }).body;
       expect(rangeTag(html)).toContain('aria-label="UI scale"');
       expect(html).not.toContain("<label");
     });
 
     it("names a labelled slider by a <label> that points at the input", () => {
-      const html = render(Slider, { props: { label: "UI scale", id: "scale", min: 0, max: 10, value: 3 } }).body;
+      const html = render(Slider, {
+        props: { label: "UI scale", id: "scale", min: 0, max: 10, value: 3 },
+      }).body;
       expect(html).toMatch(/<label\b[^>]*for="scale"[^>]*>UI scale<\/label>/);
       expect(rangeTag(html)).toContain('id="scale"');
       expect(rangeTag(html)).not.toContain("aria-label=");
@@ -43,7 +50,14 @@ describe("Slider", () => {
 
     it("shows the value through format, and exposes the same text as aria-valuetext", () => {
       const html = render(Slider, {
-        props: { label: "UI scale", min: 0.75, max: 1.4, step: 0.05, value: 1.25, format: (n: number) => `${Math.round(n * 100)}%` },
+        props: {
+          label: "UI scale",
+          min: 0.75,
+          max: 1.4,
+          step: 0.05,
+          value: 1.25,
+          format: (n: number) => `${Math.round(n * 100)}%`,
+        },
       }).body;
       expect(rangeTag(html)).toContain('aria-valuetext="125%"');
       expect(html).toContain(">125%</span>");
@@ -61,10 +75,15 @@ describe("Slider", () => {
     });
 
     it("sets disabled and dims the control", () => {
-      const tag = rangeTag(render(Slider, { props: { ariaLabel: "x", min: 0, max: 10, value: 4, disabled: true } }).body);
+      const tag = rangeTag(
+        render(Slider, { props: { ariaLabel: "x", min: 0, max: 10, value: 4, disabled: true } })
+          .body,
+      );
       expect(tag).toMatch(/\sdisabled(\s|=|>)/);
       expect(tag).toContain("disabled:opacity-40");
-      expect(rangeTag(render(Slider, { props: { ariaLabel: "x", min: 0, max: 10, value: 4 } }).body)).not.toMatch(/\sdisabled(\s|=|>)/);
+      expect(
+        rangeTag(render(Slider, { props: { ariaLabel: "x", min: 0, max: 10, value: 4 } }).body),
+      ).not.toMatch(/\sdisabled(\s|=|>)/);
     });
 
     it("rejects a slider with neither a visible label nor an aria-label at compile time", () => {
@@ -137,7 +156,9 @@ describe("Slider", () => {
 
     it("hands the page keys to the component, and ignores them with a modifier or while disabled", () => {
       expect(source).toContain("event.preventDefault()");
-      expect(source).toMatch(/if \(disabled \|\| event\.altKey \|\| event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey\) return;/);
+      expect(source).toMatch(
+        /if \(disabled \|\| event\.altKey \|\| event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey\) return;/,
+      );
     });
   });
 
@@ -147,7 +168,9 @@ describe("Slider", () => {
     });
 
     it("carries no literal palette color, hex, z-index, radius, duration or pixel font size", () => {
-      expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b/);
+      expect(source).not.toMatch(
+        /#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b/,
+      );
     });
   });
 });

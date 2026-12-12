@@ -1,14 +1,19 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeSteeringSheetOutcome,
 } from "@waylode/crypto";
-import {
-  ControlPlaneClient,
-  type ControlPlaneState,
-} from "../client/ControlPlaneClient";
+import { ControlPlaneClient, type ControlPlaneState } from "../client/ControlPlaneClient";
 import {
   assertSecureRelayUrl,
   createNoiseRelayTransport,
@@ -22,7 +27,10 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
+import {
+  registerApprovalNotificationPresentation,
+  type ApprovalNotificationsModule,
+} from "../notifications/approvalPresentation";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,

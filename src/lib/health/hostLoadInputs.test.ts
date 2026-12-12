@@ -11,7 +11,12 @@ import {
   ruleProblem,
   specOf,
 } from "./hostLoadInputs";
-import { DEFAULT_THRESHOLDS, type Binding, type GovernorPulse, type HostLoadPulse } from "../stores/hostLoadStore";
+import {
+  DEFAULT_THRESHOLDS,
+  type Binding,
+  type GovernorPulse,
+  type HostLoadPulse,
+} from "../stores/hostLoadStore";
 
 const GIB = 2 ** 30;
 
@@ -44,7 +49,9 @@ describe("the status bar speaks for every binding, not only kernel pressure", ()
   });
 
   it("names the resource when launches are refused at normal pressure", () => {
-    const chip = statusChip(pulse({ admit: false, shed_background: true, shed_reactive: true, binding: "swap" }));
+    const chip = statusChip(
+      pulse({ admit: false, shed_background: true, shed_reactive: true, binding: "swap" }),
+    );
     expect(chip).toMatchObject({ tone: "danger" });
     expect(chip?.text).toBe("Host load: swap · launches refused");
   });
@@ -75,7 +82,9 @@ describe("every binding has words", () => {
     const causes = new Set<string>();
     for (const binding of all) {
       expect(bindingLabel(binding).length).toBeGreaterThan(0);
-      const notice = refusalNotice(governor({ binding, refusing_for_s: 1900, largest_foreign: 2 * GIB }));
+      const notice = refusalNotice(
+        governor({ binding, refusing_for_s: 1900, largest_foreign: 2 * GIB }),
+      );
       expect(notice).toContain("Refusing agent launches for 31 min under ");
       causes.add(notice);
     }
@@ -93,7 +102,8 @@ describe("every binding has words", () => {
       tier: "severe",
       binding: "swap",
       shed: { background: true, reactive: true, cause: null },
-      message: "swap used is 0.83x physical memory (53.4 GiB of 64.0 GiB), at or above 0.75x: agent launches are refused until it clears",
+      message:
+        "swap used is 0.83x physical memory (53.4 GiB of 64.0 GiB), at or above 0.75x: agent launches are refused until it clears",
     };
     expect(governorLine(report)).toContain("swap used is 0.83x physical memory");
   });
@@ -116,13 +126,21 @@ describe("the input rows", () => {
   it("refuses the same bad thresholds the backend does", () => {
     const swap = specOf("swap");
     expect(ruleProblem(swap, DEFAULT_THRESHOLDS.swap)).toBeNull();
-    expect(ruleProblem(swap, { ...DEFAULT_THRESHOLDS.swap, severe_at: 0.4 })).toMatch(/must not be below/);
-    expect(ruleProblem(swap, { ...DEFAULT_THRESHOLDS.swap, elevated_at: Number.NaN })).toMatch(/numbers/);
+    expect(ruleProblem(swap, { ...DEFAULT_THRESHOLDS.swap, severe_at: 0.4 })).toMatch(
+      /must not be below/,
+    );
+    expect(ruleProblem(swap, { ...DEFAULT_THRESHOLDS.swap, elevated_at: Number.NaN })).toMatch(
+      /numbers/,
+    );
     expect(ruleProblem(swap, { ...DEFAULT_THRESHOLDS.swap, elevated_at: 0 })).toMatch(/above 0/);
     const disk = specOf("disk");
     expect(ruleProblem(disk, DEFAULT_THRESHOLDS.disk)).toBeNull();
-    expect(ruleProblem(disk, { ...DEFAULT_THRESHOLDS.disk, severe_at: 30 })).toMatch(/less free space is worse/);
-    expect(ruleProblem(specOf("thermal"), { mode: "shed", elevated_at: 0, severe_at: 0 })).toBeNull();
+    expect(ruleProblem(disk, { ...DEFAULT_THRESHOLDS.disk, severe_at: 30 })).toMatch(
+      /less free space is worse/,
+    );
+    expect(
+      ruleProblem(specOf("thermal"), { mode: "shed", elevated_at: 0, severe_at: 0 }),
+    ).toBeNull();
   });
 
   it("shows the live reading in the row's unit, or why there is none, never a zero", () => {

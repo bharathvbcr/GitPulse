@@ -9,7 +9,11 @@ import {
 } from "./followAgent";
 
 const agent: FollowPaneCandidate = { id: "agent", launcher: "claude" };
-const filePane = (id: string, filePath?: string): FollowPaneCandidate => ({ id, launcher: "file", filePath });
+const filePane = (id: string, filePath?: string): FollowPaneCandidate => ({
+  id,
+  launcher: "file",
+  filePath,
+});
 
 describe("decideFollow", () => {
   it("opens one pane when follow owns none yet", () => {
@@ -27,7 +31,10 @@ describe("decideFollow", () => {
   it("retargets a preset's empty file pane that follow was handed", () => {
     const target = adoptFollowPane(filePane("f1"));
     expect(target).toEqual({ paneId: "f1", filePath: null });
-    expect(decideFollow(target, [agent, filePane("f1")])).toEqual({ kind: "retarget", paneId: "f1" });
+    expect(decideFollow(target, [agent, filePane("f1")])).toEqual({
+      kind: "retarget",
+      paneId: "f1",
+    });
   });
 
   it("stops once the user keeps follow's pane on its file (a double-click)", () => {
@@ -62,13 +69,19 @@ describe("decideFollow", () => {
   it("never drives another visible file pane the user opened", () => {
     // The user's pane f2 is visible beside the agent; follow owns f1 only.
     const target: FollowTarget = { paneId: "f1", filePath: "src/a.ts" };
-    const decision = decideFollow(target, [agent, filePane("f1", "src/a.ts"), filePane("f2", "mine.ts")]);
+    const decision = decideFollow(target, [
+      agent,
+      filePane("f1", "src/a.ts"),
+      filePane("f2", "mine.ts"),
+    ]);
     expect(decision).toEqual({ kind: "retarget", paneId: "f1" });
   });
 
   it("keeps a plan snippet pane follow opened, but not an id reused by another kind", () => {
     const target: FollowTarget = { paneId: "f1", filePath: null };
-    expect(decideFollow(target, [{ id: "f1", launcher: "file", snippet: { title: "t", content: "c" } }])).toEqual({
+    expect(
+      decideFollow(target, [{ id: "f1", launcher: "file", snippet: { title: "t", content: "c" } }]),
+    ).toEqual({
       kind: "retarget",
       paneId: "f1",
     });
@@ -153,7 +166,10 @@ describe("adoptFollowPane", () => {
   it("adopts only a file pane", () => {
     expect(adoptFollowPane(undefined)).toEqual(NO_FOLLOW_TARGET);
     expect(adoptFollowPane(agent)).toEqual(NO_FOLLOW_TARGET);
-    expect(adoptFollowPane({ id: "s", launcher: "file", snippet: {} })).toEqual({ paneId: "s", filePath: null });
+    expect(adoptFollowPane({ id: "s", launcher: "file", snippet: {} })).toEqual({
+      paneId: "s",
+      filePath: null,
+    });
     expect(adoptFollowPane(filePane("f1", "x.ts"))).toEqual({ paneId: "f1", filePath: "x.ts" });
   });
 

@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  computeTabLayout,
-  normalizeGroupName,
-  parentFolderName,
-} from "./tabGroups";
+import { computeTabLayout, normalizeGroupName, parentFolderName } from "./tabGroups";
 import type { OpenRepoTab } from "../stores/repoStore";
 import { wallClockBudget } from "../testing/wallClock";
 
@@ -28,7 +24,14 @@ function makeTab(overrides: Partial<OpenRepoTab> & { id: string; path: string })
 
 describe("tabGroups adversarial stress tests", () => {
   it("withstands prototype pollution attacks safely", () => {
-    const maliciousNames = ["__proto__", "constructor", "prototype", "toString", "valueOf", "isPrototypeOf"];
+    const maliciousNames = [
+      "__proto__",
+      "constructor",
+      "prototype",
+      "toString",
+      "valueOf",
+      "isPrototypeOf",
+    ];
     for (const name of maliciousNames) {
       const normalized = normalizeGroupName(name);
       expect(normalized).toBe(name);

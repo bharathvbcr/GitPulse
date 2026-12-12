@@ -37,9 +37,7 @@ export interface SelectToCopyController {
  * Outside a pointer drag (double/triple-click or programmatic select), copies
  * immediately when a non-whitespace selection is present.
  */
-export function createSelectToCopyController(
-  deps: SelectToCopyDeps,
-): SelectToCopyController {
+export function createSelectToCopyController(deps: SelectToCopyDeps): SelectToCopyController {
   let pointerSelecting = false;
   let pending = false;
   let lastCopied: string | null = null;
@@ -303,10 +301,7 @@ export function parseOsc52(payload: string): string | null {
 
   const unpaddedLen = rawB64.replace(/=+$/, "").length;
   if (unpaddedLen % 4 === 1) return null;
-  const padded =
-    rawB64.length % 4 === 0
-      ? rawB64
-      : rawB64 + "=".repeat(4 - (rawB64.length % 4));
+  const padded = rawB64.length % 4 === 0 ? rawB64 : rawB64 + "=".repeat(4 - (rawB64.length % 4));
 
   try {
     const binary = atob(padded);
@@ -363,17 +358,13 @@ export function formatTerminalMarkdownBlock(opts: {
  * Formats selected terminal text for handing to a coding agent session,
  * bounded to `MAX_AGENT_SELECTION_BYTES`.
  */
-export function formatSelectionForAgent(opts: {
-  text: string;
-  cwd?: string | null;
-}): string {
+export function formatSelectionForAgent(opts: { text: string; cwd?: string | null }): string {
   const cleanText = normalizeSelectedText(opts.text).replace(/\n+$/, "");
   const bounded =
     cleanText.length > MAX_AGENT_SELECTION_BYTES
       ? `${cleanText.slice(0, MAX_AGENT_SELECTION_BYTES)}\n… [truncated]`
       : cleanText;
-  const cwdPart =
-    opts.cwd && opts.cwd.trim() ? ` (in \`${opts.cwd.trim()}\`)` : "";
+  const cwdPart = opts.cwd && opts.cwd.trim() ? ` (in \`${opts.cwd.trim()}\`)` : "";
   const fence = chooseFence(bounded);
   return `Terminal output${cwdPart}:\n${fence}text\n${bounded}\n${fence}`;
 }

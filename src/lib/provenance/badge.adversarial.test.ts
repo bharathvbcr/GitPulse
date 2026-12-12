@@ -3,7 +3,13 @@ import { freshnessBadge, isNoteworthy, NARROWED_VERDICTS, PASS_VERDICTS } from "
 import type { ProvenanceFreshness, VerificationNote } from "./types";
 
 function note(verdict: string): VerificationNote {
-  return { verdict, verified_at: 1_788_000_000, checked_by: "ci.local", task_id: null, details: null };
+  return {
+    verdict,
+    verified_at: 1_788_000_000,
+    checked_by: "ci.local",
+    task_id: null,
+    details: null,
+  };
 }
 
 function f(over: Partial<ProvenanceFreshness> = {}): ProvenanceFreshness {
@@ -47,7 +53,13 @@ describe("narrowed verdict adversarial", () => {
   });
 
   it("near-miss spellings are unrecognised, not narrowed and not passes", () => {
-    for (const v of ["passed_affected", "passed affected", "affected-passed", "passed-affected2", "passed-"]) {
+    for (const v of [
+      "passed_affected",
+      "passed affected",
+      "affected-passed",
+      "passed-affected2",
+      "passed-",
+    ]) {
       expect(freshnessBadge(f({ verification: note(v) })).kind).toBe("unrecognised");
     }
   });
@@ -59,11 +71,15 @@ describe("narrowed verdict adversarial", () => {
   });
 
   it("unreadable notes still outrank a narrowed verdict", () => {
-    expect(freshnessBadge(f({ notes_readable: false, verification: note("passed-affected") })).kind).toBe("unknown");
+    expect(
+      freshnessBadge(f({ notes_readable: false, verification: note("passed-affected") })).kind,
+    ).toBe("unknown");
   });
 
   it("does not trust is_fresh/confidence to upgrade it", () => {
-    const b = freshnessBadge(f({ verification: note("passed-affected"), is_fresh: true, confidence: 1 }));
+    const b = freshnessBadge(
+      f({ verification: note("passed-affected"), is_fresh: true, confidence: 1 }),
+    );
     expect(b.kind).toBe("narrowed");
   });
 

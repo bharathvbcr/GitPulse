@@ -9,12 +9,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { STRESS_TIMEOUT_MS, expectWithinBudget } from "../__tests__/perfBudget";
-import {
-  dependabotBadgeClass,
-  formatAuditCounts,
-  normalizeSeverity,
-  updateKind,
-} from "./format";
+import { dependabotBadgeClass, formatAuditCounts, normalizeSeverity, updateKind } from "./format";
 import {
   coverageGap,
   failedAudits,
@@ -94,9 +89,7 @@ describe("health renderers survive hostile scanner output", () => {
             ecosystem: s,
           },
         ],
-        outdated: [
-          { name: s, current: s, wanted: s, latest: s, dep_type: s, location: s },
-        ],
+        outdated: [{ name: s, current: s, wanted: s, latest: s, dep_type: s, location: s }],
         audit: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 1 },
       });
       const dependabot: DependabotReport = {
@@ -181,7 +174,19 @@ describe("health renderers survive hostile scanner output", () => {
       expect(tiers.has(normalizeSeverity(s))).toBe(true);
     }
     // Casing must never change the rendered tier — the bug this suite guards.
-    for (const s of ["critical", "high", "medium", "moderate", "low", "info", "error", "warning", "note", "none", "bogus"]) {
+    for (const s of [
+      "critical",
+      "high",
+      "medium",
+      "moderate",
+      "low",
+      "info",
+      "error",
+      "warning",
+      "note",
+      "none",
+      "bogus",
+    ]) {
       expect(normalizeSeverity(s.toUpperCase())).toBe(normalizeSeverity(s));
       expect(dependabotBadgeClass([{ severity: s.toUpperCase() }])).toBe(
         dependabotBadgeClass([{ severity: s }]),
@@ -199,9 +204,7 @@ describe("health renderers survive hostile scanner output", () => {
     const ladder = ["low", "medium", "high", "critical"];
     let previous = dependabotBadgeClass([]);
     for (let i = 0; i < ladder.length; i += 1) {
-      const next = dependabotBadgeClass(
-        ladder.slice(0, i + 1).map((severity) => ({ severity })),
-      );
+      const next = dependabotBadgeClass(ladder.slice(0, i + 1).map((severity) => ({ severity })));
       expect(rank[next]).toBeGreaterThanOrEqual(rank[previous]);
       previous = next;
     }
@@ -283,9 +286,23 @@ describe("health renderers survive hostile scanner output", () => {
 
   it("orders semver comparisons total and self-consistent under fuzzing", () => {
     const versions = [
-      "0.0.0", "1.0.0", "1.0.1", "1.1.0", "2.0.0", "v3.4.5",
-      "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-beta", "1.0.0+build",
-      "1", "1.2", "not-a-version", "", "  ", "1.0.0.0", "-1.0.0",
+      "0.0.0",
+      "1.0.0",
+      "1.0.1",
+      "1.1.0",
+      "2.0.0",
+      "v3.4.5",
+      "1.0.0-alpha",
+      "1.0.0-alpha.1",
+      "1.0.0-beta",
+      "1.0.0+build",
+      "1",
+      "1.2",
+      "not-a-version",
+      "",
+      "  ",
+      "1.0.0.0",
+      "-1.0.0",
     ];
     const kinds = ["major", "minor", "patch", "prerelease", "same", "unknown"];
     for (const a of versions) {
@@ -300,43 +317,47 @@ describe("health renderers survive hostile scanner output", () => {
     expect(updateKind("1.0.0-alpha", "1.0.0")).toBe("prerelease");
   });
 
-  it("scales to a saturated report without pathological slowdown", () => {
-    const big = bareReport({
-      npm_cli_present: true,
-      scanners_ran: ["npm"],
-      audit_complete: true,
-      audit: { info: 0, low: 0, moderate: 0, high: 200, critical: 0, total: 200 },
-      vulnerabilities: Array.from({ length: 200 }, (_, i) => ({
-        name: `pkg-${i}`,
-        severity: "high",
-        is_direct: i % 2 === 0,
-        title: `Advisory ${i}`,
-        url: `https://example.invalid/${i}`,
-        range: "< 1.0.0",
-        fix_available: "1.0.0",
-        via: ["x"],
-        ecosystem: "npm",
-      })),
-      outdated: Array.from({ length: 200 }, (_, i) => ({
-        name: `pkg-${i}`,
-        current: "1.0.0",
-        wanted: "1.0.0",
-        latest: "2.0.0",
-        dep_type: "dev",
-        location: `node_modules/pkg-${i}`,
-      })),
-      issues: Array.from({ length: 48 }, (_, i) => ({
-        severity: "warning",
-        code: `code_${i}`,
-        message: `m${i}`,
-        path: `p/${i}`,
-      })),
-    });
-    const started = performance.now();
-    const text = formatHealthReport(big, "/repo", null);
-    expectWithinBudget(performance.now() - started, 200, "health adversarial report");
-    expect(text.split("\n").length).toBeGreaterThan(400);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "scales to a saturated report without pathological slowdown",
+    () => {
+      const big = bareReport({
+        npm_cli_present: true,
+        scanners_ran: ["npm"],
+        audit_complete: true,
+        audit: { info: 0, low: 0, moderate: 0, high: 200, critical: 0, total: 200 },
+        vulnerabilities: Array.from({ length: 200 }, (_, i) => ({
+          name: `pkg-${i}`,
+          severity: "high",
+          is_direct: i % 2 === 0,
+          title: `Advisory ${i}`,
+          url: `https://example.invalid/${i}`,
+          range: "< 1.0.0",
+          fix_available: "1.0.0",
+          via: ["x"],
+          ecosystem: "npm",
+        })),
+        outdated: Array.from({ length: 200 }, (_, i) => ({
+          name: `pkg-${i}`,
+          current: "1.0.0",
+          wanted: "1.0.0",
+          latest: "2.0.0",
+          dep_type: "dev",
+          location: `node_modules/pkg-${i}`,
+        })),
+        issues: Array.from({ length: 48 }, (_, i) => ({
+          severity: "warning",
+          code: `code_${i}`,
+          message: `m${i}`,
+          path: `p/${i}`,
+        })),
+      });
+      const started = performance.now();
+      const text = formatHealthReport(big, "/repo", null);
+      expectWithinBudget(performance.now() - started, 200, "health adversarial report");
+      expect(text.split("\n").length).toBeGreaterThan(400);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 describe("the audit breakdown accounts for every finding", () => {
@@ -423,22 +444,26 @@ describe("coverage gaps stay total on hostile issue lists", () => {
     expect(coverageGap(bareReport())).toBeNull();
   });
 
-  it("stays fast on a saturated issue list", () => {
-    const issues = Array.from({ length: 5_000 }, (_, index) => ({
-      severity: "warning",
-      code: index % 3 === 0 ? "audit_failed" : `unrelated_${index}`,
-      message: "x".repeat(200),
-      path: null,
-    }));
-    const report = bareReport({ issues });
-    const started = performance.now();
-    expect(failedAudits(report)).toEqual(["npm audit"]);
-    expectWithinBudget(
-      performance.now() - started,
-      50,
-      "failedAudits over a saturated issue list",
-    );
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "stays fast on a saturated issue list",
+    () => {
+      const issues = Array.from({ length: 5_000 }, (_, index) => ({
+        severity: "warning",
+        code: index % 3 === 0 ? "audit_failed" : `unrelated_${index}`,
+        message: "x".repeat(200),
+        path: null,
+      }));
+      const report = bareReport({ issues });
+      const started = performance.now();
+      expect(failedAudits(report)).toEqual(["npm audit"]);
+      expectWithinBudget(
+        performance.now() - started,
+        50,
+        "failedAudits over a saturated issue list",
+      );
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 /**
@@ -448,7 +473,13 @@ describe("coverage gaps stay total on hostile issue lists", () => {
  * numbers, and saturation.
  */
 describe("the verdict stays total and stays honest", () => {
-  const graph = { available: true, db_path: "/x", total_files: 1, total_symbols: 1, total_edges: 1 };
+  const graph = {
+    available: true,
+    db_path: "/x",
+    total_files: 1,
+    total_symbols: 1,
+    total_edges: 1,
+  };
   const liveDeadCode = {
     available: true,
     reason: null,
@@ -458,47 +489,98 @@ describe("the verdict stays total and stays honest", () => {
     walkIncomplete: null,
   };
   const cleanSecrets: SecretsReport = {
-    ok: true, error: null, diagnostic: null, kingfisher_present: true, kingfisher_version: "2.7.0",
-    kingfisher_version_rejected: false, nested_repos_scanned: true, excluded_paths: [],
+    ok: true,
+    error: null,
+    diagnostic: null,
+    kingfisher_present: true,
+    kingfisher_version: "2.7.0",
+    kingfisher_version_rejected: false,
+    nested_repos_scanned: true,
+    excluded_paths: [],
     completeness: "complete",
-    findings: [], findings_total: 0, findings_unreadable: 0, findings_truncated: false,
-    git_status_known: true, max_file_size_mb: 256, scanned_at_ms: 1, duration_ms: 1, engine: "dc-redact 0.2.5", skipped_total: 0, skipped: [],
-    second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    findings: [],
+    findings_total: 0,
+    findings_unreadable: 0,
+    findings_truncated: false,
+    git_status_known: true,
+    max_file_size_mb: 256,
+    scanned_at_ms: 1,
+    duration_ms: 1,
+    engine: "dc-redact 0.2.5",
+    skipped_total: 0,
+    skipped: [],
+    second_opinion: {
+      state: "ran",
+      completeness: "complete",
+      version: "2.7.0",
+      findings_total: 0,
+      confirmed: 0,
+      added: 0,
+    },
   };
 
-  it("never throws on hostile strings in any text-bearing field", () => {
-    for (const hostile of HOSTILE_STRINGS) {
-      const input = {
-        report: bareReport({
-          scanners_ran: [hostile],
-          audit_complete: false,
-          issues: [{ severity: hostile, code: hostile, message: hostile, path: hostile }],
-          ecosystems: [{ family: hostile, manifests: [hostile], note: hostile }],
-          outdated: [{ name: hostile, current: hostile, wanted: hostile, latest: hostile, dep_type: hostile, location: hostile }],
-          truncated: true,
-          limit_notices: [{ resource: hostile, kept: 1, total: 2 }],
-        }),
-        dependabot: {
-          available: true, cli_present: true, is_github_remote: true, slug: hostile,
-          alerts: [{ severity: hostile } as never], truncated: true, error: hostile,
-        } as unknown as DependabotReport,
-        codeScanning: {
-          available: false, cli_present: false, is_github_remote: true, slug: hostile,
-          alerts: [], truncated: false, error: hostile,
-        } as unknown as CodeScanningReport,
-        codegraph: { ...graph, reason: hostile },
-        deadCode: { ...liveDeadCode, reason: hostile, walkIncomplete: hostile },
-        secrets: { ...cleanSecrets, ok: false, error: hostile, diagnostic: hostile, findings_total: 1 },
-      };
-      const summary = summarizeHealth(input);
-      expect(typeof summary.headline).toBe("string");
-      expect(summary.headline.length).toBeGreaterThan(0);
-      expect(summary.facets).toHaveLength(7);
-      for (const caveat of summary.caveats) expect(typeof caveat).toBe("string");
-      // An error *is* the error branch, so the feed can never read as clear.
-      expect(summary.clearClaimable).toBe(false);
-    }
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "never throws on hostile strings in any text-bearing field",
+    () => {
+      for (const hostile of HOSTILE_STRINGS) {
+        const input = {
+          report: bareReport({
+            scanners_ran: [hostile],
+            audit_complete: false,
+            issues: [{ severity: hostile, code: hostile, message: hostile, path: hostile }],
+            ecosystems: [{ family: hostile, manifests: [hostile], note: hostile }],
+            outdated: [
+              {
+                name: hostile,
+                current: hostile,
+                wanted: hostile,
+                latest: hostile,
+                dep_type: hostile,
+                location: hostile,
+              },
+            ],
+            truncated: true,
+            limit_notices: [{ resource: hostile, kept: 1, total: 2 }],
+          }),
+          dependabot: {
+            available: true,
+            cli_present: true,
+            is_github_remote: true,
+            slug: hostile,
+            alerts: [{ severity: hostile } as never],
+            truncated: true,
+            error: hostile,
+          } as unknown as DependabotReport,
+          codeScanning: {
+            available: false,
+            cli_present: false,
+            is_github_remote: true,
+            slug: hostile,
+            alerts: [],
+            truncated: false,
+            error: hostile,
+          } as unknown as CodeScanningReport,
+          codegraph: { ...graph, reason: hostile },
+          deadCode: { ...liveDeadCode, reason: hostile, walkIncomplete: hostile },
+          secrets: {
+            ...cleanSecrets,
+            ok: false,
+            error: hostile,
+            diagnostic: hostile,
+            findings_total: 1,
+          },
+        };
+        const summary = summarizeHealth(input);
+        expect(typeof summary.headline).toBe("string");
+        expect(summary.headline.length).toBeGreaterThan(0);
+        expect(summary.facets).toHaveLength(7);
+        for (const caveat of summary.caveats) expect(typeof caveat).toBe("string");
+        // An error *is* the error branch, so the feed can never read as clear.
+        expect(summary.clearClaimable).toBe(false);
+      }
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("is pure: the same scan always yields the same verdict", () => {
     const input = {
@@ -518,82 +600,114 @@ describe("the verdict stays total and stays honest", () => {
    * exactly when no facet is anything but clear. A future facet that forgets
    * to be counted fails here.
    */
-  it("claims clear exactly when no facet is unclear, across every combination", () => {
-    const reports = [
-      bareReport({ scanners_ran: ["npm"], audit_complete: true, npm_cli_present: true }),
-      bareReport({ scanners_ran: [], audit_complete: false, npm_cli_present: true }),
-      bareReport({ scanners_ran: ["npm"], audit_complete: false, npm_cli_present: true }),
-      bareReport({ scanners_ran: ["npm"], audit_complete: true, npm_cli_present: false }),
-      bareReport({
-        scanners_ran: ["npm"], audit_complete: true, npm_cli_present: true,
-        audit: { info: 0, low: 0, moderate: 0, high: 2, critical: 0, total: 2 },
-      }),
-      bareReport({
-        scanners_ran: ["npm"], audit_complete: true, npm_cli_present: true,
-        issues: [{ severity: "error", code: "x", message: "y", path: null }],
-      }),
-    ];
-    const feeds = [
-      null,
-      { available: true, cli_present: true, is_github_remote: true, slug: "o/r", alerts: [], truncated: false, error: null },
-      { available: false, cli_present: false, is_github_remote: true, slug: "o/r", alerts: [], truncated: false, error: "no gh" },
-      { available: true, cli_present: true, is_github_remote: true, slug: "o/r", alerts: [{ severity: "low" }], truncated: false, error: null },
-    ];
-    const graphs = [graph, null, { available: false, db_path: "", reason: "none" }];
-    const deads = [
-      liveDeadCode,
-      { ...liveDeadCode, available: false, reason: "budget" },
-      { ...liveDeadCode, truncated: true },
-      { ...liveDeadCode, walkIncomplete: "unresolved sites" },
-      { ...liveDeadCode, total: 3, shown: 3 },
-    ];
-    const secretScans: (SecretsReport | null)[] = [
-      cleanSecrets,
-      null,
-      { ...cleanSecrets, completeness: "partial" },
-      { ...cleanSecrets, ok: false, error: "kingfisher not found" },
-      { ...cleanSecrets, findings_total: 1 },
-    ];
+  it(
+    "claims clear exactly when no facet is unclear, across every combination",
+    () => {
+      const reports = [
+        bareReport({ scanners_ran: ["npm"], audit_complete: true, npm_cli_present: true }),
+        bareReport({ scanners_ran: [], audit_complete: false, npm_cli_present: true }),
+        bareReport({ scanners_ran: ["npm"], audit_complete: false, npm_cli_present: true }),
+        bareReport({ scanners_ran: ["npm"], audit_complete: true, npm_cli_present: false }),
+        bareReport({
+          scanners_ran: ["npm"],
+          audit_complete: true,
+          npm_cli_present: true,
+          audit: { info: 0, low: 0, moderate: 0, high: 2, critical: 0, total: 2 },
+        }),
+        bareReport({
+          scanners_ran: ["npm"],
+          audit_complete: true,
+          npm_cli_present: true,
+          issues: [{ severity: "error", code: "x", message: "y", path: null }],
+        }),
+      ];
+      const feeds = [
+        null,
+        {
+          available: true,
+          cli_present: true,
+          is_github_remote: true,
+          slug: "o/r",
+          alerts: [],
+          truncated: false,
+          error: null,
+        },
+        {
+          available: false,
+          cli_present: false,
+          is_github_remote: true,
+          slug: "o/r",
+          alerts: [],
+          truncated: false,
+          error: "no gh",
+        },
+        {
+          available: true,
+          cli_present: true,
+          is_github_remote: true,
+          slug: "o/r",
+          alerts: [{ severity: "low" }],
+          truncated: false,
+          error: null,
+        },
+      ];
+      const graphs = [graph, null, { available: false, db_path: "", reason: "none" }];
+      const deads = [
+        liveDeadCode,
+        { ...liveDeadCode, available: false, reason: "budget" },
+        { ...liveDeadCode, truncated: true },
+        { ...liveDeadCode, walkIncomplete: "unresolved sites" },
+        { ...liveDeadCode, total: 3, shown: 3 },
+      ];
+      const secretScans: (SecretsReport | null)[] = [
+        cleanSecrets,
+        null,
+        { ...cleanSecrets, completeness: "partial" },
+        { ...cleanSecrets, ok: false, error: "kingfisher not found" },
+        { ...cleanSecrets, findings_total: 1 },
+      ];
 
-    let sawClear = false;
-    let sawUnclear = false;
-    for (const report of reports) {
-      for (const dependabot of feeds) {
-        for (const codeScanning of feeds) {
-          for (const codegraph of graphs) {
-            for (const deadCode of deads) {
-              for (const secrets of secretScans) {
-              const summary = summarizeHealth({
-                report,
-                dependabot: dependabot as unknown as DependabotReport | null,
-                codeScanning: codeScanning as unknown as CodeScanningReport | null,
-                codegraph,
-                deadCode,
-                secrets,
-              });
-              const everyFacetClear = summary.facets.every((f) => f.tone === "clear");
-              expect(
-                summary.clearClaimable,
-                `clearClaimable disagreed with the facets: ${JSON.stringify(
-                  summary.facets.map((f) => [f.id, f.tone]),
-                )}`,
-              ).toBe(everyFacetClear);
-              // And a verdict that is not an all-clear always says why.
-              if (!summary.clearClaimable) {
-                expect(summary.caveats.length).toBeGreaterThan(0);
-              }
-              if (summary.clearClaimable) sawClear = true;
-              else sawUnclear = true;
+      let sawClear = false;
+      let sawUnclear = false;
+      for (const report of reports) {
+        for (const dependabot of feeds) {
+          for (const codeScanning of feeds) {
+            for (const codegraph of graphs) {
+              for (const deadCode of deads) {
+                for (const secrets of secretScans) {
+                  const summary = summarizeHealth({
+                    report,
+                    dependabot: dependabot as unknown as DependabotReport | null,
+                    codeScanning: codeScanning as unknown as CodeScanningReport | null,
+                    codegraph,
+                    deadCode,
+                    secrets,
+                  });
+                  const everyFacetClear = summary.facets.every((f) => f.tone === "clear");
+                  expect(
+                    summary.clearClaimable,
+                    `clearClaimable disagreed with the facets: ${JSON.stringify(
+                      summary.facets.map((f) => [f.id, f.tone]),
+                    )}`,
+                  ).toBe(everyFacetClear);
+                  // And a verdict that is not an all-clear always says why.
+                  if (!summary.clearClaimable) {
+                    expect(summary.caveats.length).toBeGreaterThan(0);
+                  }
+                  if (summary.clearClaimable) sawClear = true;
+                  else sawUnclear = true;
+                }
               }
             }
           }
         }
       }
-    }
-    // Both outcomes have to be reachable, or the assertion above is vacuous.
-    expect(sawClear, "no input produced an all-clear").toBe(true);
-    expect(sawUnclear, "no input was refused an all-clear").toBe(true);
-  }, STRESS_TIMEOUT_MS);
+      // Both outcomes have to be reachable, or the assertion above is vacuous.
+      expect(sawClear, "no input produced an all-clear").toBe(true);
+      expect(sawUnclear, "no input was refused an all-clear").toBe(true);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("stays total on out-of-contract counts rather than sanitising them away", () => {
     for (const total of [Number.NaN, Number.POSITIVE_INFINITY, -1, 2 ** 53]) {
@@ -613,46 +727,61 @@ describe("the verdict stays total and stays honest", () => {
     }
   });
 
-  it("scales to a saturated scan without pathological slowdown", () => {
-    const alerts = Array.from({ length: 20_000 }, (_, i) => ({
-      severity: ["critical", "high", "moderate", "low", "info"][i % 5],
-    }));
-    const report = bareReport({
-      scanners_ran: ["npm"],
-      audit_complete: false,
-      npm_cli_present: true,
-      issues: Array.from({ length: 5_000 }, (_, i) => ({
-        severity: "warning", code: `c${i}`, message: "m".repeat(200), path: null,
-      })),
-      outdated: Array.from({ length: 20_000 }, (_, i) => ({
-        name: `p${i}`, current: "1.0.0", wanted: "2.0.0", latest: "3.0.0", dep_type: "dev", location: "/",
-      })),
-      truncated: true,
-      limit_notices: Array.from({ length: 2_000 }, (_, i) => ({
-        resource: `resource ${i}`, kept: i, total: i * 2,
-      })),
-    });
-    const started = performance.now();
-    const summary = summarizeHealth({
-      report,
-      dependabot: {
-        available: true, cli_present: true, is_github_remote: true, slug: "o/r",
-        alerts, truncated: true, error: null,
-      } as unknown as DependabotReport,
-      codeScanning: null,
-      codegraph: graph,
-      deadCode: { ...liveDeadCode, total: 50_000, shown: 200, truncated: true },
-      secrets: { ...cleanSecrets, findings_total: 20_001, findings_truncated: true },
-    });
-    expectWithinBudget(
-      performance.now() - started,
-      60,
-      "summarizeHealth over a saturated scan",
-    );
-    expect(summary.clearClaimable).toBe(false);
-    // Every notice is still stated exactly; none is summarised into a count.
-    expect(summary.caveats.length).toBeGreaterThanOrEqual(2_000);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "scales to a saturated scan without pathological slowdown",
+    () => {
+      const alerts = Array.from({ length: 20_000 }, (_, i) => ({
+        severity: ["critical", "high", "moderate", "low", "info"][i % 5],
+      }));
+      const report = bareReport({
+        scanners_ran: ["npm"],
+        audit_complete: false,
+        npm_cli_present: true,
+        issues: Array.from({ length: 5_000 }, (_, i) => ({
+          severity: "warning",
+          code: `c${i}`,
+          message: "m".repeat(200),
+          path: null,
+        })),
+        outdated: Array.from({ length: 20_000 }, (_, i) => ({
+          name: `p${i}`,
+          current: "1.0.0",
+          wanted: "2.0.0",
+          latest: "3.0.0",
+          dep_type: "dev",
+          location: "/",
+        })),
+        truncated: true,
+        limit_notices: Array.from({ length: 2_000 }, (_, i) => ({
+          resource: `resource ${i}`,
+          kept: i,
+          total: i * 2,
+        })),
+      });
+      const started = performance.now();
+      const summary = summarizeHealth({
+        report,
+        dependabot: {
+          available: true,
+          cli_present: true,
+          is_github_remote: true,
+          slug: "o/r",
+          alerts,
+          truncated: true,
+          error: null,
+        } as unknown as DependabotReport,
+        codeScanning: null,
+        codegraph: graph,
+        deadCode: { ...liveDeadCode, total: 50_000, shown: 200, truncated: true },
+        secrets: { ...cleanSecrets, findings_total: 20_001, findings_truncated: true },
+      });
+      expectWithinBudget(performance.now() - started, 60, "summarizeHealth over a saturated scan");
+      expect(summary.clearClaimable).toBe(false);
+      // Every notice is still stated exactly; none is summarised into a count.
+      expect(summary.caveats.length).toBeGreaterThanOrEqual(2_000);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 describe("section counts stay honest on out-of-contract numbers", () => {
@@ -673,26 +802,34 @@ describe("section counts stay honest on out-of-contract numbers", () => {
     }
   });
 
-  it("stays total on hostile qualifiers", () => {
-    for (const qualifier of HOSTILE_STRINGS) {
-      const text = formatSectionCount({ shown: 2, total: 7, qualifier });
-      expect(typeof text).toBe("string");
-      expect(text).toContain("showing 2");
-      expect(text).toContain("7");
-    }
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "stays total on hostile qualifiers",
+    () => {
+      for (const qualifier of HOSTILE_STRINGS) {
+        const text = formatSectionCount({ shown: 2, total: 7, qualifier });
+        expect(typeof text).toBe("string");
+        expect(text).toContain("showing 2");
+        expect(text).toContain("7");
+      }
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
-  it("is fast enough to run per render on a saturated page", () => {
-    const counts = Array.from({ length: 200_000 }, (_, i) => ({
-      shown: i % 97,
-      total: i % 61,
-      atLeast: i % 3 === 0,
-      qualifier: i % 5 === 0 ? "direct" : undefined,
-    }));
-    const started = performance.now();
-    let sink = 0;
-    for (const count of counts) sink += formatSectionCount(count).length;
-    expectWithinBudget(performance.now() - started, 40, "formatSectionCount over 200k counts");
-    expect(sink).toBeGreaterThan(0);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "is fast enough to run per render on a saturated page",
+    () => {
+      const counts = Array.from({ length: 200_000 }, (_, i) => ({
+        shown: i % 97,
+        total: i % 61,
+        atLeast: i % 3 === 0,
+        qualifier: i % 5 === 0 ? "direct" : undefined,
+      }));
+      const started = performance.now();
+      let sink = 0;
+      for (const count of counts) sink += formatSectionCount(count).length;
+      expectWithinBudget(performance.now() - started, 40, "formatSectionCount over 200k counts");
+      expect(sink).toBeGreaterThan(0);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });

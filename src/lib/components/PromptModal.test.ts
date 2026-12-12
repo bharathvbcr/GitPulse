@@ -2,7 +2,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import PromptModal from "./PromptModal.svelte";
 import { get } from "svelte/store";
-import { askChoice, askConfirm, askText, cancelPrompt, completePrompt, promptError, promptState, ALTERNATE_ANSWER } from "../stores/modalStore";
+import {
+  askChoice,
+  askConfirm,
+  askText,
+  cancelPrompt,
+  completePrompt,
+  promptError,
+  promptState,
+  ALTERNATE_ANSWER,
+} from "../stores/modalStore";
 
 afterEach(() => {
   cancelPrompt();
@@ -103,7 +112,11 @@ describe("PromptModal", () => {
     cancelPrompt();
     expect(await plain).toBe(false);
 
-    const choice = askChoice({ title: "Leave the Terminals Running?", confirmLabel: "Quit and Leave Running", alternateLabel: "Stop Them and Quit" });
+    const choice = askChoice({
+      title: "Leave the Terminals Running?",
+      confirmLabel: "Quit and Leave Running",
+      alternateLabel: "Stop Them and Quit",
+    });
     const { body } = render(PromptModal);
     expect(body).toContain("Stop Them and Quit");
     expect(body).toContain("Quit and Leave Running");

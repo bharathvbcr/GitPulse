@@ -32,5 +32,7 @@ export function alignRows(rows, options = {}) {
 export function alignFlags(entries, options = {}) {
   const { indent = "  ", gap = "  " } = options;
   const width = entries.reduce((max, { flag }) => Math.max(max, flag.length), 0);
-  return entries.map(({ flag, description }) => `${indent}${flag.padEnd(width)}${gap}${description}`);
+  return entries.map(
+    ({ flag, description }) => `${indent}${flag.padEnd(width)}${gap}${description}`,
+  );
 }

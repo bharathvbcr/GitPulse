@@ -75,12 +75,17 @@
   const longest = $derived(
     timeline
       ? timeline.items.reduce<number | null>(
-          (best, item) => (item.durationMs !== null && (best === null || item.durationMs > best) ? item.durationMs : best),
+          (best, item) =>
+            item.durationMs !== null && (best === null || item.durationMs > best)
+              ? item.durationMs
+              : best,
           null,
         )
       : null,
   );
-  const shown = $derived(timeline ? (showAll ? timeline.items : timeline.items.slice(-PREVIEW_ITEMS)) : []);
+  const shown = $derived(
+    timeline ? (showAll ? timeline.items : timeline.items.slice(-PREVIEW_ITEMS)) : [],
+  );
   const summary = $derived(timeline ? spentSummary(timeline.spentMs) : "");
 </script>
 

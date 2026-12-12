@@ -91,7 +91,10 @@ describe("readiness", () => {
     expect(map.get("t-99")).toEqual({ ok: false, error: "readiness batch response was truncated" });
     expect(map.get("t-104")).toMatchObject({
       ok: true,
-      readiness: { ready: false, blocked_by: [{ id: "t-0", title: "Root blocker", status: "ready" }] },
+      readiness: {
+        ready: false,
+        blocked_by: [{ id: "t-0", title: "Root blocker", status: "ready" }],
+      },
     });
   });
 });
@@ -141,7 +144,15 @@ describe("githubSync & outbox", () => {
     expect(accepted.revision).toBe(3);
 
     native.mockResolvedValueOnce(
-      JSON.stringify({ ok: true, item: { ...proposal, revision: 4, pending_proposal: null, last_dismissed_digest: "deadbeef" } }),
+      JSON.stringify({
+        ok: true,
+        item: {
+          ...proposal,
+          revision: 4,
+          pending_proposal: null,
+          last_dismissed_digest: "deadbeef",
+        },
+      }),
     );
     const dismissed = await dismissGitHubProposal({
       id: "sync-1",

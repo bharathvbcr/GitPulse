@@ -193,9 +193,7 @@ export const WaylodeCrypto = {
     assertNoRawKeyMaterial(outcome, "presentSteeringConfirmSheet");
     if (outcome.status === "signed") {
       if (!outcome.signed_confirm) {
-        throw new Error(
-          "Native steering sheet returned status='signed' without signed_confirm.",
-        );
+        throw new Error("Native steering sheet returned status='signed' without signed_confirm.");
       }
       assertValidSignedSteeringConfirm(outcome.signed_confirm);
       const sc = outcome.signed_confirm;

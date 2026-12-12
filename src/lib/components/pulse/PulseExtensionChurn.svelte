@@ -8,9 +8,7 @@
     extensions: readonly PulseExtensionChurn[];
   } = $props();
 
-  const maxChurn = $derived(
-    extensions.reduce((m, e) => Math.max(m, e.additions + e.deletions), 0),
-  );
+  const maxChurn = $derived(extensions.reduce((m, e) => Math.max(m, e.additions + e.deletions), 0));
   const shown = $derived(extensions.slice(0, 12));
 </script>
 

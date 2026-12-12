@@ -146,7 +146,7 @@ export type SidebarRowKind = FlatRow["kind"];
 export function sidebarRowHeight(
   kind: SidebarRowKind,
   density: SidebarDensity,
-  layout: BranchRowLayout
+  layout: BranchRowLayout,
 ): number {
   const lines = branchRowLines(layout);
   if (kind !== "branch" || lines === 1) {

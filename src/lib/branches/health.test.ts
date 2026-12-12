@@ -123,10 +123,7 @@ describe("branch health verdicts", () => {
   });
 
   it("reports a branch ahead and behind its base as diverged", () => {
-    const health = branchHealth(
-      branch({ commits_ahead_of_base: 3, commits_behind_base: 5 }),
-      NOW,
-    );
+    const health = branchHealth(branch({ commits_ahead_of_base: 3, commits_behind_base: 5 }), NOW);
     expect(health.code).toBe("diverged");
     expect(health.level).toBe("warn");
     expect(health.detail).toContain("3 commits ahead");
@@ -135,7 +132,11 @@ describe("branch health verdicts", () => {
 
   it("ranks divergence above staleness", () => {
     const health = branchHealth(
-      branch({ commits_ahead_of_base: 1, commits_behind_base: 2, last_commit_timestamp: daysAgo(90) }),
+      branch({
+        commits_ahead_of_base: 1,
+        commits_behind_base: 2,
+        last_commit_timestamp: daysAgo(90),
+      }),
       NOW,
     );
     expect(health.code).toBe("diverged");

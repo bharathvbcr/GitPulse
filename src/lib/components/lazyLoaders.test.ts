@@ -51,15 +51,30 @@ describe("one loader per deferred component", () => {
   it("has every call site import the shared loader instead of declaring its own", () => {
     // A private `() => import(...)` would be a different cache key, so the warm-up
     // would fetch a chunk the call site then loads and caches again.
-    expect(read("BranchList.svelte")).toContain('import { loadMergeBranchDialog } from "./lazyLoaders";');
-    expect(read("ViewGuideCard.svelte")).toContain('import { loadViewGuideArt } from "./lazyLoaders";');
+    expect(read("BranchList.svelte")).toContain(
+      'import { loadMergeBranchDialog } from "./lazyLoaders";',
+    );
+    expect(read("ViewGuideCard.svelte")).toContain(
+      'import { loadViewGuideArt } from "./lazyLoaders";',
+    );
     // The tour mounts through its gate (onboarding/ProductTourGate.svelte),
     // which App and the onboarding harness both render.
-    expect(read("onboarding/ProductTourGate.svelte")).toContain('import { loadProductTour } from "../lazyLoaders";');
-    for (const file of ["BranchList.svelte", "ViewGuideCard.svelte", "../../App.svelte", "onboarding/ProductTourGate.svelte"]) {
-      expect(read(file)).not.toMatch(/=>\s*import\(\s*["'][^"']*\/(MergeBranchDialog|ViewGuideArt|ProductTour)\.svelte/);
+    expect(read("onboarding/ProductTourGate.svelte")).toContain(
+      'import { loadProductTour } from "../lazyLoaders";',
+    );
+    for (const file of [
+      "BranchList.svelte",
+      "ViewGuideCard.svelte",
+      "../../App.svelte",
+      "onboarding/ProductTourGate.svelte",
+    ]) {
+      expect(read(file)).not.toMatch(
+        /=>\s*import\(\s*["'][^"']*\/(MergeBranchDialog|ViewGuideArt|ProductTour)\.svelte/,
+      );
     }
-    expect(read("../../../harness/OnboardingHost.svelte")).toContain("onboarding/ProductTourGate.svelte");
+    expect(read("../../../harness/OnboardingHost.svelte")).toContain(
+      "onboarding/ProductTourGate.svelte",
+    );
     expect(loadProductTour).toBeTypeOf("function");
   });
 });

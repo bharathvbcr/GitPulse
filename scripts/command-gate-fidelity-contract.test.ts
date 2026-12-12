@@ -36,57 +36,88 @@ const WRITER = readFileSync(
  * A NEW unparseable command fails instead of joining this list quietly.
  */
 const DERIVED_ARGV = Object.freeze({
-  cmd_stage_file: "change_index_with builds and judges the same literal argv before executing; native batch regressions verify scope and denial before any write",
-  cmd_unstage_file: "change_index_with shares the path-limited reset plan with the gate; native tests cover unborn branches and preservation of working files",
-  cmd_change_index: "change_index_with judges every bounded chunk before the first write; native stress tests inspect exact argv and late gate denial",
-  cmd_stash_save: "handler and writer both use StashSaveOptions::argv; native option tests verify staged and untracked behavior",
-  cmd_checkout_branch: "GitWriter::checkout_branch_argv builds the line the gate judges; checkout_branch_judged re-derives it under the repository lock and refuses to run if it differs",
-  cmd_create_branch: "GitWriter::create_branch_argv builds the line the gate judges and create_branch runs; commands/parity_tests.rs asserts judged == spawned",
-  cmd_delete_branch: "GitWriter::delete_branch_argv builds the line the gate judges and delete_branch (and its ledger journal) runs; commands/parity_tests.rs asserts judged == spawned",
-  cmd_rename_branch: "GitWriter::rename_branch_argv builds the line the gate judges and rename_branch runs; commands/parity_tests.rs asserts judged == spawned",
-  cmd_create_tag: "GitWriter::create_tag_argv builds the line the gate judges and create_tag runs; commands/parity_tests.rs asserts judged == spawned",
-  cmd_delete_tag: "GitWriter::delete_tag_argv builds the line the gate judges and delete_tag runs; commands/parity_tests.rs asserts judged == spawned",
-  cmd_publish_release: "create_tag_argv and push_tag_argv build the two lines the gate judges, and create_tag and push_tag_with_policy run them; commands/parity_tests.rs asserts judged == spawned",
-  cmd_checkout_detached: "GitWriter::checkout_detached_argv builds the line the gate judges, and checkout_detached runs that same function's argv",
-  cmd_hygiene_execute: "hygiene::execute owns the backend plan and gives its exact argv or file boundary to the command gate; native hygiene tests cover denial, changed plans, exact scope and single use",
-  cmd_rebase_interactive: "derives the planned sequence; rebase_planned_commands_* mirror tests cover it",
+  cmd_stage_file:
+    "change_index_with builds and judges the same literal argv before executing; native batch regressions verify scope and denial before any write",
+  cmd_unstage_file:
+    "change_index_with shares the path-limited reset plan with the gate; native tests cover unborn branches and preservation of working files",
+  cmd_change_index:
+    "change_index_with judges every bounded chunk before the first write; native stress tests inspect exact argv and late gate denial",
+  cmd_stash_save:
+    "handler and writer both use StashSaveOptions::argv; native option tests verify staged and untracked behavior",
+  cmd_checkout_branch:
+    "GitWriter::checkout_branch_argv builds the line the gate judges; checkout_branch_judged re-derives it under the repository lock and refuses to run if it differs",
+  cmd_create_branch:
+    "GitWriter::create_branch_argv builds the line the gate judges and create_branch runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_delete_branch:
+    "GitWriter::delete_branch_argv builds the line the gate judges and delete_branch (and its ledger journal) runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_rename_branch:
+    "GitWriter::rename_branch_argv builds the line the gate judges and rename_branch runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_create_tag:
+    "GitWriter::create_tag_argv builds the line the gate judges and create_tag runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_delete_tag:
+    "GitWriter::delete_tag_argv builds the line the gate judges and delete_tag runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_publish_release:
+    "create_tag_argv and push_tag_argv build the two lines the gate judges, and create_tag and push_tag_with_policy run them; commands/parity_tests.rs asserts judged == spawned",
+  cmd_checkout_detached:
+    "GitWriter::checkout_detached_argv builds the line the gate judges, and checkout_detached runs that same function's argv",
+  cmd_hygiene_execute:
+    "hygiene::execute owns the backend plan and gives its exact argv or file boundary to the command gate; native hygiene tests cover denial, changed plans, exact scope and single use",
+  cmd_rebase_interactive:
+    "derives the planned sequence; rebase_planned_commands_* mirror tests cover it",
   cmd_stash_action: "argv built from the selected stash OID at runtime",
   cmd_cherry_pick: "shares replay_argv with the writer, so drift is impossible",
   cmd_revert: "shares replay_argv with the writer, so drift is impossible",
   cmd_reset: "shares reset_argv with the writer, so drift is impossible",
-  cmd_set_git_identity: "shares GitWriter::identity_argv with set_identity, so the two judged `git config` lines are the lines that run",
-  cmd_auto_fetch: "judges git_writer::AUTO_FETCH_ARGV, the same constant GitWriter::auto_fetch runs",
-  cmd_commit_graph_write: "GitWriter::commit_graph_write_argv builds the line the gate judges; commit_graph_write refuses any confirmed argv that is not that line and runs it; commands/parity_tests.rs asserts previewed == judged == spawned",
-  cmd_tuning_apply: "storage::repo_tuning::change_argv builds each line the gate judges (cmd_tuning_apply judges every previewed argv before any runs); engine::tuning_apply re-plans, refuses any confirmed list that is not what a fresh plan runs, and spawns only lines is_apply_argv accepts",
+  cmd_set_git_identity:
+    "shares GitWriter::identity_argv with set_identity, so the two judged `git config` lines are the lines that run",
+  cmd_auto_fetch:
+    "judges git_writer::AUTO_FETCH_ARGV, the same constant GitWriter::auto_fetch runs",
+  cmd_commit_graph_write:
+    "GitWriter::commit_graph_write_argv builds the line the gate judges; commit_graph_write refuses any confirmed argv that is not that line and runs it; commands/parity_tests.rs asserts previewed == judged == spawned",
+  cmd_tuning_apply:
+    "storage::repo_tuning::change_argv builds each line the gate judges (cmd_tuning_apply judges every previewed argv before any runs); engine::tuning_apply re-plans, refuses any confirmed list that is not what a fresh plan runs, and spawns only lines is_apply_argv accepts",
   cmd_remote_change: "argv varies by RemoteChange variant",
   cmd_submodule_change: "argv varies by SubmoduleChange variant",
   cmd_repo_operation_action: "argv varies by OperationAction variant",
   cmd_github_create_issue: "shells out to gh, not git",
   cmd_github_checkout_pr: "shells out to gh, not git",
-  cmd_github_open_pr_worktree: "argv is built in github::pr_worktree and engine::worktree, not git_writer",
+  cmd_github_open_pr_worktree:
+    "argv is built in github::pr_worktree and engine::worktree, not git_writer",
   cmd_github_trigger_workflow: "shells out to gh, not git",
   cmd_github_rerun_run: "shells out to gh, not git",
   cmd_github_cancel_run: "shells out to gh, not git",
-  cmd_github_pr_action: "shells out to gh, not git; github::pr_action_argv builds the one argv the gate judges and run_pr_action executes",
-  cmd_firebase_backends: "shells out to firebase, not git; apphosting::backends_list_argv is the one builder the gate and the executor both read",
-  cmd_firebase_rollouts: "shells out to firebase, not git; apphosting::rollouts_list_argv is the one builder the gate and the executor both read",
-  cmd_firebase_create_rollout: "shells out to firebase, not git; apphosting::rollout_create_argv is the one builder the gate and the executor both read, and the gate runs before any process is spawned",
+  cmd_github_pr_action:
+    "shells out to gh, not git; github::pr_action_argv builds the one argv the gate judges and run_pr_action executes",
+  cmd_firebase_backends:
+    "shells out to firebase, not git; apphosting::backends_list_argv is the one builder the gate and the executor both read",
+  cmd_firebase_rollouts:
+    "shells out to firebase, not git; apphosting::rollouts_list_argv is the one builder the gate and the executor both read",
+  cmd_firebase_create_rollout:
+    "shells out to firebase, not git; apphosting::rollout_create_argv is the one builder the gate and the executor both read, and the gate runs before any process is spawned",
   cmd_add_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_remove_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_lock_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_unlock_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_prune_worktree: "worktree argv is built in engine::worktree, not git_writer",
-  cmd_worktree_merge_teardown: "worktree merge-teardown argv is built in engine::worktree, not git_writer",
-  cmd_deadbranch_clean: "clean_mutation_argv in engine::deadbranch builds each git branch -d/-D and git push --delete; clean_branches_with_gate authorizes every line before the first delete",
-  cmd_deadbranch_restore: "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
-  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
+  cmd_worktree_merge_teardown:
+    "worktree merge-teardown argv is built in engine::worktree, not git_writer",
+  cmd_deadbranch_clean:
+    "clean_mutation_argv in engine::deadbranch builds each git branch -d/-D and git push --delete; clean_branches_with_gate authorizes every line before the first delete",
+  cmd_deadbranch_restore:
+    "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
+  cmd_undo_op_snapshot:
+    "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
   cmd_write_file_content: "writes through the sandbox, gated by path not command",
   cmd_create_file: "creates through the sandbox, gated by path not command",
   cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",
-  cmd_save_conflict: "conflict_session::mutation builds argv once for judging and execution; native conflict gate regressions cover hash-object, update-index and denial",
-  cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
-  cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
-  cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
+  cmd_save_conflict:
+    "conflict_session::mutation builds argv once for judging and execution; native conflict gate regressions cover hash-object, update-index and denial",
+  cmd_move_path:
+    "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
+  cmd_docs_rename:
+    "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
+  cmd_delete_path:
+    "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
 });
 
 function production(source: string): string {
@@ -148,9 +179,9 @@ function literalArgvCommands(): { compared: GuardedCommand[]; derived: string[] 
     const name = match[1];
     const body = fnBody(PRODUCTION_COMMANDS, name);
     if (!body) continue;
-    const delegates = [
-      ...new Set([...body.matchAll(/GitWriter::(\w+)/g)].map((d) => d[1])),
-    ].filter((delegate) => fnBody(PRODUCTION_WRITER, delegate) !== null);
+    const delegates = [...new Set([...body.matchAll(/GitWriter::(\w+)/g)].map((d) => d[1]))].filter(
+      (delegate) => fnBody(PRODUCTION_WRITER, delegate) !== null,
+    );
     // A literal `"git"` in the body is what marks a hand-built argv.
     if (!/"git"/.test(body) || delegates.length === 0) {
       derived.push(name);
@@ -171,9 +202,15 @@ describe("the command gate judges the command that actually runs", () => {
     // 8 since the branch, tag and release commands moved to shared builders
     // whose judged == spawned equality commands/parity_tests.rs asserts, and
     // 7 since cmd_stash_pop (the last hand-copied literal) was removed.
-    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(7);
+    expect(
+      compared.length,
+      "no guarded commands were parsed for comparison",
+    ).toBeGreaterThanOrEqual(7);
     for (const anchor of ["cmd_push", "cmd_commit", "cmd_fetch"]) {
-      expect(compared.map((c) => c.name), `${anchor} must be compared`).toContain(anchor);
+      expect(
+        compared.map((c) => c.name),
+        `${anchor} must be compared`,
+      ).toContain(anchor);
     }
   });
 
@@ -219,7 +256,9 @@ describe("the command gate judges the command that actually runs", () => {
       expect(body, `${command} must derive the judged refs from the built argv`).toMatch(
         new RegExp(`let refs[^=]*=\\s*${argv}\\.iter\\(\\)\\.map\\(String::as_str\\)`),
       );
-      expect(body!.slice(spawned), `${command} must run ${executor} on the built argv`).toContain(`&${argv}`);
+      expect(body!.slice(spawned), `${command} must run ${executor} on the built argv`).toContain(
+        `&${argv}`,
+      );
     }
   });
 
@@ -252,7 +291,10 @@ describe("the command gate judges the command that actually runs", () => {
     expect(folded).toContain("conflict_session::save_with_gate");
     expect(folded).toContain("fold.record(judge_file(file, op)?)");
     expect(folded).toContain("fold.record(judge_command(argv)?)");
-    const session = readFileSync(new URL("../src-tauri/src/diff/conflict_session.rs", import.meta.url), "utf8");
+    const session = readFileSync(
+      new URL("../src-tauri/src/diff/conflict_session.rs", import.meta.url),
+      "utf8",
+    );
     const mutation = fnBody(session, "mutation");
     expect(mutation).not.toBeNull();
     expect(mutation).toContain("judge(&argv)?");
@@ -280,8 +322,12 @@ describe("the command gate judges the command that actually runs", () => {
     // and every line is judged before git is started.
     expect(executor).toContain("judge(&args)?");
     expect(executor).toContain("git_with_stdin(&repo, &args, &input)");
-    expect(executor.indexOf("judge(&args)?")).toBeLessThan(executor.indexOf("git_with_stdin(&repo, &args, &input)"));
-    expect(executor.indexOf("judge(&args)?")).toBeLessThan(executor.indexOf("git_text(&repo, &args)"));
+    expect(executor.indexOf("judge(&args)?")).toBeLessThan(
+      executor.indexOf("git_with_stdin(&repo, &args, &input)"),
+    );
+    expect(executor.indexOf("judge(&args)?")).toBeLessThan(
+      executor.indexOf("git_text(&repo, &args)"),
+    );
     // The judged lines are the bounded chunks of `paths`; the stdin and the
     // argument-form chunks are the two halves of that same list.
     expect(executor).toContain("index_chunks(&prefix, &paths)");
@@ -293,7 +339,9 @@ describe("the command gate judges the command that actually runs", () => {
   });
 
   it("stash save shares its options with the gate", () => {
-    expect(fnBody(PRODUCTION_COMMANDS, "cmd_stash_save")).toContain("options.argv(message.as_deref())");
+    expect(fnBody(PRODUCTION_COMMANDS, "cmd_stash_save")).toContain(
+      "options.argv(message.as_deref())",
+    );
     expect(fnBody(PRODUCTION_WRITER, "stash_save_with")).toContain("options.argv(message)");
   });
 

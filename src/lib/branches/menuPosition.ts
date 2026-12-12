@@ -37,7 +37,7 @@ export function clampMenuPosition(
   menuW: number,
   menuH: number,
   viewportW: number,
-  viewportH: number
+  viewportH: number,
 ): MenuPosition {
   const px = safeGeometry(x);
   const py = safeGeometry(y);

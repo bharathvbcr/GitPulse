@@ -63,7 +63,10 @@ export function createActivityLog(now: () => number): ActivityLog {
       for (let i = 1; i <= held; i += 1) {
         const event = ring[(next - i + MAX_ACTIVITY_EVENTS) % MAX_ACTIVITY_EVENTS]!;
         if (event.at > to) continue;
-        if (event.at < from) { oldestInWindow = false; break; }
+        if (event.at < from) {
+          oldestInWindow = false;
+          break;
+        }
         if (event.command === null) watcherEvents += 1;
         else counts.set(event.command, (counts.get(event.command) ?? 0) + 1);
       }
@@ -121,8 +124,14 @@ export function observeSettled(
       return Promise.reject(translate(error));
     }
     return pending.then(
-      (value) => { onSettled(cmd); return value; },
-      (error: unknown) => { onSettled(cmd); throw translate(error); },
+      (value) => {
+        onSettled(cmd);
+        return value;
+      },
+      (error: unknown) => {
+        onSettled(cmd);
+        throw translate(error);
+      },
     );
   };
 }

@@ -53,7 +53,11 @@
     sensorStateLabel,
     traceRow,
   } from "../../health/hostLoad";
-  import { describeFailure, type FailureAction, type FailureCopy } from "../../ui/copy/describeFailure";
+  import {
+    describeFailure,
+    type FailureAction,
+    type FailureCopy,
+  } from "../../ui/copy/describeFailure";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { hostPlatform } from "../../stores/platformStore";
   import { fileManagerName } from "../../ui/platformCopy";
@@ -118,9 +122,7 @@
   const fastest = $derived(procs ? fastestWriter(procs.sessions, procs.sessions_truncated) : null);
   const steward = $derived($manviSteward);
   const latestStewardTick = $derived(steward.history.length > 0 ? steward.history[0] : null);
-  const stewardAnyEnabled = $derived(
-    isMasterStewardEnabled(steward.settings, steward.env_forced),
-  );
+  const stewardAnyEnabled = $derived(isMasterStewardEnabled(steward.settings, steward.env_forced));
 
   let stewardRunning = $state(false);
   let stewardError = $state<FailureCopy | null>(null);
@@ -150,7 +152,11 @@
     if (steward.manvi_state === "rejected") {
       return "Anthropic rejected the API key";
     }
-    if (steward.manvi_state === "deferred" || steward.manvi_state === "failed" || steward.manvi_state === "unchecked") {
+    if (
+      steward.manvi_state === "deferred" ||
+      steward.manvi_state === "failed" ||
+      steward.manvi_state === "unchecked"
+    ) {
       return steward.manvi_state === "unchecked"
         ? "Manvi model not checked yet"
         : "Couldn't check Manvi model right now";

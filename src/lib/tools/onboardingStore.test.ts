@@ -65,8 +65,17 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
     setWizardTool("devmap");
     await flush();
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "cmd_tool_ladder") return { tool: "devmap", selected: null, rungs: [], ok: true, requirements: [], estimate: "s" };
-      if (cmd === "cmd_tool_preflight") return { tool: "devmap", ok: true, requirements: [], estimate: "s" };
+      if (cmd === "cmd_tool_ladder")
+        return {
+          tool: "devmap",
+          selected: null,
+          rungs: [],
+          ok: true,
+          requirements: [],
+          estimate: "s",
+        };
+      if (cmd === "cmd_tool_preflight")
+        return { tool: "devmap", ok: true, requirements: [], estimate: "s" };
       return {};
     });
     retryWizardLoad("devmap");
@@ -122,7 +131,12 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
 
   it("finishSetup closes the wizard once completion is recorded", async () => {
     const view = {
-      config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: false } },
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: { skipped_tools: [], dismissed: false },
+      },
       path: "/tmp/tools.json",
       stale: [],
     };
@@ -138,14 +152,20 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
   it("cloneSource answers a line for a rejection instead of leaving Cloning… up", async () => {
     vi.mocked(invoke).mockRejectedValue(new Error("no git"));
     await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Clone failed: no git");
-    vi.mocked(invoke).mockResolvedValue({ tool: "devmap", ok: true, path: "/tmp/devmap", reason: null });
+    vi.mocked(invoke).mockResolvedValue({
+      tool: "devmap",
+      ok: true,
+      path: "/tmp/devmap",
+      reason: null,
+    });
     await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Cloned to /tmp/devmap");
     vi.mocked(invoke).mockResolvedValue({ tool: "devmap", ok: false, path: null, reason: null });
     await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Clone failed");
   });
 
   it("the last step only claims completion for a passing verify of this tool", () => {
-    const report = (tool: "devmap" | "manvi", ok: boolean) => ({ tool, ok, binary: null, detail: "" }) as never;
+    const report = (tool: "devmap" | "manvi", ok: boolean) =>
+      ({ tool, ok, binary: null, detail: "" }) as never;
     expect(setupOutcome(null, "devmap")).toBe("skipped");
     expect(setupOutcome(report("manvi", true), "devmap")).toBe("skipped");
     expect(setupOutcome(report("devmap", false), "devmap")).toBe("failed");
@@ -328,7 +348,9 @@ describe("ensureToolsStatus", () => {
 
   it("reads once for every concurrent caller", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
-      cmd === "cmd_external_tools_status" ? { devmap: { installed: false }, manvi: { installed: false } } : null,
+      cmd === "cmd_external_tools_status"
+        ? { devmap: { installed: false }, manvi: { installed: false } }
+        : null,
     );
     await Promise.all([ensureToolsStatus(), ensureToolsStatus(), ensureToolsStatus()]);
     expect(statusCalls()).toBe(1);
@@ -355,7 +377,12 @@ describe("bestInstallRung & stack install", () => {
     onboardingStore.suite.set(null);
     onboardingStore.lastOutcome.set(null);
     onboardingStore.verify.set(null);
-    onboardingStore.stackInstall.set({ active: false, currentLabel: null, completed: [], failed: null });
+    onboardingStore.stackInstall.set({
+      active: false,
+      currentLabel: null,
+      completed: [],
+      failed: null,
+    });
   });
 
   it("bestInstallRung skips already_on_path and picks first available install rung", () => {
@@ -366,8 +393,20 @@ describe("bestInstallRung & stack install", () => {
         rungs: [
           { rung: "already_on_path", available: true, block: null, command: null, cost: "nothing" },
           { rung: "prebuilt_release", available: false, block: "none", command: null, cost: "s" },
-          { rung: "toolchain_remote", available: true, block: null, command: "cargo install", cost: "m" },
-          { rung: "local_checkout", available: true, block: null, command: "cargo install --path", cost: "m" },
+          {
+            rung: "toolchain_remote",
+            available: true,
+            block: null,
+            command: "cargo install",
+            cost: "m",
+          },
+          {
+            rung: "local_checkout",
+            available: true,
+            block: null,
+            command: "cargo install --path",
+            cost: "m",
+          },
         ],
       }),
     ).toBe("toolchain_remote");
@@ -375,7 +414,9 @@ describe("bestInstallRung & stack install", () => {
       bestInstallRung({
         tool: "manvi",
         selected: null,
-        rungs: [{ rung: "already_on_path", available: false, block: "missing", command: null, cost: "0" }],
+        rungs: [
+          { rung: "already_on_path", available: false, block: "missing", command: null, cost: "0" },
+        ],
       }),
     ).toBeNull();
   });
@@ -399,9 +440,13 @@ describe("bestInstallRung & stack install", () => {
           reason: null,
         };
       }
-      if (cmd === "cmd_tool_verify") return { tool: "devmap", ok: true, binary: "/bin/devmap", detail: "ok" };
+      if (cmd === "cmd_tool_verify")
+        return { tool: "devmap", ok: true, binary: "/bin/devmap", detail: "ok" };
       if (cmd === "cmd_external_tools_status") {
-        return { devmap: { tool: "devmap", installed: true }, manvi: { tool: "manvi", installed: false } };
+        return {
+          devmap: { tool: "devmap", installed: true },
+          manvi: { tool: "manvi", installed: false },
+        };
       }
       return {};
     });
@@ -430,10 +475,50 @@ describe("bestInstallRung & stack install", () => {
         return {
           suite: {
             components: [
-              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
-              { id: "dcstore", label: "dcstore", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
-              { id: "dcverify", label: "dcverify", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
-              { id: "dcgrep", label: "dcgrep", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              {
+                id: "devmap",
+                label: "DevMap",
+                need: "required",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
+              {
+                id: "dcstore",
+                label: "dcstore",
+                need: "host_resolved",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
+              {
+                id: "dcverify",
+                label: "dcverify",
+                need: "host_resolved",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
+              {
+                id: "dcgrep",
+                label: "dcgrep",
+                need: "host_resolved",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
             ],
             presets: [],
             complete: hasDev && installedTools.includes("manvi"),
@@ -448,8 +533,20 @@ describe("bestInstallRung & stack install", () => {
           tool: args?.tool,
           selected: "toolchain_remote",
           rungs: [
-            { rung: "already_on_path", available: false, block: "missing", command: null, cost: "0" },
-            { rung: "toolchain_remote", available: true, block: null, command: "install", cost: "1m" },
+            {
+              rung: "already_on_path",
+              available: false,
+              block: "missing",
+              command: null,
+              cost: "0",
+            },
+            {
+              rung: "toolchain_remote",
+              available: true,
+              block: null,
+              command: "install",
+              cost: "1m",
+            },
           ],
         };
       }
@@ -471,14 +568,20 @@ describe("bestInstallRung & stack install", () => {
           reason: null,
         };
       }
-      if (cmd === "cmd_tool_verify") return { tool: args?.tool, ok: true, binary: `/bin/${args?.tool}`, detail: "ok" };
+      if (cmd === "cmd_tool_verify")
+        return { tool: args?.tool, ok: true, binary: `/bin/${args?.tool}`, detail: "ok" };
       return {};
     });
 
     await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
-    const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
+    const installCalls = vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toEqual([
-      ["cmd_external_tool_install", { tool: "devmap", rung: "toolchain_remote", preset: "analysis" }],
+      [
+        "cmd_external_tool_install",
+        { tool: "devmap", rung: "toolchain_remote", preset: "analysis" },
+      ],
       ["cmd_external_tool_install", { tool: "manvi", rung: "toolchain_remote" }],
     ]);
     expect(get(onboardingStore.stackInstall).failed).toBeNull();
@@ -488,13 +591,26 @@ describe("bestInstallRung & stack install", () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string, rawArgs?: unknown) => {
       const args = rawArgs as { tool?: string } | undefined;
       if (cmd === "cmd_external_tools_status") {
-        return { devmap: { tool: "devmap", installed: false }, manvi: { tool: "manvi", installed: false } };
+        return {
+          devmap: { tool: "devmap", installed: false },
+          manvi: { tool: "manvi", installed: false },
+        };
       }
       if (cmd === "cmd_devcouncil_suite_status") {
         return {
           suite: {
             components: [
-              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: false, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              {
+                id: "devmap",
+                label: "DevMap",
+                need: "required",
+                purpose: "",
+                installed: false,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
             ],
             presets: [],
             complete: false,
@@ -508,7 +624,15 @@ describe("bestInstallRung & stack install", () => {
         return {
           tool: args?.tool,
           selected: "toolchain_remote",
-          rungs: [{ rung: "toolchain_remote", available: true, block: null, command: "install", cost: "1m" }],
+          rungs: [
+            {
+              rung: "toolchain_remote",
+              available: true,
+              block: null,
+              command: "install",
+              cost: "1m",
+            },
+          ],
         };
       }
       if (cmd === "cmd_external_tool_install") {
@@ -532,8 +656,13 @@ describe("bestInstallRung & stack install", () => {
     });
 
     await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(false);
-    const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
+    const installCalls = vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
-    expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+    expect(get(onboardingStore.stackInstall).failed).toEqual({
+      tool: "devmap",
+      reason: "cargo failed",
+    });
   });
 });

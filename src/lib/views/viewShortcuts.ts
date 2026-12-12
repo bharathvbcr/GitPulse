@@ -143,7 +143,11 @@ function chordSections(view: ViewTab, disabled: readonly string[]): ViewSection[
  * the same list as `sectionForChord`, so a card cannot name a chord that
  * lands somewhere else.
  */
-export function sectionChord(view: ViewTab, section: string, disabled: readonly string[] = []): string | null {
+export function sectionChord(
+  view: ViewTab,
+  section: string,
+  disabled: readonly string[] = [],
+): string | null {
   const index = chordSections(view, disabled).findIndex((entry) => entry.id === section);
   return index === -1 || index >= SECTION_KEY_CODES.length ? null : sectionAccelerator(index);
 }
@@ -154,7 +158,10 @@ export interface ShortcutRow {
 }
 
 /** Cheat-sheet rows for every view accelerator, derived from the registry. */
-export function viewShortcutRows(os: HostOS = "macos", disabled: readonly string[] = []): ShortcutRow[] {
+export function viewShortcutRows(
+  os: HostOS = "macos",
+  disabled: readonly string[] = [],
+): ShortcutRow[] {
   return REGISTERED_VIEWS.flatMap((view) => {
     if (viewDisabled(view.id, disabled)) return [];
     const accelerator = viewAccelerator(view.id, os);
@@ -164,10 +171,7 @@ export function viewShortcutRows(os: HostOS = "macos", disabled: readonly string
     const keys =
       index === -1
         ? [accelerator]
-        : [
-            ...viewChordModifiers(os).map((modifier) => MODIFIER_KEYS[modifier]),
-            String(index + 1),
-          ];
+        : [...viewChordModifiers(os).map((modifier) => MODIFIER_KEYS[modifier]), String(index + 1)];
     return [{ keys, description: `Open ${view.label}` }];
   });
 }
@@ -186,9 +190,7 @@ export function sectionShortcutRows(disabled: readonly string[] = []): ShortcutR
     const sections = chordSections(view.id, disabled);
     if (sections.length < 2) return [];
     const range =
-      sections.length === 1
-        ? "1"
-        : `1–${Math.min(sections.length, SECTION_KEY_CODES.length)}`;
+      sections.length === 1 ? "1" : `1–${Math.min(sections.length, SECTION_KEY_CODES.length)}`;
     return [
       {
         keys: [SECTION_MODIFIER, range],

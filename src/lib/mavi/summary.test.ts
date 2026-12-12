@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyThread } from "./reduce";
-import { readThreadRecords, THREADS_STORAGE_KEY, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  readThreadRecords,
+  THREADS_STORAGE_KEY,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 import type { MaviWorkSummary, SummarizeRequest } from "./types";
 
 const host = vi.hoisted(() => ({
@@ -14,24 +19,34 @@ vi.mock("./client", () => ({
   onMaviStatus: async () => () => {},
   maviClient: {
     list: vi.fn(async () => []),
-    start: vi.fn(async (req: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => ({
-      id: "s1",
-      target: req.repoPath ? { kind: "local", root: req.repoPath } : { kind: "ssh", host: req.host ?? "h", dir: req.dir ?? "~" },
-      mode: req.mode,
-      model: null,
-      phase: "ready",
-      conversation_id: null,
-      pending: 0,
-      turns: 0,
-      cost_usd: 0,
-      touched: ["src/a.ts"],
-      background_tasks: 0,
-      started_at_ms: 1,
-      last_activity_ms: 1,
-      exit: null,
-      exit_ok: true,
-      last_turn: null,
-    })),
+    start: vi.fn(
+      async (req: {
+        repoPath?: string;
+        host?: string;
+        dir?: string;
+        mode: string;
+        resume?: string;
+      }) => ({
+        id: "s1",
+        target: req.repoPath
+          ? { kind: "local", root: req.repoPath }
+          : { kind: "ssh", host: req.host ?? "h", dir: req.dir ?? "~" },
+        mode: req.mode,
+        model: null,
+        phase: "ready",
+        conversation_id: null,
+        pending: 0,
+        turns: 0,
+        cost_usd: 0,
+        touched: ["src/a.ts"],
+        background_tasks: 0,
+        started_at_ms: 1,
+        last_activity_ms: 1,
+        exit: null,
+        exit_ok: true,
+        last_turn: null,
+      }),
+    ),
     events: vi.fn(async () => ({ entries: [], next_seq: 1, summary: null })),
     send: vi.fn(async () => 1),
     answer: vi.fn(async () => {}),
@@ -134,8 +149,24 @@ describe("buildClientTranscript", () => {
     const timeline = emptyThread();
     timeline.items.push(
       { kind: "user", id: "u1", turn: 1, text: "Check tests", at: 1 },
-      { kind: "thinking", id: "h1", turn: 1, messageId: "m1", streaming: false, final: true, text: "secret reasoning" },
-      { kind: "assistant", id: "a1", turn: 1, messageId: "m1", text: "Running vitest.", streaming: false, final: true },
+      {
+        kind: "thinking",
+        id: "h1",
+        turn: 1,
+        messageId: "m1",
+        streaming: false,
+        final: true,
+        text: "secret reasoning",
+      },
+      {
+        kind: "assistant",
+        id: "a1",
+        turn: 1,
+        messageId: "m1",
+        text: "Running vitest.",
+        streaming: false,
+        final: true,
+      },
       {
         kind: "tool",
         id: "t1",
@@ -224,7 +255,12 @@ describe("maviStore.summarize", () => {
       warnings: ["note"],
     });
     const saved = await first;
-    expect(saved).toMatchObject({ text: "Fixed auth.", model: "haiku", engine: "claude", warnings: ["note"] });
+    expect(saved).toMatchObject({
+      text: "Fixed auth.",
+      model: "haiku",
+      engine: "claude",
+      warnings: ["note"],
+    });
     expect(maviStore.summarizing[key]).toBeUndefined();
     expect(maviStore.record(key)?.workSummary?.text).toBe("Fixed auth.");
 

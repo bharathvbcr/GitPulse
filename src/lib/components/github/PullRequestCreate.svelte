@@ -36,7 +36,9 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
-  const ready = $derived(!!headBranch && title.trim().length > 0 && base.trim().length > 0 && base.trim() !== headBranch);
+  const ready = $derived(
+    !!headBranch && title.trim().length > 0 && base.trim().length > 0 && base.trim() !== headBranch,
+  );
 
   async function submit() {
     if (!ready || busy) return;
@@ -50,7 +52,9 @@
         { headBranch },
       );
       if (!result) return;
-      onCreated(`${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
+      onCreated(
+        `${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`,
+      );
     } catch (err) {
       const copy = describeFailure({ verb: "open", object: "the pull request" }, err);
       error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;

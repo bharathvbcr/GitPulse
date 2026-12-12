@@ -43,9 +43,7 @@
   const glance = $derived(blastGlance(blast));
 
   /** Degraded, not merely bounded. Only these earn amber. */
-  const degraded = $derived(
-    glance.confidence === "unavailable" || glance.confidence === "partial",
-  );
+  const degraded = $derived(glance.confidence === "unavailable" || glance.confidence === "partial");
 
   const refusedSeeds = $derived(
     blast ? blast.unavailable_seeds.filter((s) => !isCancelledReason(s.reason)) : [],
@@ -54,9 +52,7 @@
     blast ? blast.unavailable_seeds.filter((s) => isCancelledReason(s.reason)) : [],
   );
 
-  const summaryTitle = $derived(
-    [glance.headline, ...glance.caveats].join(" · "),
-  );
+  const summaryTitle = $derived([glance.headline, ...glance.caveats].join(" · "));
 </script>
 
 {#if loading}

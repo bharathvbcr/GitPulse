@@ -7,19 +7,40 @@ const source = (relative: string) => readFileSync(new URL(relative, import.meta.
 
 describe("the unknown pill says why", () => {
   const unknown = (probes: ReturnType<typeof probe>[], scanning = false) =>
-    repoAgentPill({ plane: project({ probes }), probes, repoPath: "/repo", paths: PATHS, scanning });
+    repoAgentPill({
+      plane: project({ probes }),
+      probes,
+      repoPath: "/repo",
+      paths: PATHS,
+      scanning,
+    });
 
   it("names each cause, so Not read is never a shrug", () => {
     expect(unknown([]).why).toMatch(/has not covered this repository/);
-    expect(unknown([], true)).toMatchObject({ state: "unknown", phrase: "Reading", why: expect.stringMatching(/running now/) });
-    expect(unknown([probe({ skipped: true, skipReason: "deadline" })]).why).toMatch(/ran out of time/);
-    expect(unknown([probe({ skipped: true, skipReason: "cap" })]).why).toMatch(/more are open than one read covers/);
-    expect(unknown([probe({ error: "boom", snapshot: null })]).why).toBe("The agents read failed: boom");
+    expect(unknown([], true)).toMatchObject({
+      state: "unknown",
+      phrase: "Reading",
+      why: expect.stringMatching(/running now/),
+    });
+    expect(unknown([probe({ skipped: true, skipReason: "deadline" })]).why).toMatch(
+      /ran out of time/,
+    );
+    expect(unknown([probe({ skipped: true, skipReason: "cap" })]).why).toMatch(
+      /more are open than one read covers/,
+    );
+    expect(unknown([probe({ error: "boom", snapshot: null })]).why).toBe(
+      "The agents read failed: boom",
+    );
   });
 
   it("is empty for every state that is known", () => {
     const probes = [probe()];
-    const known = repoAgentPill({ plane: project({ probes }), probes, repoPath: "/repo", paths: PATHS });
+    const known = repoAgentPill({
+      plane: project({ probes }),
+      probes,
+      repoPath: "/repo",
+      paths: PATHS,
+    });
     expect(known.state).toBe("none");
     expect(known.why).toBe("");
   });
@@ -40,7 +61,11 @@ describe("probeFor", () => {
 
 describe("ensurePlaneRead", () => {
   const targets = [{ path: "/repo", label: "Repo" }];
-  const ask = (repoPath: string, state: { probes: ReturnType<typeof probe>[]; scanning: boolean }, store = { refresh: vi.fn(async () => {}) }) => ({
+  const ask = (
+    repoPath: string,
+    state: { probes: ReturnType<typeof probe>[]; scanning: boolean },
+    store = { refresh: vi.fn(async () => {}) },
+  ) => ({
     started: ensurePlaneRead({ store, state, repoPath, targets, paths: PATHS }),
     store,
   });
@@ -58,14 +83,24 @@ describe("ensurePlaneRead", () => {
     expect(ask("/repo", { probes: [], scanning: true }).started).toBe(false);
     expect(ask("/repo", { probes: [probe()], scanning: false }).started).toBe(false);
     expect(ask("", { probes: [], scanning: false }).started).toBe(false);
-    expect(ensurePlaneRead({ store: { refresh: vi.fn(async () => {}) }, state: { probes: [], scanning: false }, repoPath: "/repo", targets: [], paths: PATHS })).toBe(false);
+    expect(
+      ensurePlaneRead({
+        store: { refresh: vi.fn(async () => {}) },
+        state: { probes: [], scanning: false },
+        repoPath: "/repo",
+        targets: [],
+        paths: PATHS,
+      }),
+    ).toBe(false);
   });
 });
 
 describe("one mapping for terminals, one sweep", () => {
   it("has the Agents view call the header's mapping and row 2 ask the shared sweep", () => {
     const view = source("../components/AgentsView.svelte");
-    expect(view).toContain("planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)");
+    expect(view).toContain(
+      "planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)",
+    );
     expect(view).not.toContain("attention: activity?.attention?.kind");
     const bar = source("../components/ViewBar.svelte");
     expect(bar).toContain("ensurePlaneRead");

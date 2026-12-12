@@ -32,7 +32,7 @@
 
   // The hover menu (search, quick-launch, host-context polling) loads as its
   // own chunk on first hover or keyboard open, keeping the entry chunk lean.
-  let Menu = $state<(typeof import("./TerminalPillMenu.svelte"))["default"] | null>(null);
+  let Menu = $state<typeof import("./TerminalPillMenu.svelte")["default"] | null>(null);
   let menuRequested = false;
 
   function ensureMenuLoaded() {
@@ -178,7 +178,6 @@
   }
 
   onDestroy(() => clearTimeout(closeTimer));
-
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} />

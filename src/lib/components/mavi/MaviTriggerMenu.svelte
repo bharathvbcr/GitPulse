@@ -23,7 +23,11 @@
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
-  import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import type {
+    ActiveTrigger,
+    AgentModelOption,
+    SlashCommandItem,
+  } from "../../mavi/composerTriggers";
 
   let {
     trigger,

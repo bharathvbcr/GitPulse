@@ -83,7 +83,8 @@ export function createSessionBook(
       hydratedAt.delete(id);
       statsDrained.delete(id);
       if (path === null) return;
-      for (const key of [...mutationEchoUntil.keys()]) if (sameRepo(key, path)) mutationEchoUntil.delete(key);
+      for (const key of [...mutationEchoUntil.keys()])
+        if (sameRepo(key, path)) mutationEchoUntil.delete(key);
     },
     /** How many records are held, for the tests and diagnostics that watch for growth. */
     size(): number {

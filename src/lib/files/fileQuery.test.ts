@@ -17,7 +17,10 @@ const paths = ["src/lib/main.ts", "src/App.svelte", "README.md", "docs/guide.md"
 /** Nested-quantifier `/body/` strings, kept out of this file so CodeQL does not treat them as a regex. */
 function nestedQuantifierFileQueries(): string[] {
   return readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../text/testdata/nested-quantifier-file-query.txt"),
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../text/testdata/nested-quantifier-file-query.txt",
+    ),
     "utf8",
   )
     .split("\n")
@@ -319,10 +322,7 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
     });
 
     expect(
-      classifyExplorerPathInput(
-        "file:///Users/someone/Code/My%20Shorts/SHORTS.md:15",
-        ROOT,
-      ),
+      classifyExplorerPathInput("file:///Users/someone/Code/My%20Shorts/SHORTS.md:15", ROOT),
     ).toEqual({
       kind: "external",
       rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
@@ -397,9 +397,9 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
     expect(
       filterPathsByFileQuery(paths, parseFileQuery(".\\src\\lib\\main.ts", ROOT)).paths,
     ).toEqual(["src/lib/main.ts"]);
-    expect(filterPathsByFileQuery(paths, parseFileQuery("is:staged ./src/lib/main.ts", ROOT)).paths).toEqual([
-      "src/lib/main.ts",
-    ]);
+    expect(
+      filterPathsByFileQuery(paths, parseFileQuery("is:staged ./src/lib/main.ts", ROOT)).paths,
+    ).toEqual(["src/lib/main.ts"]);
 
     // Windows root prefix matches case-insensitively on drive letter.
     expect(classifyExplorerPathInput("c:\\work\\repo\\src\\a.ts", "C:\\work\\repo")).toMatchObject({

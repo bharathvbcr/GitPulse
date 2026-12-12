@@ -29,7 +29,13 @@ export function parseLocalHostnames(raw: unknown): string[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_NAMES) return null;
   const names: string[] = [];
   for (const value of raw) {
-    if (typeof value !== "string" || !value || value.length > MAX_NAME_CHARS || value.includes("\0")) return null;
+    if (
+      typeof value !== "string" ||
+      !value ||
+      value.length > MAX_NAME_CHARS ||
+      value.includes("\0")
+    )
+      return null;
     names.push(value.toLowerCase());
   }
   return names;
@@ -71,7 +77,9 @@ export function createHostnameCache(load: () => Promise<unknown>): HostnameCache
 }
 
 /** The app's one cache: every terminal tab is on the same machine. */
-export const localHostnames: HostnameCache = createHostnameCache(() => invoke<unknown>("cmd_terminal_local_hostnames"));
+export const localHostnames: HostnameCache = createHostnameCache(() =>
+  invoke<unknown>("cmd_terminal_local_hostnames"),
+);
 
 export interface Osc7Tracker {
   /** An OSC 7 payload from the tab's output. */

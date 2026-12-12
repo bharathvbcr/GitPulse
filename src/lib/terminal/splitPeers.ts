@@ -83,7 +83,9 @@ export function livePeerIdsByTerminal(
   for (const peer of peers) {
     const terminal = peer.terminal_session_id;
     if (peer.liveness !== "live" || !isPlainId(terminal) || !isPlainId(peer.peer_id)) continue;
-    (out[terminal] ??= []).push(peer.peer_id);
+    const list = out[terminal] ?? [];
+    list.push(peer.peer_id);
+    out[terminal] = list;
   }
   return out;
 }
@@ -95,7 +97,9 @@ export function reachableAgentsByGroup(
 ): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const group of groups) {
-    counts[group.groupId] = group.members.filter((member) => (peerIdsByTerminal[member]?.length ?? 0) > 0).length;
+    counts[group.groupId] = group.members.filter(
+      (member) => (peerIdsByTerminal[member]?.length ?? 0) > 0,
+    ).length;
   }
   return counts;
 }

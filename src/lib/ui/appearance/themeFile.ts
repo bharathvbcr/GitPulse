@@ -22,12 +22,7 @@ import {
   type AppearancePrefs,
 } from "./apply";
 import { DEFAULT_ACCENT } from "../accents";
-import {
-  exportTheme,
-  validateTheme,
-  type GitPulseTheme,
-  type ThemeError,
-} from "./themeSchema";
+import { exportTheme, validateTheme, type GitPulseTheme, type ThemeError } from "./themeSchema";
 import {
   MAX_VSCODE_JSON_BYTES,
   MAX_VSIX_BYTES,
@@ -160,7 +155,12 @@ export function themeFileName(theme: GitPulseTheme): string {
 }
 
 export type ThemeExportResult =
-  | { readonly ok: true; readonly theme: GitPulseTheme; readonly json: string; readonly fileName: string }
+  | {
+      readonly ok: true;
+      readonly theme: GitPulseTheme;
+      readonly json: string;
+      readonly fileName: string;
+    }
   | { readonly ok: false; readonly reason: string; readonly errors: readonly ThemeError[] };
 
 /**
@@ -173,7 +173,9 @@ export function exportCurrentTheme(
   name: string,
 ): ThemeExportResult {
   const active =
-    prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null;
+    prefs.customTheme !== null && prefs.customTheme.appearance === appearance
+      ? prefs.customTheme
+      : null;
   const base = active?.colors.base ?? SHIPPED_BASE_HEX[appearance];
   const contrast = active?.colors.contrast ?? SHIPPED_CONTRAST;
   const accentChosen = prefs.customAccent !== "" || prefs.accent !== DEFAULT_ACCENT;
@@ -205,5 +207,10 @@ export function exportCurrentTheme(
     const first = result.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
     return { ok: false, reason: `${first.join("; ")}.`, errors: result.errors };
   }
-  return { ok: true, theme: result.theme, json: result.json, fileName: themeFileName(result.theme) };
+  return {
+    ok: true,
+    theme: result.theme,
+    json: result.json,
+    fileName: themeFileName(result.theme),
+  };
 }

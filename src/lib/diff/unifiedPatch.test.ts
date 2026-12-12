@@ -97,8 +97,8 @@ describe("splitUnifiedPatch", () => {
   it("handles filenames containing spaces and b/ substrings", () => {
     const patch = [
       'diff --git "a/dir with b/file.ts" "b/dir with b/file.ts"',
-      "--- \"a/dir with b/file.ts\"",
-      "+++ \"b/dir with b/file.ts\"",
+      '--- "a/dir with b/file.ts"',
+      '+++ "b/dir with b/file.ts"',
       "@@ -1 +1 @@",
       "-a",
       "+b",

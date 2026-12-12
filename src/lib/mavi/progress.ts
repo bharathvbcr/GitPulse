@@ -50,7 +50,9 @@ function backgroundLabel(description: string, type: string): string {
  * the background task Claude Code reports for it. Nothing runs once the
  * agent has ended.
  */
-export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTasks" | "ended"> | null): ThreadProgress {
+export function threadProgress(
+  state: Pick<ThreadState, "items" | "backgroundTasks" | "ended"> | null,
+): ThreadProgress {
   if (!state || state.ended) return EMPTY;
   const items: RunningWork[] = [];
   let subagents = 0;
@@ -66,10 +68,17 @@ export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTas
     });
   }
   for (const task of state.backgroundTasks) {
-    items.push({ id: `bg:${task.id}`, kind: "background", label: backgroundLabel(task.description, task.type), since: task.since });
+    items.push({
+      id: `bg:${task.id}`,
+      kind: "background",
+      label: backgroundLabel(task.description, task.type),
+      since: task.since,
+    });
   }
   if (items.length === 0) return EMPTY;
-  items.sort((a, b) => (a.since ?? Number.POSITIVE_INFINITY) - (b.since ?? Number.POSITIVE_INFINITY));
+  items.sort(
+    (a, b) => (a.since ?? Number.POSITIVE_INFINITY) - (b.since ?? Number.POSITIVE_INFINITY),
+  );
   return { items, subagents, background: state.backgroundTasks.length };
 }
 
@@ -81,7 +90,8 @@ function plural(n: number, one: string, many: string): string {
 export function progressHeadline(progress: ThreadProgress): string {
   const parts: string[] = [];
   if (progress.subagents) parts.push(plural(progress.subagents, "subagent", "subagents"));
-  if (progress.background) parts.push(plural(progress.background, "background task", "background tasks"));
+  if (progress.background)
+    parts.push(plural(progress.background, "background task", "background tasks"));
   return parts.length ? `${parts.join(" and ")} running` : "";
 }
 

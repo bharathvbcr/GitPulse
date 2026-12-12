@@ -89,30 +89,40 @@ mockIPCWithEvents((cmd, args) => {
   if (cmd.startsWith("plugin:")) return null;
   const payload = (args ?? {}) as Record<string, unknown>;
   if (cmd === "cmd_resolve_repo") {
-    return { path: String(payload.repoPath ?? MAIN), name: "GitPulse", is_bare: false, common_dir: `${MAIN}/.git` };
+    return {
+      path: String(payload.repoPath ?? MAIN),
+      name: "GitPulse",
+      is_bare: false,
+      common_dir: `${MAIN}/.git`,
+    };
   }
   if (cmd === "cmd_list_branches") {
-    return [{
-      name: "main",
-      is_current: true,
-      is_remote: false,
-      remote_name: null,
-      tip_commit_id: "abc123456789",
-      is_default: true,
-      is_gone: false,
-      last_commit_timestamp: 1700000000,
-      last_author: "Alex",
-      last_summary: "Work",
-    }];
+    return [
+      {
+        name: "main",
+        is_current: true,
+        is_remote: false,
+        remote_name: null,
+        tip_commit_id: "abc123456789",
+        is_default: true,
+        is_gone: false,
+        last_commit_timestamp: 1700000000,
+        last_author: "Alex",
+        last_summary: "Work",
+      },
+    ];
   }
   if (cmd === "cmd_get_status") return [];
   if (cmd === "cmd_list_tags") return { tags: [], truncated: false };
   if (cmd === "cmd_repo_operation") return null;
   if (cmd === "cmd_stash_list") return { entries: [], truncated: false };
-  if (cmd === "cmd_branch_stats") return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
-  if (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo" || cmd === "cmd_set_recent_menu") return null;
+  if (cmd === "cmd_branch_stats")
+    return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
+  if (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo" || cmd === "cmd_set_recent_menu")
+    return null;
   if (cmd === "cmd_last_fetch_at" || cmd === "cmd_note_tab_activated") return null;
-  if (cmd === "cmd_get_commit_graph") return { nodes: [], edges: [], total_commits: 0, truncated: false };
+  if (cmd === "cmd_get_commit_graph")
+    return { nodes: [], edges: [], total_commits: 0, truncated: false };
   if (cmd === "cmd_workspace_sync") return { repos: [] };
   if (cmd === "cmd_devcouncil_init") {
     return {
@@ -139,7 +149,16 @@ mockIPCWithEvents((cmd, args) => {
     if (method === "repositories.list") {
       return JSON.stringify({
         ok: true,
-        items: [{ id: "repo-1", revision: 1, updated_at: 1, name: "GitPulse", identity_key: `local:${MAIN}/.git`, remote_url: null }],
+        items: [
+          {
+            id: "repo-1",
+            revision: 1,
+            updated_at: 1,
+            name: "GitPulse",
+            identity_key: `local:${MAIN}/.git`,
+            remote_url: null,
+          },
+        ],
         total: 1,
         shown: 1,
         has_more: false,
@@ -147,7 +166,14 @@ mockIPCWithEvents((cmd, args) => {
       });
     }
     if (method === "runs.list") {
-      return JSON.stringify({ ok: true, items: [], total: 0, shown: 0, has_more: false, next_cursor: null });
+      return JSON.stringify({
+        ok: true,
+        items: [],
+        total: 0,
+        shown: 0,
+        has_more: false,
+        next_cursor: null,
+      });
     }
   }
   if (cmd === "cmd_inbox_read") {
@@ -156,13 +182,28 @@ mockIPCWithEvents((cmd, args) => {
   if (cmd === "cmd_terminal_context") {
     const sid = String(payload.sessionId ?? "");
     if (sid === "pty-claude-block") {
-      return { process: "claude", busy: false, cwd: WT_CLAUDE_BLOCK, repo_dir: ".claude/worktrees/claude-block" };
+      return {
+        process: "claude",
+        busy: false,
+        cwd: WT_CLAUDE_BLOCK,
+        repo_dir: ".claude/worktrees/claude-block",
+      };
     }
     if (sid === "pty-agy-info") {
-      return { process: "agy", busy: false, cwd: WT_AGY_INFO, repo_dir: ".claude/worktrees/agy-info" };
+      return {
+        process: "agy",
+        busy: false,
+        cwd: WT_AGY_INFO,
+        repo_dir: ".claude/worktrees/agy-info",
+      };
     }
     if (sid === "pty-claude-run") {
-      return { process: "claude", busy: true, cwd: WT_CLAUDE_RUN, repo_dir: ".claude/worktrees/claude-run" };
+      return {
+        process: "claude",
+        busy: true,
+        cwd: WT_CLAUDE_RUN,
+        repo_dir: ".claude/worktrees/claude-run",
+      };
     }
     return { process: null, busy: null, cwd: null, repo_dir: null };
   }
@@ -299,13 +340,15 @@ try {
     agyInfo: agyRow?.textContent?.trim() ?? "",
     claudeRun: runRow?.textContent?.trim() ?? "",
   };
-  dataSummary.filterLabels = [...(root()?.querySelectorAll("[data-testid^=agents-filter-]") ?? [])].map(
-    (b) => b.textContent?.trim(),
-  );
+  dataSummary.filterLabels = [
+    ...(root()?.querySelectorAll("[data-testid^=agents-filter-]") ?? []),
+  ].map((b) => b.textContent?.trim());
 
-  check("AgentsView renders labelled region and treegrid", () =>
-    root()?.getAttribute("aria-label") === "Agents" &&
-    root()?.querySelector("table")?.getAttribute("role") === "treegrid",
+  check(
+    "AgentsView renders labelled region and treegrid",
+    () =>
+      root()?.getAttribute("aria-label") === "Agents" &&
+      root()?.querySelector("table")?.getAttribute("role") === "treegrid",
   );
 
   check("rows render LauncherIcon SVGs for Claude and Antigravity", () =>
@@ -334,8 +377,9 @@ try {
     needsActionBtn.click();
     await settle(40);
   }
-  check("Needs action filter keeps blocking Claude row and excludes informational Antigravity row", () =>
-    Boolean(needsActionBtn && row("claude-block") && !row("agy-info")),
+  check(
+    "Needs action filter keeps blocking Claude row and excludes informational Antigravity row",
+    () => Boolean(needsActionBtn && row("claude-block") && !row("agy-info")),
   );
 
   const notificationsBtn = filterBtn(/notifications?|notices?/i);
@@ -379,25 +423,28 @@ try {
     showBtn.click();
     await settle(40);
   }
-  check("Focus / Show terminal action focuses the terminal session", () =>
-    revealed === 1 && get(interfaceStore).globalSurface === "repository",
+  check(
+    "Focus / Show terminal action focuses the terminal session",
+    () => revealed === 1 && get(interfaceStore).globalSurface === "repository",
   );
   interfaceStore.setAgentsOpen(true);
   await settle(40);
 
   if (scenario === "narrow" || width <= 420) {
     dataSummary.overflowX = stage.scrollWidth > stage.clientWidth + 1;
-    check("narrow viewport fits without horizontal overflow", () =>
-      stage.scrollWidth <= stage.clientWidth + 1 &&
-      (root()?.scrollWidth ?? 0) <= (root()?.clientWidth ?? 0) + 1,
+    check(
+      "narrow viewport fits without horizontal overflow",
+      () =>
+        stage.scrollWidth <= stage.clientWidth + 1 &&
+        (root()?.scrollWidth ?? 0) <= (root()?.clientWidth ?? 0) + 1,
     );
 
     const detailPrefix = claudeDetail.slice(0, 40);
     const liveClaudeRow = row("claude-block");
     const detailLeaf = liveClaudeRow
-      ? [...liveClaudeRow.querySelectorAll<HTMLElement>("*")].reverse().find((el) =>
-          el.textContent?.includes(detailPrefix),
-        )
+      ? [...liveClaudeRow.querySelectorAll<HTMLElement>("*")]
+          .reverse()
+          .find((el) => el.textContent?.includes(detailPrefix))
       : undefined;
     const stageRect = stage.getBoundingClientRect();
     const detailRect = detailLeaf?.getBoundingClientRect();
@@ -423,8 +470,9 @@ try {
     );
     dataSummary.narrowDetailRendered = Boolean(detailLeaf && detailRect && detailRect.width > 0);
     dataSummary.narrowDetailBounded = wrapsOrTruncates;
-    check("narrow viewport truncates or wraps >200-char detail without overflowing stage", () =>
-      claudeDetail.length > 200 && wrapsOrTruncates,
+    check(
+      "narrow viewport truncates or wraps >200-char detail without overflowing stage",
+      () => claudeDetail.length > 200 && wrapsOrTruncates,
     );
   }
 
@@ -461,9 +509,13 @@ const payload = {
   diagnostics: JSON.stringify(dataSummary),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
-document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
+document.documentElement.setAttribute(
+  "data-gp-result",
+  encodeURIComponent(JSON.stringify(payload)),
+);
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {
   await fetch(report, { method: "POST", body: document.documentElement.outerHTML });

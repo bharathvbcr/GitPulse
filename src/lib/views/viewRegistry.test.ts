@@ -48,10 +48,15 @@ describe("viewRegistry", () => {
     for (const target of MANVI_FOCUS_LIST) {
       const destination = target.destination;
       if (destination.kind === "view") {
-        expect(VIEW_REGISTRY[destination.tab].sections?.map((s) => s.id), target.id)
-          .toContain(destination.section);
+        expect(
+          VIEW_REGISTRY[destination.tab].sections?.map((s) => s.id),
+          target.id,
+        ).toContain(destination.section);
       } else {
-        expect(SETTINGS_SECTIONS.map((s) => s.id), target.id).toContain(destination.section);
+        expect(
+          SETTINGS_SECTIONS.map((s) => s.id),
+          target.id,
+        ).toContain(destination.section);
       }
     }
   });

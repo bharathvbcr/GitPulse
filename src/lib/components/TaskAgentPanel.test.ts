@@ -7,9 +7,15 @@ import { describe, expect, it } from "vitest";
 // `workbench/taskSessions.ts`, `workbench/taskTerminal.ts`), tested there;
 // the browser harness `task-runs` drives the pane itself. These pin that the
 // pane reaches those owners instead of keeping its own copies.
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskAgentPanel.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "TaskAgentPanel.svelte"),
+  "utf8",
+);
 
-const boardSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskBoard.svelte"), "utf8");
+const boardSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "TaskBoard.svelte"),
+  "utf8",
+);
 
 // ADVERSARIAL (L1, ft-67f95e2d item 3): `asksForReader` reads a module flag that
 // Svelte cannot track. A `$derived` that reaches it through a pure function is
@@ -52,7 +58,9 @@ describe("TaskAgentPanel checkout links", () => {
   });
 
   it("decides a shared checkout from the run and its live peers", () => {
-    expect(source).toContain("checkoutChanges(run.cwd, $repoStore.openTabs, pathOpts, { runId: run.id, peers: live })");
+    expect(source).toContain(
+      "checkoutChanges(run.cwd, $repoStore.openTabs, pathOpts, { runId: run.id, peers: live })",
+    );
   });
 
   it("offers Open checkout for each attempt, through the checkout-root owner", () => {
@@ -77,7 +85,9 @@ describe("a history that could not be read is not an empty task", () => {
   });
 
   it("keeps the launch form shut until a first read has succeeded, and offers Try again in the banner", () => {
-    expect(source).toMatch(/const formOpen = \$derived\(expandedForm \?\? \(readOnce && live\.length === 0\)\);/);
+    expect(source).toMatch(
+      /const formOpen = \$derived\(expandedForm \?\? \(readOnce && live\.length === 0\)\);/,
+    );
     expect(source).toContain("readOnce = true;");
     const banner = /\{#if historyError\}[^\n]*\{\/if\}/.exec(source)?.[0] ?? "";
     expect(banner).toContain(">Try again</button>");
@@ -85,7 +95,10 @@ describe("a history that could not be read is not an empty task", () => {
 });
 
 describe("a poll folds the first page into the paged history instead of replacing it", () => {
-  const decisions = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentDecisions.svelte"), "utf8");
+  const decisions = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "AgentDecisions.svelte"),
+    "utf8",
+  );
 
   it("both lists merge through the one owner and keep no replace-on-refresh path", () => {
     for (const text of [source, decisions]) expect(text).toContain("mergeLoadedPage(");
@@ -125,17 +138,30 @@ describe("one action in flight no longer freezes every card", () => {
   });
 
   it("only merge, discard, release, resume, recover and trust take the slot", () => {
-    const taking = (source.match(/act\(run, \{ label: "[^"]*", mutates: true \}/g) ?? []).map((call) => /label: "([^"]*)"/.exec(call)?.[1]).sort();
-    expect(taking).toEqual(["Discarding", "Merging", "Releasing", "Resuming", "Resuming", "Trusting"]);
+    const taking = (source.match(/act\(run, \{ label: "[^"]*", mutates: true \}/g) ?? [])
+      .map((call) => /label: "([^"]*)"/.exec(call)?.[1])
+      .sort();
+    expect(taking).toEqual([
+      "Discarding",
+      "Merging",
+      "Releasing",
+      "Resuming",
+      "Resuming",
+      "Trusting",
+    ]);
   });
 });
 
 describe("TaskAgentPanel Resume conversation supports both Claude Code and Antigravity", () => {
   it("gates both the mutating slot check and Resume conversation button on claude or agy", () => {
     expect(source).not.toContain('run.provider === "claude" && RESUMABLE.includes(run.state)');
-    expect(source).toContain('(run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)');
-    const resumeBtnMatches = source.match(/\(run\.provider === "claude" \|\| run\.provider === "agy"\) && RESUMABLE\.includes\(run\.state\)/g) ?? [];
+    expect(source).toContain(
+      '(run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)',
+    );
+    const resumeBtnMatches =
+      source.match(
+        /\(run\.provider === "claude" \|\| run\.provider === "agy"\) && RESUMABLE\.includes\(run\.state\)/g,
+      ) ?? [];
     expect(resumeBtnMatches.length).toBe(2);
   });
 });
-

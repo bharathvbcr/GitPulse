@@ -11,9 +11,16 @@ const outputChannels = new Map<string, OutputChannel>();
  * writes a session's bytes to this channel, not to a process-wide event.
  */
 export function adoptOutput(id: string, args: unknown): void {
-  const channel: unknown = args && typeof args === "object" ? Reflect.get(args, "onOutput") : undefined;
-  if (!channel || typeof channel !== "object" || typeof Reflect.get(channel, "onmessage") !== "function") {
-    throw new Error(`fixture: the command that started session ${id} was not handed an output channel`);
+  const channel: unknown =
+    args && typeof args === "object" ? Reflect.get(args, "onOutput") : undefined;
+  if (
+    !channel ||
+    typeof channel !== "object" ||
+    typeof Reflect.get(channel, "onmessage") !== "function"
+  ) {
+    throw new Error(
+      `fixture: the command that started session ${id} was not handed an output channel`,
+    );
   }
   outputChannels.set(id, channel as OutputChannel);
 }

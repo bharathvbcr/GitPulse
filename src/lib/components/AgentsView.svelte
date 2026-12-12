@@ -83,7 +83,11 @@
   import { maviStore } from "../mavi/store.svelte";
   import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
   import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
-  import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
+  import {
+    createRegisteredRepositories,
+    repositoryPaths,
+    taskProbeFromBoard,
+  } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
     NOTIFICATION_REASONS,
@@ -130,7 +134,9 @@
   const showing = $derived($interfaceStore.globalSurface === "agents");
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
-  const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
+  const filter = $derived(
+    isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all",
+  );
   let activeView = $state<"plane" | "inbox">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
@@ -148,7 +154,10 @@
       .then((snap) => {
         if (!cancelled) {
           // Only peers that can take a turn now: the registry also holds resumable and exited sessions.
-          peerBusCounts = { peers: partitionPeersByLiveness(snap.peers).live.length, handoffs: snap.handoffs.length };
+          peerBusCounts = {
+            peers: partitionPeersByLiveness(snap.peers).live.length,
+            handoffs: snap.handoffs.length,
+          };
         }
       })
       .catch(() => {});
@@ -169,26 +178,32 @@
 
   // The one mapping the header shares (`repoAttention.ts`): unknown stays
   // unknown there, and the tab chip counts from this same sweep.
-  const terminals = $derived(planeTerminals($terminalSessions, $sessionActivity, $agentDirectories));
+  const terminals = $derived(
+    planeTerminals($terminalSessions, $sessionActivity, $agentDirectories),
+  );
 
   const repoPaths = $derived(repositoryPaths($registered, $repoStore.openTabs, pathOpts));
 
-  const taskProbe = $derived(taskProbeFromBoard($board, {
-    records: $terminalSessions,
-    requests: $taskTerminalRequests,
-    activity: (sessionId) => $sessionActivity.get(sessionId),
-    notices: (runId) => $attemptNotices.get(runId),
-    sessionLimit: $terminalSessionLimit,
-    now,
-    repositoryPath: (id) => repoPaths.get(id) ?? null,
-  }));
+  const taskProbe = $derived(
+    taskProbeFromBoard($board, {
+      records: $terminalSessions,
+      requests: $taskTerminalRequests,
+      activity: (sessionId) => $sessionActivity.get(sessionId),
+      notices: (runId) => $attemptNotices.get(runId),
+      sessionLimit: $terminalSessionLimit,
+      now,
+      repositoryPath: (id) => repoPaths.get(id) ?? null,
+    }),
+  );
 
-  const plane = $derived(projectAgentPlane({
-    probes: $agentPlaneStore.probes,
-    terminals,
-    tasks: taskProbe,
-    paths: pathOpts,
-  }));
+  const plane = $derived(
+    projectAgentPlane({
+      probes: $agentPlaneStore.probes,
+      terminals,
+      tasks: taskProbe,
+      paths: pathOpts,
+    }),
+  );
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter
   // pick roots, and a kept root keeps everything under it; `collapsed` only
@@ -216,11 +231,16 @@
   // Mavi threads are agents too: listed under the plane's rows, in its
   // columns, under the same filter and scope, and counted in the headline.
   const rawMaviRows = $derived(
-    maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-      filter,
-      scope: $agentsRepositoryScope || null,
-      sameRepo: (a, b) => sameRepo(a, b, pathOpts),
-    }),
+    maviAgentRows(
+      maviStore.records,
+      (record) => maviStore.summaryOf(record),
+      (record) => maviStore.status(record),
+      {
+        filter,
+        scope: $agentsRepositoryScope || null,
+        sameRepo: (a, b) => sameRepo(a, b, pathOpts),
+      },
+    ),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
@@ -252,11 +272,20 @@
     }
     return { blocking, error, done };
   });
-  const trayInformationalRows = $derived(attentionTrayRows.filter((row) => isInformationalRow(row)));
+  const trayInformationalRows = $derived(
+    attentionTrayRows.filter((row) => isInformationalRow(row)),
+  );
   const repoGroups = $derived(effectiveGrouped ? groupAgentTreeByRepo(visible, pathOpts) : []);
 
   type NavItem =
-    | { kind: "group"; id: string; group: AgentRepoGroup; expanded: boolean; posInSet: number; setSize: number }
+    | {
+        kind: "group";
+        id: string;
+        group: AgentRepoGroup;
+        expanded: boolean;
+        posInSet: number;
+        setSize: number;
+      }
     | { kind: "row"; id: string; entry: AgentTreeEntry; level: number; groupKey: string | null };
 
   const navItems = $derived.by((): NavItem[] => {
@@ -305,7 +334,9 @@
   );
   const maviClause = $derived(maviHeadline(maviRows));
   const headline = $derived(
-    maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
+    maviClause
+      ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}`
+      : planeHeadline(plane, countAgentRows(visible)),
   );
   // Exactly one row is in the tab order (a roving tabindex), and it is the one
   // last focused while that row is still drawn.
@@ -325,9 +356,24 @@
   const notes = $derived<GapNote[]>([
     ...plane.gaps,
     ...($registeredStatus.error
-      ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}` }]
+      ? [
+          {
+            kind: "partial" as const,
+            repoPath: "",
+            label: "Repositories",
+            reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}`,
+          },
+        ]
       : !$registeredStatus.complete
-        ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: "The registered repository list was capped. Some runs may not name their repository." }]
+        ? [
+            {
+              kind: "partial" as const,
+              repoPath: "",
+              label: "Repositories",
+              reason:
+                "The registered repository list was capped. Some runs may not name their repository.",
+            },
+          ]
         : []),
   ]);
   // The same failure in every repository is one line naming them all, not
@@ -361,7 +407,14 @@
     const k = kind.trim().toLowerCase();
     if (k === "claude" || k === "claude code" || k === "claude-code") return "claude";
     if (k === "agy" || k === "antigravity") return "agy";
-    if (k === "codex" || k === "grok" || k === "manvi" || k === "shell" || k === "browser" || k === "file") {
+    if (
+      k === "codex" ||
+      k === "grok" ||
+      k === "manvi" ||
+      k === "shell" ||
+      k === "browser" ||
+      k === "file"
+    ) {
       return k;
     }
     return "shell";
@@ -470,7 +523,7 @@
 
   /** The run behind a row, from the board's read when it has it. */
   async function runOf(runId: string) {
-    return get(board).runs.find((run) => run.id === runId) ?? await getTaskRun(runId);
+    return get(board).runs.find((run) => run.id === runId) ?? (await getTaskRun(runId));
   }
 
   /**
@@ -480,7 +533,9 @@
    */
   async function showTerminal(row: AgentRow) {
     try {
-      const record = row.liveKey ? get(terminalSessions).find((item) => item.key === row.liveKey) : undefined;
+      const record = row.liveKey
+        ? get(terminalSessions).find((item) => item.key === row.liveKey)
+        : undefined;
       if (record) {
         const outcome = await focusTerminalSession(record);
         if (outcome.ok) return;
@@ -536,7 +591,12 @@
       if (!(await repoStore.trustRepo(path))) return;
       interfaceStore.setGlobalSurface("repository");
       let readyPath: string | null = null;
-      const opened = await repoStore.openRepo(path, { activate: true, onReady: (canonical) => { readyPath = canonical; } });
+      const opened = await repoStore.openRepo(path, {
+        activate: true,
+        onReady: (canonical) => {
+          readyPath = canonical;
+        },
+      });
       const at = opened ? (readyPath ?? path) : null;
       if (!at) {
         toastStore.error(`Couldn't open ${path}, so nothing was started.`);
@@ -546,7 +606,9 @@
       repoStore.setTerminalOpen(true);
       await launched;
     } catch (cause) {
-      toastStore.error(failure("start", launcher === "shell" ? "the terminal" : agentKindLabel(launcher), cause));
+      toastStore.error(
+        failure("start", launcher === "shell" ? "the terminal" : agentKindLabel(launcher), cause),
+      );
     } finally {
       starting = null;
     }
@@ -624,7 +686,8 @@
       columnsToggleBtn?.focus();
       return;
     }
-    if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)
+      return;
     if (isEditableTarget(event.target)) return;
     event.preventDefault();
     searchInput?.focus();
@@ -637,8 +700,13 @@
     }
   }
 
-  function onGroupKey(event: KeyboardEvent, item: Extract<NavItem, { kind: "group" }>, index: number) {
-    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey) return;
+  function onGroupKey(
+    event: KeyboardEvent,
+    item: Extract<NavItem, { kind: "group" }>,
+    index: number,
+  ) {
+    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey)
+      return;
     switch (event.key) {
       case "ArrowDown":
         void focusNav(index + 1);
@@ -676,7 +744,8 @@
    * button inside the row are the button's own.
    */
   function onRowKey(event: KeyboardEvent, item: Extract<NavItem, { kind: "row" }>, index: number) {
-    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey)
+      return;
     const entry = item.entry;
     switch (event.key) {
       case "ArrowDown":
@@ -713,7 +782,7 @@
         }
         break;
       case "Enter": {
-        const parent = entry.row.parentId ? rowsById.get(entry.row.parentId) ?? null : null;
+        const parent = entry.row.parentId ? (rowsById.get(entry.row.parentId) ?? null) : null;
         const primary = agentRowActions(entry.row, parent, $interfaceStore.terminalLauncher)[0];
         if (primary) runAction(primary);
         break;
@@ -749,7 +818,9 @@
   // the sweep depends on this key and reads the tabs themselves untracked.
   const openTabs = $derived($repoStore.openTabs);
   const sweepTabsKey = $derived(
-    openTabs.map((tab) => `${tab.path}\0${tab.label}\0${tab.family ?? ""}\0${tab.familyRoot ?? ""}`).join("\n"),
+    openTabs
+      .map((tab) => `${tab.path}\0${tab.label}\0${tab.family ?? ""}\0${tab.familyRoot ?? ""}`)
+      .join("\n"),
   );
   $effect(() => {
     const open = showing;

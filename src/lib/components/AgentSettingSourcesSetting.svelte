@@ -16,7 +16,11 @@
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import {
     CLAUDE_SETTING_SOURCES,
     canonicalSettingSources,
@@ -68,7 +72,9 @@
     delete rest.claude_setting_sources;
     busy = true;
     try {
-      await saveAgentDefaults(canonical === undefined ? rest : { ...rest, claude_setting_sources: canonical });
+      await saveAgentDefaults(
+        canonical === undefined ? rest : { ...rest, claude_setting_sources: canonical },
+      );
     } catch (err) {
       error = formatError(err);
     } finally {

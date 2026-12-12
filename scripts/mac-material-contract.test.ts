@@ -31,7 +31,9 @@ import { describe, expect, it } from "vitest";
 const componentsDir = fileURLToPath(new URL("../src/lib/components/", import.meta.url));
 const css = readFileSync(new URL("../src/app.css", import.meta.url), "utf8");
 const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-const baseConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+const baseConf = JSON.parse(
+  readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+);
 const macConf = JSON.parse(
   readFileSync(new URL("../src-tauri/tauri.macos.conf.json", import.meta.url), "utf8"),
 );
@@ -65,7 +67,9 @@ const scrims = svelteFiles(componentsDir).flatMap((file) => {
 describe("macOS material", () => {
   it("restores opaque tokens in light mode as well as dark mode for accessibility preferences", () => {
     const fallback = css.slice(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
-    expect(fallback).toMatch(/html\.macos,\s*html\.macos\.light\s*\{[^}]*--mac-fill-surface: rgb\(var\(--c-surface\)\)/);
+    expect(fallback).toMatch(
+      /html\.macos,\s*html\.macos\.light\s*\{[^}]*--mac-fill-surface: rgb\(var\(--c-surface\)\)/,
+    );
   });
 
   it("finds the dialog scrims it is meant to be checking", () => {
@@ -154,7 +158,8 @@ describe("macOS material", () => {
    */
   describe("reduced transparency has two triggers and needs both", () => {
     const ATTRIBUTE = '[data-transparency="reduced"]';
-    const MEDIA = "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)";
+    const MEDIA =
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)";
 
     interface Rule {
       selectors: string[];
@@ -203,7 +208,9 @@ describe("macOS material", () => {
     }
 
     const mediaRules = rulesOf(blockAfter(css.indexOf(MEDIA)));
-    const attributeRules = rulesOf(css).filter((rule) => rule.selectors.some((selector) => selector.includes(ATTRIBUTE)));
+    const attributeRules = rulesOf(css).filter((rule) =>
+      rule.selectors.some((selector) => selector.includes(ATTRIBUTE)),
+    );
 
     /** `html.macos …` / `html.macos.light …` gain the attribute on their html compound. */
     function mirror(selector: string): string {
@@ -253,7 +260,9 @@ describe("macOS material", () => {
     // The glass ladder is an unlayered rule, which beats the layered utility
     // regardless of specificity: a primary, danger, success or ghost button
     // listed there would lose its own fill (ghost would become a grey pill).
-    const ladder = css.match(/html\.macos :where\(([^{]*\.gp-keycap)\) \{\s*background-color: var\(--mac-fill-surface\);/)?.[1];
+    const ladder = css.match(
+      /html\.macos :where\(([^{]*\.gp-keycap)\) \{\s*background-color: var\(--mac-fill-surface\);/,
+    )?.[1];
     expect(ladder, "the glass ladder rule is missing from app.css").toBeDefined();
     expect(ladder).toContain(".gp-btn:not([data-variant])");
     expect(ladder).toContain('.gp-btn[data-variant="secondary"]');
@@ -267,7 +276,9 @@ describe("macOS material", () => {
     // stopped pressing under reduced motion. The success button is now only
     // `gp-btn[data-variant="success"]`, which `.gp-btn` already covers.
     // Three :active rules: the live press, and the reduced-motion twin on each trigger.
-    const press = [...css.matchAll(/:is\(([^)]*\.gp-btn[^)]*)\)(?::active)/g)].map((match) => match[1]);
+    const press = [...css.matchAll(/:is\(([^)]*\.gp-btn[^)]*)\)(?::active)/g)].map(
+      (match) => match[1],
+    );
     expect(press.length).toBeGreaterThanOrEqual(3);
     for (const group of press) {
       for (const name of [".gp-btn", ".gp-btn-primary", ".gp-btn-danger", ".gp-icon-btn"]) {
@@ -290,9 +301,11 @@ describe("macOS material", () => {
   it("restates the base window exactly, adding only the macOS-only keys", () => {
     const base = baseConf.app.windows[0];
     const mac = macConf.app.windows[0];
-    expect(Object.keys(mac).filter((key) => !(key in base)).sort()).toEqual(
-      [...MAC_ONLY_WINDOW_KEYS].sort(),
-    );
+    expect(
+      Object.keys(mac)
+        .filter((key) => !(key in base))
+        .sort(),
+    ).toEqual([...MAC_ONLY_WINDOW_KEYS].sort());
     for (const [key, value] of Object.entries(base)) {
       expect(mac[key], `tauri.macos.conf.json drifted from the base window at "${key}"`).toEqual(
         value,
@@ -318,7 +331,10 @@ describe("macOS material", () => {
 
   it("keeps WebView2-only window keys out of the base and macOS configs", () => {
     for (const key of WINDOWS_ONLY_WINDOW_KEYS) {
-      for (const [name, conf] of [["tauri.conf.json", baseConf], ["tauri.macos.conf.json", macConf]] as const) {
+      for (const [name, conf] of [
+        ["tauri.conf.json", baseConf],
+        ["tauri.macos.conf.json", macConf],
+      ] as const) {
         expect(
           key in conf.app.windows[0],
           `${name} sets "${key}", which only the Windows WebView2 builder reads`,
@@ -331,9 +347,11 @@ describe("macOS material", () => {
     const base = baseConf.app.windows[0];
     const win = winConf.app.windows[0];
     expect(winConf.app.windows).toHaveLength(1);
-    expect(Object.keys(win).filter((key) => !(key in base)).sort()).toEqual(
-      [...WINDOWS_ONLY_WINDOW_KEYS].sort(),
-    );
+    expect(
+      Object.keys(win)
+        .filter((key) => !(key in base))
+        .sort(),
+    ).toEqual([...WINDOWS_ONLY_WINDOW_KEYS].sort());
     for (const [key, value] of Object.entries(base)) {
       expect(win[key], `tauri.windows.conf.json drifted from the base window at "${key}"`).toEqual(
         value,
@@ -419,7 +437,10 @@ describe("macOS material", () => {
       for (const platform of ["other", "macos"] as const) {
         const app = appConfigFor(platform);
         const implied = Object.entries(IMPLIED_BY_CONFIG)
-          .filter(([feature, enabled]) => (managed as readonly string[]).includes(feature) && enabled(app))
+          .filter(
+            ([feature, enabled]) =>
+              (managed as readonly string[]).includes(feature) && enabled(app),
+          )
           .map(([feature]) => feature)
           .sort();
         const source =
@@ -468,9 +489,17 @@ describe("macOS material", () => {
   it("clears the webview's own backdrop on every transparent window", () => {
     expect(isFullyClear(macConf.app.windows[0].backgroundColor)).toBe(true);
     // The status window is built in Rust, so its colour is set there.
-    const native = readFileSync(new URL("../src-tauri/src/desktop/popover.rs", import.meta.url), "utf8");
-    const construction = native.slice(native.indexOf("fn ensure_window"), native.indexOf("fn keeps_popover"));
-    expect(construction).toMatch(/\.background_color\(\s*(?:tauri::window::)?Color\(0,\s*0,\s*0,\s*0\)\s*\)/);
+    const native = readFileSync(
+      new URL("../src-tauri/src/desktop/popover.rs", import.meta.url),
+      "utf8",
+    );
+    const construction = native.slice(
+      native.indexOf("fn ensure_window"),
+      native.indexOf("fn keeps_popover"),
+    );
+    expect(construction).toMatch(
+      /\.background_color\(\s*(?:tauri::window::)?Color\(0,\s*0,\s*0,\s*0\)\s*\)/,
+    );
   });
 
   it("rejects the predicate's near misses", () => {
@@ -478,7 +507,18 @@ describe("macOS material", () => {
     expect(isFullyClear("#0000")).toBe(true);
     expect(isFullyClear([0, 0, 0, 0])).toBe(true);
     expect(isFullyClear({ red: 0, green: 0, blue: 0, alpha: 0 })).toBe(true);
-    for (const opaque of [undefined, null, "", "#000000", "#000", "#00000001", "#000000ff", [0, 0, 0], [0, 0, 0, 1], { alpha: 255 }]) {
+    for (const opaque of [
+      undefined,
+      null,
+      "",
+      "#000000",
+      "#000",
+      "#00000001",
+      "#000000ff",
+      [0, 0, 0],
+      [0, 0, 0, 1],
+      { alpha: 255 },
+    ]) {
       expect(isFullyClear(opaque), JSON.stringify(opaque)).toBe(false);
     }
   });
@@ -500,8 +540,14 @@ describe("macOS material", () => {
   it("also attaches the native material to the separately built status window", () => {
     // The main-window JSON cannot configure this lazy window. A transparent
     // status webview alone exposes the desktop without blurring it.
-    const native = readFileSync(new URL("../src-tauri/src/desktop/popover.rs", import.meta.url), "utf8");
-    const construction = native.slice(native.indexOf("fn ensure_window"), native.indexOf("fn keeps_popover"));
+    const native = readFileSync(
+      new URL("../src-tauri/src/desktop/popover.rs", import.meta.url),
+      "utf8",
+    );
+    const construction = native.slice(
+      native.indexOf("fn ensure_window"),
+      native.indexOf("fn keeps_popover"),
+    );
     expect(construction).toContain(".transparent(true)");
     expect(construction).toMatch(/\.effects\([\s\S]*?\.effect\(Effect::UnderWindowBackground\)/);
     expect(construction).toContain(".radius(18.0)");
@@ -550,8 +596,10 @@ describe("macOS material", () => {
     // sticky gutter means at least one occluder exists today.
     expect(used.size).toBeGreaterThan(0);
     for (const keyword of used) {
-      expect(nestedRule?.[1], `an occluder uses "${keyword}" but the rule does not exempt it`)
-        .toContain(`[class~="${keyword}"]`);
+      expect(
+        nestedRule?.[1],
+        `an occluder uses "${keyword}" but the rule does not exempt it`,
+      ).toContain(`[class~="${keyword}"]`);
     }
   });
 
@@ -587,9 +635,10 @@ describe("macOS material", () => {
       );
     }
     for (const alpha of [...alphas].filter((a) => a > RECESS_CEILING)) {
-      expect(rule?.[1], `bg-background/${alpha} covers on purpose and must keep its fill`).not.toContain(
-        `[class~="bg-background/${alpha}"]`,
-      );
+      expect(
+        rule?.[1],
+        `bg-background/${alpha} covers on purpose and must keep its fill`,
+      ).not.toContain(`[class~="bg-background/${alpha}"]`);
     }
   });
 
@@ -608,14 +657,22 @@ describe("macOS material", () => {
       }
     }
     expect(strays).toEqual([]);
-    expect(css).toMatch(/\[data-gp-fade\] \{[^}]*-webkit-mask-image: var\(--gp-fade-mask\)[^}]*\bmask-image: var\(--gp-fade-mask\)/);
+    expect(css).toMatch(
+      /\[data-gp-fade\] \{[^}]*-webkit-mask-image: var\(--gp-fade-mask\)[^}]*\bmask-image: var\(--gp-fade-mask\)/,
+    );
     for (const token of ["x-start", "x-end", "x-both", "y-start", "y-end", "y-both"]) {
-      expect(css).toMatch(new RegExp(`\\[data-gp-fade="${token}"\\] \\{[^}]*--gp-fade-mask: linear-gradient\\([^;]*transparent`));
+      expect(css).toMatch(
+        new RegExp(
+          `\\[data-gp-fade="${token}"\\] \\{[^}]*--gp-fade-mask: linear-gradient\\([^;]*transparent`,
+        ),
+      );
     }
     // No overflow cue paints a colour, on any platform.
     expect(css).not.toMatch(/gp-edge-fade|--mac-edge-shade/);
     expect(css).toMatch(/@utility gp-scroll-cue \{/);
-    expect(css).not.toMatch(/(?:@utility |\.)gp-scroll-cue(?:-y|-start|-end|-top|-bottom)?\s*\{[^}]*background/);
+    expect(css).not.toMatch(
+      /(?:@utility |\.)gp-scroll-cue(?:-y|-start|-end|-top|-bottom)?\s*\{[^}]*background/,
+    );
   });
 
   it("keeps a veil under the content so an unknown desktop cannot set the contrast", () => {
@@ -643,10 +700,9 @@ describe("macOS material", () => {
       const source = readFileSync(file, "utf8");
       for (const [, selector, body] of source.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
         if (!/height:\s*100%/.test(body)) continue;
-        if (!/(?:^|;)\s*background(?:-color)?:\s*rgb\(\s*var\(--c-bg\)\s*\)\s*;/.test(body)) continue;
-        strays.push(
-          `${relative(componentsDir, file).split(sep).join("/")}: ${selector.trim()}`,
-        );
+        if (!/(?:^|;)\s*background(?:-color)?:\s*rgb\(\s*var\(--c-bg\)\s*\)\s*;/.test(body))
+          continue;
+        strays.push(`${relative(componentsDir, file).split(sep).join("/")}: ${selector.trim()}`);
       }
     }
     expect(strays).toEqual([]);
@@ -687,8 +743,7 @@ describe("macOS material", () => {
      * A flex-1 or h-full root is the pane; 3- and 6-digit hex is opaque.
      * 4- and 8-digit hex already carry alpha, and chips are not panes.
      */
-    const opaqueHex =
-      /(?:^|;)\s*background(?:-color)?:\s*#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/;
+    const opaqueHex = /(?:^|;)\s*background(?:-color)?:\s*#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/;
     const skip = new Set([
       "flex",
       "flex-col",
@@ -718,7 +773,8 @@ describe("macOS material", () => {
         if (!tokens.includes("flex-1") && !tokens.includes("h-full")) continue;
         for (const token of tokens) {
           if (!/^[A-Za-z][\w-]*$/.test(token)) continue;
-          if (token.startsWith("bg-") || token.startsWith("text-") || token.startsWith("font-")) continue;
+          if (token.startsWith("bg-") || token.startsWith("text-") || token.startsWith("font-"))
+            continue;
           if (skip.has(token)) continue;
           paneClasses.add(token);
         }
@@ -779,8 +835,12 @@ describe("macOS material", () => {
     expect(tokens).toContain("bg-background");
     expect(tokens.some((token) => token.startsWith("bg-surface"))).toBe(false);
     expect(tokens).not.toContain("gp-gpu");
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/);
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/);
+    expect(css).toMatch(
+      /html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/,
+    );
+    expect(css).toMatch(
+      /html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/,
+    );
   });
 
   it("floats the sidebar and workspace as rounded cards on a small gutter", () => {
@@ -789,7 +849,9 @@ describe("macOS material", () => {
     // agree. The gutter is what makes them float on the window's ground (with
     // none, each card's top edge met the chrome as a line), and it stays
     // small: a wide band of shell hue was reported as wasted space.
-    const tokens = css.match(/html\.macos \{\s*--gp-pane-gutter:\s*(\d+)px;\s*--gp-pane-radius:\s*(\d+)px;/);
+    const tokens = css.match(
+      /html\.macos \{\s*--gp-pane-gutter:\s*(\d+)px;\s*--gp-pane-radius:\s*(\d+)px;/,
+    );
     expect(Number(tokens?.[1])).toBeGreaterThan(0);
     expect(Number(tokens?.[1])).toBeLessThanOrEqual(8);
     expect(Number(tokens?.[2])).toBeGreaterThan(0);
@@ -797,7 +859,9 @@ describe("macOS material", () => {
     expect(workspace).toMatch(/margin:\s*var\(--gp-pane-gutter\);/);
     expect(workspace).toMatch(/border-radius:\s*var\(--gp-pane-radius\);/);
     const sidebar = css.match(/html\.macos \.gp-sidebar \{([^}]+)\}/)?.[1];
-    expect(sidebar).toMatch(/margin:\s*var\(--gp-pane-gutter\) 0 var\(--gp-pane-gutter\) var\(--gp-pane-gutter\);/);
+    expect(sidebar).toMatch(
+      /margin:\s*var\(--gp-pane-gutter\) 0 var\(--gp-pane-gutter\) var\(--gp-pane-gutter\);/,
+    );
     expect(sidebar).toMatch(/border-radius:\s*var\(--gp-pane-radius\);/);
     expect(sidebar).toMatch(/height:\s*auto;/);
   });
@@ -810,16 +874,26 @@ describe("macOS material", () => {
     const rule = css.match(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/)?.[1];
     expect(rule).toMatch(/background-color:\s*transparent/);
     const veil = (block: string) => Number(block.match(/--mac-shell-veil:\s*([\d.]+)/)?.[1]);
-    const plate = (block: string) => Number(block.match(/--mac-plate-fill:\s*rgb\([^/]+\/\s*calc\(([\d.]+)/)?.[1]);
-    const dark = css.slice(css.indexOf("--mac-shell-veil: 0.55") - 2000, css.indexOf("--mac-shell-veil: 0.55") + 2000);
+    const plate = (block: string) =>
+      Number(block.match(/--mac-plate-fill:\s*rgb\([^/]+\/\s*calc\(([\d.]+)/)?.[1]);
+    const dark = css.slice(
+      css.indexOf("--mac-shell-veil: 0.55") - 2000,
+      css.indexOf("--mac-shell-veil: 0.55") + 2000,
+    );
     expect(veil(dark)).toBeGreaterThan(plate(dark));
     const reduced = css.slice(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
     expect(reduced).toMatch(
       /html\.macos \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/,
     );
     // No sheen, edge or shadow on either row: nothing marks where the chrome ends.
-    const joined = [...css.matchAll(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/g)].map((m) => m[1]);
-    expect(joined.some((body) => /background-image:\s*none/.test(body) && /box-shadow:\s*none/.test(body))).toBe(true);
+    const joined = [...css.matchAll(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/g)].map(
+      (m) => m[1],
+    );
+    expect(
+      joined.some(
+        (body) => /background-image:\s*none/.test(body) && /box-shadow:\s*none/.test(body),
+      ),
+    ).toBe(true);
     expect(css).not.toMatch(/\.gp-repo-tabs \+ \.gp-glass\.gp-repo-tabs/);
   });
 
@@ -828,7 +902,10 @@ describe("macOS material", () => {
     // bar), so the reduced-transparency rules below cover both with no second
     // list.
     const app = readFileSync(new URL("../src/App.svelte", import.meta.url), "utf8");
-    const viewBar = readFileSync(new URL("../src/lib/components/ViewBar.svelte", import.meta.url), "utf8");
+    const viewBar = readFileSync(
+      new URL("../src/lib/components/ViewBar.svelte", import.meta.url),
+      "utf8",
+    );
     const header = app.slice(app.indexOf("<header"), app.indexOf("<header") + 400);
     expect(header).toMatch(/class="[^"]*\bgp-glass\b[^"]*\bgp-repo-tabs\b/);
     expect(viewBar).toMatch(/class="[^"]*\bgp-glass\b[^"]*\bgp-repo-tabs\b/);
@@ -848,7 +925,10 @@ describe("macOS material", () => {
     // end. Blur is for floating chrome only, so the strips paint none.
     const from = css.indexOf("/* Header lane I: diffuse scroll edge */");
     const block = css.slice(from, css.indexOf(".gp-scroll-cue-btn[data-hover-only]", from));
-    const strip = block.slice(block.indexOf(".gp-scroll-diffuse-strip {"), block.indexOf("}", block.indexOf(".gp-scroll-diffuse-strip {")));
+    const strip = block.slice(
+      block.indexOf(".gp-scroll-diffuse-strip {"),
+      block.indexOf("}", block.indexOf(".gp-scroll-diffuse-strip {")),
+    );
     expect(strip).not.toMatch(/backdrop-filter/);
     expect(block).not.toMatch(/backdrop-filter/);
     expect(block).toMatch(/html\[data-float-blur="off"\][^{]*\{[^}]*display:\s*none/);
@@ -856,6 +936,8 @@ describe("macOS material", () => {
     // The media query sits at the end of app.css (contract tests that find the
     // first block of a query by prefix must not land on it), so it is read
     // from the whole sheet rather than from the block above.
-    expect(css).toMatch(/@media[^{]*prefers-reduced-transparency: reduce[^{]*\{\s*\.gp-scroll-diffuse \{\s*display:\s*none/);
+    expect(css).toMatch(
+      /@media[^{]*prefers-reduced-transparency: reduce[^{]*\{\s*\.gp-scroll-diffuse \{\s*display:\s*none/,
+    );
   });
 });

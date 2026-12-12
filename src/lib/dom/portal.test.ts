@@ -63,9 +63,7 @@ describe("resolvePortalTarget", () => {
 
     expect(resolvePortalTarget("#host")).toBe(host as unknown as HTMLElement);
     expect(resolvePortalTarget("#missing")).toBeNull();
-    expect(
-      resolvePortalTarget({} as unknown as HTMLElement),
-    ).toBeNull();
+    expect(resolvePortalTarget({} as unknown as HTMLElement)).toBeNull();
   });
 });
 
@@ -156,7 +154,8 @@ describe("portal action", () => {
     const body = new FakeNode();
     (globalThis as Record<string, unknown>).HTMLElement = FakeNode;
     (globalThis as Record<string, unknown>).document = {
-      querySelector: (selector: string) => (selector === "body" ? (body as unknown as HTMLElement) : null),
+      querySelector: (selector: string) =>
+        selector === "body" ? (body as unknown as HTMLElement) : null,
     };
     const popover = new FakeNode();
 

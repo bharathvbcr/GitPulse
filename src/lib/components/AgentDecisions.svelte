@@ -5,10 +5,30 @@
   import Skeleton from "./Skeleton.svelte";
   import { MessageSquare } from "@lucide/svelte";
   import { mergeLoadedPage } from "../workbench/pageMerge";
-  import { decisionWrite, decisionQuestions, structuredDecisionAnswer, listAgentDecisions, listPendingDecisions, saveAgentDecision, WorkbenchError, type AgentDecision, type DecisionQuestion, type DecisionWrite, type TaskRun } from "../workbench/client";
-  let { run, refreshToken = 0, active = true }: { run: TaskRun; refreshToken?: number; active?: boolean } = $props();
-  let rows = $state<AgentDecision[]>([]), total = $state(0), cursor = $state<string | null>(null);
-  let loading = $state(false), busy = $state(false), error = $state("");
+  import {
+    decisionWrite,
+    decisionQuestions,
+    structuredDecisionAnswer,
+    listAgentDecisions,
+    listPendingDecisions,
+    saveAgentDecision,
+    WorkbenchError,
+    type AgentDecision,
+    type DecisionQuestion,
+    type DecisionWrite,
+    type TaskRun,
+  } from "../workbench/client";
+  let {
+    run,
+    refreshToken = 0,
+    active = true,
+  }: { run: TaskRun; refreshToken?: number; active?: boolean } = $props();
+  let rows = $state<AgentDecision[]>([]),
+    total = $state(0),
+    cursor = $state<string | null>(null);
+  let loading = $state(false),
+    busy = $state(false),
+    error = $state("");
   let answers = $state<Record<string, string>>({});
   let questions = $state<Record<string, DecisionQuestion[]>>({});
   let structured = $state<Record<string, Record<string, string>>>({});
@@ -21,7 +41,13 @@
     const copy = describeFailure({ verb, object }, cause);
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
-  const labels = { pending: "Needs review", decided: "Decision saved · delivery pending", dispatching: "Delivery attempted · awaiting provider confirmation", resolved: "Provider confirmed resolution", cancelled: "Request canceled" };
+  const labels = {
+    pending: "Needs review",
+    decided: "Decision saved · delivery pending",
+    dispatching: "Delivery attempted · awaiting provider confirmation",
+    resolved: "Provider confirmed resolution",
+    cancelled: "Request canceled",
+  };
   async function refresh(more = false) {
     if (loading || busy || pending || disposed || !active) return;
     loading = true;
@@ -31,46 +57,87 @@
       // read leads with what is still pending; paging walks the history.
       const [waiting, page] = await Promise.all([
         more ? null : listPendingDecisions(run.id),
-        listAgentDecisions(run.id, more ? cursor ?? undefined : undefined),
+        listAgentDecisions(run.id, more ? (cursor ?? undefined) : undefined),
       ]);
       if (disposed) return;
       const items = [...(waiting?.items ?? []), ...page.items];
-      if (items.some((item) => item.task_id !== run.task_id || item.repository_id !== run.repository_id || item.source_revision !== run.source_revision || item.session_id !== run.session_id)) throw new WorkbenchError("protocol_error", "A request does not belong to this run.");
+      if (
+        items.some(
+          (item) =>
+            item.task_id !== run.task_id ||
+            item.repository_id !== run.repository_id ||
+            item.source_revision !== run.source_revision ||
+            item.session_id !== run.session_id,
+        )
+      )
+        throw new WorkbenchError("protocol_error", "A request does not belong to this run.");
       const sets = Object.fromEntries(items.map((item) => [item.id, decisionQuestions(item)]));
       // One row per request. A refresh folds the fresh pages into the rows the
       // reader has paged in rather than replacing them. A loaded request that
       // is no longer in the pending list has been answered since and its history
       // page may not be loaded, so it is dropped rather than shown as "Needs
       // review"; with more than a page pending the list cannot prove that.
-      rows = mergeLoadedPage(rows, items, { more, dropStale: waiting && !waiting.has_more ? (item) => item.state === "pending" : undefined });
+      rows = mergeLoadedPage(rows, items, {
+        more,
+        dropStale: waiting && !waiting.has_more ? (item) => item.state === "pending" : undefined,
+      });
       const kept = new Set(rows.map((item) => item.id));
-      questions = Object.fromEntries(Object.entries({ ...questions, ...sets }).filter(([id]) => kept.has(id)));
+      questions = Object.fromEntries(
+        Object.entries({ ...questions, ...sets }).filter(([id]) => kept.has(id)),
+      );
       if (more) pagedBeyond = true;
-      total = page.total; error = "";
+      total = page.total;
+      error = "";
       if (more || !pagedBeyond) cursor = page.next_cursor;
-    } catch (cause) { if (!disposed) error = failure("load", "agent requests", cause); }
-    finally { if (!disposed) loading = false; }
+    } catch (cause) {
+      if (!disposed) error = failure("load", "agent requests", cause);
+    } finally {
+      if (!disposed) loading = false;
+    }
   }
-  $effect(() => { void refreshToken; if (active) untrack(() => { void refresh(); }); });
-  onDestroy(() => { disposed = true; });
+  $effect(() => {
+    void refreshToken;
+    if (active)
+      untrack(() => {
+        void refresh();
+      });
+  });
+  onDestroy(() => {
+    disposed = true;
+  });
   async function decide(source: AgentDecision, choice: DecisionWrite["decision"]) {
     if (busy || !active) return;
-    busy = true; error = "";
+    busy = true;
+    error = "";
     try {
       if (!pending) {
-        const answer = choice === "answer" ? questions[source.id]?.length ? structuredDecisionAnswer(source, structured[source.id] ?? {}) : answers[source.id] : undefined;
+        const answer =
+          choice === "answer"
+            ? questions[source.id]?.length
+              ? structuredDecisionAnswer(source, structured[source.id] ?? {})
+              : answers[source.id]
+            : undefined;
         pending = { source, input: await decisionWrite(source, choice, answer) };
       }
       if (disposed) return;
       const result = await saveAgentDecision(pending.source, pending.input);
       if (disposed) return;
-      rows = rows.map((row) => row.id === result.id ? result : row); pending = null;
+      rows = rows.map((row) => (row.id === result.id ? result : row));
+      pending = null;
     } catch (cause) {
       if (!disposed) {
         error = failure("save", "the decision", cause);
-        if (cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error", "protocol_error", "timeout"].includes(cause.code)) pending = null;
+        if (
+          cause instanceof WorkbenchError &&
+          !["transport_error", "worker_error", "store_error", "protocol_error", "timeout"].includes(
+            cause.code,
+          )
+        )
+          pending = null;
       }
-    } finally { if (!disposed) busy = false; }
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
 </script>
 

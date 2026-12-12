@@ -139,7 +139,10 @@ export function formatReviewCommentsForAgent(
     const anchor = formatLineAnchor(comment);
     const lines = [`${idx + 1}. ${anchor}`];
     if (comment.snippet) {
-      const snippetLines = comment.snippet.split(/\r?\n/).slice(0, 12).map((l) => safeText(l));
+      const snippetLines = comment.snippet
+        .split(/\r?\n/)
+        .slice(0, 12)
+        .map((l) => safeText(l));
       lines.push("```diff", ...snippetLines, "```");
     }
     lines.push(`Note: ${safeText(comment.note)}`);

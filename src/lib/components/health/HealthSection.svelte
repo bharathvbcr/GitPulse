@@ -1,9 +1,5 @@
 <script lang="ts">
-  import {
-    healthSection,
-    healthSectionDomId,
-    healthSectionHeadingId,
-  } from "../../health/sections";
+  import { healthSection, healthSectionDomId, healthSectionHeadingId } from "../../health/sections";
   import { formatSectionCount, isBounded, type SectionCount } from "../../health/counts";
   import { toneLabel } from "../../health/format";
   import { roleTone } from "./tone";

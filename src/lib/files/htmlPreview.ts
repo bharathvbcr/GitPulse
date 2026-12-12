@@ -87,8 +87,7 @@ export function resolveHtmlPreviewLayout(width: number): HtmlPreviewLayout {
   }
   const splitDirection: HtmlSplitDirection =
     width >= HTML_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: HtmlToolbarLayout =
-    width >= HTML_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
+  const toolbar: HtmlToolbarLayout = width >= HTML_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
   return {
     mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
     splitDirection,
@@ -639,12 +638,7 @@ function scanHtmlTokens(html: string): HtmlToken[] {
       while (nameEnd < len && isTagNameChar(html.charCodeAt(nameEnd))) nameEnd++;
       const name = lower.slice(lt + 1, nameEnd);
       const afterName = html.charCodeAt(nameEnd);
-      if (
-        nameEnd < len &&
-        !isAsciiSpace(afterName) &&
-        afterName !== 62 &&
-        afterName !== 47
-      ) {
+      if (nameEnd < len && !isAsciiSpace(afterName) && afterName !== 62 && afterName !== 47) {
         i = nameEnd;
         continue;
       }
@@ -773,10 +767,7 @@ export function scanLocalCssUrlSpans(css: string): CssUrlSpan[] {
       }
       continue;
     }
-    if (
-      lower.startsWith("url(", i) &&
-      (i === 0 || !/[a-z0-9_-]/i.test(css[i - 1]))
-    ) {
+    if (lower.startsWith("url(", i) && (i === 0 || !/[a-z0-9_-]/i.test(css[i - 1]))) {
       let j = i + 4;
       while (j < len && isAsciiSpace(css.charCodeAt(j))) j++;
       if (j >= len) break;
@@ -1241,9 +1232,7 @@ async function readImageDataUri(
         const approxBytes = Math.floor((blob.base64.length * 3) / 4);
         if (approxBytes > MAX_INLINED_IMAGE_BYTES) return { kind: "cap" };
         const mime =
-          blob.mime && blob.mime.startsWith("image/")
-            ? blob.mime
-            : "application/octet-stream";
+          blob.mime && blob.mime.startsWith("image/") ? blob.mime : "application/octet-stream";
         if (!mime.startsWith("image/")) return { kind: "missing" };
         return { kind: "ok", dataUri: `data:${mime};base64,${blob.base64}` };
       }
@@ -1380,7 +1369,24 @@ export async function inlineLocalHtmlAssets(
 export type TerminalHtmlTarget = TerminalFileTarget;
 
 const TERMINAL_TOKEN_DELIMITERS = new Set([
-  '"', "'", "`", "<", ">", "|", "(", ")", "[", "]", "{", "}", ",", ";", "*", "?", "=", "&",
+  '"',
+  "'",
+  "`",
+  "<",
+  ">",
+  "|",
+  "(",
+  ")",
+  "[",
+  "]",
+  "{",
+  "}",
+  ",",
+  ";",
+  "*",
+  "?",
+  "=",
+  "&",
 ]);
 
 function isTerminalTokenChar(ch: string): boolean {
@@ -1508,7 +1514,13 @@ export function extractTerminalTokenAtCell(
  * elsewhere (such as blank space after buffer scroll).
  */
 export function isCellInTerminalRange(
-  range: { readonly start: { readonly x: number; readonly y: number }; readonly end: { readonly x: number; readonly y: number } } | null | undefined,
+  range:
+    | {
+        readonly start: { readonly x: number; readonly y: number };
+        readonly end: { readonly x: number; readonly y: number };
+      }
+    | null
+    | undefined,
   row1: number,
   col1: number,
 ): boolean {

@@ -173,7 +173,9 @@ export const MAX_MODEL_ID_LEN = 160;
  * browser preview. The backend derives the authoritative map from its flag
  * table and sends it with the settings; the contract test binds the two.
  */
-export const MODEL_FIELDS_BY_LAUNCHER: Readonly<Partial<Record<LauncherKind, readonly ModelField[]>>> = {
+export const MODEL_FIELDS_BY_LAUNCHER: Readonly<
+  Partial<Record<LauncherKind, readonly ModelField[]>>
+> = {
   agy: ["model", "effort"],
   claude: ["model", "effort", "fallback", "advisor"],
   codex: ["model"],
@@ -186,7 +188,9 @@ export const MODEL_FIELDS_BY_LAUNCHER: Readonly<Partial<Record<LauncherKind, rea
  * suggestions come from the CLI's catalog (`agentModelCatalog.ts`), which owns
  * Claude Code's aliases; a second copy here would be the one that drifts.
  */
-export const MODEL_SUGGESTIONS: Readonly<Partial<Record<LauncherKind, Partial<Record<ModelField, readonly string[]>>>>> = {
+export const MODEL_SUGGESTIONS: Readonly<
+  Partial<Record<LauncherKind, Partial<Record<ModelField, readonly string[]>>>>
+> = {
   claude: { advisor: ["fable", "opus", "sonnet"] },
 };
 
@@ -197,8 +201,13 @@ export const MODEL_SUGGESTIONS: Readonly<Partial<Record<LauncherKind, Partial<Re
  * model ids change; the advisor offers the three names above. A launcher or
  * field absent here keeps a free-text field.
  */
-export const HANDOFF_MODEL_CHOICES: Readonly<Partial<Record<LauncherKind, Partial<Record<"model" | "advisor", readonly string[]>>>>> = {
-  claude: { model: ["fable", "opus", "sonnet", "haiku"], advisor: MODEL_SUGGESTIONS.claude?.advisor },
+export const HANDOFF_MODEL_CHOICES: Readonly<
+  Partial<Record<LauncherKind, Partial<Record<"model" | "advisor", readonly string[]>>>>
+> = {
+  claude: {
+    model: ["fable", "opus", "sonnet", "haiku"],
+    advisor: MODEL_SUGGESTIONS.claude?.advisor,
+  },
 };
 
 /**
@@ -224,7 +233,10 @@ export function isEffortLevel(value: unknown): value is EffortLevel {
  * are dropped, each value is dropped unless it has a valid shape, and a choice
  * left with nothing is `null` — which is stored as no entry at all.
  */
-export function sanitizeModelChoice(value: unknown, fields: readonly ModelField[]): ModelChoice | null {
+export function sanitizeModelChoice(
+  value: unknown,
+  fields: readonly ModelField[],
+): ModelChoice | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const choice: ModelChoice = {};
@@ -233,7 +245,11 @@ export function sanitizeModelChoice(value: unknown, fields: readonly ModelField[
   if (fields.includes("fallback") && Array.isArray(raw.fallback)) {
     const list = raw.fallback.filter(isModelId);
     const unique = list.filter((id, index) => list.indexOf(id) === index);
-    if (unique.length > 0 && unique.length <= MAX_FALLBACK_MODELS && unique.length === raw.fallback.length) {
+    if (
+      unique.length > 0 &&
+      unique.length <= MAX_FALLBACK_MODELS &&
+      unique.length === raw.fallback.length
+    ) {
       choice.fallback = unique;
     }
   }
@@ -268,7 +284,8 @@ export type ClaudeSettingSource = (typeof CLAUDE_SETTING_SOURCES)[number];
  */
 export function canonicalSettingSources(value: unknown): ClaudeSettingSource[] | undefined | null {
   if (!Array.isArray(value) || value.length > 16) return null;
-  if (!value.every((source) => (CLAUDE_SETTING_SOURCES as readonly unknown[]).includes(source))) return null;
+  if (!value.every((source) => (CLAUDE_SETTING_SOURCES as readonly unknown[]).includes(source)))
+    return null;
   const kept = CLAUDE_SETTING_SOURCES.filter((source) => value.includes(source));
   if (kept.length === 0) return null;
   return kept.length === CLAUDE_SETTING_SOURCES.length ? undefined : kept;
@@ -323,7 +340,9 @@ export function requiresAcknowledgement(mode: PermissionMode | null): boolean {
 export function sanitizeAgentDefaults(
   value: unknown,
   supported: readonly LauncherKind[] = PERMISSION_LAUNCHERS,
-  modelFields: Readonly<Partial<Record<LauncherKind, readonly ModelField[]>>> = MODEL_FIELDS_BY_LAUNCHER,
+  modelFields: Readonly<
+    Partial<Record<LauncherKind, readonly ModelField[]>>
+  > = MODEL_FIELDS_BY_LAUNCHER,
 ): AgentDefaults {
   if (!value || typeof value !== "object") return { permission: {} };
   const raw = value as Partial<AgentDefaults>;
@@ -337,9 +356,12 @@ export function sanitizeAgentDefaults(
   }
   const sanitized: AgentDefaults = { permission };
   if (isLiveRunLimit(raw.max_live_runs)) sanitized.max_live_runs = raw.max_live_runs;
-  if (isTerminalSessionLimit(raw.max_terminal_sessions)) sanitized.max_terminal_sessions = raw.max_terminal_sessions;
-  if (typeof raw.keep_terminals_running === "boolean") sanitized.keep_terminals_running = raw.keep_terminals_running;
-  if (typeof raw.allow_agent_shell_reads === "boolean") sanitized.allow_agent_shell_reads = raw.allow_agent_shell_reads;
+  if (isTerminalSessionLimit(raw.max_terminal_sessions))
+    sanitized.max_terminal_sessions = raw.max_terminal_sessions;
+  if (typeof raw.keep_terminals_running === "boolean")
+    sanitized.keep_terminals_running = raw.keep_terminals_running;
+  if (typeof raw.allow_agent_shell_reads === "boolean")
+    sanitized.allow_agent_shell_reads = raw.allow_agent_shell_reads;
   const sources = canonicalSettingSources(raw.claude_setting_sources);
   if (sources) sanitized.claude_setting_sources = sources;
   for (const slot of ["models", "commit_models"] as const) {
@@ -358,7 +380,11 @@ export function sanitizeAgentDefaults(
 }
 
 /** The stored model choice for `launcher` in `slot` (the main one by default), or an empty one. */
-export function modelChoiceOf(defaults: AgentDefaults, launcher: LauncherKind, slot: ModelSlot = "models"): ModelChoice {
+export function modelChoiceOf(
+  defaults: AgentDefaults,
+  launcher: LauncherKind,
+  slot: ModelSlot = "models",
+): ModelChoice {
   return defaults[slot]?.[launcher] ?? {};
 }
 
@@ -374,7 +400,10 @@ export function withModelChoice(
 ): AgentDefaults {
   const models = { ...(defaults[slot] ?? {}) };
   const kept = Object.fromEntries(
-    Object.entries(choice).filter(([, value]) => value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0)),
+    Object.entries(choice).filter(
+      ([, value]) =>
+        value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0),
+    ),
   ) as ModelChoice;
   if (Object.keys(kept).length) models[launcher] = kept;
   else delete models[launcher];
@@ -386,7 +415,9 @@ export function withModelChoice(
 
 /** Whether `value` is a limit the store accepts: a whole number in 1..=ceiling. */
 export function isLiveRunLimit(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_LIVE_RUNS;
+  return (
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_LIVE_RUNS
+  );
 }
 
 /**

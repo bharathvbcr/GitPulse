@@ -127,7 +127,11 @@ export async function readClipboardText(
   deps: { clipboard?: { readText?(): Promise<string> } | null } = {},
 ): Promise<ClipboardRead> {
   const clipboard =
-    deps.clipboard !== undefined ? deps.clipboard : typeof navigator !== "undefined" ? navigator.clipboard : null;
+    deps.clipboard !== undefined
+      ? deps.clipboard
+      : typeof navigator !== "undefined"
+        ? navigator.clipboard
+        : null;
   if (!clipboard?.readText) return { ok: false, reason: "unavailable" };
   try {
     return { ok: true, text: await clipboard.readText() };

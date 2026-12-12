@@ -90,10 +90,7 @@ export async function listCapabilityGrants(repoPath: string): Promise<Capability
   return invoke<CapabilityGrant[]>("cmd_list_capability_grants", { repoPath });
 }
 
-export async function revokeCapabilityGrant(
-  repoPath: string,
-  grantId: string,
-): Promise<boolean> {
+export async function revokeCapabilityGrant(repoPath: string, grantId: string): Promise<boolean> {
   return invoke<boolean>("cmd_revoke_capability_grant", { repoPath, grantId });
 }
 

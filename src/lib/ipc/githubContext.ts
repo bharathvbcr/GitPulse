@@ -34,7 +34,12 @@ const entries = new Map<string, Entry>();
 export function githubContextDegraded(payload: unknown): boolean {
   if (payload === null || typeof payload !== "object") return true;
   for (const [key, value] of Object.entries(payload)) {
-    if ((key === "error" || key.endsWith("_error")) && typeof value === "string" && value.length > 0) return true;
+    if (
+      (key === "error" || key.endsWith("_error")) &&
+      typeof value === "string" &&
+      value.length > 0
+    )
+      return true;
     if (key === "warnings" && Array.isArray(value) && value.length > 0) return true;
   }
   return false;
@@ -47,7 +52,11 @@ export function sharedGitHubContext<T>(
 ): Promise<T> {
   const now = options.now ?? Date.now;
   const held = entries.get(repoPath);
-  if (held && !options.force && (held.keptAt === null || now() - held.keptAt < GITHUB_CONTEXT_FRESH_MS)) {
+  if (
+    held &&
+    !options.force &&
+    (held.keptAt === null || now() - held.keptAt < GITHUB_CONTEXT_FRESH_MS)
+  ) {
     return held.promise as Promise<T>;
   }
   const entry: Entry = { keptAt: null, promise: Promise.resolve() };
@@ -80,7 +89,9 @@ export function invalidateGitHubContext(repoPath?: string): void {
  * person coming back to the window, so a held answer for the previous identity
  * is dropped then, and the next read asks `gh` again.
  */
-export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
+export function invalidateOnReturn(
+  target: Pick<EventTarget, "addEventListener" | "removeEventListener">,
+): () => void {
   const clear = () => invalidateGitHubContext();
   target.addEventListener("focus", clear);
   return () => target.removeEventListener("focus", clear);
@@ -89,6 +100,13 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
 if (typeof window !== "undefined") invalidateOnReturn(window);
 
 /** The GitHub context for a repository, through the shared read. Read-only. */
-export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
-  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
+export function readGitHubContext<T>(
+  repoPath: string,
+  options: { force?: boolean } = {},
+): Promise<T> {
+  return sharedGitHubContext(
+    repoPath,
+    () => invoke<T>("cmd_github_context", { repoPath }),
+    options,
+  );
 }

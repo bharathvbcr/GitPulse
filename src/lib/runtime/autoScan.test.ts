@@ -40,7 +40,11 @@ describe("scan back-off", () => {
   it("holds automatic scans off for the retry interval after a failure, then lets them through", () => {
     noteScanFailure("deps:/r", "Fixture failure", 1_000);
     const held = activeScanBackoff("deps:/r", 1_000 + AUTO_SCAN_RETRY_MS - 1);
-    expect(held).toEqual({ reason: "Fixture failure", failedAtMs: 1_000, retryAtMs: 1_000 + AUTO_SCAN_RETRY_MS });
+    expect(held).toEqual({
+      reason: "Fixture failure",
+      failedAtMs: 1_000,
+      retryAtMs: 1_000 + AUTO_SCAN_RETRY_MS,
+    });
     expect(activeScanBackoff("deps:/r", 1_000 + AUTO_SCAN_RETRY_MS)).toBeNull();
     // An expired record is forgotten, not merely ignored.
     expect(activeScanBackoff("deps:/r", 1_000)).toBeNull();
@@ -251,8 +255,22 @@ describe("scheduleAutoScan", () => {
     const run = vi.fn();
     let answered = false;
     const stillNeeded = () => !answered;
-    scheduleAutoScan({ key, stillNeeded, run: () => { answered = true; run(); } });
-    scheduleAutoScan({ key, stillNeeded, run: () => { answered = true; run(); } });
+    scheduleAutoScan({
+      key,
+      stillNeeded,
+      run: () => {
+        answered = true;
+        run();
+      },
+    });
+    scheduleAutoScan({
+      key,
+      stillNeeded,
+      run: () => {
+        answered = true;
+        run();
+      },
+    });
     await vi.advanceTimersByTimeAsync(AUTO_SCAN_SETTLE_MS);
     await flush();
     expect(run).toHaveBeenCalledTimes(1);

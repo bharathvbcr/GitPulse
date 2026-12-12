@@ -35,7 +35,8 @@ export const NEW = "Waylode";
 /** A standalone product-name token: not part of an identifier, path, domain or file name. */
 const TOKEN = /(?<![A-Za-z0-9_/\\.@$-])GitPulse(?![A-Za-z0-9_/-])(?!\.[A-Za-z0-9])/g;
 
-const TEST_FILE = /(\.test\.|\.spec\.|_tests?\.rs$|\/tests?\.rs$|\/tests?\/|\/test_support|\/fixtures?\/)/;
+const TEST_FILE =
+  /(\.test\.|\.spec\.|_tests?\.rs$|\/tests?\.rs$|\/tests?\/|\/test_support|\/fixtures?\/)/;
 
 /**
  * Rust files that are agent-facing (Phase 2) or whose strings are a format
@@ -59,7 +60,8 @@ const RUST_EXCLUDED = [
 ];
 
 /** Frontend files whose text is written for an agent to read (Phase 2). */
-const AGENT_FACING_TS = /(agentPrompt|agentConnect|collaboration|selectionContent|sendToAgent|taskCompose|handoff)[^/]*\.ts$/;
+const AGENT_FACING_TS =
+  /(agentPrompt|agentConnect|collaboration|selectionContent|sendToAgent|taskCompose|handoff)[^/]*\.ts$/;
 
 /**
  * A string holding one of these is a marker or a value something reads back
@@ -148,7 +150,16 @@ export function kindOf(path) {
     if (MD_EXCLUDED.has(path)) return null;
     // Release notes and published posts record what shipped under the old name.
     if (/^docs\/(RELEASE_NOTES_|launch\/social-)/.test(path)) return null;
-    if (["README.md", "CONTRIBUTING.md", "SUPPORT.md", "GOVERNANCE.md", "CODE_OF_CONDUCT.md"].includes(path)) return "md";
+    if (
+      [
+        "README.md",
+        "CONTRIBUTING.md",
+        "SUPPORT.md",
+        "GOVERNANCE.md",
+        "CODE_OF_CONDUCT.md",
+      ].includes(path)
+    )
+      return "md";
     if (path.startsWith("docs/") || path.startsWith("wiki/")) return "md";
   }
   return null;
@@ -196,7 +207,10 @@ function codeStrings(text, from, to, lang, path = "") {
   const push = (start, end) => {
     const body = text.slice(start, end);
     if (!body.includes(OLD)) return;
-    if ((body === OLD && KEPT_STANDALONE_PATHS.has(path)) || KEPT_SHAPES.some((shape) => shape.test(body))) {
+    if (
+      (body === OLD && KEPT_STANDALONE_PATHS.has(path)) ||
+      KEPT_SHAPES.some((shape) => shape.test(body))
+    ) {
       kept.push(start);
     } else {
       ranges.push([start, end]);
@@ -397,7 +411,8 @@ function rustExcludedItemRanges(text, from, to, names) {
   if (!names || names.size === 0) return [];
   /** @type {Range[]} */
   const out = [];
-  const item = /(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  const item =
+    /(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
   item.lastIndex = from;
   for (let m = item.exec(text); m && m.index < to; m = item.exec(text)) {
     if (!names.has(m[1])) continue;
@@ -422,7 +437,10 @@ function regexCanStart(text, from, i) {
   const c = text[j];
   if ("(,=:[!&|?{};+-*%<>~^".includes(c)) return true;
   const word = /([A-Za-z_$]+)$/.exec(text.slice(Math.max(from, j - 10), j + 1));
-  return word !== null && ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new"].includes(word[1]);
+  return (
+    word !== null &&
+    ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new"].includes(word[1])
+  );
 }
 
 /**
@@ -450,7 +468,12 @@ function lexCode(text, from, to, lang, push, untilBrace) {
     } else if (c === "/" && n === "*") {
       const end = text.indexOf("*/", i + 2);
       i = end < 0 || end > to ? to : end + 2;
-    } else if (lang === "rust" && c === "r" && (n === '"' || n === "#") && !/[A-Za-z0-9_]/.test(text[i - 1] ?? "")) {
+    } else if (
+      lang === "rust" &&
+      c === "r" &&
+      (n === '"' || n === "#") &&
+      !/[A-Za-z0-9_]/.test(text[i - 1] ?? "")
+    ) {
       const m = /^r(#*)"/.exec(text.slice(i, i + 40));
       if (!m) {
         i++;
@@ -652,7 +675,10 @@ export const EXPECTATIONS = {
   "src-tauri/tauri.conf.json": ['"title": "GitPulse",'],
   "src-tauri/tauri.windows.conf.json": ['"title": "GitPulse",'],
   "src-tauri/tauri.macos.conf.json": ['"title": "GitPulse",'],
-  "scripts/architecture-docs-contract.test.ts": ["must say GitPulse uses Manvi", "/GitPulse[\\s*]*uses[\\s*]*Manvi/i"],
+  "scripts/architecture-docs-contract.test.ts": [
+    "must say GitPulse uses Manvi",
+    "/GitPulse[\\s*]*uses[\\s*]*Manvi/i",
+  ],
   "src/lib/agents/plane.attribution.test.ts": ['toBe("GitPulse task")'],
   "src/lib/coverage/adversarial.stress.test.ts": ['toContain("GitPulse clipped this draft")'],
   "src/lib/coverage/report.test.ts": [
@@ -676,7 +702,9 @@ export const EXPECTATIONS = {
   "src/lib/components/TrustExtensionBanner.test.ts": ["/before GitPulse covered worktrees/"],
   "src/lib/components/WorkspaceEditor.test.ts": ['"Open in GitPulse"'],
   "src/lib/components/WorktreesPanel.test.ts": ["'GitPulse task worktree'", "(GitPulse only)"],
-  "src/lib/components/adv_w3c_SessionAlertSettings.render.test.ts": ["no reply from GitPulse in time"],
+  "src/lib/components/adv_w3c_SessionAlertSettings.render.test.ts": [
+    "no reply from GitPulse in time",
+  ],
   "src/lib/provenance/badge.test.ts": ["GitPulse does not ingest"],
   "src/lib/repos/repositoryTrust.test.ts": ["/before GitPulse covered worktrees/"],
   "src/lib/repos/watchState.test.ts": ['"outside GitPulse"'],
@@ -686,21 +714,30 @@ export const EXPECTATIONS = {
   "src/lib/components/health/HostLoadSection.test.ts": ["available to GitPulse"],
   "src/lib/stores/__tests__/harnessStore.test.ts": ["inside GitPulse. Details"],
   "src-tauri/src/workbench/profile_owner_tests.rs": ['contains("restart GitPulse")'],
-  "src-tauri/src/ai/tests/manvi_route_tests.rs": ["Update Manvi to run GitPulse's AI features through it."],
+  "src-tauri/src/ai/tests/manvi_route_tests.rs": [
+    "Update Manvi to run GitPulse's AI features through it.",
+  ],
   "src-tauri/src/workbench/reconcile_tests.rs": ['r.contains("Another running GitPulse")'],
   "src-tauri/src/hooks/lease_wrapper_tests.rs": ['contains("not at this GitPulse")'],
   "src-tauri/src/workbench/send_to_agent/tests.rs": ['.contains("No GitPulse hook is waiting")'],
   "src-tauri/tests/repository_trust.rs": ["approved before GitPulse covered worktrees"],
   "src-tauri/src/workbench/verification_driver_tests.rs": ['contains("GitPulse closed")'],
   "src-tauri/src/storage/repo_tuning/advice_tests.rs": ['contains("GitPulse\'s own")'],
-  "src-tauri/src/engine/git_writer_commit_graph_adv_tests.rs": ['message.contains("GitPulse never removes")'],
+  "src-tauri/src/engine/git_writer_commit_graph_adv_tests.rs": [
+    'message.contains("GitPulse never removes")',
+  ],
   "src-tauri/src/tool_install/mod.rs": ["too old for this GitPulse"],
   "src-tauri/src/devmap/cli.rs": ['bounded.contains("GitPulse shortened this warning")'],
   "src-tauri/src/secrets/mod.rs": ["kingfisher was deferred: GitPulse was under load"],
   "src-tauri/src/workbench/notifications.rs": ['assert_eq!(ACTIVITY_HEADING, "GitPulse activity")'],
-  "src-tauri/src/commands/export.rs": ["GitPulse isn't allowed to write theme.json in that folder."],
+  "src-tauri/src/commands/export.rs": [
+    "GitPulse isn't allowed to write theme.json in that folder.",
+  ],
   "src-tauri/src/sysload/procscan.rs": ['refused.contains("not one GitPulse will terminate")'],
-  "src-tauri/src/desktop/tray.rs": ['label: "Open GitPulse".into()', 'label: "Quit GitPulse".into()'],
+  "src-tauri/src/desktop/tray.rs": [
+    'label: "Open GitPulse".into()',
+    'label: "Quit GitPulse".into()',
+  ],
 };
 
 /**
@@ -727,7 +764,11 @@ export function applyExpectations(path, text) {
 }
 
 export function trackedFiles(root = process.cwd()) {
-  return execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
+  return execFileSync("git", ["ls-files", "-z"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 1 << 28,
+  })
     .split("\0")
     .filter(Boolean);
 }
@@ -782,7 +823,9 @@ function main() {
   const total = changes.reduce((n, c) => n + c.count, 0);
   if (stale.length > 0) {
     for (const s of stale) console.error(`stale expectation in ${s.path}: ${s.phrase}`);
-    console.error(`${stale.length} expectation(s) match neither the old nor the new wording; fix EXPECTATIONS first`);
+    console.error(
+      `${stale.length} expectation(s) match neither the old nor the new wording; fix EXPECTATIONS first`,
+    );
     process.exitCode = 1;
     return;
   }
@@ -792,11 +835,14 @@ function main() {
     // lines; rustfmt (the same check `cargo fmt -- --check` runs in ci:local)
     // settles the layout so the rename leaves the format check green.
     const rust = changes.map((c) => c.path).filter((p) => p.endsWith(".rs"));
-    if (rust.length > 0) execFileSync("rustfmt", ["--edition", "2021", ...rust], { stdio: "inherit" });
+    if (rust.length > 0)
+      execFileSync("rustfmt", ["--edition", "2021", ...rust], { stdio: "inherit" });
     console.log(`renamed ${total} occurrence(s) of ${OLD} in ${changes.length} file(s)`);
   } else {
     for (const c of changes) console.log(`${String(c.count).padStart(4)}  ${c.path}`);
-    console.log(`${total} occurrence(s) of ${OLD} in ${changes.length} file(s) would become ${NEW}`);
+    console.log(
+      `${total} occurrence(s) of ${OLD} in ${changes.length} file(s) would become ${NEW}`,
+    );
   }
   if (args.has("--kept")) for (const k of kept) console.log(`kept "${OLD}"  ${k.path}:${k.line}`);
   console.log(`${kept.length} exact "${OLD}" value(s) kept by rule`);

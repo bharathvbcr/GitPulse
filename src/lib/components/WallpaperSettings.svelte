@@ -2,7 +2,11 @@
   import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
-  import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
+  import {
+    BUILTIN_BACKDROPS,
+    builtinBackdropUrl,
+    type BackdropId,
+  } from "../ui/appearance/backdrops";
   import {
     MAX_WALLPAPER_VIDEO_BYTES,
     WALLPAPER_ACCEPT,
@@ -10,7 +14,12 @@
     customWallpaper,
     saveWallpaper,
   } from "../ui/appearance/wallpaperStore";
-  import { BUSY_LOAD, QUIET_LOAD, motionReasonText, wallpaperMotionState } from "../ui/appearance/wallpaperMotion";
+  import {
+    BUSY_LOAD,
+    QUIET_LOAD,
+    motionReasonText,
+    wallpaperMotionState,
+  } from "../ui/appearance/wallpaperMotion";
   import SettingToggle from "./SettingToggle.svelte";
   import Slider from "./Slider.svelte";
 
@@ -38,7 +47,9 @@
   const custom = $derived($customWallpaper);
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);
-  const motionLine = $derived(prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null);
+  const motionLine = $derived(
+    prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null,
+  );
   const isVideo = $derived(custom.status === "ready" && custom.videoUrl !== null);
 
   function choose(id: BackdropId) {

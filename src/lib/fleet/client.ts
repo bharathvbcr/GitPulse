@@ -201,7 +201,9 @@ export async function scanRepoFamily(
     case "storage":
       return metricsFromStorage(await invokeFn<StorageReport>("cmd_storage_scan", { repoPath }));
     case "health":
-      return metricsFromHealth(await invokeFn<DepsHealthReport>("cmd_scan_deps_health", { repoPath }));
+      return metricsFromHealth(
+        await invokeFn<DepsHealthReport>("cmd_scan_deps_health", { repoPath }),
+      );
     case "coverage":
       return metricsFromCoverage(await invokeFn<CoverageReport>("cmd_scan_coverage", { repoPath }));
   }

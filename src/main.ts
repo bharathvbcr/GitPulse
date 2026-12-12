@@ -81,14 +81,22 @@ let destination: string | null = null;
 let surface = get(interfaceStore).globalSurface;
 let repo = get(repoStore);
 const followDestination = () => {
-  const key = surface === "repository" ? `repository\n${repo.currentPath ?? ""}\n${repo.activeTab}` : surface;
+  const key =
+    surface === "repository" ? `repository\n${repo.currentPath ?? ""}\n${repo.activeTab}` : surface;
   if (key === destination) return;
   const first = destination === null;
   destination = key;
-  if (!first) navigation.navigate(key, surface === "repository" ? `repository/${repo.activeTab}` : surface);
+  if (!first)
+    navigation.navigate(key, surface === "repository" ? `repository/${repo.activeTab}` : surface);
 };
-const stopNavigationSurface = interfaceStore.subscribe((state) => { surface = state.globalSurface; followDestination(); });
-const stopNavigationRepo = repoStore.subscribe((state) => { repo = state; followDestination(); });
+const stopNavigationSurface = interfaceStore.subscribe((state) => {
+  surface = state.globalSurface;
+  followDestination();
+});
+const stopNavigationRepo = repoStore.subscribe((state) => {
+  repo = state;
+  followDestination();
+});
 import.meta.hot?.dispose(() => {
   stopNavigationSurface();
   stopNavigationRepo();
@@ -114,7 +122,9 @@ if (isTauri()) {
     console.warn("[terminal] child spawn boot listener is not active:", error);
     return null;
   });
-  registerBootListenersPromise(Promise.all([stopBrowseRequests, stopKickoffRequests, stopChildSpawnListener]));
+  registerBootListenersPromise(
+    Promise.all([stopBrowseRequests, stopKickoffRequests, stopChildSpawnListener]),
+  );
   import.meta.hot?.dispose(() => {
     void stopBrowseRequests.then((stop) => stop?.());
     void stopKickoffRequests.then((stop) => stop?.());

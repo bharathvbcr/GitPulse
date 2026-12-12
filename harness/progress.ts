@@ -32,7 +32,10 @@ function flush(): Promise<void> {
   pending = null;
   if (!beat || !url) return Promise.resolve();
   try {
-    return fetch(url, { method: "POST", body: JSON.stringify(beat), keepalive: true }).then(() => undefined, () => undefined);
+    return fetch(url, { method: "POST", body: JSON.stringify(beat), keepalive: true }).then(
+      () => undefined,
+      () => undefined,
+    );
   } catch {
     // Progress is advisory; the verdict is what counts.
     return Promise.resolve();

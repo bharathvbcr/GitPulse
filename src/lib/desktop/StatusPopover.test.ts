@@ -14,11 +14,13 @@ const source = readFileSync(
 
 describe("compact status popover", () => {
   it("matches the reference's three-card first glance and keeps secondary controls behind Details", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("changes"), onaction: () => {} },
+    });
     expect(body.match(/class="metric\s/g)).toHaveLength(3);
     expect(body).toContain("fetched 4 min ago");
     expect(body).toContain('class="caption');
-    expect(body).not.toContain('>last fetch<');
+    expect(body).not.toContain(">last fetch<");
     expect(body).not.toContain('aria-label="2 stashes"');
     expect(body).not.toContain('aria-label="Go"');
     expect(body).not.toContain('aria-label="Tools"');
@@ -30,11 +32,15 @@ describe("compact status popover", () => {
     expect(snapshot.repositories[1]).toMatchObject({ changed: 3, conflicts: 1, busy: true });
   });
   it("surfaces never-fetched upstream state", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("never fetched"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("never fetched"), onaction: () => {} },
+    });
     expect(body).toContain("never fetched");
   });
   it("shows review metrics and the primary action without expanding the details", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("changes"), onaction: () => {} },
+    });
     expect(body).toContain('aria-label="12 changed"');
     expect(body).toContain('aria-label="4 staged"');
     expect(body).toContain('aria-label="0 conflicts"');
@@ -44,25 +50,33 @@ describe("compact status popover", () => {
     expect(body).not.toContain("listed stashes");
   });
   it("keeps missing values distinct from a clean working tree", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("unavailable"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("unavailable"), onaction: () => {} },
+    });
     expect(body).toContain('aria-label="Unknown changed"');
     expect(body).toContain("Status unavailable");
     expect(body).toContain("Try again");
     expect(body).not.toContain("All changes committed");
   });
   it("offers a short first-open state instead of empty metric cards", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("empty"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("empty"), onaction: () => {} },
+    });
     expect(body).toContain("Open repository");
     expect(body).toContain("Clone repository");
     expect(body).not.toContain('aria-label="Working tree counts"');
   });
   it("surfaces urgent work in the headline while keeping shortcuts in the disclosure", () => {
-    const busy = render(StatusPopover, { props: { snapshot: statusFixture("busy"), onaction: () => {} } }).body;
+    const busy = render(StatusPopover, {
+      props: { snapshot: statusFixture("busy"), onaction: () => {} },
+    }).body;
     expect(busy).toContain("Fetching…");
     expect(busy).not.toContain('aria-label="Workspace insights"');
     expect(busy).not.toContain("Push");
     expect(busy).not.toContain("Quick Commit");
-    const parked = render(StatusPopover, { props: { snapshot: statusFixture("operation"), onaction: () => {} } }).body;
+    const parked = render(StatusPopover, {
+      props: { snapshot: statusFixture("operation"), onaction: () => {} },
+    }).body;
     expect(parked).toContain("Merge in progress — on main");
     expect(parked).not.toContain('aria-label="Command palette"');
   });
@@ -118,7 +132,9 @@ describe("compact status popover", () => {
     // stand-in lives in harness/StatusPreview.svelte.
     const styles = source.slice(source.indexOf("<style>")).replace(/\/\*[\s\S]*?\*\//g, "");
     const tuned = [...styles.matchAll(/([^{}]+)\{([^}]*)\}/g)]
-      .filter(([, selector, body]) => body.includes("--glass-") && selector.includes("data-material"))
+      .filter(
+        ([, selector, body]) => body.includes("--glass-") && selector.includes("data-material"),
+      )
       .map(([, selector]) => selector.replace(/\s+/g, " ").trim());
     expect(tuned.length).toBeGreaterThanOrEqual(3);
     for (const selector of tuned) {
@@ -138,7 +154,14 @@ describe("status popover speaks the shared grammar", () => {
   });
 
   it("owns no scoped button, chip or icon-button class and no blur of its own", () => {
-    for (const name of ["chip", "primary", "secondary", "icon-button", "detail-action", "details-toggle"]) {
+    for (const name of [
+      "chip",
+      "primary",
+      "secondary",
+      "icon-button",
+      "detail-action",
+      "details-toggle",
+    ]) {
       expect(styles, `.${name}`).not.toMatch(new RegExp(`\\.${name}\\b`));
     }
     expect(styles).not.toMatch(/[;{]\s*(?:-webkit-)?backdrop-filter:\s*(?!none)\S/);
@@ -146,10 +169,15 @@ describe("status popover speaks the shared grammar", () => {
 
   it("gets its stylesheet from the window entry, not from inside the component", () => {
     expect(markup).not.toMatch(/import\s+["'][^"']*\.css["']/);
-    const entry = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../status.ts"), "utf8");
+    const entry = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../../status.ts"),
+      "utf8",
+    );
     // status.css is unlayered and has to come last so its transparent body wins.
     expect(entry.indexOf('import "./app.css"')).toBeGreaterThan(-1);
-    expect(entry.indexOf('import "./status.css"')).toBeGreaterThan(entry.indexOf('import "./app.css"'));
+    expect(entry.indexOf('import "./status.css"')).toBeGreaterThan(
+      entry.indexOf('import "./app.css"'),
+    );
   });
 
   it("keeps the actions on gp-btn, gp-chip and gp-icon-btn with the test ids the harness uses", () => {
@@ -160,7 +188,9 @@ describe("status popover speaks the shared grammar", () => {
     expect(markup).toContain('data-testid="status-details-toggle"');
     expect(markup).toContain('class="gp-chip"');
     expect(markup.match(/class="gp-icon-btn"/g)).toHaveLength(3);
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("empty"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("empty"), onaction: () => {} },
+    });
     expect(body).toContain('data-variant="primary"');
     expect(body).toContain('data-variant="ghost"');
   });
@@ -186,14 +216,19 @@ describe("reduced transparency in the status popover", () => {
   }
 
   it("keeps the media query beside the attribute", () => {
-    expect(styles).toContain("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)");
+    expect(styles).toContain(
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)",
+    );
   });
 
   it("restyles under html[data-transparency=reduced] with the media block's declarations", () => {
-    const attribute = [...styles.matchAll(/:global\(html\[data-transparency="reduced"\]\)\s*([^{}]+)\{([^}]*)\}/g)]
-      .map(([, selector, body]) => [normalize(selector), normalize(body)]);
-    const media = [...mediaBody().matchAll(/([^{}]+)\{([^}]*)\}/g)]
-      .map(([, selector, body]) => [normalize(selector), normalize(body)]);
+    const attribute = [
+      ...styles.matchAll(/:global\(html\[data-transparency="reduced"\]\)\s*([^{}]+)\{([^}]*)\}/g),
+    ].map(([, selector, body]) => [normalize(selector), normalize(body)]);
+    const media = [...mediaBody().matchAll(/([^{}]+)\{([^}]*)\}/g)].map(([, selector, body]) => [
+      normalize(selector),
+      normalize(body),
+    ]);
     expect(media).toHaveLength(3);
     // The shell and the panel. The media block's third rule (inner cards) is
     // already satisfied by the glass rule through --surface and --line, and
@@ -214,14 +249,18 @@ describe("status popover logo and agent requests overhaul", () => {
     expect(source).toContain('import Logo from "../components/Logo.svelte"');
     expect(source).toContain("<Logo ");
     expect(source).not.toContain("Activity");
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("changes"), onaction: () => {} },
+    });
     expect(body).toContain('aria-label="Waylode"');
     const empty = render(StatusPopover, { props: { snapshot: null, onaction: () => {} } }).body;
     expect(empty).toContain('aria-label="Waylode"');
   });
 
   it("renders waiting agent requests above the fold with blocking vs error distinction and overflow link", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("agents waiting"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("agents waiting"), onaction: () => {} },
+    });
     const reqIdx = body.indexOf('data-testid="status-agent-requests"');
     const metricsIdx = body.indexOf('aria-label="Working tree counts"');
     expect(reqIdx).toBeGreaterThan(-1);
@@ -241,7 +280,9 @@ describe("status popover logo and agent requests overhaul", () => {
   });
 
   it("renders the quiet agent strip when running or informational notices exist with zero waiting", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("agents quiet"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("agents quiet"), onaction: () => {} },
+    });
     expect(body).not.toContain('data-testid="status-agent-requests"');
     expect(body).toContain('data-testid="status-agent-quiet"');
     expect(body).toContain("1 notice");
@@ -250,7 +291,9 @@ describe("status popover logo and agent requests overhaul", () => {
   });
 
   it("surfaces waiting agent requests even when no repository is open", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("agents empty"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("agents empty"), onaction: () => {} },
+    });
     expect(body).toContain('data-testid="status-agent-requests"');
     expect(body).toContain("Claude Code");
     expect(body).toContain("Open repository");

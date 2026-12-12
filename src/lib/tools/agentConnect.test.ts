@@ -183,8 +183,12 @@ describe("plan wording", () => {
   });
 
   it("does not call a blocked plan connected", () => {
-    expect(connectSummary(plan({ actions: [action({ state: "blocked" })] }))).toContain("left alone");
-    expect(connectSummary(plan({ actions: [action({ state: "done" })] }))).toBe("Connected. Nothing to change.");
+    expect(connectSummary(plan({ actions: [action({ state: "blocked" })] }))).toContain(
+      "left alone",
+    );
+    expect(connectSummary(plan({ actions: [action({ state: "done" })] }))).toBe(
+      "Connected. Nothing to change.",
+    );
     expect(connectSummary(plan({ available: false, reason: "no binary" }))).toBe("no binary");
   });
 
@@ -193,7 +197,11 @@ describe("plan wording", () => {
       plan({
         actions: [
           action({}),
-          action({ id: "register:claude", title: "Register with Claude Code", target: "claude mcp add x" }),
+          action({
+            id: "register:claude",
+            title: "Register with Claude Code",
+            target: "claude mcp add x",
+          }),
           action({ id: "link:waylode-hook", title: "Link hook", target: "/h", state: "blocked" }),
         ],
       }),

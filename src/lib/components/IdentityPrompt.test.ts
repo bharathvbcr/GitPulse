@@ -23,10 +23,15 @@ describe("IdentityPrompt initial focus", () => {
   });
 
   it("focuses it after the prefill settles, without pulling focus out of the form", () => {
-    const mount = source.slice(source.indexOf("onMount(() => {"), source.indexOf("async function save()"));
+    const mount = source.slice(
+      source.indexOf("onMount(() => {"),
+      source.indexOf("async function save()"),
+    );
     // The focus happens after gitIdentity() has been applied or has failed,
     // otherwise it would pick a field the prefill is about to fill.
-    expect(mount.indexOf("repoStore.gitIdentity()")).toBeLessThan(mount.indexOf(".catch(() => {})"));
+    expect(mount.indexOf("repoStore.gitIdentity()")).toBeLessThan(
+      mount.indexOf(".catch(() => {})"),
+    );
     expect(mount.indexOf(".catch(() => {})")).toBeLessThan(mount.indexOf(".focus("));
     expect(mount).toContain("await tick();");
     expect(mount).toContain("const shownWith = document.activeElement;");

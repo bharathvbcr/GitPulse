@@ -14,7 +14,10 @@ describe("the deadbranch IPC wrappers", () => {
   it("scans with the config, or null when none was given", async () => {
     invokeMock.mockResolvedValue({ stale: [] });
     await deadbranchScan("/r");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_deadbranch_scan", { repoPath: "/r", config: null });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_deadbranch_scan", {
+      repoPath: "/r",
+      config: null,
+    });
     const config = { staleDays: 30 } as never;
     await deadbranchScan("/r", config);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_deadbranch_scan", { repoPath: "/r", config });

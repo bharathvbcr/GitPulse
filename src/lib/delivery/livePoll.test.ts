@@ -46,7 +46,11 @@ function makeHost() {
     },
     /** Fire every live interval once, as the browser would. */
     fire() {
-      { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); }
+      {
+        const due = [...timers.values()];
+        timers.clear();
+        for (const handler of due) handler();
+      }
     },
     get liveTimers() {
       return timers.size;
@@ -61,12 +65,7 @@ function makeHost() {
   };
 }
 
-function setup(
-  options: {
-    poll?: () => Promise<boolean>;
-    limits?: PollLimits;
-  } = {},
-) {
+function setup(options: { poll?: () => Promise<boolean>; limits?: PollLimits } = {}) {
   const h = makeHost();
   const states: LiveState[] = [];
   let polls = 0;

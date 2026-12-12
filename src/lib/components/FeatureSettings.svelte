@@ -55,7 +55,11 @@
   const entries = $derived(FEATURE_CATALOG.filter((entry) => entry.kind === KIND[group]));
   const pinned = $derived(
     PINNED_FEATURES.filter((entry) =>
-      group === "views" ? entry.id.startsWith("view:") : group === "sections" ? entry.id.startsWith("section:") : false,
+      group === "views"
+        ? entry.id.startsWith("view:")
+        : group === "sections"
+          ? entry.id.startsWith("section:")
+          : false,
     ),
   );
   const features = $derived($featureStore);

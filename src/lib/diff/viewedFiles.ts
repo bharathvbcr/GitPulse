@@ -117,9 +117,7 @@ export function stepUnviewedFile(
         })
       : null;
 
-  const currentIdx = currentKey
-    ? entries.findIndex((entry) => entryKey(entry) === currentKey)
-    : -1;
+  const currentIdx = currentKey ? entries.findIndex((entry) => entryKey(entry) === currentKey) : -1;
 
   if (currentIdx < 0) {
     if (delta === 1) return entries.find(isUnviewed) ?? null;

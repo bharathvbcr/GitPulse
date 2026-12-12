@@ -48,14 +48,18 @@ describe("terminalHolding", () => {
 describe("canContinueInTerminal", () => {
   it("offers the move only for a local thread with a saved conversation that is not already moved", () => {
     expect(canContinueInTerminal(record())).toEqual({ ok: true });
-    expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(false);
+    expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(
+      false,
+    );
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);
   });
 });
 
 describe("terminalConversation", () => {
-  const hosted = (startDir: string | null, mode: "ask" | "edit" | "bypass" | null = "edit") => () => ({ sessionId: UUID.toUpperCase(), repoPath: "/r", startDir, mode });
+  const hosted =
+    (startDir: string | null, mode: "ask" | "edit" | "bypass" | null = "edit") =>
+    () => ({ sessionId: UUID.toUpperCase(), repoPath: "/r", startDir, mode });
 
   it("reads the conversation, where it ran, and its mode before anything ends", async () => {
     const { terminalConversation } = await import("./handoff");
@@ -66,13 +70,17 @@ describe("terminalConversation", () => {
       mode: "edit",
       title: "Fix CI",
     });
-    expect(terminalConversation("a", [tab("a")], hosted("pkg/web"))).toMatchObject({ cwd: "/r/pkg/web" });
+    expect(terminalConversation("a", [tab("a")], hosted("pkg/web"))).toMatchObject({
+      cwd: "/r/pkg/web",
+    });
   });
 
   it("refuses shells, unknown tabs and unidentified conversations", async () => {
     const { terminalConversation } = await import("./handoff");
     expect(terminalConversation("x", [tab("a")], hosted(null))).toHaveProperty("reason");
-    expect(terminalConversation("a", [tab("a", { launcher: "shell" })], hosted(null))).toHaveProperty("reason");
+    expect(
+      terminalConversation("a", [tab("a", { launcher: "shell" })], hosted(null)),
+    ).toHaveProperty("reason");
     expect(terminalConversation("a", [tab("a")], () => undefined)).toHaveProperty("reason");
   });
 

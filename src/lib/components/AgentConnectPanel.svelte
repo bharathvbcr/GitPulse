@@ -89,7 +89,9 @@
   async function copyCommands(id: string, commands: string[]) {
     commandsNote = {
       id,
-      text: (await copyText(commands.join("\n"))) ? "Copied. Run it in a terminal, then Rescan." : "Couldn't copy. Try again.",
+      text: (await copyText(commands.join("\n")))
+        ? "Copied. Run it in a terminal, then Rescan."
+        : "Couldn't copy. Try again.",
     };
   }
 

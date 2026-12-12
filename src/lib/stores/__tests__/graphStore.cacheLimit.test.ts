@@ -13,7 +13,8 @@ function fakeInvoke(calls: string[] = []): InvokeFn {
       calls.push(path);
       return { rows: [row(`${path}#1`), row(`${path}#2`)], head_id: `${path}#1` } as never;
     }
-    if (cmd === "cmd_get_commit_details") return { id: args?.commitId, summary: "d", changed_files: [] } as never;
+    if (cmd === "cmd_get_commit_details")
+      return { id: args?.commitId, summary: "d", changed_files: [] } as never;
     throw new Error(cmd);
   };
 }

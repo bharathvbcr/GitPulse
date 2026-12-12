@@ -8,7 +8,8 @@ import MaviApproval from "../components/mavi/MaviApproval.svelte";
 const opened: string[] = [];
 vi.mock("./store.svelte", () => ({
   maviStore: {
-    recordFor: (sessionId: string) => (sessionId === "mavi-1795890000000-3" ? { key: "thread-a" } : undefined),
+    recordFor: (sessionId: string) =>
+      sessionId === "mavi-1795890000000-3" ? { key: "thread-a" } : undefined,
     open: async (key: string) => {
       opened.push(key);
     },
@@ -29,9 +30,12 @@ describe("a Mavi banner click", () => {
 describe("moveMaviAttendance", () => {
   it("puts only the shown thread on screen, and forgets it (never off screen) when it leaves", async () => {
     const pushed: [string[], string[]][] = [];
-    const attendance = createAttendance(async (visible, background) => {
-      pushed.push([visible, background]);
-    }, (run) => run());
+    const attendance = createAttendance(
+      async (visible, background) => {
+        pushed.push([visible, background]);
+      },
+      (run) => run(),
+    );
     attendance.report("term-1-a", true);
     let attended = moveMaviAttendance(attendance, [], ["mavi-1-0"]);
     expect(attendance.visible()).toEqual(["term-1-a", "mavi-1-0"]);
@@ -48,16 +52,21 @@ describe("moveMaviAttendance", () => {
   it("does nothing when the shown thread has not changed", () => {
     const report = vi.fn();
     const forget = vi.fn();
-    expect(moveMaviAttendance({ report, forget }, ["mavi-1-0"], ["mavi-1-0"])).toEqual(["mavi-1-0"]);
+    expect(moveMaviAttendance({ report, forget }, ["mavi-1-0"], ["mavi-1-0"])).toEqual([
+      "mavi-1-0",
+    ]);
     expect(report).not.toHaveBeenCalled();
     expect(forget).not.toHaveBeenCalled();
   });
 
   it("keeps every thread a pane shows on screen, and moves only the ones that changed", async () => {
     const pushed: [string[], string[]][] = [];
-    const attendance = createAttendance(async (visible, background) => {
-      pushed.push([visible, background]);
-    }, (run) => run());
+    const attendance = createAttendance(
+      async (visible, background) => {
+        pushed.push([visible, background]);
+      },
+      (run) => run(),
+    );
     let attended = moveMaviAttendance(attendance, [], ["mavi-1-0", "mavi-2-1"]);
     expect(attendance.visible()).toEqual(["mavi-1-0", "mavi-2-1"]);
 
@@ -81,7 +90,9 @@ describe("moveMaviAttendance", () => {
   it("reports a thread once even if the same session is listed twice", () => {
     const report = vi.fn();
     const forget = vi.fn();
-    expect(moveMaviAttendance({ report, forget }, [], ["mavi-1-0", "mavi-1-0"])).toEqual(["mavi-1-0"]);
+    expect(moveMaviAttendance({ report, forget }, [], ["mavi-1-0", "mavi-1-0"])).toEqual([
+      "mavi-1-0",
+    ]);
     expect(report.mock.calls).toEqual([["mavi-1-0", true]]);
   });
 });
@@ -109,16 +120,21 @@ describe("the approval card in a Bypass thread", () => {
   const rm = request("Bash", { command: 'rm -f "$W/$f"' });
 
   it("says why Bypass did not cover the request", () => {
-    const { body } = render(MaviApproval, { props: { tool: rm, root: "/repo", onAnswer, bypass: true } });
+    const { body } = render(MaviApproval, {
+      props: { tool: rm, root: "/repo", onAnswer, bypass: true },
+    });
     expect(body).toContain("data-bypass-note");
     expect(body).toContain("some of its own safety checks stay on in Bypass");
   });
 
   it("says nothing of Bypass outside it, or on a question", () => {
-    expect(render(MaviApproval, { props: { tool: rm, root: "/repo", onAnswer } }).body).not.toContain("data-bypass-note");
+    expect(
+      render(MaviApproval, { props: { tool: rm, root: "/repo", onAnswer } }).body,
+    ).not.toContain("data-bypass-note");
     const question = request("AskUserQuestion", { questions: [] });
-    expect(render(MaviApproval, { props: { tool: question, root: "/repo", onAnswer, bypass: true } }).body).not.toContain(
-      "data-bypass-note",
-    );
+    expect(
+      render(MaviApproval, { props: { tool: question, root: "/repo", onAnswer, bypass: true } })
+        .body,
+    ).not.toContain("data-bypass-note");
   });
 });

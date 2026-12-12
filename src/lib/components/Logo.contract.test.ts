@@ -27,17 +27,26 @@ function capture(text: string, pattern: RegExp, what: string): string {
   return hit[1];
 }
 
-const trunk = (text: string) => capture(text, /<path\s[^>]*?\bd="([^"]+)"[^>]*stroke-linejoin="round"/, "stroked trunk path");
+const trunk = (text: string) =>
+  capture(text, /<path\s[^>]*?\bd="([^"]+)"[^>]*stroke-linejoin="round"/, "stroked trunk path");
 const node = (text: string) => {
   const hit = /<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/.exec(text);
   if (!hit) throw new Error("no node circle");
   return hit.slice(1, 4).join(" ");
 };
 const stops = (text: string) => {
-  const gradient = capture(text, /<linearGradient id="[^"]*stroke"[^>]*>([\s\S]*?)<\/linearGradient>/, "stroke gradient");
+  const gradient = capture(
+    text,
+    /<linearGradient id="[^"]*stroke"[^>]*>([\s\S]*?)<\/linearGradient>/,
+    "stroke gradient",
+  );
   return [...gradient.matchAll(/stop-color="(#[0-9a-f]{6})"/g)].map((m) => m[1]);
 };
-const badgeInset = capture(component, /variant === "badge" \? "([^"]+)"/, "badge inset in Logo.svelte");
+const badgeInset = capture(
+  component,
+  /variant === "badge" \? "([^"]+)"/,
+  "badge inset in Logo.svelte",
+);
 
 describe("the Waylode mark's copies", () => {
   it("has a drawing to compare against", () => {
@@ -269,13 +278,19 @@ describe("bundled PNG logo assets and notification surfaces", () => {
     expect(wayArc).toContain("M23.8 9.0A10.5 10.5 0 1 0 26.5 16.0H21.0L16.2 11.6L11.4 18.8");
     expect(wayArc).toMatch(/<circle cx="23\.8" cy="9(?:\.0)?" r="2\.8"/);
 
-    const foldedRibbon = render(Logo, { props: { logoStyle: "folded-ribbon", variant: "badge" } }).body;
+    const foldedRibbon = render(Logo, {
+      props: { logoStyle: "folded-ribbon", variant: "badge" },
+    }).body;
     expect(foldedRibbon).toContain(
       "M58 97L100 223L136 223L160 151L184 223L220 223L262 97L226 97L202 169L178 97L142 97L118 169L94 97Z",
     );
-    expect(foldedRibbon).toContain("M100 223L136 223L178 97L142 97ZM184 223L220 223L262 97L226 97Z");
+    expect(foldedRibbon).toContain(
+      "M100 223L136 223L178 97L142 97ZM184 223L220 223L262 97L226 97Z",
+    );
 
-    const lodeCompass = render(Logo, { props: { logoStyle: "lode-compass", variant: "badge" } }).body;
+    const lodeCompass = render(Logo, {
+      props: { logoStyle: "lode-compass", variant: "badge" },
+    }).body;
     expect(lodeCompass).toContain("M150 56L54 152L90 188L150 128Z");
     expect(lodeCompass).toContain("M170 264L266 168L230 132L170 192Z");
     expect(lodeCompass).toContain("M160 136L184 160L160 184L136 160Z");

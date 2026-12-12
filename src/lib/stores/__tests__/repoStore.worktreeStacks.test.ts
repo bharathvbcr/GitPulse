@@ -30,7 +30,12 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo":
-        return { path, name: path.split("/").pop(), is_bare: false, common_dir: commonDirFor(path) } as never;
+        return {
+          path,
+          name: path.split("/").pop(),
+          is_bare: false,
+          common_dir: commonDirFor(path),
+        } as never;
       case "cmd_list_branches":
       case "cmd_get_status":
         return [] as never;
@@ -70,7 +75,8 @@ function makeStore(invoke: InvokeFn = makeInvoke()) {
 }
 
 const ids = (store: ReturnType<typeof makeStore>) => get(store).openTabs.map((tab) => tab.path);
-const active = (store: ReturnType<typeof makeStore>) => get(store).openTabs.find((tab) => tab.isActive)?.path;
+const active = (store: ReturnType<typeof makeStore>) =>
+  get(store).openTabs.find((tab) => tab.isActive)?.path;
 
 beforeEach(() => {
   resetStackState();
@@ -142,7 +148,12 @@ describe("a family learned after the first open", () => {
       storage,
       caseInsensitive: true,
       graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-      filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
     });
     await seed.openRepo(MAIN);
     await seed.openRepo(wt("a"));
@@ -151,7 +162,12 @@ describe("a family learned after the first open", () => {
       storage,
       caseInsensitive: true,
       graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-      filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
     });
     await store.restoreWorkspace();
     return store;
@@ -168,12 +184,21 @@ describe("a family learned after the first open", () => {
     const store = await restoredWith(
       makeInvoke({
         cmd_resolve_repo: async (cmd, args) => {
-          if (!trusted) throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: not trusted");
+          if (!trusted)
+            throw new IpcError(
+              "repository_trust_required",
+              "REPOSITORY_TRUST_REQUIRED: not trusted",
+            );
           return base(cmd, args);
         },
         cmd_repository_trust: async (_cmd, args) => {
           trusted = true;
-          return { path: String(args?.repoPath), scope: "repository", worktrees: 2, identity: "x" } as never;
+          return {
+            path: String(args?.repoPath),
+            scope: "repository",
+            worktrees: 2,
+            identity: "x",
+          } as never;
         },
       }),
     );
@@ -217,7 +242,12 @@ describe("a family learned after the first open", () => {
       storage,
       caseInsensitive: true,
       graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-      filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
     });
     const seed = createRepoStore(deps(makeInvoke()));
     // The worktree is saved BEFORE its repository, and the active tab is last.
@@ -239,7 +269,10 @@ describe("a family learned after the first open", () => {
             reads.push(String(args?.repoPath));
             if (!atFirstRead) {
               const tabs = get(store).openTabs;
-              atFirstRead = { paths: tabs.map((t) => t.path), families: tabs.map((t) => t.family ?? null) };
+              atFirstRead = {
+                paths: tabs.map((t) => t.path),
+                families: tabs.map((t) => t.family ?? null),
+              };
             }
             return base(cmd, args);
           },
@@ -295,7 +328,12 @@ describe("where a new checkout lands", () => {
       storage,
       caseInsensitive: true,
       graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-      filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
     });
     await first.openRepo(MAIN);
     await first.openRepo(OTHER);
@@ -308,7 +346,12 @@ describe("where a new checkout lands", () => {
       storage,
       caseInsensitive: true,
       graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-      filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
     });
     await second.restoreWorkspace();
     expect(get(second).openTabs.map((t) => t.path)).toEqual([MAIN, OTHER, wt("a")]);
@@ -323,12 +366,15 @@ describe("where a new checkout lands", () => {
     store.setTabGroup(get(store).openTabs[0].id, "core");
     await store.openRepo(OTHER);
     await store.openRepo(wt("a"));
-    const groupOf = (path: string) => get(store).openTabs.find((t) => t.path === path)?.group ?? null;
+    const groupOf = (path: string) =>
+      get(store).openTabs.find((t) => t.path === path)?.group ?? null;
     expect(groupOf(wt("a"))).toBe("core");
     expect(ids(store)).toEqual([MAIN, wt("a"), OTHER]);
     const familyKey = get(store).openTabs[0].family!;
     const layout = computeTabLayout(get(store).openTabs, [], undefined, [], { enabled: true });
-    expect(layout.stacks.map((stack) => stack.id)).toEqual([`stack:${stackKeyFor("core", familyKey)}`]);
+    expect(layout.stacks.map((stack) => stack.id)).toEqual([
+      `stack:${stackKeyFor("core", familyKey)}`,
+    ]);
   });
 
   it("follows the checkout of its repository the reader used last when the family spans groups", async () => {
@@ -409,7 +455,7 @@ describe("placement under random interleavings", () => {
       for (let seed = 1; seed <= 300; seed += 1) {
         resetStackState();
         const rand = prng(seed);
-        const pick = <T,>(items: readonly T[]) => items[Math.floor(rand() * items.length)];
+        const pick = <T>(items: readonly T[]) => items[Math.floor(rand() * items.length)];
         const store = makeStore();
         const tabs = () => get(store).openTabs;
         for (let step = 0; step < 24; step += 1) {
@@ -419,7 +465,9 @@ describe("placement under random interleavings", () => {
             const path = pick(POOL);
             const activate = rand() < 0.6;
             const wasOpen = before.find((t) => t.path === path);
-            const members = before.filter((t) => familyRoot(t.path) === familyRoot(path) && t.path !== path);
+            const members = before.filter(
+              (t) => familyRoot(t.path) === familyRoot(path) && t.path !== path,
+            );
             await store.openRepo(path, { activate });
             const after = tabs();
             const where = after.findIndex((t) => t.path === path);
@@ -428,11 +476,17 @@ describe("placement under random interleavings", () => {
             expect(new Set(after.map((t) => t.id)).size, ctx).toBe(after.length);
             if (wasOpen) {
               // Reopening never moves or regroups what the reader arranged.
-              expect(after.map((t) => t.id), ctx).toEqual(before.map((t) => t.id));
+              expect(
+                after.map((t) => t.id),
+                ctx,
+              ).toEqual(before.map((t) => t.id));
               expect(after[where].group ?? null, ctx).toBe(wasOpen.group ?? null);
             } else if (members.length > 0) {
               const group = after[where].group ?? null;
-              expect(members.map((m) => m.group ?? null), ctx).toContain(group);
+              expect(
+                members.map((m) => m.group ?? null),
+                ctx,
+              ).toContain(group);
               const prev = after[where - 1];
               expect(prev && familyRoot(prev.path) === familyRoot(path), ctx).toBe(true);
               expect(prev?.group ?? null, ctx).toBe(group);
@@ -516,7 +570,17 @@ describe("shortcuts step through the strip as drawn", () => {
     for (const p of [MAIN, wt("a"), OTHER]) await store.openRepo(p);
     expect(get(store).openTabs).toHaveLength(3);
     expect(store.jumpStopCount()).toBe(2);
-    const menu = buildMenuState(get(store), get(interfaceStore), "system", {}, false, undefined, undefined, 0, store.jumpStopCount());
+    const menu = buildMenuState(
+      get(store),
+      get(interfaceStore),
+      "system",
+      {},
+      false,
+      undefined,
+      undefined,
+      0,
+      store.jumpStopCount(),
+    );
     expect(menuActionEnabled(menu, "repo-tab-1")).toBe(true);
     expect(menuActionEnabled(menu, "repo-tab-2")).toBe(true);
     // The third tab is inside the stack: ⌘3 would reach nothing, so it is off.
@@ -525,7 +589,17 @@ describe("shortcuts step through the strip as drawn", () => {
     // Unfolding the stack draws three stops, and ⌘3 then reaches one.
     setStackExpanded(stackKeyFor(null, get(store).openTabs[0].family!), true);
     expect(store.jumpStopCount()).toBe(3);
-    const unfolded = buildMenuState(get(store), get(interfaceStore), "system", {}, false, undefined, undefined, 0, store.jumpStopCount());
+    const unfolded = buildMenuState(
+      get(store),
+      get(interfaceStore),
+      "system",
+      {},
+      false,
+      undefined,
+      undefined,
+      0,
+      store.jumpStopCount(),
+    );
     expect(menuActionEnabled(unfolded, "repo-tab-3")).toBe(true);
     // Every enabled digit really moves the selection: enabled means it acts.
     for (let digit = 1; digit <= 9; digit += 1) {
@@ -583,7 +657,8 @@ describe("moves from the palette and keyboard", () => {
     const store = makeStore();
     for (const p of [MAIN, OTHER]) await store.openRepo(p);
     const before = ids(store);
-    for (const delta of [0, 0.5, Number.NaN]) expect(store.moveTabBy(get(store).openTabs[0].id, delta)).toBe(false);
+    for (const delta of [0, 0.5, Number.NaN])
+      expect(store.moveTabBy(get(store).openTabs[0].id, delta)).toBe(false);
     expect(store.moveTabBy("/missing", 1)).toBe(false);
     expect(store.canMoveTab("/missing", 1)).toBe(false);
     expect(ids(store)).toEqual(before);
@@ -597,7 +672,9 @@ describe("arrangeTabs and grouping", () => {
     await store.openRepo(OTHER);
     expect(store.arrangeTabs([OTHER, MAIN].map((p) => p.toLowerCase()))).toBe(true);
     expect(ids(store)).toEqual([OTHER, MAIN]);
-    expect(store.arrangeTabs(["/gone", MAIN.toLowerCase()], { ids: [MAIN.toLowerCase()], group: "x" })).toBe(false);
+    expect(
+      store.arrangeTabs(["/gone", MAIN.toLowerCase()], { ids: [MAIN.toLowerCase()], group: "x" }),
+    ).toBe(false);
     expect(get(store).openTabs.every((t) => !t.group)).toBe(true);
   });
 
@@ -629,7 +706,15 @@ describe("arrangeTabs and grouping", () => {
 describe("familyOf: a checkout's repository without opening it", () => {
   it("answers from an open tab without asking the backend, and resolves an unopened checkout without opening it", async () => {
     const resolves: string[] = [];
-    const store = makeStore(makeInvoke({ cmd_resolve_repo: async (_cmd, args) => { const path = String(args?.repoPath); resolves.push(path); return { path, name: "x", is_bare: false, common_dir: commonDirFor(path) } as never; } }));
+    const store = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async (_cmd, args) => {
+          const path = String(args?.repoPath);
+          resolves.push(path);
+          return { path, name: "x", is_bare: false, common_dir: commonDirFor(path) } as never;
+        },
+      }),
+    );
     await store.openRepo(MAIN);
     const open = get(store).openTabs[0].family;
     resolves.length = 0;
@@ -641,9 +726,20 @@ describe("familyOf: a checkout's repository without opening it", () => {
   });
 
   it("is null, never a guess, when the checkout cannot be resolved or reports no common directory", async () => {
-    const failing = makeStore(makeInvoke({ cmd_resolve_repo: async () => { throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED"); } }));
+    const failing = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async () => {
+          throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED");
+        },
+      }),
+    );
     expect(await failing.familyOf(wt("a"))).toBeNull();
-    const silent = makeStore(makeInvoke({ cmd_resolve_repo: async (_cmd, args) => ({ path: String(args?.repoPath), name: "x", is_bare: false }) as never }));
+    const silent = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async (_cmd, args) =>
+          ({ path: String(args?.repoPath), name: "x", is_bare: false }) as never,
+      }),
+    );
     expect(await silent.familyOf(wt("a"))).toBeNull();
     expect(await silent.familyOf("")).toBeNull();
   });

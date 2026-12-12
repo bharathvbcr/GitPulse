@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { claimedReference, createTerminalLaunchRequests, TERMINAL_SESSION_CANCELED } from "./launchRequests";
+import {
+  claimedReference,
+  createTerminalLaunchRequests,
+  TERMINAL_SESSION_CANCELED,
+} from "./launchRequests";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
 afterEach(() => vi.useRealTimers());
@@ -10,7 +14,10 @@ describe("requestReference: text for the recipient session, from outside the pan
     const sent = requests.requestReference("/repo", "@a.ts#L1-L2 ", "/repo-wt/x");
     expect(requests.take("/other")).toBeNull();
     const claimed = requests.take("/repo");
-    expect(claimed && claimedReference(claimed)).toEqual({ text: "@a.ts#L1-L2 ", checkout: "/repo-wt/x" });
+    expect(claimed && claimedReference(claimed)).toEqual({
+      text: "@a.ts#L1-L2 ",
+      checkout: "/repo-wt/x",
+    });
     claimed?.complete();
     await expect(sent).resolves.toBeUndefined();
   });
@@ -44,8 +51,12 @@ describe("requestReference: text for the recipient session, from outside the pan
 
   it("refuses empty text and text past the message bound before asking a panel", async () => {
     const requests = createTerminalLaunchRequests();
-    await expect(requests.requestReference("/repo", "  ", "/repo")).rejects.toThrow("nothing to send");
-    await expect(requests.requestReference("/repo", "x".repeat(AGENT_MESSAGE_MAX_BYTES + 1), "/repo")).rejects.toThrow("longer than");
+    await expect(requests.requestReference("/repo", "  ", "/repo")).rejects.toThrow(
+      "nothing to send",
+    );
+    await expect(
+      requests.requestReference("/repo", "x".repeat(AGENT_MESSAGE_MAX_BYTES + 1), "/repo"),
+    ).rejects.toThrow("longer than");
     expect(requests.busy).toBe(false);
   });
 

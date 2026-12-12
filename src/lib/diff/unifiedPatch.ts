@@ -302,7 +302,10 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
       renameTo = unquoteGitPath(rawLine.slice("rename to ".length));
       continue;
     }
-    if (rawLine === "GIT binary patch" || (rawLine.startsWith("Binary files ") && rawLine.endsWith(" differ"))) {
+    if (
+      rawLine === "GIT binary patch" ||
+      (rawLine.startsWith("Binary files ") && rawLine.endsWith(" differ"))
+    ) {
       ensureFile().binary = true;
       continue;
     }

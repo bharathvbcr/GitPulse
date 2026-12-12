@@ -58,7 +58,10 @@ export function trialMetrics(trial) {
     over33: frameMs.filter((ms) => ms > 33).length,
     frames: frameMs.length,
     maxStep: moved.length ? Math.max(...moved.map(({ step }) => step)) : 0,
-    medStep: quantile(moved.map(({ step }) => step), 0.5),
+    medStep: quantile(
+      moved.map(({ step }) => step),
+      0.5,
+    ),
     stalls: last >= first ? steps.slice(first, last + 1).filter((step) => step === 0).length : 0,
     span: last >= first ? last - first + 1 : 0,
     scrollEvents: trial.scrollEvents,
@@ -69,10 +72,12 @@ export function trialMetrics(trial) {
 }
 
 /** @param {any} row */
-export const armKey = (row) => `${row.renderer}/${row.input}/${row.stream ? "stream" : "idle"}/smooth=${row.smooth}/sens=${row.sens}${row.guard ? "/guard" : ""}`;
+export const armKey = (row) =>
+  `${row.renderer}/${row.input}/${row.stream ? "stream" : "idle"}/smooth=${row.smooth}/sens=${row.sens}${row.guard ? "/guard" : ""}`;
 
 /** A streaming trial that ended with the view at the bottom: the gesture was lost to the output. */
-export const yanked = (/** @type {any} */ trial) => Boolean(trial.stream) && trial.finalY >= trial.endBaseY;
+export const yanked = (/** @type {any} */ trial) =>
+  Boolean(trial.stream) && trial.finalY >= trial.endBaseY;
 
 const COLUMNS = ["p50", "p95", "max", "over16", "over33", "maxStep", "stalls", "dispMax"];
 
@@ -89,20 +94,35 @@ export function summarize(rows) {
     groups.set(key, [...(groups.get(key) ?? []), trial]);
   }
   const lines = [];
-  const idle = trials.filter((row) => !row.stream && row.smooth === 0).flatMap((row) => row.frameMs);
-  if (idle.length) lines.push(`cadence      median frame ${fmt(quantile(idle, 0.5))} ms over ${idle.length} frames (idle, unsmoothed arms)`);
-  lines.push(`${"arm".padEnd(50)} n   ${COLUMNS.map((name) => name.padStart(11)).join(" ")}  (each min/median over n rounds; frame ms, steps in rows)`);
+  const idle = trials
+    .filter((row) => !row.stream && row.smooth === 0)
+    .flatMap((row) => row.frameMs);
+  if (idle.length)
+    lines.push(
+      `cadence      median frame ${fmt(quantile(idle, 0.5))} ms over ${idle.length} frames (idle, unsmoothed arms)`,
+    );
+  lines.push(
+    `${"arm".padEnd(50)} n   ${COLUMNS.map((name) => name.padStart(11)).join(" ")}  (each min/median over n rounds; frame ms, steps in rows)`,
+  );
   for (const [key, group] of groups) {
     const metrics = group.map(trialMetrics);
     const cells = COLUMNS.map((name) => {
-      const values = metrics.map((metric) => /** @type {any} */ (metric)[name === "dispMax" ? "dispatchMax" : name]);
+      const values = metrics.map(
+        (metric) => /** @type {any} */ (metric)[name === "dispMax" ? "dispatchMax" : name],
+      );
       const digits = name.startsWith("over") || name === "maxStep" || name === "stalls" ? 0 : 1;
-      return `${fmt(quantile(values, 0), digits)}/${fmt(quantile(values, 0.5), digits)}`.padStart(11);
+      return `${fmt(quantile(values, 0), digits)}/${fmt(quantile(values, 0.5), digits)}`.padStart(
+        11,
+      );
     });
-    lines.push(`${key.padEnd(50)} ${String(group.length).padEnd(3)} ${cells.join(" ")}  yanked=${group.filter(yanked).length}/${group.length}`);
+    lines.push(
+      `${key.padEnd(50)} ${String(group.length).padEnd(3)} ${cells.join(" ")}  yanked=${group.filter(yanked).length}/${group.length}`,
+    );
   }
   for (const cost of rows.filter((row) => row.kind === "optcost")) {
-    lines.push(`option-cost  ${cost.renderer.padEnd(5)} two smoothScrollDuration writes: sync min/med/max ${fmt(quantile(cost.syncMs, 0), 2)}/${fmt(quantile(cost.syncMs, 0.5), 2)}/${fmt(quantile(cost.syncMs, 1), 2)} ms; next frame med/max ${fmt(quantile(cost.toggledFrameMs, 0.5))}/${fmt(quantile(cost.toggledFrameMs, 1))} ms against ${fmt(quantile(cost.controlFrameMs, 0.5))}/${fmt(quantile(cost.controlFrameMs, 1))} ms with no write (n=${cost.syncMs.length})`);
+    lines.push(
+      `option-cost  ${cost.renderer.padEnd(5)} two smoothScrollDuration writes: sync min/med/max ${fmt(quantile(cost.syncMs, 0), 2)}/${fmt(quantile(cost.syncMs, 0.5), 2)}/${fmt(quantile(cost.syncMs, 1), 2)} ms; next frame med/max ${fmt(quantile(cost.toggledFrameMs, 0.5))}/${fmt(quantile(cost.toggledFrameMs, 1))} ms against ${fmt(quantile(cost.controlFrameMs, 0.5))}/${fmt(quantile(cost.controlFrameMs, 1))} ms with no write (n=${cost.syncMs.length})`,
+    );
   }
   return lines;
 }
@@ -110,7 +130,10 @@ export function summarize(rows) {
 async function main() {
   const [engine = "chrome", rounds = "5", seconds = "900", extra = ""] = process.argv.slice(2);
   const { results, errors, rows } = await runHarnessPage({
-    engine: /** @type {"chrome" | "webkit"} */ (engine), page: PAGE, query: `rounds=${Number(rounds)}${extra ? `&${extra}` : ""}`, deadlineSeconds: Number(seconds),
+    engine: /** @type {"chrome" | "webkit"} */ (engine),
+    page: PAGE,
+    query: `rounds=${Number(rounds)}${extra ? `&${extra}` : ""}`,
+    deadlineSeconds: Number(seconds),
     chromeArgs: (process.env.SCROLL_CHROME_ARGS ?? "").split(" ").filter(Boolean),
   });
   const failed = results.filter((check) => !check.pass);
@@ -124,5 +147,8 @@ async function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((error) => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
 }

@@ -21,9 +21,7 @@ export function ProbeGapCard({ gap }: { gap: ProbeGap }) {
         <Text style={styles.repo}>{gap.label}</Text>
       </View>
       <Text style={styles.reason}>{gap.reason}</Text>
-      <Text style={styles.footnote}>
-        An unread or partial probe is not a quiet workspace.
-      </Text>
+      <Text style={styles.footnote}>An unread or partial probe is not a quiet workspace.</Text>
     </View>
   );
 }

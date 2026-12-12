@@ -54,7 +54,10 @@ const STATES: readonly TranscriptState[] = ["found", "absent", "unknown"];
  * answer, or answered in a shape this page cannot read, is `unknown` — never
  * `absent`, which would withhold an offer on no evidence.
  */
-export function readTranscripts(raw: unknown, asked: readonly string[]): Map<string, TranscriptAnswer> {
+export function readTranscripts(
+  raw: unknown,
+  asked: readonly string[],
+): Map<string, TranscriptAnswer> {
   const answers = new Map<string, TranscriptAnswer>();
   if (Array.isArray(raw)) {
     for (const row of raw) {
@@ -64,11 +67,15 @@ export function readTranscripts(raw: unknown, asked: readonly string[]): Map<str
       const state = STATES.find((known) => known === r.transcript);
       if (!state) continue;
       const reason = typeof r.reason === "string" ? r.reason.slice(0, 512) : null;
-      answers.set(r.session_id, { state, reason: state === "unknown" ? reason ?? "no reason given" : null });
+      answers.set(r.session_id, {
+        state,
+        reason: state === "unknown" ? (reason ?? "no reason given") : null,
+      });
     }
   }
   for (const id of asked) {
-    if (!answers.has(id)) answers.set(id, { state: "unknown", reason: "Waylode did not get an answer for it." });
+    if (!answers.has(id))
+      answers.set(id, { state: "unknown", reason: "Waylode did not get an answer for it." });
   }
   return answers;
 }
@@ -82,10 +89,16 @@ export async function checkTranscripts(
   sessionIds: readonly string[],
   invoke: Invoke = tauriInvoke as Invoke,
 ): Promise<Map<string, TranscriptAnswer>> {
-  const asked = [...new Set(sessionIds.map((id) => id.toLowerCase()).filter(isSessionId))].slice(0, MAX_TRANSCRIPT_QUERIES);
+  const asked = [...new Set(sessionIds.map((id) => id.toLowerCase()).filter(isSessionId))].slice(
+    0,
+    MAX_TRANSCRIPT_QUERIES,
+  );
   if (asked.length === 0) return new Map();
   try {
-    return readTranscripts(await invoke<unknown>("cmd_terminal_conversations", { sessionIds: asked }), asked);
+    return readTranscripts(
+      await invoke<unknown>("cmd_terminal_conversations", { sessionIds: asked }),
+      asked,
+    );
   } catch (error) {
     const reason = describeError(error, "terminal");
     return new Map(asked.map((id) => [id, { state: "unknown" as const, reason }]));

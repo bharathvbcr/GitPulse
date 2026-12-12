@@ -4,6 +4,7 @@ export interface PathIdentityOptions {
   caseInsensitive: boolean;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CONTROL = /[\u0000-\u001F\u007F]/;
 
 export function isCaseInsensitiveFs(): boolean {
@@ -84,7 +85,11 @@ export function sameRepo(a: string, b: string, options: PathIdentityOptions): bo
   return Boolean(left) && left === right;
 }
 
-export function isPathAmong(path: string, list: readonly string[], options: PathIdentityOptions): boolean {
+export function isPathAmong(
+  path: string,
+  list: readonly string[],
+  options: PathIdentityOptions,
+): boolean {
   return list.some((item) => sameRepo(item, path, options));
 }
 

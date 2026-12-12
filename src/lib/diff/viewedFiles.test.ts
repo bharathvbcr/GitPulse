@@ -76,7 +76,9 @@ describe("stepUnviewedFile", () => {
   });
 
   it("returns null when all files are viewed or only the current file is unviewed", () => {
-    expect(stepUnviewedFile(rail, "a.ts", false, new Set(["a.ts", "b.ts", "c.ts", "d.ts"]), 1)).toBeNull();
+    expect(
+      stepUnviewedFile(rail, "a.ts", false, new Set(["a.ts", "b.ts", "c.ts", "d.ts"]), 1),
+    ).toBeNull();
     expect(stepUnviewedFile(rail, "a.ts", false, new Set(["b.ts", "c.ts", "d.ts"]), 1)).toBeNull();
   });
 });

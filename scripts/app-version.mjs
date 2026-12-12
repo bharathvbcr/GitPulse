@@ -32,14 +32,27 @@ export function appBuild() {
   let dirty = null;
   try {
     /** @type {import('node:child_process').ExecFileSyncOptionsWithStringEncoding} */
-    const opts = { cwd: REPO_ROOT, encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] };
+    const opts = {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    };
     revision = execFileSync("git", ["rev-parse", "HEAD"], opts).trim();
-    dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=normal"], opts).trim().length > 0;
+    dirty =
+      execFileSync("git", ["status", "--porcelain", "--untracked-files=normal"], opts).trim()
+        .length > 0;
   } catch {
     // Source archives may have no Git metadata. The unique build ID still
     // matches its own retained bundles; unavailable provenance stays null.
   }
-  return { id: randomUUID(), version: appVersion(), builtAt: new Date().toISOString(), revision, dirty };
+  return {
+    id: randomUUID(),
+    version: appVersion(),
+    builtAt: new Date().toISOString(),
+    revision,
+    dirty,
+  };
 }
 
 /**
@@ -55,9 +68,16 @@ export function appBuild() {
  */
 export function releaseRevisions(cwd = REPO_ROOT) {
   try {
-    const out = execFileSync("git", ["for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags/"], {
-      cwd, encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"],
-    });
+    const out = execFileSync(
+      "git",
+      ["for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags/"],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 2_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
     return new Set(out.split(/\s+/).filter((oid) => /^[0-9a-f]{40,64}$/.test(oid)));
   } catch {
     return null;

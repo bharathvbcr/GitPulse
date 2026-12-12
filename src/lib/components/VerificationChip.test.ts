@@ -2,18 +2,33 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import VerificationChip from "./VerificationChip.svelte";
 import TaskVerification from "./TaskVerification.svelte";
-import { VERDICT_LABELS, VERDICT_STATES, decodeVerification, type Verification, type VerdictState } from "../workbench/verification";
+import {
+  VERDICT_LABELS,
+  VERDICT_STATES,
+  decodeVerification,
+  type Verification,
+  type VerdictState,
+} from "../workbench/verification";
 
 const record = {
-  request_id: "r1", head: "abc", worktree: "/w", critic_summary: "",
+  request_id: "r1",
+  head: "abc",
+  worktree: "/w",
+  critic_summary: "",
   criteria: [
     { index: 1, text: "exports csv", status: "unmet", findings: ["no csv writer found"] },
     { index: 2, text: "has tests", status: "met", findings: [] },
   ],
   degraded: ["the critic did not complete"],
 };
-const html = (verification: Verification) => render(VerificationChip, { props: { verification } }).body;
-const at = (state: VerdictState, extra: Partial<Verification> = {}): Verification => ({ state, stale: false, record: null, ...extra });
+const html = (verification: Verification) =>
+  render(VerificationChip, { props: { verification } }).body;
+const at = (state: VerdictState, extra: Partial<Verification> = {}): Verification => ({
+  state,
+  stale: false,
+  record: null,
+  ...extra,
+});
 
 describe("the verdict chip", () => {
   it.each(VERDICT_STATES)("renders %s with its own label and state", (state) => {
@@ -57,7 +72,16 @@ describe("the verdict chip", () => {
   });
 
   it("escapes what a verdict contains", () => {
-    const out = html(at("failed", { record: { ...record, criteria: [{ index: 1, text: "<img src=x onerror=alert(1)>", status: "unmet", findings: [] }] } }));
+    const out = html(
+      at("failed", {
+        record: {
+          ...record,
+          criteria: [
+            { index: 1, text: "<img src=x onerror=alert(1)>", status: "unmet", findings: [] },
+          ],
+        },
+      }),
+    );
     expect(out).not.toContain("<img src=x");
   });
 });
@@ -73,7 +97,8 @@ describe("the task's verification section", () => {
 
 describe("decoding the host's answer", () => {
   it("accepts every state the host names", () => {
-    for (const state of VERDICT_STATES) expect(decodeVerification({ ok: true, state, stale: false, record: null }).state).toBe(state);
+    for (const state of VERDICT_STATES)
+      expect(decodeVerification({ ok: true, state, stale: false, record: null }).state).toBe(state);
   });
   it("refuses an unknown state or a failed envelope instead of drawing it", () => {
     expect(() => decodeVerification({ ok: true, state: "approved" })).toThrow();
@@ -81,7 +106,12 @@ describe("decoding the host's answer", () => {
     expect(() => decodeVerification(null)).toThrow();
   });
   it("bounds and sanitizes the record", () => {
-    const v = decodeVerification({ ok: true, state: "failed", stale: true, record: { criteria: [{ index: "x", text: 5, findings: "no" }, null], degraded: "no" } });
+    const v = decodeVerification({
+      ok: true,
+      state: "failed",
+      stale: true,
+      record: { criteria: [{ index: "x", text: 5, findings: "no" }, null], degraded: "no" },
+    });
     expect(v.stale).toBe(true);
     expect(v.record?.criteria).toEqual([{ index: 0, text: "", status: "unknown", findings: [] }]);
     expect(v.record?.degraded).toEqual([]);
@@ -90,7 +120,9 @@ describe("decoding the host's answer", () => {
 
 describe("the task sheet's Post verify result action", () => {
   it("is offered, and disabled until the repository's opt-in has been read as on", () => {
-    const out = render(TaskVerification, { props: { taskId: "t", revision: 1, repositoryPath: "/repo" } }).body;
+    const out = render(TaskVerification, {
+      props: { taskId: "t", revision: 1, repositoryPath: "/repo" },
+    }).body;
     expect(out).toMatch(/<button[^>]*data-testid="task-verify-post"[^>]*disabled/);
     expect(out).toContain("Post verify result");
     expect(out).toContain('data-testid="task-verify-post-note"');

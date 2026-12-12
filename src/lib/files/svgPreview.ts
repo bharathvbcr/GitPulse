@@ -65,8 +65,7 @@ export function resolveSvgPreviewLayout(width: number): SvgPreviewLayout {
   }
   const splitDirection: SvgSplitDirection =
     width >= SVG_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: SvgToolbarLayout =
-    width >= SVG_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
+  const toolbar: SvgToolbarLayout = width >= SVG_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
   return {
     mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
     splitDirection,
@@ -128,12 +127,14 @@ export function computeSvgDisplaySize(params: {
   /** Space reserved inside `stageWidth` / `stageHeight` for surface chrome (padding + border). */
   readonly inset?: number;
 }): SvgDisplaySize {
-  const baseW = Number.isFinite(params.intrinsicWidth) && params.intrinsicWidth > 0
-    ? params.intrinsicWidth
-    : DEFAULT_SVG_WIDTH;
-  const baseH = Number.isFinite(params.intrinsicHeight) && params.intrinsicHeight > 0
-    ? params.intrinsicHeight
-    : DEFAULT_SVG_HEIGHT;
+  const baseW =
+    Number.isFinite(params.intrinsicWidth) && params.intrinsicWidth > 0
+      ? params.intrinsicWidth
+      : DEFAULT_SVG_WIDTH;
+  const baseH =
+    Number.isFinite(params.intrinsicHeight) && params.intrinsicHeight > 0
+      ? params.intrinsicHeight
+      : DEFAULT_SVG_HEIGHT;
 
   if (params.fit) {
     if (
@@ -256,7 +257,8 @@ export function loadSvgPreviewPreferences(): SvgPreviewPreferences {
       canvasSurface: isValidCanvasSurface(obj.canvasSurface)
         ? obj.canvasSurface
         : DEFAULT_SVG_PREFS.canvasSurface,
-      showBounds: typeof obj.showBounds === "boolean" ? obj.showBounds : DEFAULT_SVG_PREFS.showBounds,
+      showBounds:
+        typeof obj.showBounds === "boolean" ? obj.showBounds : DEFAULT_SVG_PREFS.showBounds,
       preferredSplitDirection: isValidSplitDirection(obj.preferredSplitDirection)
         ? obj.preferredSplitDirection
         : DEFAULT_SVG_PREFS.preferredSplitDirection,
@@ -305,7 +307,13 @@ export function resolveTerminalSvgCandidate(
   workPath: string,
   activeCwdSubdir?: string | null,
 ): TerminalSvgTarget | null {
-  return resolveTerminalFileCandidate(rawText, workPath, isSvgFile, MAX_SVG_MODE_PATH, activeCwdSubdir);
+  return resolveTerminalFileCandidate(
+    rawText,
+    workPath,
+    isSvgFile,
+    MAX_SVG_MODE_PATH,
+    activeCwdSubdir,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -611,9 +619,7 @@ function isAsciiSpace(code: number): boolean {
 
 function isTagNameStart(code: number): boolean {
   return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 // _
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 // _
   );
 }
 
@@ -638,7 +644,10 @@ function isAttrNameStop(code: number): boolean {
   );
 }
 
-function splitTagName(name: string): { readonly prefix: string | null; readonly localName: string } {
+function splitTagName(name: string): {
+  readonly prefix: string | null;
+  readonly localName: string;
+} {
   const colon = name.indexOf(":");
   if (colon <= 0) return { prefix: null, localName: name };
   return { prefix: name.slice(0, colon), localName: name.slice(colon + 1) };
@@ -772,11 +781,7 @@ function isCssIdentChar(code: number): boolean {
 }
 
 function isHexDigit(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 70) ||
-    (code >= 97 && code <= 102)
-  );
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
 }
 
 /**
@@ -861,7 +866,10 @@ function skipCssWhitespaceAndComments(css: string, from: number): number {
   return i;
 }
 
-function readCssIdent(css: string, start: number): { readonly value: string; readonly end: number } {
+function readCssIdent(
+  css: string,
+  start: number,
+): { readonly value: string; readonly end: number } {
   const len = css.length;
   let out = "";
   let i = start;
@@ -886,7 +894,10 @@ function readCssIdent(css: string, start: number): { readonly value: string; rea
   return { value: out, end: i };
 }
 
-function readCssQuotedString(css: string, start: number): { readonly value: string; readonly end: number } {
+function readCssQuotedString(
+  css: string,
+  start: number,
+): { readonly value: string; readonly end: number } {
   const quote = css.charCodeAt(start);
   let out = "";
   let i = start + 1;
@@ -916,7 +927,10 @@ function readCssQuotedString(css: string, start: number): { readonly value: stri
   return { value: out, end: css.length };
 }
 
-function readCssUrlArg(css: string, openParenIdx: number): { readonly value: string; readonly end: number } {
+function readCssUrlArg(
+  css: string,
+  openParenIdx: number,
+): { readonly value: string; readonly end: number } {
   let i = skipCssWhitespaceAndComments(css, openParenIdx + 1);
   if (i < css.length && (css.charCodeAt(i) === 34 || css.charCodeAt(i) === 39)) {
     const quoted = readCssQuotedString(css, i);
@@ -978,7 +992,11 @@ function countExternalCssRefs(css: string): number {
         }
         if (j < len && (isCssIdentChar(css.charCodeAt(j)) || css.charCodeAt(j) === 92)) {
           const fnIdent = readCssIdent(css, j);
-          if (fnIdent.value.toLowerCase() === "url" && fnIdent.end < len && css.charCodeAt(fnIdent.end) === 40) {
+          if (
+            fnIdent.value.toLowerCase() === "url" &&
+            fnIdent.end < len &&
+            css.charCodeAt(fnIdent.end) === 40
+          ) {
             const parsed = readCssUrlArg(css, fnIdent.end);
             if (EXTERNAL_URL_RE.test(parsed.value)) count += 1;
             i = parsed.end;
@@ -995,7 +1013,11 @@ function countExternalCssRefs(css: string): number {
     }
     if (isCssIdentChar(code) || code === 92) {
       const ident = readCssIdent(css, i);
-      if (ident.value.toLowerCase() === "url" && ident.end < len && css.charCodeAt(ident.end) === 40) {
+      if (
+        ident.value.toLowerCase() === "url" &&
+        ident.end < len &&
+        css.charCodeAt(ident.end) === 40
+      ) {
         const parsed = readCssUrlArg(css, ident.end);
         if (EXTERNAL_URL_RE.test(parsed.value)) count += 1;
         i = parsed.end;
@@ -1227,12 +1249,7 @@ function scanXmlTokens(xml: string): XmlToken[] {
 
     if (lower.startsWith("<!doctype", lt)) {
       const next = lower[lt + 9];
-      if (
-        next === undefined ||
-        isAsciiSpace(next.charCodeAt(0)) ||
-        next === ">" ||
-        next === "["
-      ) {
+      if (next === undefined || isAsciiSpace(next.charCodeAt(0)) || next === ">" || next === "[") {
         const { end, hasInternalSubset } = findDoctypeEnd(xml, lt + 9);
         tokens.push({ kind: "doctype", start: lt, end, hasInternalSubset });
         i = end;
@@ -1296,12 +1313,7 @@ function scanXmlTokens(xml: string): XmlToken[] {
       const { prefix: rawPrefix, localName: rawLocalName } = splitTagName(rawName);
       const { prefix, localName } = splitTagName(name);
       const afterName = xml.charCodeAt(nameEnd);
-      if (
-        nameEnd < len &&
-        !isAsciiSpace(afterName) &&
-        afterName !== 62 &&
-        afterName !== 47
-      ) {
+      if (nameEnd < len && !isAsciiSpace(afterName) && afterName !== 62 && afterName !== 47) {
         i = nameEnd;
         continue;
       }
@@ -1485,12 +1497,7 @@ export interface InlinedSvgAssetResult {
 }
 
 const SHAPE_TAGS = new Set(["rect", "circle", "ellipse", "line", "polyline", "polygon"]);
-const ANIMATION_TAGS = new Set([
-  "animate",
-  "animatetransform",
-  "animatemotion",
-  "set",
-]);
+const ANIMATION_TAGS = new Set(["animate", "animatetransform", "animatemotion", "set"]);
 const DEFS_TAGS = new Set([
   "defs",
   "lineargradient",
@@ -1512,7 +1519,8 @@ const CURRENT_COLOR_ATTRS = new Set([
   "style",
 ]);
 const EVENT_HANDLER_STOP = new Set(["on"]);
-const SVG_LENGTH_RE = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(px|pt|pc|in|cm|mm|q|em|rem|%)?\s*$/i;
+const SVG_LENGTH_RE =
+  /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(px|pt|pc|in|cm|mm|q|em|rem|%)?\s*$/i;
 
 function parseSvgLengthPx(raw: string | null | undefined): number | null {
   if (!raw) return null;
@@ -1899,7 +1907,11 @@ function inspectSvgTokens(
     }
     if (tok.kind === "tag") {
       if (tok.isClosing) {
-        if (tok.rawLocalName === "svg" && svgOpenStack.length > 0 && svgOpenStack[svgOpenStack.length - 1] === tok.rawName) {
+        if (
+          tok.rawLocalName === "svg" &&
+          svgOpenStack.length > 0 &&
+          svgOpenStack[svgOpenStack.length - 1] === tok.rawName
+        ) {
           svgOpenStack.pop();
         }
         continue;
@@ -2026,7 +2038,10 @@ function applyTextEdits(source: string, edits: readonly TextEdit[]): string {
   return out;
 }
 
-function attrRemovalRange(source: string, attr: ParsedAttr): { readonly start: number; readonly end: number } {
+function attrRemovalRange(
+  source: string,
+  attr: ParsedAttr,
+): { readonly start: number; readonly end: number } {
   let start = attr.nameStart;
   while (start > 0 && isAsciiSpace(source.charCodeAt(start - 1))) {
     start -= 1;
@@ -2394,7 +2409,10 @@ export function validateSvgXmlInDom(svgXml: string): string | null {
         .replace(/This page contains the following errors:\s*/i, "")
         .replace(/Below is a rendering of the page up to the first error\.?\s*/i, "")
         .trim();
-      const firstLine = raw.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+      const firstLine = raw
+        .split(/\r?\n/)
+        .find((line) => line.trim().length > 0)
+        ?.trim();
       return firstLine ? firstLine.slice(0, 240) : "Invalid SVG XML syntax.";
     }
     const root = doc.documentElement;
@@ -2443,9 +2461,7 @@ async function readSvgChildImageDataUri(
         const approxBytes = Math.floor((blob.base64.length * 3) / 4);
         if (approxBytes > MAX_SVG_INLINED_IMAGE_BYTES) return { kind: "cap" };
         const mime =
-          blob.mime && blob.mime.startsWith("image/")
-            ? blob.mime
-            : "application/octet-stream";
+          blob.mime && blob.mime.startsWith("image/") ? blob.mime : "application/octet-stream";
         if (!mime.startsWith("image/")) return { kind: "missing" };
         return { kind: "ok", dataUri: `data:${mime};base64,${blob.base64}` };
       }

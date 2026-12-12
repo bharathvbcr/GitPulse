@@ -5,7 +5,13 @@ import { mulberry32 } from "../__tests__/prng";
 
 describe("nextTaskRunPollDelay", () => {
   it("refuses a poll that is background, idle, or not on screen", () => {
-    const live = { baseMs: TASK_RUN_POLL_MS, lagMs: 0, background: false, live: true, active: true };
+    const live = {
+      baseMs: TASK_RUN_POLL_MS,
+      lagMs: 0,
+      background: false,
+      live: true,
+      active: true,
+    };
     expect(nextTaskRunPollDelay(live)).toBe(TASK_RUN_POLL_MS);
     expect(nextTaskRunPollDelay({ ...live, background: true })).toBeNull();
     expect(nextTaskRunPollDelay({ ...live, live: false })).toBeNull();
@@ -18,25 +24,39 @@ describe("nextTaskRunPollDelay", () => {
   });
 
   it("stretches a live run when the event loop is hard-late and refuses a spin", () => {
-    expect(nextTaskRunPollDelay({
-      baseMs: TASK_RUN_POLL_MS,
-      lagMs: LAG_HARD_MS + 50,
-      background: false,
-      live: true,
-      active: true,
-    })).toBe(TASK_RUN_POLL_MS * 4);
-    expect(nextTaskRunPollDelay({
-      baseMs: 0,
-      lagMs: 0,
-      background: false,
-      live: true,
-      active: true,
-    })).toBeNull();
+    expect(
+      nextTaskRunPollDelay({
+        baseMs: TASK_RUN_POLL_MS,
+        lagMs: LAG_HARD_MS + 50,
+        background: false,
+        live: true,
+        active: true,
+      }),
+    ).toBe(TASK_RUN_POLL_MS * 4);
+    expect(
+      nextTaskRunPollDelay({
+        baseMs: 0,
+        lagMs: 0,
+        background: false,
+        live: true,
+        active: true,
+      }),
+    ).toBeNull();
   });
 
   it("stays null or finite across 20,000 hostile inputs", () => {
     const rand = mulberry32(0xca5e11ce);
-    const hostile = [0, -1, 1, 250, 800, 30_000, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER];
+    const hostile = [
+      0,
+      -1,
+      1,
+      250,
+      800,
+      30_000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+    ];
     const flags = [true, false, undefined, null, 0, 1, "yes"];
     for (let i = 0; i < 20_000; i += 1) {
       const pick = <T>(values: readonly T[]): T => values[Math.floor(rand() * values.length)] as T;
@@ -48,7 +68,9 @@ describe("nextTaskRunPollDelay", () => {
         active: pick(flags) as boolean,
       };
       let delay: number | null = 0;
-      expect(() => { delay = nextTaskRunPollDelay(input); }, `step ${i}`).not.toThrow();
+      expect(() => {
+        delay = nextTaskRunPollDelay(input);
+      }, `step ${i}`).not.toThrow();
       const running = input.active === true && input.background === false && input.live === true;
       if (!running) {
         expect(delay, `refused step ${i}`).toBeNull();
@@ -58,7 +80,8 @@ describe("nextTaskRunPollDelay", () => {
       expect(Number.isFinite(delay), `step ${i}`).toBe(true);
       expect(delay, `step ${i}`).toBeGreaterThan(0);
       expect(delay, `step ${i}`).toBeLessThanOrEqual(Math.max(input.baseMs, CADENCE_CEILING_MS));
-      if (input.baseMs <= CADENCE_CEILING_MS) expect(delay, `step ${i}`).toBeGreaterThanOrEqual(input.baseMs);
+      if (input.baseMs <= CADENCE_CEILING_MS)
+        expect(delay, `step ${i}`).toBeGreaterThanOrEqual(input.baseMs);
     }
   });
 });

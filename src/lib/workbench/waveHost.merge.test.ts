@@ -33,12 +33,25 @@ async function deps() {
 describe("the wave's merge", () => {
   it("verifies the candidate under the task the run belongs to, read from the run", async () => {
     mocks.getTaskRun.mockResolvedValue({ task_id: "task-from-run" });
-    mocks.mergeVerifiedAttempt.mockResolvedValue({ message: "merged", beforeOid: "b0", afterOid: "b1" });
+    mocks.mergeVerifiedAttempt.mockResolvedValue({
+      message: "merged",
+      beforeOid: "b0",
+      afterOid: "b1",
+    });
     const wave = await deps();
     // The member's own task id is not what the verification is filed under; the run's is.
-    const landed = await wave.merge({ taskId: "member-task", runId: "run-1", cwd: "/wt/a", head: "h1" });
+    const landed = await wave.merge({
+      taskId: "member-task",
+      runId: "run-1",
+      cwd: "/wt/a",
+      head: "h1",
+    });
     expect(mocks.getTaskRun).toHaveBeenCalledWith("run-1");
-    expect(mocks.mergeVerifiedAttempt).toHaveBeenCalledWith({ id: "run-1", cwd: "/wt/a", state: "exited", expires_at: 0 }, "h1", "task-from-run");
+    expect(mocks.mergeVerifiedAttempt).toHaveBeenCalledWith(
+      { id: "run-1", cwd: "/wt/a", state: "exited", expires_at: 0 },
+      "h1",
+      "task-from-run",
+    );
     expect(landed).toEqual({ message: "merged", beforeOid: "b0", afterOid: "b1" });
   });
 
@@ -54,7 +67,9 @@ describe("the wave's merge", () => {
     mocks.mergeVerifiedAttempt.mockClear();
     mocks.getTaskRun.mockRejectedValue(new Error("run not found"));
     const wave = await deps();
-    await expect(wave.merge({ taskId: "t", runId: "run-3", cwd: "/wt/c", head: "h3" })).rejects.toThrow("run not found");
+    await expect(
+      wave.merge({ taskId: "t", runId: "run-3", cwd: "/wt/c", head: "h3" }),
+    ).rejects.toThrow("run not found");
     expect(mocks.mergeVerifiedAttempt).not.toHaveBeenCalled();
   });
 
@@ -76,11 +91,22 @@ describe("the wave's merge", () => {
       { taskId: "m3", runId: "run-c", cwd: "/wt/c", head: "h3" },
     ]);
     expect(mocks.mergeVerifiedAttemptBatch).toHaveBeenCalledWith([
-      { run: { id: "run-a", cwd: "/wt/a", state: "exited", expires_at: 0 }, expectedHead: "h1", taskId: "task-a" },
-      { run: { id: "run-c", cwd: "/wt/c", state: "exited", expires_at: 0 }, expectedHead: "h3", taskId: undefined },
+      {
+        run: { id: "run-a", cwd: "/wt/a", state: "exited", expires_at: 0 },
+        expectedHead: "h1",
+        taskId: "task-a",
+      },
+      {
+        run: { id: "run-c", cwd: "/wt/c", state: "exited", expires_at: 0 },
+        expectedHead: "h3",
+        taskId: undefined,
+      },
     ]);
     expect(outcomes).toHaveLength(3);
-    expect(outcomes[0]).toEqual({ ok: true, result: { message: "Merged a", beforeOid: "b0", afterOid: "b1" } });
+    expect(outcomes[0]).toEqual({
+      ok: true,
+      result: { message: "Merged a", beforeOid: "b0", afterOid: "b1" },
+    });
     expect(outcomes[1].ok).toBe(false);
     expect(outcomes[2].ok).toBe(false);
   });

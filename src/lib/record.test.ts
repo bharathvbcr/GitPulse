@@ -6,7 +6,8 @@ describe("isRecord / asRecord", () => {
     const obj = { a: 1 };
     expect(isRecord(obj)).toBe(true);
     expect(isRecord({})).toBe(true);
-    for (const bad of [null, undefined, [], [1], "x", 0, true, () => {}]) expect(isRecord(bad)).toBe(false);
+    for (const bad of [null, undefined, [], [1], "x", 0, true, () => {}])
+      expect(isRecord(bad)).toBe(false);
     expect(asRecord(obj)).toBe(obj);
     expect(asRecord([])).toBeNull();
     expect(asRecord(null)).toBeNull();

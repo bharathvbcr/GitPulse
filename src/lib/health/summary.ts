@@ -31,11 +31,7 @@
 
 import { formatAuditCounts, formatAuditCoverage, normalizeSeverity } from "./format";
 import { coverageGap, inventoryOnlyTruncation, observedTotal } from "./report";
-import type {
-  CodeScanningReport,
-  DependabotReport,
-  DepsHealthReport,
-} from "./types";
+import type { CodeScanningReport, DependabotReport, DepsHealthReport } from "./types";
 import type { CodeintelStatus } from "../codeintel/types";
 import { verdict as secretsVerdict } from "../secrets/summary";
 import type { SecretsReport } from "../secrets/types";
@@ -179,8 +175,7 @@ function vulnerabilityFacet(report: DepsHealthReport): HealthFacet {
   }
 
   const found = auditFindingTone(report);
-  const counts =
-    report.audit.total === 0 ? "none found" : formatAuditCounts(report.audit);
+  const counts = report.audit.total === 0 ? "none found" : formatAuditCounts(report.audit);
 
   if (!complete) {
     return {
@@ -197,10 +192,7 @@ function vulnerabilityFacet(report: DepsHealthReport): HealthFacet {
     label,
     value: counts,
     tone: found,
-    caveat:
-      found === "clear"
-        ? undefined
-        : `${counts} reported by the completed local audit.`,
+    caveat: found === "clear" ? undefined : `${counts} reported by the completed local audit.`,
   };
 }
 
@@ -227,8 +219,7 @@ function githubFacet(
     };
   }
   if (!report.available) {
-    const why =
-      report.error?.trim() || report.unavailable_reason || "reason not reported";
+    const why = report.error?.trim() || report.unavailable_reason || "reason not reported";
     return {
       id,
       label,
@@ -471,9 +462,7 @@ export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
   }
 
   const worstFacets = facets.filter((facet) => facet.tone === tone);
-  const list = worstFacets
-    .map((facet) => `${facet.label} ${facet.value}`)
-    .join(" · ");
+  const list = worstFacets.map((facet) => `${facet.label} ${facet.value}`).join(" · ");
 
   const headline =
     tone === "clear"

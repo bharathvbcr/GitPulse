@@ -44,9 +44,12 @@ export function createRevealPin(now: () => number = () => performance.now()): Re
       until = Number.NEGATIVE_INFINITY;
     },
     suspend() {
-      const saved = until, seen = gestures;
+      const saved = until,
+        seen = gestures;
       until = Number.NEGATIVE_INFINITY;
-      return () => { if (gestures === seen && until === Number.NEGATIVE_INFINITY) until = saved; };
+      return () => {
+        if (gestures === seen && until === Number.NEGATIVE_INFINITY) until = saved;
+      };
     },
     shouldRepin(scrolledBack) {
       return scrolledBack && now() < until;

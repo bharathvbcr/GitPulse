@@ -26,7 +26,11 @@ export function repoTab(path: string, extras: Partial<OpenRepoTab> = {}): OpenRe
 }
 
 /** A checkout of the repository at `root`: family key = `${root}/.git`. */
-export function checkout(root: string, path: string, extras: Partial<OpenRepoTab> = {}): OpenRepoTab {
+export function checkout(
+  root: string,
+  path: string,
+  extras: Partial<OpenRepoTab> = {},
+): OpenRepoTab {
   return repoTab(path, { family: `${root}/.git`, familyRoot: root, ...extras });
 }
 

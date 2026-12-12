@@ -13,11 +13,7 @@
  *   `updatedInput` and `updatedPermissions` are forbidden.
  */
 
-export const ALLOWED_APPROVAL_DECISIONS = [
-  "allow_once",
-  "deny",
-  "deny_and_interrupt",
-] as const;
+export const ALLOWED_APPROVAL_DECISIONS = ["allow_once", "deny", "deny_and_interrupt"] as const;
 
 export type ApprovalDecisionKind = (typeof ALLOWED_APPROVAL_DECISIONS)[number];
 export type DenyOnlyDecisionKind = "deny" | "deny_and_interrupt";

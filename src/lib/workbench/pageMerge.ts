@@ -32,7 +32,11 @@ export interface MergeOptions<T> {
  *   not contain after it, so a poll cannot discard the tail the reader paged
  *   in. `dropStale` removes only the absent rows it names.
  */
-export function mergeLoadedPage<T extends { id: string }>(loaded: readonly T[], fresh: readonly T[], opts: MergeOptions<T>): T[] {
+export function mergeLoadedPage<T extends { id: string }>(
+  loaded: readonly T[],
+  fresh: readonly T[],
+  opts: MergeOptions<T>,
+): T[] {
   const byId = new Map<string, T>();
   if (opts.more) {
     for (const row of loaded) byId.set(row.id, row);

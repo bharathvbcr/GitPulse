@@ -213,7 +213,9 @@ describe("refreshing and saving", () => {
     isTauri.mockReturnValue(true);
     const store = await freshStore();
     invoke.mockRejectedValueOnce(new Error("save refused"));
-    await expect(store.saveSessionAlerts({ ...store.DEFAULT_SESSION_ALERT_SETTINGS, sound: true })).rejects.toThrow("save refused");
+    await expect(
+      store.saveSessionAlerts({ ...store.DEFAULT_SESSION_ALERT_SETTINGS, sound: true }),
+    ).rejects.toThrow("save refused");
     expect(get(store.sessionAlerts).settings).toEqual(store.DEFAULT_SESSION_ALERT_SETTINGS);
   });
 });
@@ -266,6 +268,9 @@ describe("attention and attendance", () => {
     invoke.mockResolvedValue(undefined);
     store.terminalAttendance.report("b", true);
     await store.terminalAttendance.flush();
-    expect(invoke).toHaveBeenCalledWith("cmd_session_alerts_visible", { sessionIds: ["a", "b"], backgroundIds: [] });
+    expect(invoke).toHaveBeenCalledWith("cmd_session_alerts_visible", {
+      sessionIds: ["a", "b"],
+      backgroundIds: [],
+    });
   });
 });

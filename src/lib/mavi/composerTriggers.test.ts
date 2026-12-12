@@ -12,13 +12,23 @@ describe("detectTrigger", () => {
   it("triggers at index 0 for /, @, and &", () => {
     expect(detectTrigger("/", 1)).toEqual({ kind: "/", query: "", start: 0, end: 1 });
     expect(detectTrigger("/rev", 4)).toEqual({ kind: "/", query: "rev", start: 0, end: 4 });
-    expect(detectTrigger("@src/main", 9)).toEqual({ kind: "@", query: "src/main", start: 0, end: 9 });
+    expect(detectTrigger("@src/main", 9)).toEqual({
+      kind: "@",
+      query: "src/main",
+      start: 0,
+      end: 9,
+    });
     expect(detectTrigger("&opus", 5)).toEqual({ kind: "&", query: "opus", start: 0, end: 5 });
   });
 
   it("triggers immediately after spaces, tabs, or newlines", () => {
     expect(detectTrigger("check @foo", 10)).toEqual({ kind: "@", query: "foo", start: 6, end: 10 });
-    expect(detectTrigger("line1\n/plan", 11)).toEqual({ kind: "/", query: "plan", start: 6, end: 11 });
+    expect(detectTrigger("line1\n/plan", 11)).toEqual({
+      kind: "/",
+      query: "plan",
+      start: 6,
+      end: 11,
+    });
     expect(detectTrigger("use\t&agy", 8)).toEqual({ kind: "&", query: "agy", start: 4, end: 8 });
   });
 
@@ -82,7 +92,9 @@ describe("applyTriggerReplacement", () => {
 
 describe("filterSlashCommands", () => {
   it("filters thread-only, working-only, and start-page-only commands by context", () => {
-    const startPageIds = filterSlashCommands("", { inThread: false, working: false }).map((c) => c.id);
+    const startPageIds = filterSlashCommands("", { inThread: false, working: false }).map(
+      (c) => c.id,
+    );
     expect(startPageIds).not.toContain("new");
     expect(startPageIds).not.toContain("changes");
     expect(startPageIds).not.toContain("terminal");
@@ -99,7 +111,9 @@ describe("filterSlashCommands", () => {
     expect(startPageIds).toContain("fix");
     expect(startPageIds).toContain("refactor");
 
-    const idleThreadIds = filterSlashCommands("", { inThread: true, working: false }).map((c) => c.id);
+    const idleThreadIds = filterSlashCommands("", { inThread: true, working: false }).map(
+      (c) => c.id,
+    );
     expect(idleThreadIds).toContain("attach");
     expect(idleThreadIds).toContain("new");
     expect(idleThreadIds).toContain("changes");
@@ -113,7 +127,9 @@ describe("filterSlashCommands", () => {
     expect(idleThreadIds).not.toContain("worktree");
     expect(idleThreadIds).not.toContain("stop");
 
-    const workingThreadIds = filterSlashCommands("", { inThread: true, working: true }).map((c) => c.id);
+    const workingThreadIds = filterSlashCommands("", { inThread: true, working: true }).map(
+      (c) => c.id,
+    );
     expect(workingThreadIds).toContain("stop");
     expect(workingThreadIds).toContain("end");
     expect(workingThreadIds).toContain("compact");
@@ -133,7 +149,8 @@ describe("filterSlashCommands", () => {
       command: "/fix",
       kind: "prompt",
       label: "Fix issue",
-      insertText: "Diagnose the issue, identify the root cause, fix it cleanly, and verify with tests.",
+      insertText:
+        "Diagnose the issue, identify the root cause, fix it cleanly, and verify with tests.",
     });
     expect(byIdStart.get("refactor")).toMatchObject({
       command: "/refactor",
@@ -251,7 +268,9 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
       { agent: "agy", label: "Antigravity", model: null },
     ]);
 
-    const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);
+    const claudeIds = options
+      .filter((o) => o.agent === "claude" && !o.isAgentDefault)
+      .map((o) => o.model);
     expect(claudeIds).toEqual(["fable", "opus", "sonnet", "haiku", "claude-sonnet-4-5"]);
     expect(options.find((o) => o.id === "claude:opus")?.label).toBe("Claude Opus");
 
@@ -263,12 +282,9 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
   it("still provides Claude fallback aliases and Antigravity default when catalogs are empty", () => {
     const options = buildAgentModelOptions({});
     expect(options.some((o) => o.agent === "agy" && o.isAgentDefault)).toBe(true);
-    expect(options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model)).toEqual([
-      "fable",
-      "opus",
-      "sonnet",
-      "haiku",
-    ]);
+    expect(
+      options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model),
+    ).toEqual(["fable", "opus", "sonnet", "haiku"]);
   });
 
   it("filters across agent, agentLabel, model, label, and detail with default limit 14", () => {
@@ -279,6 +295,8 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "")).toHaveLength(14);
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
-    expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+    expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual([
+      "agy-model-12",
+    ]);
   });
 });

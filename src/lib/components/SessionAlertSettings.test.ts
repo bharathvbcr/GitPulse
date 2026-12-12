@@ -18,7 +18,10 @@ import { render } from "svelte/server";
 import SessionAlertSettings from "./SessionAlertSettings.svelte";
 import { hookReplyMisses, type SessionAlertStatus } from "../stores/sessionAlertsStore";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionAlertSettings.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "SessionAlertSettings.svelte"),
+  "utf8",
+);
 
 function status(overrides: Partial<SessionAlertStatus> = {}): SessionAlertStatus {
   return {
@@ -51,7 +54,10 @@ function status(overrides: Partial<SessionAlertStatus> = {}): SessionAlertStatus
 describe("the line about hook reports that got no reply", () => {
   it("says the count, the window, the newest event and time, and what a miss can leave behind", () => {
     const { line } = hookReplyMisses(
-      status({ hook_replies_missed: 3, hook_reply_missed_last: "session_ended at 2026-10-27T12:00:00.000Z" }),
+      status({
+        hook_replies_missed: 3,
+        hook_reply_missed_last: "session_ended at 2026-10-27T12:00:00.000Z",
+      }),
     );
     expect(line).toBe(
       "3 hook reports in the last 7 days got no reply from Waylode in time " +
@@ -62,7 +68,9 @@ describe("the line about hook reports that got no reply", () => {
 
   it("is singular for one, and leaves out a last event it was not given", () => {
     const { line } = hookReplyMisses(status({ hook_replies_missed: 1 }));
-    expect(line).toMatch(/^1 hook report in the last 7 days got no reply from Waylode in time\. A missed/);
+    expect(line).toMatch(
+      /^1 hook report in the last 7 days got no reply from Waylode in time\. A missed/,
+    );
     expect(line).not.toContain("last:");
   });
 
@@ -72,7 +80,10 @@ describe("the line about hook reports that got no reply", () => {
     expect(withRejections).toEqual(base);
     expect(base.line).toContain("2 hook reports");
     expect(base.line).not.toContain("42");
-    for (const text of [base.line, hookReplyMisses(status({ hook_drop_record_error: "x" })).error]) {
+    for (const text of [
+      base.line,
+      hookReplyMisses(status({ hook_drop_record_error: "x" })).error,
+    ]) {
       expect(text ?? "").not.toMatch(/lost/i);
     }
   });
@@ -88,7 +99,9 @@ describe("the line about hook reports that got no reply", () => {
   });
 
   it("keeps a floor and the error together when part of the record was read", () => {
-    const misses = hookReplyMisses(status({ hook_replies_missed: 2, hook_drop_record_error: "prev unreadable" }));
+    const misses = hookReplyMisses(
+      status({ hook_replies_missed: 2, hook_drop_record_error: "prev unreadable" }),
+    );
     expect(misses.line).toContain("2 hook reports");
     expect(misses.error).toBe("prev unreadable");
   });
@@ -112,16 +125,15 @@ describe("the panel's template", () => {
   });
 
   it("never sums the count with bridge_rejected or any other counter", () => {
-    const own = source.slice(
-      source.indexOf("const misses"),
-      source.indexOf("async function load"),
-    );
+    const own = source.slice(source.indexOf("const misses"), source.indexOf("async function load"));
     expect(own).not.toContain("bridge_rejected");
     expect(own).not.toContain("lost");
     expect(source).not.toMatch(/hook_replies_missed\s*\+|\+\s*view\.status\.hook_replies_missed/);
     expect(source).not.toMatch(/bridge_rejected\s*\+|\+\s*view\.status\.bridge_rejected/);
     // The lost-signals total keeps its own three counters and no fourth.
-    expect(source).toContain("view.status.dropped_queue + view.status.dropped_scan + view.status.displaced");
+    expect(source).toContain(
+      "view.status.dropped_queue + view.status.dropped_scan + view.status.displaced",
+    );
   });
 
   it("still renders on the server before its settings have loaded, without the line", () => {

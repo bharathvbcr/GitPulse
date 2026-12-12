@@ -29,9 +29,7 @@ export interface TaskReadiness {
   total_subtask_count: number;
 }
 
-export type ReadinessCheck =
-  | { ok: true; readiness: TaskReadiness }
-  | { ok: false; error: string };
+export type ReadinessCheck = { ok: true; readiness: TaskReadiness } | { ok: false; error: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -62,7 +60,8 @@ function parseReadiness(raw: unknown): TaskReadiness | null {
   return {
     id: raw.id,
     ready: raw.ready,
-    ready_with_subtasks: typeof raw.ready_with_subtasks === "boolean" ? raw.ready_with_subtasks : raw.ready,
+    ready_with_subtasks:
+      typeof raw.ready_with_subtasks === "boolean" ? raw.ready_with_subtasks : raw.ready,
     readiness_reason: reason,
     blocked_by: parseLinkedRefs(raw.blocked_by),
     blocking: parseLinkedRefs(raw.blocking),
@@ -76,7 +75,10 @@ export async function getTaskReadiness(id: string): Promise<TaskReadiness> {
   const response = await hostRequest("items.readiness", { id });
   const parsed = parseReadiness(response.item);
   if (!parsed) {
-    throw new WorkbenchError("protocol_error", "items.readiness returned an invalid readiness record.");
+    throw new WorkbenchError(
+      "protocol_error",
+      "items.readiness returned an invalid readiness record.",
+    );
   }
   return parsed;
 }

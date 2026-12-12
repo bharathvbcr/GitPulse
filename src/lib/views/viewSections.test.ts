@@ -184,10 +184,9 @@ describe("view sections", () => {
     for (const kind of WIP_REASON_KINDS) {
       const { tab, section } = WIP_DESTINATIONS[kind];
       expect(isViewTab(tab), `${kind} lands on an unregistered view`).toBe(true);
-      expect(
-        resolveSection(tab, section),
-        `${kind} lands on a section ${tab} does not offer`,
-      ).toBe(section);
+      expect(resolveSection(tab, section), `${kind} lands on a section ${tab} does not offer`).toBe(
+        section,
+      );
     }
   });
 

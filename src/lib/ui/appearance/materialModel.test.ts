@@ -41,8 +41,12 @@ describe("the model is the stylesheet", () => {
     expect(css).toContain("calc(0.82 + 0.18 * var(--gp-material, 0))"); // light hover
     const dk = SHIPPED_STACK.dark;
     const lt = SHIPPED_STACK.light;
-    expect([dk.plate.alpha, dk.surface.alpha, dk.fillBg.alpha, dk.hover.alpha]).toEqual([0.46, 0.5, 0.42, 0.78]);
-    expect([lt.plate.alpha, lt.surface.alpha, lt.fillBg.alpha, lt.hover.alpha]).toEqual([0.6, 0.6, 0.52, 0.82]);
+    expect([dk.plate.alpha, dk.surface.alpha, dk.fillBg.alpha, dk.hover.alpha]).toEqual([
+      0.46, 0.5, 0.42, 0.78,
+    ]);
+    expect([lt.plate.alpha, lt.surface.alpha, lt.fillBg.alpha, lt.hover.alpha]).toEqual([
+      0.6, 0.6, 0.52, 0.82,
+    ]);
   });
 
   it("thickening keeps the alpha at intensity 0 and reaches opaque at 1", () => {
@@ -119,12 +123,19 @@ describe("a derived palette", () => {
     const { formatHex } = await import("../color/oklch");
     for (const appearance of ["dark", "light"] as const) {
       const derived = deriveTokens(
-        { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(ACCENTS[0].rgb[appearance]), contrast: SHIPPED_CONTRAST },
+        {
+          base: SHIPPED_BASE_HEX[appearance],
+          accent: formatHex(ACCENTS[0].rgb[appearance]),
+          contrast: SHIPPED_CONTRAST,
+        },
         appearance,
       );
       if (!derived.ok) throw new Error("shipped palette refused");
       const stack = SHIPPED_STACK[appearance];
-      const palette = derivedPalette(appearance, derived.tokens, { blobs: stack.blobs, gain: stack.gain });
+      const palette = derivedPalette(appearance, derived.tokens, {
+        blobs: stack.blobs,
+        gain: stack.gain,
+      });
       expect(measureFloor(appearance, palette).floor).toBe(measureFloor(appearance).floor);
       expect(worstContrast(appearance, 0, palette.textMuted, palette).ratio).toBeCloseTo(
         worstContrast(appearance, 0, inks(appearance).textMuted).ratio,

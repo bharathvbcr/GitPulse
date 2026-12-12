@@ -205,7 +205,9 @@ describe("watcher refresh policy: background tabs", () => {
     // Was 150 refreshes (one per event); now bounded by the floor.
     expect(times.length).toBeLessThanOrEqual(1 + Math.ceil(330_000 / BACKGROUND_REFRESH_MIN_MS));
     // The last event is never dropped: the final refresh follows it.
-    expect(times[times.length - 1]).toBeGreaterThanOrEqual(h.at() - BACKGROUND_REFRESH_MIN_MS - 2_000);
+    expect(times[times.length - 1]).toBeGreaterThanOrEqual(
+      h.at() - BACKGROUND_REFRESH_MIN_MS - 2_000,
+    );
   });
 
   it("counts an activation's hydrate as the latest refresh", () => {
@@ -393,9 +395,10 @@ describe("watcher refresh policy: lifecycle and stress", () => {
           const previous = lastBackgroundAt.get(run.key);
           if (wasActiveSince.has(run.key)) handOffs += 1;
           else if (previous !== undefined) {
-            expect(run.at - previous, `${run.key} refreshed under the floor`).toBeGreaterThanOrEqual(
-              BACKGROUND_REFRESH_MIN_MS,
-            );
+            expect(
+              run.at - previous,
+              `${run.key} refreshed under the floor`,
+            ).toBeGreaterThanOrEqual(BACKGROUND_REFRESH_MIN_MS);
           }
           lastBackgroundAt.set(run.key, run.at);
           wasActiveSince.delete(run.key);

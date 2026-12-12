@@ -38,23 +38,17 @@ describe("formatError", () => {
 
   it("stringifies nested structures with sorted keys", () => {
     const err = { outer: { z: 1, a: [1, { y: 2, x: 3 }] } };
-    expect(formatError(err)).toBe(
-      '{"outer":{"a":[1,{"x":3,"y":2}],"z":1}}',
-    );
+    expect(formatError(err)).toBe('{"outer":{"a":[1,{"x":3,"y":2}],"z":1}}');
   });
 
   it("serializes Map, Set, and BigInt payloads instead of throwing", () => {
     expect(formatError(new Map([["k", "v"]]))).toBe('{"k":"v"}');
     expect(formatError(new Set([1, 2]))).toBe("[1,2]");
-    expect(formatError({ id: 9007199254740993n })).toBe(
-      '{"id":"9007199254740993"}',
-    );
+    expect(formatError({ id: 9007199254740993n })).toBe('{"id":"9007199254740993"}');
   });
 
   it("renders nested Errors through their name and message", () => {
-    expect(formatError({ cause: new Error("root") })).toBe(
-      '{"cause":"Error: root"}',
-    );
+    expect(formatError({ cause: new Error("root") })).toBe('{"cause":"Error: root"}');
   });
 
   it("survives circular references without throwing", () => {
@@ -102,9 +96,9 @@ describe("isMissingFileError", () => {
   it("matches the backend File not found signal anywhere in the formatted string", () => {
     expect(isMissingFileError("File not found: __main__.py")).toBe(true);
     expect(isMissingFileError("file not found: foo*.py")).toBe(true);
-    expect(
-      isMissingFileError("cmd_get_file_content failed: File not found: pkg/__main__.py"),
-    ).toBe(true);
+    expect(isMissingFileError("cmd_get_file_content failed: File not found: pkg/__main__.py")).toBe(
+      true,
+    );
     expect(isMissingFileError(formatError({ message: "File not found: x" }))).toBe(true);
   });
 
@@ -120,13 +114,25 @@ describe("isMissingFileError", () => {
 
 describe("isProgrammingError", () => {
   it("is true for the four JavaScript runtime faults", () => {
-    for (const fault of [new TypeError("a"), new ReferenceError("b"), new RangeError("c"), new SyntaxError("d")]) {
+    for (const fault of [
+      new TypeError("a"),
+      new ReferenceError("b"),
+      new RangeError("c"),
+      new SyntaxError("d"),
+    ]) {
       expect(isProgrammingError(fault)).toBe(true);
     }
   });
 
   it("is false for backend text, plain errors and objects", () => {
-    for (const other of ["Cannot read properties of undefined", new Error("db locked"), { message: "rpc failed" }, null, undefined, 42]) {
+    for (const other of [
+      "Cannot read properties of undefined",
+      new Error("db locked"),
+      { message: "rpc failed" },
+      null,
+      undefined,
+      42,
+    ]) {
       expect(isProgrammingError(other)).toBe(false);
     }
   });
@@ -143,7 +149,12 @@ describe("formatError on a JavaScript runtime fault", () => {
   it("returns the plain sentence and hands the raw error to the registered sink", () => {
     const sink = vi.fn();
     setProgrammingErrorSink(sink);
-    for (const fault of [new TypeError(RAW), new ReferenceError("x is not defined"), new RangeError("Invalid array length"), new SyntaxError("Unexpected token")]) {
+    for (const fault of [
+      new TypeError(RAW),
+      new ReferenceError("x is not defined"),
+      new RangeError("Invalid array length"),
+      new SyntaxError("Unexpected token"),
+    ]) {
       sink.mockClear();
       const text = formatError(fault);
       expect(text).toBe(INTERNAL_ERROR_COPY);
@@ -165,14 +176,19 @@ describe("formatError on a JavaScript runtime fault", () => {
     const sink = vi.fn();
     setProgrammingErrorSink(sink);
     class IpcLike extends Error {
-      constructor(readonly code: string, message: string) {
+      constructor(
+        readonly code: string,
+        message: string,
+      ) {
         super(message);
         this.name = "IpcError";
       }
     }
     expect(formatError("clone failed")).toBe("clone failed");
     expect(formatError(new Error("db locked"))).toBe("db locked");
-    expect(formatError(new IpcLike("unclassified", "File not found: a.ts"))).toBe("File not found: a.ts");
+    expect(formatError(new IpcLike("unclassified", "File not found: a.ts"))).toBe(
+      "File not found: a.ts",
+    );
     expect(formatError({ message: "rpc failed", code: -1 })).toBe("rpc failed");
     expect(formatError({ code: -1, kind: "io" })).toBe('{"code":-1,"kind":"io"}');
     expect(sink).not.toHaveBeenCalled();

@@ -146,7 +146,10 @@ describe("velocity summary", () => {
   });
 
   it("ignores pull requests with no usable creation timestamp", () => {
-    const summary = summarizeVelocity([pr({ created_at: "" }), pr({ created_at: hoursAgo(6) })], NOW);
+    const summary = summarizeVelocity(
+      [pr({ created_at: "" }), pr({ created_at: hoursAgo(6) })],
+      NOW,
+    );
     expect(summary.considered).toBe(2);
     expect(summary.medianOpenHours).toBeCloseTo(6);
   });

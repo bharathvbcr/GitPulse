@@ -41,7 +41,9 @@ describe("parseQuickAdd", () => {
   });
 
   it("extracts every marker and leaves the rest as the title", () => {
-    const result = parse('Fix retry loop !1 #reliability #"needs design" @ada ~bug ^GitPulse due:2026-09-30');
+    const result = parse(
+      'Fix retry loop !1 #reliability #"needs design" @ada ~bug ^GitPulse due:2026-09-30',
+    );
     expect(result).toMatchObject({
       title: "Fix retry loop",
       priority: 1,
@@ -99,7 +101,17 @@ describe("parseQuickAdd", () => {
   });
 
   it("accepts every priority spelling and rejects the rest loudly", () => {
-    for (const [text, value] of [["!0", 0], ["!urgent", 0], ["!p1", 1], ["!high", 1], ["!2", 2], ["!normal", 2], ["!medium", 2], ["!3", 3], ["!low", 3]] as const) {
+    for (const [text, value] of [
+      ["!0", 0],
+      ["!urgent", 0],
+      ["!p1", 1],
+      ["!high", 1],
+      ["!2", 2],
+      ["!normal", 2],
+      ["!medium", 2],
+      ["!3", 3],
+      ["!low", 3],
+    ] as const) {
       expect(parse(`Task ${text}`).priority, text).toBe(value);
     }
     expect(parse("Task !9").priority).toBeNull();
@@ -162,7 +174,9 @@ describe("parseQuickAdd", () => {
       "",
     ]) {
       const result = parseQuickAdd(line, { repositories, now: NOW });
-      expect(result.segments.map((segment) => segment.text).join(""), JSON.stringify(line)).toBe(line);
+      expect(result.segments.map((segment) => segment.text).join(""), JSON.stringify(line)).toBe(
+        line,
+      );
     }
   });
 
@@ -170,7 +184,16 @@ describe("parseQuickAdd", () => {
     const kinds = parse("Fix !1 #ci @ada ~bug ^GitPulse due:friday :: notes")
       .segments.filter((segment) => segment.kind !== "text")
       .map((segment) => segment.kind);
-    expect(kinds).toEqual(["priority", "label", "owner", "kind", "repository", "due", "separator", "description"]);
+    expect(kinds).toEqual([
+      "priority",
+      "label",
+      "owner",
+      "kind",
+      "repository",
+      "due",
+      "separator",
+      "description",
+    ]);
   });
 
   it("strips control characters but keeps tabs, newlines and the segment sum", () => {
@@ -285,7 +308,10 @@ describe("matchQuickAddRepository", () => {
   });
 
   it("refuses to pick between two repositories with the same name", () => {
-    const duplicated = [{ id: "a", name: "Same" }, { id: "b", name: "Same" }];
+    const duplicated = [
+      { id: "a", name: "Same" },
+      { id: "b", name: "Same" },
+    ];
     expect(matchQuickAddRepository("Same", duplicated)).toBeNull();
   });
 });
@@ -327,12 +353,18 @@ describe("quickAddDraft", () => {
   });
 
   it("adds a named repository that was not already linked", () => {
-    const draft = quickAddDraft(parse("Ship ^Manvi-agent"), { ...defaults, repositoryIds: ["r0"], primaryRepositoryId: "r0" });
+    const draft = quickAddDraft(parse("Ship ^Manvi-agent"), {
+      ...defaults,
+      repositoryIds: ["r0"],
+      primaryRepositoryId: "r0",
+    });
     expect(draft).toMatchObject({ primary_repository_id: "r2", repository_ids: ["r2", "r0"] });
   });
 
   it("refuses to build a draft with no repository at all", () => {
-    expect(quickAddDraft(parse("Ship it"), { ...defaults, repositoryIds: [], primaryRepositoryId: "" })).toBeNull();
+    expect(
+      quickAddDraft(parse("Ship it"), { ...defaults, repositoryIds: [], primaryRepositoryId: "" }),
+    ).toBeNull();
   });
 
   it("repairs a primary that is not among the linked repositories", () => {
@@ -393,13 +425,22 @@ describe("quick add under hostile input", () => {
     for (const key of ["constructor", "__proto__", "toString", "valueOf", "hasOwnProperty"]) {
       const result = parse(`Ship it !${key}`);
       expect(result.priority, key).toBeNull();
-      expect(result.warnings.map((w) => w.code), key).toContain("bad_priority");
+      expect(
+        result.warnings.map((w) => w.code),
+        key,
+      ).toContain("bad_priority");
       expect(parse(`Ship it due:${key}`).dueAt, key).toBeNull();
     }
-    expect(quickAddDraft(parse("Ship it !constructor"), {
-      status: "ready", kind: "feature", repositoryIds: ["r0"],
-      primaryRepositoryId: "r0", homeWorkspaceId: null, position: 1,
-    })?.priority).toBe(2);
+    expect(
+      quickAddDraft(parse("Ship it !constructor"), {
+        status: "ready",
+        kind: "feature",
+        repositoryIds: ["r0"],
+        primaryRepositoryId: "r0",
+        homeWorkspaceId: null,
+        position: 1,
+      })?.priority,
+    ).toBe(2);
   });
 
   it("parses a long unterminated quote without hanging", () => {
@@ -414,7 +455,10 @@ describe("quick add under hostile input", () => {
   });
 
   it("stays bounded when every word is a due token", () => {
-    const hostile = Array.from({ length: 250 }, (_, i) => `due:2026-09-${String((i % 28) + 1).padStart(2, "0")}`).join(" ");
+    const hostile = Array.from(
+      { length: 250 },
+      (_, i) => `due:2026-09-${String((i % 28) + 1).padStart(2, "0")}`,
+    ).join(" ");
     const line = `Title ${hostile}`;
     expect(line.length).toBeLessThanOrEqual(MAX_QUICK_ADD_LENGTH);
     const started = performance.now();
@@ -430,13 +474,18 @@ describe("quick add under hostile input", () => {
 
   it("never throws, whatever it is handed", () => {
     for (const input of [undefined, null, 0, {}, [], Symbol.iterator, () => {}, Number.NaN]) {
-      expect(() => parseQuickAdd(input as unknown as string, { repositories, now: NOW })).not.toThrow();
+      expect(() =>
+        parseQuickAdd(input as unknown as string, { repositories, now: NOW }),
+      ).not.toThrow();
       expect(parseQuickAdd(input as unknown as string).usable).toBe(false);
     }
   });
 
   it("survives a catalog of hostile repository names", () => {
-    const hostile = Array.from({ length: 5_000 }, (_, i) => ({ id: `r${i}`, name: `${"x".repeat(200)}${i}` }));
+    const hostile = Array.from({ length: 5_000 }, (_, i) => ({
+      id: `r${i}`,
+      name: `${"x".repeat(200)}${i}`,
+    }));
     const result = parseQuickAdd("Title ^xxx", { repositories: hostile, now: NOW });
     expect(result.repositoryId).toBeNull();
     expect(result.warnings.map((w) => w.code)).toContain("unknown_repository");
@@ -444,7 +493,10 @@ describe("quick add under hostile input", () => {
 });
 
 describe("quickAddAssistPlan", () => {
-  const plan = (line: string) => quickAddAssistPlan(parseQuickAdd(line, { repositories: [{ id: "r1", name: "GitPulse" }], now: NOW }));
+  const plan = (line: string) =>
+    quickAddAssistPlan(
+      parseQuickAdd(line, { repositories: [{ id: "r1", name: "GitPulse" }], now: NOW }),
+    );
 
   it("builds its sentence from the fields it asks for, and names no others", () => {
     // The sentence is the whole contract this function exists to state, so it
@@ -452,7 +504,9 @@ describe("quickAddAssistPlan", () => {
     // with markers must not widen the promise: everything those markers set is
     // already saved, and the model is never offered them.
     expect(plan("Fix the retry loop").sentence).toContain("a title and a description");
-    const marked = plan("Fix the retry loop !high #ci @ada ~bug ^GitPulse due:friday :: it drops the last attempt");
+    const marked = plan(
+      "Fix the retry loop !high #ci @ada ~bug ^GitPulse due:friday :: it drops the last attempt",
+    );
     expect(marked.sentence).toContain("a title and a description");
     for (const field of ["priority", "label", "owner", "repository", "due", "type", "notes"]) {
       expect(marked.sentence.toLowerCase(), field).not.toContain(field);
@@ -464,7 +518,10 @@ describe("quickAddAssistPlan", () => {
     // decoder and the field-lock table. Everything the markers set is out of
     // scope by type, which is why "markers win" needs no tiebreak rule.
     expect(plan("Fix the retry loop").asks).toEqual(["title", "description"]);
-    expect(plan("Fix it !urgent #ci @ada ~bug ^GitPulse due:friday").asks).toEqual(["title", "description"]);
+    expect(plan("Fix it !urgent #ci @ada ~bug ^GitPulse due:friday").asks).toEqual([
+      "title",
+      "description",
+    ]);
   });
 
   it("refuses a line that is not a task, and asks for nothing", () => {
@@ -484,13 +541,31 @@ describe("quickAddAssistPlan", () => {
 
   it("never throws, and never claims a field the draft does not carry, on hostile input", () => {
     const repositories = [{ id: "r1", name: "GitPulse" }];
-    for (const line of ["", "   ", "::", "!", "#", "@", "~", "^", "due:", "a".repeat(MAX_QUICK_ADD_LENGTH + 50), "__proto__", "constructor !1", String.fromCharCode(0, 1), "x :: " + "y".repeat(5000)]) {
+    for (const line of [
+      "",
+      "   ",
+      "::",
+      "!",
+      "#",
+      "@",
+      "~",
+      "^",
+      "due:",
+      "a".repeat(MAX_QUICK_ADD_LENGTH + 50),
+      "__proto__",
+      "constructor !1",
+      String.fromCharCode(0, 1),
+      "x :: " + "y".repeat(5000),
+    ]) {
       const parsed = parseQuickAdd(line, { repositories, now: NOW });
       const result = quickAddAssistPlan(parsed);
       expect(typeof result.sentence, line).toBe("string");
       expect(result.sentence.length, line).toBeGreaterThan(0);
       // Never a field outside the store's closed union, whatever was typed.
-      expect(result.asks.filter((field) => field !== "title" && field !== "description"), line).toEqual([]);
+      expect(
+        result.asks.filter((field) => field !== "title" && field !== "description"),
+        line,
+      ).toEqual([]);
       // A line that is not a task asks for nothing, and a line that is asks
       // for both — so the sentence and the request can never come apart.
       expect(result.asks, line).toEqual(parsed.usable ? ["title", "description"] : []);

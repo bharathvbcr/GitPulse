@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const calls = vi.hoisted(() => ({ invoke: [] as [string, unknown][], listeners: new Map<string, (event: { payload: unknown }) => void>() }));
+const calls = vi.hoisted(() => ({
+  invoke: [] as [string, unknown][],
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+}));
 
 vi.mock("../ipc/invoke", () => ({
   invoke: vi.fn(async (command: string, args?: unknown) => {
@@ -16,7 +19,14 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import { MAVI_EVENT, MAVI_MODES, MAVI_STATUS_EVENT, maviClient, onMaviEvents, onMaviStatus } from "./client";
+import {
+  MAVI_EVENT,
+  MAVI_MODES,
+  MAVI_STATUS_EVENT,
+  maviClient,
+  onMaviEvents,
+  onMaviStatus,
+} from "./client";
 
 beforeEach(() => {
   calls.invoke.length = 0;
@@ -26,7 +36,13 @@ beforeEach(() => {
 describe("maviClient", () => {
   it("sends every command under its cmd_mavi_ name with the host's argument names", async () => {
     const request = { repoPath: "/r", mode: "ask" as const };
-    const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
+    const attachment = {
+      path: "/r/a.png",
+      name: "a.png",
+      kind: "image" as const,
+      mimeType: "image/png",
+      sizeBytes: 42,
+    };
     await maviClient.start(request);
     await maviClient.send("s", "hi");
     await maviClient.send("s", "look", [attachment]);
@@ -69,7 +85,14 @@ describe("maviClient", () => {
   });
 
   it("orders the modes from least authority to most, Bypass last", () => {
-    expect(MAVI_MODES.map((m) => m.id)).toEqual(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
+    expect(MAVI_MODES.map((m) => m.id)).toEqual([
+      "inspect",
+      "ask",
+      "edit",
+      "auto_review",
+      "preapproved",
+      "bypass",
+    ]);
   });
 
   it("unpacks the host's event payloads for the store", async () => {

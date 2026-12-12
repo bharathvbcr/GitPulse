@@ -47,7 +47,10 @@ const lastUsed = new Map<string, string>();
  * it only changes when the active tab does, and that already republishes the
  * tab list, so every reader recomputes after it is written.
  */
-export function noteActiveCheckout(family: string | null | undefined, tabId: string | null | undefined): void {
+export function noteActiveCheckout(
+  family: string | null | undefined,
+  tabId: string | null | undefined,
+): void {
   if (!family || !tabId) return;
   if (lastUsed.get(family) === tabId) return;
   lastUsed.delete(family);

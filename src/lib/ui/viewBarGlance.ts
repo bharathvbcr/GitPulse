@@ -69,7 +69,11 @@ export function fetchGlance(fetchedAt: number | null | undefined, now: number): 
   };
 }
 
-export function stashGlance(stash: { entries: number; truncated: boolean; failed: boolean }): Glance | null {
+export function stashGlance(stash: {
+  entries: number;
+  truncated: boolean;
+  failed: boolean;
+}): Glance | null {
   if (stash.failed || stash.entries <= 0) return null;
   const shown = stash.truncated ? `${stash.entries}+` : String(stash.entries);
   return {
@@ -87,7 +91,15 @@ export function branchPullRequest(
   branch: string | null,
 ): PullRequestInfo | null {
   if (!branch) return null;
-  return prs.find((pr) => pr.head_ref === branch && !pr.is_cross_repository && pr.state.toUpperCase() !== "CLOSED" && pr.state.toUpperCase() !== "MERGED") ?? null;
+  return (
+    prs.find(
+      (pr) =>
+        pr.head_ref === branch &&
+        !pr.is_cross_repository &&
+        pr.state.toUpperCase() !== "CLOSED" &&
+        pr.state.toUpperCase() !== "MERGED",
+    ) ?? null
+  );
 }
 
 const CI: Record<string, { tone: GlanceTone; words: string }> = {
@@ -103,7 +115,10 @@ export function pullRequestGlance(
   now: number,
 ): Glance | null {
   if (!pr) return null;
-  const ci = CI[pr.ci_status.toLowerCase()] ?? { tone: "neutral" as const, words: "checks unknown" };
+  const ci = CI[pr.ci_status.toLowerCase()] ?? {
+    tone: "neutral" as const,
+    words: "checks unknown",
+  };
   const draft = pr.is_draft ? "Draft pull request" : "Pull request";
   return {
     text: `#${pr.number}`,
@@ -122,7 +137,8 @@ export function overlapGlance(
   const floor = facet.truncated || facet.unscanned_worktrees > 0 || facet.failed_worktrees > 0;
   const n = facet.overlapping_files;
   const files = floor ? `At least ${count(n, "file", "files")}` : count(n, "file", "files");
-  const others = facet.worktrees_involved > 1 ? ` across ${facet.worktrees_involved} worktrees` : "";
+  const others =
+    facet.worktrees_involved > 1 ? ` across ${facet.worktrees_involved} worktrees` : "";
   return {
     text: floor ? `${n}+` : String(n),
     label: `${files} changed in more than one worktree${others}${readAt === null ? "" : `, as of ${formatAge(readAt, now)}`}. Open Agents`,

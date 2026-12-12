@@ -5,7 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DockAgentsSection.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "DockAgentsSection.svelte"),
+  "utf8",
+);
 
 const launchers = [
   { kind: "claude" as const, label: "Claude", disabled: false, title: "Start Claude" },
@@ -21,7 +24,13 @@ const hereRow: DockAgentRow = {
   active: true,
   unread: true,
 };
-const elseRow: DockAgentRow = { id: "reg-9", launcher: "codex", title: "Docs pass", detail: "other/wt", attention: "Failed" };
+const elseRow: DockAgentRow = {
+  id: "reg-9",
+  launcher: "codex",
+  title: "Docs pass",
+  detail: "other/wt",
+  attention: "Failed",
+};
 
 function html(over: Record<string, unknown> = {}) {
   return render(DockAgentsSection, {
@@ -104,9 +113,13 @@ describe("DockAgentsSection", () => {
   });
 
   it("reflects follow state in aria-pressed and disables it when it cannot follow", () => {
-    expect(html({ followAgent: true })).toMatch(/data-testid="dock-agents-follow"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*data-testid="dock-agents-follow"/);
+    expect(html({ followAgent: true })).toMatch(
+      /data-testid="dock-agents-follow"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*data-testid="dock-agents-follow"/,
+    );
     expect(html({ followAgent: false })).toMatch(/aria-pressed="false"/);
-    expect(html({ canFollow: false })).toMatch(/<button[^>]*data-testid="dock-agents-follow"[^>]*disabled/);
+    expect(html({ canFollow: false })).toMatch(
+      /<button[^>]*data-testid="dock-agents-follow"[^>]*disabled/,
+    );
   });
 
   it("always shows a status slot: Idle fallback only when status is absent", () => {
@@ -127,15 +140,21 @@ describe("DockAgentsSection", () => {
     const on = html({ followAgent: true });
     const off = html({ followAgent: false });
     expect(on).toMatch(/<button[^>]*data-testid="dock-agents-follow"[^>]*/);
-    expect(on.match(/<button[^>]*data-testid="dock-agents-follow"[^>]*>/)![0]).toContain("text-accent bg-accent/15");
-    expect(off.match(/<button[^>]*data-testid="dock-agents-follow"[^>]*>/)![0]).not.toContain("bg-accent/15");
+    expect(on.match(/<button[^>]*data-testid="dock-agents-follow"[^>]*>/)![0]).toContain(
+      "text-accent bg-accent/15",
+    );
+    expect(off.match(/<button[^>]*data-testid="dock-agents-follow"[^>]*>/)![0]).not.toContain(
+      "bg-accent/15",
+    );
     expect(on).toContain("Follow edits");
   });
 
   it("draws a hover/focus arrow that is aria-hidden", () => {
     expect(source).toContain("group-hover:opacity-100 group-focus-visible:opacity-100");
     const body = html();
-    expect(body).toMatch(/<svg[^>]*opacity-0[^>]*aria-hidden="true"|<svg[^>]*aria-hidden="true"[^>]*opacity-0/);
+    expect(body).toMatch(
+      /<svg[^>]*opacity-0[^>]*aria-hidden="true"|<svg[^>]*aria-hidden="true"[^>]*opacity-0/,
+    );
   });
 
   it("renders heading counts as count chips", () => {
@@ -143,8 +162,11 @@ describe("DockAgentsSection", () => {
   });
 
   it("says in view why no agent can start when every launcher is disabled", () => {
-    const full = "All 32 terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents";
-    const blocked = html({ launchers: launchers.map((launcher) => ({ ...launcher, disabled: true, title: full })) });
+    const full =
+      "All 32 terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents";
+    const blocked = html({
+      launchers: launchers.map((launcher) => ({ ...launcher, disabled: true, title: full })),
+    });
     expect(blocked).toContain('data-testid="dock-agents-blocked"');
     expect(blocked).toContain('role="status"');
     expect(blocked).toContain(full);
@@ -315,18 +337,52 @@ describe("DockAgentsSection", () => {
   });
 
   it("sorts attention and done rows ahead of running and idle rows in flat triage mode", () => {
-    const idleRow: DockAgentRow = { id: "t-idle", launcher: "claude", title: "Idle agent", status: { label: "Idle", cls: "text-textMuted" } };
-    const runRow: DockAgentRow = { id: "t-run", launcher: "claude", title: "Run agent", status: { label: "Running", cls: "text-accent" }, running: true };
-    const doneRow: DockAgentRow = { id: "t-done", launcher: "claude", title: "Done agent", status: { label: "Done", cls: "text-ok" }, done: true };
-    const failRow: DockAgentRow = { id: "t-fail", launcher: "claude", title: "Fail agent", attention: "Failed" };
-    const body = html({ here: [idleRow, runRow, doneRow, failRow], elsewhere: [], initialGroupMode: "flat" });
-    const order = ["t-fail", "t-done", "t-run", "t-idle"].map((id) => body.indexOf(`data-agent-id="${id}"`));
+    const idleRow: DockAgentRow = {
+      id: "t-idle",
+      launcher: "claude",
+      title: "Idle agent",
+      status: { label: "Idle", cls: "text-textMuted" },
+    };
+    const runRow: DockAgentRow = {
+      id: "t-run",
+      launcher: "claude",
+      title: "Run agent",
+      status: { label: "Running", cls: "text-accent" },
+      running: true,
+    };
+    const doneRow: DockAgentRow = {
+      id: "t-done",
+      launcher: "claude",
+      title: "Done agent",
+      status: { label: "Done", cls: "text-ok" },
+      done: true,
+    };
+    const failRow: DockAgentRow = {
+      id: "t-fail",
+      launcher: "claude",
+      title: "Fail agent",
+      attention: "Failed",
+    };
+    const body = html({
+      here: [idleRow, runRow, doneRow, failRow],
+      elsewhere: [],
+      initialGroupMode: "flat",
+    });
+    const order = ["t-fail", "t-done", "t-run", "t-idle"].map((id) =>
+      body.indexOf(`data-agent-id="${id}"`),
+    );
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
   it("shows No gate on a local Antigravity row and its tray entry, and nothing new on Claude (spec 004 T-05)", () => {
-    const agyRow: DockAgentRow = { id: "tab-agy", launcher: "agy", title: "Refactor", detail: "main", attention: "Waiting" };
+    const agyRow: DockAgentRow = {
+      id: "tab-agy",
+      launcher: "agy",
+      title: "Refactor",
+      detail: "main",
+      attention: "Waiting",
+    };
     const withAgy = html({ here: [agyRow], elsewhere: [] });
     expect(withAgy.match(/No gate/g)?.length).toBe(2);
     expect(withAgy).toContain('data-testid="dock-agent-no-gate"');
@@ -353,7 +409,10 @@ describe("DockAgentsSection", () => {
     expect(body.match(/data-testid="dock-agent-isolation-reduced"/g)?.length).toBe(2);
     expect(body).toContain("Isolation reduced");
     expect(body).toContain(reason);
-    const asked = html({ here: [{ ...hereRow, isolation: { ...isolation, degraded_reason: undefined } }], elsewhere: [elseRow] });
+    const asked = html({
+      here: [{ ...hereRow, isolation: { ...isolation, degraded_reason: undefined } }],
+      elsewhere: [elseRow],
+    });
     expect(asked).not.toContain('data-testid="dock-agent-isolation-reduced"');
     expect(html()).not.toContain('data-testid="dock-agent-isolation-reduced"');
   });

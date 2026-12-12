@@ -232,7 +232,8 @@
       hoverPick.viewport_width,
       hoverPick.viewport_height,
     );
-    const tx = placement.alignX === "right" ? "-100%" : placement.alignX === "center" ? "-50%" : "0";
+    const tx =
+      placement.alignX === "right" ? "-100%" : placement.alignX === "center" ? "-50%" : "0";
     const ty = placement.placeY === "above" ? "-100%" : "0";
     return {
       pick: hoverPick,
@@ -360,10 +361,13 @@
       return;
     }
     if (hoverTimer === null) {
-      hoverTimer = setTimeout(() => {
-        hoverTimer = null;
-        void flushHoverInspect();
-      }, Math.max(0, 45 - elapsed));
+      hoverTimer = setTimeout(
+        () => {
+          hoverTimer = null;
+          void flushHoverInspect();
+        },
+        Math.max(0, 45 - elapsed),
+      );
     }
   }
 
@@ -401,10 +405,13 @@
           if (elapsed >= 45) {
             void flushHoverInspect();
           } else if (hoverTimer === null) {
-            hoverTimer = setTimeout(() => {
-              hoverTimer = null;
-              void flushHoverInspect();
-            }, Math.max(0, 45 - elapsed));
+            hoverTimer = setTimeout(
+              () => {
+                hoverTimer = null;
+                void flushHoverInspect();
+              },
+              Math.max(0, 45 - elapsed),
+            );
           }
         }
       }
@@ -939,9 +946,7 @@
     const inSearch = Boolean(searchInputEl && target === searchInputEl);
     const inInput = Boolean(
       target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable),
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable),
     );
 
     if (inSearch) {

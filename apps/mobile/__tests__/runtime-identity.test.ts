@@ -50,8 +50,8 @@ describe("OTA runtime identity tracks the Expo SDK", () => {
   it("keeps package.json and the notification extension on the same version", () => {
     expect(readJson<{ version: string }>("package.json").version).toBe(config.version);
     const plist = readFileSync(path.join(mobileRoot, "plugins/templates/ios/Info.plist"), "utf8");
-    expect(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1]).toBe(
-      config.version,
-    );
+    expect(
+      /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1],
+    ).toBe(config.version);
   });
 });

@@ -4,14 +4,25 @@ import { createLiveLoader } from "./liveLoader";
 afterEach(() => vi.useRealTimers());
 
 function setup(overrides: { canRun?: () => boolean } = {}) {
-  const gates: Array<{ resolve: () => void; reject: (e: unknown) => void; isCurrent: () => boolean }> = [];
+  const gates: Array<{
+    resolve: () => void;
+    reject: (e: unknown) => void;
+    isCurrent: () => boolean;
+  }> = [];
   const applied: string[] = [];
   const errors: unknown[] = [];
   const loader = createLiveLoader<string>({
     canRun: overrides.canRun ?? (() => true),
     read: (mode, isCurrent) =>
       new Promise<void>((resolve, reject) => {
-        gates.push({ resolve: () => { if (isCurrent()) applied.push(mode ?? "default"); resolve(); }, reject, isCurrent });
+        gates.push({
+          resolve: () => {
+            if (isCurrent()) applied.push(mode ?? "default");
+            resolve();
+          },
+          reject,
+          isCurrent,
+        });
       }),
     onError: (cause) => errors.push(cause),
   });
@@ -88,7 +99,9 @@ describe("createLiveLoader", () => {
     const reads: number[] = [];
     const loader = createLiveLoader({
       canRun: () => true,
-      read: async () => { reads.push(Date.now()); },
+      read: async () => {
+        reads.push(Date.now());
+      },
       onError: () => {},
       minGapMs: 2_000,
     });
@@ -99,7 +112,8 @@ describe("createLiveLoader", () => {
     }
     expect(reads.length).toBeGreaterThanOrEqual(4);
     expect(reads.length).toBeLessThanOrEqual(6);
-    for (let i = 1; i < reads.length; i++) expect(reads[i] - reads[i - 1]).toBeGreaterThanOrEqual(2_000);
+    for (let i = 1; i < reads.length; i++)
+      expect(reads[i] - reads[i - 1]).toBeGreaterThanOrEqual(2_000);
     expect(reads[0] - start).toBeLessThanOrEqual(200);
   });
 
@@ -136,7 +150,8 @@ describe("createLiveLoader", () => {
       await vi.advanceTimersByTimeAsync(250);
     }
     expect(spans.length).toBeGreaterThanOrEqual(3);
-    for (let i = 1; i < spans.length; i++) expect(spans[i][0] - spans[i - 1][1]).toBeGreaterThanOrEqual(1_500);
+    for (let i = 1; i < spans.length; i++)
+      expect(spans[i][0] - spans[i - 1][1]).toBeGreaterThanOrEqual(1_500);
   });
 
   it("an explicit load is never held back by the gap", async () => {
@@ -171,9 +186,15 @@ describe("createLiveLoader on an unfocused but visible window", () => {
   function fakeWindow() {
     const handlers = new Map<string, Set<() => void>>();
     const target = {
-      addEventListener: (type: string, fn: () => void) => { (handlers.get(type) ?? handlers.set(type, new Set()).get(type)!).add(fn); },
-      removeEventListener: (type: string, fn: () => void) => { handlers.get(type)?.delete(fn); },
-      fire: (type: string) => { for (const fn of [...(handlers.get(type) ?? [])]) fn(); },
+      addEventListener: (type: string, fn: () => void) => {
+        (handlers.get(type) ?? handlers.set(type, new Set()).get(type)!).add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        handlers.get(type)?.delete(fn);
+      },
+      fire: (type: string) => {
+        for (const fn of [...(handlers.get(type) ?? [])]) fn();
+      },
     };
     return target;
   }
@@ -185,14 +206,24 @@ describe("createLiveLoader on an unfocused but visible window", () => {
 
   it("reports the window as visible after a blur and keeps reading changes", async () => {
     vi.useFakeTimers();
-    const doc = { hidden: false, visibilityState: "visible", hasFocus: () => false, ...fakeWindow() };
+    const doc = {
+      hidden: false,
+      visibilityState: "visible",
+      hasFocus: () => false,
+      ...fakeWindow(),
+    };
     const frame = fakeWindow();
     vi.stubGlobal("document", doc);
     vi.stubGlobal("window", frame);
     const { liveOnScreen } = await import("./liveLoader");
     let visible: boolean | null = null;
     const { loader, gates } = setup({ canRun: () => visible !== false && liveOnScreen() });
-    const disconnect = loader.connect({ onVisibility: (next) => { visible = next; }, onUnavailable: () => {} });
+    const disconnect = loader.connect({
+      onVisibility: (next) => {
+        visible = next;
+      },
+      onUnavailable: () => {},
+    });
     frame.fire("blur");
     expect(visible, "a blurred window that is still on screen is visible").toBe(true);
     loader.schedule();
@@ -203,7 +234,12 @@ describe("createLiveLoader on an unfocused but visible window", () => {
 
   it("re-reads when the window takes focus or is shown again, and not on a blur that leaves it on screen", async () => {
     vi.useFakeTimers();
-    const doc = { hidden: false, visibilityState: "visible", hasFocus: () => true, ...fakeWindow() };
+    const doc = {
+      hidden: false,
+      visibilityState: "visible",
+      hasFocus: () => true,
+      ...fakeWindow(),
+    };
     const frame = fakeWindow();
     vi.stubGlobal("document", doc);
     vi.stubGlobal("window", frame);
@@ -228,11 +264,17 @@ describe("createLiveLoader on an unfocused but visible window", () => {
     const { liveOnScreen } = await import("./liveLoader");
     let visible: boolean | null = null;
     const { loader, gates } = setup({ canRun: () => liveOnScreen() });
-    const disconnect = loader.connect({ onVisibility: (next) => { visible = next; }, onUnavailable: () => {} });
+    const disconnect = loader.connect({
+      onVisibility: (next) => {
+        visible = next;
+      },
+      onUnavailable: () => {},
+    });
     loader.schedule();
     vi.advanceTimersByTime(1_000);
     expect(gates).toHaveLength(0);
-    doc.hidden = false; doc.visibilityState = "visible";
+    doc.hidden = false;
+    doc.visibilityState = "visible";
     doc.fire("visibilitychange");
     expect(visible).toBe(true);
     vi.advanceTimersByTime(1_000);
@@ -243,7 +285,10 @@ describe("createLiveLoader on an unfocused but visible window", () => {
 
 describe("createLiveLoader retry", () => {
   /** A source whose answers the test chooses: each read takes the next outcome, and its start time is logged. */
-  function failing(outcomes: Array<"ok" | "failed" | "throw">, retry?: { baseMs: number; maxMs: number }) {
+  function failing(
+    outcomes: Array<"ok" | "failed" | "throw">,
+    retry?: { baseMs: number; maxMs: number },
+  ) {
     const starts: number[] = [];
     let call = 0;
     const loader = createLiveLoader({
@@ -282,7 +327,10 @@ describe("createLiveLoader retry", () => {
 
   it("starts the schedule over once a read lands", async () => {
     vi.useFakeTimers();
-    const { loader, starts } = failing(["failed", "failed", "failed", "ok", "failed"], { baseMs: 1_000, maxMs: 8_000 });
+    const { loader, starts } = failing(["failed", "failed", "failed", "ok", "failed"], {
+      baseMs: 1_000,
+      maxMs: 8_000,
+    });
     void loader.load();
     await vi.advanceTimersByTimeAsync(7_000);
     expect(gapsOf(starts)).toEqual([1_000, 2_000, 4_000]);
@@ -304,7 +352,10 @@ describe("createLiveLoader retry", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(starts).toHaveLength(2);
     // Failed twice: the next try is due in 2 s. Changes in that window do not bring it forward.
-    for (let t = 0; t < 1_500; t += 100) { loader.schedule(); await vi.advanceTimersByTimeAsync(100); }
+    for (let t = 0; t < 1_500; t += 100) {
+      loader.schedule();
+      await vi.advanceTimersByTimeAsync(100);
+    }
     expect(starts).toHaveLength(2);
     await loader.load();
     expect(starts).toHaveLength(3);

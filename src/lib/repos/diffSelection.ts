@@ -98,7 +98,10 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
       session.selectedDiff !== null;
     if (unchanged) return;
-    deps.applyToSession(session.id, session.generation, { selectedDiffPending: true, selectedDiffError: null });
+    deps.applyToSession(session.id, session.generation, {
+      selectedDiffPending: true,
+      selectedDiffError: null,
+    });
   };
 
   /**
@@ -107,7 +110,12 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
    * rather than left under the new file's name, and the repository snapshot's
    * `error` is untouched (it means "status unavailable", which this is not).
    */
-  const failFetch = (session: RepoSession, generation: number, err: unknown, selection: SessionPatch): void => {
+  const failFetch = (
+    session: RepoSession,
+    generation: number,
+    err: unknown,
+    selection: SessionPatch,
+  ): void => {
     deps.applyToSession(session.id, generation, (current) => ({
       ...(typeof selection === "function" ? selection(current) : selection),
       selectedDiff: null,
@@ -151,8 +159,12 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
         selectionKind: spec.kind,
       };
       const history = (current: RepoSession): Partial<RepoSession> =>
-        spec.history === "always" || (spec.history === "unlessNavigated" && navigationEpoch === deps.openEpoch())
-          ? { activeTab: "history" as const, viewSections: { ...current.viewSections, history: "diff" } }
+        spec.history === "always" ||
+        (spec.history === "unlessNavigated" && navigationEpoch === deps.openEpoch())
+          ? {
+              activeTab: "history" as const,
+              viewSections: { ...current.viewSections, history: "diff" },
+            }
           : {};
       const controller = new AbortController();
       const previous = inFlight;

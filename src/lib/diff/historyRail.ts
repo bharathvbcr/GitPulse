@@ -112,8 +112,10 @@ export function resolveRowAction(
   compareGesture: boolean,
   orderOf: (id: string) => number,
 ): RowAction {
-  if (armedBase === commitId) return compareGesture ? { kind: "disarm" } : { kind: "open", commitId };
-  if (armedBase === null) return compareGesture ? { kind: "arm", commitId } : { kind: "open", commitId };
+  if (armedBase === commitId)
+    return compareGesture ? { kind: "disarm" } : { kind: "open", commitId };
+  if (armedBase === null)
+    return compareGesture ? { kind: "arm", commitId } : { kind: "open", commitId };
   // Rows are newest first, so a larger index is older.
   const a = orderOf(armedBase);
   const b = orderOf(commitId);
@@ -132,7 +134,12 @@ export function compareLabel(base: string, target: string): string {
  * wrapping: wrapping from the oldest loaded commit to the newest reads as a
  * jump, not as the end of the list.
  */
-export function stepRow(current: number, key: string, total: number, pageRows: number): number | null {
+export function stepRow(
+  current: number,
+  key: string,
+  total: number,
+  pageRows: number,
+): number | null {
   if (total <= 0) return null;
   const page = Math.max(1, Math.floor(pageRows));
   const from = current < 0 ? -1 : Math.min(current, total - 1);
@@ -179,7 +186,8 @@ export function shouldLoadMore(input: {
   loading: boolean;
 }): boolean {
   if (!input.hasMore || input.loading || input.total <= 0) return false;
-  const bottom = (Number.isFinite(input.scrollTop) ? input.scrollTop : 0) + Math.max(0, input.viewportHeight);
+  const bottom =
+    (Number.isFinite(input.scrollTop) ? input.scrollTop : 0) + Math.max(0, input.viewportHeight);
   const lastVisible = Math.floor(bottom / Math.max(1, input.rowHeight));
   return lastVisible >= input.total - LOAD_MORE_WITHIN_ROWS;
 }

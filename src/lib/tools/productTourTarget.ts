@@ -1,17 +1,33 @@
 import { clampMenuPosition } from "../branches/menuPosition";
 
-export interface TourRect { left: number; top: number; width: number; height: number }
+export interface TourRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
 /** Prefer space below the control, then above it; keep the card inside the viewport. */
-export function tourPosition(target: TourRect | null, card: { width: number; height: number }, width: number, height: number) {
+export function tourPosition(
+  target: TourRect | null,
+  card: { width: number; height: number },
+  width: number,
+  height: number,
+) {
   const gap = 16;
   const top = target
     ? target.top + target.height + card.height + gap * 2 <= height
       ? target.top + target.height + gap
       : Math.max(gap, target.top - card.height - gap)
     : height - card.height - gap;
-  return clampMenuPosition(target?.left ?? width - card.width - gap, top,
-    card.width, card.height, Math.max(0, width - gap), Math.max(0, height - gap));
+  return clampMenuPosition(
+    target?.left ?? width - card.width - gap,
+    top,
+    card.width,
+    card.height,
+    Math.max(0, width - gap),
+    Math.max(0, height - gap),
+  );
 }
 
 /** A frame is a coalescing opportunity, not a guarantee. An occluded or
@@ -24,8 +40,11 @@ export function tourPosition(target: TourRect | null, card: { width: number; hei
 export const FRAME_FALLBACK_MS = 50;
 
 /** Observe only while a live tour step is mounted; never poll or leave listeners behind. */
-export function observeTourTarget(selector: string, card: HTMLElement,
-  update: (rect: TourRect | null, position: { left: number; top: number }) => void) {
+export function observeTourTarget(
+  selector: string,
+  card: HTMLElement,
+  update: (rect: TourRect | null, position: { left: number; top: number }) => void,
+) {
   let target: HTMLElement | null = null;
   let frame = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -34,8 +53,10 @@ export function observeTourTarget(selector: string, card: HTMLElement,
   resize.observe(card);
 
   function measure() {
-    const next = Array.from(document.querySelectorAll<HTMLElement>(selector)).find(el =>
-      el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden") ?? null;
+    const next =
+      Array.from(document.querySelectorAll<HTMLElement>(selector)).find(
+        (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
+      ) ?? null;
     if (next !== target) {
       if (target) resize.unobserve(target);
       target = next;
@@ -45,19 +66,24 @@ export function observeTourTarget(selector: string, card: HTMLElement,
       }
     }
     const box = target?.getBoundingClientRect();
-    const left = Math.max(0, box?.left ?? 0), top = Math.max(0, box?.top ?? 0);
+    const left = Math.max(0, box?.left ?? 0),
+      top = Math.max(0, box?.top ?? 0);
     const width = Math.max(0, Math.min(innerWidth, box?.right ?? 0) - left);
     const height = Math.max(0, Math.min(innerHeight, box?.bottom ?? 0) - top);
     const rect = width > 0 && height > 0 ? { left, top, width, height } : null;
     const position = tourPosition(rect, card.getBoundingClientRect(), innerWidth, innerHeight);
     const nextSignature = JSON.stringify([rect, position]);
-    if (signature !== nextSignature) { signature = nextSignature; update(rect, position); }
+    if (signature !== nextSignature) {
+      signature = nextSignature;
+      update(rect, position);
+    }
   }
   /** Whichever of the two arrives first measures; the other is cancelled. */
   function run() {
     cancelAnimationFrame(frame);
     if (timer !== null) clearTimeout(timer);
-    frame = 0; timer = null;
+    frame = 0;
+    timer = null;
     measure();
   }
   function schedule() {
@@ -66,15 +92,20 @@ export function observeTourTarget(selector: string, card: HTMLElement,
     timer = setTimeout(run, FRAME_FALLBACK_MS);
   }
   const mutations = new MutationObserver(schedule);
-  mutations.observe(document.body, { childList: true, subtree: true, attributes: true,
-    attributeFilter: ["hidden", "class", "data-tour"] });
+  mutations.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["hidden", "class", "data-tour"],
+  });
   window.addEventListener("resize", schedule);
   window.addEventListener("scroll", schedule, true);
   schedule();
   return () => {
     cancelAnimationFrame(frame);
     if (timer !== null) clearTimeout(timer);
-    resize.disconnect(); mutations.disconnect();
+    resize.disconnect();
+    mutations.disconnect();
     window.removeEventListener("resize", schedule);
     window.removeEventListener("scroll", schedule, true);
   };

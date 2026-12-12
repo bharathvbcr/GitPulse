@@ -108,10 +108,13 @@ export function createCommitDraftStore(options: CommitDraftStoreOptions = {}): C
   // A writable of a string notifies only when the string changes, so moving
   // between two tabs with the same (often empty) draft costs nothing.
   const active = writable("");
-  const sync = () => active.set(activeId === null ? "" : drafts.get(activeId) ?? "");
+  const sync = () => active.set(activeId === null ? "" : (drafts.get(activeId) ?? ""));
 
   const writer = storage
-    ? createDeferredWrite(() => savePersistedDrafts(storage, drafts), options.flushDelayMs ?? DEFAULT_FLUSH_DELAY_MS)
+    ? createDeferredWrite(
+        () => savePersistedDrafts(storage, drafts),
+        options.flushDelayMs ?? DEFAULT_FLUSH_DELAY_MS,
+      )
     : null;
   if (writer) {
     flushOnPageHide(() => writer.flush());

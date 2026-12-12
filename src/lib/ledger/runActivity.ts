@@ -24,7 +24,9 @@ export const RUN_ACTIVITY_ROWS = 400;
  * is ever rewritten to join the two.
  */
 export function runSessionIds(run: Pick<TaskRun, "id" | "session_id">): string[] {
-  const ids = [run.id, run.session_id].filter((id): id is string => typeof id === "string" && id !== "");
+  const ids = [run.id, run.session_id].filter(
+    (id): id is string => typeof id === "string" && id !== "",
+  );
   return [...new Set(ids)];
 }
 
@@ -52,7 +54,9 @@ export function runWindowOf(
 }
 
 /** Reads the rows of `run`, found from its checkout's repository. */
-export function readRunRows(run: Pick<TaskRun, "id" | "session_id" | "cwd">): Promise<LedgerEvent[]> {
+export function readRunRows(
+  run: Pick<TaskRun, "id" | "session_id" | "cwd">,
+): Promise<LedgerEvent[]> {
   return invoke<LedgerEvent[]>("cmd_ledger_tail", {
     repoPath: run.cwd,
     cursor: 0,

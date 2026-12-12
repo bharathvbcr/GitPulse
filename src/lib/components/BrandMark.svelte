@@ -26,8 +26,7 @@
   /** Manvi Fold M geometry on the 320x320 grid (manvi/ui/logo/svg.go, assets/manvi-mark.svg). */
   const MANVI_FOLD_OUTLINE =
     "M58 223L100 97L136 97L160 169L184 97L220 97L262 223L226 223L202 151L178 223L142 223L118 151L94 223Z";
-  const MANVI_FOLD_LIT =
-    "M58 223L94 223L136 97L100 97ZM142 223L178 223L220 97L184 97Z";
+  const MANVI_FOLD_LIT = "M58 223L94 223L136 97L100 97ZM142 223L178 223L220 97L184 97Z";
   /** Manvi's brand palette (manvi/ui/brand/brand.go). */
   const MANVI_PALETTE = {
     plateTop: "#24131b",

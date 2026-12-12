@@ -15,7 +15,12 @@ export interface WorkRefreshObserver {
 
 /** One running refresh plus the latest requested refresh, shared across remounts. */
 export function createWorkRefresh(deps = { load: loadWork, collisions: getCollisionRisk }) {
-  type Job = { repo: string; observer: WorkRefreshObserver; controller: AbortController; force: boolean };
+  type Job = {
+    repo: string;
+    observer: WorkRefreshObserver;
+    controller: AbortController;
+    force: boolean;
+  };
   let running: Job | null = null;
   let pending: Job | null = null;
 
@@ -27,20 +32,33 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
       running = job;
       let error: string | null = null;
       try {
-        const result = await withDeadline(() => deps.load(job.repo, { signal: job.controller.signal, forceGitHub: job.force }), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
+        const result = await withDeadline(
+          () => deps.load(job.repo, { signal: job.controller.signal, forceGitHub: job.force }),
+          WORK_TIMEOUT_MS,
+          { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE },
+        );
         if (!job.controller.signal.aborted) {
           job.observer.projection(result, Date.now());
           // Finish this scan even when status notifications queued another load.
           // Otherwise steady file changes could starve overlap detection forever.
           try {
-            const risk = await withDeadline(() => deps.collisions(job.repo), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
+            const risk = await withDeadline(() => deps.collisions(job.repo), WORK_TIMEOUT_MS, {
+              signal: job.controller.signal,
+              message: WORK_DEADLINE_MESSAGE,
+            });
             validateWorkResponse("cmd_collision_risk", risk);
-            if (!job.controller.signal.aborted) job.observer.collisions(risk, risk.ok ? null : risk.error || "collision check failed");
+            if (!job.controller.signal.aborted)
+              job.observer.collisions(
+                risk,
+                risk.ok ? null : risk.error || "collision check failed",
+              );
           } catch (failure) {
             if (!job.controller.signal.aborted) job.observer.collisions(null, formatError(failure));
           }
         }
-      } catch (failure) { error = formatError(failure); }
+      } catch (failure) {
+        error = formatError(failure);
+      }
       if (!job.controller.signal.aborted) job.observer.finished(error);
       running = null;
     }
@@ -58,7 +76,11 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
      * or a status-driven reload may reuse a fresh read. A request that replaces
      * a queued forced one for the same repository keeps the force.
      */
-    request(repo: string, observer: WorkRefreshObserver, options: { force?: boolean } = {}): () => void {
+    request(
+      repo: string,
+      observer: WorkRefreshObserver,
+      options: { force?: boolean } = {},
+    ): () => void {
       const force = options.force === true || (pending?.force === true && pending.repo === repo);
       pending?.controller.abort();
       if (running && running.repo !== repo) running.controller.abort();

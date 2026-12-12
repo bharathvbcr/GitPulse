@@ -37,7 +37,11 @@
   const GROUP = "sidebar-view";
   const TABS = {
     git: { label: "Git", title: "Show Git branches, worktrees, and changes", icon: GitBranch },
-    graph: { label: "Graph", title: "Browse the commit graph — open or compare commits", icon: GitGraph },
+    graph: {
+      label: "Graph",
+      title: "Browse the commit graph — open or compare commits",
+      icon: GitGraph,
+    },
     files: { label: "Explorer", title: "Browse and search repository files", icon: FolderTree },
   } as const;
 

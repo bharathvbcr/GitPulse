@@ -99,21 +99,27 @@ describe("escalateDeleteDecision", () => {
       ).message,
     ).toBeNull();
     expect(
-      escalateDeleteDecision("refusing to force-delete 'main': it resolves to the repository's default branch", branch)
-        .message,
+      escalateDeleteDecision(
+        "refusing to force-delete 'main': it resolves to the repository's default branch",
+        branch,
+      ).message,
     ).toBeNull();
     expect(escalateDeleteDecision("fatal: nope", branch).message).toBeNull();
   });
 
   it("includes the ahead count in the escalation copy", () => {
-    const message = escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branch).message ?? "";
+    const message =
+      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branch).message ??
+      "";
     expect(message).toContain("3 commits not on main");
   });
 
   it("singularises one commit", () => {
     const message =
-      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branchInfo({ commits_ahead_of_base: 1 }))
-        .message ?? "";
+      escalateDeleteDecision(
+        "error: the branch 'feat/x' is not fully merged.",
+        branchInfo({ commits_ahead_of_base: 1 }),
+      ).message ?? "";
     expect(message).toContain("1 commit not on main");
     expect(message).not.toContain("1 commits");
   });
@@ -129,7 +135,9 @@ describe("escalateDeleteDecision", () => {
   });
 
   it("omits gone-upstream wording when the upstream still exists", () => {
-    const message = escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branch).message ?? "";
+    const message =
+      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branch).message ??
+      "";
     expect(message).not.toContain("upstream is gone");
   });
 
@@ -143,7 +151,9 @@ describe("escalateDeleteDecision", () => {
   });
 
   it("carries a freshness caveat so a stale menu snapshot cannot pose as live data", () => {
-    const message = escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branch).message ?? "";
+    const message =
+      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branch).message ??
+      "";
     expect(message.toLowerCase()).toContain("last refresh");
   });
 });

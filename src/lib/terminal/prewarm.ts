@@ -71,7 +71,13 @@ export function whenIdle(run: () => void, delayMs: number): () => void {
   const timer = setTimeout(() => {
     if (cancelled) return;
     if (typeof requestIdleCallback === "function") {
-      idleHandle = requestIdleCallback(() => { idleHandle = null; if (!cancelled) run(); }, { timeout: PREWARM_IDLE_TIMEOUT_MS });
+      idleHandle = requestIdleCallback(
+        () => {
+          idleHandle = null;
+          if (!cancelled) run();
+        },
+        { timeout: PREWARM_IDLE_TIMEOUT_MS },
+      );
     } else {
       run();
     }
@@ -79,7 +85,8 @@ export function whenIdle(run: () => void, delayMs: number): () => void {
   return () => {
     cancelled = true;
     clearTimeout(timer);
-    if (idleHandle !== null && typeof cancelIdleCallback === "function") cancelIdleCallback(idleHandle);
+    if (idleHandle !== null && typeof cancelIdleCallback === "function")
+      cancelIdleCallback(idleHandle);
   };
 }
 
@@ -113,7 +120,12 @@ export function createPrewarmLedger(max: number = PREWARM_MAX, page: PageWarmCou
   return {
     /** The next tab to warm, or null: bounded by the page's count against `input.max` (else `max`) and one at a time. */
     plan(input: Omit<PrewarmInput, "warmed" | "busy">): string | null {
-      return nextPrewarm({ ...input, warmed: page.count, busy: settling.size > 0, max: input.max ?? max });
+      return nextPrewarm({
+        ...input,
+        warmed: page.count,
+        busy: settling.size > 0,
+        max: input.max ?? max,
+      });
     },
     /** Takes `id` over and records it, in that order, as one step. */
     begin(id: string, now: number, takeOver: (id: string) => void): void {
@@ -126,11 +138,19 @@ export function createPrewarmLedger(max: number = PREWARM_MAX, page: PageWarmCou
      * Ends the settling of every tab whose status is settled, that is gone, or
      * that has been settling too long; returns the ids released.
      */
-    settle(now: number, statusOf: (id: string) => string | undefined, exists: (id: string) => boolean): string[] {
+    settle(
+      now: number,
+      statusOf: (id: string) => string | undefined,
+      exists: (id: string) => boolean,
+    ): string[] {
       const released: string[] = [];
       for (const [id, since] of settling) {
         const status = statusOf(id);
-        if (!exists(id) || (status !== undefined && SETTLED_STATUSES.has(status)) || now - since >= PREWARM_SETTLE_MAX_MS) {
+        if (
+          !exists(id) ||
+          (status !== undefined && SETTLED_STATUSES.has(status)) ||
+          now - since >= PREWARM_SETTLE_MAX_MS
+        ) {
           settling.delete(id);
           released.push(id);
         }

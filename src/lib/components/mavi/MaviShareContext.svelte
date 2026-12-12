@@ -17,7 +17,8 @@
 
   const uid = $props.id();
 
-  let { targetKey, disabledReason = null }: { targetKey: string; disabledReason?: string | null } = $props();
+  let { targetKey, disabledReason = null }: { targetKey: string; disabledReason?: string | null } =
+    $props();
 
   let open = $state(false);
   let busy = $state<string | null>(null);
@@ -42,7 +43,10 @@
     return maviStore.records
       .filter((r) => r.key !== targetKey)
       .map((record) => ({ record, inPane: shown.has(record.key) }))
-      .sort((a, b) => Number(b.inPane) - Number(a.inPane) || b.record.lastActivityAt - a.record.lastActivityAt);
+      .sort(
+        (a, b) =>
+          Number(b.inPane) - Number(a.inPane) || b.record.lastActivityAt - a.record.lastActivityAt,
+      );
   });
 
   let pending = $derived(new Set((maviStore.sharedContext[targetKey] ?? []).map((c) => c.fromKey)));

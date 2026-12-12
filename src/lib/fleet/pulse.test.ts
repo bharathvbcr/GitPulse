@@ -94,7 +94,11 @@ describe("fleetPulse", () => {
   it("sums the series bucket for bucket across repositories", () => {
     const rows = [
       row({ commits: readCell(commits({ daily: series({ 0: 2, 5: 1 }) }), null) }),
-      row({ path: "/repo/b", label: "b", commits: readCell(commits({ daily: series({ 0: 3 }) }), null) }),
+      row({
+        path: "/repo/b",
+        label: "b",
+        commits: readCell(commits({ daily: series({ 0: 3 }) }), null),
+      }),
     ];
     const pulse = fleetPulse(rows);
     expect(pulse.windowDays).toBe(WINDOW);
@@ -129,8 +133,16 @@ describe("fleetPulse", () => {
   it("excludes a row whose window does not line up rather than adding it at the wrong offset", () => {
     const rows = [
       row({ commits: readCell(commits({ daily: series({ 0: 2 }) }), null) }),
-      row({ path: "/b", label: "b", commits: readCell(commits({ daily: series({ 0: 9 }, 30) }), null) }),
-      row({ path: "/c", label: "c", commits: readCell(commits({ daily: series({ 0: 1 }) }), null) }),
+      row({
+        path: "/b",
+        label: "b",
+        commits: readCell(commits({ daily: series({ 0: 9 }, 30) }), null),
+      }),
+      row({
+        path: "/c",
+        label: "c",
+        commits: readCell(commits({ daily: series({ 0: 1 }) }), null),
+      }),
     ];
     const pulse = fleetPulse(rows);
     expect(pulse.windowDays, "the modal window wins").toBe(WINDOW);
@@ -140,7 +152,11 @@ describe("fleetPulse", () => {
   });
 
   it("rejects a series whose length disagrees with its own declared window", () => {
-    const broken = { ...commits({ daily: series({ 0: 5 }) }), windowDays: WINDOW, daily: [1, 2, 3] };
+    const broken = {
+      ...commits({ daily: series({ 0: 5 }) }),
+      windowDays: WINDOW,
+      daily: [1, 2, 3],
+    };
     const rows = [
       row({ commits: readCell(commits({ daily: series({ 0: 2 }) }), null) }),
       row({ path: "/b", label: "b", commits: readCell(broken, null) }),
@@ -164,7 +180,11 @@ describe("fleetPulse", () => {
     // trend has to come off the fleet's own series.
     const rows = [
       row({ commits: readCell(commits({ daily: series({ 1: 4 }) }), null) }),
-      row({ path: "/b", label: "b", commits: readCell(commits({ daily: series({ 9: 2 }) }), null) }),
+      row({
+        path: "/b",
+        label: "b",
+        commits: readCell(commits({ daily: series({ 9: 2 }) }), null),
+      }),
     ];
     const pulse = fleetPulse(rows);
     expect(pulse.trend.recent).toBe(4);
@@ -174,9 +194,16 @@ describe("fleetPulse", () => {
 
   it("names the busiest repositories and the ones that have gone quiet", () => {
     const rows = [
-      row({ label: "busy", commits: readCell(commits({ daily: series({ 0: 9 }), recent: 9 }), null) }),
+      row({
+        label: "busy",
+        commits: readCell(commits({ daily: series({ 0: 9 }), recent: 9 }), null),
+      }),
       row({ path: "/b", label: "quiet", commits: readCell(commits({ daily: series() }), null) }),
-      row({ path: "/c", label: "some", commits: readCell(commits({ daily: series({ 2: 1 }), recent: 1 }), null) }),
+      row({
+        path: "/c",
+        label: "some",
+        commits: readCell(commits({ daily: series({ 2: 1 }), recent: 1 }), null),
+      }),
     ];
     const pulse = fleetPulse(rows);
     expect(pulse.busiest.map((r) => r.label)).toEqual(["busy", "some"]);
@@ -219,12 +246,18 @@ describe("fleetLanguageMix", () => {
     // A 200-line all-Rust repository and a 200,000-line all-TypeScript one do
     // not make a fleet that is half Rust.
     const rows = [
-      row({ loc: readCell({ lines: 200, language: "Rust", languages: [language("Rust", 200, 100)] }, 1) }),
+      row({
+        loc: readCell({ lines: 200, language: "Rust", languages: [language("Rust", 200, 100)] }, 1),
+      }),
       row({
         path: "/b",
         label: "b",
         loc: readCell(
-          { lines: 200_000, language: "TypeScript", languages: [language("TypeScript", 200_000, 100)] },
+          {
+            lines: 200_000,
+            language: "TypeScript",
+            languages: [language("TypeScript", 200_000, 100)],
+          },
           1,
         ),
       }),
@@ -257,7 +290,11 @@ describe("fleetLanguageMix", () => {
     // has neither. Reporting them the same would make a rescan look pointless.
     const rows = [
       row({ loc: readCell({ lines: 100, language: "Go", languages: [language("Go", 100)] }, 1) }),
-      row({ path: "/b", label: "b", loc: readCell({ lines: 50, language: null, languages: [] }, 1) }),
+      row({
+        path: "/b",
+        label: "b",
+        loc: readCell({ lines: 50, language: null, languages: [] }, 1),
+      }),
       row({ path: "/c", label: "c", loc: UNSCANNED }),
     ];
     const mix = fleetLanguageMix(rows);
@@ -268,7 +305,9 @@ describe("fleetLanguageMix", () => {
 
   it("carries a capped language scan through as a floor", () => {
     const rows = [
-      row({ loc: readCell({ lines: 10, language: "Go", languages: [language("Go", 10)] }, 1, true) }),
+      row({
+        loc: readCell({ lines: 10, language: "Go", languages: [language("Go", 10)] }, 1, true),
+      }),
     ];
     expect(fleetLanguageMix(rows).partial).toBe(true);
   });

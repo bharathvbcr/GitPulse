@@ -130,9 +130,11 @@ export function buildFileRail(input: RailInput): FileRail {
   }
 
   if (input.selectionKind === "file") {
-    const sides = input.statuses.flatMap((file) => file.is_staged && hasUnstagedChanges(file)
-      ? [statusForSide(file, true), statusForSide(file, false)]
-      : [statusForSide(file, file.is_staged)]);
+    const sides = input.statuses.flatMap((file) =>
+      file.is_staged && hasUnstagedChanges(file)
+        ? [statusForSide(file, true), statusForSide(file, false)]
+        : [statusForSide(file, file.is_staged)],
+    );
     const entries = sides.map((file) => ({
       path: file.path,
       oldPath: file.old_path ?? undefined,

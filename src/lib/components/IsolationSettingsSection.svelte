@@ -12,11 +12,7 @@
     saveIsolationPolicy,
     setContainerRuntime,
   } from "../stores/isolationStore";
-  import type {
-    ContainerRuntimeKind,
-    EgressMode,
-    IsolationPosture,
-  } from "../isolation/types";
+  import type { ContainerRuntimeKind, EgressMode, IsolationPosture } from "../isolation/types";
 
   let {
     active = true,
@@ -45,7 +41,8 @@
     {
       value: "contained",
       label: "Contained",
-      title: "Provider-first sandbox (Claude/Codex/Agy) or Waylode Seatbelt/bwrap for Grok and shells",
+      title:
+        "Provider-first sandbox (Claude/Codex/Agy) or Waylode Seatbelt/bwrap for Grok and shells",
     },
     {
       value: "container",
@@ -60,8 +57,16 @@
     title: string;
   }[] = [
     { value: "open", label: "Open", title: "Allow outbound network connections" },
-    { value: "allowlist", label: "Allowlist", title: "Only allow listed domains through the egress proxy" },
-    { value: "deny_all", label: "Offline", title: "Disable outbound network access (--network=none)" },
+    {
+      value: "allowlist",
+      label: "Allowlist",
+      title: "Only allow listed domains through the egress proxy",
+    },
+    {
+      value: "deny_all",
+      label: "Offline",
+      title: "Disable outbound network access (--network=none)",
+    },
   ];
 
   const RUNTIME_LABELS: Record<ContainerRuntimeKind, string> = {

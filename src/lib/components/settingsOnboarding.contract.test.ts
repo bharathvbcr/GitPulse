@@ -10,7 +10,11 @@ import { describe, expect, it } from "vitest";
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
 describe("Settings panels load once (SO-1)", () => {
-  for (const name of ["LappiSettings.svelte", "HostLoadSetting.svelte", "SessionAlertSettings.svelte"]) {
+  for (const name of [
+    "LappiSettings.svelte",
+    "HostLoadSetting.svelte",
+    "SessionAlertSettings.svelte",
+  ]) {
     const source = read(name);
     it(`${name} gates its load effect on one recorded attempt, not on success`, () => {
       // `!loaded && !busy` re-fires as `busy` settles after every rejection.
@@ -31,7 +35,7 @@ describe("Settings panels load once (SO-1)", () => {
     // The two original switches, the incremental-compilation switch, the
     // memory profile select and the end-at-the-cap (terminate) switch.
     expect(source.match(/disabled=\{busy \|\| !readOk/g)).toHaveLength(5);
-    expect(source).toContain("disabled={busy || !readOk || supervisor !== \"act\"}");
+    expect(source).toContain('disabled={busy || !readOk || supervisor !== "act"}');
     // The segments (command gate, memory supervisor, lease mode, slot count)
     // save only after a read.
     expect(source.match(/if \(readOk && !busy\)/g)).toHaveLength(4);
@@ -160,11 +164,13 @@ describe("Run setup from Settings (SO-3)", () => {
 
   it("points the Run setup button at that function, not a bare dispatch", () => {
     expect(settings).toContain("onclick={runToolsSetup}");
-    expect(settings).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/);
+    expect(settings).not.toMatch(
+      /onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/,
+    );
   });
 
   it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {
-    expect(wizard).toContain("style=\"z-index: {LAYERS.PROMPT}\"");
+    expect(wizard).toContain('style="z-index: {LAYERS.PROMPT}"');
     expect(wizard).not.toMatch(/\bz-50\b/);
   });
 });

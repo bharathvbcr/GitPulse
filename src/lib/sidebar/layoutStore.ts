@@ -1,9 +1,6 @@
 import { writable, type Readable } from "svelte/store";
 import { handleTablistKeydown } from "../dom/tablist";
-import {
-  SIDEBAR_DEFAULT_WIDTH,
-  clampSidebarWidth,
-} from "./metrics";
+import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from "./metrics";
 
 export const STORAGE_KEY = "gitpulse_sidebar_layout";
 export const SECTION_STORAGE_KEY = "gitpulse_sidebar_sections";
@@ -79,13 +76,8 @@ export function loadLayout(raw: string | null): SidebarLayout {
   const record = parsed as Record<string, unknown>;
   return {
     width:
-      typeof record.width === "number"
-        ? clampSidebarWidth(record.width)
-        : DEFAULT_LAYOUT.width,
-    collapsed:
-      typeof record.collapsed === "boolean"
-        ? record.collapsed
-        : DEFAULT_LAYOUT.collapsed,
+      typeof record.width === "number" ? clampSidebarWidth(record.width) : DEFAULT_LAYOUT.width,
+    collapsed: typeof record.collapsed === "boolean" ? record.collapsed : DEFAULT_LAYOUT.collapsed,
   };
 }
 
@@ -114,10 +106,7 @@ export function loadSections(raw: string | null): SidebarSections {
   const record = parsed as Record<string, unknown>;
   return {
     staged: typeof record.staged === "boolean" ? record.staged : DEFAULT_SECTIONS.staged,
-    unstaged:
-      typeof record.unstaged === "boolean"
-        ? record.unstaged
-        : DEFAULT_SECTIONS.unstaged,
+    unstaged: typeof record.unstaged === "boolean" ? record.unstaged : DEFAULT_SECTIONS.unstaged,
   };
 }
 
@@ -163,7 +152,8 @@ export function createLayoutStore(): LayoutStore {
     // Synchronous persistence IS the contract (tests pin it): every mutation
     // is user-deliberate. Drag streams bypass this via setWidthLive below —
     // the CALLER owns that policy because it owns the gesture lifecycle.
-    setWidth: (px: number) => update((current) => commit({ ...current, width: clampSidebarWidth(px) })),
+    setWidth: (px: number) =>
+      update((current) => commit({ ...current, width: clampSidebarWidth(px) })),
     /** In-memory-only width update for high-frequency drag streams; pair
      * with one final setWidth(current width) on gesture end to persist. */
     setWidthLive: (px: number) =>
@@ -276,7 +266,8 @@ export function resolveFileOpen(options: {
   }
   if (options.altKey) return "split";
   const target = normalizeSidebarOpenTarget(options.defaultTarget);
-  const base: ResolvedFileOpen = target === "auto" ? (options.terminalActive ? "split" : "code") : target;
+  const base: ResolvedFileOpen =
+    target === "auto" ? (options.terminalActive ? "split" : "code") : target;
   if (options.metaOrCtrlKey) return base === "code" ? "tab" : "code";
   return base;
 }

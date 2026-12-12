@@ -29,14 +29,33 @@ import { wallClockBudget } from "../testing/wallClock";
 /** Deterministic PRNG, so a failure is reproducible from its seed alone. */
 function rng(seed: number): () => number {
   let state = seed >>> 0;
-  return () => (state = (state * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
 }
 
-const ATOMS = ["a", "b", "ab", "aa", "[a-z]", "[a-b]", "[0-9]", "\\d", "\\w", "\\s", ".", "x", "foo", "bar", "_"];
+const ATOMS = [
+  "a",
+  "b",
+  "ab",
+  "aa",
+  "[a-z]",
+  "[a-b]",
+  "[0-9]",
+  "\\d",
+  "\\w",
+  "\\s",
+  ".",
+  "x",
+  "foo",
+  "bar",
+  "_",
+];
 const QUANTS = ["*", "+", "{1,}", "{2,}", "{2,4}", "{3}", "{1}", "?", ""];
 
 function generatePattern(next: () => number): string {
-  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
   const branches: string[] = [];
   for (let b = 0; b < 1 + Math.floor(next() * 4); b += 1) {
     let piece = "";

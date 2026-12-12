@@ -15,7 +15,11 @@
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import { hostPlatform } from "../stores/platformStore";
   import { keepsTerminalsRunning, withKeepTerminalsRunning } from "../terminal/agentDefaults";
   import { readTerminalBackend, type TerminalBackendStatus } from "../terminal/quitChoice";

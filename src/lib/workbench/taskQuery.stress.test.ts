@@ -38,20 +38,60 @@ const NAMES: Record<string, { name: string; identity_key: string }> = {
 const ctx: QueryContext = { repository: (id) => NAMES[id], nowSec: 1_000 };
 
 function randomCard(r: () => number, i: number): TaskCard {
-  const pick = <T,>(xs: readonly T[]) => xs[Math.floor(r() * xs.length)];
+  const pick = <T>(xs: readonly T[]) => xs[Math.floor(r() * xs.length)];
   return {
-    id: `t${i}`, revision: 1, updated_at: 1, title: pick(["Crash on save", "Slow start", "flaky test", ""]),
-    kind: pick(KINDS), status: pick(STATUSES), priority: Math.floor(r() * 4), severity: pick(SEVERITIES),
-    owner: pick(OWNERS), due_at: pick([null, 0, 500, 1_500, 1_000 + 30 * 86_400]),
-    labels: LABELS.filter(() => r() < 0.4), repository_ids: REPOS.filter(() => r() < 0.5),
-    primary_repository_id: "r1", home_workspace_id: null, position: i, archived: false, completed_at: null,
+    id: `t${i}`,
+    revision: 1,
+    updated_at: 1,
+    title: pick(["Crash on save", "Slow start", "flaky test", ""]),
+    kind: pick(KINDS),
+    status: pick(STATUSES),
+    priority: Math.floor(r() * 4),
+    severity: pick(SEVERITIES),
+    owner: pick(OWNERS),
+    due_at: pick([null, 0, 500, 1_500, 1_000 + 30 * 86_400]),
+    labels: LABELS.filter(() => r() < 0.4),
+    repository_ids: REPOS.filter(() => r() < 0.5),
+    primary_repository_id: "r1",
+    home_workspace_id: null,
+    position: i,
+    archived: false,
+    completed_at: null,
   };
 }
 
 const FILTERS = [
-  "is:bug", "type:feature", "is:bugs", "priority:urgent", "p:p2", "status:ready", "status:open", "status:in-progress",
-  "owner:pat", "owner:none", "label:ui", 'label:"needs review"', "label:none", "severity:high", "severity:none",
-  "repo:pulse", "repo:r3", "repo:acme", "repo:git", "repo:code", "repo:me/code/tools", "repo:co", "is:open", "is:closed", "is:unassigned", "is:overdue", "due:overdue", "due:soon", "due:none", "due:any", "due:later",
+  "is:bug",
+  "type:feature",
+  "is:bugs",
+  "priority:urgent",
+  "p:p2",
+  "status:ready",
+  "status:open",
+  "status:in-progress",
+  "owner:pat",
+  "owner:none",
+  "label:ui",
+  'label:"needs review"',
+  "label:none",
+  "severity:high",
+  "severity:none",
+  "repo:pulse",
+  "repo:r3",
+  "repo:acme",
+  "repo:git",
+  "repo:code",
+  "repo:me/code/tools",
+  "repo:co",
+  "is:open",
+  "is:closed",
+  "is:unassigned",
+  "is:overdue",
+  "due:overdue",
+  "due:soon",
+  "due:none",
+  "due:any",
+  "due:later",
 ];
 
 function randomQuery(r: () => number): string {
@@ -59,10 +99,12 @@ function randomQuery(r: () => number): string {
   const n = Math.floor(r() * 6);
   for (let i = 0; i < n; i++) {
     const roll = r();
-    if (roll < 0.6) parts.push(`${r() < 0.25 ? "-" : ""}${FILTERS[Math.floor(r() * FILTERS.length)]}`);
+    if (roll < 0.6)
+      parts.push(`${r() < 0.25 ? "-" : ""}${FILTERS[Math.floor(r() * FILTERS.length)]}`);
     else if (roll < 0.75) parts.push(["crash", "slow", "-flaky", "save"][Math.floor(r() * 4)]);
-    else if (roll < 0.85) parts.push(["priority:huge", "status:nope", "due:never", "is:", "-"][Math.floor(r() * 5)]);
-    else parts.push(["https://x.y", "10:30", "\"quoted words\"", "!!", "été"][Math.floor(r() * 5)]);
+    else if (roll < 0.85)
+      parts.push(["priority:huge", "status:nope", "due:never", "is:", "-"][Math.floor(r() * 5)]);
+    else parts.push(["https://x.y", "10:30", '"quoted words"', "!!", "été"][Math.floor(r() * 5)]);
   }
   return parts.join(" ".repeat(1 + Math.floor(r() * 3)));
 }
@@ -87,26 +129,48 @@ function oracle(card: TaskCard, query: string): boolean {
     const parts: string[] = [];
     let part = "";
     for (const ch of identity) {
-      if (ch === "/" || ch === ":" || ch === "@" || ch === "\\") { parts.push(part); part = ""; } else part += ch;
+      if (ch === "/" || ch === ":" || ch === "@" || ch === "\\") {
+        parts.push(part);
+        part = "";
+      } else part += ch;
     }
     parts.push(part);
     return parts.some((p) => p === needle || (p.endsWith(".git") && p.slice(0, -4) === needle));
   };
-  const repoHas = (needle: string) => card.repository_ids.some((id) => id === needle || named(id, needle));
+  const repoHas = (needle: string) =>
+    card.repository_ids.some((id) => id === needle || named(id, needle));
   const table: Record<string, [string, () => boolean]> = {
-    "is:bug": ["kind", () => kind === "bug"], "type:feature": ["kind", () => kind === "feature"], "is:bugs": ["kind", () => kind === "bug" || kind === "bugs"],
-    "priority:urgent": ["priority", () => card.priority === 0], "p:p2": ["priority", () => card.priority === 2],
-    "status:ready": ["status", () => card.status === "ready"], "status:open": ["status", () => card.status !== "done"],
+    "is:bug": ["kind", () => kind === "bug"],
+    "type:feature": ["kind", () => kind === "feature"],
+    "is:bugs": ["kind", () => kind === "bug" || kind === "bugs"],
+    "priority:urgent": ["priority", () => card.priority === 0],
+    "p:p2": ["priority", () => card.priority === 2],
+    "status:ready": ["status", () => card.status === "ready"],
+    "status:open": ["status", () => card.status !== "done"],
     "status:in-progress": ["status", () => card.status === ("in_progress" satisfies TaskStatus)],
-    "owner:pat": ["owner", () => owner === "pat"], "owner:none": ["owner", () => owner === ""],
-    "label:ui": ["label", () => labels.includes("ui")], 'label:"needs review"': ["label", () => labels.includes("needs review")], "label:none": ["label", () => labels.length === 0],
-    "severity:high": ["severity", () => sev === "high"], "severity:none": ["severity", () => sev === ""],
-    "repo:pulse": ["repo", () => repoHas("pulse")], "repo:r3": ["repo", () => repoHas("r3")], "repo:acme": ["repo", () => repoHas("acme")],
-    "repo:git": ["repo", () => repoHas("git")], "repo:code": ["repo", () => repoHas("code")], "repo:me/code/tools": ["repo", () => repoHas("me/code/tools")], "repo:co": ["repo", () => repoHas("co")],
-    "is:open": ["status", () => card.status !== "done"], "is:closed": ["status", () => card.status === "done"],
-    "is:unassigned": ["owner", () => owner === ""], "is:overdue": ["due", () => due === "overdue"],
-    "due:overdue": ["due", () => due === "overdue"], "due:soon": ["due", () => due === "soon"], "due:none": ["due", () => due === "none"],
-    "due:any": ["due", () => due !== "none"], "due:later": ["due", () => due === "later"],
+    "owner:pat": ["owner", () => owner === "pat"],
+    "owner:none": ["owner", () => owner === ""],
+    "label:ui": ["label", () => labels.includes("ui")],
+    'label:"needs review"': ["label", () => labels.includes("needs review")],
+    "label:none": ["label", () => labels.length === 0],
+    "severity:high": ["severity", () => sev === "high"],
+    "severity:none": ["severity", () => sev === ""],
+    "repo:pulse": ["repo", () => repoHas("pulse")],
+    "repo:r3": ["repo", () => repoHas("r3")],
+    "repo:acme": ["repo", () => repoHas("acme")],
+    "repo:git": ["repo", () => repoHas("git")],
+    "repo:code": ["repo", () => repoHas("code")],
+    "repo:me/code/tools": ["repo", () => repoHas("me/code/tools")],
+    "repo:co": ["repo", () => repoHas("co")],
+    "is:open": ["status", () => card.status !== "done"],
+    "is:closed": ["status", () => card.status === "done"],
+    "is:unassigned": ["owner", () => owner === ""],
+    "is:overdue": ["due", () => due === "overdue"],
+    "due:overdue": ["due", () => due === "overdue"],
+    "due:soon": ["due", () => due === "soon"],
+    "due:none": ["due", () => due === "none"],
+    "due:any": ["due", () => due !== "none"],
+    "due:later": ["due", () => due === "later"],
   };
   const groups = new Map<string, boolean>();
   // A run of non-space, keeping a quoted value with its key (`label:"needs review"`).
@@ -119,7 +183,10 @@ function oracle(card: TaskCard, query: string): boolean {
     if (entry) {
       if (applied++ >= MAX_QUERY_TERMS) continue;
       const holds = entry[1]();
-      if (negated) { if (holds) return false; continue; }
+      if (negated) {
+        if (holds) return false;
+        continue;
+      }
       groups.set(entry[0], (groups.get(entry[0]) ?? false) || holds);
     } else if (negated && body === "flaky") {
       if (applied++ >= MAX_QUERY_TERMS) continue;
@@ -133,14 +200,17 @@ describe("taskQuery under random input", () => {
   it("agrees with the longhand reading on 20,000 card/query pairs", () => {
     const r = rng(0x5eed);
     const cards = Array.from({ length: 200 }, (_, i) => randomCard(r, i));
-    let checked = 0, matched = 0;
+    let checked = 0,
+      matched = 0;
     for (let q = 0; q < 100; q++) {
       const query = randomQuery(r);
       const parsed = parseTaskQuery(query);
       for (const card of cards) {
         const got = cardMatchesQuery(card, parsed, ctx);
-        if (got !== oracle(card, query)) throw new Error(`disagree on ${JSON.stringify(query)} for ${JSON.stringify(card)}`);
-        checked++; if (got) matched++;
+        if (got !== oracle(card, query))
+          throw new Error(`disagree on ${JSON.stringify(query)} for ${JSON.stringify(card)}`);
+        checked++;
+        if (got) matched++;
       }
     }
     expect(checked).toBe(20_000);
@@ -173,8 +243,12 @@ describe("taskQuery under random input", () => {
       const before = parseTaskQuery(query);
       for (const term of before.terms) {
         const after = parseTaskQuery(removeQueryTerm(query, term));
-        const key = (t: { key: string; value: string; negated: boolean }) => `${t.negated ? "-" : ""}${t.key}:${t.value}`;
-        const expected = before.terms.filter((other) => other !== term).map(key).sort();
+        const key = (t: { key: string; value: string; negated: boolean }) =>
+          `${t.negated ? "-" : ""}${t.key}:${t.value}`;
+        const expected = before.terms
+          .filter((other) => other !== term)
+          .map(key)
+          .sort();
         expect(after.terms.map(key).sort()).toEqual(expected);
         expect(after.text).toBe(before.text);
       }
@@ -202,7 +276,12 @@ describe("taskQuery under random input", () => {
   it("filters 5,000 cards with 32 filters well inside a frame", () => {
     const r = rng(1);
     const cards = Array.from({ length: 5_000 }, (_, i) => randomCard(r, i));
-    const parsed = parseTaskQuery(FILTERS.concat(FILTERS).slice(0, MAX_QUERY_TERMS).map((f, i) => (i % 3 ? f : `-${f}`)).join(" "));
+    const parsed = parseTaskQuery(
+      FILTERS.concat(FILTERS)
+        .slice(0, MAX_QUERY_TERMS)
+        .map((f, i) => (i % 3 ? f : `-${f}`))
+        .join(" "),
+    );
     expect(parsed.terms).toHaveLength(MAX_QUERY_TERMS);
     let best = Infinity;
     for (let run = 0; run < 5; run++) {

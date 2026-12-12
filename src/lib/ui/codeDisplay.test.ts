@@ -21,12 +21,9 @@ describe("diff layout", () => {
     expect(DIFF_LAYOUTS).toEqual(["unified", "split"]);
   });
 
-  it.each([["side-by-side"], [""], [null], [undefined], [0], [{}]])(
-    "rejects %p",
-    (value) => {
-      expect(isDiffLayout(value)).toBe(false);
-    },
-  );
+  it.each([["side-by-side"], [""], [null], [undefined], [0], [{}]])("rejects %p", (value) => {
+    expect(isDiffLayout(value)).toBe(false);
+  });
 });
 
 describe("tab width", () => {

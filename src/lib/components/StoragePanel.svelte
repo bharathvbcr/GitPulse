@@ -216,7 +216,9 @@
 
   let commitGraph = $derived(commitGraphHint(report?.commit_graph));
   // The headline is built from the action alone; the metric's error text is the reason.
-  let failure = $derived(errorMsg ? describeFailure({ verb: "scan", object: "disk usage" }, errorMsg) : null);
+  let failure = $derived(
+    errorMsg ? describeFailure({ verb: "scan", object: "disk usage" }, errorMsg) : null,
+  );
   let hygieneGaps = $derived.by(() => {
     const current = report;
     if (!current) return [] as ArtifactDir[];
@@ -259,10 +261,7 @@
   function clearHistory() {
     const path = $repoStore.currentPath;
     if (!path) return;
-    saveHistory(
-      persistentStorage(),
-      clearRepoHistory(readHistory(), repoKey(path)),
-    );
+    saveHistory(persistentStorage(), clearRepoHistory(readHistory(), repoKey(path)));
     bumpHistory();
   }
 
@@ -273,7 +272,9 @@
     if (!current) return null;
     const lines: string[] = [];
     lines.push(`Storage report — ${current.repo_path}`);
-    lines.push(`Scanned ${formatSnapshotTime(current.generated_at_epoch_secs * 1000)} in ${current.scan.elapsed_ms} ms${current.scan.truncated ? " (TRUNCATED)" : ""}`);
+    lines.push(
+      `Scanned ${formatSnapshotTime(current.generated_at_epoch_secs * 1000)} in ${current.scan.elapsed_ms} ms${current.scan.truncated ? " (TRUNCATED)" : ""}`,
+    );
     lines.push("");
     lines.push(`Total: ${humanBytes(current.totals.grand_bytes)}`);
     lines.push(`  Git data:     ${humanBytes(current.totals.git_dir_bytes)}`);
@@ -282,12 +283,18 @@
     lines.push(`  Other files:  ${humanBytes(otherWorktreeBytes)}`);
     lines.push("");
     lines.push("Git internals:");
-    lines.push(`  packfiles: ${humanBytes(current.git.pack_bytes)} in ${current.git.pack_file_count} pack(s)`);
-    lines.push(`  loose objects: ${humanBytes(current.git.loose_bytes)} (${current.git.loose_object_count})${current.git.gc_recommended ? " — git gc recommended" : ""}`);
+    lines.push(
+      `  packfiles: ${humanBytes(current.git.pack_bytes)} in ${current.git.pack_file_count} pack(s)`,
+    );
+    lines.push(
+      `  loose objects: ${humanBytes(current.git.loose_bytes)} (${current.git.loose_object_count})${current.git.gc_recommended ? " — git gc recommended" : ""}`,
+    );
     lines.push(`  reflogs: ${humanBytes(current.git.reflog_bytes)}`);
     if (current.git.lfs_bytes > 0) lines.push(`  LFS: ${humanBytes(current.git.lfs_bytes)}`);
-    if (current.git.modules_bytes > 0) lines.push(`  submodules (.git/modules): ${humanBytes(current.git.modules_bytes)}`);
-    if (current.git.worktrees_admin_bytes > 0) lines.push(`  worktree admin: ${humanBytes(current.git.worktrees_admin_bytes)}`);
+    if (current.git.modules_bytes > 0)
+      lines.push(`  submodules (.git/modules): ${humanBytes(current.git.modules_bytes)}`);
+    if (current.git.worktrees_admin_bytes > 0)
+      lines.push(`  worktree admin: ${humanBytes(current.git.worktrees_admin_bytes)}`);
     lines.push(`  index: ${humanBytes(current.git.index_bytes)}`);
     lines.push(`  other: ${humanBytes(current.git.other_bytes)}`);
     if (current.artifacts.length > 0) {
@@ -317,7 +324,9 @@
       }
     }
     lines.push("");
-    lines.push(`Branches: ${current.branches.local_count} local, ${current.branches.remote_tracking_count} remote-tracking; ${current.branches.merged_stale_count} merged-stale, ${current.branches.gone_upstream_count} upstream-gone`);
+    lines.push(
+      `Branches: ${current.branches.local_count} local, ${current.branches.remote_tracking_count} remote-tracking; ${current.branches.merged_stale_count} merged-stale, ${current.branches.gone_upstream_count} upstream-gone`,
+    );
     if (series.length >= 2) {
       lines.push("");
       for (const [label, delta] of [
@@ -365,7 +374,6 @@
     recordedAt = null;
     return untrack(() => storageMetric.subscribe(path, (snap) => applySnapshot(path, snap)));
   });
-
 </script>
 
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans overflow-hidden">

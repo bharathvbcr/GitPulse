@@ -354,7 +354,9 @@ function readManifest(manifestPath) {
   if (before.isSymbolicLink()) throw new Error(`refusing symbolic link manifest: ${manifestPath}`);
   if (!before.isFile()) throw new Error(`refusing non-regular manifest: ${manifestPath}`);
   if (before.size > MAX_MANIFEST_BYTES) {
-    throw new Error(`manifest is too large (${before.size} bytes; maximum ${MAX_MANIFEST_BYTES}): ${manifestPath}`);
+    throw new Error(
+      `manifest is too large (${before.size} bytes; maximum ${MAX_MANIFEST_BYTES}): ${manifestPath}`,
+    );
   }
 
   const fd = openSync(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -362,7 +364,9 @@ function readManifest(manifestPath) {
     const opened = fstatSync(fd);
     if (!opened.isFile()) throw new Error(`refusing non-regular manifest: ${manifestPath}`);
     if (opened.size > MAX_MANIFEST_BYTES) {
-      throw new Error(`manifest is too large (${opened.size} bytes; maximum ${MAX_MANIFEST_BYTES}): ${manifestPath}`);
+      throw new Error(
+        `manifest is too large (${opened.size} bytes; maximum ${MAX_MANIFEST_BYTES}): ${manifestPath}`,
+      );
     }
 
     const bytes = Buffer.alloc(opened.size + 1);
@@ -372,7 +376,8 @@ function readManifest(manifestPath) {
       if (count === 0) break;
       length += count;
     }
-    if (length !== opened.size) throw new Error(`manifest changed while it was read: ${manifestPath}`);
+    if (length !== opened.size)
+      throw new Error(`manifest changed while it was read: ${manifestPath}`);
     return bytes.subarray(0, length).toString("utf8");
   } finally {
     closeSync(fd);
@@ -422,7 +427,9 @@ export function readToml(text) {
       value += ` ${lines[i].trim()}`;
     }
     if (!isBalanced(value)) {
-      throw new Error(`unterminated value for ${current ? `${current}.` : ""}${pair[1]} at line ${startedAt + 1}`);
+      throw new Error(
+        `unterminated value for ${current ? `${current}.` : ""}${pair[1]} at line ${startedAt + 1}`,
+      );
     }
     sections.get(current)?.set(pair[1], value);
   }
@@ -449,9 +456,22 @@ function isBalanced(value) {
 
 /** Keys `[package]` may inherit. */
 const PACKAGE_KEYS = [
-  "version", "edition", "license", "authors", "description", "repository",
-  "homepage", "documentation", "readme", "keywords", "categories",
-  "rust-version", "publish", "license-file", "exclude", "include",
+  "version",
+  "edition",
+  "license",
+  "authors",
+  "description",
+  "repository",
+  "homepage",
+  "documentation",
+  "readme",
+  "keywords",
+  "categories",
+  "rust-version",
+  "publish",
+  "license-file",
+  "exclude",
+  "include",
 ];
 
 /**
@@ -751,7 +771,9 @@ export const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json"]);
 function vendoredContractFiles(dir) {
   const files = contractFiles(dir);
   if (files === null) return null;
-  return Object.fromEntries(Object.entries(files).filter(([name]) => !MANVI_OWNED_CONTRACTS.has(name)));
+  return Object.fromEntries(
+    Object.entries(files).filter(([name]) => !MANVI_OWNED_CONTRACTS.has(name)),
+  );
 }
 
 /**
@@ -769,7 +791,8 @@ function prepareContracts(source) {
   const from = path.join(source.root, source.contracts);
   const files = contractFiles(from);
   if (files === null) return null;
-  if (Object.keys(files).length === 0) throw new Error(`${source.id}: ${from} holds no contract files`);
+  if (Object.keys(files).length === 0)
+    throw new Error(`${source.id}: ${from} holds no contract files`);
   return {
     origin: {
       repo: source.id,
@@ -862,7 +885,8 @@ function prepareCrate(source, name, to, workspace, commit) {
  * @param {ReturnType<typeof sources>} configured
  */
 function copyUnselectedSnapshot(staging, onlyCrate, configured) {
-  if (!existsSync(MANIFEST)) throw new Error(`${MANIFEST} is missing; run a full vendor refresh first`);
+  if (!existsSync(MANIFEST))
+    throw new Error(`${MANIFEST} is missing; run a full vendor refresh first`);
   const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));
   if (!Array.isArray(manifest.crates)) throw new Error(`${MANIFEST} has no crates array`);
   const retired = retiredCrates(manifest, configured);
@@ -933,9 +957,13 @@ export function vendor(env = process.env, onlyCrate = null) {
     for (const source of configured) {
       if (onlyCrate !== null && !source.crates.includes(onlyCrate)) continue;
       if (!existsSync(source.root)) {
-        throw new Error(`${source.id}: ${source.root} is not present; set GITPULSE_${source.id.toUpperCase()}_ROOT`);
+        throw new Error(
+          `${source.id}: ${source.root} is not present; set GITPULSE_${source.id.toUpperCase()}_ROOT`,
+        );
       }
-      const workspace = readToml(readManifest(path.join(source.root, source.workspace, "Cargo.toml")));
+      const workspace = readToml(
+        readManifest(path.join(source.root, source.workspace, "Cargo.toml")),
+      );
       const commit = gitCommit(source.root);
       for (const name of source.crates) {
         if (onlyCrate !== null && name !== onlyCrate) continue;
@@ -943,8 +971,8 @@ export function vendor(env = process.env, onlyCrate = null) {
       }
     }
 
-    crates.sort(
-      (/** @type {{ name: string }} */ a, /** @type {{ name: string }} */ b) => a.name.localeCompare(b.name),
+    crates.sort((/** @type {{ name: string }} */ a, /** @type {{ name: string }} */ b) =>
+      a.name.localeCompare(b.name),
     );
     // A scoped refresh takes no contracts and keeps what was recorded.
     const contractSource = configured.find((source) => source.contracts);
@@ -997,13 +1025,16 @@ export function vendor(env = process.env, onlyCrate = null) {
 export function vendorContracts(env = process.env) {
   const source = sources(env).find((s) => s.contracts);
   if (!source?.contracts) throw new Error("no configured source provides contracts");
-  if (!existsSync(MANIFEST)) throw new Error(`${MANIFEST} is missing; run a full vendor refresh first`);
+  if (!existsSync(MANIFEST))
+    throw new Error(`${MANIFEST} is missing; run a full vendor refresh first`);
   const lock = path.join(path.dirname(VENDOR_DIR), ".vendor-lock");
   mkdirSync(lock);
   try {
     const contracts = prepareContracts(source);
     if (!contracts) {
-      throw new Error(`${source.id}: ${path.join(source.root, source.contracts)} is not present; set GITPULSE_${source.id.toUpperCase()}_ROOT`);
+      throw new Error(
+        `${source.id}: ${path.join(source.root, source.contracts)} is not present; set GITPULSE_${source.id.toUpperCase()}_ROOT`,
+      );
     }
     const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));
     manifest.contracts = contracts;
@@ -1028,7 +1059,8 @@ export function vendorContracts(env = process.env) {
  * @returns {{ ok: boolean, comparable: boolean, crates: CrateCheck[] }}
  */
 export function check(env = process.env) {
-  if (!existsSync(MANIFEST)) throw new Error(`${MANIFEST} is missing; run without --check to vendor`);
+  if (!existsSync(MANIFEST))
+    throw new Error(`${MANIFEST} is missing; run without --check to vendor`);
   const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));
   const bySource = new Map(sources(env).map((s) => [s.id, s]));
 
@@ -1037,10 +1069,14 @@ export function check(env = process.env) {
   // the same contract and must remain part of the canonical vendor check.
   const frameworkDir = path.join(REPO, "src-tauri", "framework");
   const appManifest = path.join(REPO, "src-tauri", "Cargo.toml");
-  const requiresFramework = existsSync(appManifest) && /\bpath\s*=\s*["']framework\//.test(readManifest(appManifest));
+  const requiresFramework =
+    existsSync(appManifest) && /\bpath\s*=\s*["']framework\//.test(readManifest(appManifest));
   const snapshots = [{ dir: VENDOR_DIR, manifest }];
   if (existsSync(frameworkDir) || requiresFramework) {
-    snapshots.push({ dir: frameworkDir, manifest: JSON.parse(readManifest(path.join(frameworkDir, "PATCHES.json"))) });
+    snapshots.push({
+      dir: frameworkDir,
+      manifest: JSON.parse(readManifest(path.join(frameworkDir, "PATCHES.json"))),
+    });
   }
 
   /** @type {CrateCheck[]} */
@@ -1076,7 +1112,9 @@ export function check(env = process.env) {
         const current = gitCommit(source.root);
         const scratch = mkdtempSync(path.join(tmpdir(), "gitpulse-vendor-check-"));
         try {
-          const workspace = readToml(readManifest(path.join(source.root, source.workspace, "Cargo.toml")));
+          const workspace = readToml(
+            readManifest(path.join(source.root, source.workspace, "Cargo.toml")),
+          );
           const expected = prepareCrate(source, crate.name, scratch, workspace, current);
           // Compare upstream's transformed snapshot with the hashes recorded at
           // the last refresh. Local edits are an independent verdict above and
@@ -1132,7 +1170,13 @@ function checkContracts(manifest, bySource) {
   const local = vendoredContractFiles(CONTRACTS_DIR);
   if (!recorded && local === null) return null;
   /** @type {CrateCheck} */
-  const result = { name: "contracts", edited: [], upstream: "unavailable", drifted: [], reason: "" };
+  const result = {
+    name: "contracts",
+    edited: [],
+    upstream: "unavailable",
+    drifted: [],
+    reason: "",
+  };
   const have = local ?? {};
   if (!recorded) {
     result.edited.push("(not recorded in VENDOR.json; refresh with `bun run vendor`)");
@@ -1141,11 +1185,14 @@ function checkContracts(manifest, bySource) {
       if (!(name in have)) result.edited.push(`${name} (missing)`);
       else if (have[name] !== hash) result.edited.push(name);
     }
-    for (const name of Object.keys(have)) if (!(name in recorded.files)) result.edited.push(`${name} (not vendored)`);
+    for (const name of Object.keys(have))
+      if (!(name in recorded.files)) result.edited.push(`${name} (not vendored)`);
   }
 
   const source = bySource.get(recorded?.origin.repo ?? "devcouncil");
-  const upstream = source?.contracts ? contractFiles(path.join(source.root, source.contracts)) : null;
+  const upstream = source?.contracts
+    ? contractFiles(path.join(source.root, source.contracts))
+    : null;
   if (!source || upstream === null) {
     result.reason = `${recorded?.origin.repo ?? "devcouncil"} is not checked out here`;
     return result;
@@ -1176,7 +1223,10 @@ function usage() {
     flags: [
       { flag: "--check", description: "Verify the vendored tree instead of rewriting it" },
       { flag: "--crate=NAME", description: "Refresh one crate and preserve every unrelated crate" },
-      { flag: "--contracts", description: "Refresh only the shared contracts and preserve every crate" },
+      {
+        flag: "--contracts",
+        description: "Refresh only the shared contracts and preserve every crate",
+      },
       { flag: "--allow-drift", description: "Allow upstream drift while verifying no local edits" },
       { flag: "--json", description: "Emit machine-readable output" },
       { flag: "--help, -h", description: "Show this message" },
@@ -1192,7 +1242,12 @@ export function main(argv = process.argv.slice(2)) {
     return 0;
   }
   const unknown = argv.find(
-    (a) => a !== "--check" && a !== "--json" && a !== "--allow-drift" && a !== "--contracts" && !a.startsWith("--crate="),
+    (a) =>
+      a !== "--check" &&
+      a !== "--json" &&
+      a !== "--allow-drift" &&
+      a !== "--contracts" &&
+      !a.startsWith("--crate="),
   );
   if (unknown) {
     console.error(`FAIL: unknown option ${JSON.stringify(unknown)}\n`);
@@ -1219,7 +1274,9 @@ export function main(argv = process.argv.slice(2)) {
       if (asJson) console.log(JSON.stringify(manifest, null, 2));
       else {
         const c = manifest.contracts;
-        console.log(`  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`);
+        console.log(
+          `  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`,
+        );
         console.log("\nOK: vendored the shared contracts into contracts/");
       }
       return 0;
@@ -1230,13 +1287,19 @@ export function main(argv = process.argv.slice(2)) {
       if (asJson) console.log(JSON.stringify(manifest, null, 2));
       else {
         for (const crate of manifest.crates) {
-          console.log(`  ${crate.name.padEnd(16)} ${Object.keys(crate.files).length} files  ${crate.origin.repo}@${String(crate.origin.commit).slice(0, 8)}`);
+          console.log(
+            `  ${crate.name.padEnd(16)} ${Object.keys(crate.files).length} files  ${crate.origin.repo}@${String(crate.origin.commit).slice(0, 8)}`,
+          );
         }
         if (manifest.contracts) {
           const c = manifest.contracts;
-          console.log(`  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`);
+          console.log(
+            `  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`,
+          );
         }
-        console.log(`\nOK: vendored ${manifest.crates.length} crates into src-tauri/vendored${manifest.contracts ? " and the shared contracts into contracts/" : ""}`);
+        console.log(
+          `\nOK: vendored ${manifest.crates.length} crates into src-tauri/vendored${manifest.contracts ? " and the shared contracts into contracts/" : ""}`,
+        );
       }
       return 0;
     }
@@ -1248,14 +1311,20 @@ export function main(argv = process.argv.slice(2)) {
       return result.ok ? 0 : 1;
     }
     for (const crate of result.crates) {
-      const upstream = crate.upstream === "unavailable" ? `not compared — ${crate.reason}` : crate.upstream;
-      console.log(`  ${crate.name.padEnd(16)} local: ${crate.edited.length === 0 ? "clean" : `${crate.edited.length} edited`}   upstream: ${upstream}`);
+      const upstream =
+        crate.upstream === "unavailable" ? `not compared — ${crate.reason}` : crate.upstream;
+      console.log(
+        `  ${crate.name.padEnd(16)} local: ${crate.edited.length === 0 ? "clean" : `${crate.edited.length} edited`}   upstream: ${upstream}`,
+      );
       for (const file of crate.edited) console.log(`      edited here: ${file}`);
       for (const file of crate.drifted) console.log(`      differs from upstream: ${file}`);
-      if (crate.upstream !== "unavailable" && crate.reason) console.log(`      note: ${crate.reason}`);
+      if (crate.upstream !== "unavailable" && crate.reason)
+        console.log(`      note: ${crate.reason}`);
     }
     if (!result.comparable) {
-      console.log("\nNot every crate could be compared against its upstream. This is not a clean bill of health.");
+      console.log(
+        "\nNot every crate could be compared against its upstream. This is not a clean bill of health.",
+      );
     }
     if (!result.ok) {
       console.error("\nFAIL: the vendored tree does not match what was recorded.");

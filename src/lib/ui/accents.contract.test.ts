@@ -122,9 +122,7 @@ describe("the default accent is the stylesheet's own", () => {
       expect(block, `${selector} --shadow-glow`).toMatch(
         /--shadow-glow:[^;]*rgb\(var\(--c-accent\)/,
       );
-      expect(block, `${selector} --ring-focus`).toMatch(
-        /--ring-focus:[^;]*rgb\(var\(--c-accent\)/,
-      );
+      expect(block, `${selector} --ring-focus`).toMatch(/--ring-focus:[^;]*rgb\(var\(--c-accent\)/);
     }
   });
 });

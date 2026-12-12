@@ -10,7 +10,11 @@
   import MarkdownBody from "../src/lib/components/MarkdownBody.svelte";
 
   type Shown = { filePath: string; text: string; commitBody: string };
-  let { initial, width, height = 640 }: { initial: Shown; width: number; height?: number } = $props();
+  let {
+    initial,
+    width,
+    height = 640,
+  }: { initial: Shown; width: number; height?: number } = $props();
 
   // The first value only: later changes arrive through `update`.
   let shown = $state<Shown>(untrack(() => ({ ...initial })));

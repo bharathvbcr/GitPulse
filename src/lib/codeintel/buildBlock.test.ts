@@ -9,13 +9,22 @@ describe("buildBlockReason", () => {
   });
 
   it("names the missing CLI, and that beats a running index", () => {
-    expect(buildBlockReason(true, undefined)).toBe("The code map tool is not installed — run Setup first");
-    expect(buildBlockReason(true, "running")).toBe("The code map tool is not installed — run Setup first");
+    expect(buildBlockReason(true, undefined)).toBe(
+      "The code map tool is not installed — run Setup first",
+    );
+    expect(buildBlockReason(true, "running")).toBe(
+      "The code map tool is not installed — run Setup first",
+    );
   });
 
   it("leaves Build available when the automatic path has stopped or has nothing to do", () => {
     const open: Array<LiveIndexPhase | undefined> = [
-      "failed", "paused", "skipped", "idle", "ready", undefined,
+      "failed",
+      "paused",
+      "skipped",
+      "idle",
+      "ready",
+      undefined,
     ];
     for (const phase of open) expect(buildBlockReason(false, phase), String(phase)).toBeNull();
   });

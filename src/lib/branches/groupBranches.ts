@@ -118,7 +118,7 @@ function ensureFolder(
   index: Map<string, BranchFolder>,
   roots: BranchFolder[],
   idPrefix: string,
-  parts: string[]
+  parts: string[],
 ): BranchFolder {
   let list = roots;
   let folder: BranchFolder | undefined;
@@ -140,7 +140,7 @@ function insertBranch(
   index: Map<string, BranchFolder>,
   section: BranchSection,
   displayName: string,
-  branch: BranchInfo
+  branch: BranchInfo,
 ) {
   const { folders } = splitPath(displayName);
   if (folders.length === 0) {
@@ -174,7 +174,7 @@ function sortSection(section: BranchSection) {
 export function groupBranches(
   branches: BranchInfo[],
   tags: TagInfo[] = [],
-  pinnedBranchNames: Set<string> = new Set()
+  pinnedBranchNames: Set<string> = new Set(),
 ): BranchSection[] {
   const local: BranchSection = {
     id: "local",
@@ -231,7 +231,9 @@ export function groupBranches(
   }
 
   sortSection(local);
-  const remoteSections = [...remotes.values()].sort((a, b) => nameCollator.compare(a.label, b.label));
+  const remoteSections = [...remotes.values()].sort((a, b) =>
+    nameCollator.compare(a.label, b.label),
+  );
   remoteSections.forEach(sortSection);
 
   const sections: BranchSection[] = [];
@@ -285,7 +287,12 @@ function getFoldedBranch(branch: BranchInfo) {
   return cached;
 }
 
-function branchMatches(branch: BranchInfo, q: string, tab: BranchFilterTab, nowSec: number): boolean {
+function branchMatches(
+  branch: BranchInfo,
+  q: string,
+  tab: BranchFilterTab,
+  nowSec: number,
+): boolean {
   if (tab === "local" && branch.is_remote) return false;
   if (tab === "remote" && !branch.is_remote) return false;
   if (tab === "active" && isStaleBranch(branch.last_commit_timestamp, nowSec)) return false;
@@ -294,13 +301,16 @@ function branchMatches(branch: BranchInfo, q: string, tab: BranchFilterTab, nowS
   if (!q) return true;
   const folded = getFoldedBranch(branch);
   return (
-    matchFolded(q, folded.name) ||
-    matchFolded(q, folded.summary) ||
-    matchFolded(q, folded.author)
+    matchFolded(q, folded.name) || matchFolded(q, folded.summary) || matchFolded(q, folded.author)
   );
 }
 
-function filterFolder(folder: BranchFolder, q: string, tab: BranchFilterTab, nowSec: number): BranchFolder | null {
+function filterFolder(
+  folder: BranchFolder,
+  q: string,
+  tab: BranchFilterTab,
+  nowSec: number,
+): BranchFolder | null {
   if (q && folder.label.toLowerCase().includes(q)) {
     if (tab === "all") return folder;
     const folders = folder.folders
@@ -322,7 +332,7 @@ export function filterBranchSections(
   sections: BranchSection[],
   query: string,
   tab: BranchFilterTab = "all",
-  nowSec: number = Date.now() / 1000
+  nowSec: number = Date.now() / 1000,
 ): BranchSection[] {
   const q = query.trim().toLowerCase();
   if (!q && tab === "all") return sections;
@@ -335,11 +345,18 @@ export function filterBranchSections(
       if (tab === "pinned" && section.kind !== "pinned") return null;
 
       if (section.kind === "tags") {
-        if (tab === "local" || tab === "remote" || tab === "active" || tab === "stale" || tab === "pinned") return null;
+        if (
+          tab === "local" ||
+          tab === "remote" ||
+          tab === "active" ||
+          tab === "stale" ||
+          tab === "pinned"
+        )
+          return null;
         const tags = section.tags.filter(
-          (tag) => fuzzyMatch(q, tag.name) || (tag.message ? fuzzyMatch(q, tag.message) : false)
+          (tag) => fuzzyMatch(q, tag.name) || (tag.message ? fuzzyMatch(q, tag.message) : false),
         );
-        if (tags.length === 0 && (q && !fuzzyMatch(q, section.label))) return null;
+        if (tags.length === 0 && q && !fuzzyMatch(q, section.label)) return null;
         return { ...section, tags, branchCount: tags.length };
       }
 
@@ -352,7 +369,8 @@ export function filterBranchSections(
         .filter((folder): folder is BranchFolder => folder !== null);
       const branches = section.branches.filter((branch) => branchMatches(branch, q, tab, nowSec));
       if (folders.length === 0 && branches.length === 0) return null;
-      const branchCount = branches.length + folders.reduce((n, folder) => n + countFolder(folder), 0);
+      const branchCount =
+        branches.length + folders.reduce((n, folder) => n + countFolder(folder), 0);
       return { ...section, folders, branches, branchCount };
     })
     .filter((section): section is BranchSection => section !== null);

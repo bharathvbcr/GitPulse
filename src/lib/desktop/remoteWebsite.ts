@@ -1,5 +1,6 @@
 /** Convert a Git transport URL to a browser URL without credentials or transport-only options. */
 export function remoteWebsite(raw: string | null): string | null {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (!raw || raw.length > 16384 || /[\s\u0000-\u001f\u007f]/.test(raw)) return null;
   let value = raw;
   if (!value.includes("://")) {
@@ -12,7 +13,12 @@ export function remoteWebsite(raw: string | null): string | null {
   }
   try {
     const url = new URL(value);
-    if (!["https:", "http:", "ssh:", "git:"].includes(url.protocol) || !url.hostname || !url.pathname.replace(/\//g, "")) return null;
+    if (
+      !["https:", "http:", "ssh:", "git:"].includes(url.protocol) ||
+      !url.hostname ||
+      !url.pathname.replace(/\//g, "")
+    )
+      return null;
     if (url.protocol === "ssh:" || url.protocol === "git:") {
       // WHATWG URLs cannot switch a non-special scheme to a special scheme in place.
       const website = new URL(`https://${url.hostname}${url.pathname}`);
@@ -25,5 +31,7 @@ export function remoteWebsite(raw: string | null): string | null {
     url.hash = "";
     url.pathname = url.pathname.replace(/\.git\/?$/, "");
     return url.href;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }

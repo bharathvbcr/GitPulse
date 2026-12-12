@@ -3,7 +3,8 @@ import { withDeferralRetry } from "./invoke";
 
 const DEFERRAL = {
   kind: "deferred_under_load",
-  message: "git status deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner",
+  message:
+    "git status deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner",
 };
 
 describe("deferral retry versus the caller's AbortSignal (adversarial round 2)", () => {
@@ -13,9 +14,14 @@ describe("deferral retry versus the caller's AbortSignal (adversarial round 2)",
       const raw = vi.fn(async () => {
         throw DEFERRAL;
       });
-      const invoke = withDeferralRetry(raw as never, { random: () => 0, whenShown: () => Promise.resolve() });
+      const invoke = withDeferralRetry(raw as never, {
+        random: () => 0,
+        whenShown: () => Promise.resolve(),
+      });
       const controller = new AbortController();
-      const outcome = invoke("cmd_x", { a: 1 }, { signal: controller.signal }).catch((e: unknown) => e);
+      const outcome = invoke("cmd_x", { a: 1 }, { signal: controller.signal }).catch(
+        (e: unknown) => e,
+      );
       await vi.advanceTimersByTimeAsync(1_000);
       expect(raw).toHaveBeenCalledTimes(1);
       controller.abort();
@@ -37,9 +43,14 @@ describe("deferral retry versus the caller's AbortSignal (adversarial round 2)",
         if (sent === 1) throw DEFERRAL;
         return "answer";
       });
-      const invoke = withDeferralRetry(raw as never, { random: () => 0, whenShown: () => Promise.resolve() });
+      const invoke = withDeferralRetry(raw as never, {
+        random: () => 0,
+        whenShown: () => Promise.resolve(),
+      });
       const controller = new AbortController();
-      const aborting = invoke("cmd_x", { a: 1 }, { signal: controller.signal }).catch((e: unknown) => e);
+      const aborting = invoke("cmd_x", { a: 1 }, { signal: controller.signal }).catch(
+        (e: unknown) => e,
+      );
       await vi.advanceTimersByTimeAsync(10);
       const patient = invoke<string>("cmd_x", { a: 1 });
       controller.abort();
@@ -58,7 +69,10 @@ describe("deferral retry versus the caller's AbortSignal (adversarial round 2)",
       const raw = vi.fn(async () => {
         throw DEFERRAL;
       });
-      const invoke = withDeferralRetry(raw as never, { random: () => 0, whenShown: () => Promise.resolve() });
+      const invoke = withDeferralRetry(raw as never, {
+        random: () => 0,
+        whenShown: () => Promise.resolve(),
+      });
       const outcome = invoke("cmd_x", { a: 1 }, { deadlineMs: 4_000 }).catch((e: unknown) => e);
       await vi.advanceTimersByTimeAsync(4_001);
       expect(await outcome).toMatchObject({ name: "DeadlineError" });

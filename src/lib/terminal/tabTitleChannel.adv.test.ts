@@ -74,7 +74,10 @@ describe("channel bypass: tab titles are cleaned by the one owner", () => {
     expect(display.fullTitle.isWellFormed()).toBe(true);
     expect(display.secondary?.isWellFormed()).toBe(true);
     expect(display.primary).toBe("Task One");
-    const reg = mod.effectiveSessionTitle({ ...base, name: undefined, launchName: undefined }, { state: "working", detail: hostileDetail });
+    const reg = mod.effectiveSessionTitle(
+      { ...base, name: undefined, launchName: undefined },
+      { state: "working", detail: hostileDetail },
+    );
     expect(reg).toBeDefined();
     expect(reg?.isWellFormed()).toBe(true);
     expect(Array.from(reg ?? "").length).toBeLessThanOrEqual(120);

@@ -1,13 +1,5 @@
-import {
-  getNeighbors,
-  searchSymbols,
-  symbolsForFile,
-} from "./client";
-import type {
-  CodeintelEdge,
-  CodeintelFileSymbol,
-  CodeintelNeighbors,
-} from "./types";
+import { getNeighbors, searchSymbols, symbolsForFile } from "./client";
+import type { CodeintelEdge, CodeintelFileSymbol, CodeintelNeighbors } from "./types";
 
 export interface ResolvedDefinition {
   symbolName: string;
@@ -272,14 +264,17 @@ export async function loadFileSymbolIntelligence(
   const byStartLine = new Map<number, SymbolIntelligenceEntry>();
   const entries: SymbolIntelligenceEntry[] = sorted.map((symbol) => {
     const neighbor =
-      neighborsByTarget.get(symbol.qualified_name) ??
-      neighborsByTarget.get(symbol.symbol_name);
+      neighborsByTarget.get(symbol.qualified_name) ?? neighborsByTarget.get(symbol.symbol_name);
     const entry: SymbolIntelligenceEntry = {
       symbol,
       callerCount: neighbor?.callers.total ?? 0,
       calleeCount: neighbor?.callees.total ?? 0,
-      callersWalkIncomplete: Boolean(neighbor?.callers.walk_incomplete || neighbor?.callers.truncated),
-      calleesWalkIncomplete: Boolean(neighbor?.callees.walk_incomplete || neighbor?.callees.truncated),
+      callersWalkIncomplete: Boolean(
+        neighbor?.callers.walk_incomplete || neighbor?.callers.truncated,
+      ),
+      calleesWalkIncomplete: Boolean(
+        neighbor?.callees.walk_incomplete || neighbor?.callees.truncated,
+      ),
       sampleCallers: neighbor?.callers.items.slice(0, 5) ?? [],
       sampleCallees: neighbor?.callees.items.slice(0, 5) ?? [],
     };

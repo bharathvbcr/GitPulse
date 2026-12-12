@@ -4,7 +4,11 @@
   const pathOptions = { caseInsensitive: isCaseInsensitiveFs() };
 
   /** A thumbnail's state: loading, drawn, not a drawable logo, or not readable. */
-  type Thumb = { state: "loading" } | { state: "ready"; url: string } | { state: "unusable" } | { state: "failed" };
+  type Thumb =
+    | { state: "loading" }
+    | { state: "ready"; url: string }
+    | { state: "unusable" }
+    | { state: "failed" };
 </script>
 
 <script lang="ts">

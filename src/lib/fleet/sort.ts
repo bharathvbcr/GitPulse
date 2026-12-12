@@ -134,9 +134,7 @@ function amountOf(row: FleetRow, key: SortKey): number {
       // behind, which is what "how far out of sync is this" actually means.
       return row.sync.kind === "read" ? row.sync.value.ahead + row.sync.value.behind : 0;
     case "work":
-      return row.work.kind === "read"
-        ? row.work.value.worktrees + row.work.value.agentSessions
-        : 0;
+      return row.work.kind === "read" ? row.work.value.worktrees + row.work.value.agentSessions : 0;
     case "activity":
       return row.activity.kind === "read" ? row.activity.value : 0;
     case "commits":

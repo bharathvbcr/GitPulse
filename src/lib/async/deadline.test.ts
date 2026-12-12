@@ -20,7 +20,9 @@ describe("withDeadline", () => {
 
   it("rejects with a distinct DeadlineError when the work never answers", async () => {
     vi.useFakeTimers();
-    const outcome = withDeadline(new Promise(() => undefined), 40, { message: "too slow" }).catch((e: unknown) => e);
+    const outcome = withDeadline(new Promise(() => undefined), 40, { message: "too slow" }).catch(
+      (e: unknown) => e,
+    );
     await vi.advanceTimersByTimeAsync(50);
     const error = await outcome;
     expect(isDeadlineError(error)).toBe(true);
@@ -37,7 +39,13 @@ describe("withDeadline", () => {
     vi.useFakeTimers();
     const controller = new AbortController();
     let late!: (value: string) => void;
-    const outcome = withDeadline(new Promise<string>((resolve) => { late = resolve; }), 60_000, { signal: controller.signal }).catch((e: unknown) => e);
+    const outcome = withDeadline(
+      new Promise<string>((resolve) => {
+        late = resolve;
+      }),
+      60_000,
+      { signal: controller.signal },
+    ).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(10);
     controller.abort(new Error("switched away"));
     await expect(outcome).resolves.toMatchObject({ message: "switched away" });
@@ -50,13 +58,17 @@ describe("withDeadline", () => {
     const work = vi.fn(async () => "ok");
     const controller = new AbortController();
     controller.abort();
-    await expect(withDeadline(work, 1000, { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(withDeadline(work, 1000, { signal: controller.signal })).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(work).not.toHaveBeenCalled();
   });
 
   it("lets a caller map the timeout onto its own error type", async () => {
     vi.useFakeTimers();
-    const outcome = withDeadline(new Promise(() => undefined), 5, { timeoutError: (m) => new RangeError(m) }).catch((e: unknown) => e);
+    const outcome = withDeadline(new Promise(() => undefined), 5, {
+      timeoutError: (m) => new RangeError(m),
+    }).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(6);
     expect(await outcome).toBeInstanceOf(RangeError);
   });

@@ -1,8 +1,5 @@
 import { createMenuSync } from "./menuSync";
-import {
-  observeResize,
-  type ObserveResizeOptions,
-} from "../dom/observeResize";
+import { observeResize, type ObserveResizeOptions } from "../dom/observeResize";
 
 export interface StatusResizeHost {
   getBoundingClientRect(): { height: number };

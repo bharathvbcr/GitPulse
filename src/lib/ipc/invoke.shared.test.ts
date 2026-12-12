@@ -6,14 +6,22 @@ import { readCommandsSource } from "../../../scripts/commands-source";
 
 /** A backend that answers each call when the test says so. */
 function backend() {
-  const pending: Array<{ cmd: string; args: unknown; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: unknown;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const raw = vi.fn(
     (cmd: string, args?: unknown) =>
       new Promise<unknown>((answer, fail) => {
         pending.push({ cmd, args, answer, fail });
       }),
   );
-  const invoke = withDeferralRetry(raw as never, { random: () => 0, whenShown: () => Promise.resolve() });
+  const invoke = withDeferralRetry(raw as never, {
+    random: () => 0,
+    whenShown: () => Promise.resolve(),
+  });
   return { raw, pending, invoke };
 }
 
@@ -82,7 +90,10 @@ describe("identical concurrent reads reach the backend once", () => {
     const first = b.invoke("cmd_get_status", { repoPath: "/r" }).catch((e: unknown) => e);
     const second = b.invoke("cmd_get_status", { repoPath: "/r" }).catch((e: unknown) => e);
     b.pending[0].fail("not a git repository");
-    await expect(Promise.all([first, second])).resolves.toEqual(["not a git repository", "not a git repository"]);
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      "not a git repository",
+      "not a git repository",
+    ]);
     void b.invoke("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(2);
   });
@@ -90,7 +101,9 @@ describe("identical concurrent reads reach the backend once", () => {
   it("one caller aborting leaves the shared call running for the other", async () => {
     const b = backend();
     const controller = new AbortController();
-    const aborting = b.invoke("cmd_get_status", { repoPath: "/r" }, { signal: controller.signal }).catch((e: unknown) => e);
+    const aborting = b
+      .invoke("cmd_get_status", { repoPath: "/r" }, { signal: controller.signal })
+      .catch((e: unknown) => e);
     const staying = b.invoke<string>("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(1);
     controller.abort(new Error("gave up"));
@@ -104,7 +117,9 @@ describe("identical concurrent reads reach the backend once", () => {
     vi.useFakeTimers();
     try {
       const b = backend();
-      const impatient = b.invoke("cmd_get_status", { repoPath: "/r" }, { deadlineMs: 1_000 }).catch((e: unknown) => e);
+      const impatient = b
+        .invoke("cmd_get_status", { repoPath: "/r" }, { deadlineMs: 1_000 })
+        .catch((e: unknown) => e);
       const patient = b.invoke<string>("cmd_get_status", { repoPath: "/r" });
       await vi.advanceTimersByTimeAsync(1_001);
       await expect(impatient).resolves.toMatchObject({ name: "DeadlineError" });
@@ -123,7 +138,11 @@ describe("a read is joined only within one generation", () => {
     void b.invoke("cmd_get_status", { repoPath: "/r" });
     const write = b.invoke("cmd_commit", { repoPath: "/r", message: "m" });
     void b.invoke("cmd_get_status", { repoPath: "/r" });
-    expect(b.raw.mock.calls.map((c) => c[0])).toEqual(["cmd_get_status", "cmd_commit", "cmd_get_status"]);
+    expect(b.raw.mock.calls.map((c) => c[0])).toEqual([
+      "cmd_get_status",
+      "cmd_commit",
+      "cmd_get_status",
+    ]);
     b.pending[1].answer("done");
     await write;
   });
@@ -192,7 +211,14 @@ describe("a read is joined only within one generation", () => {
 describe("the shared-read allowlist", () => {
   it("never joins a command that is not named in it", () => {
     const b = backend();
-    for (const cmd of ["cmd_commit", "cmd_stage_file", "cmd_push", "cmd_stash_apply", "cmd_delete_branch", "cmd_write_file_content"]) {
+    for (const cmd of [
+      "cmd_commit",
+      "cmd_stage_file",
+      "cmd_push",
+      "cmd_stash_apply",
+      "cmd_delete_branch",
+      "cmd_write_file_content",
+    ]) {
       expect(SHARED_READ_COMMANDS.has(cmd), cmd).toBe(false);
       void b.invoke(cmd, { repoPath: "/r" });
       void b.invoke(cmd, { repoPath: "/r" });

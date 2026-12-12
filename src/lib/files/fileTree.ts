@@ -165,11 +165,13 @@ export function flattenFileTree(
       | { order: 1; name: string; file: string };
     const merged: Child[] = [
       ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
-      ...files.map((file): Child => ({
-        order: 1,
-        name: file.slice(file.lastIndexOf("/") + 1),
-        file,
-      })),
+      ...files.map(
+        (file): Child => ({
+          order: 1,
+          name: file.slice(file.lastIndexOf("/") + 1),
+          file,
+        }),
+      ),
     ];
     merged.sort((a, b) => {
       const byName = collator.compare(a.name, b.name);

@@ -56,15 +56,18 @@ export function springEasing(name: Exclude<SpringName, "standard">): EasingFn {
 
 /** Parses `cubic-bezier(x1, y1, x2, y2)`; throws on anything else so a token edit cannot silently fall back. */
 function parseCubicBezier(value: string): readonly [number, number, number, number] {
-  const match = /^cubic-bezier\(\s*([\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*([\d.]+)\s*,\s*(-?[\d.]+)\s*\)$/.exec(value);
+  const match =
+    /^cubic-bezier\(\s*([\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*([\d.]+)\s*,\s*(-?[\d.]+)\s*\)$/.exec(value);
   if (!match) throw new Error(`not a cubic-bezier easing: ${value}`);
   return [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
 }
 
 /** A CSS `cubic-bezier` as a JS easing (Newton's method on x, bisection as the guard). */
 export function cubicBezierEasing(x1: number, y1: number, x2: number, y2: number): EasingFn {
-  const sample = (a: number, b: number, s: number) => 3 * a * (1 - s) * (1 - s) * s + 3 * b * (1 - s) * s * s + s * s * s;
-  const slope = (a: number, b: number, s: number) => 3 * a * (1 - s) * (1 - s) + 6 * (b - a) * (1 - s) * s + 3 * (1 - b) * s * s;
+  const sample = (a: number, b: number, s: number) =>
+    3 * a * (1 - s) * (1 - s) * s + 3 * b * (1 - s) * s * s + s * s * s;
+  const slope = (a: number, b: number, s: number) =>
+    3 * a * (1 - s) * (1 - s) + 6 * (b - a) * (1 - s) * s + 3 * (1 - b) * s * s;
   return (x) => {
     if (x <= 0) return 0;
     if (x >= 1) return 1;
@@ -101,7 +104,9 @@ export function backdropFadeOut(media?: MediaMatch | null): { duration: number }
   return { duration: motionDuration(BACKDROP_OUT_MS, media) };
 }
 
-export function cardScale(media?: MediaMatch | null): ScaleParams & { duration: number; start: number } {
+export function cardScale(
+  media?: MediaMatch | null,
+): ScaleParams & { duration: number; start: number } {
   return {
     duration: motionDuration(CARD_IN_MS, media),
     start: isMacOS() ? CARD_START_MAC : CARD_START,
@@ -109,7 +114,9 @@ export function cardScale(media?: MediaMatch | null): ScaleParams & { duration: 
   };
 }
 
-export function cardScaleOut(media?: MediaMatch | null): ScaleParams & { duration: number; start: number } {
+export function cardScaleOut(
+  media?: MediaMatch | null,
+): ScaleParams & { duration: number; start: number } {
   return {
     duration: motionDuration(CARD_OUT_MS, media),
     start: isMacOS() ? CARD_START_MAC : CARD_START,

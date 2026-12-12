@@ -49,6 +49,8 @@ describe("sending code to an agent: wiring that has no other test", () => {
   });
 
   it("the Code page hands its sends to the dock channel, which reports failure", () => {
-    expect(read("FileViewer.svelte")).toContain("onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}");
+    expect(read("FileViewer.svelte")).toContain(
+      "onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}",
+    );
   });
 });

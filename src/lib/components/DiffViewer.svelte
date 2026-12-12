@@ -134,18 +134,20 @@
         }
         const firstNew = firstBody?.newNo ?? nums.new_start;
         const firstOld = firstBody?.oldNo ?? nums.old_start;
-        const lastNew = lastBody?.newNo ?? (nums.new_start + Math.max(0, nums.new_lines - 1));
-        const lastOld = lastBody?.oldNo ?? (nums.old_start + Math.max(0, nums.old_lines - 1));
+        const lastNew = lastBody?.newNo ?? nums.new_start + Math.max(0, nums.new_lines - 1);
+        const lastOld = lastBody?.oldNo ?? nums.old_start + Math.max(0, nums.old_lines - 1);
 
         const key = `${activePath}\u0000${hunkIdxInFile}`;
         const minNewAbove = Math.max(1, prevHunkEndNew + 1);
         const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
-        const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
+        const fileLines =
+          activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
 
         const gapOld = firstOld > 0 ? firstOld - 1 : 0;
         const reqAbove = expandedAbove.get(key) ?? 0;
         const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
-        const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
+        const remainingAbove =
+          isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
 
         const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
         const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;

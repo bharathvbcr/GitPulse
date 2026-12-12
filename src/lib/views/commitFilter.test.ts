@@ -82,16 +82,28 @@ describe("findChordTarget", () => {
     // The commit filter does not apply to a ranking (one answer, not a list
     // text narrows), so the Suspects list asks its question in the context bar
     // and ⌘F focuses that question's symptom, as it did before the field.
-    expect(findChordTarget({ tab: "history", section: "graph", historyList: "suspects" })).toBe("suspects-symptom");
+    expect(findChordTarget({ tab: "history", section: "graph", historyList: "suspects" })).toBe(
+      "suspects-symptom",
+    );
     expect(FOCUS_SUSPECTS_SYMPTOM_EVENT).toBe("gitpulse:focus-suspects-symptom");
   });
 
   it("sends it to the view bar's field everywhere else, Graph's other lists and Diff included", () => {
-    expect(findChordTarget({ tab: "history", section: "graph", historyList: "commits" })).toBe("page-search");
-    expect(findChordTarget({ tab: "history", section: "graph", historyList: "moves" })).toBe("page-search");
+    expect(findChordTarget({ tab: "history", section: "graph", historyList: "commits" })).toBe(
+      "page-search",
+    );
+    expect(findChordTarget({ tab: "history", section: "graph", historyList: "moves" })).toBe(
+      "page-search",
+    );
     // The list is remembered while Diff is showing; Diff's field is the diff's find.
-    expect(findChordTarget({ tab: "history", section: "diff", historyList: "suspects" })).toBe("page-search");
-    expect(findChordTarget({ tab: "code", section: "explorer", historyList: "suspects" })).toBe("page-search");
-    expect(findChordTarget({ tab: "work", section: null, historyList: undefined })).toBe("page-search");
+    expect(findChordTarget({ tab: "history", section: "diff", historyList: "suspects" })).toBe(
+      "page-search",
+    );
+    expect(findChordTarget({ tab: "code", section: "explorer", historyList: "suspects" })).toBe(
+      "page-search",
+    );
+    expect(findChordTarget({ tab: "work", section: null, historyList: undefined })).toBe(
+      "page-search",
+    );
   });
 });

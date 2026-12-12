@@ -33,7 +33,10 @@ export interface WorkbenchSubscriber {
   unavailable: (message: string) => void;
 }
 
-type Listen = (event: string, handler: (event: { payload: unknown }) => void) => Promise<() => void>;
+type Listen = (
+  event: string,
+  handler: (event: { payload: unknown }) => void,
+) => Promise<() => void>;
 
 export interface WorkbenchChangesDeps {
   listen: Listen;
@@ -41,13 +44,20 @@ export interface WorkbenchChangesDeps {
 }
 
 function readChange(payload: unknown): WorkbenchChange {
-  const raw = typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : {};
-  const sequence = typeof raw.sequence === "number" && Number.isSafeInteger(raw.sequence) && raw.sequence >= 0 ? raw.sequence : null;
-  return { sequence, source: sequence !== null && raw.source !== "external" ? "local" : "external" };
+  const raw =
+    typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
+  const sequence =
+    typeof raw.sequence === "number" && Number.isSafeInteger(raw.sequence) && raw.sequence >= 0
+      ? raw.sequence
+      : null;
+  return {
+    sequence,
+    source: sequence !== null && raw.source !== "external" ? "local" : "external",
+  };
 }
 
 export function createWorkbenchChanges(deps: WorkbenchChangesDeps) {
-  const explain = deps.explain ?? ((cause: unknown) => (describeError(cause, "workbench")));
+  const explain = deps.explain ?? ((cause: unknown) => describeError(cause, "workbench"));
   const subscribers = new Set<WorkbenchSubscriber>();
   let stop: (() => void) | null = null;
   /** A listen in flight; bumped on teardown so a late answer is released instead of kept. */
@@ -73,15 +83,21 @@ export function createWorkbenchChanges(deps: WorkbenchChangesDeps) {
     listening = true;
     failure = null;
     const mine = ++attempt;
-    deps.listen("workbench-changed", onEvent).then((unlisten) => {
-      if (mine !== attempt) { unlisten(); return; }
-      stop = unlisten;
-    }).catch((cause) => {
-      if (mine !== attempt) return;
-      listening = false;
-      failure = explain(cause);
-      for (const subscriber of [...subscribers]) subscriber.unavailable(failure);
-    });
+    deps
+      .listen("workbench-changed", onEvent)
+      .then((unlisten) => {
+        if (mine !== attempt) {
+          unlisten();
+          return;
+        }
+        stop = unlisten;
+      })
+      .catch((cause) => {
+        if (mine !== attempt) return;
+        listening = false;
+        failure = explain(cause);
+        for (const subscriber of [...subscribers]) subscriber.unavailable(failure);
+      });
   }
 
   function teardown(): void {

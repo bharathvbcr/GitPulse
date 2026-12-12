@@ -106,8 +106,7 @@ export function pickLanguageBarStats(
   mode: CodePercentageMode = "all",
 ): LanguageStat[] {
   if (stats.length === 0) return [];
-  const candidates =
-    mode === "code-only" ? stats.filter((s) => !isMarkdownOrNote(s)) : stats;
+  const candidates = mode === "code-only" ? stats.filter((s) => !isMarkdownOrNote(s)) : stats;
   if (candidates.length === 0) return [];
 
   const merged = new Map<string, LanguageStat>();
@@ -125,10 +124,7 @@ export function pickLanguageBarStats(
   const deduped = [...merged.values()];
 
   if (mode === "code-only") {
-    const totalLines = deduped.reduce(
-      (sum, s) => sum + finiteOrZero(s.code_lines),
-      0,
-    );
+    const totalLines = deduped.reduce((sum, s) => sum + finiteOrZero(s.code_lines), 0);
     if (totalLines > 0) {
       for (const s of deduped) {
         const lines = finiteOrZero(s.code_lines);
@@ -137,10 +133,7 @@ export function pickLanguageBarStats(
     } else {
       const rawSum = deduped.reduce((sum, s) => sum + finiteOrZero(s.percentage), 0);
       for (const s of deduped) {
-        s.percentage =
-          rawSum > 0
-            ? (finiteOrZero(s.percentage) / rawSum) * 100
-            : 0;
+        s.percentage = rawSum > 0 ? (finiteOrZero(s.percentage) / rawSum) * 100 : 0;
       }
     }
   }

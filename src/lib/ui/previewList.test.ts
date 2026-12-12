@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TIMELINE_PREVIEW_COUNT } from "../delivery/timeline";
 import { RUN_PREVIEW_COUNT, WORKFLOW_PREVIEW_COUNT } from "../github/runActions";
-import {
-  expandLabel,
-  overflowsPreview,
-  previewCap,
-  previewSlice,
-} from "./previewList";
+import { expandLabel, overflowsPreview, previewCap, previewSlice } from "./previewList";
 
 const list = (n: number) => Array.from({ length: n }, (_, i) => `row-${i}`);
 
@@ -79,7 +74,16 @@ describe("overflowsPreview", () => {
   });
 
   it("agrees with previewSlice about whether anything is hidden", () => {
-    const counts = [...COUNTS, 0, -1, 1, 8, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+    const counts = [
+      ...COUNTS,
+      0,
+      -1,
+      1,
+      8,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
     for (const count of counts) {
       for (let n = 0; n <= 25; n += 1) {
         const hidden = n - previewSlice(Array.from({ length: n }), false, count).length;

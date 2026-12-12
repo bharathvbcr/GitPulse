@@ -42,7 +42,9 @@ describe("openInEditor (the invoke wrapper)", () => {
   });
 
   it("propagates the backend's refusal instead of resolving", async () => {
-    vi.mocked(invoke).mockRejectedValueOnce(new Error("Refusing to open a path outside the repository: ../x"));
+    vi.mocked(invoke).mockRejectedValueOnce(
+      new Error("Refusing to open a path outside the repository: ../x"),
+    );
     await expect(openInEditor("/repos/gitpulse", "../x")).rejects.toThrow("outside the repository");
   });
 });
@@ -63,7 +65,9 @@ describe("the editor choice", () => {
       "windsurf",
     ]);
     expect(isEditorChoice(DEFAULT_EDITOR_CHOICE)).toBe(true);
-    expect(isEditorChoice({ custom: "nvim --server /tmp/nvim.pipe --remote +{line} {file}" })).toBe(true);
+    expect(isEditorChoice({ custom: "nvim --server /tmp/nvim.pipe --remote +{line} {file}" })).toBe(
+      true,
+    );
     for (const other of [
       "code",
       "/usr/bin/vim",
@@ -124,7 +128,9 @@ describe("reportEditorFailure", () => {
     const target = new EventTarget();
     target.addEventListener("gitpulse:settings", opened);
     vi.stubGlobal("window", target);
-    reportEditorFailure(new IpcError("editor_not_found", "Zed is not installed: choose another editor in Settings."));
+    reportEditorFailure(
+      new IpcError("editor_not_found", "Zed is not installed: choose another editor in Settings."),
+    );
     const [toast] = get(toastStore);
     expect(toast?.kind).toBe("error");
     expect(toast?.message).toContain("Zed is not installed");
@@ -135,7 +141,9 @@ describe("reportEditorFailure", () => {
   });
 
   it("shows any other failure as it is, with nothing to click", () => {
-    reportEditorFailure(new IpcError("unclassified", "VS Code could not open src/a.rs (exit status 3): bad option"));
+    reportEditorFailure(
+      new IpcError("unclassified", "VS Code could not open src/a.rs (exit status 3): bad option"),
+    );
     const [toast] = get(toastStore);
     expect(toast?.message).toContain("exit status 3");
     expect(toast?.action).toBeUndefined();

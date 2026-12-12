@@ -16,7 +16,11 @@
   import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
   import { createCommitHover } from "../diff/commitHover";
   import type { CommitBody, CommitNote } from "../diff/compareTypes";
-  import { buildCloseTargets, buildRefsByCommit, countCommitsByAuthor } from "../graph/graphDecorations";
+  import {
+    buildCloseTargets,
+    buildRefsByCommit,
+    countCommitsByAuthor,
+  } from "../graph/graphDecorations";
   import { invoke } from "../ipc/invoke";
   import { freshnessStore } from "../provenance/store";
   import { filterStore } from "../stores/filterStore";

@@ -23,7 +23,11 @@ export type HistoryList = "commits" | "moves" | "suspects";
 
 /** The toggle above the list, in order. Read by History and the palette. */
 export const HISTORY_LISTS: readonly { value: HistoryList; label: string; title: string }[] = [
-  { value: "commits", label: "Commits", title: "The commit graph: branches, merges and the selected commit" },
+  {
+    value: "commits",
+    label: "Commits",
+    title: "The commit graph: branches, merges and the selected commit",
+  },
   {
     value: "moves",
     label: "HEAD moves",

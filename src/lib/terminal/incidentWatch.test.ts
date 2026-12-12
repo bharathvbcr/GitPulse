@@ -36,7 +36,13 @@ function fakeListen() {
 }
 
 function endedTab(i: number, resume: () => Promise<"started" | "deferred" | "failed">) {
-  hostedClaude.begin({ sessionId: uuid(i), repoPath: "/r", startDir: null, mode: null, startedAt: i });
+  hostedClaude.begin({
+    sessionId: uuid(i),
+    repoPath: "/r",
+    startDir: null,
+    mode: null,
+    startedAt: i,
+  });
   hostedClaude.bind(uuid(i), `term-${i}`);
   hostedClaude.ended(uuid(i), "Terminated: 15");
   resumers.register(`term-${i}`, resume);

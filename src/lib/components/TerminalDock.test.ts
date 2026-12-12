@@ -3,8 +3,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
-import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import TerminalDock, {
+  MAX_HOSTED_IDLE_PANELS,
+  pruneHostedTerminalsLru,
+} from "./TerminalDock.svelte";
+import {
+  TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_MAX_HEIGHT,
+  terminalDockCssHeight,
+} from "../terminal/dockMetrics";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -43,9 +50,13 @@ describe("TerminalDock", () => {
     // A launch from a task sheet must start its agent without opening the
     // dock or showing the repository; the queued request is what asks for
     // the panel. Matched by the same identity rule the panel consumes with.
-    expect(source).toContain("awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() })");
+    expect(source).toContain(
+      "awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() })",
+    );
     expect(source).toMatch(/nextHostedTerminals\(\s*hostedIds,[\s\S]*?open,\s*awaited,?\s*\)/);
-    const body = render(TerminalDock, { props: { open: false, onClose: () => {}, load: loader } }).body;
+    const body = render(TerminalDock, {
+      props: { open: false, onClose: () => {}, load: loader },
+    }).body;
     expect(body).not.toContain("data-terminal-dock");
   });
 
@@ -66,7 +77,9 @@ describe("TerminalDock", () => {
 
   it("routes isolated agent worktree creation through repoStore.addWorktree with the panel's MutationTarget", () => {
     expect(source).toContain("repoStore.addWorktree(");
-    expect(source).toContain("addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch)");
+    expect(source).toContain(
+      "addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch)",
+    );
   });
 
   it("routes cross-repo and browse-folder Code-view navigation through onOpenExternalInCodeView", () => {
@@ -85,7 +98,9 @@ describe("TerminalDock", () => {
     expect(handler).toContain("setExplorerBrowseFolder({");
     expect(handler).toContain("sourceRepoPath: $currentRepoPath");
     expect(handler).toContain("await repoStore.openRepo(rootPath)");
-    expect(handler).toContain("sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })");
+    expect(handler).toContain(
+      "sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })",
+    );
     expect(handler).toContain("clearExplorerBrowseFolder();");
     expect(handler).toContain('repoStore.setActiveTab("code", "explorer")');
   });
@@ -95,7 +110,10 @@ describe("TerminalDock", () => {
     // whichever repository's panel held it, hidden if that was not the
     // active one, and an adopted session's tab was queued for a dock nobody
     // opened.
-    const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"), "utf8");
+    const bridge = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"),
+      "utf8",
+    );
     expect(bridge).toContain("await focusTerminalSession(record)");
     expect(bridge).not.toMatch(/record\.reveal\(\)/);
   });
@@ -118,7 +136,9 @@ describe("TerminalDock", () => {
 
   // The box's style height, as the server render writes it into the element.
   const renderedHeight = (props: Record<string, unknown>): string | undefined => {
-    const body = render(TerminalDock, { props: { open: true, onClose: () => {}, load: loader, ...props } } as never).body;
+    const body = render(TerminalDock, {
+      props: { open: true, onClose: () => {}, load: loader, ...props },
+    } as never).body;
     const tag = body.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "";
     return tag.match(/style="height: ([^;]*);/)?.[1];
   };
@@ -178,11 +198,17 @@ describe("TerminalDock modes", () => {
     expect(body).toContain("shrink-0");
     expect(body).not.toContain("absolute inset-x-0 bottom-0");
     // The motion lives on the inner sheet, not the row that holds the height.
-    const sheet = body.slice(body.lastIndexOf("<", body.indexOf("data-dock-sheet")), body.indexOf(">", body.indexOf("data-dock-sheet")) + 1);
+    const sheet = body.slice(
+      body.lastIndexOf("<", body.indexOf("data-dock-sheet")),
+      body.indexOf(">", body.indexOf("data-dock-sheet")) + 1,
+    );
     expect(sheet).toContain("gp-dock-motion");
     expect(sheet).toContain('data-phase="slide-in"');
     expect(sheet).toContain("bg-surfaceHover");
-    const row = body.slice(body.lastIndexOf("<", body.indexOf("data-terminal-dock")), body.indexOf(">", body.indexOf("data-terminal-dock")) + 1);
+    const row = body.slice(
+      body.lastIndexOf("<", body.indexOf("data-terminal-dock")),
+      body.indexOf(">", body.indexOf("data-terminal-dock")) + 1,
+    );
     expect(row).not.toContain("gp-dock-motion");
     expect(row).not.toContain("data-phase");
   });
@@ -203,16 +229,24 @@ describe("TerminalDock modes", () => {
 
   it("resumes an interrupted slide from where the sheet is, read before the DOM changes", () => {
     // $effect.pre: once `open` flips, the sheet can already be display:none.
-    const pre = source.slice(source.indexOf("$effect.pre("), source.indexOf("$effect(() => {\n    const isOpen = open;"));
+    const pre = source.slice(
+      source.indexOf("$effect.pre("),
+      source.indexOf("$effect(() => {\n    const isOpen = open;"),
+    );
     expect(pre).toContain("pendingSlideFrom = inFlightOffset();");
     expect(source).toContain('animation.playState === "running"');
     expect(source).toContain("slideFrom = pendingSlideFrom;");
-    expect(source).toContain("style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}");
+    expect(source).toContain(
+      "style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}",
+    );
     expect(source).toContain("bind:this={sheet}");
   });
 
   it("gives focus back when it closes, never to its own pill, and never leaves it in the hidden dock", () => {
-    const pre = source.slice(source.indexOf("$effect.pre("), source.indexOf("$effect(() => {\n    const isOpen = open;"));
+    const pre = source.slice(
+      source.indexOf("$effect.pre("),
+      source.indexOf("$effect(() => {\n    const isOpen = open;"),
+    );
     expect(pre).toContain("!host?.contains(active) && !active.closest(DOCK_TRIGGER)");
     expect(pre).toContain("target.focus({ preventScroll: true });");
     expect(pre).toContain("active.blur();");
@@ -227,7 +261,9 @@ describe("TerminalDock modes", () => {
   it("dismisses on an outside pointerdown only while floating and open, with its status-bar trigger inside", () => {
     expect(source).toContain("use:popover={dockDismissOptions}");
     expect(source).toContain('pointer: overlay && open && !leaving ? "pointerdown" : "none"');
-    expect(source).toContain('const DOCK_TRIGGER = "[data-terminal-pill], [data-terminal-pill-menu]";');
+    expect(source).toContain(
+      'const DOCK_TRIGGER = "[data-terminal-pill], [data-terminal-pill-menu]";',
+    );
     expect(source).toContain('floatingPanelDismiss("[data-terminal-dock]", DOCK_TRIGGER)');
   });
 
@@ -256,8 +292,12 @@ describe("App hosts the terminal as a dock, not a view", () => {
     // view can shrink the dock; App still binds the dock to it and hides the
     // view from it.
     expect(app).toContain('import { terminalDockExpanded } from "./lib/terminal/dockExpansion";');
-    expect(app).toContain("bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}");
-    expect(app).toContain("const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);");
+    expect(app).toContain(
+      "bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}",
+    );
+    expect(app).toContain(
+      "const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);",
+    );
     expect(app).toMatch(
       /<div class="gp-view[^"]*" style:visibility=\{viewCoveredByTerminal \? "hidden" : null\} inert=\{viewCoveredByTerminal\}>/,
     );

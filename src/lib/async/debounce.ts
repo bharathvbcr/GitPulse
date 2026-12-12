@@ -5,7 +5,10 @@ export interface Debounced<A extends unknown[]> {
 }
 
 /** Trailing-edge debounce: `fn` runs once, after `waitMs` of quiet. */
-export function debounce<A extends unknown[]>(fn: (...args: A) => void, waitMs: number): Debounced<A> {
+export function debounce<A extends unknown[]>(
+  fn: (...args: A) => void,
+  waitMs: number,
+): Debounced<A> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const debounced = (...args: A): void => {
     if (timer !== undefined) clearTimeout(timer);

@@ -6,7 +6,10 @@ const source = readFileSync(new URL("./TaskRepositoryPicker.svelte", import.meta
 
 describe("TaskRepositoryPicker", () => {
   it("compiles", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "TaskRepositoryPicker.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "TaskRepositoryPicker.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
@@ -23,11 +26,15 @@ describe("TaskRepositoryPicker", () => {
   // fixture cannot reach, or a structural rule a render cannot see.
   it("binds nothing to the draft, so a second control cannot disagree with the radio", () => {
     expect(source).not.toContain("primary_repository_id");
-    expect([...source.matchAll(/bind:\w+/g)].map((m) => m[0])).toEqual(["bind:this", "bind:this", "bind:value"]);
+    expect([...source.matchAll(/bind:\w+/g)].map((m) => m[0])).toEqual([
+      "bind:this",
+      "bind:this",
+      "bind:value",
+    ]);
   });
   it("counts a collapsed remainder of chips rather than dropping it", () => {
     // The fixture links two repositories, never enough to collapse any.
-    expect(source).toContain("{#if overflow > 0}<span class=\"repo-more\">+{overflow}</span>{/if}");
+    expect(source).toContain('{#if overflow > 0}<span class="repo-more">+{overflow}</span>{/if}');
   });
   it("uses native checkboxes and radios rather than rebuilding a listbox", () => {
     // Same reasoning as `gp-select` in app.css: keep the platform widget and
@@ -35,7 +42,7 @@ describe("TaskRepositoryPicker", () => {
     // independent choice, which is exactly what the primary radio is.
     // The checkbox is the shared `Checkbox`, which draws a native
     // `<input type="checkbox">` itself; the radio stays a native radio here.
-    expect(source).toContain('<Checkbox ariaLabel={row.name}');
+    expect(source).toContain("<Checkbox ariaLabel={row.name}");
     expect(source).not.toContain('type="checkbox"');
     expect(source).toContain('type="radio"');
     expect(source).not.toContain('role="listbox"');
@@ -49,7 +56,7 @@ describe("TaskRepositoryPicker", () => {
     expect(source).toContain("row.keptByLink");
     // The filter is this component's own state and reaches nothing but the
     // rows the sheet derives from it.
-    expect(source).toContain("filter = $bindable(\"\")");
+    expect(source).toContain('filter = $bindable("")');
     // Only the rows scroll. The summary and the filter above them are how the
     // picker stays readable at any catalog size.
     expect(source).toMatch(/\.repo-list\{[^}]*max-height/);
@@ -75,7 +82,9 @@ describe("TaskRepositoryPicker", () => {
     expect(source).not.toMatch(/rows\.filter\(/);
     // Reading the membership can also fail outright, which is a different
     // thing from a workspace with nothing in it, and still says so.
-    expect(source).toMatch(/\{#if workspace\.error\}[\s\S]*?\{:else if summary\.outsiders\.length\}/);
+    expect(source).toMatch(
+      /\{#if workspace\.error\}[\s\S]*?\{:else if summary\.outsiders\.length\}/,
+    );
     expect(source).toContain("outsiderLine(summary.outsiders, workspace.name)");
   });
 

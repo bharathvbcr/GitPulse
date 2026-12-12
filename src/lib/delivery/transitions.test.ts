@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MonitorPhase } from "./phase";
-import {
-  anyInFlight,
-  settledSince,
-  verdictRate,
-  type PhasedRow,
-} from "./transitions";
+import { anyInFlight, settledSince, verdictRate, type PhasedRow } from "./transitions";
 
 const row = (id: string, phase: MonitorPhase): PhasedRow => ({ id, phase });
 
@@ -144,15 +139,19 @@ describe("pass rate", () => {
     expect(verdictRate(rows).ratePct).toBe(100);
     expect(verdictRate([...rows, row("f", "settled_bad")]).ratePct).toBe(75);
     // 2/3 must not round to an integer and lose the distinction from 67%.
-    expect(verdictRate([row("a", "settled_ok"), row("b", "settled_ok"), row("c", "settled_bad")]).ratePct).toBe(
-      66.7,
-    );
+    expect(
+      verdictRate([row("a", "settled_ok"), row("b", "settled_ok"), row("c", "settled_bad")])
+        .ratePct,
+    ).toBe(66.7);
   });
 
   it("accounts for every row exactly once", () => {
     // The invariant that stops a row from being silently dropped from both
     // the numerator and the count of exclusions.
-    const rows = ALL_PHASES.flatMap((phase, i) => [row(`${phase}-${i}a`, phase), row(`${phase}-${i}b`, phase)]);
+    const rows = ALL_PHASES.flatMap((phase, i) => [
+      row(`${phase}-${i}a`, phase),
+      row(`${phase}-${i}b`, phase),
+    ]);
     const result = verdictRate(rows);
     expect(result.judged + result.unjudged).toBe(rows.length);
     expect(result.passed + result.failed).toBe(result.judged);

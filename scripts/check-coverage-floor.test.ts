@@ -31,9 +31,7 @@ function report({
   terminate?: boolean;
 } = {}) {
   const lines = lineCounts.map((count, index) => `DA:${index + 1},${count}`);
-  const branches = branchHits.map(
-    (count, index) => `BRDA:${index + 1},0,${index},${count}`,
-  );
+  const branches = branchHits.map((count, index) => `BRDA:${index + 1},0,${index},${count}`);
   const linesFound = lineCounts.length;
   const linesHit = lineCounts.filter((count) => count > 0).length;
   const branchesFound = branchHits.length;
@@ -110,10 +108,7 @@ describe("coverage floor contract", () => {
     // DA entries show hits. Both bugs in this parser came from inventing an
     // invariant and testing it against data invented by the same hand, so this
     // case is the producer's own bytes.
-    const fixture = readFileSync(
-      new URL("./fixtures/llvm-cov-real.info", import.meta.url),
-      "utf8",
-    );
+    const fixture = readFileSync(new URL("./fixtures/llvm-cov-real.info", import.meta.url), "utf8");
     const parsed = parseLcov(fixture);
     expect(parsed.totals.lines).toEqual({ found: 407, hit: 352 });
   });
@@ -183,9 +178,7 @@ describe("coverage floor contract", () => {
   it("still rejects an execution count that is not a number at all", () => {
     // Relaxing the range must not relax the shape.
     for (const bad of ["abc", "-5", "1.5", ""]) {
-      expect(() =>
-        parseLcov(`TN:\nSF:a.rs\nDA:1,${bad}\nLF:1\nLH:1\nend_of_record`),
-      ).toThrow();
+      expect(() => parseLcov(`TN:\nSF:a.rs\nDA:1,${bad}\nLF:1\nLH:1\nend_of_record`)).toThrow();
     }
   });
 
@@ -248,11 +241,19 @@ describe("coverage floor contract", () => {
     const root = await scratchRoot();
     await writeFile(
       path.join(root, "coverage", "lcov.info"),
-      report({ source: "src/frontend.ts", lineCounts: Array.from({ length: 10 }, () => 1), branchHits: [1, 1] }),
+      report({
+        source: "src/frontend.ts",
+        lineCounts: Array.from({ length: 10 }, () => 1),
+        branchHits: [1, 1],
+      }),
     );
     await writeFile(
       path.join(root, "lcov.info"),
-      report({ source: "src-tauri/src/lib.rs", lineCounts: [1, 1, 1, 1, 0], branchHits: [1, 0, 1, 1] }),
+      report({
+        source: "src-tauri/src/lib.rs",
+        lineCounts: [1, 1, 1, 1, 0],
+        branchHits: [1, 0, 1, 1],
+      }),
     );
     const withBranches = await runScript(["--root", root]);
     expect(withBranches.code).toBe(0);
@@ -264,18 +265,28 @@ describe("coverage floor contract", () => {
     );
     const without = await runScript(["--root", root]);
     expect(without.code).toBe(0);
-    expect(without.output).toMatch(/Rust branches unavailable \(the LCOV carries no branch data\) \(not gated\)/);
+    expect(without.output).toMatch(
+      /Rust branches unavailable \(the LCOV carries no branch data\) \(not gated\)/,
+    );
   });
 
   it("enforces a Rust branch floor only when one is asked for, and never passes a report with no branch data against it", async () => {
     const root = await scratchRoot();
     await writeFile(
       path.join(root, "coverage", "lcov.info"),
-      report({ source: "src/frontend.ts", lineCounts: Array.from({ length: 10 }, () => 1), branchHits: [1, 1] }),
+      report({
+        source: "src/frontend.ts",
+        lineCounts: Array.from({ length: 10 }, () => 1),
+        branchHits: [1, 1],
+      }),
     );
     await writeFile(
       path.join(root, "lcov.info"),
-      report({ source: "src-tauri/src/lib.rs", lineCounts: [1, 1, 1, 1, 0], branchHits: [1, 0, 1, 1] }),
+      report({
+        source: "src-tauri/src/lib.rs",
+        lineCounts: [1, 1, 1, 1, 0],
+        branchHits: [1, 0, 1, 1],
+      }),
     );
     const met = await runScript(["--root", root, "--rust-branches", "70"]);
     expect(met.code).toBe(0);

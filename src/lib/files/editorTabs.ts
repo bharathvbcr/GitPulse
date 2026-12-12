@@ -94,10 +94,7 @@ export function closeEditorTab(state: EditorTabState, path: string): EditorTabSt
  * Close exactly the tabs captured by an earlier request. Tabs opened while an
  * asynchronous save or confirmation was pending are deliberately preserved.
  */
-export function closeEditorTabs(
-  state: EditorTabState,
-  paths: readonly string[],
-): EditorTabState {
+export function closeEditorTabs(state: EditorTabState, paths: readonly string[]): EditorTabState {
   const closing = new Set(paths);
   let next = state;
   for (const tab of state.tabs) {
@@ -105,7 +102,6 @@ export function closeEditorTabs(
   }
   return next;
 }
-
 
 /** Dirty paths among the exact tabs an operation intends to remove, in tab order. */
 export function dirtyEditorTabPaths(

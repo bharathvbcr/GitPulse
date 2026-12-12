@@ -101,7 +101,9 @@ export function glanceState(phase: MonitorPhase): string {
 
 /** Full identity for the tooltip; every field is already bounded. */
 export function glanceTitle(row: TimelineRow): string {
-  return [row.label, row.stateLabel, row.branch, row.trigger].filter((part) => part.length > 0).join(" · ");
+  return [row.label, row.stateLabel, row.branch, row.trigger]
+    .filter((part) => part.length > 0)
+    .join(" · ");
 }
 
 /**
@@ -118,6 +120,7 @@ export function displayText(value: unknown): string {
   // Every Unicode line terminator, written as code-point escapes: U+2028 and
   // U+2029 are themselves line terminators in JavaScript source, so a literal
   // one inside this regex would end the literal and not compile.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const flattened = value.replace(/[\u000A\u000D\u2028\u2029]+/g, " ").trim();
   if (flattened.length <= MAX_LABEL_CHARS) return flattened;
   // Slice by code point, not by UTF-16 unit: cutting mid-surrogate produces a

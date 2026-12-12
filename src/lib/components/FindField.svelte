@@ -159,7 +159,14 @@
   }
 
   function handleModeChord(event: KeyboardEvent): boolean {
-    if (event.key === "F3" && !event.metaKey && !event.ctrlKey && !event.altKey && activeMode === "find" && hasMatches) {
+    if (
+      event.key === "F3" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      activeMode === "find" &&
+      hasMatches
+    ) {
       event.preventDefault();
       event.stopPropagation();
       onstep(event.shiftKey ? -1 : 1);

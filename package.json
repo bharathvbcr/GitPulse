@@ -35,6 +35,10 @@
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json && bun run typecheck",
     "typecheck": "node node_modules/@typescript/native/bin/tsc -p tsconfig.node.json --noEmit",
+    "lint": "biome lint .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
     "design:lint": "node scripts/design-lint.mjs",
     "design:gate": "node scripts/design-lint.mjs --strict",
     "check:ipc": "node scripts/check-ipc-contract.mjs",
@@ -86,6 +90,7 @@
     "@xterm/xterm": "6.1.0-beta.340"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2.13.0",

@@ -30,7 +30,7 @@ export function clampScrollTop(
   scrollTop: number,
   total: number,
   rowHeight: number,
-  viewportHeight: number
+  viewportHeight: number,
 ): number {
   if (!Number.isFinite(scrollTop)) return 0;
   const safeScrollTop = Math.max(0, scrollTop);
@@ -49,9 +49,14 @@ export function computeWindow(
   viewportHeight: number,
   totalRows: number,
   rowHeight: number,
-  overscan: number
+  overscan: number,
 ): VirtualWindow {
-  if (!Number.isFinite(totalRows) || totalRows <= 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
+  if (
+    !Number.isFinite(totalRows) ||
+    totalRows <= 0 ||
+    !Number.isFinite(rowHeight) ||
+    rowHeight <= 0
+  ) {
     return { start: 0, end: 0 };
   }
   if (!Number.isFinite(scrollTop)) {
@@ -73,7 +78,9 @@ export function computeWindow(
   // height) must not produce a start beyond the list.
   const start = Math.max(0, Math.min(firstVisible - scan, totalRows));
   const visibleCount =
-    Number.isFinite(viewportHeight) && viewportHeight > 0 ? Math.ceil(viewportHeight / rowHeight) : 0;
+    Number.isFinite(viewportHeight) && viewportHeight > 0
+      ? Math.ceil(viewportHeight / rowHeight)
+      : 0;
   // Covers [firstVisible - scan, firstVisible + visible + scan): one overscan
   // band on each side of what is actually on screen.
   const end = Math.max(start, Math.min(totalRows, firstVisible + visibleCount + scan));
@@ -99,7 +106,7 @@ export function ensureNonEmptyWindow(
   win: VirtualWindow,
   totalRows: number,
   rowHeight: number,
-  viewportHeight: number
+  viewportHeight: number,
 ): VirtualWindow {
   if (
     win.end > win.start ||

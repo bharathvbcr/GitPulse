@@ -39,9 +39,9 @@ describe("paneOnScreen", () => {
   });
 
   it("a split still obeys the dock", () => {
-    expect(
-      paneOnScreen({ ...base, splitIds: ["tab-1", "tab-2"] as const, visible: false }),
-    ).toBe(false);
+    expect(paneOnScreen({ ...base, splitIds: ["tab-1", "tab-2"] as const, visible: false })).toBe(
+      false,
+    );
   });
 
   it("treats a null split as no split rather than as an empty one", () => {

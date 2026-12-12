@@ -57,7 +57,12 @@ export const SPRING_SPECS = Object.freeze([
   { name: "spatialFast", damping: 0.6, stiffness: 800, role: "M3 Expressive fast spatial" },
   { name: "spatial", damping: 0.8, stiffness: 380, role: "M3 Expressive default spatial" },
   { name: "spatialSlow", damping: 0.8, stiffness: 200, role: "M3 Expressive slow spatial" },
-  { name: "effect", damping: 1.0, stiffness: 1600, role: "M3 Expressive effects (never overshoots)" },
+  {
+    name: "effect",
+    damping: 1.0,
+    stiffness: 1600,
+    role: "M3 Expressive effects (never overshoots)",
+  },
   { name: "standard", damping: 0.9, stiffness: 700, role: "M3 Standard spatial" },
 ]);
 
@@ -94,7 +99,7 @@ export function springVelocity(damping, stiffness, t) {
   if (damping < 1) {
     const decay = damping * w0;
     const wd = w0 * Math.sqrt(1 - damping * damping);
-    return (w0 * w0 / wd) * Math.exp(-decay * t) * Math.sin(wd * t);
+    return ((w0 * w0) / wd) * Math.exp(-decay * t) * Math.sin(wd * t);
   }
   if (damping === 1) return w0 * w0 * t * Math.exp(-w0 * t);
   const root = w0 * Math.sqrt(damping * damping - 1);
@@ -119,7 +124,9 @@ export function settleSeconds(damping, stiffness) {
     }
   }
   if (last >= HORIZON_S - REFERENCE_STEP_S) {
-    throw new Error(`spring (zeta ${damping}, k ${stiffness}) does not settle within ${HORIZON_S}s`);
+    throw new Error(
+      `spring (zeta ${damping}, k ${stiffness}) does not settle within ${HORIZON_S}s`,
+    );
   }
   return last + REFERENCE_STEP_S;
 }
@@ -238,7 +245,9 @@ function roundStops(points) {
  */
 export function toLinear(points) {
   const parts = points.map((p, i) =>
-    i === 0 || i === points.length - 1 ? text(p[1]) : `${text(p[1])} ${text(round(p[0] * 100, 2))}%`,
+    i === 0 || i === points.length - 1
+      ? text(p[1])
+      : `${text(p[1])} ${text(round(p[0] * 100, 2))}%`,
   );
   return `linear(${parts.join(", ")})`;
 }
@@ -274,12 +283,17 @@ export function bakeSpring(damping, stiffness) {
       };
     }
   }
-  throw new Error(`spring (zeta ${damping}, k ${stiffness}) cannot be baked within ${MAX_POINTS} points at ${MAX_ERROR} error`);
+  throw new Error(
+    `spring (zeta ${damping}, k ${stiffness}) cannot be baked within ${MAX_POINTS} points at ${MAX_ERROR} error`,
+  );
 }
 
 /** The exact text of `springs.generated.ts`. */
 export function generate() {
-  const baked = SPRING_SPECS.map((spec) => ({ spec, spring: bakeSpring(spec.damping, spec.stiffness) }));
+  const baked = SPRING_SPECS.map((spec) => ({
+    spec,
+    spring: bakeSpring(spec.damping, spec.stiffness),
+  }));
   const names = baked.map(({ spec }) => `"${spec.name}"`).join(" | ");
   const lines = [
     "// GENERATED FILE - do not edit by hand.",
@@ -326,9 +340,13 @@ export function generate() {
 function usage() {
   return formatUsage({
     name: "bake-springs",
-    summary: "Bake M3 spring parameters into CSS linear() easings (src/lib/motion/springs.generated.ts).",
+    summary:
+      "Bake M3 spring parameters into CSS linear() easings (src/lib/motion/springs.generated.ts).",
     flags: [
-      { flag: "--check", description: "Exit 1 if the committed file differs from what would be generated" },
+      {
+        flag: "--check",
+        description: "Exit 1 if the committed file differs from what would be generated",
+      },
       { flag: "--help, -h", description: "Show this message" },
     ],
     exits: "0 ok · 1 stale or missing file under --check · 2 usage error",

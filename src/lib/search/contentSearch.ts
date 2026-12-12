@@ -2,7 +2,9 @@ import type { ContentMatch, ContentSearchReport, SearchTruncation } from "./type
 import { plural, shortHash } from "../format";
 
 /** Matches grouped by file, in the order the search engine reported the files. */
-export function groupByFile(matches: readonly ContentMatch[]): { path: string; matches: ContentMatch[] }[] {
+export function groupByFile(
+  matches: readonly ContentMatch[],
+): { path: string; matches: ContentMatch[] }[] {
   const groups = new Map<string, ContentMatch[]>();
   for (const match of matches) {
     const group = groups.get(match.path);

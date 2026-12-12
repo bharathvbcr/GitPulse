@@ -56,10 +56,23 @@ export function postAvailability(
   readError: string,
   repoPath: string,
 ): { allowed: boolean; reason: string } {
-  if (repoPath.trim() === "") return { allowed: false, reason: "Open a repository to post its verdict." };
-  if (readError) return { allowed: false, reason: `The opt-in setting couldn't be read, so nothing can be posted: ${readError}` };
-  if (enabled === null) return { allowed: false, reason: "Checking whether this repository posts verification results…" };
-  if (!enabled) return { allowed: false, reason: "Posting verification results to GitHub is off for this repository." };
+  if (repoPath.trim() === "")
+    return { allowed: false, reason: "Open a repository to post its verdict." };
+  if (readError)
+    return {
+      allowed: false,
+      reason: `The opt-in setting couldn't be read, so nothing can be posted: ${readError}`,
+    };
+  if (enabled === null)
+    return {
+      allowed: false,
+      reason: "Checking whether this repository posts verification results…",
+    };
+  if (!enabled)
+    return {
+      allowed: false,
+      reason: "Posting verification results to GitHub is off for this repository.",
+    };
   return { allowed: true, reason: "" };
 }
 
@@ -88,7 +101,10 @@ export const POST_CONFIRM = Object.freeze(postConfirm(false));
 /** One line saying what a post did, for the sheet. */
 export function postedSummary(posted: PostedVerifyStatus): string {
   const sha = posted.sha.slice(0, 7);
-  const comments = posted.commented.length > 0 ? ` and commented on #${posted.commented.join(", #")}` : "";
+  const comments =
+    posted.commented.length > 0 ? ` and commented on #${posted.commented.join(", #")}` : "";
   const note = posted.comment_note ? ` (${posted.comment_note})` : "";
-  return posted.status_posted ? `Posted ${posted.state} for ${sha}${comments}${note}.` : `Nothing was posted for ${sha}.`;
+  return posted.status_posted
+    ? `Posted ${posted.state} for ${sha}${comments}${note}.`
+    : `Nothing was posted for ${sha}.`;
 }

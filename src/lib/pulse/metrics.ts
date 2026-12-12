@@ -702,7 +702,6 @@ export function computePeriodCompare(
   };
 }
 
-
 /**
  * Describes the commit population a summary covers: how many commits, on how
  * many distinct local days, between which two days.

@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
 import { pulseOf, type HostLoadPulse } from "../stores/hostLoadStore";
-import {
-  bottomBarMetrics,
-  popoverDetailModel,
-  sparklineGeometry,
-} from "./hostLoadMetrics";
+import { bottomBarMetrics, popoverDetailModel, sparklineGeometry } from "./hostLoadMetrics";
 
 function calmPulse(overrides: Partial<HostLoadPulse> = {}): HostLoadPulse {
   return {
@@ -63,13 +59,7 @@ describe("bottomBarMetrics", () => {
       "thermal",
       "storage",
     ]);
-    expect(model.items.map((item) => item.label)).toEqual([
-      "25%",
-      "12%",
-      "18G",
-      "54°",
-      "180G",
-    ]);
+    expect(model.items.map((item) => item.label)).toEqual(["25%", "12%", "18G", "54°", "180G"]);
   });
 
   it("omits unavailable metrics without inventing zeros on Linux/partial hosts", () => {
@@ -122,10 +112,7 @@ describe("bottomBarMetrics", () => {
     const storageItem = full.items.find((i) => i.kind === "storage");
     expect(storageItem?.title).toContain("immediate unallocated space, excluding purgeable");
 
-    for (const nonLive of [
-      calmPulse({ state: "dead" }),
-      calmPulse({ state: "stale_old" }),
-    ]) {
+    for (const nonLive of [calmPulse({ state: "dead" }), calmPulse({ state: "stale_old" })]) {
       const m = bottomBarMetrics(nonLive, "full");
       expect(m.visible).toBe(true);
       expect(m.alertChip?.text).toBe("Load sensor: no sampler");

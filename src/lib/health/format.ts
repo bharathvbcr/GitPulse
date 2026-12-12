@@ -43,9 +43,9 @@ interface ParsedSemver {
 }
 
 function parseSemver(raw: string): ParsedSemver | null {
-  const match = raw.trim().match(
-    /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/,
-  );
+  const match = raw
+    .trim()
+    .match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
   if (!match) return null;
   return {
     core: [Number(match[1]), Number(match[2] ?? "0"), Number(match[3] ?? "0")],
@@ -77,17 +77,14 @@ export function updateKind(current: string, latest: string): UpdateKind {
   if (!a || !b) return "unknown";
   if (b.core[0] > a.core[0]) return "major";
   if (b.core[0] === a.core[0] && b.core[1] > a.core[1]) return "minor";
-  if (
-    b.core[0] === a.core[0] &&
-    b.core[1] === a.core[1] &&
-    b.core[2] > a.core[2]
-  ) return "patch";
+  if (b.core[0] === a.core[0] && b.core[1] === a.core[1] && b.core[2] > a.core[2]) return "patch";
   if (
     b.core[0] === a.core[0] &&
     b.core[1] === a.core[1] &&
     b.core[2] === a.core[2] &&
     comparePrerelease(a.prerelease, b.prerelease) < 0
-  ) return "prerelease";
+  )
+    return "prerelease";
   return "same";
 }
 
@@ -140,7 +137,8 @@ export function formatAuditCoverage(coverage: AuditCoverage | undefined): string
     return coverage.audited < coverage.found ? `${head}; not audited: unknown` : head;
   }
   const shown = names.slice(0, MAX_UNAUDITED_LISTED).join(", ");
-  const more = names.length > MAX_UNAUDITED_LISTED ? ` and ${names.length - MAX_UNAUDITED_LISTED} more` : "";
+  const more =
+    names.length > MAX_UNAUDITED_LISTED ? ` and ${names.length - MAX_UNAUDITED_LISTED} more` : "";
   return `${head}; not audited: ${shown}${more}`;
 }
 

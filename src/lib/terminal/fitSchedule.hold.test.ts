@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { ResizeCause } from "./resizeLog";
 import {
-  createFitScheduler, createMoveCoalescer, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS,
+  createFitScheduler,
+  createMoveCoalescer,
+  FIT_FONT_SETTLE_MS,
+  FIT_UNZOOM_SETTLE_MS,
+  FIT_WINDOW_SETTLE_MS,
 } from "./fitSchedule";
 
 function rig() {
@@ -10,19 +14,44 @@ function rig() {
   const timers = new Map<number, { at: number; run: () => void }>();
   const frames = new Map<number, () => void>();
   const fits: Array<{ cause: ResizeCause; at: number }> = [];
-  const scheduler = createFitScheduler((cause) => { fits.push({ cause, at: time }); }, {
-    now: () => time,
-    setTimer: (run, ms) => { const h = next++; timers.set(h, { at: time + ms, run }); return h; },
-    clearTimer: (h) => { timers.delete(h as number); },
-    raf: (cb) => { const h = next++; frames.set(h, () => cb(time)); return h; },
-    caf: (h) => { frames.delete(h); },
-  });
+  const scheduler = createFitScheduler(
+    (cause) => {
+      fits.push({ cause, at: time });
+    },
+    {
+      now: () => time,
+      setTimer: (run, ms) => {
+        const h = next++;
+        timers.set(h, { at: time + ms, run });
+        return h;
+      },
+      clearTimer: (h) => {
+        timers.delete(h as number);
+      },
+      raf: (cb) => {
+        const h = next++;
+        frames.set(h, () => cb(time));
+        return h;
+      },
+      caf: (h) => {
+        frames.delete(h);
+      },
+    },
+  );
   const advance = (ms: number) => {
     // Step in 1 ms so timers and frames interleave the way they would.
     for (let i = 0; i < ms; i++) {
       time += 1;
-      for (const [h, t] of [...timers]) if (t.at <= time) { timers.delete(h); t.run(); }
-      if (time % 16 === 0) for (const [h, run] of [...frames]) { frames.delete(h); run(); }
+      for (const [h, t] of [...timers])
+        if (t.at <= time) {
+          timers.delete(h);
+          t.run();
+        }
+      if (time % 16 === 0)
+        for (const [h, run] of [...frames]) {
+          frames.delete(h);
+          run();
+        }
     }
   };
   return { scheduler, fits, advance, pendingTimers: () => timers.size };
@@ -32,7 +61,11 @@ describe("fit scheduler: trailing gestures", () => {
   it("treats a native window live-resize as a drag: no fit during it, one after it settles", () => {
     const r = rig();
     // 3 s of window resize events at 60 Hz, each followed by the observer's layout request.
-    for (let i = 0; i < 180; i++) { r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS); r.scheduler.request(); r.advance(16); }
+    for (let i = 0; i < 180; i++) {
+      r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+      r.scheduler.request();
+      r.advance(16);
+    }
     expect(r.fits).toEqual([]);
     r.advance(FIT_WINDOW_SETTLE_MS + 40);
     expect(r.fits.map((fit) => fit.cause)).toEqual(["window-resize"]);
@@ -40,9 +73,17 @@ describe("fit scheduler: trailing gestures", () => {
 
   it("fits once if the user pauses mid-gesture, then once more at the end", () => {
     const r = rig();
-    for (let i = 0; i < 20; i++) { r.scheduler.hold("window-resize"); r.scheduler.request(); r.advance(16); }
+    for (let i = 0; i < 20; i++) {
+      r.scheduler.hold("window-resize");
+      r.scheduler.request();
+      r.advance(16);
+    }
     r.advance(400);
-    for (let i = 0; i < 20; i++) { r.scheduler.hold("window-resize"); r.scheduler.request(); r.advance(16); }
+    for (let i = 0; i < 20; i++) {
+      r.scheduler.hold("window-resize");
+      r.scheduler.request();
+      r.advance(16);
+    }
     r.advance(400);
     expect(r.fits).toHaveLength(2);
     expect(r.fits.every((fit) => fit.cause === "window-resize")).toBe(true);
@@ -50,7 +91,10 @@ describe("fit scheduler: trailing gestures", () => {
 
   it("sends a font slider's ten steps as one fit, after the last", () => {
     const r = rig();
-    for (let step = 0; step < 10; step++) { r.scheduler.hold("font", FIT_FONT_SETTLE_MS); r.advance(30); }
+    for (let step = 0; step < 10; step++) {
+      r.scheduler.hold("font", FIT_FONT_SETTLE_MS);
+      r.advance(30);
+    }
     expect(r.fits).toEqual([]);
     r.advance(FIT_FONT_SETTLE_MS + 40);
     expect(r.fits.map((fit) => fit.cause)).toEqual(["font"]);
@@ -67,8 +111,10 @@ describe("fit scheduler: trailing gestures", () => {
     const r = rig();
     r.scheduler.hold("unzoom", FIT_UNZOOM_SETTLE_MS);
     // The pane's observer asks twice as the layout settles; neither runs inside the hold.
-    r.advance(16); r.scheduler.request();
-    r.advance(16); r.scheduler.request();
+    r.advance(16);
+    r.scheduler.request();
+    r.advance(16);
+    r.scheduler.request();
     expect(r.fits).toEqual([]);
     r.advance(FIT_UNZOOM_SETTLE_MS + 40);
     expect(r.fits.map((fit) => fit.cause)).toEqual(["unzoom"]);
@@ -109,10 +155,28 @@ describe("move coalescer", () => {
     let next = 1;
     const frames = new Map<number, () => void>();
     const applied: number[] = [];
-    const coalescer = createMoveCoalescer<number>((value) => applied.push(value),
-      (cb) => { const h = next++; frames.set(h, () => cb(0)); return h; },
-      (h) => { frames.delete(h); });
-    return { coalescer, applied, paint: () => { for (const [h, run] of [...frames]) { frames.delete(h); run(); } }, pending: () => frames.size };
+    const coalescer = createMoveCoalescer<number>(
+      (value) => applied.push(value),
+      (cb) => {
+        const h = next++;
+        frames.set(h, () => cb(0));
+        return h;
+      },
+      (h) => {
+        frames.delete(h);
+      },
+    );
+    return {
+      coalescer,
+      applied,
+      paint: () => {
+        for (const [h, run] of [...frames]) {
+          frames.delete(h);
+          run();
+        }
+      },
+      pending: () => frames.size,
+    };
   }
 
   it("applies only the newest of many events, once per frame", () => {

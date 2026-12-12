@@ -1,8 +1,5 @@
 import type React from "react";
-import type {
-  NativeApprovalSheetOutcome,
-  NativeApprovalSheetRequest,
-} from "./WaylodeCrypto.types";
+import type { NativeApprovalSheetOutcome, NativeApprovalSheetRequest } from "./WaylodeCrypto.types";
 
 export interface WaylodeApprovalSheetViewProps {
   request: NativeApprovalSheetRequest;

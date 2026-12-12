@@ -11,8 +11,7 @@ export type DiagnosticsButtonMode = (typeof DIAGNOSTICS_BUTTON_MODES)[number];
 
 export function isDiagnosticsButtonMode(value: unknown): value is DiagnosticsButtonMode {
   return (
-    typeof value === "string" &&
-    (DIAGNOSTICS_BUTTON_MODES as readonly string[]).includes(value)
+    typeof value === "string" && (DIAGNOSTICS_BUTTON_MODES as readonly string[]).includes(value)
   );
 }
 

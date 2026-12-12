@@ -76,7 +76,8 @@ export function createCommitHover(deps: CommitHoverDeps): CommitHover {
   const delayMs = deps.delayMs ?? HOVER_READ_DELAY_MS;
   const capacity = Math.max(1, deps.capacity ?? HOVER_CACHE_CAPACITY);
   const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
-  const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const clearTimer =
+    deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
   const { subscribe, set, update } = writable<CommitHoverInfo | null>(null);
   const cache = new Map<string, Cached>();
@@ -98,12 +99,18 @@ export function createCommitHover(deps: CommitHoverDeps): CommitHover {
     }
   }
 
-  function infoFrom(repoPath: string, commitId: string, entry: Cached | undefined): CommitHoverInfo {
+  function infoFrom(
+    repoPath: string,
+    commitId: string,
+    entry: Cached | undefined,
+  ): CommitHoverInfo {
     return {
       repoPath,
       commitId,
-      body: entry?.body !== undefined ? { state: "ready", value: entry.body } : { state: "loading" },
-      note: entry?.note !== undefined ? { state: "ready", value: entry.note } : { state: "loading" },
+      body:
+        entry?.body !== undefined ? { state: "ready", value: entry.body } : { state: "loading" },
+      note:
+        entry?.note !== undefined ? { state: "ready", value: entry.note } : { state: "loading" },
     };
   }
 
@@ -128,7 +135,9 @@ export function createCommitHover(deps: CommitHoverDeps): CommitHover {
         },
         (error: unknown) => {
           if (isShowing(mine, repoPath, commitId)) {
-            update((info) => (info ? { ...info, body: { state: "error", error: formatError(error) } } : info));
+            update((info) =>
+              info ? { ...info, body: { state: "error", error: formatError(error) } } : info,
+            );
           }
         },
       );
@@ -143,7 +152,9 @@ export function createCommitHover(deps: CommitHoverDeps): CommitHover {
         },
         (error: unknown) => {
           if (isShowing(mine, repoPath, commitId)) {
-            update((info) => (info ? { ...info, note: { state: "error", error: formatError(error) } } : info));
+            update((info) =>
+              info ? { ...info, note: { state: "error", error: formatError(error) } } : info,
+            );
           }
         },
       );

@@ -30,10 +30,16 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const buildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "build.rs"), "utf8");
-const swift = readFileSync(path.join(REPO_ROOT, "src-tauri", "swift", "AppleIntelligence.swift"), "utf8");
+const swift = readFileSync(
+  path.join(REPO_ROOT, "src-tauri", "swift", "AppleIntelligence.swift"),
+  "utf8",
+);
 /** The two validators that reject an unknown drafting kind before the bridge runs. */
 const appleRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "src", "ai", "apple.rs"), "utf8");
-const appleTs = readFileSync(path.join(REPO_ROOT, "src", "lib", "ai", "appleIntelligence.ts"), "utf8");
+const appleTs = readFileSync(
+  path.join(REPO_ROOT, "src", "lib", "ai", "appleIntelligence.ts"),
+  "utf8",
+);
 /** Only the lines build.rs actually prints to cargo; comments are not rules. */
 const directives = [...buildRs.matchAll(/println!\("(cargo:[^"]*)"/g)].map((match) => match[1]);
 
@@ -49,9 +55,13 @@ describe("the Apple Intelligence bridge links without changing the rest of the p
   });
 
   it("weak-links the framework so an older macOS can still launch GitPulse", () => {
-    expect(directives.some((line) => line.includes("-Wl,-weak_framework,FoundationModels"))).toBe(true);
+    expect(directives.some((line) => line.includes("-Wl,-weak_framework,FoundationModels"))).toBe(
+      true,
+    );
     // A plain `-l framework=` would be the hard dependency this avoids.
-    expect(directives.some((line) => line.includes("link-lib=framework=FoundationModels"))).toBe(false);
+    expect(directives.some((line) => line.includes("link-lib=framework=FoundationModels"))).toBe(
+      false,
+    );
   });
 
   it("guards every framework entry point behind an availability check", () => {
@@ -99,10 +109,14 @@ describe("the Apple Intelligence bridge links without changing the rest of the p
  * other so a broken parse fails instead of passing empty.
  */
 const rustKinds = [
-  ...(appleRs.match(/matches!\(\s*request\.kind\.as_str\(\),([^)]*)\)/)?.[1] ?? "").matchAll(/"([a-z_]+)"/g),
+  ...(appleRs.match(/matches!\(\s*request\.kind\.as_str\(\),([^)]*)\)/)?.[1] ?? "").matchAll(
+    /"([a-z_]+)"/g,
+  ),
 ].map((match) => match[1]!);
 const tsKinds = [
-  ...(appleTs.match(/^\s*kind:\s*((?:"[a-z_]+"\s*\|\s*)*"[a-z_]+")\s*;/m)?.[1] ?? "").matchAll(/"([a-z_]+)"/g),
+  ...(appleTs.match(/^\s*kind:\s*((?:"[a-z_]+"\s*\|\s*)*"[a-z_]+")\s*;/m)?.[1] ?? "").matchAll(
+    /"([a-z_]+)"/g,
+  ),
 ].map((match) => match[1]!);
 /** `instructions(for:)` only — the rest of the file also says `return`. */
 const instructions = swift.slice(
@@ -137,7 +151,9 @@ describe("every Apple Intelligence drafting kind preserves the author's meaning"
     // A @Guide steers the decoder token by token; the instructions are only
     // something the model read. Where they disagree the guide wins, so a guide
     // that forces padding or forces brevity silently repeals the rule above it.
-    const guides = [...swift.matchAll(/@Guide\(\s*description:\s*\n?\s*"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]!);
+    const guides = [...swift.matchAll(/@Guide\(\s*description:\s*\n?\s*"((?:[^"\\]|\\.)*)"/g)].map(
+      (m) => m[1]!,
+    );
     expect(guides).toHaveLength(2);
     const [title, description] = guides as [string, string];
     // A word budget is what the model spends by rewording an identifier.

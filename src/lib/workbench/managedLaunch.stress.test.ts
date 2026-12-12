@@ -23,7 +23,14 @@ import { MANAGED_PROVIDERS, supportsManaged } from "./vocabulary";
  * ever expired again.
  */
 
-const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"];
+const POLLUTION = [
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+];
 const NOT_LIVE = ["exited", "cancelled", "failed", "unresolved", "starting", "running"];
 
 /** The store's own predicate, restated as the oracle to test against. */
@@ -119,7 +126,10 @@ describe("prepared-attempt expiry under hostile and boundary clocks", () => {
   it("agrees with the store across a randomized sweep", () => {
     // Deterministic pseudo-random, so a failure is reproducible.
     let seed = 0x5eed;
-    const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const next = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
     const states = ["prepared", ...NOT_LIVE];
     for (let i = 0; i < 20_000; i += 1) {
       const state = states[Math.floor(next() * states.length)]!;

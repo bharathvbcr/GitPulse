@@ -5,26 +5,81 @@
   import SettingToggle from "./SettingToggle.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { X } from "@lucide/svelte";
-  import { deleteWorkspace, explainError, newID, putWorkspace, registerRepository, workspaceDraft, WorkbenchError, type Repository, type Workspace, type WorkspaceDraft } from "../workbench/client";
-  import { addableOpenTabs, openMembershipCandidates, withRepositoryId, type OpenTabRef } from "../workbench/openMembership";
-  let { value, repositories, openTabs = [], onSaved, onClose }: {
-    value: Workspace | null; repositories: Repository[]; openTabs?: OpenTabRef[]; onSaved: () => void; onClose: () => void;
+  import {
+    deleteWorkspace,
+    explainError,
+    newID,
+    putWorkspace,
+    registerRepository,
+    workspaceDraft,
+    WorkbenchError,
+    type Repository,
+    type Workspace,
+    type WorkspaceDraft,
+  } from "../workbench/client";
+  import {
+    addableOpenTabs,
+    openMembershipCandidates,
+    withRepositoryId,
+    type OpenTabRef,
+  } from "../workbench/openMembership";
+  let {
+    value,
+    repositories,
+    openTabs = [],
+    onSaved,
+    onClose,
+  }: {
+    value: Workspace | null;
+    repositories: Repository[];
+    openTabs?: OpenTabRef[];
+    onSaved: () => void;
+    onClose: () => void;
   } = $props();
   const initial = untrack(() => value);
-  let draft = $state<WorkspaceDraft>(initial ? workspaceDraft(initial) : { name: "", description: "", icon: "", color: "", position: Date.now(), pinned: false, archived: false, repository_ids: [] });
+  let draft = $state<WorkspaceDraft>(
+    initial
+      ? workspaceDraft(initial)
+      : {
+          name: "",
+          description: "",
+          icon: "",
+          color: "",
+          position: Date.now(),
+          pinned: false,
+          archived: false,
+          repository_ids: [],
+        },
+  );
   const originalDraft = JSON.stringify(untrack(() => draft));
   let confirming = $state(false);
   export async function canLeave(): Promise<boolean> {
     if (saving || adding || confirming) return false;
-    if (pending) { error = "Try the save again before closing this workspace."; return false; }
+    if (pending) {
+      error = "Try the save again before closing this workspace.";
+      return false;
+    }
     if (JSON.stringify(draft) === originalDraft) return true;
     confirming = true;
-    try { return await askConfirm({title:"Discard workspace edits?",message:"Your unsaved changes will be lost.",confirmLabel:"Discard edits",cancelLabel:"Keep editing"}); }
-    finally { confirming = false; }
+    try {
+      return await askConfirm({
+        title: "Discard workspace edits?",
+        message: "Your unsaved changes will be lost.",
+        confirmLabel: "Discard edits",
+        cancelLabel: "Keep editing",
+      });
+    } finally {
+      confirming = false;
+    }
   }
-  async function close() { if (await canLeave()) onClose(); }
+  async function close() {
+    if (await canLeave()) onClose();
+  }
   let extras = $state<Repository[]>([]);
-  let error = $state(""); let saving = $state(false); let adding = $state(false); let pending = $state<Record<string, unknown> | null>(null);
+  let error = $state("");
+  let saving = $state(false);
+  let adding = $state(false);
+  let pending = $state<Record<string, unknown> | null>(null);
   const id = initial?.id ?? newID();
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const known = $derived.by(() => {
@@ -32,38 +87,68 @@
     for (const extra of extras) map.set(extra.id, extra);
     return [...map.values()];
   });
-  const addable = $derived(addableOpenTabs(openMembershipCandidates(openTabs, known, draft.repository_ids, pathOpts)));
+  const addable = $derived(
+    addableOpenTabs(openMembershipCandidates(openTabs, known, draft.repository_ids, pathOpts)),
+  );
   async function addOpenPaths(paths: string[]) {
     if (adding || pending !== null || paths.length === 0) return;
-    adding = true; error = "";
+    adding = true;
+    error = "";
     try {
       for (const path of paths) {
         const repo = await registerRepository(path);
         if (!extras.some((item) => item.id === repo.id)) extras = [...extras, repo];
         draft.repository_ids = withRepositoryId(draft.repository_ids, repo.id);
       }
-    } catch (cause) { error = explainError(cause); }
-    finally { adding = false; }
+    } catch (cause) {
+      error = explainError(cause);
+    } finally {
+      adding = false;
+    }
   }
   async function save() {
     if (adding || saving || confirming) return;
-    saving = true; error = "";
-    try { pending ??= { ...draft, id, expected_revision: value?.revision ?? 0, request_id: newID() }; await putWorkspace(pending); onSaved(); onClose(); }
-    catch (cause) { error = explainError(cause); if (cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code)) pending = null; }
-    finally { saving = false; }
+    saving = true;
+    error = "";
+    try {
+      pending ??= { ...draft, id, expected_revision: value?.revision ?? 0, request_id: newID() };
+      await putWorkspace(pending);
+      onSaved();
+      onClose();
+    } catch (cause) {
+      error = explainError(cause);
+      if (
+        cause instanceof WorkbenchError &&
+        !["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code)
+      )
+        pending = null;
+    } finally {
+      saving = false;
+    }
   }
   async function remove() {
     if (!value) return;
-    if (!await askConfirm({
-      title: `Delete workspace “${value.name}”?`,
-      message: "Repositories, tasks and history will be kept. This workspace ID cannot be reused.",
-      confirmLabel: "Delete workspace",
-      cancelLabel: "Keep workspace",
-      destructive: true,
-    })) return;
+    if (
+      !(await askConfirm({
+        title: `Delete workspace “${value.name}”?`,
+        message:
+          "Repositories, tasks and history will be kept. This workspace ID cannot be reused.",
+        confirmLabel: "Delete workspace",
+        cancelLabel: "Keep workspace",
+        destructive: true,
+      }))
+    )
+      return;
     saving = true;
-    try { await deleteWorkspace(id, value.revision, newID()); onSaved(); onClose(); }
-    catch (cause) { error = explainError(cause); } finally { saving = false; }
+    try {
+      await deleteWorkspace(id, value.revision, newID());
+      onSaved();
+      onClose();
+    } catch (cause) {
+      error = explainError(cause);
+    } finally {
+      saving = false;
+    }
   }
 </script>
 <aside class="workspace-editor gp-glass bg-surface" aria-label="Workspace settings">

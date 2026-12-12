@@ -66,9 +66,7 @@ export function resolveOverflowHint(
   const view = finiteNonNegative(viewport);
   const size = finiteNonNegative(content);
   const max = Math.max(0, size - view);
-  const pos = Number.isFinite(scrollPos)
-    ? Math.min(max, Math.max(0, scrollPos))
-    : 0;
+  const pos = Number.isFinite(scrollPos) ? Math.min(max, Math.max(0, scrollPos)) : 0;
   if (!(max > SCROLL_EPS)) return EMPTY_OVERFLOW_HINT;
   // What is past each edge, less the padding that sits there: an edge that
   // hides only padding hides nothing. Padding at the other edge is in view
@@ -110,7 +108,14 @@ export const OVERFLOW_ROUNDING_SLACK = 0.5;
 
 type InsetStyle = Pick<
   CSSStyleDeclaration,
-  "paddingLeft" | "paddingRight" | "paddingTop" | "paddingBottom" | "borderLeftWidth" | "borderRightWidth" | "borderTopWidth" | "borderBottomWidth"
+  | "paddingLeft"
+  | "paddingRight"
+  | "paddingTop"
+  | "paddingBottom"
+  | "borderLeftWidth"
+  | "borderRightWidth"
+  | "borderTopWidth"
+  | "borderBottomWidth"
 >;
 
 function px(value: string): number {
@@ -129,10 +134,14 @@ export function readOverflowInsets(
   axis: OverflowAxis,
   styleOf: (node: Element) => InsetStyle = (node) => getComputedStyle(node),
 ): OverflowInsets {
-  const startPad = (style: InsetStyle) => (axis === "x" ? px(style.paddingLeft) : px(style.paddingTop));
-  const endPad = (style: InsetStyle) => (axis === "x" ? px(style.paddingRight) : px(style.paddingBottom));
-  const startBorder = (style: InsetStyle) => (axis === "x" ? px(style.borderLeftWidth) : px(style.borderTopWidth));
-  const endBorder = (style: InsetStyle) => (axis === "x" ? px(style.borderRightWidth) : px(style.borderBottomWidth));
+  const startPad = (style: InsetStyle) =>
+    axis === "x" ? px(style.paddingLeft) : px(style.paddingTop);
+  const endPad = (style: InsetStyle) =>
+    axis === "x" ? px(style.paddingRight) : px(style.paddingBottom);
+  const startBorder = (style: InsetStyle) =>
+    axis === "x" ? px(style.borderLeftWidth) : px(style.borderTopWidth);
+  const endBorder = (style: InsetStyle) =>
+    axis === "x" ? px(style.borderRightWidth) : px(style.borderBottomWidth);
   const own = styleOf(el);
   let start = startPad(own) + OVERFLOW_ROUNDING_SLACK;
   let end = endPad(own) + OVERFLOW_ROUNDING_SLACK;
@@ -237,7 +246,11 @@ export interface HorizontalWheelTarget {
   scrollLeft: number;
   scrollWidth: number;
   clientWidth: number;
-  addEventListener(type: "wheel", listener: (event: WheelEvent) => void, options: AddEventListenerOptions): void;
+  addEventListener(
+    type: "wheel",
+    listener: (event: WheelEvent) => void,
+    options: AddEventListenerOptions,
+  ): void;
   removeEventListener(type: "wheel", listener: (event: WheelEvent) => void): void;
 }
 
@@ -481,7 +494,8 @@ export function observeCueYield(
   let frame = 0;
   let disposed = false;
   const deliver = () => {
-    if (!disposed) onChange(cueYield(axisSpan(el, axis), axisSpan(outer, axis), outer.dataset.gpFade, axis));
+    if (!disposed)
+      onChange(cueYield(axisSpan(el, axis), axisSpan(outer, axis), outer.dataset.gpFade, axis));
   };
   const notify = () => {
     if (frame) cancelAnimationFrame(frame);

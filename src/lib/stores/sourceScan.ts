@@ -41,8 +41,14 @@ export function codeOnly(script: string): string {
   const scanTemplate = (start: number): number => {
     let j = start;
     while (j < script.length) {
-      if (script[j] === "\\") { j += 2; continue; }
-      if (script[j] === "`") { blank(start, j); return j + 1; }
+      if (script[j] === "\\") {
+        j += 2;
+        continue;
+      }
+      if (script[j] === "`") {
+        blank(start, j);
+        return j + 1;
+      }
       if (script[j] === "$" && script[j + 1] === "{") {
         blank(start, j);
         templateDepths.push(depth);
@@ -73,7 +79,8 @@ export function codeOnly(script: string): string {
     }
     if (c === '"' || c === "'") {
       let j = i + 1;
-      while (j < script.length && script[j] !== c && script[j] !== "\n") j += script[j] === "\\" ? 2 : 1;
+      while (j < script.length && script[j] !== c && script[j] !== "\n")
+        j += script[j] === "\\" ? 2 : 1;
       blank(i + 1, j);
       i = j + 1;
       lastSignificant = c;
@@ -89,7 +96,10 @@ export function codeOnly(script: string): string {
       let j = i + 1;
       let inClass = false;
       while (j < script.length && script[j] !== "\n") {
-        if (script[j] === "\\") { j += 2; continue; }
+        if (script[j] === "\\") {
+          j += 2;
+          continue;
+        }
         if (script[j] === "[") inClass = true;
         else if (script[j] === "]") inClass = false;
         else if (script[j] === "/" && !inClass) break;

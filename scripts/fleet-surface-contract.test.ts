@@ -24,7 +24,8 @@ const actions = repo("src-tauri/src/desktop/actions.rs");
 const menu = repo("src-tauri/src/desktop/menu.rs");
 const nativeActions = repo("src/lib/desktop/nativeActions.ts");
 const tabBar = repo("src/lib/components/RepoTabBar.svelte");
-const palette = repo("src/lib/components/CommandPalette.svelte") + repo("src/lib/palette/catalog.ts");
+const palette =
+  repo("src/lib/components/CommandPalette.svelte") + repo("src/lib/palette/catalog.ts");
 const app = repo("src/App.svelte");
 const persist = repo("src/lib/repos/persist.ts");
 
@@ -53,10 +54,14 @@ describe("the Fleet surface stays reachable", () => {
   });
 
   it("is reachable from the repository tab strip and the command palette", () => {
-    expect(tabBar, "no Fleet control in the repo tab bar").toContain("interfaceStore.toggleFleet()");
+    expect(tabBar, "no Fleet control in the repo tab bar").toContain(
+      "interfaceStore.toggleFleet()",
+    );
     // The palette is the only entry point that works with nothing open, since
     // the tab strip is not rendered then.
-    expect(palette, "no Fleet command in the palette").toContain("interfaceStore.setFleetOpen(true)");
+    expect(palette, "no Fleet command in the palette").toContain(
+      "interfaceStore.setFleetOpen(true)",
+    );
   });
 });
 
@@ -83,7 +88,7 @@ describe("Fleet is swapped by hiding, never by unmounting", () => {
     // every toggle: the PTY dies with its pane, and coming back re-hydrates
     // every open tab from scratch.
     expect(app).toContain('class:hidden={$interfaceStore.globalSurface !== "repository"}');
-    expect(app).toContain('class:hidden={!fleetOpen}');
+    expect(app).toContain("class:hidden={!fleetOpen}");
   });
 
   it("never gates the repository pane on the fleet flag with an if/else", () => {

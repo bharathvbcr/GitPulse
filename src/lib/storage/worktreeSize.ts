@@ -16,7 +16,9 @@ export function worktreeSizeText(w: WorktreeUsage): string {
 }
 
 /** The section heading's count: sized of listed, never the sized list as if it were all. */
-export function worktreeCountText(report: Pick<StorageReport, "worktrees" | "worktrees_listed">): string {
+export function worktreeCountText(
+  report: Pick<StorageReport, "worktrees" | "worktrees_listed">,
+): string {
   const sized = report.worktrees.length;
   const listed = Math.max(report.worktrees_listed ?? sized, sized);
   return listed > sized ? `${sized} sized of ${listed}` : `${sized}`;

@@ -14,7 +14,9 @@ const base: TrustPreview = {
 describe("the sidebar's notice about how far a repository's approval reaches", () => {
   it("says an inert repository is open for reading and not approved", () => {
     expect(trustNoticeKind({ ...base, scope: "inert" })).toBe("inert");
-    expect(INERT_BANNER_TEXT).toMatch(/Staging, committing, stashing, scripts, agents and terminals need your approval/);
+    expect(INERT_BANNER_TEXT).toMatch(
+      /Staging, committing, stashing, scripts, agents and terminals need your approval/,
+    );
   });
 
   it("keeps the offer to extend an older approval, and says nothing for an approved repository", () => {

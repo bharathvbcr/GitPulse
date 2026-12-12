@@ -90,7 +90,10 @@
     try {
       await dismissSessionLedgerRow(rowId);
     } catch (cause) {
-      ledgerRowErrors = { ...ledgerRowErrors, [rowId]: failureLine("dismiss", "session offer", cause) };
+      ledgerRowErrors = {
+        ...ledgerRowErrors,
+        [rowId]: failureLine("dismiss", "session offer", cause),
+      };
     }
   }
 

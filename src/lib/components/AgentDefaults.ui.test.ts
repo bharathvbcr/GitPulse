@@ -44,37 +44,55 @@ describe("the two limits: agents running at once, terminal sessions open at once
     expect(modal).toContain(`${key(field)}: "${field}"`);
     const at = modal.indexOf(`field={LIMIT_FIELDS.${key(field)}}`);
     expect(at, `${field} has no AgentLimitSetting`).toBeGreaterThan(0);
-    return modal.slice(modal.lastIndexOf("<AgentLimitSetting", at), modal.indexOf("</AgentLimitSetting>", at));
+    return modal.slice(
+      modal.lastIndexOf("<AgentLimitSetting", at),
+      modal.indexOf("</AgentLimitSetting>", at),
+    );
   };
 
   it.each([
     ["agent-live-runs", "max_live_runs", ["concurrent", "parallel", "many", "sessions", "manvi"]],
-    ["terminal-sessions", "max_terminal_sessions", ["terminal", "shells", "tabs", "concurrent", "limit"]],
+    [
+      "terminal-sessions",
+      "max_terminal_sessions",
+      ["terminal", "shells", "tabs", "concurrent", "limit"],
+    ],
   ])("%s is findable by the words a reader would type, in its own wrapper", (id, field, words) => {
     const entry = SETTINGS_CATALOG.find((row) => row.id === id);
     expect(entry?.section).toBe("agents");
-    for (const word of words) expect(entry?.keywords, `"${word}" does not find ${id}`).toContain(word);
+    for (const word of words)
+      expect(entry?.keywords, `"${word}" does not find ${id}`).toContain(word);
     // Its own wrapper in the modal: inside the permission panel's, a search
     // for "concurrent" hid it along with the permission rows.
     expect(modal).toMatch(
-      new RegExp(`data-setting="${id}"[^>]*>\\s*<AgentLimitSetting\\s+field=\\{LIMIT_FIELDS\\.${key(field)}\\}`),
+      new RegExp(
+        `data-setting="${id}"[^>]*>\\s*<AgentLimitSetting\\s+field=\\{LIMIT_FIELDS\\.${key(field)}\\}`,
+      ),
     );
     expect(panel).not.toContain(field);
   });
 
   it.each([
     ["max_live_runs", "MAX_LIVE_RUNS", "DEFAULT_LIVE_RUNS", /\b(64|8)\b(?![\d.])/],
-    ["max_terminal_sessions", "MAX_TERMINAL_SESSIONS", "DEFAULT_TERMINAL_SESSIONS", /\b(128|32)\b(?![\d.])/],
-  ])("%s takes its bounds from the mirrored constants, not a literal", (field, max, fallback, literal) => {
-    // The contract tests tie these to Rust; a number written here would be a
-    // copy nothing checks.
-    const block = usage(field);
-    expect(block).toContain(`max={${max}}`);
-    expect(block).toContain(`fallback={${fallback}}`);
-    expect(block).toMatch(new RegExp(`\\{${max}\\}.*\\{${fallback}\\}`, "s"));
-    expect(block).not.toMatch(literal);
-    expect(withoutComments(limit)).not.toMatch(/\b(128|64|32|8)\b(?![\d.])/);
-  });
+    [
+      "max_terminal_sessions",
+      "MAX_TERMINAL_SESSIONS",
+      "DEFAULT_TERMINAL_SESSIONS",
+      /\b(128|32)\b(?![\d.])/,
+    ],
+  ])(
+    "%s takes its bounds from the mirrored constants, not a literal",
+    (field, max, fallback, literal) => {
+      // The contract tests tie these to Rust; a number written here would be a
+      // copy nothing checks.
+      const block = usage(field);
+      expect(block).toContain(`max={${max}}`);
+      expect(block).toContain(`fallback={${fallback}}`);
+      expect(block).toMatch(new RegExp(`\\{${max}\\}.*\\{${fallback}\\}`, "s"));
+      expect(block).not.toMatch(literal);
+      expect(withoutComments(limit)).not.toMatch(/\b(128|64|32|8)\b(?![\d.])/);
+    },
+  );
 
   it("stores the default as absence and carries every other default through", () => {
     expect(limit).toContain("delete rest[field]");
@@ -90,7 +108,9 @@ describe("Claude settings files", () => {
     for (const word of ["setting-sources", "project", "hooks", "settings.local.json"]) {
       expect(entry?.keywords, `"${word}" does not find this setting`).toContain(word);
     }
-    expect(modal).toMatch(/data-setting="agent-setting-sources"[^>]*>\s*<AgentSettingSourcesSetting/);
+    expect(modal).toMatch(
+      /data-setting="agent-setting-sources"[^>]*>\s*<AgentSettingSourcesSetting/,
+    );
     expect(panel).not.toContain("claude_setting_sources");
   });
 
@@ -105,7 +125,9 @@ describe("Claude settings files", () => {
     // saving leaves the box ticked, with no element to put back by hand.
     expect(sources).toContain("<Checkbox");
     expect(sources).not.toContain('type="checkbox"');
-    expect(sources).toMatch(/canonical === null\) \{[\s\S]*?error = "Claude Code needs at least one settings source\.";[\s\S]*?return;/);
+    expect(sources).toMatch(
+      /canonical === null\) \{[\s\S]*?error = "Claude Code needs at least one settings source\.";[\s\S]*?return;/,
+    );
   });
 });
 
@@ -142,7 +164,7 @@ describe("the settings pane", () => {
 
   it("offers 'the CLI's own default' as a real choice, not an empty select", () => {
     // Absence is a distinct answer from every mode, and it is the shipped one.
-    expect(panel).toContain("const INHERIT = \"\";");
+    expect(panel).toContain('const INHERIT = "";');
     expect(panel).toContain("delete next[launcher]");
     expect(panel).toContain("own default");
   });
@@ -209,7 +231,7 @@ describe("the terminal session's bypass gate", () => {
   });
 
   it("covers the grid rather than sitting beside it, so nothing reads as started", () => {
-    expect(session).toContain('data-terminal-acknowledge');
+    expect(session).toContain("data-terminal-acknowledge");
     expect(session).toContain('role="alertdialog"');
   });
 });

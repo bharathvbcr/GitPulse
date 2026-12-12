@@ -41,9 +41,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    onDragDropEvent: async (
-      listener: (event: { payload: unknown }) => Promise<void> | void,
-    ) => {
+    onDragDropEvent: async (listener: (event: { payload: unknown }) => Promise<void> | void) => {
       dragDropListener = listener;
       return unlistenDrag;
     },
@@ -234,18 +232,20 @@ describe("native shell integration", () => {
 
   it("disposes already-mounted listeners when registration fails", async () => {
     const registrationFailure = new Error("listener setup failed");
-    vi.spyOn(tauriEvent, "listen").mockImplementation(async (channel: string, listener: NativeListener) => {
-      if (channel === "gitpulse-open-error") throw registrationFailure;
-      if (channel === "gitpulse-menu") {
-        menuListener = listener;
-        return unlistenMenu;
-      }
-      if (channel === "gitpulse-open-repo") {
-        openRepoListener = listener;
-        return unlistenOpenRepo;
-      }
-      return () => {};
-    });
+    vi.spyOn(tauriEvent, "listen").mockImplementation(
+      async (channel: string, listener: NativeListener) => {
+        if (channel === "gitpulse-open-error") throw registrationFailure;
+        if (channel === "gitpulse-menu") {
+          menuListener = listener;
+          return unlistenMenu;
+        }
+        if (channel === "gitpulse-open-repo") {
+          openRepoListener = listener;
+          return unlistenOpenRepo;
+        }
+        return () => {};
+      },
+    );
 
     const handlers = buildHandlers();
     await expect(subscribeNativeShell(handlers)).rejects.toBe(registrationFailure);

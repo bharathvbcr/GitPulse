@@ -3,11 +3,7 @@
  */
 
 // walkIncomplete.ts imports nothing, so this cannot cycle back through here.
-import {
-  boundText,
-  summarizeWalkIncomplete,
-  WALK_INCOMPLETE_MAX_CHARS,
-} from "./walkIncomplete";
+import { boundText, summarizeWalkIncomplete, WALK_INCOMPLETE_MAX_CHARS } from "./walkIncomplete";
 import { isRecord } from "../record";
 
 export interface CodeintelSymbolHit {
@@ -184,7 +180,10 @@ export function parseSourceFreshness(value: unknown, command = "codeintel"): Sou
     throw new Error(`${command} returned a corrupt source_freshness`);
   }
   const generation = value.generation_id;
-  if (generation !== undefined && (typeof generation !== "number" || !Number.isFinite(generation))) {
+  if (
+    generation !== undefined &&
+    (typeof generation !== "number" || !Number.isFinite(generation))
+  ) {
     throw new Error(`${command} returned a corrupt source_freshness`);
   }
   const reason = value.reason;
@@ -754,7 +753,11 @@ export function parseInitReport(value: unknown, command = "devcouncil"): InitRep
     workspace_registry: optionalString(value.workspace_registry) ?? null,
     workspace_reason: optionalString(value.workspace_reason) ?? null,
     skipped_untrusted: requiredStringList(value.skipped_untrusted, command, "skipped_untrusted"),
-    skipped_unavailable: requiredStringList(value.skipped_unavailable, command, "skipped_unavailable"),
+    skipped_unavailable: requiredStringList(
+      value.skipped_unavailable,
+      command,
+      "skipped_unavailable",
+    ),
     devmap_available: value.devmap_available === true,
   };
 }
@@ -784,8 +787,7 @@ export function parseSuiteReport(value: unknown, command = "devcouncil"): SuiteR
       complete: suite.complete === true,
     },
     doctor: isRecord(value.doctor) ? (value.doctor as unknown as DoctorReport) : null,
-    doctor_reason:
-      reason ?? (warnings === null ? `${command} returned no warning list` : null),
+    doctor_reason: reason ?? (warnings === null ? `${command} returned no warning list` : null),
     warnings: warnings ?? [],
   };
 }

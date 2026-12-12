@@ -33,11 +33,7 @@
     setWizardTool,
     type WizardStep,
   } from "../../tools/onboardingStore";
-  import {
-    bestInstallRung,
-    toolStatusSummary,
-    type ExternalTool,
-  } from "../../tools/externalTools";
+  import { bestInstallRung, toolStatusSummary, type ExternalTool } from "../../tools/externalTools";
   import {
     DEVCOUNCIL_NEXT_STEPS,
     DEVCOUNCIL_PRESETS,
@@ -98,11 +94,15 @@
     ($status?.devmap?.installed ? 1 : 0) + ($status?.manvi?.installed ? 1 : 0),
   );
   const analysisComponents = $derived(
-    $suite?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
+    $suite?.suite.components.filter((c) =>
+      ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id),
+    ) ?? [],
   );
   const analysisReadyCount = $derived(analysisComponents.filter((c) => c.installed).length);
   const analysisComplete = $derived(
-    $suite ? analysisComponents.length === 4 && analysisReadyCount === 4 : ($status?.devmap?.installed ?? false),
+    $suite
+      ? analysisComponents.length === 4 && analysisReadyCount === 4
+      : ($status?.devmap?.installed ?? false),
   );
   const recommendedReady = $derived(
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
@@ -131,9 +131,7 @@
         }),
   );
 
-  const quickChecks = $derived(
-    $wizard.tool === "manvi" ? MANVI_NEXT_STEPS : DEVCOUNCIL_NEXT_STEPS,
-  );
+  const quickChecks = $derived($wizard.tool === "manvi" ? MANVI_NEXT_STEPS : DEVCOUNCIL_NEXT_STEPS);
 
   const repoPath = $derived($currentRepoPath);
 

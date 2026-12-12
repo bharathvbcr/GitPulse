@@ -105,7 +105,11 @@ describe("Manvi focus catalog", () => {
   });
 
   it("retires the Policy panes, so nothing renders the old panel", () => {
-    for (const retired of ["ManviOpsPanel.svelte", "ManviHarnessPane.svelte", "PolicyPane.svelte"]) {
+    for (const retired of [
+      "ManviOpsPanel.svelte",
+      "ManviHarnessPane.svelte",
+      "PolicyPane.svelte",
+    ]) {
       expect(existsSync(join(componentDir, retired)), retired).toBe(false);
     }
   });

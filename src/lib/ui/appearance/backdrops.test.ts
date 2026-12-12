@@ -41,7 +41,16 @@ describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("built-in wallpap
     expect(svg.startsWith("<svg ")).toBe(true);
     expect(unbalanced(svg)).toBeNull();
     // No script, no animation, nothing fetched: a picture, not a document.
-    for (const forbidden of [/<script/i, /<animate/i, /<set\b/i, /<image/i, /<foreignObject/i, /\bon[a-z]+=/i, /href=/i, /@import/i]) {
+    for (const forbidden of [
+      /<script/i,
+      /<animate/i,
+      /<set\b/i,
+      /<image/i,
+      /<foreignObject/i,
+      /\bon[a-z]+=/i,
+      /href=/i,
+      /@import/i,
+    ]) {
       expect(svg).not.toMatch(forbidden);
     }
     // Every url() reference is to a local gradient or pattern id.
@@ -67,11 +76,13 @@ describe("wallpaper ids and URLs", () => {
   });
 
   it("recognises only the known ids", () => {
-    for (const id of ["none", "custom", ...BUILTIN_BACKDROP_IDS]) expect(isBackdropId(id)).toBe(true);
-    for (const id of ["", "None", "url(x)", 3, null, undefined, "neural "]) expect(isBackdropId(id)).toBe(false);
+    for (const id of ["none", "custom", ...BUILTIN_BACKDROP_IDS])
+      expect(isBackdropId(id)).toBe(true);
+    for (const id of ["", "None", "url(x)", 3, null, undefined, "neural "])
+      expect(isBackdropId(id)).toBe(false);
   });
 
-  it("refuses any URL that could escape url(\"…\") or load something else", () => {
+  it('refuses any URL that could escape url("…") or load something else', () => {
     for (const url of [
       'blob:http://x/a")',
       "blob:http://x/a\\",
@@ -86,41 +97,59 @@ describe("wallpaper ids and URLs", () => {
       expect(isSafeBackdropUrl(url), url).toBe(false);
       expect(backdropCssValue(url), url).toBeNull();
     }
-    expect(isSafeBackdropUrl("blob:http://localhost:1420/5b0c0f3e-2c1d-4b8e-9b9a-1f2e3d4c5b6a")).toBe(true);
+    expect(
+      isSafeBackdropUrl("blob:http://localhost:1420/5b0c0f3e-2c1d-4b8e-9b9a-1f2e3d4c5b6a"),
+    ).toBe(true);
   });
 });
 
-const STATIC_FORBIDDEN = [/<script/i, /<animate/i, /<set\b/i, /<image/i, /<foreignObject/i, /\bon[a-z]+=/i, /href=/i, /@import/i, /@keyframes/i, /animation/i];
+const STATIC_FORBIDDEN = [
+  /<script/i,
+  /<animate/i,
+  /<set\b/i,
+  /<image/i,
+  /<foreignObject/i,
+  /\bon[a-z]+=/i,
+  /href=/i,
+  /@import/i,
+  /@keyframes/i,
+  /animation/i,
+];
 
-describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("motion for built-in wallpaper %s", (id) => {
-  const layers = BACKDROP_MOTION[id];
+describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))(
+  "motion for built-in wallpaper %s",
+  (id) => {
+    const layers = BACKDROP_MOTION[id];
 
-  it("has a plan with at least one accent", () => {
-    expect(layers.length).toBeGreaterThanOrEqual(2);
-    expect(layers.some((layer) => layer.texture !== "base")).toBe(true);
-  });
+    it("has a plan with at least one accent", () => {
+      expect(layers.length).toBeGreaterThanOrEqual(2);
+      expect(layers.some((layer) => layer.texture !== "base")).toBe(true);
+    });
 
-  it("starts on the still: only the base drifts, every accent starts transparent, no delay is negative", () => {
-    for (const layer of layers) {
-      if (layer.kind === "drift") expect(layer.texture).toBe("base");
-      else expect(layer.texture).not.toBe("base");
-      expect(layer.seconds).toBeGreaterThan(0);
-      expect(layer.delay ?? 0).toBeGreaterThanOrEqual(0);
-    }
-  });
+    it("starts on the still: only the base drifts, every accent starts transparent, no delay is negative", () => {
+      for (const layer of layers) {
+        if (layer.kind === "drift") expect(layer.texture).toBe("base");
+        else expect(layer.texture).not.toBe("base");
+        expect(layer.seconds).toBeGreaterThan(0);
+        expect(layer.delay ?? 0).toBeGreaterThanOrEqual(0);
+      }
+    });
 
-  it("names only textures that exist", () => {
-    for (const layer of layers) {
-      if (layer.texture !== "base") expect(MOTION_TEXTURE_IDS).toContain(layer.texture);
-    }
-  });
-});
+    it("names only textures that exist", () => {
+      for (const layer of layers) {
+        if (layer.texture !== "base") expect(MOTION_TEXTURE_IDS).toContain(layer.texture);
+      }
+    });
+  },
+);
 
 describe.each(MOTION_TEXTURE_IDS.map((id) => [id] as const))("motion texture %s", (id) => {
   const svg = motionTextureSvg(id);
 
   it("is a well-formed, static, self-contained SVG on the stills' canvas", () => {
-    expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"')).toBe(true);
+    expect(
+      svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"'),
+    ).toBe(true);
     expect(svg).toContain('preserveAspectRatio="xMidYMid slice"');
     expect(unbalanced(svg)).toBeNull();
     // Moving is app.css's job: a texture that animated itself would repaint every frame.
@@ -136,6 +165,10 @@ describe.each(MOTION_TEXTURE_IDS.map((id) => [id] as const))("motion texture %s"
   });
 
   it("is used by some wallpaper", () => {
-    expect(BUILTIN_BACKDROP_IDS.some((backdrop) => BACKDROP_MOTION[backdrop].some((layer) => layer.texture === id))).toBe(true);
+    expect(
+      BUILTIN_BACKDROP_IDS.some((backdrop) =>
+        BACKDROP_MOTION[backdrop].some((layer) => layer.texture === id),
+      ),
+    ).toBe(true);
   });
 });

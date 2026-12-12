@@ -57,8 +57,8 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
 
     // 2. DiffViewer consults keymapStore (Vim Triage j/k hunk stepping, rebinds, unbinds, leader guard)
     const diffSource = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
-    expect(diffSource).toContain("keymapStore.resolve(event, \"diff\"");
-    expect(diffSource).toContain("keymapStore.resolveSequence(bracketPrefix, event, \"diff\")");
+    expect(diffSource).toContain('keymapStore.resolve(event, "diff"');
+    expect(diffSource).toContain('keymapStore.resolveSequence(bracketPrefix, event, "diff")');
     expect(diffSource).toContain('case "diff.next_hunk":');
     expect(diffSource).toContain('case "diff.prev_hunk":');
     expect(diffSource).toContain("keymapStore.getState().leaderActive");

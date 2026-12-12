@@ -17,7 +17,10 @@ import AgentInbox from "./AgentInbox.svelte";
 import AgentsView from "./AgentsView.svelte";
 import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"),
+  "utf8",
+);
 
 describe("AgentsView", () => {
   it("does not call an unread task board an empty workspace", () => {
@@ -42,7 +45,10 @@ describe("AgentsView", () => {
     // focusTerminalSession owns surface → hosting tab → dock → reveal. A
     // hand-rolled reveal after opening the row's directory skipped the dock
     // and opened the cwd, which is not the tab the terminal lives in.
-    const show = source.slice(source.indexOf("async function showTerminal"), source.indexOf("async function openTask"));
+    const show = source.slice(
+      source.indexOf("async function showTerminal"),
+      source.indexOf("async function openTask"),
+    );
     expect(show).toContain("focusTerminalSession(record)");
     expect(show).toContain("showTaskTerminal(run)");
     expect(show).not.toContain("onReady");
@@ -52,7 +58,10 @@ describe("AgentsView", () => {
     // Starting an agent in a checkout is a launch, not a reveal: like the
     // Worktrees fork it waits for the opened tab's canonical path (`onReady`)
     // and hands the launch to that tab's dock.
-    const start = source.slice(source.indexOf("async function startIn"), source.indexOf("async function reviewChanges"));
+    const start = source.slice(
+      source.indexOf("async function startIn"),
+      source.indexOf("async function reviewChanges"),
+    );
     expect(start).toContain("onReady");
     expect(start).toContain("terminalLaunchRequests.request(at, launcher)");
   });
@@ -86,7 +95,9 @@ describe("AgentsView", () => {
   it("takes directories from the sweep the tab chip also reads, and does not invent one", () => {
     // The mapping lives in agents/repoAttention.ts (`planeTerminals`), which
     // the header shares; it leaves an unread directory null (repoAttention.test.ts).
-    expect(source).toContain("planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)");
+    expect(source).toContain(
+      "planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)",
+    );
     expect(source).not.toContain("cwd: null");
     // The sweep (cwd.ts, createAgentDirectorySweep) owns when to read, and
     // re-reads only when the set of sessions changes (cwd.test.ts). A second
@@ -160,10 +171,34 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("renders LauncherIcon badges, semantic gp-chip tones, inline detail previews, and timestamps", () => {
-    addTerminal({ key: "k-claude", label: "Claude Code", launcher: "claude", title: "claude-ask", sessionId: "s-claude-ask" });
-    addTerminal({ key: "k-agy", label: "Antigravity", launcher: "agy", title: "agy-done", sessionId: "s-agy-done" });
-    addTerminal({ key: "k-err", label: "Claude Code", launcher: "claude", title: "claude-err", sessionId: "s-claude-err" });
-    addTerminal({ key: "k-ok", label: "Antigravity", launcher: "agy", title: "agy-work", sessionId: "s-agy-work" });
+    addTerminal({
+      key: "k-claude",
+      label: "Claude Code",
+      launcher: "claude",
+      title: "claude-ask",
+      sessionId: "s-claude-ask",
+    });
+    addTerminal({
+      key: "k-agy",
+      label: "Antigravity",
+      launcher: "agy",
+      title: "agy-done",
+      sessionId: "s-agy-done",
+    });
+    addTerminal({
+      key: "k-err",
+      label: "Claude Code",
+      launcher: "claude",
+      title: "claude-err",
+      sessionId: "s-claude-err",
+    });
+    addTerminal({
+      key: "k-ok",
+      label: "Antigravity",
+      launcher: "agy",
+      title: "agy-work",
+      sessionId: "s-agy-work",
+    });
 
     sessionActivity.announce({
       session: "s-claude-ask",
@@ -205,11 +240,33 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("exposes Needs action, Notifications, and Gaps filters and separates blocking from informational rows", () => {
-    addTerminal({ key: "k-block", label: "Claude Code", launcher: "claude", title: "claude-blocking", sessionId: "s-block" });
-    addTerminal({ key: "k-idle", label: "Antigravity", launcher: "agy", title: "agy-idle-notice", sessionId: "s-idle" });
+    addTerminal({
+      key: "k-block",
+      label: "Claude Code",
+      launcher: "claude",
+      title: "claude-blocking",
+      sessionId: "s-block",
+    });
+    addTerminal({
+      key: "k-idle",
+      label: "Antigravity",
+      launcher: "agy",
+      title: "agy-idle-notice",
+      sessionId: "s-idle",
+    });
 
-    sessionActivity.announce({ session: "s-block", channel: "hook", event: "permission_prompt", detail: "Approve write" });
-    sessionActivity.announce({ session: "s-idle", channel: "hook", event: "idle_prompt", detail: "Ready when you are" });
+    sessionActivity.announce({
+      session: "s-block",
+      channel: "hook",
+      event: "permission_prompt",
+      detail: "Approve write",
+    });
+    sessionActivity.announce({
+      session: "s-idle",
+      channel: "hook",
+      event: "idle_prompt",
+      detail: "Ready when you are",
+    });
 
     interfaceStore.setAgentsFilter("attention");
     const needsActionHtml = render(AgentsView).body;
@@ -227,11 +284,33 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("renders Dismiss only on informational notification rows and clears the notice without removing the live row", () => {
-    addTerminal({ key: "k-block", label: "Claude Code", launcher: "claude", title: "claude-blocking", sessionId: "s-block-2" });
-    addTerminal({ key: "k-info", label: "Antigravity", launcher: "agy", title: "agy-completed", sessionId: "s-info-2" });
+    addTerminal({
+      key: "k-block",
+      label: "Claude Code",
+      launcher: "claude",
+      title: "claude-blocking",
+      sessionId: "s-block-2",
+    });
+    addTerminal({
+      key: "k-info",
+      label: "Antigravity",
+      launcher: "agy",
+      title: "agy-completed",
+      sessionId: "s-info-2",
+    });
 
-    sessionActivity.announce({ session: "s-block-2", channel: "hook", event: "permission_prompt", detail: "Run migration" });
-    sessionActivity.announce({ session: "s-info-2", channel: "hook", event: "agent_completed", detail: "Finished verification" });
+    sessionActivity.announce({
+      session: "s-block-2",
+      channel: "hook",
+      event: "permission_prompt",
+      detail: "Run migration",
+    });
+    sessionActivity.announce({
+      session: "s-info-2",
+      channel: "hook",
+      event: "agent_completed",
+      detail: "Finished verification",
+    });
 
     interfaceStore.setAgentsFilter("all");
     const html = render(AgentsView).body;
@@ -322,7 +401,13 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
             sessions_error: "",
             items: [],
           },
-          ledger: ledgerStatus({ recording: true, path: "", dropped: 0, error: "", error_code: "" }),
+          ledger: ledgerStatus({
+            recording: true,
+            path: "",
+            dropped: 0,
+            error: "",
+            error_code: "",
+          }),
           codeintel: { available: false, db_path: "" },
         };
       }
@@ -386,8 +471,14 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("routes focusAgentRequest('inbox:<thread_key>') via inboxFocus to Inbox view and selects the target thread", () => {
-    const appSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../App.svelte"), "utf8");
-    const inboxSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "./AgentInbox.svelte"), "utf8");
+    const appSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../../App.svelte"),
+      "utf8",
+    );
+    const inboxSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "./AgentInbox.svelte"),
+      "utf8",
+    );
 
     expect(appSource).toContain('if (id.startsWith("inbox:"))');
     expect(appSource).toContain("requestInboxFocus(");
@@ -419,8 +510,28 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
             from_agent: "claude",
             to_agent: "developer",
             updated_at_ms: 1000,
-            latest_msg: { seq: 1, from_agent: "claude", to_agent: "developer", kind: "ask", body: "First?", branch: null, created_at_ms: 1000, thread_key: "ask-first" },
-            messages: [{ seq: 1, from_agent: "claude", to_agent: "developer", kind: "ask", body: "First?", branch: null, created_at_ms: 1000, thread_key: "ask-first" }],
+            latest_msg: {
+              seq: 1,
+              from_agent: "claude",
+              to_agent: "developer",
+              kind: "ask",
+              body: "First?",
+              branch: null,
+              created_at_ms: 1000,
+              thread_key: "ask-first",
+            },
+            messages: [
+              {
+                seq: 1,
+                from_agent: "claude",
+                to_agent: "developer",
+                kind: "ask",
+                body: "First?",
+                branch: null,
+                created_at_ms: 1000,
+                thread_key: "ask-first",
+              },
+            ],
           },
           {
             thread_key: "ask-target",
@@ -430,8 +541,28 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
             from_agent: "agy",
             to_agent: "developer",
             updated_at_ms: 2000,
-            latest_msg: { seq: 2, from_agent: "agy", to_agent: "developer", kind: "ask", body: "Target body detail", branch: null, created_at_ms: 2000, thread_key: "ask-target" },
-            messages: [{ seq: 2, from_agent: "agy", to_agent: "developer", kind: "ask", body: "Target body detail", branch: null, created_at_ms: 2000, thread_key: "ask-target" }],
+            latest_msg: {
+              seq: 2,
+              from_agent: "agy",
+              to_agent: "developer",
+              kind: "ask",
+              body: "Target body detail",
+              branch: null,
+              created_at_ms: 2000,
+              thread_key: "ask-target",
+            },
+            messages: [
+              {
+                seq: 2,
+                from_agent: "agy",
+                to_agent: "developer",
+                kind: "ask",
+                body: "Target body detail",
+                branch: null,
+                created_at_ms: 2000,
+                thread_key: "ask-target",
+              },
+            ],
           },
         ],
       },
@@ -451,8 +582,22 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("auto-groups by repository when no agent needs attention or is done, and renders RepoLogo and running chips", () => {
-    addTerminal({ key: "k-alpha", label: "Claude Code", launcher: "claude", title: "alpha-work", sessionId: "s-alpha-work", repoPath: "/repo/alpha" });
-    addTerminal({ key: "k-beta", label: "Antigravity", launcher: "agy", title: "beta-work", sessionId: "s-beta-work", repoPath: "/repo/beta" });
+    addTerminal({
+      key: "k-alpha",
+      label: "Claude Code",
+      launcher: "claude",
+      title: "alpha-work",
+      sessionId: "s-alpha-work",
+      repoPath: "/repo/alpha",
+    });
+    addTerminal({
+      key: "k-beta",
+      label: "Antigravity",
+      launcher: "agy",
+      title: "beta-work",
+      sessionId: "s-beta-work",
+      repoPath: "/repo/beta",
+    });
     sessionActivity.output("s-alpha-work");
     sessionActivity.output("s-beta-work");
 
@@ -462,7 +607,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(autoHtml).toContain('aria-pressed="true"');
     expect(autoHtml).toContain('data-testid="agents-groups-collapse-all"');
     expect(autoHtml).toContain('data-testid="agents-repo-group"');
-    expect(autoHtml).toContain('data-repo-logo');
+    expect(autoHtml).toContain("data-repo-logo");
     expect(autoHtml).toContain('data-testid="agents-repo-group-running"');
     expect(autoHtml).toContain('data-testid="agents-repo-focus"');
     // Clean running rows hide the attention tray.
@@ -475,15 +620,39 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     const flatHtml = render(AgentsView).body;
     expect(flatHtml).toContain('aria-pressed="false"');
     expect(flatHtml).not.toContain('data-testid="agents-repo-group"');
-    expect(flatHtml).toContain('data-repo-logo');
+    expect(flatHtml).toContain("data-repo-logo");
     expect(flatHtml).toContain("alpha");
   });
 
   it("keeps repository grouping active in auto mode with an Attention & Done tray above, and omits redundant row repo labels", () => {
-    addTerminal({ key: "k-done", label: "Antigravity", launcher: "agy", title: "agy-done-1", sessionId: "s-done-1", repoPath: "/repo/alpha" });
-    addTerminal({ key: "k-ask", label: "Claude Code", launcher: "claude", title: "claude-ask-1", sessionId: "s-ask-1", repoPath: "/repo/beta" });
-    sessionActivity.announce({ session: "s-done-1", channel: "hook", event: "turn_finished", detail: "Plan complete" });
-    sessionActivity.announce({ session: "s-ask-1", channel: "hook", event: "permission_prompt", detail: "Approve write" });
+    addTerminal({
+      key: "k-done",
+      label: "Antigravity",
+      launcher: "agy",
+      title: "agy-done-1",
+      sessionId: "s-done-1",
+      repoPath: "/repo/alpha",
+    });
+    addTerminal({
+      key: "k-ask",
+      label: "Claude Code",
+      launcher: "claude",
+      title: "claude-ask-1",
+      sessionId: "s-ask-1",
+      repoPath: "/repo/beta",
+    });
+    sessionActivity.announce({
+      session: "s-done-1",
+      channel: "hook",
+      event: "turn_finished",
+      detail: "Plan complete",
+    });
+    sessionActivity.announce({
+      session: "s-ask-1",
+      channel: "hook",
+      event: "permission_prompt",
+      detail: "Approve write",
+    });
 
     interfaceStore.setAgentsGroupByRepo("auto");
     const html = render(AgentsView).body;
@@ -515,7 +684,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     setAgentsRepositoryScope("/repo/alpha");
     const scopedHtml = render(AgentsView).body;
     expect(scopedHtml).toContain('data-testid="agents-scope"');
-    expect(scopedHtml).toContain('data-repo-logo');
+    expect(scopedHtml).toContain("data-repo-logo");
     expect(scopedHtml).not.toContain('data-testid="agents-attention-tray"');
     expect(scopedHtml).not.toContain("Antigravity ·");
   });
@@ -574,7 +743,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         columnVisible: () => true,
       },
     }).body;
-    expect(body).toContain('data-repo-logo');
+    expect(body).toContain("data-repo-logo");
     expect(body).toContain('data-testid="mavi-running-indicator"');
     expect(body).toContain("animate-spin");
 
@@ -598,4 +767,3 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
 });
-

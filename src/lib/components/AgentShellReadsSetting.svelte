@@ -8,7 +8,11 @@
    * new shells that the agent spawned itself.
    */
   import { onMount } from "svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import { allowsAgentShellReads, withAllowAgentShellReads } from "../terminal/agentDefaults";
   import { formatError } from "../ui/formatError";
   import SettingToggle from "./SettingToggle.svelte";

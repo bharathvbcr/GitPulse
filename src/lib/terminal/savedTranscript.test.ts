@@ -48,8 +48,13 @@ describe("parseSavedTranscript", () => {
 
   it("keeps the states the host can answer apart", () => {
     expect(parseSavedTranscript({ state: "missing" })).toEqual({ kind: "missing" });
-    expect(parseSavedTranscript({ state: "unreadable", reason: "denied" })).toEqual({ kind: "unreadable", reason: "denied" });
-    expect(parseSavedTranscript({ state: "reused", reason: "a later session reused this terminal id" })).toEqual({
+    expect(parseSavedTranscript({ state: "unreadable", reason: "denied" })).toEqual({
+      kind: "unreadable",
+      reason: "denied",
+    });
+    expect(
+      parseSavedTranscript({ state: "reused", reason: "a later session reused this terminal id" }),
+    ).toEqual({
       kind: "reused",
       reason: "a later session reused this terminal id",
     });
@@ -93,7 +98,12 @@ describe("parseSavedTranscript", () => {
 
 describe("readSavedTranscript", () => {
   it("asks for the session's transcript with its bounds and parses the answer", async () => {
-    const asked: Array<{ sessionId: string; maxBytes: number; redact: boolean; runId: string | null }> = [];
+    const asked: Array<{
+      sessionId: string;
+      maxBytes: number;
+      redact: boolean;
+      runId: string | null;
+    }> = [];
     const read = await readSavedTranscript(
       "term-1-a",
       { maxBytes: 4096, redact: true },
@@ -107,7 +117,9 @@ describe("readSavedTranscript", () => {
       },
       deadlineMs: 1000,
     };
-    expect(await readSavedTranscript("term-1-a", { maxBytes: 4096, redact: true }, spy)).toEqual({ kind: "missing" });
+    expect(await readSavedTranscript("term-1-a", { maxBytes: 4096, redact: true }, spy)).toEqual({
+      kind: "missing",
+    });
     expect(asked).toEqual([{ sessionId: "term-1-a", maxBytes: 4096, redact: true, runId: null }]);
   });
 
@@ -121,7 +133,9 @@ describe("readSavedTranscript", () => {
       deadlineMs: 1000,
     };
     const read = await readSavedTranscript("term-1-a", { runId: "run-7" }, spy);
-    expect(asked).toEqual([{ sessionId: "term-1-a", maxBytes: 128 * 1024, redact: false, runId: "run-7" }]);
+    expect(asked).toEqual([
+      { sessionId: "term-1-a", maxBytes: 128 * 1024, redact: false, runId: "run-7" },
+    ]);
     expect(read).toEqual({ kind: "reused", reason: "a later session reused this terminal id" });
     const found = parseSavedTranscript(foundWire("mine\r\n", { run_id: "run-7" }));
     expect(found.kind === "found" && found.runId).toBe("run-7");
@@ -135,7 +149,10 @@ describe("readSavedTranscript", () => {
         throw new Error("The connection to the terminal host was lost");
       }),
     );
-    expect(read).toEqual({ kind: "failed", reason: "The connection to the terminal host was lost" });
+    expect(read).toEqual({
+      kind: "failed",
+      reason: "The connection to the terminal host was lost",
+    });
   });
 
   it("reports a call that never answers as failed once its deadline passes", async () => {
@@ -204,14 +221,29 @@ describe("transcriptNotices", () => {
   });
 
   it("tells a rotated-away start from a clipped read", () => {
-    expect(transcriptNotices({ ...base, truncated: true, rotated: true })[0]).toContain("rotated away");
-    const clipped = transcriptNotices({ ...base, bytes: 1000, retained: 5000, truncated: true, clipped: true });
+    expect(transcriptNotices({ ...base, truncated: true, rotated: true })[0]).toContain(
+      "rotated away",
+    );
+    const clipped = transcriptNotices({
+      ...base,
+      bytes: 1000,
+      retained: 5000,
+      truncated: true,
+      clipped: true,
+    });
     expect(clipped).toHaveLength(1);
     expect(clipped[0]).toContain("last 1,000 of 5,000");
   });
 
   it("says both when the start was rotated away and the read was clipped", () => {
-    const notices = transcriptNotices({ ...base, bytes: 1000, retained: 5000, truncated: true, rotated: true, clipped: true });
+    const notices = transcriptNotices({
+      ...base,
+      bytes: 1000,
+      retained: 5000,
+      truncated: true,
+      rotated: true,
+      clipped: true,
+    });
     expect(notices).toHaveLength(2);
     expect(notices.join("\n")).toContain("rotated away");
     expect(notices.join("\n")).toContain("last 1,000 of 5,000");
@@ -220,14 +252,22 @@ describe("transcriptNotices", () => {
   it("does not compare a masked byte count with an on-disk one", () => {
     // `bytes` is counted after masking, `retained` before: their difference
     // says nothing about how much was left out.
-    const [notice] = transcriptNotices({ ...base, bytes: 4990, retained: 5000, truncated: true, clipped: true, redacted: true });
+    const [notice] = transcriptNotices({
+      ...base,
+      bytes: 4990,
+      retained: 5000,
+      truncated: true,
+      clipped: true,
+      redacted: true,
+    });
     expect(notice).not.toContain("5,000");
   });
 });
 
 describe("transcriptPlainText", () => {
   it("removes colour, cursor and title sequences and keeps the words", () => {
-    const text = "\u001b]0;title\u0007\u001b[1;32mok\u001b[0m \u001b[2K\u001b[?25lgo\u001b(B done\r\n";
+    const text =
+      "\u001b]0;title\u0007\u001b[1;32mok\u001b[0m \u001b[2K\u001b[?25lgo\u001b(B done\r\n";
     expect(transcriptPlainText(text)).toBe("ok go done\n");
   });
 

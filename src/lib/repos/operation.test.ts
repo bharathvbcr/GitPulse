@@ -116,9 +116,7 @@ describe("progressLabel", () => {
     expect(progressLabel(op({ current_step: 0, total_steps: 3 }))).toBeNull();
     expect(progressLabel(op({ current_step: -1, total_steps: 3 }))).toBeNull();
     expect(progressLabel(op({ current_step: 1, total_steps: 0 }))).toBeNull();
-    expect(
-      progressLabel(op({ current_step: Number.NaN, total_steps: 3 })),
-    ).toBeNull();
+    expect(progressLabel(op({ current_step: Number.NaN, total_steps: 3 }))).toBeNull();
     expect(
       progressLabel(op({ current_step: 1, total_steps: Number.POSITIVE_INFINITY })),
     ).toBeNull();
@@ -132,9 +130,7 @@ describe("headline", () => {
 
   it("adds progress and the branch when known", () => {
     expect(
-      headline(
-        op({ kind: "Rebase", current_step: 2, total_steps: 7, head_ref: "side" }),
-      ),
+      headline(op({ kind: "Rebase", current_step: 2, total_steps: 7, head_ref: "side" })),
     ).toBe("Rebase in progress — step 2 of 7, rebasing side");
   });
 
@@ -158,15 +154,10 @@ describe("headline", () => {
     for (const kind of ALL_KINDS) {
       const line = headline(op({ kind, head_ref: "main" }));
       const isRebase = kind === "Rebase" || kind === "RebaseApply";
-      expect(
-        line.includes("rebasing"),
-        `${kind} headline was "${line}"`,
-      ).toBe(isRebase);
+      expect(line.includes("rebasing"), `${kind} headline was "${line}"`).toBe(isRebase);
       expect(line).toContain("main");
     }
-    expect(headline(op({ kind: "Bisect", head_ref: "main" }))).toBe(
-      "Bisect in progress — on main",
-    );
+    expect(headline(op({ kind: "Bisect", head_ref: "main" }))).toBe("Bisect in progress — on main");
     expect(
       headline(op({ kind: "CherryPick", head_ref: "main", current_step: 2, total_steps: 5 })),
     ).toBe("Cherry-pick in progress — step 2 of 5, on main");
@@ -300,9 +291,9 @@ describe("blocking other mutations", () => {
   });
 
   it("does not block during a bisect, where committing is normal", () => {
-    expect(
-      blocksOtherMutations({ operation: op({ kind: "Bisect" }), probeFailed: false }),
-    ).toBe(false);
+    expect(blocksOtherMutations({ operation: op({ kind: "Bisect" }), probeFailed: false })).toBe(
+      false,
+    );
   });
 
   it("does not block on an idle repository", () => {
@@ -316,7 +307,10 @@ describe("blocking other mutations", () => {
   });
 
   it("explains the block in terms of the operation and the escape", () => {
-    const reason = blockedReason({ operation: op({ kind: "CherryPick" }), probeFailed: false }, "merge");
+    const reason = blockedReason(
+      { operation: op({ kind: "CherryPick" }), probeFailed: false },
+      "merge",
+    );
     expect(reason).toContain("cherry-pick");
     expect(reason).toContain("merge");
     expect(reason).toContain("abort");
@@ -361,7 +355,10 @@ describe("adversarial inputs", () => {
 });
 
 describe("operationStatesEqual", () => {
-  const base = { operation: op({ conflicted_paths: ["a", "b"], conflicted_total: 2 }), probeFailed: false };
+  const base = {
+    operation: op({ conflicted_paths: ["a", "b"], conflicted_total: 2 }),
+    probeFailed: false,
+  };
 
   it("treats a rebuilt but identical payload as unchanged", () => {
     // This is the whole point: the snapshot builds a fresh object every poll.
@@ -374,7 +371,9 @@ describe("operationStatesEqual", () => {
 
   it("is reflexive and handles both idle sides", () => {
     expect(operationStatesEqual(base, base)).toBe(true);
-    expect(operationStatesEqual(IDLE_OPERATION, { operation: null, probeFailed: false })).toBe(true);
+    expect(operationStatesEqual(IDLE_OPERATION, { operation: null, probeFailed: false })).toBe(
+      true,
+    );
   });
 
   it("never calls idle equal to parked, in either direction", () => {
@@ -383,9 +382,9 @@ describe("operationStatesEqual", () => {
   });
 
   it("separates a failed probe from an idle repository", () => {
-    expect(
-      operationStatesEqual(IDLE_OPERATION, { operation: null, probeFailed: true }),
-    ).toBe(false);
+    expect(operationStatesEqual(IDLE_OPERATION, { operation: null, probeFailed: true })).toBe(
+      false,
+    );
   });
 
   it("notices every field that changes what the banner renders", () => {

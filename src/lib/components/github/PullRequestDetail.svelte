@@ -22,7 +22,12 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -119,14 +124,17 @@
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
       reviewBody = "";
-      onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
+      onChanged(
+        `${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`,
+      );
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
       await load();
     } catch (error) {
-      actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+      actionError =
+        action.kind === "merge"
+          ? failure("merge", `#${number}`, error)
+          : failure("submit", "the review", error);
     } finally {
       busy = false;
     }
@@ -138,7 +146,12 @@
     actionError = null;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      onCheckedOut(
+        withVerdict(
+          result.output || `Checked out pull request #${number} in place.`,
+          result.policy,
+        ),
+      );
     } catch (error) {
       actionError = failure("check out", `#${number}`, error);
     } finally {
@@ -152,7 +165,9 @@
     actionError = null;
     try {
       const result = await openPullRequestWorktree(repoPath, number);
-      (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
+      (onWorktreeOpened ?? onChanged)(
+        withVerdict(describePrWorktree(result.output), result.policy),
+      );
     } catch (error) {
       actionError = failure("open", `#${number} in a worktree`, error);
     } finally {
@@ -167,7 +182,13 @@
   function merge() {
     if (!detail) return;
     void run(
-      { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
+      {
+        kind: "merge",
+        number,
+        method: mergeMethod,
+        delete_branch: deleteBranch,
+        head_oid: detail.head_oid,
+      },
       `Merged #${number}.`,
     );
   }
@@ -255,7 +276,14 @@
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
+    if (
+      activeTab === "files" &&
+      detail &&
+      loadedDiffKey !== "" &&
+      loadedDiffKey !== key &&
+      !diffLoading &&
+      !diffError
+    ) {
       void loadDiff();
     }
   });

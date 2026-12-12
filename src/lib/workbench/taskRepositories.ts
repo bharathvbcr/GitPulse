@@ -121,7 +121,9 @@ export function triggerChips(
   const requested = Math.floor(limit);
   const room = Number.isFinite(requested) ? Math.max(1, requested) : 1;
   return {
-    chips: ordered.slice(0, room).map((id) => ({ id, name: names.get(id) ?? id, primary: id === primary })),
+    chips: ordered
+      .slice(0, room)
+      .map((id) => ({ id, name: names.get(id) ?? id, primary: id === primary })),
     overflow: Math.max(0, ordered.length - room),
   };
 }
@@ -176,7 +178,7 @@ export function linkSummary(
   }
   return {
     linked: linked.length,
-    primaryName: primary ? names.get(primary) ?? primary : null,
+    primaryName: primary ? (names.get(primary) ?? primary) : null,
     outsiders,
     unknown,
   };
@@ -243,7 +245,10 @@ function compareCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compareRepositoryIdentity(a: SortableNavigatorRepository, b: SortableNavigatorRepository): number {
+function compareRepositoryIdentity(
+  a: SortableNavigatorRepository,
+  b: SortableNavigatorRepository,
+): number {
   return compareCodeUnit(a.identity_key, b.identity_key) || compareCodeUnit(a.id, b.id);
 }
 

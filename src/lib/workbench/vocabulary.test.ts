@@ -16,13 +16,22 @@ describe("task statuses", () => {
     expect(asTaskStatus("inbox")).toBe("backlog");
     expect(isLegacyStatus("inbox")).toBe(true);
     expect(isLegacyStatus("backlog")).toBe(false);
-    for (const spelling of ["Inbox", "INBOX", " inbox", "inbox ", "__proto__", "constructor", "toString"]) {
+    for (const spelling of [
+      "Inbox",
+      "INBOX",
+      " inbox",
+      "inbox ",
+      "__proto__",
+      "constructor",
+      "toString",
+    ]) {
       expect(asTaskStatus(spelling), spelling).toBeNull();
       expect(isLegacyStatus(spelling), spelling).toBe(false);
     }
   });
 
   it("refuses what is not a string status", () => {
-    for (const value of [null, undefined, 0, {}, [], ["inbox"], true]) expect(asTaskStatus(value)).toBeNull();
+    for (const value of [null, undefined, 0, {}, [], ["inbox"], true])
+      expect(asTaskStatus(value)).toBeNull();
   });
 });

@@ -87,9 +87,15 @@ async function panel(view: ReturnType<typeof viewWith>): Promise<string> {
 beforeAll(() => {
   expect(original).toContain(DRAFT_LINE);
   const loaded = original
-    .replace(DRAFT_LINE, "let draft = $state<SessionAlertSettings | null>({ ...DEFAULT_SESSION_ALERT_SETTINGS });")
+    .replace(
+      DRAFT_LINE,
+      "let draft = $state<SessionAlertSettings | null>({ ...DEFAULT_SESSION_ALERT_SETTINGS });",
+    )
     .replace("  hookReplyMisses,\n", "  hookReplyMisses,\n    DEFAULT_SESSION_ALERT_SETTINGS,\n")
-    .replace(/from "(\.\.?\/[^"]+)"/g, (_match, specifier: string) => `from "${join(here, specifier).replaceAll("\\", "/")}"`);
+    .replace(
+      /from "(\.\.?\/[^"]+)"/g,
+      (_match, specifier: string) => `from "${join(here, specifier).replaceAll("\\", "/")}"`,
+    );
   expect(loaded).toContain("DEFAULT_SESSION_ALERT_SETTINGS,");
   expect(loaded).not.toMatch(/from "\.\.?\//);
   writeFileSync(generatedPath, loaded);
@@ -120,7 +126,9 @@ describe("the real panel template with the hook record's fields set", () => {
     expect(html).toContain('data-testid="session-alerts-hook-misses"');
     expect(html).toContain("3 hook reports in the last 7 days got no reply from Waylode in time");
     expect(html).toContain("(last: session_ended at 2026-10-27T12:00:00.000Z)");
-    expect(html).toContain("A missed SessionEnd can leave that agent's banner standing; hooks do not retry.");
+    expect(html).toContain(
+      "A missed SessionEnd can leave that agent's banner standing; hooks do not retry.",
+    );
     // The refused-report line keeps its own number and nothing else.
     expect(html).toContain("40 hook reports were refused as malformed or not yours.");
     expect(html).not.toContain("43");
@@ -129,7 +137,10 @@ describe("the real panel template with the hook record's fields set", () => {
 
   it("renders the record error as its own role=alert, with no clean zero beside it", async () => {
     const html = await panel(
-      viewWith({ hook_drop_record_error: "The record could not be read in full (x); the count may be too low." }),
+      viewWith({
+        hook_drop_record_error:
+          "The record could not be read in full (x); the count may be too low.",
+      }),
     );
     expect(html).toMatch(
       /<p role="alert" data-testid="session-alerts-hook-record-error">The record could not be read in full/,
@@ -140,10 +151,7 @@ describe("the real panel template with the hook record's fields set", () => {
 
   it("says nothing about the record where the bridge is not supported", async () => {
     const html = await panel(
-      viewWith(
-        { hook_replies_missed: 2, hook_drop_record_error: "unreadable" },
-        false,
-      ),
+      viewWith({ hook_replies_missed: 2, hook_drop_record_error: "unreadable" }, false),
     );
     expect(html).not.toContain("session-alerts-hook-misses");
     expect(html).not.toContain("session-alerts-hook-record-error");

@@ -7,7 +7,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, type InvokeFn } from "../repoStore";
-import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "../../repos/persist";
+import {
+  memoryStorage,
+  savePersistedWorkspace,
+  WORKSPACE_VERSION,
+  type StorageLike,
+} from "../../repos/persist";
 import { MAX_OPEN_TABS } from "../../repos/tabModel";
 import { cancelPrompt, completePrompt, promptState } from "../modalStore";
 
@@ -16,8 +21,14 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo":
-        if (!trusted.has(path)) throw new IpcError("repository_trust_required", `REPOSITORY_TRUST_REQUIRED: ${path}`);
-        return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path.replace(/\/\.claude\/worktrees\/.*$/, "")}/.git` } as never;
+        if (!trusted.has(path))
+          throw new IpcError("repository_trust_required", `REPOSITORY_TRUST_REQUIRED: ${path}`);
+        return {
+          path,
+          name: path.split("/").pop(),
+          is_bare: false,
+          common_dir: `${path.replace(/\/\.claude\/worktrees\/.*$/, "")}/.git`,
+        } as never;
       case "cmd_repository_trust":
         return { path, scope: "none", worktrees: 1, identity: "id" } as never;
       case "cmd_grant_repository_trust":
@@ -45,7 +56,12 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
   });
 }
 
@@ -56,7 +72,10 @@ describe("trustTab", () => {
     const trusted = new Set(["/code/app"]);
     const store = makeStore(trusted);
     await store.openRepo("/code/app");
-    await store.openRepo("/code/app/.claude/worktrees/agent", { activate: false, deferTrust: true });
+    await store.openRepo("/code/app/.claude/worktrees/agent", {
+      activate: false,
+      deferTrust: true,
+    });
     const waiting = get(store).openTabs.find((tab) => tab.path.endsWith("agent"))!;
     expect(waiting.trustRequired).toBe(true);
     const active = get(store).activeTabId;
@@ -101,7 +120,12 @@ describe("openRefusal", () => {
     savePersistedWorkspace(storage, {
       version: WORKSPACE_VERSION,
       tabs: Array.from({ length: MAX_OPEN_TABS }, (_, i) => ({
-        path: `/code/r${i}`, pinned: false, viewTab: "work" as const, terminalOpen: false, searchQuery: "", selectedBranch: null,
+        path: `/code/r${i}`,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
       })),
       activePath: "/code/r0",
       recents: [],

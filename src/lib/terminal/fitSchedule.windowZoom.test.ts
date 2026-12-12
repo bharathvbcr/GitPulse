@@ -21,15 +21,32 @@ function rig() {
   let box = { cols: 0, rows: 0 };
   let viewport = "1000x800";
   const fits: { cols: number; rows: number; cause: ResizeCause; at: number }[] = [];
-  const scheduler = createFitScheduler((cause) => { fits.push({ ...box, cause, at: time }); }, {
-    observedDeferMs: FIT_OBSERVER_DEFER_MS,
-    viewport: () => viewport,
-    now: () => time,
-    setTimer: (run, ms) => { const handle = nextHandle++; timers.set(handle, { at: time + ms, run }); return handle; },
-    clearTimer: (handle) => { timers.delete(handle as number); },
-    raf: (callback) => { const handle = nextHandle++; frames.set(handle, () => callback(time)); return handle; },
-    caf: (handle) => { frames.delete(handle); },
-  });
+  const scheduler = createFitScheduler(
+    (cause) => {
+      fits.push({ ...box, cause, at: time });
+    },
+    {
+      observedDeferMs: FIT_OBSERVER_DEFER_MS,
+      viewport: () => viewport,
+      now: () => time,
+      setTimer: (run, ms) => {
+        const handle = nextHandle++;
+        timers.set(handle, { at: time + ms, run });
+        return handle;
+      },
+      clearTimer: (handle) => {
+        timers.delete(handle as number);
+      },
+      raf: (callback) => {
+        const handle = nextHandle++;
+        frames.set(handle, () => callback(time));
+        return handle;
+      },
+      caf: (handle) => {
+        frames.delete(handle);
+      },
+    },
+  );
   const advance = (ms: number) => {
     const end = time + ms;
     // Timers fire at their own instants, so a timer armed by another one still lands where it should.
@@ -44,16 +61,26 @@ function rig() {
     time = end;
     paint();
   };
-  const paint = () => { for (const [handle, run] of [...frames]) { frames.delete(handle); run(); } };
+  const paint = () => {
+    for (const [handle, run] of [...frames]) {
+      frames.delete(handle);
+      run();
+    }
+  };
   return {
-    scheduler, advance, fits,
-    setViewport: (next: string) => { viewport = next; },
-    setBox: (cols: number, rows: number) => { box = { cols, rows }; },
+    scheduler,
+    advance,
+    fits,
+    setViewport: (next: string) => {
+      viewport = next;
+    },
+    setBox: (cols: number, rows: number) => {
+      box = { cols, rows };
+    },
   };
 }
 
 describe("fit scheduler: a discrete window size change is one fit", () => {
-
   it("keeps fitting a layout change at once after a window zoom (the fitted viewport follows each fit)", () => {
     const r = rig();
     r.setBox(98, 38);
@@ -80,7 +107,9 @@ describe("fit scheduler: a discrete window size change is one fit", () => {
     r.setBox(98, 47);
     r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS);
     r.advance(1000);
-    expect(r.fits.map(({ cols, rows, cause }) => ({ cols, rows, cause }))).toEqual([{ cols: 98, rows: 47, cause: "window-resize" }]);
+    expect(r.fits.map(({ cols, rows, cause }) => ({ cols, rows, cause }))).toEqual([
+      { cols: 98, rows: 47, cause: "window-resize" },
+    ]);
   });
 
   it("does the same when the observer reports again for the height inside the hold", () => {
@@ -122,7 +151,9 @@ describe("fit scheduler: a discrete window size change is one fit", () => {
     }
     expect(r.fits).toHaveLength(0);
     r.advance(FIT_WINDOW_SETTLE_MS);
-    expect(r.fits.map(({ cols, cause }) => ({ cols, cause }))).toEqual([{ cols: 61, cause: "window-resize" }]);
+    expect(r.fits.map(({ cols, cause }) => ({ cols, cause }))).toEqual([
+      { cols: 61, cause: "window-resize" },
+    ]);
   });
 
   it("does not defer a reveal's first report or a request: only the observer's first change", () => {
@@ -138,7 +169,11 @@ describe("fit scheduler: a discrete window size change is one fit", () => {
 
   it("holds a continuing observer burst as before and fits it once", () => {
     const r = rig();
-    for (let step = 0; step < 30; step++) { r.setBox(100 - step, 40); r.scheduler.observed(); r.advance(16); }
+    for (let step = 0; step < 30; step++) {
+      r.setBox(100 - step, 40);
+      r.scheduler.observed();
+      r.advance(16);
+    }
     r.advance(FIT_BURST_QUIET_MS + FIT_OBSERVER_DEFER_MS);
     // The first change after the quiet gap, then the burst after it as one fit of its last size.
     expect(r.fits.length).toBeLessThanOrEqual(2);
@@ -155,7 +190,10 @@ describe("fit scheduler: a discrete window size change is one fit", () => {
       r.setBox(98, 47);
       r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS);
       r.advance(1000);
-      expect(r.fits.map(({ cols, rows }) => ({ cols, rows })), `gap ${gap}`).toEqual([{ cols: 98, rows: 47 }]);
+      expect(
+        r.fits.map(({ cols, rows }) => ({ cols, rows })),
+        `gap ${gap}`,
+      ).toEqual([{ cols: 98, rows: 47 }]);
     }
   });
 

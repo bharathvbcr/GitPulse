@@ -9,7 +9,9 @@ import { createXtermLogger, xtermLogger, type XtermLogSink } from "./xtermLogger
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require("@xterm/xterm") as {
-  Terminal: new (options?: Record<string, unknown>) => {
+  Terminal: new (
+    options?: Record<string, unknown>,
+  ) => {
     _core: {
       _logService: {
         error(message: unknown, ...args: unknown[]): void;

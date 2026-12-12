@@ -9,11 +9,7 @@
  */
 
 /** Mirrors the Rust `SubmoduleState`. */
-export type SubmoduleState =
-  | "Uninitialized"
-  | "UpToDate"
-  | "CommitDiffers"
-  | "Conflicted";
+export type SubmoduleState = "Uninitialized" | "UpToDate" | "CommitDiffers" | "Conflicted";
 
 /** Mirrors the Rust `SubmoduleInfo`. */
 export interface SubmoduleInfo {
@@ -223,9 +219,7 @@ export function describeSubmodules(subs: readonly SubmoduleInfo[]): string {
  * Orphaned entries are excluded: including them would make the bulk action
  * report a partial failure every time, for a cause the action cannot address.
  */
-export function initializableSubmodules(
-  subs: readonly SubmoduleInfo[],
-): SubmoduleInfo[] {
+export function initializableSubmodules(subs: readonly SubmoduleInfo[]): SubmoduleInfo[] {
   return subs.filter(canInitialize);
 }
 

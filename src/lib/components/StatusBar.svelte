@@ -65,9 +65,7 @@
   const isLoadingStore = repoStore.isLoading;
 
   let currentBranch = $derived($currentBranchStore || "HEAD");
-  let branchInfo = $derived(
-    $branchesStore.find((b) => b.is_current || b.name === currentBranch)
-  );
+  let branchInfo = $derived($branchesStore.find((b) => b.is_current || b.name === currentBranch));
 
   let dirtyCount = $derived($statusesStore.length);
   let stagedCount = $derived($stagedCountStore);
@@ -99,7 +97,12 @@
     // compact budgets they were created with, as before the first status.
     void import("../stores/resourceBudgetWiring")
       .then(({ startResourceBudgets }) => startResourceBudgets())
-      .catch((error) => diagnostics.warn("hostLoad", `couldn't size caches from the resource profile: ${String(error)}`));
+      .catch((error) =>
+        diagnostics.warn(
+          "hostLoad",
+          `couldn't size caches from the resource profile: ${String(error)}`,
+        ),
+      );
   });
   let watchLabel = $derived(watchMarker(watchState));
 

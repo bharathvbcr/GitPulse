@@ -30,11 +30,15 @@ describe("profileNote", () => {
   });
 
   it("says when the user chose the tier", () => {
-    expect(profileNote(profile({ basis: "override", tier: "roomy" }))).toBe("In use: roomy, as you chose.");
+    expect(profileNote(profile({ basis: "override", tier: "roomy" }))).toBe(
+      "In use: roomy, as you chose.",
+    );
   });
 
   it("never presents an unreadable memory size as a derived answer", () => {
-    const note = profileNote(profile({ basis: "memory_unreadable", tier: "standard", memory_bytes: null }));
+    const note = profileNote(
+      profile({ basis: "memory_unreadable", tier: "standard", memory_bytes: null }),
+    );
     expect(note).toBe("In use: standard, because this computer's memory couldn't be read.");
   });
 });

@@ -16,13 +16,23 @@ import {
 describe("gusset:check child processes", () => {
   it("kills a child that outlives its deadline and reports it as an error", () => {
     const started = Date.now();
-    const result = spawnBounded("node", ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }, 300);
+    const result = spawnBounded(
+      "node",
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+      300,
+    );
     expect((result.error as NodeJS.ErrnoException | undefined)?.code).toBe("ETIMEDOUT");
     expect(Date.now() - started).toBeLessThan(wallClockBudget(10_000));
   });
 
   it("passes a child that finishes in time through unchanged", () => {
-    const result = spawnBounded("node", ["-e", "process.stdout.write('A=1')"], { encoding: "utf8" }, 30_000);
+    const result = spawnBounded(
+      "node",
+      ["-e", "process.stdout.write('A=1')"],
+      { encoding: "utf8" },
+      30_000,
+    );
     expect(result.error).toBeUndefined();
     expect(parseEnvLines(String(result.stdout))).toEqual({ A: "1" });
   });
@@ -40,23 +50,30 @@ describe("gusset:check GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
   // refused for the bound stops at the missing checkout, before `go` or bash.
   function run(bound: string) {
     const missing = join(tmpdir(), "gitpulse-no-such-checkout");
-    return spawnSync(process.execPath, [fileURLToPath(new URL("./gusset-check.mjs", import.meta.url))], {
-      encoding: "utf8",
-      timeout: wallClockBudget(30_000),
-      env: {
-        ...process.env,
-        GITPULSE_VENDOR_GIT_TIMEOUT_MS: bound,
-        GITPULSE_DEVCOUNCIL_ROOT: missing,
-        GITPULSE_GUSSET_ROOT: missing,
+    return spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("./gusset-check.mjs", import.meta.url))],
+      {
+        encoding: "utf8",
+        timeout: wallClockBudget(30_000),
+        env: {
+          ...process.env,
+          GITPULSE_VENDOR_GIT_TIMEOUT_MS: bound,
+          GITPULSE_DEVCOUNCIL_ROOT: missing,
+          GITPULSE_GUSSET_ROOT: missing,
+        },
       },
-    });
+    );
   }
 
-  it.each(["0", "abc", "-5", "600001", "1.5", ""])("refuses %j with a FAIL line that names it, and exits 2", (bound) => {
-    const result = run(bound);
-    expect(result.stderr).toContain("FAIL: GITPULSE_VENDOR_GIT_TIMEOUT_MS=");
-    expect(result.status).toBe(2);
-  });
+  it.each(["0", "abc", "-5", "600001", "1.5", ""])(
+    "refuses %j with a FAIL line that names it, and exits 2",
+    (bound) => {
+      const result = run(bound);
+      expect(result.stderr).toContain("FAIL: GITPULSE_VENDOR_GIT_TIMEOUT_MS=");
+      expect(result.status).toBe(2);
+    },
+  );
 
   it("does not refuse a usable bound", () => {
     const result = run("5000");
@@ -71,7 +88,12 @@ describe("gusset:check checkout resolution", () => {
 
   it("overrides nothing when DevCouncil and gusset sit where go.mod points", () => {
     expect(
-      workspaceFor({ goDir, devcouncil: "/Code/devtools/DevCouncil", gusset: "/Code/devtools/gusset", goVersion: "1.26.6" }),
+      workspaceFor({
+        goDir,
+        devcouncil: "/Code/devtools/DevCouncil",
+        gusset: "/Code/devtools/gusset",
+        goVersion: "1.26.6",
+      }),
     ).toBeNull();
   });
 

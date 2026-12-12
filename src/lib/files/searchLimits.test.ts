@@ -11,7 +11,7 @@ const viewer = readFileSync(
 describe("in-file search is bounded and debounced", () => {
   it("scans a debounced copy of the query, not the bound input", () => {
     // `bind:value={searchQuery}` re-ran the whole-file scan on every keystroke.
-    expect(viewer).toContain("let debouncedQuery = $state(\"\")");
+    expect(viewer).toContain('let debouncedQuery = $state("")');
     expect(viewer).toContain("const applySearchQuery = debounce(");
     const scan = viewer.slice(viewer.indexOf("let searchResult ="));
     const body = scan.slice(0, scan.indexOf("let matchCount"));

@@ -16,9 +16,22 @@ function anchor(top: number, left = 400, width = 28, height = 24): TipRect {
 
 describe("preferredTipSide", () => {
   it("reads above and beside, and treats anything else as below", () => {
-    for (const value of [null, undefined, "", "  ", "below", "ABOVE", "BESIDE", "left", "above ", " beside"]) {
+    for (const value of [
+      null,
+      undefined,
+      "",
+      "  ",
+      "below",
+      "ABOVE",
+      "BESIDE",
+      "left",
+      "above ",
+      " beside",
+    ]) {
       const trimmed = value?.trim();
-      expect(preferredTipSide(value)).toBe(trimmed === "above" || trimmed === "beside" ? trimmed : "below");
+      expect(preferredTipSide(value)).toBe(
+        trimmed === "above" || trimmed === "beside" ? trimmed : "below",
+      );
     }
     expect(preferredTipSide("above")).toBe("above");
     expect(preferredTipSide("  above  ")).toBe("above");

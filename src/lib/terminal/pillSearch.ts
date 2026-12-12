@@ -7,14 +7,16 @@
  */
 
 import type { MatchChunk } from "../branches/groupBranches";
-import { displayName, identityKey, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
+import {
+  displayName,
+  identityKey,
+  isCaseInsensitiveFs,
+  sameRepo,
+  type PathIdentityOptions,
+} from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import type { PillSessionView } from "./statusPill";
-import {
-  fieldSearchRank,
-  normalizeTerminalSearchQuery,
-  terminalSearchRank,
-} from "./tabSearch";
+import { fieldSearchRank, normalizeTerminalSearchQuery, terminalSearchRank } from "./tabSearch";
 import {
   cleanTabName,
   isHandoffCapableLauncher,
@@ -217,8 +219,13 @@ function resolveLaunchRepos(
     }
     // Deliberately exclude raw filesystem paths so `.claude/worktrees/…` does
     // not falsely match a search for the `"claude"` agent.
-    const searchFields = [desc.repository, desc.checkout, tab.label, tab.currentBranch, group]
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+    const searchFields = [
+      desc.repository,
+      desc.checkout,
+      tab.label,
+      tab.currentBranch,
+      group,
+    ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
     repos.push({
       idKey,
       repoPath: path,
@@ -282,7 +289,9 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
     identity,
   );
   const currentRepo =
-    repos.find((repo) => repo.isCurrentRepo) ?? repos.find((repo) => repo.source === "open") ?? null;
+    repos.find((repo) => repo.isCurrentRepo) ??
+    repos.find((repo) => repo.source === "open") ??
+    null;
 
   const rankedSessions = baseSessions
     .map((session, index) => {
@@ -437,7 +446,9 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
     .map((entry) => entry.launch);
 
   const cap =
-    typeof input.maxLaunches === "number" && Number.isFinite(input.maxLaunches) && input.maxLaunches >= 1
+    typeof input.maxLaunches === "number" &&
+    Number.isFinite(input.maxLaunches) &&
+    input.maxLaunches >= 1
       ? Math.floor(input.maxLaunches)
       : MAX_PILL_QUICK_LAUNCHES;
 

@@ -21,7 +21,7 @@ function lcg(seed: number): () => number {
 }
 
 function hostileRow(id: string, rnd: () => number): VisualCommitRow {
-  const pick = <T,>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
+  const pick = <T>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
   return {
     id,
     parent_ids: [],
@@ -89,7 +89,9 @@ describe("render pipeline fuzz", () => {
       const rows =
         frame % 3 === 0
           ? cleanRows
-          : Array.from({ length: Math.floor(rnd() * 60) + 1 }, (_, i) => hostileRow(`h${frame}-${i}`, rnd));
+          : Array.from({ length: Math.floor(rnd() * 60) + 1 }, (_, i) =>
+              hostileRow(`h${frame}-${i}`, rnd),
+            );
       const { ctx } = makeRecordingCtx(400);
       const scroll = Math.floor(rnd() * 200);
       expect(() =>
@@ -186,7 +188,9 @@ describe("render pipeline fuzz", () => {
       },
     ];
     expect(renderer.getCommitAtPoint(Number.NaN, 10, rows, 0, 1, 0)).toBeNull();
-    expect(renderer.getCommitAtPoint(Number.POSITIVE_INFINITY, -Infinity, rows, 0, 1, 0, Infinity)).toBeNull();
+    expect(
+      renderer.getCommitAtPoint(Number.POSITIVE_INFINITY, -Infinity, rows, 0, 1, 0, Infinity),
+    ).toBeNull();
     expect(renderer.getCommitAtPoint(-1e9, 1e9, [], 0, 0, 0)).toBeNull();
   });
 

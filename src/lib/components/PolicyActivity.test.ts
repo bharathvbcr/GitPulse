@@ -46,7 +46,9 @@ describe("PolicyActivity rendering", () => {
 
 describe("policyActivityVisible", () => {
   it("is hidden only when Manvi is known to be absent and nothing was journaled", () => {
-    expect(policyActivityVisible(harness({ available: false, error_code: "not_installed" }), 0, null)).toBe(false);
+    expect(
+      policyActivityVisible(harness({ available: false, error_code: "not_installed" }), 0, null),
+    ).toBe(false);
   });
 
   it.each([
@@ -54,8 +56,18 @@ describe("policyActivityVisible", () => {
     // A status that was never probed is unknown, not "no Manvi".
     ["not yet probed", null, 0, null],
     ["a gate that is failing", harness({ available: false, error_code: "timeout" }), 0, null],
-    ["a failed status check", harness({ available: false, error_code: "not_installed" }), 0, "ipc failed"],
-    ["rows recorded without Manvi", harness({ available: false, error_code: "not_installed" }), 3, null],
+    [
+      "a failed status check",
+      harness({ available: false, error_code: "not_installed" }),
+      0,
+      "ipc failed",
+    ],
+    [
+      "rows recorded without Manvi",
+      harness({ available: false, error_code: "not_installed" }),
+      3,
+      null,
+    ],
   ] as const)("stays visible for %s", (_, status, actions, error) => {
     expect(policyActivityVisible(status, actions, error)).toBe(true);
   });
@@ -76,7 +88,9 @@ describe("PolicyActivity grant ledger", () => {
 
   it("renders grant IPC failures instead of hiding the authority section", () => {
     expect(source).toContain("let grantsLoadError = $state<string | null>(null);");
-    expect(source).toContain('grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));');
+    expect(source).toContain(
+      'grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));',
+    );
     expect(source).toContain("{#if grantsLoadError}");
     expect(source).toContain("The last verified snapshot remains below.");
   });
@@ -101,15 +115,11 @@ describe("PolicyActivity grant ledger", () => {
     vi.useFakeTimers();
     try {
       const refreshed: string[] = [];
-      const timer = createRepositoryRefreshTimer(
-        10_000,
-        (repo) => refreshed.push(repo),
-        {
-          setInterval: (callback, delay) => globalThis.setInterval(callback, delay),
-          clearInterval: (handle) =>
-            globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>),
-        },
-      );
+      const timer = createRepositoryRefreshTimer(10_000, (repo) => refreshed.push(repo), {
+        setInterval: (callback, delay) => globalThis.setInterval(callback, delay),
+        clearInterval: (handle) =>
+          globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>),
+      });
       timer.update("/repo");
 
       // RepoStore can publish the same active path every ~6s while status is

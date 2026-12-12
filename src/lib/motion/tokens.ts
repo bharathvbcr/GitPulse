@@ -12,7 +12,13 @@ import { BAKED_SPRINGS } from "./springs.generated";
  */
 
 /** Every duration token, in ascending order. The type below derives from this tuple, so the map keyed by it cannot omit or add one. */
-export const DURATION_TOKENS = Object.freeze(["instant", "fast", "base", "slow", "emphasis"] as const);
+export const DURATION_TOKENS = Object.freeze([
+  "instant",
+  "fast",
+  "base",
+  "slow",
+  "emphasis",
+] as const);
 
 export type DurationToken = (typeof DURATION_TOKENS)[number];
 
@@ -42,7 +48,13 @@ export const EXIT_MS: Readonly<Record<DurationToken, number>> = Object.freeze({
 });
 
 /** Every easing token. The type derives from this tuple, so the map keyed by it cannot omit or add one. */
-export const EASING_TOKENS = Object.freeze(["spatialFast", "spatial", "spatialSlow", "effect", "exit"] as const);
+export const EASING_TOKENS = Object.freeze([
+  "spatialFast",
+  "spatial",
+  "spatialSlow",
+  "effect",
+  "exit",
+] as const);
 
 export type EasingToken = (typeof EASING_TOKENS)[number];
 
@@ -103,8 +115,10 @@ export function easingVariable(token: EasingToken): string {
  */
 export function cssVariables(): string {
   const lines: string[] = [];
-  for (const token of DURATION_TOKENS) lines.push(`${durationVariable(token)}: ${DURATION_MS[token]}ms;`);
-  for (const token of EASING_TOKENS) lines.push(`${easingVariable(token)}: ${EASING_FALLBACK[token]};`);
+  for (const token of DURATION_TOKENS)
+    lines.push(`${durationVariable(token)}: ${DURATION_MS[token]}ms;`);
+  for (const token of EASING_TOKENS)
+    lines.push(`${easingVariable(token)}: ${EASING_FALLBACK[token]};`);
   return lines.join("\n");
 }
 
@@ -116,5 +130,11 @@ export function cssVariables(): string {
 export function cssSpringOverrides(): string {
   const springTokens = EASING_TOKENS.filter((token) => EASING[token].startsWith("linear("));
   const body = springTokens.map((token) => `    ${easingVariable(token)}: ${EASING[token]};`);
-  return ["@supports (transition-timing-function: linear(0, 1)) {", "  :root {", ...body, "  }", "}"].join("\n");
+  return [
+    "@supports (transition-timing-function: linear(0, 1)) {",
+    "  :root {",
+    ...body,
+    "  }",
+    "}",
+  ].join("\n");
 }

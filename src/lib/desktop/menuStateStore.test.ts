@@ -200,7 +200,10 @@ describe("menuStateStore", () => {
     const untrustedCurrent: RepoState = {
       ...baseEmptyRepo(),
       currentPath: "/repo/untrusted",
-      openTabs: [makeTab("/repo/untrusted", { trustRequired: true, isActive: true }), makeTab("/repo/B")],
+      openTabs: [
+        makeTab("/repo/untrusted", { trustRequired: true, isActive: true }),
+        makeTab("/repo/B"),
+      ],
     };
     expect(trustedInboxRepoPaths(untrustedCurrent)).toEqual(["/repo/B"]);
 
@@ -242,7 +245,13 @@ describe("menuStateStore", () => {
           total: 1,
         });
       }
-      return Promise.resolve({ ok: true, repo_path: args.repoPath ?? "", threads: [], lanes: [], total: 0 });
+      return Promise.resolve({
+        ok: true,
+        repo_path: args.repoPath ?? "",
+        threads: [],
+        lanes: [],
+        total: 0,
+      });
     });
 
     mocks.repoWritable.set({

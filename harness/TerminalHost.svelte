@@ -21,7 +21,10 @@
    * anything else under test.
    */
   const selectedPath = $derived($repoStore.selectedFilePath ?? "");
-  const fixtureContent = Array.from({ length: 400 }, (_, i) => `line ${i + 1} of the fixture file`).join("\n");
+  const fixtureContent = Array.from(
+    { length: 400 },
+    (_, i) => `line ${i + 1} of the fixture file`,
+  ).join("\n");
 </script>
 
 <div class="flex flex-col h-screen p-4 gap-3 bg-background text-textPrimary" style:max-width={narrow ? "460px" : "100%"}>

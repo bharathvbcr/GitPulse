@@ -24,7 +24,9 @@ describe("lane-run pool integrity across renders", () => {
     });
   }
 
-  function collectVerticalTracks(calls: Array<Record<string, unknown>>): Array<{ x: number; y0: number; y1: number }> {
+  function collectVerticalTracks(
+    calls: Array<Record<string, unknown>>,
+  ): Array<{ x: number; y0: number; y1: number }> {
     const tracks: Array<{ x: number; y0: number; y1: number }> = [];
     let pending: { x: number; y: number } | null = null;
     for (const call of calls) {
@@ -65,9 +67,11 @@ describe("lane-run pool integrity across renders", () => {
     expect(laneOne.length).toBeGreaterThanOrEqual(1);
     expect(laneThree.length).toBeGreaterThanOrEqual(1);
 
-    const laneOneSpan = Math.max(...laneOne.map((t) => t.y1)) - Math.min(...laneOne.map((t) => t.y0));
-    const laneThreeSpan = Math.max(...laneThree.map((t) => t.y1)) - Math.min(...laneThree.map((t) => t.y0));
-    expect(laneOneSpan).toBeCloseTo(60, 0);   // 3 rows × 20px
+    const laneOneSpan =
+      Math.max(...laneOne.map((t) => t.y1)) - Math.min(...laneOne.map((t) => t.y0));
+    const laneThreeSpan =
+      Math.max(...laneThree.map((t) => t.y1)) - Math.min(...laneThree.map((t) => t.y0));
+    expect(laneOneSpan).toBeCloseTo(60, 0); // 3 rows × 20px
     expect(laneThreeSpan).toBeCloseTo(60, 0);
   });
 

@@ -220,21 +220,15 @@ export function seriousGithubAlerts(snapshot: GithubAlertsSnapshot): {
 } {
   return {
     dependabot: snapshot.dependabot.available
-      ? snapshot.dependabot.alerts.filter((alert) =>
-          isSeriousGithubSeverity(alert.severity),
-        )
+      ? snapshot.dependabot.alerts.filter((alert) => isSeriousGithubSeverity(alert.severity))
       : [],
     codeScanning: snapshot.codeScanning.available
-      ? snapshot.codeScanning.alerts.filter((alert) =>
-          isSeriousGithubSeverity(alert.severity),
-        )
+      ? snapshot.codeScanning.alerts.filter((alert) => isSeriousGithubSeverity(alert.severity))
       : [],
   };
 }
 
-function countTiers(
-  alerts: { severity: string }[],
-): { critical: number; high: number } {
+function countTiers(alerts: { severity: string }[]): { critical: number; high: number } {
   let critical = 0;
   let high = 0;
   for (const alert of alerts) {
@@ -252,9 +246,7 @@ function countTiers(
  * could not run, and a local-only repository. Callers must not treat null as
  * "the repository is clean".
  */
-export function describeSeriousGithubAlerts(
-  snapshot: GithubAlertsSnapshot,
-): string | null {
+export function describeSeriousGithubAlerts(snapshot: GithubAlertsSnapshot): string | null {
   const serious = seriousGithubAlerts(snapshot);
   const all = [...serious.dependabot, ...serious.codeScanning];
   if (all.length === 0) return null;
@@ -268,23 +260,17 @@ export function describeSeriousGithubAlerts(
     (snapshot.codeScanning.available && snapshot.codeScanning.truncated);
   const total = critical + high;
   const noun = total === 1 ? "alert" : "alerts";
-  const slug =
-    snapshot.dependabot.slug || snapshot.codeScanning.slug || "";
+  const slug = snapshot.dependabot.slug || snapshot.codeScanning.slug || "";
   const where = slug ? ` on ${slug}` : "";
   const prefix = truncated ? "At least " : "";
   const sources: string[] = [];
   if (serious.dependabot.length > 0) {
-    sources.push(
-      `${serious.dependabot.length} Dependabot`,
-    );
+    sources.push(`${serious.dependabot.length} Dependabot`);
   }
   if (serious.codeScanning.length > 0) {
-    sources.push(
-      `${serious.codeScanning.length} code scanning`,
-    );
+    sources.push(`${serious.codeScanning.length} code scanning`);
   }
-  const sourceNote =
-    sources.length > 1 ? ` (${sources.join(", ")})` : "";
+  const sourceNote = sources.length > 1 ? ` (${sources.join(", ")})` : "";
   return `${prefix}${bits.join(" and ")} GitHub ${noun}${where}${sourceNote}.`;
 }
 
@@ -391,12 +377,7 @@ function githubCheckFailed(snapshot: GithubAlertsSnapshot): string | null {
   );
 }
 
-export type GithubNotifyOutcome =
-  | "skipped"
-  | "clean"
-  | "notified"
-  | "failed"
-  | "unavailable";
+export type GithubNotifyOutcome = "skipped" | "clean" | "notified" | "failed" | "unavailable";
 
 export interface GithubNotifyDeps {
   repoPath: string;

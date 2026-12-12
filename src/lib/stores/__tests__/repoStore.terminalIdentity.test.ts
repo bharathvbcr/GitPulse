@@ -17,7 +17,12 @@ const invoke: InvokeFn = async (cmd, args) => {
   const path = String(args?.repoPath ?? "");
   switch (cmd) {
     case "cmd_resolve_repo":
-      return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+      return {
+        path,
+        name: path.split("/").pop(),
+        is_bare: false,
+        common_dir: `${path}/.git`,
+      } as never;
     case "cmd_list_branches":
     case "cmd_get_status":
       return [] as never;
@@ -60,19 +65,33 @@ afterEach(() => {
 
 describe("the close guard's terminal count", () => {
   it("counts a shell recorded under another spelling of the tab's checkout on a case-insensitive store", async () => {
-    const slot = terminalSessions.reserve({ key: "identity-a", repoPath: "/R/Alpha", label: "Shell", status: "running", close: async () => {} });
+    const slot = terminalSessions.reserve({
+      key: "identity-a",
+      repoPath: "/R/Alpha",
+      label: "Shell",
+      status: "running",
+      close: async () => {},
+    });
     release = () => slot.release();
     const store = makeStore(true);
     await store.openRepo("/r/alpha");
     const closing = store.closeTab(get(store).activeTabId!);
-    await vi.waitFor(() => expect(get(promptState)?.options.title).toBe("End the terminal session?"));
+    await vi.waitFor(() =>
+      expect(get(promptState)?.options.title).toBe("End the terminal session?"),
+    );
     cancelPrompt();
     await closing;
     expect(get(store).openTabs).toHaveLength(1);
   });
 
   it("does not count it on a case-sensitive store, where they are two checkouts", async () => {
-    const slot = terminalSessions.reserve({ key: "identity-b", repoPath: "/R/Alpha", label: "Shell", status: "running", close: async () => {} });
+    const slot = terminalSessions.reserve({
+      key: "identity-b",
+      repoPath: "/R/Alpha",
+      label: "Shell",
+      status: "running",
+      close: async () => {},
+    });
     release = () => slot.release();
     const store = makeStore(false);
     await store.openRepo("/r/alpha");

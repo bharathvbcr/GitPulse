@@ -73,7 +73,9 @@ describe("effectiveMode", () => {
    * reached — while still never pretending a mode was applied.
    */
   it("ignores a stored mode for a launcher the backend has no policy for", () => {
-    const stored = { permission: { shell: "edit", manvi: BYPASS_MODE } } as unknown as AgentDefaults;
+    const stored = {
+      permission: { shell: "edit", manvi: BYPASS_MODE },
+    } as unknown as AgentDefaults;
     expect(effectiveMode(stored, "shell")).toBeNull();
     expect(effectiveMode(stored, "manvi")).toBeNull();
   });
@@ -109,9 +111,9 @@ describe("sanitizeAgentDefaults", () => {
   });
 
   it("keeps supported launchers with valid modes", () => {
-    expect(
-      sanitizeAgentDefaults({ permission: { claude: "edit", grok: "inspect" } }),
-    ).toEqual({ permission: { claude: "edit", grok: "inspect" } });
+    expect(sanitizeAgentDefaults({ permission: { claude: "edit", grok: "inspect" } })).toEqual({
+      permission: { claude: "edit", grok: "inspect" },
+    });
   });
 
   it("drops unknown launchers and unknown modes, keeping the rest", () => {
@@ -172,11 +174,28 @@ describe("sanitizeAgentDefaults", () => {
 describe("agents running at once", () => {
   it("keeps a whole number in the store's range and nothing else", () => {
     for (const ok of [1, 2, DEFAULT_LIVE_RUNS, 40, MAX_LIVE_RUNS]) {
-      expect(sanitizeAgentDefaults({ permission: {}, max_live_runs: ok })).toEqual({ permission: {}, max_live_runs: ok });
+      expect(sanitizeAgentDefaults({ permission: {}, max_live_runs: ok })).toEqual({
+        permission: {},
+        max_live_runs: ok,
+      });
       expect(isLiveRunLimit(ok)).toBe(true);
     }
-    for (const bad of [0, -1, MAX_LIVE_RUNS + 1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "12", null, [8], {}]) {
-      const sanitized = sanitizeAgentDefaults({ permission: { claude: "edit" }, max_live_runs: bad });
+    for (const bad of [
+      0,
+      -1,
+      MAX_LIVE_RUNS + 1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "12",
+      null,
+      [8],
+      {},
+    ]) {
+      const sanitized = sanitizeAgentDefaults({
+        permission: { claude: "edit" },
+        max_live_runs: bad,
+      });
       // One bad key costs that key, never the permission beside it.
       expect(sanitized).toEqual({ permission: { claude: "edit" } });
       expect(sanitized.max_live_runs).toBeUndefined();
@@ -188,7 +207,10 @@ describe("agents running at once", () => {
 
 describe("Claude settings sources", () => {
   it("names exactly the sources the backend stores and passes", () => {
-    const rust = readFileSync(new URL("../../../src-tauri/src/tool_config.rs", import.meta.url), "utf8");
+    const rust = readFileSync(
+      new URL("../../../src-tauri/src/tool_config.rs", import.meta.url),
+      "utf8",
+    );
     const declared = rust.match(/pub const CLAUDE_SETTING_SOURCES: \[&str; 3\] = \[([^\]]*)\];/);
     expect(declared, "tool_config::CLAUDE_SETTING_SOURCES moved or changed shape").toBeTruthy();
     expect(JSON.parse(`[${declared?.[1]}]`)).toEqual([...CLAUDE_SETTING_SOURCES]);
@@ -197,19 +219,42 @@ describe("Claude settings sources", () => {
   it("keeps a canonical proper subset and drops everything else alone", () => {
     expect(canonicalSettingSources(["local", "user", "user"])).toEqual(["user", "local"]);
     expect(canonicalSettingSources(["project", "local", "user"])).toBeUndefined();
-    for (const bad of [[], ["policy"], ["User"], ["user,project"], [""], "user", null, {}, [1], Array(17).fill("user")]) {
+    for (const bad of [
+      [],
+      ["policy"],
+      ["User"],
+      ["user,project"],
+      [""],
+      "user",
+      null,
+      {},
+      [1],
+      Array(17).fill("user"),
+    ]) {
       expect(canonicalSettingSources(bad), JSON.stringify(bad)).toBeNull();
-      const sanitized = sanitizeAgentDefaults({ permission: { claude: "edit" }, max_live_runs: 9, claude_setting_sources: bad });
+      const sanitized = sanitizeAgentDefaults({
+        permission: { claude: "edit" },
+        max_live_runs: 9,
+        claude_setting_sources: bad,
+      });
       // One bad key costs that key, never the settings beside it.
       expect(sanitized).toEqual({ permission: { claude: "edit" }, max_live_runs: 9 });
       expect(settingSources(sanitized)).toEqual([...CLAUDE_SETTING_SOURCES]);
     }
-    const narrowed = sanitizeAgentDefaults({ permission: {}, claude_setting_sources: ["local", "user"] });
+    const narrowed = sanitizeAgentDefaults({
+      permission: {},
+      claude_setting_sources: ["local", "user"],
+    });
     expect(narrowed).toEqual({ permission: {}, claude_setting_sources: ["user", "local"] });
     expect(sanitizeAgentDefaults(narrowed)).toEqual(narrowed);
     expect(settingSources(narrowed)).toEqual(["user", "local"]);
     // Every source chosen is the CLI's default, stored as absence.
-    expect(sanitizeAgentDefaults({ permission: {}, claude_setting_sources: ["user", "project", "local"] })).toEqual({ permission: {} });
+    expect(
+      sanitizeAgentDefaults({
+        permission: {},
+        claude_setting_sources: ["user", "project", "local"],
+      }),
+    ).toEqual({ permission: {} });
   });
 });
 
@@ -294,6 +339,8 @@ describe("commit models", () => {
     });
     expect(sanitized.models).toEqual({ claude: { model: "opus" } });
     expect(sanitized.commit_models).toEqual({ claude: { model: "sonnet" } });
-    expect("commit_models" in sanitizeAgentDefaults({ permission: {}, commit_models: [1] })).toBe(false);
+    expect("commit_models" in sanitizeAgentDefaults({ permission: {}, commit_models: [1] })).toBe(
+      false,
+    );
   });
 });

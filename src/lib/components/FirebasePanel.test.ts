@@ -33,8 +33,12 @@ describe("FirebasePanel", () => {
   // cannot attribute: that the view and the copy read the same formatter, and
   // that the copy action sits outside every state branch.
   it("shows and copies diagnostics from one formatter, in every state", () => {
-    expect(source).toContain("const diagnosticsPreview = $derived(formatFirebaseDiagnostics(diagnosticsInput(null)))");
-    expect(source).toContain("diagnosticsFlash.copy(formatFirebaseDiagnostics(diagnosticsInput(Date.now())))");
+    expect(source).toContain(
+      "const diagnosticsPreview = $derived(formatFirebaseDiagnostics(diagnosticsInput(null)))",
+    );
+    expect(source).toContain(
+      "diagnosticsFlash.copy(formatFirebaseDiagnostics(diagnosticsInput(Date.now())))",
+    );
     const block = source.indexOf("data-firebase-diagnostics");
     // After the last state branch closes, so no state can hide it.
     expect(block).toBeGreaterThan(source.lastIndexOf("{/if}\n  {/if}\n"));
@@ -42,9 +46,15 @@ describe("FirebasePanel", () => {
   });
 
   it("renders a classified failure before the bare reason, for the CLI and both listings", () => {
-    expect(source).toContain('{@render failureNotice("Firebase CLI unavailable", status.cli.failure');
-    expect(source).toContain('{@render failureNotice("Backend listing did not run", backends.failure');
-    expect(source).toContain('{@render failureNotice("Rollout listing did not run", rollouts.failure');
+    expect(source).toContain(
+      '{@render failureNotice("Firebase CLI unavailable", status.cli.failure',
+    );
+    expect(source).toContain(
+      '{@render failureNotice("Backend listing did not run", backends.failure',
+    );
+    expect(source).toContain(
+      '{@render failureNotice("Rollout listing did not run", rollouts.failure',
+    );
   });
 
   it("reports a listing error and an unreadable firebase.json on their own", () => {
@@ -76,7 +86,10 @@ describe("FirebasePanel", () => {
 
   it("hands the rollout timeline the panel's own listing as its Rescan", () => {
     // Behavior is proven in harness/firebase.html (one click, one more listing).
-    const timeline = source.slice(source.indexOf("<DeliveryTimeline"), source.indexOf("/>", source.indexOf("<DeliveryTimeline")));
+    const timeline = source.slice(
+      source.indexOf("<DeliveryTimeline"),
+      source.indexOf("/>", source.indexOf("<DeliveryTimeline")),
+    );
     expect(timeline).toContain("onRescan={() => void loadRollouts()}");
     expect(source).toContain("onclick={() => void loadRollouts()}");
   });
@@ -153,7 +166,9 @@ describe("FirebasePanel live deploy polling stays inside the click-only rule", (
   it("keys the authorisation on project AND backend together", () => {
     // A backend id is not unique across projects, so a project-only key would
     // let one project's success authorise another project's poll.
-    expect(source).toMatch(/currentTarget = \$derived\(\s*\n?\s*selectedProjectId && selectedBackend/);
+    expect(source).toMatch(
+      /currentTarget = \$derived\(\s*\n?\s*selectedProjectId && selectedBackend/,
+    );
     expect(source).toContain("`${selectedProjectId}/${selectedBackend}`");
   });
 
@@ -161,11 +176,15 @@ describe("FirebasePanel live deploy polling stays inside the click-only rule", (
     // Both directions matter: a changed backend must not inherit the previous
     // one's authorisation, and a failed listing proves nothing about the API.
     const resets = source.match(/pollableTarget = null;/g) ?? [];
-    expect(resets.length, "reset on target change and on listing failure").toBeGreaterThanOrEqual(2);
+    expect(resets.length, "reset on target change and on listing failure").toBeGreaterThanOrEqual(
+      2,
+    );
   });
 
   it("requires both authorisation and work in flight before any timer starts", () => {
-    expect(source).toContain("const authorised = pollableTarget !== null && pollableTarget === currentTarget;");
+    expect(source).toContain(
+      "const authorised = pollableTarget !== null && pollableTarget === currentTarget;",
+    );
     expect(source).toContain("livePoll?.sync(authorised && anyInFlight(rolloutRows))");
   });
 

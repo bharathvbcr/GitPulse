@@ -3,7 +3,16 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { claimedFileOpen, createTerminalLaunchRequests, TERMINAL_NOT_TRUSTED, agentPromptArgs, parseAgentKickoffRequest, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
+import {
+  claimedFileOpen,
+  createTerminalLaunchRequests,
+  TERMINAL_NOT_TRUSTED,
+  agentPromptArgs,
+  parseAgentKickoffRequest,
+  resumeArgs,
+  PROMPT_LAUNCHERS,
+  TERMINAL_SESSION_CANCELED,
+} from "./launchRequests";
 import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { keepFileTabFor, openFileTab, setTabFile } from "./tabs";
 import { PROVIDER_LABELS } from "../workbench/taskHandoff";
@@ -22,15 +31,23 @@ describe("resumeArgs", () => {
   it("puts the prompt after `--` for Claude Code and `--prompt-interactive` for Antigravity, so no flag or shell word in it is read as one", () => {
     // Prompt delivery only; typed `resume: { session_id, fork }` carries the
     // conversation id so the Rust backend owns `--resume` / `--conversation`.
-    for (const text of ["fix it", "--settings {}", "-p", "$(touch /tmp/x) `id` ; rm -rf ~", "multi\nline\ttext ✓"]) {
+    for (const text of [
+      "fix it",
+      "--settings {}",
+      "-p",
+      "$(touch /tmp/x) `id` ; rm -rf ~",
+      "multi\nline\ttext ✓",
+    ]) {
       expect(resumeArgs(ID, text)).toEqual(["--", text]);
       expect(resumeArgs(ID, text, "agy")).toEqual(["--prompt-interactive", text]);
     }
   });
 
   it("refuses what the initial-prompt path refuses, and a session id that is not one", () => {
-    for (const bad of ["", "  \n", "a\0b", "x".repeat(16001)]) expect(() => resumeArgs(ID, bad)).toThrow();
-    for (const id of ["", "../etc", "6f1c2a7e", `${ID}x`]) expect(() => resumeArgs(id, "hi")).toThrow();
+    for (const bad of ["", "  \n", "a\0b", "x".repeat(16001)])
+      expect(() => resumeArgs(ID, bad)).toThrow();
+    for (const id of ["", "../etc", "6f1c2a7e", `${ID}x`])
+      expect(() => resumeArgs(id, "hi")).toThrow();
     expect(() => resumeArgs("__agy_continue__", "hi", "claude")).toThrow();
     expect(() => resumeArgs("--settings")).toThrow();
   });
@@ -80,9 +97,10 @@ describe("terminal agent launch requests", () => {
   it("still refuses a prompt for a launcher that cannot take one", async () => {
     const requests = createTerminalLaunchRequests();
     // Validated at the boundary, before any panel is asked to open a tab.
-    const refused = await requests
-      .request("/a", "shell", "do the thing")
-      .then(() => null, (error: unknown) => error as Error);
+    const refused = await requests.request("/a", "shell", "do the thing").then(
+      () => null,
+      (error: unknown) => error as Error,
+    );
     expect(refused?.message).toContain("Initial prompts require");
     // Derived, not transcribed. The refusal hand-lists the prompt-capable
     // launchers beside PROMPT_LAUNCHERS itself, so the two drift apart
@@ -105,7 +123,9 @@ describe("terminal agent launch requests", () => {
   it("rejects duplicate pending launches and reports capacity refusal", async () => {
     const requests = createTerminalLaunchRequests();
     const launched = requests.request("/a", "claude", "Generate coverage");
-    await expect(requests.request("/a", "codex", "Another")).rejects.toThrow(TERMINAL_SESSION_PENDING);
+    await expect(requests.request("/a", "codex", "Another")).rejects.toThrow(
+      TERMINAL_SESSION_PENDING,
+    );
     requests.take("/a")?.complete("All terminal sessions are in use");
     await expect(launched).rejects.toThrow("All terminal sessions");
   });
@@ -130,14 +150,18 @@ describe("terminal agent launch requests", () => {
   });
 
   it("passes hostile text as one literal CLI argument, with no shell or permission flags", () => {
-    const prompt = "--bad\n$(touch /tmp/nope); `anything` \"quoted\" 世界";
+    const prompt = '--bad\n$(touch /tmp/nope); `anything` "quoted" 世界';
     expect(agentPromptArgs("codex", prompt)).toEqual(["--", prompt]);
     expect(agentPromptArgs("claude", prompt)).toEqual(["--", prompt]);
     expect(agentPromptArgs("grok", prompt)).toEqual(["--", prompt]);
     expect(agentPromptArgs("agy", prompt)).toEqual(["--prompt-interactive", prompt]);
     expect(agentPromptArgs("shell")).toBeNull();
-    expect(() => agentPromptArgs("shell", prompt)).toThrow("Claude Code, Codex, Grok, or Antigravity");
-    expect(() => agentPromptArgs("manvi", prompt)).toThrow("Claude Code, Codex, Grok, or Antigravity");
+    expect(() => agentPromptArgs("shell", prompt)).toThrow(
+      "Claude Code, Codex, Grok, or Antigravity",
+    );
+    expect(() => agentPromptArgs("manvi", prompt)).toThrow(
+      "Claude Code, Codex, Grok, or Antigravity",
+    );
   });
 
   it("refuses empty, NUL and oversized inputs before publishing a request", async () => {
@@ -152,27 +176,54 @@ describe("terminal agent launch requests", () => {
 
 it("retains the exact agent tab across page changes, updates its status, and forgets closed tabs", () => {
   const requests = createTerminalLaunchRequests();
-  const revealA = vi.fn(), revealB = vi.fn();
-  requests.remember({ id: "a", repoPath: "/a", launcher: "codex", status: "starting", reveal: revealA });
-  requests.remember({ id: "b", repoPath: "/b", launcher: "claude", status: "starting", reveal: revealB });
+  const revealA = vi.fn(),
+    revealB = vi.fn();
+  requests.remember({
+    id: "a",
+    repoPath: "/a",
+    launcher: "codex",
+    status: "starting",
+    reveal: revealA,
+  });
+  requests.remember({
+    id: "b",
+    repoPath: "/b",
+    launcher: "claude",
+    status: "starting",
+    reveal: revealB,
+  });
   requests.update("a", "exited");
-  const session = get(requests.sessions).find(row => row.repoPath === "/a");
+  const session = get(requests.sessions).find((row) => row.repoPath === "/a");
   expect(session?.status).toBe("exited");
   session?.reveal();
   expect(revealA).toHaveBeenCalledTimes(1);
   expect(revealB).not.toHaveBeenCalled();
   requests.forget("a");
-  expect(get(requests.sessions).map(row => row.id)).toEqual(["b"]);
-  for (let i = 0; i < 30; i++) requests.remember({ id: `c${i}`, repoPath: "/c", launcher: "codex", status: "starting", reveal: revealA });
+  expect(get(requests.sessions).map((row) => row.id)).toEqual(["b"]);
+  for (let i = 0; i < 30; i++)
+    requests.remember({
+      id: `c${i}`,
+      repoPath: "/c",
+      launcher: "codex",
+      status: "starting",
+      reveal: revealA,
+    });
   expect(get(requests.sessions)).toHaveLength(16);
 });
 
 it("enqueues repository-contained file split requests and rejects traversal paths", async () => {
   const requests = createTerminalLaunchRequests();
-  await expect(requests.requestFile("/repo", "../secret.txt")).rejects.toThrow("repository-relative");
+  await expect(requests.requestFile("/repo", "../secret.txt")).rejects.toThrow(
+    "repository-relative",
+  );
   const pending = requests.requestFile("/repo", "./src/lib/tabs.ts", 25, 3);
   const claimed = requests.take("/repo");
-  expect(claimed).toMatchObject({ launcher: "file", filePath: "src/lib/tabs.ts", line: 25, column: 3 });
+  expect(claimed).toMatchObject({
+    launcher: "file",
+    filePath: "src/lib/tabs.ts",
+    line: 25,
+    column: 3,
+  });
   expect(claimed?.fileKeep).toBeUndefined();
   claimed?.complete();
   await expect(pending).resolves.toBeUndefined();
@@ -180,9 +231,17 @@ it("enqueues repository-contained file split requests and rejects traversal path
 
 it("carries a double-click's keep on a file request", async () => {
   const requests = createTerminalLaunchRequests();
-  const pending = requests.requestFile("/repo", "src/a.ts", null, null, undefined, { mode: "tab", keep: true });
+  const pending = requests.requestFile("/repo", "src/a.ts", null, null, undefined, {
+    mode: "tab",
+    keep: true,
+  });
   const claimed = requests.take("/repo");
-  expect(claimed).toMatchObject({ launcher: "file", filePath: "src/a.ts", fileOpenMode: "tab", fileKeep: true });
+  expect(claimed).toMatchObject({
+    launcher: "file",
+    filePath: "src/a.ts",
+    fileOpenMode: "tab",
+    fileKeep: true,
+  });
   claimed?.complete();
   await expect(pending).resolves.toBeUndefined();
 });
@@ -197,7 +256,9 @@ describe("claimedFileOpen: which checkout a sidebar file request opens and keeps
     "utf8",
   );
   const request = (extra: Record<string, unknown>) =>
-    ({ launcher: "file", filePath: "src/a.ts", line: 3, column: null, ...extra }) as Parameters<typeof claimedFileOpen>[0];
+    ({ launcher: "file", filePath: "src/a.ts", line: 3, column: null, ...extra }) as Parameters<
+      typeof claimedFileOpen
+    >[0];
 
   const agentCheckout = "/repo/.claude/worktrees/agent";
 
@@ -205,19 +266,36 @@ describe("claimedFileOpen: which checkout a sidebar file request opens and keeps
     // `openFileTabFor` repoints any visible unkept file pane, whatever its
     // checkout, through `setTabFile`, which reads an absent checkout as "keep
     // the pane's". The plan's value must therefore be one `setTabFile` applies.
-    const opened = openFileTab({ tabs: [], activeId: null }, { filePath: "src/old.ts", checkout: agentCheckout });
+    const opened = openFileTab(
+      { tabs: [], activeId: null },
+      { filePath: "src/old.ts", checkout: agentCheckout },
+    );
     expect(opened.id).not.toBeNull();
     for (const fileOpenMode of ["tab", "split"]) {
       const plan = claimedFileOpen(request({ fileOpenMode }))!;
-      const repointed = setTabFile(opened.state, opened.id!, plan.filePath, plan.line, plan.column, { checkout: plan.checkout });
+      const repointed = setTabFile(
+        opened.state,
+        opened.id!,
+        plan.filePath,
+        plan.line,
+        plan.column,
+        { checkout: plan.checkout },
+      );
       expect(repointed.tabs[0]).toMatchObject({ filePath: "src/a.ts" });
       expect(repointed.tabs[0].checkout).toBeUndefined();
     }
   });
 
   it("a double-click keeps the panel's own pane, not the same file open in an agent's checkout", () => {
-    const own = openFileTab({ tabs: [], activeId: null }, { filePath: "src/a.ts", reuseExisting: false });
-    const both = openFileTab(own.state, { filePath: "src/a.ts", checkout: agentCheckout, reuseExisting: false });
+    const own = openFileTab(
+      { tabs: [], activeId: null },
+      { filePath: "src/a.ts", reuseExisting: false },
+    );
+    const both = openFileTab(own.state, {
+      filePath: "src/a.ts",
+      checkout: agentCheckout,
+      reuseExisting: false,
+    });
     const plan = claimedFileOpen(request({ fileOpenMode: "split", fileKeep: true }))!;
     expect(plan.keep).toBe(true);
     const kept = keepFileTabFor(both.state, plan.filePath, plan.checkout);
@@ -229,9 +307,14 @@ describe("claimedFileOpen: which checkout a sidebar file request opens and keeps
     // The claim is a Svelte `$effect`, which vitest does not run, so the
     // wiring is pinned in the source: the active tab was where a tab-mode open
     // and a keep read their checkout before.
-    const claimStart = panelSource.indexOf("const claimed = terminalLaunchRequests.take(here, pathOpts);");
+    const claimStart = panelSource.indexOf(
+      "const claimed = terminalLaunchRequests.take(here, pathOpts);",
+    );
     expect(claimStart).toBeGreaterThan(-1);
-    const effect = panelSource.slice(claimStart, panelSource.indexOf("const createdId = newTab(", claimStart));
+    const effect = panelSource.slice(
+      claimStart,
+      panelSource.indexOf("const createdId = newTab(", claimStart),
+    );
     expect(effect).toContain("claimedFileOpen(claimed)");
     expect(effect).not.toContain("activeTab");
     const tabOpener = panelSource.slice(
@@ -242,10 +325,21 @@ describe("claimedFileOpen: which checkout a sidebar file request opens and keeps
   });
 
   it("carries the mode, the reveal position and the focus default of each mode", () => {
-    expect(claimedFileOpen(request({ fileOpenMode: "tab" }))).toMatchObject({ mode: "tab", filePath: "src/a.ts", line: 3, column: null, focus: true, keep: false });
+    expect(claimedFileOpen(request({ fileOpenMode: "tab" }))).toMatchObject({
+      mode: "tab",
+      filePath: "src/a.ts",
+      line: 3,
+      column: null,
+      focus: true,
+      keep: false,
+    });
     expect(claimedFileOpen(request({}))).toMatchObject({ mode: "split", focus: false });
-    expect(claimedFileOpen(request({ fileOpenMode: "split", fileFocus: true }))).toMatchObject({ focus: true });
-    expect(claimedFileOpen(request({ fileOpenMode: "tab", fileFocus: false }))).toMatchObject({ focus: false });
+    expect(claimedFileOpen(request({ fileOpenMode: "split", fileFocus: true }))).toMatchObject({
+      focus: true,
+    });
+    expect(claimedFileOpen(request({ fileOpenMode: "tab", fileFocus: false }))).toMatchObject({
+      focus: false,
+    });
   });
 
   it("is null for a request that is no file open", () => {
@@ -258,13 +352,19 @@ it("validates fork resume options fail-closed and delivers resume and custom nam
   const requests = createTerminalLaunchRequests();
   const ID = "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11";
   await expect(
-    requests.request("/repo", "agy", undefined, undefined, { resume: { sessionId: ID, mode: "edit", fork: true } }),
+    requests.request("/repo", "agy", undefined, undefined, {
+      resume: { sessionId: ID, mode: "edit", fork: true },
+    }),
   ).rejects.toThrow("Claude Code");
   await expect(
-    requests.request("/repo", "claude", undefined, undefined, { resume: { sessionId: "__agy_continue__", mode: null, fork: true } }),
+    requests.request("/repo", "claude", undefined, undefined, {
+      resume: { sessionId: "__agy_continue__", mode: null, fork: true },
+    }),
   ).rejects.toThrow("Claude Code");
   await expect(
-    requests.request("/repo", "codex", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
+    requests.request("/repo", "codex", undefined, undefined, {
+      resume: { sessionId: ID, mode: null, fork: false },
+    }),
   ).rejects.toThrow("Claude Code or Antigravity");
 
   const pending = requests.request("/repo-fork", "claude", undefined, undefined, {
@@ -391,7 +491,9 @@ describe("a session start in a repository that is not trusted", () => {
 
   it("starts nothing when the person declines", async () => {
     const requests = createTerminalLaunchRequests({ ensureTrusted: async () => null });
-    await expect(requests.request("/inert", "claude", "Hello")).rejects.toThrow(TERMINAL_NOT_TRUSTED);
+    await expect(requests.request("/inert", "claude", "Hello")).rejects.toThrow(
+      TERMINAL_NOT_TRUSTED,
+    );
     expect(get(requests)).toBeNull();
     expect(requests.take("/inert")).toBeNull();
     expect(requests.busy).toBe(false);
@@ -409,7 +511,10 @@ describe("a session start in a repository that is not trusted", () => {
   it("is visible as awaiting the moment request() returns, so a panel mounted right after it opens no tab of its own", async () => {
     let answer: (path: string | null) => void = () => {};
     const requests = createTerminalLaunchRequests({
-      ensureTrusted: () => new Promise<string | null>((resolve) => { answer = resolve; }),
+      ensureTrusted: () =>
+        new Promise<string | null>((resolve) => {
+          answer = resolve;
+        }),
     });
     expect(requests.awaiting("/inert")).toBe(false);
     const launched = requests.request("/inert", "shell");
@@ -431,7 +536,11 @@ describe("a session start in a repository that is not trusted", () => {
     expect(declined.awaiting("/inert")).toBe(false);
     expect(get(declined)).toBeNull();
 
-    const failing = createTerminalLaunchRequests({ ensureTrusted: async () => { throw new Error("read failed"); } });
+    const failing = createTerminalLaunchRequests({
+      ensureTrusted: async () => {
+        throw new Error("read failed");
+      },
+    });
     const second = failing.request("/inert", "shell");
     expect(failing.awaiting("/inert")).toBe(true);
     await expect(second).rejects.toThrow("read failed");
@@ -439,8 +548,13 @@ describe("a session start in a repository that is not trusted", () => {
   });
 
   it("is consulted by the panel when it decides whether a launch will open its first tab", () => {
-    const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"), "utf8");
-    expect(panel).toMatch(/function requestWillOpenFirstTab[\s\S]*terminalLaunchRequests\.awaiting\(repoPath, pathOpts\)/);
+    const panel = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"),
+      "utf8",
+    );
+    expect(panel).toMatch(
+      /function requestWillOpenFirstTab[\s\S]*terminalLaunchRequests\.awaiting\(repoPath, pathOpts\)/,
+    );
   });
 
   it("does not ask for a browser pane, which runs nothing of the repository's", async () => {
@@ -457,7 +571,9 @@ describe("a session start in a repository that is not trusted", () => {
     const requests = createTerminalLaunchRequests({ ensureTrusted });
     const controller = new AbortController();
     controller.abort();
-    await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(TERMINAL_SESSION_CANCELED);
+    await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(
+      TERMINAL_SESSION_CANCELED,
+    );
     expect(ensureTrusted).not.toHaveBeenCalled();
   });
 });

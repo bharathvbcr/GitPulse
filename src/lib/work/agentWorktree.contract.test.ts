@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { agentKind, agentLayout, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "./agentWorktree";
+import {
+  agentKind,
+  agentLayout,
+  agentSessionSlug,
+  isAgentWorktree,
+  isGitPulseLane,
+} from "./agentWorktree";
 import cases from "./agentWorktree.cases.json" with { type: "json" };
 
 /**
@@ -28,7 +34,11 @@ describe("agent worktree layout contract", () => {
   it("matches the shared corpus case for case", () => {
     for (const item of cases.cases) {
       const layout = agentLayout(item.path);
-      expect({ path: item.path, kind: agentKind(item.path), slug: agentSessionSlug(item.path) }).toEqual({
+      expect({
+        path: item.path,
+        kind: agentKind(item.path),
+        slug: agentSessionSlug(item.path),
+      }).toEqual({
         path: item.path,
         kind: item.kind,
         slug: item.slug,

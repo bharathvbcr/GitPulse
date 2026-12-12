@@ -21,7 +21,13 @@ function radius(over: Partial<ComposedBlastRadius> = {}): ComposedBlastRadius {
     total_impacted: 12,
     overlap_possible: false,
     layers: [
-      { depth: 1, nodes: ["src/b.ts::B.run"], node_count: 4, nodes_omitted: 0, lowest_confidence: 1 },
+      {
+        depth: 1,
+        nodes: ["src/b.ts::B.run"],
+        node_count: 4,
+        nodes_omitted: 0,
+        lowest_confidence: 1,
+      },
       { depth: 2, nodes: [], node_count: 8, nodes_omitted: 0, lowest_confidence: 1 },
     ],
     layers_truncated: false,
@@ -60,8 +66,7 @@ const QUALIFIERS: Array<{ name: string; apply: (r: ComposedBlastRadius) => void 
 /** Words that tell the reader the number is not exact. Case is presentational. */
 const HEDGES = ["at least", "up to", "roughly", "interrupted", "incomplete", "couldn't"];
 
-const hedged = (headline: string) =>
-  HEDGES.some((h) => headline.toLowerCase().includes(h));
+const hedged = (headline: string) => HEDGES.some((h) => headline.toLowerCase().includes(h));
 
 describe("blastGlance honesty invariant", () => {
   it("a clean answer reads as a plain count with no hedge", () => {

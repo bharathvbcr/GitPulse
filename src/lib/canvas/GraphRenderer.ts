@@ -153,7 +153,10 @@ export function themeFromCss(element?: Element | null): GraphTheme {
     return value.length > 0 ? value : fallback;
   };
   const appearance: Appearance = root.classList?.contains("light") ? "light" : "dark";
-  const fontFamily = read("--gp-font-ui", read("--font-sans", "ui-sans-serif, system-ui, -apple-system, sans-serif"));
+  const fontFamily = read(
+    "--gp-font-ui",
+    read("--font-sans", "ui-sans-serif, system-ui, -apple-system, sans-serif"),
+  );
   return {
     // `transparent` is how the stylesheet says "the page shows through here",
     // which is the macOS glass case; every other value is a real colour.
@@ -512,7 +515,6 @@ export class GraphRenderer {
     return { ...this.avatarStyle };
   }
 
-
   /**
    * Computes the Y-coordinate on the canvas for a given row index.
    *
@@ -571,8 +573,7 @@ export class GraphRenderer {
     avatarX: number | null = null,
   ): VisualCommitRow | null {
     return (
-      this.getGraphHitAtPoint(x, y, rows, startIndex, endIndex, scrollOffset, avatarX)?.row ??
-      null
+      this.getGraphHitAtPoint(x, y, rows, startIndex, endIndex, scrollOffset, avatarX)?.row ?? null
     );
   }
 
@@ -598,12 +599,10 @@ export class GraphRenderer {
     scrollOffset: number = 0,
     avatarX: number | null = null,
   ): GraphHit | null {
-    const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } =
-      this.config;
+    const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } = this.config;
     if (!rows || rows.length === 0 || rowHeight <= 0) return null;
     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-    const avatarCenterX =
-      avatarX !== null && Number.isFinite(avatarX) ? avatarX : null;
+    const avatarCenterX = avatarX !== null && Number.isFinite(avatarX) ? avatarX : null;
     const avatar = avatarCenterX === null ? null : this.avatarStyle;
     const lo = Math.max(0, startIndex);
     const limit = Math.min(rows.length, Math.max(endIndex, startIndex));
@@ -612,10 +611,7 @@ export class GraphRenderer {
 
     const row = rows[idx];
     const live = liveLanesByRow(rows)[idx] ?? collectLiveLanes(row);
-    const slop = Math.max(
-      (row.is_merge ? mergeNodeRadius : nodeRadius) + 4,
-      lineWidth / 2 + 4,
-    );
+    const slop = Math.max((row.is_merge ? mergeNodeRadius : nodeRadius) + 4, lineWidth / 2 + 4);
     const nodeX = this.getLaneX(row.lane);
     if (Math.abs(x - nodeX) <= slop) {
       return { kind: "node", row, connectorTarget: null };
@@ -644,9 +640,7 @@ export class GraphRenderer {
             kind: "connector",
             row: rows[inFlight.child],
             connectorTarget:
-              inFlight.target >= 0 && inFlight.target < rows.length
-                ? rows[inFlight.target]
-                : null,
+              inFlight.target >= 0 && inFlight.target < rows.length ? rows[inFlight.target] : null,
           };
         }
       }
@@ -674,7 +668,6 @@ export class GraphRenderer {
     return originX + maxLane * laneWidth + nodeRadius + originX;
   }
 
-
   public render(
     ctx: CanvasRenderingContext2D,
     rows: VisualCommitRow[],
@@ -683,7 +676,7 @@ export class GraphRenderer {
     scrollOffset: number = 0,
     selectedCommitId?: string,
     optionsOrHeadId?: RenderOptions | string | null,
-    hoveredCommitId?: string | null
+    hoveredCommitId?: string | null,
   ) {
     const { rowHeight, nodeRadius, mergeNodeRadius, lineWidth } = this.config;
     let options: RenderOptions = {};
@@ -704,229 +697,242 @@ export class GraphRenderer {
     ctx.save();
     try {
       ctx.lineWidth = lineWidth;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.imageSmoothingEnabled = true;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.imageSmoothingEnabled = true;
 
-    // Row arithmetic resolves through the shared yForRow closure; every
-    // painter and the hit test see identical coordinates by construction.
-    const calcY = this.yForRow(scrollOffset);
+      // Row arithmetic resolves through the shared yForRow closure; every
+      // painter and the hit test see identical coordinates by construction.
+      const calcY = this.yForRow(scrollOffset);
 
-    const viewportHeight = options.viewportHeight ?? this.canvasHeight(ctx);
-    // The connector loop runs five rows past endIndex so partially-scrolled
-    // bottom rows render; the exact-extension query below MUST use that same
-    // bound, or an edge landing inside the fudge band loses its upper segment
-    // whenever its child sits beyond the fixed lookback.
-    //
-    // When this pass owns long connectors (any direct render), the window
-    // also extends EXACTLY to the deepest child that targets a rendered row,
-    // so an edge of any span draws whole from its own child row — there is
-    // no scan cap left to silently drop history behind.
-    //
-    // Strip painters pass skipLongConnectors and hand us their PRIMED range:
-    // primedRowRange owns the seam arithmetic, so this pass trusts the given
-    // bounds verbatim. Extending further here would stack a second lookback
-    // on top of the painter's and turn a priming regression into silent
-    // over-draw instead of a caught failure.
-    const renderEnd = Math.min(rows.length, endIndex + 5);
-    let renderStart = startIndex;
-    if (!options.skipLongConnectors) {
-      // Deepest child whose edge LANDS in the window…
-      let deepest = deepestChildTargetingRange(
-        buildIncomingEdgeIndex(rows),
-        startIndex,
-        renderEnd,
-      );
-      // …and children of long edges whose spans CROSS the window without
-      // landing in it: their strokes are this pass's responsibility too,
-      // and only reaching back to the child row draws them whole.
-      for (const e of collectLongEdges(rows, LOOKBACK_ROWS)) {
-        if (e.child < startIndex && e.target >= renderEnd && e.child < deepest) {
-          deepest = e.child;
-        }
-      }
-      renderStart = Math.min(Math.max(0, startIndex - LOOKBACK_ROWS), deepest);
-    }
-
-    // 1. Pass-through lanes, drawn as one straight vertical per unbroken run.
-    //
-    // Stroking a separate segment per row leaves a visible seam at every row
-    // boundary once the line has any transparency or antialiasing, and costs
-    // a path per row per lane. Lanes are stable columns, so a run only ever
-    // extends downward at one x; it breaks when the lane's colour changes (a
-    // recycled column's next occupant) or its rows stop being contiguous.
-    if (!options.emphasisOnly) {
-      for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
-        const yCenter = calcY(i);
-        const yTop = yCenter - rowHeight / 2;
-        const yBottom = yCenter + rowHeight / 2;
-        scratchSeenLanes.length = 0;
-
-        for (let l = 0; l < row.active_lanes.length; l++) {
-          const lane = row.active_lanes[l];
-          if (lane === row.lane) continue;
-          if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
-          const colorIndex = row.active_lane_colors[l] ?? lane;
-          const open = scratchOpenRuns.get(lane);
-          if (
-            open &&
-            open.colorIndex === colorIndex &&
-            Math.abs(open.yBottom - yTop) < 0.5
-          ) {
-            open.yBottom = yBottom;
-          } else {
-            if (open) scratchRuns.push(open);
-            scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+      const viewportHeight = options.viewportHeight ?? this.canvasHeight(ctx);
+      // The connector loop runs five rows past endIndex so partially-scrolled
+      // bottom rows render; the exact-extension query below MUST use that same
+      // bound, or an edge landing inside the fudge band loses its upper segment
+      // whenever its child sits beyond the fixed lookback.
+      //
+      // When this pass owns long connectors (any direct render), the window
+      // also extends EXACTLY to the deepest child that targets a rendered row,
+      // so an edge of any span draws whole from its own child row — there is
+      // no scan cap left to silently drop history behind.
+      //
+      // Strip painters pass skipLongConnectors and hand us their PRIMED range:
+      // primedRowRange owns the seam arithmetic, so this pass trusts the given
+      // bounds verbatim. Extending further here would stack a second lookback
+      // on top of the painter's and turn a priming regression into silent
+      // over-draw instead of a caught failure.
+      const renderEnd = Math.min(rows.length, endIndex + 5);
+      let renderStart = startIndex;
+      if (!options.skipLongConnectors) {
+        // Deepest child whose edge LANDS in the window…
+        let deepest = deepestChildTargetingRange(
+          buildIncomingEdgeIndex(rows),
+          startIndex,
+          renderEnd,
+        );
+        // …and children of long edges whose spans CROSS the window without
+        // landing in it: their strokes are this pass's responsibility too,
+        // and only reaching back to the child row draws them whole.
+        for (const e of collectLongEdges(rows, LOOKBACK_ROWS)) {
+          if (e.child < startIndex && e.target >= renderEnd && e.child < deepest) {
+            deepest = e.child;
           }
         }
+        renderStart = Math.min(Math.max(0, startIndex - LOOKBACK_ROWS), deepest);
+      }
+
+      // 1. Pass-through lanes, drawn as one straight vertical per unbroken run.
+      //
+      // Stroking a separate segment per row leaves a visible seam at every row
+      // boundary once the line has any transparency or antialiasing, and costs
+      // a path per row per lane. Lanes are stable columns, so a run only ever
+      // extends downward at one x; it breaks when the lane's colour changes (a
+      // recycled column's next occupant) or its rows stop being contiguous.
+      if (!options.emphasisOnly) {
+        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+          const row = rows[i];
+          const yCenter = calcY(i);
+          const yTop = yCenter - rowHeight / 2;
+          const yBottom = yCenter + rowHeight / 2;
+          scratchSeenLanes.length = 0;
+
+          for (let l = 0; l < row.active_lanes.length; l++) {
+            const lane = row.active_lanes[l];
+            if (lane === row.lane) continue;
+            if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
+            const colorIndex = row.active_lane_colors[l] ?? lane;
+            const open = scratchOpenRuns.get(lane);
+            if (open && open.colorIndex === colorIndex && Math.abs(open.yBottom - yTop) < 0.5) {
+              open.yBottom = yBottom;
+            } else {
+              if (open) scratchRuns.push(open);
+              scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+            }
+          }
+          for (const [lane, run] of scratchOpenRuns) {
+            if (!scratchSeenLanes.includes(lane)) {
+              scratchRuns.push(run);
+              scratchOpenRuns.delete(lane);
+            }
+          }
+        }
+        // Flush surviving runs and drain the map in the same pass: leaving
+        // entries here made releaseLaneScratch pool each of them twice, which
+        // aliased two lanes onto one recycled object on the next paint.
         for (const [lane, run] of scratchOpenRuns) {
-          if (!scratchSeenLanes.includes(lane)) {
-            scratchRuns.push(run);
-            scratchOpenRuns.delete(lane);
-          }
+          scratchRuns.push(run);
+          scratchOpenRuns.delete(lane);
         }
-      }
-      // Flush surviving runs and drain the map in the same pass: leaving
-      // entries here made releaseLaneScratch pool each of them twice, which
-      // aliased two lanes onto one recycled object on the next paint.
-      for (const [lane, run] of scratchOpenRuns) {
-        scratchRuns.push(run);
-        scratchOpenRuns.delete(lane);
-      }
 
-      const appearance = theme.appearance ?? "dark";
-      for (const run of scratchRuns) {
-        ctx.strokeStyle = getBranchColor(run.colorIndex, appearance);
-        ctx.beginPath();
-        ctx.moveTo(run.x, run.yTop);
-        ctx.lineTo(run.x, run.yBottom);
-        ctx.stroke();
-      }
-    }
-
-    // 2. Connectors: a vertical run with one rounded corner, not an S over the
-    //    whole span. The corner sits at the end that owns the lane change — a
-    //    merged-in branch peels away just under its merge commit, and a lane
-    //    that closes stays straight until it arrives at its parent — which is
-    //    what makes a dense graph readable rather than a bundle of diagonals.
-    if (!options.emphasisOnly)
-      for (let i = renderStart; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
-        const yFrom = calcY(i);
-
-        for (const conn of row.connections) {
-          if (conn.is_dangling) {
-            // Dangling parents draw as fade stubs in the live overlay
-            // (drawDanglingStubs), never here: baked into strip tiles the
-            // translucent geometry would clip at every strip edge and show
-            // alpha seams. See paintGraphFrame for the frame composition.
-            continue;
-          }
-          if (options.skipLongConnectors && isLongConnection(conn, LOOKBACK_ROWS)) {
-            // Owned by drawLongConnectors: baking a span longer than the
-            // primed lookback into a tile guarantees a mid-edge seam clip.
-            continue;
-          }
-
-          const targetRowIdx = connectionTargetIndex(i, conn.to_row_offset, rows.length);
-          if (targetRowIdx === null) continue;
-
-          const yTo = calcY(targetRowIdx);
-          const fromLane = Number.isFinite(conn.from_lane) ? conn.from_lane : row.lane;
-          if (!Number.isFinite(fromLane) || !Number.isFinite(conn.to_lane)) continue;
-
-          if (Math.max(yFrom, yTo) < -rowHeight || Math.min(yFrom, yTo) > viewportHeight + rowHeight) {
-            continue;
-          }
-
-          ctx.strokeStyle = getBranchColor(conn.color_index, theme.appearance ?? "dark");
+        const appearance = theme.appearance ?? "dark";
+        for (const run of scratchRuns) {
+          ctx.strokeStyle = getBranchColor(run.colorIndex, appearance);
           ctx.beginPath();
-          this.strokeConnector(
-            ctx,
-            this.getLaneX(fromLane),
-            yFrom,
-            this.getLaneX(conn.to_lane),
-            yTo,
-            conn.is_merge,
-          );
+          ctx.moveTo(run.x, run.yTop);
+          ctx.lineTo(run.x, run.yBottom);
           ctx.stroke();
         }
       }
 
-    // 3. Nodes.
-    for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-      const row = rows[i];
-      const y = calcY(i);
-      if (y < -rowHeight || y > viewportHeight + rowHeight) continue;
-      const isSelected = selectedCommitId === row.id;
-      const isHead = options.headCommitId === row.id;
-      const isHovered = options.hoveredCommitId === row.id;
-      if (options.emphasisOnly && !isSelected && !isHead && !isHovered) continue;
-      const x = this.getLaneX(row.lane);
-      const color = getBranchColor(row.color_index, theme.appearance ?? "dark");
-      const r = row.is_merge ? mergeNodeRadius : nodeRadius;
-      const hoverStrength = clamp01(options.hoverStrength ?? 1);
-      const selectionStrength = clamp01(options.selectionStrength ?? 1);
-
-      // Cutout so lanes passing behind the node do not touch it. Skipped in
-      // emphasis-only mode: punching a hole here would erase the static layer.
-      if (!options.emphasisOnly) this.paintNodeCutout(ctx, x, y, r, theme);
-
-      if (isHovered && !isSelected && hoverStrength > 0) {
-        const previousAlpha = ctx.globalAlpha ?? 1;
-        ctx.globalAlpha = previousAlpha * hoverStrength;
-        ctx.strokeStyle = theme.muted;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.arc(x, y, emphasisRingRadius(r, hoverStrength), 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.globalAlpha = previousAlpha;
-      }
-
-      if (isSelected && selectionStrength > 0) {
-        ctx.strokeStyle = theme.selection;
-        ctx.lineWidth = 1 + selectionStrength;
-        ctx.beginPath();
-        ctx.arc(x, y, emphasisRingRadius(r, selectionStrength), 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // HEAD is marked in the lanes as well as in the ref chips: the chip says
-      // which branch, the ring says which row your working tree is on.
-      if (isHead) {
-        ctx.strokeStyle = theme.head;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(x, y, r + (isSelected ? 6 : 5.5), 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      if (options.emphasisOnly) continue;
-
-      this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
-    }
-    // 4. Author avatars. A dedicated column right of the lanes: the caller
-    //    owns its X (it sizes the gutter), rows align by node Y, so authorship
-    //    stays attributable without ever colliding with dense lane traffic.
-    //    Static-layer only — emphasis passes must not stamp avatars over
-    //    blitted strips.
-    if (!options.emphasisOnly && options.showAvatars && options.avatarX !== null && options.avatarX !== undefined) {
-      const avatarX = options.avatarX;
-      if (Number.isFinite(avatarX)) {
-        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+      // 2. Connectors: a vertical run with one rounded corner, not an S over the
+      //    whole span. The corner sits at the end that owns the lane change — a
+      //    merged-in branch peels away just under its merge commit, and a lane
+      //    that closes stays straight until it arrives at its parent — which is
+      //    what makes a dense graph readable rather than a bundle of diagonals.
+      if (!options.emphasisOnly)
+        for (let i = renderStart; i < renderEnd && i < rows.length; i++) {
           const row = rows[i];
-          const y = calcY(i);
-          if (y < -rowHeight || y > viewportHeight + rowHeight) continue;
-          this.drawAuthorAvatar(ctx, avatarX, y, this.avatarStyle.radius, this.avatarStyle.fontPx, theme, row, options.avatarImageFor?.(row) ?? null);
+          const yFrom = calcY(i);
+
+          for (const conn of row.connections) {
+            if (conn.is_dangling) {
+              // Dangling parents draw as fade stubs in the live overlay
+              // (drawDanglingStubs), never here: baked into strip tiles the
+              // translucent geometry would clip at every strip edge and show
+              // alpha seams. See paintGraphFrame for the frame composition.
+              continue;
+            }
+            if (options.skipLongConnectors && isLongConnection(conn, LOOKBACK_ROWS)) {
+              // Owned by drawLongConnectors: baking a span longer than the
+              // primed lookback into a tile guarantees a mid-edge seam clip.
+              continue;
+            }
+
+            const targetRowIdx = connectionTargetIndex(i, conn.to_row_offset, rows.length);
+            if (targetRowIdx === null) continue;
+
+            const yTo = calcY(targetRowIdx);
+            const fromLane = Number.isFinite(conn.from_lane) ? conn.from_lane : row.lane;
+            if (!Number.isFinite(fromLane) || !Number.isFinite(conn.to_lane)) continue;
+
+            if (
+              Math.max(yFrom, yTo) < -rowHeight ||
+              Math.min(yFrom, yTo) > viewportHeight + rowHeight
+            ) {
+              continue;
+            }
+
+            ctx.strokeStyle = getBranchColor(conn.color_index, theme.appearance ?? "dark");
+            ctx.beginPath();
+            this.strokeConnector(
+              ctx,
+              this.getLaneX(fromLane),
+              yFrom,
+              this.getLaneX(conn.to_lane),
+              yTo,
+              conn.is_merge,
+            );
+            ctx.stroke();
+          }
+        }
+
+      // 3. Nodes.
+      for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+        const row = rows[i];
+        const y = calcY(i);
+        if (y < -rowHeight || y > viewportHeight + rowHeight) continue;
+        const isSelected = selectedCommitId === row.id;
+        const isHead = options.headCommitId === row.id;
+        const isHovered = options.hoveredCommitId === row.id;
+        if (options.emphasisOnly && !isSelected && !isHead && !isHovered) continue;
+        const x = this.getLaneX(row.lane);
+        const color = getBranchColor(row.color_index, theme.appearance ?? "dark");
+        const r = row.is_merge ? mergeNodeRadius : nodeRadius;
+        const hoverStrength = clamp01(options.hoverStrength ?? 1);
+        const selectionStrength = clamp01(options.selectionStrength ?? 1);
+
+        // Cutout so lanes passing behind the node do not touch it. Skipped in
+        // emphasis-only mode: punching a hole here would erase the static layer.
+        if (!options.emphasisOnly) this.paintNodeCutout(ctx, x, y, r, theme);
+
+        if (isHovered && !isSelected && hoverStrength > 0) {
+          const previousAlpha = ctx.globalAlpha ?? 1;
+          ctx.globalAlpha = previousAlpha * hoverStrength;
+          ctx.strokeStyle = theme.muted;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(x, y, emphasisRingRadius(r, hoverStrength), 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.globalAlpha = previousAlpha;
+        }
+
+        if (isSelected && selectionStrength > 0) {
+          ctx.strokeStyle = theme.selection;
+          ctx.lineWidth = 1 + selectionStrength;
+          ctx.beginPath();
+          ctx.arc(x, y, emphasisRingRadius(r, selectionStrength), 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // HEAD is marked in the lanes as well as in the ref chips: the chip says
+        // which branch, the ring says which row your working tree is on.
+        if (isHead) {
+          ctx.strokeStyle = theme.head;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(x, y, r + (isSelected ? 6 : 5.5), 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        if (options.emphasisOnly) continue;
+
+        this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
+      }
+      // 4. Author avatars. A dedicated column right of the lanes: the caller
+      //    owns its X (it sizes the gutter), rows align by node Y, so authorship
+      //    stays attributable without ever colliding with dense lane traffic.
+      //    Static-layer only — emphasis passes must not stamp avatars over
+      //    blitted strips.
+      if (
+        !options.emphasisOnly &&
+        options.showAvatars &&
+        options.avatarX !== null &&
+        options.avatarX !== undefined
+      ) {
+        const avatarX = options.avatarX;
+        if (Number.isFinite(avatarX)) {
+          for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+            const row = rows[i];
+            const y = calcY(i);
+            if (y < -rowHeight || y > viewportHeight + rowHeight) continue;
+            this.drawAuthorAvatar(
+              ctx,
+              avatarX,
+              y,
+              this.avatarStyle.radius,
+              this.avatarStyle.fontPx,
+              theme,
+              row,
+              options.avatarImageFor?.(row) ?? null,
+            );
+          }
         }
       }
+    } finally {
+      ctx.restore();
+      releaseLaneScratch();
     }
-  } finally {
-    ctx.restore();
-    releaseLaneScratch();
   }
-}
 
   /**
    * Draws the fading stubs for commits whose parent lies outside the loaded
@@ -972,9 +978,7 @@ export class GraphRenderer {
           // a departing close still draws — it marks the missing parent.
           const covered = row.connections.some(
             (other) =>
-              !other.is_dangling &&
-              other.from_lane === fromLane &&
-              other.to_lane === fromLane,
+              !other.is_dangling && other.from_lane === fromLane && other.to_lane === fromLane,
           );
           if (covered) continue;
           this.strokeDanglingStub(
@@ -1209,10 +1213,7 @@ export class GraphRenderer {
       if (e.child >= hi || e.target < lo) continue;
       const yFrom = calcY(e.child);
       const yTo = calcY(e.target);
-      if (
-        Math.max(yFrom, yTo) < -rowHeight ||
-        Math.min(yFrom, yTo) > viewHeight + rowHeight
-      ) {
+      if (Math.max(yFrom, yTo) < -rowHeight || Math.min(yFrom, yTo) > viewHeight + rowHeight) {
         continue;
       }
       edges.push({
@@ -1276,7 +1277,14 @@ export class GraphRenderer {
         if (y < -rowHeight || y > viewHeight + rowHeight) continue;
         const r = row.is_merge ? mergeNodeRadius : nodeRadius;
         this.paintNodeCutout(ctx, x, y, r, theme);
-        this.paintNodeBodyAndMarks(ctx, row, x, y, getBranchColor(row.color_index, appearance), theme);
+        this.paintNodeBodyAndMarks(
+          ctx,
+          row,
+          x,
+          y,
+          getBranchColor(row.color_index, appearance),
+          theme,
+        );
       }
     } finally {
       ctx.restore();
@@ -1332,7 +1340,7 @@ export class GraphRenderer {
     xFrom: number,
     yFrom: number,
     xTo: number,
-    yTo: number
+    yTo: number,
   ) {
     const radius = this.cornerRadius(yTo - yFrom, xTo - xFrom);
     if (radius < 0.75) {
@@ -1369,7 +1377,7 @@ export class GraphRenderer {
     xFrom: number,
     yFrom: number,
     xTo: number,
-    yTo: number
+    yTo: number,
   ) {
     const radius = this.cornerRadius(yTo - yFrom, xTo - xFrom);
     if (radius < 0.75) {

@@ -14,7 +14,12 @@
  * random order. The shell must end up with exactly the intended bytes.
  */
 import { describe, expect, it } from "vitest";
-import { ARM_TTL_MS, KEYLESS_INSERT_QUIET_MS, createEraseGuard, type TerminalInputEvent } from "./eraseGuard";
+import {
+  ARM_TTL_MS,
+  KEYLESS_INSERT_QUIET_MS,
+  createEraseGuard,
+  type TerminalInputEvent,
+} from "./eraseGuard";
 
 function rng(seed: number): () => number {
   let state = seed >>> 0;
@@ -31,7 +36,10 @@ type Step =
   | { expireTail: true }
   | { reset: true };
 
-interface Intent { expected: string; steps: Step[] }
+interface Intent {
+  expected: string;
+  steps: Step[];
+}
 
 const LOWER = "abcdefghijklmnopqrstuvwxyz0123456789,./;";
 const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -45,17 +53,27 @@ function keyCodeOf(ch: string): number {
 
 function generate(seed: number, count: number): { intents: Intent[]; expected: string } {
   const random = rng(seed);
-  const pick = <T,>(items: readonly T[]) => items[Math.floor(random() * items.length)];
+  const pick = <T>(items: readonly T[]) => items[Math.floor(random() * items.length)];
   let clock = 1000;
   const at = (gap = 5 + Math.floor(random() * 20)) => (clock += gap);
-  const ev = (partial: Partial<TerminalInputEvent> & { type: string }): TerminalInputEvent => ({ timeStamp: at(), ...partial });
+  const ev = (partial: Partial<TerminalInputEvent> & { type: string }): TerminalInputEvent => ({
+    timeStamp: at(),
+    ...partial,
+  });
   /** WebKit noise inside one keystroke, before its keyup. */
   const noise = (ch: string): Step[] => {
     const extra: Step[] = [];
     if (random() < 0.5) extra.push({ event: ev({ type: "keypress", key: ch, data: ch }) });
-    if (random() < 0.5) extra.push({ event: ev({ type: "input", inputType: "insertText", data: ch }) });
-    if (random() < 0.4) extra.push({ event: ev({ type: "input", inputType: "insertText", data: `tail ${ch} tail` }) });
-    if (random() < 0.3) extra.push({ event: ev({ type: "input", inputType: "insertReplacementText", data: "wired" }) });
+    if (random() < 0.5)
+      extra.push({ event: ev({ type: "input", inputType: "insertText", data: ch }) });
+    if (random() < 0.4)
+      extra.push({
+        event: ev({ type: "input", inputType: "insertText", data: `tail ${ch} tail` }),
+      });
+    if (random() < 0.3)
+      extra.push({
+        event: ev({ type: "input", inputType: "insertReplacementText", data: "wired" }),
+      });
     return extra;
   };
   const release = (key: string, keyCode: number): Step[] => [
@@ -63,74 +81,121 @@ function generate(seed: number, count: number): { intents: Intent[]; expected: s
     { expireTail: true },
   ];
 
-  const kinds = ["lower", "upper", "space", "k229", "backspace", "altgr", "ime", "dictation", "blurMidKey"] as const;
+  const kinds = [
+    "lower",
+    "upper",
+    "space",
+    "k229",
+    "backspace",
+    "altgr",
+    "ime",
+    "dictation",
+    "blurMidKey",
+  ] as const;
   const intents: Intent[] = [];
   for (let i = 0; i < count; i++) {
     const kind = pick(kinds);
     if (kind === "lower") {
       const ch = pick([...LOWER]);
       const code = keyCodeOf(ch);
-      intents.push({ expected: ch, steps: [
-        { event: ev({ type: "keydown", key: ch, keyCode: code }), xtermKeydown: { writes: ch, cancels: true } },
-        ...noise(ch), ...release(ch, code),
-      ] });
+      intents.push({
+        expected: ch,
+        steps: [
+          {
+            event: ev({ type: "keydown", key: ch, keyCode: code }),
+            xtermKeydown: { writes: ch, cancels: true },
+          },
+          ...noise(ch),
+          ...release(ch, code),
+        ],
+      });
     } else if (kind === "upper" || kind === "space") {
       const ch = kind === "space" ? " " : pick([...UPPER]);
       const code = keyCodeOf(ch);
-      intents.push({ expected: ch, steps: [
-        { event: ev({ type: "keydown", key: ch, keyCode: code, shiftKey: kind === "upper" }), xtermKeydown: { writes: "", cancels: false } },
-        // xterm's own delivery for these is the keypress.
-        { event: ev({ type: "keypress", key: ch, data: ch }) },
-        ...noise(ch), ...release(ch, code),
-      ] });
+      intents.push({
+        expected: ch,
+        steps: [
+          {
+            event: ev({ type: "keydown", key: ch, keyCode: code, shiftKey: kind === "upper" }),
+            xtermKeydown: { writes: "", cancels: false },
+          },
+          // xterm's own delivery for these is the keypress.
+          { event: ev({ type: "keypress", key: ch, data: ch }) },
+          ...noise(ch),
+          ...release(ch, code),
+        ],
+      });
     } else if (kind === "k229") {
       const ch = pick([...LOWER.slice(0, 26)]);
-      intents.push({ expected: ch, steps: [
-        { event: ev({ type: "keydown", key: ch, keyCode: 229 }) },
-        { event: ev({ type: "input", inputType: "insertText", data: `${ch}${ch}${ch}` }) },
-        { event: ev({ type: "keypress", key: ch, data: ch }) },
-        ...noise(ch), ...release(ch, 229),
-      ] });
+      intents.push({
+        expected: ch,
+        steps: [
+          { event: ev({ type: "keydown", key: ch, keyCode: 229 }) },
+          { event: ev({ type: "input", inputType: "insertText", data: `${ch}${ch}${ch}` }) },
+          { event: ev({ type: "keypress", key: ch, data: ch }) },
+          ...noise(ch),
+          ...release(ch, 229),
+        ],
+      });
     } else if (kind === "backspace") {
-      intents.push({ expected: "\x7f", steps: [
-        { event: ev({ type: "keydown", key: "Backspace", keyCode: 8 }) },
-        { event: ev({ type: "keypress", key: "Backspace", data: "\b" }) },
-        { event: ev({ type: "input", inputType: "insertText", data: "the deleted line" }) },
-        ...release("Backspace", 8),
-      ] });
+      intents.push({
+        expected: "\x7f",
+        steps: [
+          { event: ev({ type: "keydown", key: "Backspace", keyCode: 8 }) },
+          { event: ev({ type: "keypress", key: "Backspace", data: "\b" }) },
+          { event: ev({ type: "input", inputType: "insertText", data: "the deleted line" }) },
+          ...release("Backspace", 8),
+        ],
+      });
     } else if (kind === "altgr") {
       const ch = pick(["@", "{", "[", "\\", "€"]);
-      intents.push({ expected: ch, steps: [
-        { event: ev({ type: "keydown", key: ch, keyCode: 81, ctrlKey: true, altKey: true }), xtermKeydown: { writes: "", cancels: false } },
-        { event: ev({ type: "keypress", key: ch, data: ch, ctrlKey: true, altKey: true }) },
-        { event: ev({ type: "input", inputType: "insertText", data: ch }) },
-        ...release(ch, 81),
-      ] });
+      intents.push({
+        expected: ch,
+        steps: [
+          {
+            event: ev({ type: "keydown", key: ch, keyCode: 81, ctrlKey: true, altKey: true }),
+            xtermKeydown: { writes: "", cancels: false },
+          },
+          { event: ev({ type: "keypress", key: ch, data: ch, ctrlKey: true, altKey: true }) },
+          { event: ev({ type: "input", inputType: "insertText", data: ch }) },
+          ...release(ch, 81),
+        ],
+      });
     } else if (kind === "ime") {
       const text = pick(["日本語", "中文", "한국어", "é"]);
-      intents.push({ expected: text, steps: [
-        { event: ev({ type: "compositionstart" }) },
-        { event: ev({ type: "keydown", key: "Process", keyCode: 229, isComposing: true }) },
-        { event: ev({ type: "compositionupdate", data: text }) },
-        { event: ev({ type: "compositionend", data: text }) },
-        // The commit key belongs to the IME: it must write nothing.
-        { event: ev({ type: "keydown", key: "Enter", keyCode: 229 }) },
-        ...release("Enter", 13),
-      ] });
+      intents.push({
+        expected: text,
+        steps: [
+          { event: ev({ type: "compositionstart" }) },
+          { event: ev({ type: "keydown", key: "Process", keyCode: 229, isComposing: true }) },
+          { event: ev({ type: "compositionupdate", data: text }) },
+          { event: ev({ type: "compositionend", data: text }) },
+          // The commit key belongs to the IME: it must write nothing.
+          { event: ev({ type: "keydown", key: "Enter", keyCode: 229 }) },
+          ...release("Enter", 13),
+        ],
+      });
     } else if (kind === "dictation") {
       const phrase = pick(["hello world", "git status", "make it so"]);
       at(KEYLESS_INSERT_QUIET_MS + 50);
-      intents.push({ expected: phrase, steps: [
-        { event: ev({ type: "beforeinput", inputType: "insertText", data: phrase }) },
-      ] });
+      intents.push({
+        expected: phrase,
+        steps: [{ event: ev({ type: "beforeinput", inputType: "insertText", data: phrase }) }],
+      });
     } else {
       // A key whose keyup never comes, then focus leaves and returns.
       const ch = pick([...LOWER.slice(0, 26)]);
-      intents.push({ expected: ch, steps: [
-        { event: ev({ type: "keydown", key: ch, keyCode: keyCodeOf(ch) }), xtermKeydown: { writes: ch, cancels: true } },
-        ...noise(ch),
-        { reset: true },
-      ] });
+      intents.push({
+        expected: ch,
+        steps: [
+          {
+            event: ev({ type: "keydown", key: ch, keyCode: keyCodeOf(ch) }),
+            xtermKeydown: { writes: ch, cancels: true },
+          },
+          ...noise(ch),
+          { reset: true },
+        ],
+      });
     }
   }
   return { intents, expected: intents.map((intent) => intent.expected).join("") };
@@ -143,15 +208,24 @@ function replay(intents: Intent[]): string {
   let lastGeneration = 0;
   for (const intent of intents) {
     for (const step of intent.steps) {
-      if ("expireTail" in step) { guard.expire(lastGeneration); continue; }
-      if ("reset" in step) { guard.reset(); continue; }
+      if ("expireTail" in step) {
+        guard.expire(lastGeneration);
+        continue;
+      }
+      if ("reset" in step) {
+        guard.reset();
+        continue;
+      }
       const { event } = step;
       const decision = guard.decide(event);
       lastGeneration = decision.generation;
       expect(decision.detail).not.toContain("deleted line");
       expect(decision.detail).not.toContain("tail");
       if (decision.armTtlMs !== null) expect(decision.armTtlMs).toBe(ARM_TTL_MS);
-      if (decision.send) { pty += decision.send; continue; }
+      if (decision.send) {
+        pty += decision.send;
+        continue;
+      }
       if (decision.suppress) continue;
       if (event.type === "keydown") {
         if (step.xtermKeydown) {
@@ -161,7 +235,10 @@ function replay(intents: Intent[]): string {
         continue;
       }
       if (event.type === "keypress") pty += event.data ?? event.key ?? "";
-      else if ((event.type === "input" || event.type === "beforeinput") && event.inputType === "insertText") {
+      else if (
+        (event.type === "input" || event.type === "beforeinput") &&
+        event.inputType === "insertText"
+      ) {
         // A passed beforeinput is followed by the insert xterm writes; count it once.
         if (event.type === "beforeinput") pty += event.data ?? "";
         else pty += event.data ?? "";
@@ -188,7 +265,9 @@ describe("the input guard under a pessimistic engine", () => {
           }
           return null;
         })();
-        expect.fail(`diverged at byte ${index} (intent ${JSON.stringify(intentAt)}): got ${JSON.stringify(pty.slice(index, index + 20))}, wanted ${JSON.stringify(expected.slice(index, index + 20))}`);
+        expect.fail(
+          `diverged at byte ${index} (intent ${JSON.stringify(intentAt)}): got ${JSON.stringify(pty.slice(index, index + 20))}, wanted ${JSON.stringify(expected.slice(index, index + 20))}`,
+        );
       }
       expect(pty).toBe(expected);
     });

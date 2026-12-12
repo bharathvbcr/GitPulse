@@ -48,9 +48,7 @@ describe("mapWithConcurrency", () => {
       seen.push(i);
       return i;
     });
-    expect([...seen].sort((a, b) => a - b)).toEqual(
-      Array.from({ length: 20 }, (_, i) => i),
-    );
+    expect([...seen].sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i));
     expect(new Set(seen).size).toBe(20);
   });
 

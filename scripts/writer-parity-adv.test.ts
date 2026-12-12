@@ -40,27 +40,54 @@ const TABLE: Array<[string, string[], string, string[]]> = [
   ["cmd_rename_branch", ["rename_branch_argv"], "rename_branch", ["rename_branch_argv"]],
   ["cmd_create_tag", ["create_tag_argv"], "create_tag", ["create_tag_argv"]],
   ["cmd_delete_tag", ["delete_tag_argv"], "delete_tag", ["delete_tag_argv"]],
-  ["cmd_commit_graph_write", ["commit_graph_write_argv"], "commit_graph_write_checked", ["commit_graph_write_argv"]],
-  ["cmd_publish_release",["create_tag_argv", "push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
-  ["cmd_stage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
-  ["cmd_unstage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
+  [
+    "cmd_commit_graph_write",
+    ["commit_graph_write_argv"],
+    "commit_graph_write_checked",
+    ["commit_graph_write_argv"],
+  ],
+  [
+    "cmd_publish_release",
+    ["create_tag_argv", "push_tag_argv"],
+    "push_tag_with_policy",
+    ["push_tag_argv"],
+  ],
+  [
+    "cmd_stage_selective_patch",
+    ["apply_patch_to_index_argv"],
+    "apply_patch_to_index",
+    ["apply_patch_to_index_argv"],
+  ],
+  [
+    "cmd_unstage_selective_patch",
+    ["apply_patch_to_index_argv"],
+    "apply_patch_to_index",
+    ["apply_patch_to_index_argv"],
+  ],
 ];
 
 describe("derived writer commands really share their builder", () => {
-  it.each(TABLE)("%s calls its builder on both sides", (command, cmdBuilders, writerFn, writerBuilders) => {
-    const body = fnBody(COMMANDS, command);
-    for (const builder of cmdBuilders) {
-      expect(body, `${command} must call GitWriter::${builder}`).toContain(`GitWriter::${builder}(`);
-    }
-    expect(body, `${command} must not hand-copy a "git" literal`).not.toMatch(/"git"/);
-    const writer = fnBody(WRITER, writerFn);
-    for (const builder of writerBuilders) {
-      expect(writer, `${writerFn} must run Self::${builder}`).toContain(`Self::${builder}(`);
-    }
-  });
+  it.each(TABLE)(
+    "%s calls its builder on both sides",
+    (command, cmdBuilders, writerFn, writerBuilders) => {
+      const body = fnBody(COMMANDS, command);
+      for (const builder of cmdBuilders) {
+        expect(body, `${command} must call GitWriter::${builder}`).toContain(
+          `GitWriter::${builder}(`,
+        );
+      }
+      expect(body, `${command} must not hand-copy a "git" literal`).not.toMatch(/"git"/);
+      const writer = fnBody(WRITER, writerFn);
+      for (const builder of writerBuilders) {
+        expect(writer, `${writerFn} must run Self::${builder}`).toContain(`Self::${builder}(`);
+      }
+    },
+  );
 
   it("no guarded command anywhere still hand-copies a git literal into guard()", () => {
-    const offenders = [...COMMANDS.matchAll(/guard\(\s*&repo_path,\s*&\[\s*"git"[^\]]*\]/g)].map((m) => m[0]);
+    const offenders = [...COMMANDS.matchAll(/guard\(\s*&repo_path,\s*&\[\s*"git"[^\]]*\]/g)].map(
+      (m) => m[0],
+    );
     expect(offenders).toEqual([]);
   });
 

@@ -11,7 +11,13 @@
    */
   import { AlertTriangle } from "@lucide/svelte";
   import { formatAge } from "../storage/format";
-  import { describeDelta, deltaTone, formatDelta, type DeltaGoal, type DeltaUnit } from "../fleet/format";
+  import {
+    describeDelta,
+    deltaTone,
+    formatDelta,
+    type DeltaGoal,
+    type DeltaUnit,
+  } from "../fleet/format";
   import type { Cell } from "../fleet/types";
 
   let {
@@ -74,7 +80,9 @@
   );
 
   const now = Date.now();
-  const alignClass = $derived(align === "right" ? "text-right justify-end" : "text-left justify-start");
+  const alignClass = $derived(
+    align === "right" ? "text-right justify-end" : "text-left justify-start",
+  );
 </script>
 
 {#if cell.kind === "read"}

@@ -5,7 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import { MANAGED_PROVIDERS, PROVIDER_CHOICES, supportsManaged } from "../src/lib/workbench/taskHandoff";
+import {
+  MANAGED_PROVIDERS,
+  PROVIDER_CHOICES,
+  supportsManaged,
+} from "../src/lib/workbench/taskHandoff";
 import type { AgentProvider } from "../src/lib/workbench/vocabulary";
 
 /**
@@ -34,11 +38,15 @@ const MANVI_ROOT = process.env.GITPULSE_MANVI_ROOT || path.join(ROOT, "..", "Man
 
 /** Providers the Rust workbench admits, read from the function that decides. */
 function rustManagedProviders(): string[] {
-  const source = readFileSync(path.join(ROOT, "src-tauri/src/workbench/terminal_command.rs"), "utf8");
+  const source = readFileSync(
+    path.join(ROOT, "src-tauri/src/workbench/terminal_command.rs"),
+    "utf8",
+  );
   const fn = source.slice(source.indexOf("fn is_managed_provider"));
   const body = fn.slice(0, fn.indexOf("\n}"));
   const match = body.match(/matches!\(\s*provider\s*,([^)]*)\)/);
-  if (!match) throw new Error("is_managed_provider no longer uses a matches! pattern this test can read");
+  if (!match)
+    throw new Error("is_managed_provider no longer uses a matches! pattern this test can read");
   return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
 }
 
@@ -48,7 +56,8 @@ function harnessManagedProviders(): string[] | null {
   if (!existsSync(source)) return null;
   const text = readFileSync(source, "utf8");
   const match = text.match(/var ManagedProviders = \[\]string\{([^}]*)\}/);
-  if (!match) throw new Error("codingagent.ManagedProviders is no longer a literal slice this test can read");
+  if (!match)
+    throw new Error("codingagent.ManagedProviders is no longer a literal slice this test can read");
   return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
 }
 
@@ -84,7 +93,9 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
     try {
       binary = execFileSync(process.platform === "win32" ? "where" : "which", ["manvi"], {
         encoding: "utf8",
-      }).split("\n")[0]?.trim();
+      })
+        .split("\n")[0]
+        ?.trim();
     } catch {
       binary = undefined;
     }
@@ -99,12 +110,13 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
   const profile = path.join(mkdtempSync(path.join(tmpdir(), "gp-parity-")), "profile.sqlite");
   let line: string;
   try {
-    line = execFileSync(binary, ["serve", "--workbench-db", profile], {
-      input: `${JSON.stringify({ id: "1", op: "hello", params: { protocol: 1, host: "gitpulse" } })}\n`,
-      encoding: "utf8",
-      timeout: HANDSHAKE_TIMEOUT_MS,
-      env: { ...process.env, MANVI_HARNESS_INIT_ENABLED: "false" },
-    }).split("\n")[0] ?? "";
+    line =
+      execFileSync(binary, ["serve", "--workbench-db", profile], {
+        input: `${JSON.stringify({ id: "1", op: "hello", params: { protocol: 1, host: "gitpulse" } })}\n`,
+        encoding: "utf8",
+        timeout: HANDSHAKE_TIMEOUT_MS,
+        env: { ...process.env, MANVI_HARNESS_INIT_ENABLED: "false" },
+      }).split("\n")[0] ?? "";
   } catch (cause) {
     return { skipped: `\`${binary} serve\` could not be handshaken: ${String(cause)}` };
   }
@@ -141,7 +153,10 @@ describe("managed provider parity", () => {
     // A managed provider is always also a terminal provider: the terminal lane
     // is the fallback every launch path can reach, so a provider that only had
     // a managed one would have no way to recover from a harness failure.
-    const terminal = readFileSync(path.join(ROOT, "src-tauri/src/workbench/terminal_command.rs"), "utf8");
+    const terminal = readFileSync(
+      path.join(ROOT, "src-tauri/src/workbench/terminal_command.rs"),
+      "utf8",
+    );
     const fn = terminal.slice(terminal.indexOf("fn is_terminal_provider"));
     const body = fn.slice(0, fn.indexOf("\n}"));
     const terminalProviders = [...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
@@ -164,31 +179,39 @@ describe("managed provider parity", () => {
     const client = readFileSync(path.join(ROOT, "src/lib/workbench/client.ts"), "utf8");
     for (const line of client.split("\n")) {
       if (!/\bprovider\b/.test(line)) continue;
-      expect(line, "client.ts compares a provider to a literal instead of asking supportsManaged")
-        .not.toMatch(/\bprovider\b[^\n]*(===|!==)\s*"(codex|claude|grok|agy)"/);
+      expect(
+        line,
+        "client.ts compares a provider to a literal instead of asking supportsManaged",
+      ).not.toMatch(/\bprovider\b[^\n]*(===|!==)\s*"(codex|claude|grok|agy)"/);
     }
     expect(client).toContain("supportsManaged(run.provider)");
   });
 
-  it("agrees with the adapter set the installed harness actually publishes", () => {
-    const installed = installedManagedProviders();
-    if ("skipped" in installed) {
-      // Not a pass, and deliberately loud. Every source arm can agree while
-      // the binary on this machine disagrees with all of them, so a run that
-      // could not reach the binary has established nothing about it and says
-      // which of the reachable states it was in instead of staying quiet.
-      expect(installed.skipped).toMatch(
-        /no `manvi` binary|not a file|could not be handshaken|serves no managed lane|publishes no adapter set/,
-      );
-      console.warn(`managed provider parity: installed-harness arm did not run — ${installed.skipped}`);
-      return;
-    }
-    expect(installed.providers).toEqual(renderer);
-    // The probe spawns `manvi serve` with its own 30 s budget, and a cold start
-    // on a Windows runner overran vitest's default 5 s: the test was killed
-    // before the probe could report either an answer or "could not be
-    // handshaken". The test's limit covers the probe's, plus `where`/`which`.
-  }, HANDSHAKE_TIMEOUT_MS + 15_000);
+  it(
+    "agrees with the adapter set the installed harness actually publishes",
+    () => {
+      const installed = installedManagedProviders();
+      if ("skipped" in installed) {
+        // Not a pass, and deliberately loud. Every source arm can agree while
+        // the binary on this machine disagrees with all of them, so a run that
+        // could not reach the binary has established nothing about it and says
+        // which of the reachable states it was in instead of staying quiet.
+        expect(installed.skipped).toMatch(
+          /no `manvi` binary|not a file|could not be handshaken|serves no managed lane|publishes no adapter set/,
+        );
+        console.warn(
+          `managed provider parity: installed-harness arm did not run — ${installed.skipped}`,
+        );
+        return;
+      }
+      expect(installed.providers).toEqual(renderer);
+      // The probe spawns `manvi serve` with its own 30 s budget, and a cold start
+      // on a Windows runner overran vitest's default 5 s: the test was killed
+      // before the probe could report either an answer or "could not be
+      // handshaken". The test's limit covers the probe's, plus `where`/`which`.
+    },
+    HANDSHAKE_TIMEOUT_MS + 15_000,
+  );
 
   it("agrees with the harness's adapter set, or says it could not look", () => {
     const harness = harnessManagedProviders();

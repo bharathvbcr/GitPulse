@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  createKeyedSerialQueue,
-  createLatestOwnerRegistry,
-  fileSaveKey,
-} from "./serialSave";
+import { createKeyedSerialQueue, createLatestOwnerRegistry, fileSaveKey } from "./serialSave";
 
 function deferred() {
   let resolve!: () => void;
@@ -67,15 +63,9 @@ describe("createKeyedSerialQueue", () => {
   });
 
   it("uses an unambiguous repository-and-path key", () => {
-    expect(fileSaveKey("/repo/a", "src/file.ts")).toBe(
-      fileSaveKey("/repo/a", "src/file.ts"),
-    );
-    expect(fileSaveKey("/repo/a", "src/file.ts")).not.toBe(
-      fileSaveKey("/repo/b", "src/file.ts"),
-    );
-    expect(fileSaveKey("/repo", "a\u0000b")).not.toBe(
-      fileSaveKey("/repo\u0000a", "b"),
-    );
+    expect(fileSaveKey("/repo/a", "src/file.ts")).toBe(fileSaveKey("/repo/a", "src/file.ts"));
+    expect(fileSaveKey("/repo/a", "src/file.ts")).not.toBe(fileSaveKey("/repo/b", "src/file.ts"));
+    expect(fileSaveKey("/repo", "a\u0000b")).not.toBe(fileSaveKey("/repo\u0000a", "b"));
   });
 
   it("waits for one key or every accepted operation without surfacing prior failures", async () => {
@@ -83,10 +73,12 @@ describe("createKeyedSerialQueue", () => {
     const first = deferred();
     const second = deferred();
     const events: string[] = [];
-    void queue.run("first", async () => {
-      await first.promise;
-      throw new Error("write failed");
-    }).catch(() => undefined);
+    void queue
+      .run("first", async () => {
+        await first.promise;
+        throw new Error("write failed");
+      })
+      .catch(() => undefined);
     void queue.run("second", async () => {
       await second.promise;
     });

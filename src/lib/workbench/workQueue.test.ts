@@ -70,7 +70,9 @@ beforeEach(() => native.mockReset());
 
 describe("workQueue", () => {
   it("enqueues through queue.enqueue_host and acquires leases through queue.acquire", async () => {
-    native.mockResolvedValueOnce(JSON.stringify({ ok: true, item: sampleQueue({ state: "queued" }) }));
+    native.mockResolvedValueOnce(
+      JSON.stringify({ ok: true, item: sampleQueue({ state: "queued" }) }),
+    );
     const entry = await enqueueWorkQueue({
       id: "q-1",
       request_id: "req-1",
@@ -80,7 +82,13 @@ describe("workQueue", () => {
       elapsed_timeout_seconds: 7200,
       members: [
         { member_id: "m-a", repository_id: "repo-a", repo_path: "/repos/a", task_id: "task-a" },
-        { member_id: "m-b", repository_id: "repo-b", repo_path: "/repos/b", task_id: "task-b", depends_on: ["m-a"] },
+        {
+          member_id: "m-b",
+          repository_id: "repo-b",
+          repo_path: "/repos/b",
+          task_id: "task-b",
+          depends_on: ["m-a"],
+        },
       ],
     });
     expect(entry.state).toBe("queued");
@@ -93,7 +101,13 @@ describe("workQueue", () => {
         title: "Cross-repo ship",
         members: [
           { member_id: "m-a", repository_id: "repo-a", repo_path: "/repos/a", task_id: "task-a" },
-          { member_id: "m-b", repository_id: "repo-b", repo_path: "/repos/b", task_id: "task-b", depends_on: ["m-a"] },
+          {
+            member_id: "m-b",
+            repository_id: "repo-b",
+            repo_path: "/repos/b",
+            task_id: "task-b",
+            depends_on: ["m-a"],
+          },
         ],
         concurrency_limit: 2,
         active_timeout_seconds: 2700,
@@ -101,8 +115,14 @@ describe("workQueue", () => {
       }),
     });
 
-    native.mockResolvedValueOnce(JSON.stringify({ ok: true, item: sampleQueue({ revision: 2, state: "leased" }) }));
-    const acquired = await acquireWorkQueue({ id: "q-1", request_id: "req-acq", expected_revision: 1 });
+    native.mockResolvedValueOnce(
+      JSON.stringify({ ok: true, item: sampleQueue({ revision: 2, state: "leased" }) }),
+    );
+    const acquired = await acquireWorkQueue({
+      id: "q-1",
+      request_id: "req-acq",
+      expected_revision: 1,
+    });
     expect(acquired.state).toBe("leased");
     expect(native).toHaveBeenLastCalledWith("cmd_workbench_request", {
       method: "queue.acquire",

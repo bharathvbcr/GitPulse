@@ -100,27 +100,30 @@ describe("production advisory floors (bun audit --prod)", () => {
     }
   })();
 
-  it.skipIf(!globResolvable)("keeps the glob entry points that the Expo config tooling calls", () => {
-    // @expo/config-plugins and @expo/config call globSync, @expo/config calls
-    // glob.sync, and expo-updates / @expo/fingerprint call the async glob.
-    const mobileRoot = path.resolve(__dirname, "..");
-    const requireFromPlugins = createRequire(
-      require.resolve("@expo/config-plugins/package.json", { paths: [mobileRoot] }),
-    );
-    const globModule = requireFromPlugins("glob") as {
-      globSync: (pattern: string, opts: { cwd: string }) => string[];
-      glob: (pattern: string, opts: { cwd: string }) => Promise<string[]>;
-      sync: (pattern: string, opts: { cwd: string }) => string[];
-    };
-    const cwd = path.join(mobileRoot, "__tests__");
-    expect(globModule.globSync("dependency-advisories.test.@(ts|js)", { cwd })).toEqual([
-      "dependency-advisories.test.ts",
-    ]);
-    expect(globModule.sync("dependency-advisories.test.ts", { cwd })).toHaveLength(1);
-    return globModule.glob("dependency-advisories.test.ts", { cwd }).then((found) => {
-      expect(found).toEqual(["dependency-advisories.test.ts"]);
-    });
-  });
+  it.skipIf(!globResolvable)(
+    "keeps the glob entry points that the Expo config tooling calls",
+    () => {
+      // @expo/config-plugins and @expo/config call globSync, @expo/config calls
+      // glob.sync, and expo-updates / @expo/fingerprint call the async glob.
+      const mobileRoot = path.resolve(__dirname, "..");
+      const requireFromPlugins = createRequire(
+        require.resolve("@expo/config-plugins/package.json", { paths: [mobileRoot] }),
+      );
+      const globModule = requireFromPlugins("glob") as {
+        globSync: (pattern: string, opts: { cwd: string }) => string[];
+        glob: (pattern: string, opts: { cwd: string }) => Promise<string[]>;
+        sync: (pattern: string, opts: { cwd: string }) => string[];
+      };
+      const cwd = path.join(mobileRoot, "__tests__");
+      expect(globModule.globSync("dependency-advisories.test.@(ts|js)", { cwd })).toEqual([
+        "dependency-advisories.test.ts",
+      ]);
+      expect(globModule.sync("dependency-advisories.test.ts", { cwd })).toHaveLength(1);
+      return globModule.glob("dependency-advisories.test.ts", { cwd }).then((found) => {
+        expect(found).toEqual(["dependency-advisories.test.ts"]);
+      });
+    },
+  );
 });
 
 // GHSA-qr28-fpjm-wq7f (and GHSA-vcc3-ghjq-m6fr): decode-uri-component <= 0.5.0 decodes
@@ -140,10 +143,7 @@ describe("decode-uri-component advisory (GHSA-qr28-fpjm-wq7f)", () => {
 
   it("expo-router no longer pulls in query-string", () => {
     const router = JSON.parse(
-      readFileSync(
-        require.resolve("expo-router/package.json", { paths: [mobileRoot] }),
-        "utf8",
-      ),
+      readFileSync(require.resolve("expo-router/package.json", { paths: [mobileRoot] }), "utf8"),
     ) as { dependencies?: Record<string, string> };
     expect(Object.keys(router.dependencies ?? {})).not.toContain("query-string");
     expect(locked.get("query-string") ?? []).toEqual([]);

@@ -113,7 +113,9 @@ export function main(argv = process.argv.slice(2)) {
   try {
     markdown = readFileSync(changelog, "utf8");
   } catch (error) {
-    console.error(`FAIL: cannot read ${changelog}: ${error instanceof Error ? error.message : error}`);
+    console.error(
+      `FAIL: cannot read ${changelog}: ${error instanceof Error ? error.message : error}`,
+    );
     return 2;
   }
   let result;

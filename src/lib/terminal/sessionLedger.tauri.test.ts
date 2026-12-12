@@ -29,22 +29,41 @@ import {
 
 function offer(overrides: Partial<SessionLedgerOffer> = {}): SessionLedgerOffer {
   return {
-    row_id: "row-1", terminal_id: "t", launcher: "claude", native_id: "n1", repo_path: "/r", start_dir: null,
-    cwd: "/r", mode: null, started_at: 1, ended_at: 2, end_state: "app_quit", signal: null, resumable: true,
-    reason: null, last_error: null, ...overrides,
+    row_id: "row-1",
+    terminal_id: "t",
+    launcher: "claude",
+    native_id: "n1",
+    repo_path: "/r",
+    start_dir: null,
+    cwd: "/r",
+    mode: null,
+    started_at: 1,
+    ended_at: 2,
+    end_state: "app_quit",
+    signal: null,
+    resumable: true,
+    reason: null,
+    last_error: null,
+    ...overrides,
   };
 }
 
-const view = (offers: SessionLedgerOffer[]): SessionLedgerView => ({ offers, reopenable_count: 0, unreadable_count: 0 });
+const view = (offers: SessionLedgerOffer[]): SessionLedgerView => ({
+  offers,
+  reopenable_count: 0,
+  unreadable_count: 0,
+});
 
 /** A listen that records its handler and hands back an unlisten spy. */
 function arrangeListen() {
   const unlisten = vi.fn();
   let handler: ((event: { payload: unknown }) => void) | undefined;
-  mocks.listen.mockImplementation(async (_name: string, fn: (event: { payload: unknown }) => void) => {
-    handler = fn;
-    return unlisten;
-  });
+  mocks.listen.mockImplementation(
+    async (_name: string, fn: (event: { payload: unknown }) => void) => {
+      handler = fn;
+      return unlisten;
+    },
+  );
   return { unlisten, emit: (payload: unknown) => handler?.({ payload }) };
 }
 
@@ -108,7 +127,12 @@ describe("subscribeSessionLedger", () => {
   it("drops a listener that resolves after every subscriber has gone", async () => {
     const unlisten = vi.fn();
     let release: ((fn: () => void) => void) | undefined;
-    mocks.listen.mockImplementation(() => new Promise<() => void>((resolve) => { release = resolve; }));
+    mocks.listen.mockImplementation(
+      () =>
+        new Promise<() => void>((resolve) => {
+          release = resolve;
+        }),
+    );
     mocks.invoke.mockResolvedValue(view([]));
     const stop = subscribeSessionLedger();
     stop();
@@ -143,7 +167,9 @@ describe("dismissSessionLedgerRow", () => {
   it("asks the host to withdraw the row and shows the view it answers with", async () => {
     mocks.invoke.mockResolvedValue(view([offer({ row_id: "kept" })]));
     const next = await dismissSessionLedgerRow("gone");
-    expect(mocks.invoke).toHaveBeenCalledWith("cmd_terminal_session_ledger_dismiss", { rowId: "gone" });
+    expect(mocks.invoke).toHaveBeenCalledWith("cmd_terminal_session_ledger_dismiss", {
+      rowId: "gone",
+    });
     expect(next.offers.map((o) => o.row_id)).toEqual(["kept"]);
     expect(get(sessionLedgerStore).offers.map((o) => o.row_id)).toEqual(["kept"]);
   });
@@ -152,9 +178,13 @@ describe("dismissSessionLedgerRow", () => {
 describe("checkReopenSessionLedgerRow", () => {
   it("replaces the row it re-checked in place and counts again", async () => {
     setSessionLedgerViewForTest(view([offer({ row_id: "a" }), offer({ row_id: "b" })]));
-    mocks.invoke.mockResolvedValue({ offer: offer({ row_id: "b", resumable: false, last_error: "cwd is gone" }) });
+    mocks.invoke.mockResolvedValue({
+      offer: offer({ row_id: "b", resumable: false, last_error: "cwd is gone" }),
+    });
     await checkReopenSessionLedgerRow("b");
-    expect(mocks.invoke).toHaveBeenCalledWith("cmd_terminal_session_ledger_reopen_check", { rowId: "b" });
+    expect(mocks.invoke).toHaveBeenCalledWith("cmd_terminal_session_ledger_reopen_check", {
+      rowId: "b",
+    });
     const now = get(sessionLedgerStore);
     expect(now.offers.map((o) => o.row_id)).toEqual(["a", "b"]);
     expect(now.offers[1].last_error).toBe("cwd is gone");
@@ -172,7 +202,11 @@ describe("checkReopenSessionLedgerRow", () => {
 describe("a failed reopen check keeps the row listed with its error", () => {
   it("records the error on the stored row", async () => {
     setSessionLedgerViewForTest(view([offer({ row_id: "a" }), offer({ row_id: "b" })]));
-    const result = await reopenSessionLedgerOffer(offer({ row_id: "b" }), { check: async () => { throw new Error("host down"); } });
+    const result = await reopenSessionLedgerOffer(offer({ row_id: "b" }), {
+      check: async () => {
+        throw new Error("host down");
+      },
+    });
     expect(result.reopened).toBe(false);
     expect(result.error).toContain("host down");
     const stored = get(sessionLedgerStore).offers;

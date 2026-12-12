@@ -27,7 +27,7 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../stores/repoStore")>();
   // The pane reads the repository through field stores, so the mock has to
   // answer them as well as the whole-store subscription.
-  const fieldStore = <T,>(read: () => T) => ({
+  const fieldStore = <T>(read: () => T) => ({
     subscribe: (run: (value: T) => void) => {
       run(read());
       return () => {};
@@ -82,7 +82,12 @@ vi.mock("../stores/harnessStore", async (importOriginal) => {
       ...real.harnessStore,
       subscribe: (run: (value: unknown) => void) =>
         real.harnessStore.subscribe((value) =>
-          run({ ...value, lastVerdict: state.verdict ? { ...(value.lastVerdict ?? {}), status: state.verdict } : null }),
+          run({
+            ...value,
+            lastVerdict: state.verdict
+              ? { ...(value.lastVerdict ?? {}), status: state.verdict }
+              : null,
+          }),
         ),
     },
   };
@@ -109,7 +114,14 @@ const OVERVIEW = 'aria-label="Overview"';
 const DRAFTS = 'data-testid="work-retained-drafts"';
 
 afterEach(() => {
-  Object.assign(state, { conflicted: false, parked: false, probeFailed: false, isBare: false, retained: 0, verdict: null });
+  Object.assign(state, {
+    conflicted: false,
+    parked: false,
+    probeFailed: false,
+    isBare: false,
+    retained: 0,
+    verdict: null,
+  });
 });
 
 describe("WorkOverviewPane", () => {
@@ -180,7 +192,10 @@ describe("WorkOverviewPane", () => {
     // The buttons reach the anchor through the one door, which the pane
     // answers by scrolling to this id (ui/workConflicts.test.ts).
     expect(view).toContain("openConflicts();");
-    const own = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "WorkOverviewPane.svelte"), "utf8");
+    const own = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "WorkOverviewPane.svelte"),
+      "utf8",
+    );
     expect(own).toContain("document.getElementById(WORK_CONFLICTS_ID)");
   });
 
@@ -194,7 +209,7 @@ describe("WorkOverviewPane", () => {
     const withDrafts = pane();
     expect(withDrafts).toContain('data-testid="overview-conflicts-btn"');
     expect(withDrafts).toContain('data-testid="overview-repo-conflicts-btn"');
-    expect(withDrafts).toContain('Conflicts (2 saved drafts)');
+    expect(withDrafts).toContain("Conflicts (2 saved drafts)");
   });
 
   it("renders the pane navigation bar above the scroller without Hide while live", () => {
@@ -258,7 +273,9 @@ describe("WorkOverviewPane source", () => {
     const effect = source.slice(source.indexOf("if (!$conflictsFocusRequest) return;"));
     expect(effect).toContain("const reveal = takeConflictsReveal();");
     expect(effect).toContain("if (reveal && !live && !isBare) manualOpen = true;");
-    expect(effect.indexOf("if (reveal && !live && !isBare) manualOpen = true;")).toBeLessThan(effect.indexOf("if (!showEditor) return;"));
+    expect(effect.indexOf("if (reveal && !live && !isBare) manualOpen = true;")).toBeLessThan(
+      effect.indexOf("if (!showEditor) return;"),
+    );
 
     expect(source).toContain("setConflictsPanelOpen(showEditor);");
     expect(source).toContain("if (prevRepo !== undefined && repo !== prevRepo)");
@@ -269,7 +286,10 @@ describe("WorkOverviewPane source", () => {
     expect(source).toContain("focusConflictsSection();");
     expect(source).toContain('[data-testid="overview-conflicts-btn"]');
     expect(source).toContain("overviewSection?.focus({ preventScroll: true });");
-    const barTag = source.slice(source.lastIndexOf("<div", source.indexOf('data-testid="work-conflicts-bar"')), source.indexOf(">", source.indexOf('data-testid="work-conflicts-bar"')) + 1);
+    const barTag = source.slice(
+      source.lastIndexOf("<div", source.indexOf('data-testid="work-conflicts-bar"')),
+      source.indexOf(">", source.indexOf('data-testid="work-conflicts-bar"')) + 1,
+    );
     expect(barTag).not.toMatch(/\bbg-surface(Hover)?\b/);
   });
 });

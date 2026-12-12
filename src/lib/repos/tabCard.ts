@@ -20,7 +20,10 @@ export interface TabCardRow {
 }
 
 export interface TabCardInput {
-  tab: Pick<OpenRepoTab, "path" | "currentBranch" | "changedCount" | "conflictedCount" | "countsKnown" | "isDirty">;
+  tab: Pick<
+    OpenRepoTab,
+    "path" | "currentBranch" | "changedCount" | "conflictedCount" | "countsKnown" | "isDirty"
+  >;
   /** Ahead and behind for the current branch, only when this repository's branches are loaded. */
   sync: { ahead: number; behind: number } | null;
   /**
@@ -50,7 +53,9 @@ export function tabCardRows(input: TabCardInput): TabCardRow[] {
 
   rows.push({
     label: "Branch",
-    value: tab.currentBranch ? `${tab.currentBranch} · ${syncText(sync)}` : "Detached HEAD or not read",
+    value: tab.currentBranch
+      ? `${tab.currentBranch} · ${syncText(sync)}`
+      : "Detached HEAD or not read",
     unknown: !tab.currentBranch || sync === null,
   });
 
@@ -60,7 +65,10 @@ export function tabCardRows(input: TabCardInput): TabCardRow[] {
     const conflicts = tab.conflictedCount > 0 ? `, ${plural(tab.conflictedCount, "conflict")}` : "";
     rows.push({
       label: "Uncommitted",
-      value: tab.changedCount > 0 ? `${plural(tab.changedCount, "file")}${conflicts}` : `None${conflicts}`,
+      value:
+        tab.changedCount > 0
+          ? `${plural(tab.changedCount, "file")}${conflicts}`
+          : `None${conflicts}`,
     });
   }
 

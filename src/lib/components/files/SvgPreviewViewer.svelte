@@ -199,7 +199,8 @@
   }
 
   function toggleSplitDirection() {
-    const next: SvgSplitDirection = preferredSplitDirection === "horizontal" ? "vertical" : "horizontal";
+    const next: SvgSplitDirection =
+      preferredSplitDirection === "horizontal" ? "vertical" : "horizontal";
     preferredSplitDirection = next;
     saveSvgPreviewPreferences({ preferredSplitDirection: next });
   }
@@ -335,9 +336,7 @@
         : (prepared.parseError ?? domXmlError ?? imgLoadError),
   );
 
-  const hasLocalSvgRef = $derived(
-    prepared.stats.localImageRefs.some((ref) => isSvgFile(ref)),
-  );
+  const hasLocalSvgRef = $derived(prepared.stats.localImageRefs.some((ref) => isSvgFile(ref)));
 
   // Include `blob.disk_base` so saves and disk reloads re-read local `<image>` assets
   // automatically without re-fetching per keystroke; include `canvasSurface` only when
@@ -404,15 +403,21 @@
     };
     sync(el.clientWidth);
     return observeResize(el, (entries) => {
-      const rect = entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
+      const rect =
+        entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
       if (rect) sync(rect.width);
     });
   });
 
-  function readElementContentBox(el: HTMLElement): { readonly width: number; readonly height: number } {
+  function readElementContentBox(el: HTMLElement): {
+    readonly width: number;
+    readonly height: number;
+  } {
     const style = getComputedStyle(el);
-    const padX = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
-    const padY = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
+    const padX =
+      (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+    const padY =
+      (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
     return {
       width: Math.max(0, el.clientWidth - padX),
       height: Math.max(0, el.clientHeight - padY),
@@ -432,7 +437,8 @@
     const initialBox = readElementContentBox(el);
     untrack(() => syncStageDimensions(initialBox.width, initialBox.height));
     return observeResize(el, (entries) => {
-      const rect = entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
+      const rect =
+        entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
       if (rect) syncStageDimensions(rect.width, rect.height);
     });
   });
@@ -499,7 +505,9 @@
       ? "gp-seg-btn flex flex-1 min-w-0 items-center justify-center gap-1 px-2!"
       : "gp-seg-btn flex items-center gap-1 @md/svgview:gap-1.5 px-2! @md/svgview:px-2.5!",
   );
-  const modeLabelClass = $derived(layout.toolbar === "stacked" ? "hidden @3xs/svgview:inline truncate" : "");
+  const modeLabelClass = $derived(
+    layout.toolbar === "stacked" ? "hidden @3xs/svgview:inline truncate" : "",
+  );
 
   const displaySize = $derived(
     computeSvgDisplaySize({
@@ -665,7 +673,11 @@
           target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          Boolean(target.closest('[contenteditable="true"], [contenteditable=""], .cm-editor, [data-svg-split-code]')))
+          Boolean(
+            target.closest(
+              '[contenteditable="true"], [contenteditable=""], .cm-editor, [data-svg-split-code]',
+            ),
+          ))
       ) {
         return;
       }
@@ -719,7 +731,10 @@
         try {
           const baseW = Math.max(1, intrinsicWidth || img.naturalWidth || 300);
           const baseH = Math.max(1, intrinsicHeight || img.naturalHeight || 150);
-          const dpr = typeof window !== "undefined" ? Math.min(2, Math.max(1, window.devicePixelRatio || 1)) : 1;
+          const dpr =
+            typeof window !== "undefined"
+              ? Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+              : 1;
           const clampedScale = Math.min(dpr, PNG_EXPORT_MAX_DIM / Math.max(baseW, baseH));
           const outW = Math.max(1, Math.round(baseW * clampedScale));
           const outH = Math.max(1, Math.round(baseH * clampedScale));
@@ -741,7 +756,12 @@
         }
       };
 
-      if (existingImg && existingImg.complete && existingImg.naturalWidth > 0 && existingImg.src === dataUrl) {
+      if (
+        existingImg &&
+        existingImg.complete &&
+        existingImg.naturalWidth > 0 &&
+        existingImg.src === dataUrl
+      ) {
         renderImage(existingImg);
         return;
       }

@@ -63,7 +63,9 @@ describe("native Codex plugin package", () => {
       const skillPath = path.join(skillsDir, skill, "SKILL.md");
       expect(existsSync(skillPath), `${skill}/SKILL.md exists`).toBe(true);
       const body = readFileSync(skillPath, "utf8");
-      expect(body, `${skill} frontmatter`).toMatch(new RegExp(`^---\\n[\\s\\S]*?^name:\\s+${skill}$`, "m"));
+      expect(body, `${skill} frontmatter`).toMatch(
+        new RegExp(`^---\\n[\\s\\S]*?^name:\\s+${skill}$`, "m"),
+      );
       expect(body, `${skill} agent-plugins metadata`).toMatch(/agent-plugins:\s*"1\.0\.0"/);
     }
   });
@@ -77,8 +79,9 @@ describe("Codex peer-inbox push delivery", () => {
   // that format, so the manifest names it rather than relying on the default.
   const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
   type Entry = { hooks: Array<{ command: string }> };
-  const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
-  const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
+  const events = () => readJson(hooksFile).hooks as Record<string, Entry[]>;
+  const commands = (event: string) =>
+    events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
 
   it("names the shared hooks file in the manifest", () => {
     const manifest = readJson(path.join(PLUGIN, ".codex-plugin", "plugin.json"));

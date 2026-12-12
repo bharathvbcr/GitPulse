@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { applyExpectations, EXPECTATIONS, kindOf, plan, readerRanges, renameIn } from "./brand-rename.mjs";
+import {
+  applyExpectations,
+  EXPECTATIONS,
+  kindOf,
+  plan,
+  readerRanges,
+  renameIn,
+} from "./brand-rename.mjs";
 
-function applyRename(source: string, kind: "ts" | "rust" | "svelte" | "html" | "md", path = ""): string {
+function applyRename(
+  source: string,
+  kind: "ts" | "rust" | "svelte" | "html" | "md",
+  path = "",
+): string {
   const { ranges } = readerRanges(source, kind, path);
   return renameIn(source, ranges).text;
 }
@@ -19,21 +30,28 @@ describe("scripts/brand-rename.mjs contract", () => {
     );
   });
 
-  it("renames UI standalone \"GitPulse\" strings while keeping explicit allowlisted internal sites", () => {
+  it('renames UI standalone "GitPulse" strings while keeping explicit allowlisted internal sites', () => {
     expect(applyRename('let title = "GitPulse";', "svelte", "src/lib/components/Logo.svelte")).toBe(
       'let title = "Waylode";',
     );
     expect(applyRename('return "GitPulse";', "ts", "src/lib/desktop/windowChrome.ts")).toBe(
       'return "Waylode";',
     );
-    expect(applyRename('const APP: &str = "GitPulse";', "rust", "src-tauri/src/workbench/notifications/graft.rs")).toBe(
-      'const APP: &str = "Waylode";',
-    );
+    expect(
+      applyRename(
+        'const APP: &str = "GitPulse";',
+        "rust",
+        "src-tauri/src/workbench/notifications/graft.rs",
+      ),
+    ).toBe('const APP: &str = "Waylode";');
 
     // Explicit allowlist: internal storage/profile directories and stress fixtures stay untouched.
     for (const [path, snippet] of [
       ["src-tauri/src/tool_config.rs", 'PathBuf::from(base).join("GitPulse")'],
-      ["src-tauri/src/logging.rs", 'PathBuf::from(home).join("Library").join("Logs").join("GitPulse")'],
+      [
+        "src-tauri/src/logging.rs",
+        'PathBuf::from(home).join("Library").join("Logs").join("GitPulse")',
+      ],
       ["src-tauri/src/alerts/stress.rs", 'place: Some("GitPulse".into())'],
       ["src/lib/ui/copy/sentenceCase.ts", 'export const PROPER_NOUNS = ["GitPulse"];'],
     ] as const) {
@@ -97,7 +115,7 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
 `;
     const renamedAgy = applyRename(agyPlugin, "rust", "src-tauri/src/workbench/agy_plugin.rs");
     expect(renamedAgy).toContain('"Open Waylode settings."');
-    expect(renamedAgy).toContain('GitPulse safety hook binary is missing');
+    expect(renamedAgy).toContain("GitPulse safety hook binary is missing");
   });
 
   it("never leaves unrenamed reader-facing GitPulse occurrences in the live repository", () => {
@@ -110,7 +128,11 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
     const path = "src-tauri/src/desktop/tray.rs";
     const before = 'label: "Open GitPulse".into()\nlabel: "Quit GitPulse".into()';
     const once = applyExpectations(path, before);
-    expect(once).toEqual({ text: 'label: "Open Waylode".into()\nlabel: "Quit Waylode".into()', count: 2, stale: [] });
+    expect(once).toEqual({
+      text: 'label: "Open Waylode".into()\nlabel: "Quit Waylode".into()',
+      count: 2,
+      stale: [],
+    });
     expect(applyExpectations(path, once.text)).toEqual({ text: once.text, count: 0, stale: [] });
     expect(applyExpectations(path, 'label: "Open".into()').stale).toEqual([
       'label: "Open GitPulse".into()',
@@ -141,12 +163,14 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
   it("keeps markers something reads back", () => {
     const ts = 'const id = "user.name=GitPulse";';
     expect(applyRename(ts, "ts")).toBe(ts);
-    const rust = 'const M: &str = "# GitPulse: DevMap index state";\nlet r = r#"Managed by GitPulse terminal"#;';
+    const rust =
+      'const M: &str = "# GitPulse: DevMap index state";\nlet r = r#"Managed by GitPulse terminal"#;';
     expect(applyRename(rust, "rust")).toBe(rust);
   });
 
   it("follows template literals through nested templates and keeps comments inside them", () => {
-    const ts = "const m = `Quit GitPulse ${n > 1 ? `(${n} GitPulse tabs)` : /* GitPulse */ \"\"} now`;";
+    const ts =
+      'const m = `Quit GitPulse ${n > 1 ? `(${n} GitPulse tabs)` : /* GitPulse */ ""} now`;';
     const out = applyRename(ts, "ts");
     expect(out).toContain("Quit Waylode");
     expect(out).toContain("(${n} Waylode tabs)");
@@ -157,20 +181,22 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
     expect(applyRename('const re = /"/;\n// GitPulse note\nconst s = "GitPulse ok";', "ts")).toBe(
       'const re = /"/;\n// GitPulse note\nconst s = "Waylode ok";',
     );
-    expect(applyRename("let q = '\"';\n// GitPulse note\nlet s = \"GitPulse ok\";", "rust")).toBe(
-      "let q = '\"';\n// GitPulse note\nlet s = \"Waylode ok\";",
+    expect(applyRename('let q = \'"\';\n// GitPulse note\nlet s = "GitPulse ok";', "rust")).toBe(
+      'let q = \'"\';\n// GitPulse note\nlet s = "Waylode ok";',
     );
   });
 
   it("renames Markdown prose but not code blocks or code spans", () => {
-    const md = "GitPulse is a desktop app.\n\n```sh\nopen -a GitPulse\n```\n\nRun `GitPulse --help`. GitPulse’s docs.";
+    const md =
+      "GitPulse is a desktop app.\n\n```sh\nopen -a GitPulse\n```\n\nRun `GitPulse --help`. GitPulse’s docs.";
     expect(applyRename(md, "md")).toBe(
       "Waylode is a desktop app.\n\n```sh\nopen -a GitPulse\n```\n\nRun `GitPulse --help`. Waylode’s docs.",
     );
   });
 
   it("leaves Svelte comments and styles alone", () => {
-    const svelte = '<script lang="ts">\n  // GitPulse\n  const t = "Open GitPulse";\n</script>\n<!-- GitPulse -->\n<h1>Welcome to GitPulse</h1>\n<style>/* GitPulse */</style>';
+    const svelte =
+      '<script lang="ts">\n  // GitPulse\n  const t = "Open GitPulse";\n</script>\n<!-- GitPulse -->\n<h1>Welcome to GitPulse</h1>\n<style>/* GitPulse */</style>';
     const out = applyRename(svelte, "svelte");
     expect(out).toContain("// GitPulse");
     expect(out).toContain('"Open Waylode"');

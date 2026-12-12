@@ -67,7 +67,12 @@ const OK_GITHUB = {
   warnings: [],
 };
 
-const OK_GRANTS = { available: true, path: "/repo/.devcouncil/harness-grants.json", grants: [], error: "" };
+const OK_GRANTS = {
+  available: true,
+  path: "/repo/.devcouncil/harness-grants.json",
+  grants: [],
+  error: "",
+};
 
 function baseAnswers(over: Record<string, unknown> = {}) {
   return {
@@ -78,7 +83,17 @@ function baseAnswers(over: Record<string, unknown> = {}) {
     cmd_grants_view: OK_GRANTS,
     cmd_worktree_task: null,
     cmd_repo_operation: null,
-    cmd_task_scopes: [{ id: "TASK-1", title: "Close the gate bypass", status: "in_progress", planned_files: [], agent_appended_files: [], forbidden_changes: [], allowed_commands: [] }],
+    cmd_task_scopes: [
+      {
+        id: "TASK-1",
+        title: "Close the gate bypass",
+        status: "in_progress",
+        planned_files: [],
+        agent_appended_files: [],
+        forbidden_changes: [],
+        allowed_commands: [],
+      },
+    ],
     ...over,
   };
 }
@@ -102,12 +117,23 @@ describe("loadWork", () => {
   it("reads every task title in one scope request", async () => {
     // Each scope request authenticates the repository with a `git worktree
     // list`; one request per title was one git process per title per refresh.
-    const leases = Array.from({ length: 20 }, (_, i) => ({ ...OK_TASKS.leases[0], task_id: `TASK-${i}` }));
+    const leases = Array.from({ length: 20 }, (_, i) => ({
+      ...OK_TASKS.leases[0],
+      task_id: `TASK-${i}`,
+    }));
     const invoke = fakeInvoke(
       baseAnswers({
         cmd_task_view: { ...OK_TASKS, leases },
         cmd_task_scopes: (args: { taskIds: string[] }) =>
-          args.taskIds.map((id) => ({ id, title: `title of ${id}`, status: "in_progress", planned_files: [], agent_appended_files: [], forbidden_changes: [], allowed_commands: [] })),
+          args.taskIds.map((id) => ({
+            id,
+            title: `title of ${id}`,
+            status: "in_progress",
+            planned_files: [],
+            agent_appended_files: [],
+            forbidden_changes: [],
+            allowed_commands: [],
+          })),
       }),
     );
     const p = await loadWork("/repo", { invoke: invoke as never });
@@ -161,7 +187,12 @@ describe("loadWork", () => {
     // a store we failed to open, are different facts.
     const invoke = fakeInvoke(
       baseAnswers({
-        cmd_task_view: { available: true, store_path: "/s", leases: [], error: "database is locked" },
+        cmd_task_view: {
+          available: true,
+          store_path: "/s",
+          leases: [],
+          error: "database is locked",
+        },
       }),
     );
     const p = await loadWork("/repo", { invoke: invoke as never });
@@ -261,9 +292,7 @@ describe("loadWork", () => {
   });
 
   it("degrades when an operation probe throws rather than calling the worktree idle", async () => {
-    const invoke = fakeInvoke(
-      baseAnswers({ cmd_repo_operation: new Error("git dir is locked") }),
-    );
+    const invoke = fakeInvoke(baseAnswers({ cmd_repo_operation: new Error("git dir is locked") }));
     const p = await loadWork("/repo", { invoke: invoke as never });
     expect(p.degraded).toBe(true);
     expect(p.sources.worktrees.ok).toBe(false);
@@ -335,12 +364,18 @@ describe("loadWork", () => {
   });
 });
 
-
 describe("Overview source honesty", () => {
   it("surfaces partial GitHub warnings and both relevant truncation flags", async () => {
-    const invoke = fakeInvoke(baseAnswers({ cmd_github_context: {
-      ...OK_GITHUB, warnings: ["PR response could not be parsed"], prs_truncated: true, runs_truncated: true,
-    } }));
+    const invoke = fakeInvoke(
+      baseAnswers({
+        cmd_github_context: {
+          ...OK_GITHUB,
+          warnings: ["PR response could not be parsed"],
+          prs_truncated: true,
+          runs_truncated: true,
+        },
+      }),
+    );
     const p = await loadWork("/repo", { invoke: invoke as never });
     expect(p.sources.github.ok).toBe(false);
     expect(p.sources.github.detail).toContain("PR response could not be parsed");
@@ -353,13 +388,15 @@ describe("Overview source honesty", () => {
     ["cmd_github_context", "github", OK_GITHUB],
     ["cmd_grants_view", "grants", OK_GRANTS],
   ] as const)("keeps %s errors when available is false", async (command, source, value) => {
-    const invoke = fakeInvoke(baseAnswers({ [command]: { ...value, available: false, error: "permission denied" } }));
+    const invoke = fakeInvoke(
+      baseAnswers({ [command]: { ...value, available: false, error: "permission denied" } }),
+    );
     const p = await loadWork("/repo", { invoke: invoke as never });
     expect(p.sources[source].ok).toBe(false);
     expect(p.sources[source].detail).toContain("permission denied");
   });
 
-  it.each([null, {}, "invalid"])("isolates a malformed worktree response: %j", async value => {
+  it.each([null, {}, "invalid"])("isolates a malformed worktree response: %j", async (value) => {
     const invoke = fakeInvoke(baseAnswers({ cmd_list_worktrees: value }));
     const p = await loadWork("/repo", { invoke: invoke as never });
     expect(p.sources.worktrees.ok).toBe(false);
@@ -367,9 +404,11 @@ describe("Overview source honesty", () => {
   });
 
   it("isolates a synchronous IPC failure", async () => {
-    const call = () => { throw new Error("bridge unavailable"); };
+    const call = () => {
+      throw new Error("bridge unavailable");
+    };
     const p = await loadWork("/repo", { invoke: call });
-    expect(Object.values(p.sources).every(source => !source.ok)).toBe(true);
+    expect(Object.values(p.sources).every((source) => !source.ok)).toBe(true);
   });
 });
 
@@ -384,11 +423,14 @@ it("bounds a hung source while preserving sources that answered", async () => {
     expect(result.sources.tasks.ok).toBe(false); // title lookup missed the shared deadline
     expect(result.sources.ledger.ok).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
-  } finally { vi.useRealTimers(); }
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("starts no IPC for a cancelled load", async () => {
-  const controller = new AbortController(); controller.abort();
+  const controller = new AbortController();
+  controller.abort();
   const invoke = fakeInvoke(baseAnswers());
   const result = await loadWork("/repo", { invoke: invoke as never, signal: controller.signal });
   expect(invoke).not.toHaveBeenCalled();

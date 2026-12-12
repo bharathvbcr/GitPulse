@@ -356,7 +356,10 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
         return { id: id.trim(), desc: desc.trim() };
       };
       expect(parseStashEntry("malformed-no-colon")).toBeNull();
-      expect(parseStashEntry("stash@{0}: WIP on main")).toEqual({ id: "stash@{0}", desc: "WIP on main" });
+      expect(parseStashEntry("stash@{0}: WIP on main")).toEqual({
+        id: "stash@{0}",
+        desc: "WIP on main",
+      });
     });
 
     it("6.5-B: Multiple facet failures in runFullHydration isolate all errors in decoupledErrors", async () => {
@@ -427,7 +430,10 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
       for (let i = 0; i < 4; i++) {
         expect(claimWithCap(`/cap-repo-${i}`).ok).toBe(true);
       }
-      expect(claimWithCap("/cap-repo-5")).toEqual({ ok: false, reason: "max_concurrency_exceeded" });
+      expect(claimWithCap("/cap-repo-5")).toEqual({
+        ok: false,
+        reason: "max_concurrency_exceeded",
+      });
     });
   });
 
@@ -710,7 +716,10 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
     });
 
     it("13.4-B: Filter query with zero matching tasks returns empty array without error", () => {
-      const tasks = [{ id: "1", title: "Apple" }, { id: "2", title: "Banana" }];
+      const tasks = [
+        { id: "1", title: "Apple" },
+        { id: "2", title: "Banana" },
+      ];
       const res = tasks.filter((t) => t.title.includes("Zebra"));
       expect(res.length).toBe(0);
     });

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { fileHistoryQuery, loadFileHistory, MAX_FILE_HISTORY, WHITESPACE_PATH_REASON } from "./fileHistory";
+import {
+  fileHistoryQuery,
+  loadFileHistory,
+  MAX_FILE_HISTORY,
+  WHITESPACE_PATH_REASON,
+} from "./fileHistory";
 
 const row = (i: number) => ({
   id: String(i).padStart(40, "0"),
@@ -17,7 +22,9 @@ function fakeInvoke(result: unknown, fail = false) {
 
 describe("file history", () => {
   it("asks the graph for the file's own history, path given literally", () => {
-    expect(fileHistoryQuery("src/routes/[id]/+page.svelte")).toBe("path:src/routes/[id]/+page.svelte");
+    expect(fileHistoryQuery("src/routes/[id]/+page.svelte")).toBe(
+      "path:src/routes/[id]/+page.svelte",
+    );
   });
 
   it("refuses a path the query grammar cannot express instead of searching messages", async () => {
@@ -54,7 +61,12 @@ describe("file history", () => {
   });
 
   it("caps an oversized answer and reports it as more", async () => {
-    const history = await loadFileHistory(fakeInvoke({ rows: [row(0), row(1), row(2)], has_more: false }), "/r", "a.ts", 2);
+    const history = await loadFileHistory(
+      fakeInvoke({ rows: [row(0), row(1), row(2)], has_more: false }),
+      "/r",
+      "a.ts",
+      2,
+    );
     expect(history).toMatchObject({ status: "loaded", hasMore: true });
     if (history.status === "loaded") expect(history.commits).toHaveLength(2);
   });
@@ -63,12 +75,18 @@ describe("file history", () => {
     const invoke = fakeInvoke({ rows: [] });
     await loadFileHistory(invoke, "/r", "a.ts", 10_000);
     await loadFileHistory(invoke, "/r", "a.ts", Number.NaN);
-    const asked = vi.mocked(invoke).mock.calls.map((call) => (call as unknown[])[1] as { maxCommits: number });
+    const asked = vi
+      .mocked(invoke)
+      .mock.calls.map((call) => (call as unknown[])[1] as { maxCommits: number });
     expect(asked.map((a) => a.maxCommits)).toEqual([MAX_FILE_HISTORY, 1]);
   });
 
   it("keeps a failed read distinct from a file with no history", async () => {
-    expect(await loadFileHistory(fakeInvoke({ rows: [] }), "/r", "a.ts", 5)).toEqual({ status: "loaded", commits: [], hasMore: false });
+    expect(await loadFileHistory(fakeInvoke({ rows: [] }), "/r", "a.ts", 5)).toEqual({
+      status: "loaded",
+      commits: [],
+      hasMore: false,
+    });
     const failed = await loadFileHistory(fakeInvoke(null, true), "/r", "a.ts", 5);
     expect(failed.status).toBe("error");
   });

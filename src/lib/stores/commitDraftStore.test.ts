@@ -7,7 +7,9 @@ import {
 } from "./commitDraftStore";
 import { flushPendingWrites } from "../async/deferredWrite";
 
-function memoryStorage(initial: Record<string, string> = {}): CommitDraftStorage & { map: Map<string, string> } {
+function memoryStorage(
+  initial: Record<string, string> = {},
+): CommitDraftStorage & { map: Map<string, string> } {
   const map = new Map<string, string>(Object.entries(initial));
   return {
     map,

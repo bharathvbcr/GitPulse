@@ -3,7 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { filesUnder } from "../src/lib/stores/sourceScan";
-import { outgoingText, type CrashMarker, type CrashReportView } from "../src/lib/diagnostics/crashReport";
+import {
+  outgoingText,
+  type CrashMarker,
+  type CrashReportView,
+} from "../src/lib/diagnostics/crashReport";
 
 /**
  * Where the crash report's Rust hooks sit, pinned as source text.
@@ -98,8 +102,16 @@ describe("the report body both sides handle", () => {
     const fixture = read("src-tauri/src/logging/crash_report_body.fixture.txt")
       .replace("{{ID}}", id)
       .replace("{{SIG}}", sig);
-    const marker = { build: "release", build_id: "0123456789ab-aarch64-apple-darwin" } as CrashMarker;
-    const view = { marker, signature: sig, report_id: id, home_dir: "/Users/ann" } as CrashReportView;
+    const marker = {
+      build: "release",
+      build_id: "0123456789ab-aarch64-apple-darwin",
+    } as CrashMarker;
+    const view = {
+      marker,
+      signature: sig,
+      report_id: id,
+      home_dir: "/Users/ann",
+    } as CrashReportView;
     // Redaction, sanitising, footer handling: nothing changes in a body that
     // is already what the frontend sends, and the Rust test asserts the same
     // text passes its secret check unchanged.

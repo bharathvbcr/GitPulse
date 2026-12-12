@@ -50,9 +50,7 @@ export async function awakeSettingsSave(
   return await invokeFn<AwakeConfig>("cmd_awake_settings_save", { config });
 }
 
-export async function awakeSetupCommands(
-  invokeFn: InvokeLike = invoke,
-): Promise<SudoersSetupInfo> {
+export async function awakeSetupCommands(invokeFn: InvokeLike = invoke): Promise<SudoersSetupInfo> {
   return await invokeFn<SudoersSetupInfo>("cmd_awake_setup_commands");
 }
 
@@ -86,9 +84,7 @@ export async function awakeHotspotSecretDelete(
   await invokeFn<void>("cmd_awake_hotspot_secret_delete", { ssid });
 }
 
-export async function awakeRunningApps(
-  invokeFn: InvokeLike = invoke,
-): Promise<RunningAppInfo[]> {
+export async function awakeRunningApps(invokeFn: InvokeLike = invoke): Promise<RunningAppInfo[]> {
   return await invokeFn<RunningAppInfo[]>("cmd_awake_running_apps");
 }
 
@@ -153,6 +149,7 @@ export function validateAwakeConfig(config: AwakeConfig): string | null {
     }
     for (const entry of items) {
       const trimmed = entry.trim();
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       if (!trimmed || trimmed.length > 256 || /[\u0000-\u001f\u007f]/.test(entry)) {
         return `${field} contains an invalid bundle identifier or process entry.`;
       }
@@ -160,6 +157,7 @@ export function validateAwakeConfig(config: AwakeConfig): string | null {
   }
   if (
     ENCODER.encode(config.hotspot_ssid).length > AWAKE_LIMITS.maxHotspotSsidBytes ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     /[\u0000-\u001f\u007f]/.test(config.hotspot_ssid)
   ) {
     return "Hotspot SSID must be at most 64 bytes with no control characters.";

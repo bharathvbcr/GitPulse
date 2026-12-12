@@ -19,9 +19,19 @@ const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord =>
 
 describe("maviQuitRisks", () => {
   it("names threads in the middle of a turn, not idle or ended ones", () => {
-    const phases: Record<string, "working" | "approval" | "idle" | "ended"> = { a: "working", b: "approval", c: "idle", d: "ended" };
+    const phases: Record<string, "working" | "approval" | "idle" | "ended"> = {
+      a: "working",
+      b: "approval",
+      c: "idle",
+      d: "ended",
+    };
     const risks = maviQuitRisks(
-      [record("a", { conversationId: "x" }), record("b", { target: { kind: "ssh", host: "h", dir: "~/d" } }), record("c"), record("d")],
+      [
+        record("a", { conversationId: "x" }),
+        record("b", { target: { kind: "ssh", host: "h", dir: "~/d" } }),
+        record("c"),
+        record("d"),
+      ],
       (r) => ({ phase: phases[r.key]! }),
     );
     expect(risks).toEqual([
@@ -31,7 +41,11 @@ describe("maviQuitRisks", () => {
   });
 
   it("says when queued messages will come back as a draft", () => {
-    const [risk] = maviQuitRisks([record("a")], () => ({ phase: "working" }), () => 2);
+    const [risk] = maviQuitRisks(
+      [record("a")],
+      () => ({ phase: "working" }),
+      () => 2,
+    );
     expect(risk!.label).toBe("Mavi: T a (2 queued messages, kept as a draft)");
   });
 });

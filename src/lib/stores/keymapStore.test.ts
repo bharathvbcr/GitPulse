@@ -74,7 +74,11 @@ describe("keymapStore (Primary, decoupled)", () => {
 
     keymapStore.rebindAction("global", "focus.toggle", "Alt+Shift+Z");
     expect(
-      keymapStore.resolve(ev({ key: "z", code: "KeyZ", altKey: true, shiftKey: true }), "global", true),
+      keymapStore.resolve(
+        ev({ key: "z", code: "KeyZ", altKey: true, shiftKey: true }),
+        "global",
+        true,
+      ),
     ).toEqual({
       kind: "action",
       action: "focus.toggle",
@@ -116,7 +120,13 @@ describe("keymapStore (Primary, decoupled)", () => {
       },
     });
 
-    const hatch = ev({ key: "Escape", code: "Escape", ctrlKey: true, altKey: true, shiftKey: true });
+    const hatch = ev({
+      key: "Escape",
+      code: "Escape",
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: true,
+    });
     expect(isEscapeHatchEvent(hatch)).toBe(true);
     expect(keymapStore.resolve(hatch, "global", true)).toBeNull();
     expect(keymapStore.isTerminalPassthrough(hatch, true)).toBe(false);

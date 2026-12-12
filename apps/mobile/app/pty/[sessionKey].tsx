@@ -117,9 +117,7 @@ export default function PtyDrawerScreen() {
   };
 
   const remainingSec =
-    grant && grant.expires_at_ms > nowMs
-      ? Math.ceil((grant.expires_at_ms - nowMs) / 1000)
-      : 0;
+    grant && grant.expires_at_ms > nowMs ? Math.ceil((grant.expires_at_ms - nowMs) / 1000) : 0;
 
   return (
     <View style={styles.screen}>
@@ -144,10 +142,7 @@ export default function PtyDrawerScreen() {
           </Pressable>
         )}
         {inputUnlocked && (
-          <Pressable
-            style={styles.relockBtn}
-            onPress={() => setBiometricAttestedAtMs(null)}
-          >
+          <Pressable style={styles.relockBtn} onPress={() => setBiometricAttestedAtMs(null)}>
             <Text style={styles.unlockBtnText}>Lock Back to Read-Only</Text>
           </Pressable>
         )}

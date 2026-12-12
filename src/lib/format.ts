@@ -57,7 +57,8 @@ export function formatClockMinutes(minutes: number): string {
 
 /** Inverse of `formatClockMinutes`; throws on anything but a valid 24-hour `HH:MM`. */
 export function parseClockMinutes(clock: string): number {
-  if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(clock)) throw new Error("Choose valid local quiet hours.");
+  if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(clock))
+    throw new Error("Choose valid local quiet hours.");
   const [h, m] = clock.split(":").map(Number);
   return h * 60 + m;
 }
@@ -83,7 +84,7 @@ export interface SignatureLabel {
  */
 export function signatureLabel(
   check: CommitSignatureCheck | null | undefined,
-  running = false
+  running = false,
 ): SignatureLabel {
   if (check === undefined) {
     return { text: running ? "Checking signature…" : "Signature not checked", ok: false };
@@ -92,7 +93,10 @@ export function signatureLabel(
   const kinds: readonly string[] = ["none", "pgp", "ssh", "x509", "other", "unknown"];
   if (!kinds.includes(check.signature)) return { text: "Signature status unknown", ok: false };
   if (check.signature === "none") return { text: "Unsigned", ok: false };
-  if (check.signature === "unknown" && (check.status === "none" || check.status === "cannot_check")) {
+  if (
+    check.signature === "unknown" &&
+    (check.status === "none" || check.status === "cannot_check")
+  ) {
     return { text: "Signature state unknown", ok: false };
   }
   switch (check.status) {

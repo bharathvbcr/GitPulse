@@ -24,14 +24,18 @@ export function safeText(value: unknown): string {
     if (BIDI_CONTROLS.includes(code) || code === 0x2028 || code === 0x2029) {
       return `\\u{${code.toString(16)}}`;
     }
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return `\\u{${code.toString(16).padStart(4, "0")}}`;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
+      return `\\u{${code.toString(16).padStart(4, "0")}}`;
     return char;
   }).join("");
 }
 
 /** A multi-line block of producer-owned text: line breaks and tabs kept, every other control visible. */
 export function safeBlock(value: string): string {
-  return value.split("\n").map((line) => line.split("\t").map(safeText).join("\t")).join("\n");
+  return value
+    .split("\n")
+    .map((line) => line.split("\t").map(safeText).join("\t"))
+    .join("\n");
 }
 
 /** The longest prefix of `value` within `maxBytes` of UTF-8, never splitting a code point. */
@@ -53,7 +57,11 @@ function utf8Prefix(value: string, maxBytes: number): string {
  * `note` when it clips. The result never exceeds `maxBytes`: a note that does
  * not fit is itself clipped.
  */
-export function clipUtf8(value: string, maxBytes: number, note: string): { text: string; clipped: boolean } {
+export function clipUtf8(
+  value: string,
+  maxBytes: number,
+  note: string,
+): { text: string; clipped: boolean } {
   const encoder = new TextEncoder();
   const limit = Math.max(0, maxBytes);
   if (encoder.encode(value).byteLength <= limit) return { text: value, clipped: false };
@@ -72,7 +80,9 @@ export function clipUtf8(value: string, maxBytes: number, note: string): { text:
 export function boundAgentPrompt(instructions: string, context: string, clipNote: string): string {
   const budget = AGENT_PROMPT_MAX_BYTES - new TextEncoder().encode(instructions + "\n\n").length;
   if (budget < 0) {
-    throw new Error(`Agent prompt instructions exceed the ${AGENT_PROMPT_MAX_BYTES}-byte launch ceiling`);
+    throw new Error(
+      `Agent prompt instructions exceed the ${AGENT_PROMPT_MAX_BYTES}-byte launch ceiling`,
+    );
   }
   return `${instructions}\n\n${clipUtf8(context, budget, clipNote).text}`;
 }

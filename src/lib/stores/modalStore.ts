@@ -75,7 +75,7 @@ function begin(options: PromptOptions): Promise<string | boolean | null> {
 /** Resolves with the trimmed-free raw string, or null on cancel/Escape/backdrop. */
 export function askText(options: Omit<TextPromptOptions, "mode">): Promise<string | null> {
   return begin({ ...options, mode: "text" }).then((value) =>
-    typeof value === "string" ? value : null
+    typeof value === "string" ? value : null,
   );
 }
 
@@ -96,7 +96,7 @@ export function askChoice(
   options: Omit<ConfirmPromptOptions, "mode" | "alternateLabel"> & { alternateLabel: string },
 ): Promise<"confirm" | "alternate" | null> {
   return begin({ ...options, mode: "confirm" }).then((value) =>
-    value === true ? "confirm" : value === ALTERNATE_ANSWER ? "alternate" : null
+    value === true ? "confirm" : value === ALTERNATE_ANSWER ? "alternate" : null,
   );
 }
 

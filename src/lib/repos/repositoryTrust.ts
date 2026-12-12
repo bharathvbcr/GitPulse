@@ -61,7 +61,9 @@ export function isAdmitted(preview: TrustPreview): boolean {
  * an agent or a terminal started in it needs. Never true of "inert".
  */
 export function isFullyTrusted(preview: TrustPreview): boolean {
-  return preview.scope === "checkout" || preview.scope === "repository" || preview.scope === "folder";
+  return (
+    preview.scope === "checkout" || preview.scope === "repository" || preview.scope === "folder"
+  );
 }
 
 /**
@@ -109,8 +111,10 @@ function extensionMessage(preview: TrustPreview): string {
  * came from a folder or from having nothing to run understated all of that.
  */
 export function revokeCopy(preview: TrustPreview): { message: string; alreadyAsking: boolean } {
-  const tail = " Already-running terminals and agent tasks retain their permissions; stop them separately if needed.";
-  const stops = "Git and Waylode's read tools stop working in it too, and only an explicit Trust ends that.";
+  const tail =
+    " Already-running terminals and agent tasks retain their permissions; stop them separately if needed.";
+  const stops =
+    "Git and Waylode's read tools stop working in it too, and only an explicit Trust ends that.";
   if (preview.scope === "none" && preview.always_ask) {
     return {
       alreadyAsking: true,
@@ -155,7 +159,12 @@ export function plainReason(text: string): string {
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
     const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
-    const bidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0x200e || code === 0x200f || code === 0x061c;
+    const bidi =
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0x200e ||
+      code === 0x200f ||
+      code === 0x061c;
     // Zero-width characters draw nothing, so they can hide a difference in a path or reason.
     const invisible = code >= 0x200b && code <= 0x200d;
     out += control || bidi || invisible ? " " : ch;
@@ -213,11 +222,16 @@ export function parentFolderOf(preview: TrustPreview): string | null {
  * else, including an inspection that could not run, offers nothing; a choice
  * the backend would refuse is not shown.
  */
-async function folderOffer(preview: TrustPreview, invokeFn: InvokeFn): Promise<FolderPreview | null> {
+async function folderOffer(
+  preview: TrustPreview,
+  invokeFn: InvokeFn,
+): Promise<FolderPreview | null> {
   const parent = parentFolderOf(preview);
   if (!parent) return null;
   try {
-    const folder = await invokeFn<FolderPreview | undefined>("cmd_inspect_trusted_folder", { path: parent });
+    const folder = await invokeFn<FolderPreview | undefined>("cmd_inspect_trusted_folder", {
+      path: parent,
+    });
     return folder && !folder.refused && !folder.trusted ? folder : null;
   } catch {
     return null;
@@ -249,7 +263,8 @@ export async function requestRepositoryTrust(
   // session (`offerExtension: false`) is satisfied by any approval that covers
   // this checkout: the extension to sibling worktrees is a separate decision
   // the sidebar banner offers, and a launch must not wait on it.
-  if (isFullyTrusted(preview) && (mode.offerExtension === false || !needsExtension(preview))) return preview.path;
+  if (isFullyTrusted(preview) && (mode.offerExtension === false || !needsExtension(preview)))
+    return preview.path;
 
   const extending = needsExtension(preview);
   const folder = extending || preview.always_ask ? null : await folderOffer(preview, invokeFn);
@@ -263,10 +278,16 @@ export async function requestRepositoryTrust(
   };
 
   if (folder) {
-    const choice = await askChoice({ ...options, alternateLabel: `Trust ${basename(folder.path) || "folder"}` });
+    const choice = await askChoice({
+      ...options,
+      alternateLabel: `Trust ${basename(folder.path) || "folder"}`,
+    });
     if (choice === null) return null;
     if (choice === "alternate") {
-      const granted = await invokeFn<boolean>("cmd_grant_trusted_folder", { path: folder.path, expectedIdentity: folder.identity });
+      const granted = await invokeFn<boolean>("cmd_grant_trusted_folder", {
+        path: folder.path,
+        expectedIdentity: folder.identity,
+      });
       if (granted === false) return null;
       // The folder is a different decision from the repository's, so it is read
       // back rather than assumed: only an approval that now covers this checkout
@@ -279,7 +300,10 @@ export async function requestRepositoryTrust(
   } else if (!(await askConfirm(options))) {
     return extending ? preview.path : null;
   }
-  await invokeFn("cmd_grant_repository_trust", { repoPath: preview.path, expectedIdentity: preview.identity });
+  await invokeFn("cmd_grant_repository_trust", {
+    repoPath: preview.path,
+    expectedIdentity: preview.identity,
+  });
   announceTrustGranted(preview.path);
   return preview.path;
 }

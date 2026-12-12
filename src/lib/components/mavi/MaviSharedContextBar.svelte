@@ -13,7 +13,9 @@
   let shares = $derived(maviStore.sharedContext[threadKey] ?? []);
 
   function size(text: string): string {
-    return text.length >= 1000 ? `${(text.length / 1000).toFixed(1)}k chars` : `${text.length} chars`;
+    return text.length >= 1000
+      ? `${(text.length / 1000).toFixed(1)}k chars`
+      : `${text.length} chars`;
   }
 </script>
 

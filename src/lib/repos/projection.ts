@@ -146,7 +146,16 @@ export function createSession(
 export interface ProjectionCache {
   tabs: readonly TabRecord[] | null;
   labels: Map<string, string>;
-  rows: Map<string, { tab: TabRecord; session: RepoSession | undefined; active: boolean; label: string; row: OpenRepoTab }>;
+  rows: Map<
+    string,
+    {
+      tab: TabRecord;
+      session: RepoSession | undefined;
+      active: boolean;
+      label: string;
+      row: OpenRepoTab;
+    }
+  >;
   /** The array `project` returned last, handed back while no row changed or moved. */
   openTabs: OpenRepoTab[] | null;
   /** Counts for the statuses array they were taken from; recounted only for a different array. */
@@ -207,7 +216,13 @@ export function project(
     const active = tab.id === internal.workspace.activeId;
     const label = labels.get(tab.path) ?? displayName(tab.path);
     const kept = cache.rows.get(tab.id);
-    if (kept && kept.tab === tab && kept.session === session && kept.active === active && kept.label === label) {
+    if (
+      kept &&
+      kept.tab === tab &&
+      kept.session === session &&
+      kept.active === active &&
+      kept.label === label
+    ) {
       return kept.row;
     }
     const built = projectTab(tab, session, active, label, options);
@@ -236,7 +251,9 @@ export function project(
 
 /** Ahead and behind of the session's current branch; null when it has none to measure. */
 function syncOf(session: RepoSession): { ahead: number; behind: number } | null {
-  const current = session.branches.find((item) => item.is_current || item.name === session.currentBranch);
+  const current = session.branches.find(
+    (item) => item.is_current || item.name === session.currentBranch,
+  );
   return current ? { ahead: current.ahead_count ?? 0, behind: current.behind_count ?? 0 } : null;
 }
 
@@ -247,33 +264,33 @@ function projectTab(
   label: string,
   options: PathIdentityOptions,
 ): OpenRepoTab {
-    const statuses = session?.statuses ?? [];
-    const family = familyFromCommonDir(session?.commonDir, options);
-    return {
-      id: tab.id,
-      path: tab.path,
-      name: session?.name ?? displayName(tab.path),
-      label,
-      pinned: tab.pinned,
-      group: tab.group ?? null,
-      color: normalizeTabColor(tab.color),
-      family: family?.key ?? null,
-      familyRoot: family?.root ?? null,
-      isActive,
-      isBare: session?.isBare ?? false,
-      isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
-      isLoading: session?.isLoading ?? false,
-      error: session?.error ?? null,
-      trustRequired: session?.trustRequired === true,
-      missing: session?.missing === true,
-      currentBranch: session?.currentBranch ?? null,
-      conflictedCount: statuses.filter((file) => file.is_conflicted).length,
-      changedCount: new Set(statuses.map((file) => file.path)).size,
-      watch: session?.watch.status ?? "unknown",
-      countsKnown: session?.hasHydrated === true,
-      sync: session?.hasHydrated === true ? syncOf(session) : null,
-      fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
-    };
+  const statuses = session?.statuses ?? [];
+  const family = familyFromCommonDir(session?.commonDir, options);
+  return {
+    id: tab.id,
+    path: tab.path,
+    name: session?.name ?? displayName(tab.path),
+    label,
+    pinned: tab.pinned,
+    group: tab.group ?? null,
+    color: normalizeTabColor(tab.color),
+    family: family?.key ?? null,
+    familyRoot: family?.root ?? null,
+    isActive,
+    isBare: session?.isBare ?? false,
+    isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
+    isLoading: session?.isLoading ?? false,
+    error: session?.error ?? null,
+    trustRequired: session?.trustRequired === true,
+    missing: session?.missing === true,
+    currentBranch: session?.currentBranch ?? null,
+    conflictedCount: statuses.filter((file) => file.is_conflicted).length,
+    changedCount: new Set(statuses.map((file) => file.path)).size,
+    watch: session?.watch.status ?? "unknown",
+    countsKnown: session?.hasHydrated === true,
+    sync: session?.hasHydrated === true ? syncOf(session) : null,
+    fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
+  };
 }
 
 /**

@@ -74,12 +74,7 @@ export function forwardGraphWheel(
   deltaMode: number,
   rowHeight: number,
 ): boolean {
-  const delta = normalizeWheelDelta(
-    deltaY,
-    deltaMode,
-    rowHeight,
-    scroller.clientHeight,
-  );
+  const delta = normalizeWheelDelta(deltaY, deltaMode, rowHeight, scroller.clientHeight);
   if (delta === 0) return false;
 
   const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
@@ -96,10 +91,7 @@ function scrollerMaxX(scroller: GraphGutterScroller): number {
 }
 
 /** Pans extra branch lanes inside the capped graph gutter. */
-export function panGraphHorizontally(
-  scroller: GraphGutterScroller,
-  deltaX: number,
-): boolean {
+export function panGraphHorizontally(scroller: GraphGutterScroller, deltaX: number): boolean {
   if (!Number.isFinite(deltaX) || deltaX === 0) return false;
   const max = scrollerMaxX(scroller);
   if (max <= 0) return false;
@@ -150,12 +142,7 @@ export function graphDragScrollLeft(
   return start - (to - from);
 }
 
-export function isGraphPanGesture(
-  startX: number,
-  startY: number,
-  x: number,
-  y: number,
-): boolean {
+export function isGraphPanGesture(startX: number, startY: number, x: number, y: number): boolean {
   const dx = (Number.isFinite(x) ? x : 0) - (Number.isFinite(startX) ? startX : 0);
   const dy = (Number.isFinite(y) ? y : 0) - (Number.isFinite(startY) ? startY : 0);
   return dx * dx + dy * dy >= GRAPH_PAN_THRESHOLD_PX * GRAPH_PAN_THRESHOLD_PX;
@@ -207,11 +194,7 @@ export function positionGraphTooltip(
     return { left: TOOLTIP_EDGE_GAP, top: TOOLTIP_EDGE_GAP, placement: "below", anchorX: 16 };
   }
   const maxLeft = Math.max(TOOLTIP_EDGE_GAP, viewportWidth - tooltipWidth - TOOLTIP_EDGE_GAP);
-  const left = clamp(
-    pointerX + TOOLTIP_POINTER_GAP,
-    TOOLTIP_EDGE_GAP,
-    maxLeft,
-  );
+  const left = clamp(pointerX + TOOLTIP_POINTER_GAP, TOOLTIP_EDGE_GAP, maxLeft);
   const fitsBelow =
     pointerY + TOOLTIP_POINTER_GAP + tooltipHeight <= viewportHeight - TOOLTIP_EDGE_GAP;
   const placement: TooltipPlacement = fitsBelow ? "below" : "above";

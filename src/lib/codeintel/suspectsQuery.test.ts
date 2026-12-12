@@ -61,7 +61,11 @@ function deferred<T>() {
 
 describe("answerFromPayload", () => {
   it("never claims fewer rows than it lists", () => {
-    const answer = answerFromPayload(payload([suspect("a"), suspect("b")], { total: 1 }), "f", "HEAD~5");
+    const answer = answerFromPayload(
+      payload([suspect("a"), suspect("b")], { total: 1 }),
+      "f",
+      "HEAD~5",
+    );
     expect(answer.total).toBe(2);
   });
 
@@ -177,7 +181,12 @@ describe("createSuspectsQuery", () => {
 
   it("does not run without a symptom", async () => {
     let called = false;
-    const q = createSuspectsQuery({ fetch: async () => ((called = true), payload([])) });
+    const q = createSuspectsQuery({
+      fetch: async () => {
+        called = true;
+        return payload([]);
+      },
+    });
     await q.run("/r");
     expect(called).toBe(false);
     expect(get(q).answer).toBeNull();

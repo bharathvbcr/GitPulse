@@ -29,14 +29,28 @@ describe("sendToAgentFromPage", () => {
   });
 
   it("reports a refusal from the panel (no live session) instead of staying silent", async () => {
-    const { value } = deps({ request: vi.fn(async () => { throw new Error("Open an agent or shell session first to send a reference."); }) });
+    const { value } = deps({
+      request: vi.fn(async () => {
+        throw new Error("Open an agent or shell session first to send a reference.");
+      }),
+    });
     await expect(sendToAgentFromPage("x", undefined, value)).resolves.toBe(false);
-    expect(value.report).toHaveBeenCalledWith(expect.stringContaining("Open an agent or shell session first"));
+    expect(value.report).toHaveBeenCalledWith(
+      expect.stringContaining("Open an agent or shell session first"),
+    );
   });
 
   it("reports a request that timed out or was cancelled, and one refused because another is waiting", async () => {
-    for (const reason of ["The terminal did not take the text in time.", "Terminal session canceled", "A terminal request is already waiting"]) {
-      const { value } = deps({ request: vi.fn(async () => { throw new Error(reason); }) });
+    for (const reason of [
+      "The terminal did not take the text in time.",
+      "Terminal session canceled",
+      "A terminal request is already waiting",
+    ]) {
+      const { value } = deps({
+        request: vi.fn(async () => {
+          throw new Error(reason);
+        }),
+      });
       await expect(sendToAgentFromPage("x", undefined, value)).resolves.toBe(false);
       expect(value.report).toHaveBeenCalledWith(expect.stringContaining(reason));
     }

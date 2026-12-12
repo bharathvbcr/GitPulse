@@ -235,7 +235,10 @@ const GITHUB_UNAVAILABLE_REASONS = new Set<GithubUnavailableReason>([
 
 function parseUnavailableReason(value: unknown): GithubUnavailableReason | undefined {
   if (value === undefined) return undefined;
-  if (typeof value === "string" && GITHUB_UNAVAILABLE_REASONS.has(value as GithubUnavailableReason)) {
+  if (
+    typeof value === "string" &&
+    GITHUB_UNAVAILABLE_REASONS.has(value as GithubUnavailableReason)
+  ) {
     return value as GithubUnavailableReason;
   }
   throw new Error("health: unavailable_reason was not a known reason");
@@ -290,10 +293,7 @@ function parseGithubSecurityEnvelope<TAlert>(
 
 /** Fail-closed unwrap of `cmd_github_dependabot_alerts`. */
 export function parseDependabotReport(value: unknown): DependabotReport {
-  return parseGithubSecurityEnvelope<DependabotAlertInfo>(
-    value,
-    "cmd_github_dependabot_alerts",
-  );
+  return parseGithubSecurityEnvelope<DependabotAlertInfo>(value, "cmd_github_dependabot_alerts");
 }
 
 /** Fail-closed unwrap of `cmd_github_code_scanning_alerts`. */
@@ -309,7 +309,10 @@ function parseNpmManifest(value: unknown): NpmManifest {
     throw new Error("health: manifest was corrupt");
   }
   const scripts = value.lifecycle_scripts;
-  if (scripts !== undefined && (!Array.isArray(scripts) || scripts.some((item) => typeof item !== "string"))) {
+  if (
+    scripts !== undefined &&
+    (!Array.isArray(scripts) || scripts.some((item) => typeof item !== "string"))
+  ) {
     throw new Error("health: lifecycle_scripts was not a string list");
   }
   const num = (key: string) => {
@@ -321,7 +324,8 @@ function parseNpmManifest(value: unknown): NpmManifest {
     name: typeof value.name === "string" ? value.name : "",
     version: typeof value.version === "string" ? value.version : "",
     private: value.private === true,
-    license: typeof value.license === "string" ? value.license : value.license === null ? null : undefined,
+    license:
+      typeof value.license === "string" ? value.license : value.license === null ? null : undefined,
     engines_node:
       typeof value.engines_node === "string"
         ? value.engines_node
@@ -329,7 +333,12 @@ function parseNpmManifest(value: unknown): NpmManifest {
           ? null
           : undefined,
     package_manager: typeof value.package_manager === "string" ? value.package_manager : "",
-    lockfile: typeof value.lockfile === "string" ? value.lockfile : value.lockfile === null ? null : undefined,
+    lockfile:
+      typeof value.lockfile === "string"
+        ? value.lockfile
+        : value.lockfile === null
+          ? null
+          : undefined,
     has_workspaces: value.has_workspaces === true,
     dep_count: num("dep_count"),
     dev_dep_count: num("dev_dep_count"),
@@ -371,7 +380,10 @@ function parseAudit(value: unknown): AuditSummary {
     moderate: num("moderate"),
     high: num("high"),
     critical: num("critical"),
-    unknown: typeof value.unknown === "number" && Number.isFinite(value.unknown) ? value.unknown : undefined,
+    unknown:
+      typeof value.unknown === "number" && Number.isFinite(value.unknown)
+        ? value.unknown
+        : undefined,
     total: value.total,
   };
 }
@@ -385,13 +397,21 @@ export function parseDepsHealthReport(value: unknown): DepsHealthReport {
   if (!isRecord(value)) {
     throw new Error("cmd_scan_deps_health returned no payload");
   }
-  if (typeof value.npm_cli_present !== "boolean" || typeof value.cargo_audit_present !== "boolean") {
+  if (
+    typeof value.npm_cli_present !== "boolean" ||
+    typeof value.cargo_audit_present !== "boolean"
+  ) {
     throw new Error("cmd_scan_deps_health omitted scanner presence");
   }
   if (!Array.isArray(value.manifests)) {
     throw new Error("cmd_scan_deps_health omitted manifests");
   }
-  if (!Array.isArray(value.ecosystems) || !Array.isArray(value.issues) || !Array.isArray(value.vulnerabilities) || !Array.isArray(value.outdated)) {
+  if (
+    !Array.isArray(value.ecosystems) ||
+    !Array.isArray(value.issues) ||
+    !Array.isArray(value.vulnerabilities) ||
+    !Array.isArray(value.outdated)
+  ) {
     throw new Error("cmd_scan_deps_health omitted a findings list");
   }
   if (typeof value.truncated !== "boolean") {
@@ -411,18 +431,37 @@ export function parseDepsHealthReport(value: unknown): DepsHealthReport {
     throw new Error("health: limit_notices was not a list");
   }
   return {
-    node_version: typeof value.node_version === "string" ? value.node_version : value.node_version === null ? null : undefined,
-    npm_version: typeof value.npm_version === "string" ? value.npm_version : value.npm_version === null ? null : undefined,
+    node_version:
+      typeof value.node_version === "string"
+        ? value.node_version
+        : value.node_version === null
+          ? null
+          : undefined,
+    npm_version:
+      typeof value.npm_version === "string"
+        ? value.npm_version
+        : value.npm_version === null
+          ? null
+          : undefined,
     npm_cli_present: value.npm_cli_present,
     bun_cli_present: typeof value.bun_cli_present === "boolean" ? value.bun_cli_present : undefined,
     cargo_audit_present: value.cargo_audit_present,
-    cargo_deny_present: typeof value.cargo_deny_present === "boolean" ? value.cargo_deny_present : undefined,
-    cargo_crev_present: typeof value.cargo_crev_present === "boolean" ? value.cargo_crev_present : undefined,
-    pip_audit_present: typeof value.pip_audit_present === "boolean" ? value.pip_audit_present : undefined,
-    govulncheck_present: typeof value.govulncheck_present === "boolean" ? value.govulncheck_present : undefined,
-    composer_present: typeof value.composer_present === "boolean" ? value.composer_present : undefined,
-    bundler_audit_present: typeof value.bundler_audit_present === "boolean" ? value.bundler_audit_present : undefined,
-    scanners_ran: value.scanners_ran === undefined ? undefined : stringArray(value.scanners_ran, "scanners_ran"),
+    cargo_deny_present:
+      typeof value.cargo_deny_present === "boolean" ? value.cargo_deny_present : undefined,
+    cargo_crev_present:
+      typeof value.cargo_crev_present === "boolean" ? value.cargo_crev_present : undefined,
+    pip_audit_present:
+      typeof value.pip_audit_present === "boolean" ? value.pip_audit_present : undefined,
+    govulncheck_present:
+      typeof value.govulncheck_present === "boolean" ? value.govulncheck_present : undefined,
+    composer_present:
+      typeof value.composer_present === "boolean" ? value.composer_present : undefined,
+    bundler_audit_present:
+      typeof value.bundler_audit_present === "boolean" ? value.bundler_audit_present : undefined,
+    scanners_ran:
+      value.scanners_ran === undefined
+        ? undefined
+        : stringArray(value.scanners_ran, "scanners_ran"),
     audit_complete: typeof value.audit_complete === "boolean" ? value.audit_complete : undefined,
     audit_coverage: auditCoverage,
     manifests: value.manifests.map(parseNpmManifest),

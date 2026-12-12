@@ -84,7 +84,6 @@
   const visibleRefs = $derived(refs.slice(0, 4));
   const hiddenRefCount = $derived(Math.max(0, refs.length - visibleRefs.length));
 
-
   function formatTimestamp(timestamp: number): string {
     const date = new Date(timestamp * 1000);
     if (!Number.isFinite(timestamp) || Number.isNaN(date.getTime())) return "Unknown time";

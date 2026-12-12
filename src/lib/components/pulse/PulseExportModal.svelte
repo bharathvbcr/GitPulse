@@ -76,10 +76,14 @@
       // A cancelled save panel is the person's choice, not a failure: say nothing.
       if (outcome.status === "saved") saveNote = { tone: "ok", text: `Saved ${outcome.fileName}.` };
       else if (outcome.status === "requested")
-        saveNote = { tone: "ok", text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.` };
+        saveNote = {
+          tone: "ok",
+          text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.`,
+        };
     } catch (error) {
       if (run !== saveRun) return;
       const copy = describeFailure({ verb: "save", object: "the card" }, error);
+      // biome-ignore format: pinned single-line assignment in src/lib/components/pulse/PulseExportModal.test.ts
       saveNote = { tone: "danger", text: copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline };
     }
   }

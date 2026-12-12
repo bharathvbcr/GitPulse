@@ -18,7 +18,10 @@
   let draft = $state("");
 
   function commit(raw: string) {
-    const next = raw.split(",").map((part) => part.trim()).filter(Boolean);
+    const next = raw
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
     if (!next.length) return;
     const merged = [...value];
     for (const label of next) {

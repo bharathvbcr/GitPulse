@@ -43,12 +43,7 @@ export interface HibernationSnapshot {
   saved_at_ms: number;
 }
 
-export type MainWindowLifecycle =
-  | "visible"
-  | "hidden"
-  | "hibernating"
-  | "hibernated"
-  | "waking";
+export type MainWindowLifecycle = "visible" | "hidden" | "hibernating" | "hibernated" | "waking";
 
 export type PendingMainEvent =
   | { kind: "open_repo"; payload: string }
@@ -104,7 +99,11 @@ export interface IdleShedderWiringDeps {
   activeRepo?: () => string | null;
   openRepoPaths?: () => readonly string[];
   repoTrustRequired?: () => boolean;
-  graphFilter?: () => { searchQuery: string; selectedBranch: string | null; refScope: "named" | "all" };
+  graphFilter?: () => {
+    searchQuery: string;
+    selectedBranch: string | null;
+    refScope: "named" | "all";
+  };
   hasOpenModal?: () => boolean;
   gitMutationCount?: () => number;
   pendingFileSaves?: () => number;
@@ -243,12 +242,10 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
   const writeWakeHint = deps.writeWakeHint ?? writeWakeSkeletonHint;
   const now = deps.now ?? (deps.timers ? () => deps.timers!.now() : () => Date.now());
 
-  const activeRepo =
-    deps.activeRepo ?? (() => get(repoStore).currentPath ?? null);
+  const activeRepo = deps.activeRepo ?? (() => get(repoStore).currentPath ?? null);
   const openRepoPaths =
     deps.openRepoPaths ?? (() => get(repoStore).openTabs.map((tab) => tab.path));
-  const repoTrustRequired =
-    deps.repoTrustRequired ?? (() => get(repoStore).trustRequired);
+  const repoTrustRequired = deps.repoTrustRequired ?? (() => get(repoStore).trustRequired);
   const graphFilter =
     deps.graphFilter ??
     (() => {
@@ -332,9 +329,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
           : editorFileSaveQueue.pending;
         if (pendingSaves > 0) return "Editor file save in progress";
 
-        const unsaved = deps.hasUnsavedDrafts
-          ? deps.hasUnsavedDrafts()
-          : hasUnsavedEditorDrafts();
+        const unsaved = deps.hasUnsavedDrafts ? deps.hasUnsavedDrafts() : hasUnsavedEditorDrafts();
         if (unsaved) return "Unsaved editor drafts";
 
         if (isPromptOpen() || deps.hasOpenModal?.()) {

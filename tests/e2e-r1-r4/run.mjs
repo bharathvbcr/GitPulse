@@ -14,12 +14,7 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
 const CONFIG_REL = "tests/e2e-r1-r4/vitest.config.ts";
-const DEFAULT_CARGO_TARGET_DIR = path.join(
-  REPO_ROOT,
-  ".gitpulse",
-  "scratch",
-  "target-e2e",
-);
+const DEFAULT_CARGO_TARGET_DIR = path.join(REPO_ROOT, ".gitpulse", "scratch", "target-e2e");
 
 function parseArgs(argv) {
   let tier = null;
@@ -57,7 +52,9 @@ function parseArgs(argv) {
       }
       tier = value;
     } else if (arg === "--req" || arg.startsWith("--req=")) {
-      const value = (arg.startsWith("--req=") ? arg.slice("--req=".length) : argv[++i])?.toUpperCase();
+      const value = (
+        arg.startsWith("--req=") ? arg.slice("--req=".length) : argv[++i]
+      )?.toUpperCase();
       if (!value || !["R1", "R2", "R3", "R4"].includes(value)) {
         throw new Error(`Invalid --req value "${value ?? ""}"; expected R1, R2, R3, or R4`);
       }

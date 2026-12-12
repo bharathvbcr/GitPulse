@@ -3,7 +3,11 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
+  import {
+    nativeRenderingBoot,
+    nativeRenderingStatus,
+    type FlagStatus,
+  } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
   import { parseHex } from "../ui/color/oklch";
   import {
@@ -90,12 +94,13 @@
     { value: "reduced", label: "Reduced", title: "Always draw solid surfaces" },
   ] as const;
 
-  const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] =
-    [500, 1000, 2000, 4000, 5000, 10000, 20000].map((rows) => ({
-      value: String(rows),
-      label: rows.toLocaleString("en-US"),
-      title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
-    }));
+  const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] = [
+    500, 1000, 2000, 4000, 5000, 10000, 20000,
+  ].map((rows) => ({
+    value: String(rows),
+    label: rows.toLocaleString("en-US"),
+    title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
+  }));
 
   const TIMESTAMP_OPTIONS: readonly { value: TimestampStyle; label: string; title: string }[] = [
     { value: "relative", label: "Relative", title: "How long ago, e.g. 3d ago" },
@@ -110,7 +115,8 @@
     {
       value: "three-line",
       label: "Three lines",
-      title: "Name on its own line, churn and counts on the second, last commit age and author on the third",
+      title:
+        "Name on its own line, churn and counts on the second, last commit age and author on the third",
     },
     {
       value: "two-line",
@@ -166,7 +172,10 @@
   // An imported theme brings its own accent; with the default preset still
   // selected, that accent is what draws, so no swatch may read as picked.
   const themeDrawsAccent = $derived(
-    prefs.customTheme !== null && prefs.customTheme.appearance === theme && prefs.customAccent === "" && prefs.accent === "blue",
+    prefs.customTheme !== null &&
+      prefs.customTheme.appearance === theme &&
+      prefs.customAccent === "" &&
+      prefs.accent === "blue",
   );
   // Drafts follow the stored value, but only when that value itself changes:
   // reading the whole preference object here would reset a half-typed field on
@@ -226,11 +235,12 @@
   const monoInstalled = $derived(installed(prefs.fontMono));
 
   // --- shape ------------------------------------------------------------------
-  const CORNER_OPTIONS: readonly { value: string; label: string; title: string }[] = CORNER_STYLES.map((style) => ({
-    value: style.id,
-    label: style.label,
-    title: `Corner radius ${style.scale}× the default`,
-  }));
+  const CORNER_OPTIONS: readonly { value: string; label: string; title: string }[] =
+    CORNER_STYLES.map((style) => ({
+      value: style.id,
+      label: style.label,
+      title: `Corner radius ${style.scale}× the default`,
+    }));
   const cornerId = $derived(
     CORNER_STYLES.find((style) => Math.abs(style.scale - prefs.radiusScale) < 1e-6)?.id ?? "",
   );

@@ -309,10 +309,12 @@ function rasterizeBadge(spec, size, opts) {
   const circle = spec.circle;
   const transform = parseTransform(spec.artTransform.badge);
 
-  const strokeStops = spec.gradient.stops.map((/** @type {{ offset: string, color: string }} */ s) => ({
-    t: Number.parseFloat(s.offset) / 100,
-    rgb: parseHex(s.color),
-  }));
+  const strokeStops = spec.gradient.stops.map(
+    (/** @type {{ offset: string, color: string }} */ s) => ({
+      t: Number.parseFloat(s.offset) / 100,
+      rgb: parseHex(s.color),
+    }),
+  );
   const plateStops = [
     { t: 0, rgb: parseHex(spec.plate.dark[0]) },
     { t: 1, rgb: parseHex(spec.plate.dark[1]) },
@@ -348,7 +350,15 @@ function rasterizeBadge(spec, size, opts) {
 
           // Plate containment in global 32x32 viewBox (supports Apple HIG squircle padding)
           if (opts.rounded || inset > 0) {
-            const dPlate = sdfRoundedRect(svgX, svgY, plateOriginSvg, plateOriginSvg, plateSpanSvg, plateSpanSvg, rxSvg);
+            const dPlate = sdfRoundedRect(
+              svgX,
+              svgY,
+              plateOriginSvg,
+              plateOriginSvg,
+              plateSpanSvg,
+              plateSpanSvg,
+              rxSvg,
+            );
             if (dPlate > 0) continue;
           }
 
@@ -661,10 +671,7 @@ function updateIndexHtml(existingHtml, spec) {
           <circle cx="${fmtCoord(c.cx)}" cy="${fmtCoord(c.cy)}" r="${fmtCoord(c.r)}" fill="url(#gp-boot-stroke)" />
         </g>
       </svg>`;
-  return faviconUpdated.replace(
-    /<svg class="gp-boot-logo"[\s\S]*?<\/svg>/,
-    bootSvgBlock,
-  );
+  return faviconUpdated.replace(/<svg class="gp-boot-logo"[\s\S]*?<\/svg>/, bootSvgBlock);
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -773,7 +780,14 @@ function icnsContent(buf) {
 export function sameAssetContent(relPath, current, expected) {
   if (current.equals(expected)) return true;
   const ext = path.extname(relPath).toLowerCase();
-  const content = ext === ".png" ? pngContent : ext === ".ico" ? icoContent : ext === ".icns" ? icnsContent : null;
+  const content =
+    ext === ".png"
+      ? pngContent
+      : ext === ".ico"
+        ? icoContent
+        : ext === ".icns"
+          ? icnsContent
+          : null;
   if (!content) return false;
   const a = content(current);
   const b = content(expected);
@@ -818,7 +832,9 @@ function main() {
       encodePngRgba(sz, sz, rasterizeBadge(spec, sz, { rounded: false, border: false })),
     );
   }
-  const icoBuf = encodeIco([16, 24, 32, 48, 64, 256].map((size) => ({ size, png: squarePngs.get(size) })));
+  const icoBuf = encodeIco(
+    [16, 24, 32, 48, 64, 256].map((size) => ({ size, png: squarePngs.get(size) })),
+  );
 
   // Apple HIG squircle-padded icons for icon.icns (~824/1024 inside 1024x1024, rx=185/1024)
   const insetRatio = (spec.macIcon.size - spec.macIcon.plateSize) / (2 * spec.macIcon.size);

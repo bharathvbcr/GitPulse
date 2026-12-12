@@ -16,7 +16,10 @@ import type { TaskRun } from "./client";
  * live runs. A GitPulse lane with no live attempt answers undefined: its
  * attempt ended (its worktree stays on disk), which a live read cannot name.
  */
-export function liveRunIn<T extends Pick<TaskRun, "cwd">>(path: string, runs: readonly T[]): T | undefined {
+export function liveRunIn<T extends Pick<TaskRun, "cwd">>(
+  path: string,
+  runs: readonly T[],
+): T | undefined {
   const opts = { caseInsensitive: isCaseInsensitiveFs() };
   const key = identityKey(path, opts);
   return key ? runs.find((run) => identityKey(run.cwd, opts) === key) : undefined;

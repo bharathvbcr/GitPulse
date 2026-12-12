@@ -47,17 +47,30 @@ export function createBusyGrace(clock: () => number = () => Date.now()): BusyGra
   let streakAt = 0;
   let holding = false;
   return {
-    succeeded() { goodAt = clock(); failures = 0; holding = false; },
+    succeeded() {
+      goodAt = clock();
+      failures = 0;
+      holding = false;
+    },
     failed(cause) {
       if (goodAt !== null && isBusy(cause)) {
         if (failures === 0) streakAt = clock();
         failures += 1;
-        if (failures < BUSY_GRACE_FAILURES || clock() - streakAt < BUSY_GRACE_MS) { holding = true; return true; }
+        if (failures < BUSY_GRACE_FAILURES || clock() - streakAt < BUSY_GRACE_MS) {
+          holding = true;
+          return true;
+        }
       }
-      goodAt = null; failures = 0; holding = false;
+      goodAt = null;
+      failures = 0;
+      holding = false;
       return false;
     },
-    forget() { goodAt = null; failures = 0; holding = false; },
+    forget() {
+      goodAt = null;
+      failures = 0;
+      holding = false;
+    },
     held: () => (holding ? goodAt : null),
   };
 }

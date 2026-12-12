@@ -41,7 +41,12 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MSI_MAJOR_MINOR_MAX = 255;
 const MSI_FIELD_MAX = 65535;
-const DOC_LINK_FILES = ["README.md", "docs/README.md", "docs/INSTALLATION.md", "wiki/Installation.md"];
+const DOC_LINK_FILES = [
+  "README.md",
+  "docs/README.md",
+  "docs/INSTALLATION.md",
+  "wiki/Installation.md",
+];
 
 /**
  * Normalize and validate a target version (accepting `X.Y.Z`, `X.Y.Z-beta.N`,
@@ -61,7 +66,11 @@ export function validateTargetVersion(raw) {
       reason: `version ${JSON.stringify(raw)} must be <major>.<minor>.<patch> or <major>.<minor>.<patch>-beta.<n> (1..${MSI_FIELD_MAX})`,
     };
   }
-  if (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX) {
+  if (
+    parsed.major > MSI_MAJOR_MINOR_MAX ||
+    parsed.minor > MSI_MAJOR_MINOR_MAX ||
+    parsed.patch > MSI_FIELD_MAX
+  ) {
     return {
       ok: false,
       reason: `version ${version} exceeds MSI version limits (major/minor <= ${MSI_MAJOR_MINOR_MAX}, patch <= ${MSI_FIELD_MAX})`,
@@ -120,7 +129,10 @@ export function rewriteCargoLockVersion(source, crateName, nextVersion) {
       throw new Error(`Cargo.lock block for ${crateName} has no version line`);
     }
     replaced = true;
-    const rewrittenBody = upToNextSection.replace(/^(version\s*=\s*)"[^"]*"/m, `$1"${nextVersion}"`);
+    const rewrittenBody = upToNextSection.replace(
+      /^(version\s*=\s*)"[^"]*"/m,
+      `$1"${nextVersion}"`,
+    );
     return `[[package]]${rewrittenBody}${header.slice(upToNextSection.length)}`;
   });
   if (!replaced) throw new Error(`Cargo.lock has no [[package]] entry for ${crateName}`);
@@ -177,7 +189,10 @@ export function promoteChangelog(markdown, version, date) {
       break;
     }
   }
-  const body = lines.slice(unreleasedIndex + 1, nextHeading).join("\n").trim();
+  const body = lines
+    .slice(unreleasedIndex + 1, nextHeading)
+    .join("\n")
+    .trim();
   if (!body) {
     throw new Error("CHANGELOG.md ## [Unreleased] section is empty; nothing to promote");
   }
@@ -185,18 +200,25 @@ export function promoteChangelog(markdown, version, date) {
   const versionLinkPrefix = `[${version}]:`;
   const hasVersionLink = rest.some((line) => line.startsWith(versionLinkPrefix));
   const unreleasedLinkIdx = rest.findIndex((line) =>
-    /^\[Unreleased\]:\s+(https?:\/\/\S+?)\/compare\/(v[^\s.]+(?:\.[^\s.]+)*)\.\.\.HEAD\s*$/i.test(line),
+    /^\[Unreleased\]:\s+(https?:\/\/\S+?)\/compare\/(v[^\s.]+(?:\.[^\s.]+)*)\.\.\.HEAD\s*$/i.test(
+      line,
+    ),
   );
   if (unreleasedLinkIdx !== -1) {
-    const match = /^(\[Unreleased\]:\s+)(https?:\/\/\S+?)\/compare\/(v[^\s.]+(?:\.[^\s.]+)*)\.\.\.HEAD\s*$/i.exec(
-      rest[unreleasedLinkIdx],
-    );
+    const match =
+      /^(\[Unreleased\]:\s+)(https?:\/\/\S+?)\/compare\/(v[^\s.]+(?:\.[^\s.]+)*)\.\.\.HEAD\s*$/i.exec(
+        rest[unreleasedLinkIdx],
+      );
     if (match) {
       const [, prefix, repoBase, prevTag] = match;
       const nextTag = `v${version}`;
       rest[unreleasedLinkIdx] = `${prefix}${repoBase}/compare/${nextTag}...HEAD`;
       if (!hasVersionLink) {
-        rest.splice(unreleasedLinkIdx + 1, 0, `[${version}]: ${repoBase}/compare/${prevTag}...${nextTag}`);
+        rest.splice(
+          unreleasedLinkIdx + 1,
+          0,
+          `[${version}]: ${repoBase}/compare/${prevTag}...${nextTag}`,
+        );
       }
     }
   }
@@ -229,7 +251,9 @@ export function scanDocReleaseLinks(root, nextVersion) {
     if (!existsSync(full)) continue;
     const lines = readFileSync(full, "utf8").split(/\r?\n/);
     lines.forEach((line, index) => {
-      for (const match of line.matchAll(/\/releases\/tag\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[1-9][0-9]*)?)/g)) {
+      for (const match of line.matchAll(
+        /\/releases\/tag\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[1-9][0-9]*)?)/g,
+      )) {
         if (match[1] !== expectedTag) {
           hits.push({ file: rel, line: index + 1, tag: match[1] });
         }
@@ -331,7 +355,11 @@ export function bumpReleaseVersion(options) {
       bundle.targets = isBeta ? [...BETA_BUNDLE_TARGETS] : "all";
       const expectedWix = msiVersion(version);
       if (expectedWix !== null) {
-        if (!bundle.windows || typeof bundle.windows !== "object" || Array.isArray(bundle.windows)) {
+        if (
+          !bundle.windows ||
+          typeof bundle.windows !== "object" ||
+          Array.isArray(bundle.windows)
+        ) {
           bundle.windows = {};
         }
         const windows = /** @type {Record<string, unknown>} */ (bundle.windows);
@@ -340,7 +368,11 @@ export function bumpReleaseVersion(options) {
         }
         const wix = /** @type {Record<string, unknown>} */ (windows.wix);
         wix.version = expectedWix;
-      } else if (bundle.windows && typeof bundle.windows === "object" && !Array.isArray(bundle.windows)) {
+      } else if (
+        bundle.windows &&
+        typeof bundle.windows === "object" &&
+        !Array.isArray(bundle.windows)
+      ) {
         const windows = /** @type {Record<string, unknown>} */ (bundle.windows);
         if (windows.wix && typeof windows.wix === "object" && !Array.isArray(windows.wix)) {
           const wix = /** @type {Record<string, unknown>} */ (windows.wix);
@@ -367,8 +399,13 @@ export function bumpReleaseVersion(options) {
     if (manifestText !== null) plan(manifest, (src) => rewriteCargoTomlVersion(src, version));
     plan(lock, (src) => {
       let next = src;
-      if (parseCargoLockVersion(next, CRATE_NAME) !== null) next = rewriteCargoLockVersion(next, CRATE_NAME, version);
-      if (companionName && companionName !== CRATE_NAME && parseCargoLockVersion(next, companionName) !== null) {
+      if (parseCargoLockVersion(next, CRATE_NAME) !== null)
+        next = rewriteCargoLockVersion(next, CRATE_NAME, version);
+      if (
+        companionName &&
+        companionName !== CRATE_NAME &&
+        parseCargoLockVersion(next, companionName) !== null
+      ) {
         next = rewriteCargoLockVersion(next, companionName, version);
       }
       return next;
@@ -403,10 +440,19 @@ export function bumpReleaseVersion(options) {
     const file = path.join(root, relPath);
     if (!existsSync(file)) continue;
     const raw = readFileSync(file, "utf8");
-    const parsed = /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (JSON.parse(raw));
+    const parsed =
+      /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (
+        JSON.parse(raw)
+      );
     const hasTop = typeof parsed.version === "string";
-    const hasMeta = Boolean(parsed.metadata && typeof parsed.metadata === "object" && typeof parsed.metadata.version === "string");
-    const hasPlugin = Array.isArray(parsed.plugins) && parsed.plugins.some((p) => p && typeof p === "object" && typeof p.version === "string");
+    const hasMeta = Boolean(
+      parsed.metadata &&
+        typeof parsed.metadata === "object" &&
+        typeof parsed.metadata.version === "string",
+    );
+    const hasPlugin =
+      Array.isArray(parsed.plugins) &&
+      parsed.plugins.some((p) => p && typeof p === "object" && typeof p.version === "string");
     if (!hasTop && !hasMeta && !hasPlugin) continue;
     plan(file, (src) =>
       rewriteJson(src, (doc) => {
@@ -514,17 +560,31 @@ export function parseArgs(argv) {
 export function usage() {
   return formatUsage({
     name: "bump-release-version",
-    summary: "Bump every app, crate, lockfile, and plugin manifest to one release version and toggle beta/stable MSI & bundle targets.",
+    summary:
+      "Bump every app, crate, lockfile, and plugin manifest to one release version and toggle beta/stable MSI & bundle targets.",
     flags: [
-      { flag: "<version>", description: "target version: X.Y.Z or X.Y.Z-beta.N (leading v accepted)" },
-      { flag: "--dry-run", description: "compute and report planned edits without modifying files" },
-      { flag: "--promote-changelog", description: "promote CHANGELOG.md ## [Unreleased] into ## [<version>] - <date>" },
-      { flag: "--date <YYYY-MM-DD>", description: "release date for --promote-changelog (default: today UTC)" },
+      {
+        flag: "<version>",
+        description: "target version: X.Y.Z or X.Y.Z-beta.N (leading v accepted)",
+      },
+      {
+        flag: "--dry-run",
+        description: "compute and report planned edits without modifying files",
+      },
+      {
+        flag: "--promote-changelog",
+        description: "promote CHANGELOG.md ## [Unreleased] into ## [<version>] - <date>",
+      },
+      {
+        flag: "--date <YYYY-MM-DD>",
+        description: "release date for --promote-changelog (default: today UTC)",
+      },
       { flag: "--root <dir>", description: "repository root to resolve manifests from" },
       { flag: "--json", description: "print machine-readable JSON result" },
       { flag: "--help, -h", description: "print this message and exit 0" },
     ],
-    exits: "0 bumped (or dry-run valid) · 1 invalid version or post-check violation · 2 bad arguments or internal error",
+    exits:
+      "0 bumped (or dry-run valid) · 1 invalid version or post-check violation · 2 bad arguments or internal error",
   });
 }
 

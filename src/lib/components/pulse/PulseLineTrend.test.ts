@@ -26,7 +26,9 @@ describe("PulseLineTrend component", () => {
   });
 
   it("only reconstructs the LOC trend when a total is actually known", () => {
-    expect(source).toMatch(/locStatus === "ok" \|\| locStatus === "partial"\s*\?\s*computeLocTrend/);
+    expect(source).toMatch(
+      /locStatus === "ok" \|\| locStatus === "partial"\s*\?\s*computeLocTrend/,
+    );
   });
 
   it("labels each weekly column for assistive tech", () => {

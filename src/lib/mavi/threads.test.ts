@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  readThreadRecords,
+  statusTone,
+  targetLabel,
+  THREADS_STORAGE_KEY,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -31,7 +39,10 @@ const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord =>
 describe("thread records in storage", () => {
   it("round-trip, newest first", () => {
     const storage = new MemoryStorage();
-    writeThreadRecords(storage, [record("old", { lastActivityAt: 1 }), record("new", { lastActivityAt: 9 })]);
+    writeThreadRecords(storage, [
+      record("old", { lastActivityAt: 1 }),
+      record("new", { lastActivityAt: 9 }),
+    ]);
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
@@ -46,7 +57,13 @@ describe("thread records in storage", () => {
         { key: "bad-target", target: { kind: "ftp" } },
         // A session id the host never issues, a conversation id that is not a
         // uuid, and missing fields: kept as a record, with those fields cleared.
-        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "nope", title: 7 },
+        {
+          key: "loose",
+          target: { kind: "ssh", host: "gpu", dir: "~/x" },
+          sessionId: "s1",
+          conversationId: "nope",
+          title: 7,
+        },
       ]),
     );
     expect(readThreadRecords(storage)).toEqual([
@@ -76,7 +93,15 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage)).toEqual([]);
     // Writing without storage, or into storage that refuses, does not throw.
     writeThreadRecords(null, [record("a")]);
-    writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
+    writeThreadRecords(
+      {
+        getItem: () => null,
+        setItem: () => {
+          throw new Error("full");
+        },
+      },
+      [record("a")],
+    );
   });
 });
 
@@ -94,15 +119,10 @@ describe("labels", () => {
   });
 
   it("gives every status a tone", () => {
-    expect(["needs_you", "working", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
-      "warn",
-      "accent",
-      "accent",
-      "danger",
-      "ok",
-      "ok",
-      "muted",
-      "muted",
-    ]);
+    expect(
+      ["needs_you", "working", "background", "failed", "review", "done", "idle", "not_running"].map(
+        (s) => statusTone(s as never),
+      ),
+    ).toEqual(["warn", "accent", "accent", "danger", "ok", "ok", "muted", "muted"]);
   });
 });

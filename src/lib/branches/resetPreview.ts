@@ -35,7 +35,10 @@ export function describeResetPreview(
     );
   }
   if (preview.gaining_total > 0) {
-    lines.push("", `The branch would gain ${plural(preview.gaining_total, "commit")} it does not have now.`);
+    lines.push(
+      "",
+      `The branch would gain ${plural(preview.gaining_total, "commit")} it does not have now.`,
+    );
   }
   if (!preview.branch) {
     lines.push("", "HEAD is detached, so no branch moves — only HEAD.");

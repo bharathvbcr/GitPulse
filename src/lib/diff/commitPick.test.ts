@@ -5,13 +5,20 @@ import type { CommitFileChange } from "../stores/graphStore";
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
   return { promise, resolve, reject };
 }
 const file = (path: string) => ({ path }) as unknown as CommitFileChange;
 
 function setup(listFiles: (repo: string, commit: string) => Promise<CommitFileChange[]>) {
-  const state = { repo: "/r" as string | null, reads: [] as CommitFilesRead[], opened: [] as string[] };
+  const state = {
+    repo: "/r" as string | null,
+    reads: [] as CommitFilesRead[],
+    opened: [] as string[],
+  };
   const pick = createCommitPicker({
     repo: () => state.repo,
     listFiles,
@@ -49,14 +56,17 @@ describe("ft-038e6ba5 commit quick picks", () => {
   });
 
   it("a failed list opens nothing and is recorded as an error, not as no files", async () => {
-    const { state, pick } = setup(async () => { throw new Error("git: bad object"); });
+    const { state, pick } = setup(async () => {
+      throw new Error("git: bad object");
+    });
     expect(await pick("A")).toBe("failed");
     expect(state.opened).toEqual([]);
     expect(state.reads).toEqual([{ commitId: "A", files: null, error: "git: bad object" }]);
   });
 
   it("a retry after a failure opens the commit", async () => {
-    const list = vi.fn<(r: string, c: string) => Promise<CommitFileChange[]>>()
+    const list = vi
+      .fn<(r: string, c: string) => Promise<CommitFileChange[]>>()
       .mockRejectedValueOnce(new Error("busy"))
       .mockResolvedValueOnce([file("x.txt")]);
     const { state, pick } = setup(list);
@@ -75,8 +85,12 @@ describe("ft-038e6ba5 commit quick picks", () => {
     const list = vi.fn(async () => [file("n.txt")]);
     const opened: string[] = [];
     const pick = createCommitPicker({
-      repo: () => "/r", listFiles: list, cached: () => [file("c.txt")], remember: () => {},
-      openFile: (_c, p) => opened.push(p), openCommit: () => {},
+      repo: () => "/r",
+      listFiles: list,
+      cached: () => [file("c.txt")],
+      remember: () => {},
+      openFile: (_c, p) => opened.push(p),
+      openCommit: () => {},
     });
     expect(await pick("A")).toBe("opened");
     expect(list).not.toHaveBeenCalled();

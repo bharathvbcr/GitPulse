@@ -6,10 +6,19 @@ import { presetById } from "../../ui/appearance/presets";
 import { MAX_SAVED_THEMES } from "../../ui/appearance/savedThemes";
 import { APPEARANCE_DEFAULTS } from "../../ui/appearance/apply";
 import { themeToPatch } from "../../ui/appearance/themeFile";
-import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "../../ui/appearance/themeSchema";
+import {
+  THEME_SCHEMA_ID,
+  validateTheme,
+  type GitPulseTheme,
+} from "../../ui/appearance/themeSchema";
 
 function theme(name: string, appearance: "dark" | "light" = "dark"): GitPulseTheme {
-  const checked = validateTheme({ schema: THEME_SCHEMA_ID, name, appearance, colors: { base: "#101418", accent: "#4cc9ff" } });
+  const checked = validateTheme({
+    schema: THEME_SCHEMA_ID,
+    name,
+    appearance,
+    colors: { base: "#101418", accent: "#4cc9ff" },
+  });
   if (!checked.ok) throw new Error("fixture invalid");
   return checked.theme;
 }
@@ -45,7 +54,8 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     expect(interfaceStore.saveTheme(theme("A"))).toBe("added");
     expect(interfaceStore.saveTheme(theme("a"))).toBe("replaced");
     expect(get(interfaceStore).savedThemes.map((entry) => entry.name)).toEqual(["a"]);
-    for (let index = 1; index < MAX_SAVED_THEMES; index += 1) interfaceStore.saveTheme(theme(`T${index}`));
+    for (let index = 1; index < MAX_SAVED_THEMES; index += 1)
+      interfaceStore.saveTheme(theme(`T${index}`));
     expect(get(interfaceStore).savedThemes).toHaveLength(MAX_SAVED_THEMES);
     expect(interfaceStore.saveTheme(theme("One too many"))).toBe("full");
     expect(get(interfaceStore).savedThemes).toHaveLength(MAX_SAVED_THEMES);

@@ -105,7 +105,10 @@ let standing = $state.raw<Readonly<Partial<Record<ViewTab, () => StandingFilter 
  * here. Where the field is not that filter, it shows the chip, so an applied
  * filter never narrows a list out of sight.
  */
-export function registerStandingFilter(view: ViewTab, read: () => StandingFilter | null): () => void {
+export function registerStandingFilter(
+  view: ViewTab,
+  read: () => StandingFilter | null,
+): () => void {
   // Untracked for the reason registerPageSearch gives.
   untrack(() => {
     standing = { ...standing, [view]: read };
@@ -114,7 +117,10 @@ export function registerStandingFilter(view: ViewTab, read: () => StandingFilter
     untrack(() => {
       if (standing[view] !== read) return;
       const rest: Partial<Record<ViewTab, () => StandingFilter | null>> = {};
-      for (const [key, value] of Object.entries(standing) as [ViewTab, () => StandingFilter | null][]) {
+      for (const [key, value] of Object.entries(standing) as [
+        ViewTab,
+        () => StandingFilter | null,
+      ][]) {
         if (key !== view) rest[key] = value;
       }
       standing = rest;

@@ -79,7 +79,10 @@ describe("interfaceStore layout, section and profile preferences", () => {
   it("records a key override, clears it with null or an empty chord, and resets every override", () => {
     interfaceStore.setKeymapOverride("palette.open", "Mod+K");
     interfaceStore.setKeymapOverride("agent.next", "Mod+]");
-    expect(get(interfaceStore).keymapOverrides).toEqual({ "palette.open": "Mod+K", "agent.next": "Mod+]" });
+    expect(get(interfaceStore).keymapOverrides).toEqual({
+      "palette.open": "Mod+K",
+      "agent.next": "Mod+]",
+    });
     interfaceStore.setKeymapOverride("palette.open", null);
     expect(get(interfaceStore).keymapOverrides).toEqual({ "agent.next": "Mod+]" });
     interfaceStore.setKeymapOverride("agent.next", "");
@@ -147,7 +150,13 @@ describe("interfaceStore layout, section and profile preferences", () => {
   });
 
   it("restores user defaults while keeping saved profiles", () => {
-    interfaceStore.saveProfile({ id: "keep", name: "Keep", schema: "waylode-profile/1", createdAt: 2, payload: {} });
+    interfaceStore.saveProfile({
+      id: "keep",
+      name: "Keep",
+      schema: "waylode-profile/1",
+      createdAt: 2,
+      payload: {},
+    });
     interfaceStore.setZenMode(true);
     interfaceStore.setFieldHue(200);
     interfaceStore.setWallpaperMotion(false);
@@ -175,13 +184,19 @@ describe("interfaceStore layout, section and profile preferences", () => {
 describe("interfaceStore across windows", () => {
   it("takes the preferences another window saved, and ignores other keys and cleared values", async () => {
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
-    const listeners = new Map<string, (event: { key: string | null; newValue: string | null }) => void>();
+    const listeners = new Map<
+      string,
+      (event: { key: string | null; newValue: string | null }) => void
+    >();
     try {
       const storage = memoryStorage({});
       Object.defineProperty(globalThis, "window", {
         value: {
           localStorage: storage,
-          addEventListener: (type: string, handler: (event: { key: string | null; newValue: string | null }) => void) => {
+          addEventListener: (
+            type: string,
+            handler: (event: { key: string | null; newValue: string | null }) => void,
+          ) => {
             listeners.set(type, handler);
           },
         },
@@ -196,12 +211,18 @@ describe("interfaceStore across windows", () => {
       expect(get(store).zenMode).toBe(false);
 
       // Another window wrote zen mode on; this one picks it up.
-      storage.setItem("gitpulse_interface_prefs", JSON.stringify({ zenMode: true, sidebarSide: "right" }));
+      storage.setItem(
+        "gitpulse_interface_prefs",
+        JSON.stringify({ zenMode: true, sidebarSide: "right" }),
+      );
       onStorage!({ key: "other_key", newValue: "{}" });
       expect(get(store).zenMode).toBe(false);
       onStorage!({ key: "gitpulse_interface_prefs", newValue: null });
       expect(get(store).zenMode).toBe(false);
-      onStorage!({ key: "gitpulse_interface_prefs", newValue: storage.getItem("gitpulse_interface_prefs") });
+      onStorage!({
+        key: "gitpulse_interface_prefs",
+        newValue: storage.getItem("gitpulse_interface_prefs"),
+      });
       expect(get(store).zenMode).toBe(true);
       expect(get(store).sidebarSide).toBe("right");
     } finally {

@@ -113,7 +113,10 @@ export function createOutputCredit() {
       if (bytes.length === 0) return { action: "ack", sessionId, bytes: 0 };
       if (view.disposed) return { action: "ack", sessionId, bytes: bytes.length };
       if (!view.terminal) {
-        if (bytes.length > OUTPUT_CREDIT_WINDOW || heldBytes + bytes.length > OUTPUT_CREDIT_WINDOW) {
+        if (
+          bytes.length > OUTPUT_CREDIT_WINDOW ||
+          heldBytes + bytes.length > OUTPUT_CREDIT_WINDOW
+        ) {
           const owed = snapshot();
           const row = owed.find((item) => item.sessionId === sessionId);
           if (row) row.bytes += bytes.length;
@@ -124,7 +127,10 @@ export function createOutputCredit() {
         heldBytes += bytes.length;
         return { action: "held" };
       }
-      return { action: "paint", token: { sessionId, bytes, release: track(sessionId, bytes.length) } };
+      return {
+        action: "paint",
+        token: { sessionId, bytes, release: track(sessionId, bytes.length) },
+      };
     },
     /** Hand held bytes to the emulator. Empty when nothing was waiting. */
     flush(): PaintToken[] {
@@ -170,7 +176,11 @@ export function planTerminalOutput(
   if (decision.action === "paint") return { action: "paint", token: decision.token };
   if (decision.action === "ack") return { action: "ack", bytes: decision.bytes, failure: null };
   if (decision.action === "held") return { action: "held" };
-  return { action: "overflow", owed: decision.owed, failure: "Terminal output was dropped: the view was not open" };
+  return {
+    action: "overflow",
+    owed: decision.owed,
+    failure: "Terminal output was dropped: the view was not open",
+  };
 }
 
 /**
@@ -193,7 +203,10 @@ export type AckScheduler = (flush: () => void) => () => void;
 
 /** The next animation frame, or the backstop timer, whichever comes first. */
 export const frameAckScheduler: AckScheduler = (flush) => {
-  const raf = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame : null;
+  const raf =
+    typeof globalThis.requestAnimationFrame === "function"
+      ? globalThis.requestAnimationFrame
+      : null;
   const frame = raf ? raf(flush) : null;
   const timer = setTimeout(flush, ACK_FLUSH_BACKSTOP_MS);
   return () => {

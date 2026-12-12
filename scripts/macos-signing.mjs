@@ -59,7 +59,9 @@ export function chooseSigningIdentity(identities) {
 export function isSigningBuild(args) {
   return (
     (args[0] === "build" || args[0] === "bundle") &&
-    !args.some((arg) => arg === "--help" || arg === "-h" || arg === "--no-sign" || arg === "--no-bundle")
+    !args.some(
+      (arg) => arg === "--help" || arg === "-h" || arg === "--no-sign" || arg === "--no-bundle",
+    )
   );
 }
 
@@ -84,7 +86,12 @@ export function findKeychainIdentities() {
  * @param {{ args: string[], env: NodeJS.ProcessEnv, platform?: string, find?: () => Array<{ hash: string, name: string }> }} options
  * @returns {string | null}
  */
-export function applySigningIdentity({ args, env, platform = process.platform, find = findKeychainIdentities }) {
+export function applySigningIdentity({
+  args,
+  env,
+  platform = process.platform,
+  find = findKeychainIdentities,
+}) {
   if (platform !== "darwin" || !isSigningBuild(args)) return null;
   if (env.APPLE_SIGNING_IDENTITY !== undefined) return null;
   if (env.CI) return null;

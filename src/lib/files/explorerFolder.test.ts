@@ -30,7 +30,9 @@ afterEach(() => {
 describe("explorerBrowseFolder store", () => {
   it("starts null and updates via set/clear helpers", () => {
     expect(get(explorerBrowseFolder)).toBeNull();
-    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(false);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(
+      false,
+    );
 
     setExplorerBrowseFolder({
       folderPath: "/Users/someone/Code/content/shorts/111-how-i-build",
@@ -44,14 +46,18 @@ describe("explorerBrowseFolder store", () => {
       truncated: false,
     });
     expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(true);
-    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build/")).toBe(true);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build/")).toBe(
+      true,
+    );
     expect(isExplorerBrowseFolder("/Users/someone/Code/devtools/GitPulse")).toBe(false);
     expect(isExplorerBrowseFolder(null)).toBe(false);
     expect(isExplorerBrowseFolder(undefined)).toBe(false);
 
     clearExplorerBrowseFolder();
     expect(get(explorerBrowseFolder)).toBeNull();
-    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(false);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(
+      false,
+    );
   });
 
   it("clears browse folder only when the active repository changes", () => {

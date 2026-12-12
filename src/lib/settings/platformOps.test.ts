@@ -12,7 +12,12 @@ import {
   saveCustomLaunchers,
   validateCustomLauncherProfile,
 } from "./platformOps";
-import { buildPopoutUrl, openPopoutWindow, parsePopoutQuery, popoutWindowTitle } from "../windowing/popout";
+import {
+  buildPopoutUrl,
+  openPopoutWindow,
+  parsePopoutQuery,
+  popoutWindowTitle,
+} from "../windowing/popout";
 
 describe("settings/platformOps & windowing/popout", () => {
   beforeEach(() => {

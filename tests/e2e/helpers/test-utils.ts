@@ -8,7 +8,9 @@ import { findSibling } from "../../../scripts/vendor-crates.mjs";
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 /** The DevCouncil checkout beside this one, or the one the environment names. */
 export const DEVCOUNCIL_ROOT =
-  process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil", PROJECT_ROOT);
+  process.env.WAYLODE_DEVCOUNCIL_ROOT ??
+  process.env.GITPULSE_DEVCOUNCIL_ROOT ??
+  findSibling("DevCouncil", PROJECT_ROOT);
 
 export interface TempDirManager {
   create: (prefix?: string) => string;
@@ -47,7 +49,7 @@ export interface CliResult {
 export function runCommand(
   cmd: string,
   args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number } = {}
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number } = {},
 ): CliResult {
   const opts: SpawnSyncOptionsWithStringEncoding = {
     cwd: options.cwd ?? PROJECT_ROOT,
@@ -65,7 +67,7 @@ export function runCommand(
 
 export function createFixtureGitRepo(
   dir: string,
-  initialFiles: Record<string, string> = { "README.md": "# Fixture Repo\n" }
+  initialFiles: Record<string, string> = { "README.md": "# Fixture Repo\n" },
 ): void {
   const git = (...args: string[]) => {
     const res = runCommand("git", args, { cwd: dir });
@@ -128,7 +130,9 @@ export function normalizePriority(raw: unknown): { code: PriorityLevel; rank: nu
     }
   }
 
-  const s = String(raw || "").trim().toLowerCase();
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase();
   if (s === "0" || s === "p0" || s === "critical" || s === "urgent") {
     return { code: "P0", rank: 0 };
   }
@@ -161,7 +165,7 @@ export function computeVirtualWindow(
   itemHeight: number,
   viewportHeight: number,
   scrollTop: number,
-  buffer = 5
+  buffer = 5,
 ): VirtualWindow {
   if (totalItems <= 0 || itemHeight <= 0) {
     return {
@@ -177,7 +181,10 @@ export function computeVirtualWindow(
   const safeViewport = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
   const totalHeight = totalItems * itemHeight;
   const maxScroll = Math.max(0, totalHeight - safeViewport);
-  const effectiveScroll = Math.min(Math.max(0, Number.isFinite(scrollTop) ? scrollTop : 0), maxScroll);
+  const effectiveScroll = Math.min(
+    Math.max(0, Number.isFinite(scrollTop) ? scrollTop : 0),
+    maxScroll,
+  );
   const rawStart = Math.floor(effectiveScroll / itemHeight);
   const rawVisible = safeViewport > 0 ? Math.ceil(safeViewport / itemHeight) : 0;
 
@@ -216,13 +223,19 @@ export class FacetedHydrationPipeline {
     metadata: 0,
   };
 
-  async hydrateFileStatus(repoPath: string, fail = false): Promise<{ path: string; status: string }[]> {
+  async hydrateFileStatus(
+    repoPath: string,
+    fail = false,
+  ): Promise<{ path: string; status: string }[]> {
     this.gitInvocations.fileStatus++;
     if (fail) throw new Error("FileStatusFacet failed");
     return [{ path: "src/main.rs", status: "modified" }];
   }
 
-  async hydrateBranchGraph(repoPath: string, fail = false): Promise<{ name: string; isHead: boolean }[]> {
+  async hydrateBranchGraph(
+    repoPath: string,
+    fail = false,
+  ): Promise<{ name: string; isHead: boolean }[]> {
     this.gitInvocations.branchGraph++;
     if (fail) throw new Error("BranchGraphFacet failed");
     return [
@@ -231,7 +244,10 @@ export class FacetedHydrationPipeline {
     ];
   }
 
-  async hydrateMetadata(repoPath: string, fail = false): Promise<{ tags: string[]; stashCount: number }> {
+  async hydrateMetadata(
+    repoPath: string,
+    fail = false,
+  ): Promise<{ tags: string[]; stashCount: number }> {
     this.gitInvocations.metadata++;
     if (fail) throw new Error("MetadataFacet failed");
     return { tags: ["v1.0.0"], stashCount: 1 };
@@ -251,7 +267,7 @@ export class FacetedHydrationPipeline {
 
   async runFullHydration(
     repoPath: string,
-    faults: { failMetadata?: boolean; failStatus?: boolean; failBranches?: boolean } = {}
+    faults: { failMetadata?: boolean; failStatus?: boolean; failBranches?: boolean } = {},
   ): Promise<FacetedHydrationResult> {
     const decoupledErrors: string[] = [];
     let fileStatus: { path: string; status: string }[] = [];

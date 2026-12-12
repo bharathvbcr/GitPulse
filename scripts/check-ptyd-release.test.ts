@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { defaultBinaryPath, forbiddenSymbols, inspectBinary, main, parseArgs, symbolLines } from "./check-ptyd-release.mjs";
+import {
+  defaultBinaryPath,
+  forbiddenSymbols,
+  inspectBinary,
+  main,
+  parseArgs,
+  symbolLines,
+} from "./check-ptyd-release.mjs";
 
 describe("check-ptyd-release forbiddenSymbols", () => {
   it("names the app-runtime symbols nm lists, and only those", () => {
@@ -20,7 +27,11 @@ describe("check-ptyd-release forbiddenSymbols", () => {
   });
 
   it("finds nothing in a host that carries only its own engine", () => {
-    expect(forbiddenSymbols("0000000100035490 t __RNvNtCs5vTnV24ikGc_11waylode_lib8terminal13start_session\n")).toEqual([]);
+    expect(
+      forbiddenSymbols(
+        "0000000100035490 t __RNvNtCs5vTnV24ikGc_11waylode_lib8terminal13start_session\n",
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -48,7 +59,9 @@ describe("check-ptyd-release CLI and binary inspection", () => {
 
       const bin = path.join(dir, "waylode-ptyd");
       writeFileSync(bin, "stub");
-      expect(inspectBinary(bin, () => ({ status: 0, stdout: "0001 T _main\n", stderr: "" })).code).toBe(0);
+      expect(
+        inspectBinary(bin, () => ({ status: 0, stdout: "0001 T _main\n", stderr: "" })).code,
+      ).toBe(0);
       const multiArchClean = [
         "",
         "/tmp/waylode-ptyd (for architecture x86_64):",
@@ -59,13 +72,29 @@ describe("check-ptyd-release CLI and binary inspection", () => {
         "",
       ].join("\n");
       expect(symbolLines(multiArchClean)).toEqual(["0001 T _main", "0001 T _main"]);
-      expect(inspectBinary(bin, () => ({ status: 0, stdout: multiArchClean, stderr: "" })).code).toBe(0);
-      const leaked = inspectBinary(bin, () => ({ status: 0, stdout: "0001 U RunObserver\n", stderr: "" }));
+      expect(
+        inspectBinary(bin, () => ({ status: 0, stdout: multiArchClean, stderr: "" })).code,
+      ).toBe(0);
+      const leaked = inspectBinary(bin, () => ({
+        status: 0,
+        stdout: "0001 U RunObserver\n",
+        stderr: "",
+      }));
       expect(leaked.code).toBe(1);
       expect(leaked.offenders).toEqual(["RunObserver"]);
-      expect(inspectBinary(bin, () => ({ status: 1, stdout: "", stderr: "bad binary" })).code).toBe(2);
-      expect(inspectBinary(bin, () => ({ status: 0, stdout: "", stderr: "nm: no symbols" })).code).toBe(2);
-      expect(inspectBinary(bin, () => ({ status: 0, stdout: "/tmp/waylode-ptyd (for architecture arm64):\n\n", stderr: "" })).code).toBe(2);
+      expect(inspectBinary(bin, () => ({ status: 1, stdout: "", stderr: "bad binary" })).code).toBe(
+        2,
+      );
+      expect(
+        inspectBinary(bin, () => ({ status: 0, stdout: "", stderr: "nm: no symbols" })).code,
+      ).toBe(2);
+      expect(
+        inspectBinary(bin, () => ({
+          status: 0,
+          stdout: "/tmp/waylode-ptyd (for architecture arm64):\n\n",
+          stderr: "",
+        })).code,
+      ).toBe(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

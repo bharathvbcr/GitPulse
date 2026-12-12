@@ -18,9 +18,13 @@ describe("lane D motion vocabulary in app.css", () => {
   it("stops gp-indeterminate and gp-dock-motion in BOTH reduced-motion lists", () => {
     // motionPreference.test.ts pins the two lists equal; this names what lane D added.
     for (const name of ["gp-indeterminate", "gp-dock-motion"]) {
-      expect(css, name).toMatch(new RegExp(`html :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*animation: none !important;`));
       expect(css, name).toMatch(
-        new RegExp(`html\\[data-motion="reduced"\\] :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*animation: none !important;`),
+        new RegExp(`html :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*animation: none !important;`),
+      );
+      expect(css, name).toMatch(
+        new RegExp(
+          `html\\[data-motion="reduced"\\] :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*animation: none !important;`,
+        ),
       );
     }
   });
@@ -38,16 +42,24 @@ describe("lane D motion vocabulary in app.css", () => {
     for (const name of ["gp-dock-slide-in", "gp-dock-slide-out"]) {
       const frames = blockOf(`@keyframes ${name} {`);
       // Never size or layout: a terminal re-fitted mid-slide would tell its PTY a new size.
-      expect(frames, name).not.toMatch(/\b(width|height|margin|padding|top|left|bottom|filter|box-shadow|backdrop-filter)\s*:/);
+      expect(frames, name).not.toMatch(
+        /\b(width|height|margin|padding|top|left|bottom|filter|box-shadow|backdrop-filter)\s*:/,
+      );
       // A real slide: the sheet travels its own full height, not a nudge.
       expect(frames, name).toMatch(/translate3d\(0, (?:var\(--gp-dock-from, )?100%\)?, 0\)/);
     }
     // Interruptible: each slide starts where the sheet is when the host says so.
-    expect(blockOf("@keyframes gp-dock-slide-in {")).toContain("translate3d(0, var(--gp-dock-from, 100%), 0)");
-    expect(blockOf("@keyframes gp-dock-slide-out {")).toContain("translate3d(0, var(--gp-dock-from, 0px), 0)");
+    expect(blockOf("@keyframes gp-dock-slide-in {")).toContain(
+      "translate3d(0, var(--gp-dock-from, 100%), 0)",
+    );
+    expect(blockOf("@keyframes gp-dock-slide-out {")).toContain(
+      "translate3d(0, var(--gp-dock-from, 0px), 0)",
+    );
     // In on the spatial spring at `slow`; out on the exit curve at the host's `fast` (140 < 320).
     expect(css).toContain("animation: gp-dock-slide-in var(--gp-dur-slow) var(--gp-ease-spatial)");
-    expect(css).toContain("animation: gp-dock-slide-out var(--gp-dock-exit-ms, var(--gp-dur-instant)) var(--gp-ease-exit)");
+    expect(css).toContain(
+      "animation: gp-dock-slide-out var(--gp-dock-exit-ms, var(--gp-dur-instant)) var(--gp-ease-exit)",
+    );
     // The old 8px settle is gone: docked and floating share the one slide.
     expect(css).not.toContain("@keyframes gp-dock-in ");
   });
@@ -58,9 +70,13 @@ describe("sidebar edge in light", () => {
     const rule = blockOf("html.macos.light .gp-sidebar {");
     expect(rule).toContain("rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material, 0)))");
     // The workspace plate is white at 0.6 in light; the sidebar must not be.
-    expect(css).toContain("--mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material, 0)));");
+    expect(css).toContain(
+      "--mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material, 0)));",
+    );
     // Reduced transparency redeclares the opaque fills later in the cascade, so it still wins.
-    expect(css.indexOf("html.macos.light .gp-sidebar {")).toBeLessThan(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
+    expect(css.indexOf("html.macos.light .gp-sidebar {")).toBeLessThan(
+      css.indexOf("@media (prefers-reduced-transparency: reduce)"),
+    );
   });
 });
 
@@ -87,7 +103,9 @@ describe("boot plate", () => {
   });
 
   it("honours reduced motion in the inline CSS", () => {
-    expect(html).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*#gp-boot \{\s*transition: none !important;/);
+    expect(html).toMatch(
+      /prefers-reduced-motion: reduce\)\s*\{\s*#gp-boot \{\s*transition: none !important;/,
+    );
   });
 
   it("reads the resolved theme class that theme-boot.js sets", () => {

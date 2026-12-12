@@ -36,13 +36,19 @@ vi.mock("./client", async (importOriginal) => ({
   request: mocks.request,
   suggestTasks: mocks.suggestTasks,
 }));
-vi.mock("./verification", () => ({ getVerification: mocks.getVerification, runVerification: mocks.runVerification }));
+vi.mock("./verification", () => ({
+  getVerification: mocks.getVerification,
+  runVerification: mocks.runVerification,
+}));
 vi.mock("./taskTerminal", () => ({ startPreparedAttempt: mocks.startPreparedAttempt }));
 vi.mock("../insights/client", () => ({ getCollisionRisk: mocks.getCollisionRisk }));
 vi.mock("../ipc/invoke", () => ({ invoke: mocks.invoke }));
 vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }));
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
-vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister }));
+vi.mock("./waveStore", () => ({
+  findActiveWave: mocks.findActiveWave,
+  createWavePersister: mocks.createWavePersister,
+}));
 vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave }));
 vi.mock("./attemptWorktree", () => ({
   mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
@@ -86,7 +92,9 @@ describe("taskApi", () => {
     mocks.putTask.mockResolvedValue({ id: "t1" });
     const saved = await taskApi.saveTask("t1", 7, { title: "T" } as never);
     expect(saved).toEqual({ id: "t1" });
-    expect(mocks.putTask).toHaveBeenCalledWith(expect.objectContaining({ id: "t1", expected_revision: 7, title: "T" }));
+    expect(mocks.putTask).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "t1", expected_revision: 7, title: "T" }),
+    );
   });
 
   it("lists the global board by status and cursor, a hundred at a time", async () => {
@@ -99,7 +107,10 @@ describe("taskApi", () => {
 describe("the wave's reads", () => {
   it("asks Manvi for the board's repository, under the person's priority filter, and drops blocked tasks", async () => {
     mocks.suggestTasks.mockResolvedValue({
-      suggestions: [{ id: "a", title: "A" }, { id: "b", title: "B" }],
+      suggestions: [
+        { id: "a", title: "A" },
+        { id: "b", title: "B" },
+      ],
       blocked: [{ id: "a" }],
       board: { scanned: 2, complete: true, unhydrated: 0 },
       excluded: { unread: 0 },
@@ -107,7 +118,9 @@ describe("the wave's reads", () => {
     });
     const deps = await build(1);
     const read = await deps.suggest(live());
-    expect(mocks.suggestTasks).toHaveBeenCalledWith(expect.objectContaining({ repository_id: "repo-1", max_priority: 1 }));
+    expect(mocks.suggestTasks).toHaveBeenCalledWith(
+      expect.objectContaining({ repository_id: "repo-1", max_priority: 1 }),
+    );
     expect(read).toEqual({ candidates: [{ id: "b", title: "B" }], unread: "", unchecked: 3 });
   });
 
@@ -119,7 +132,12 @@ describe("the wave's reads", () => {
     const deps = await build();
     const scopes = await deps.scopes(["a", "b"], live());
     expect(mocks.loadTaskScopes).toHaveBeenCalledWith(mocks.invoke, "/repo", ["a", "b"]);
-    expect(scopes).toEqual(new Map([["a", ["x.ts", "y.ts"]], ["b", []]]));
+    expect(scopes).toEqual(
+      new Map([
+        ["a", ["x.ts", "y.ts"]],
+        ["b", []],
+      ]),
+    );
   });
 
   it("turns the collision risk into held paths", async () => {
@@ -165,7 +183,13 @@ describe("the wave's reads", () => {
 });
 
 describe("launching a member", () => {
-  const run = (over = {}) => ({ state: "running", exit_code: null, cwd: "/wt/a", reason: "", ...over });
+  const run = (over = {}) => ({
+    state: "running",
+    exit_code: null,
+    cwd: "/wt/a",
+    reason: "",
+    ...over,
+  });
 
   it("prepares a managed worktree run from the task as it stands now and reports the started run", async () => {
     mocks.getTask.mockResolvedValue({ id: "t1", revision: 9 });
@@ -175,8 +199,15 @@ describe("launching a member", () => {
     const read = await deps.launch("t1", { runId: "run-1", requestId: "req-1" }, live());
     expect(mocks.prepareTaskRun).toHaveBeenCalledWith(
       expect.objectContaining({
-        kind: "managed", id: "run-1", request_id: "req-1", task_id: "t1", source_revision: 9,
-        repository_id: "repo-1", repository_revision: 4, repo_path: "/repo", worktree: true,
+        kind: "managed",
+        id: "run-1",
+        request_id: "req-1",
+        task_id: "t1",
+        source_revision: 9,
+        repository_id: "repo-1",
+        repository_revision: 4,
+        repo_path: "/repo",
+        worktree: true,
         acknowledge_bypass: false,
       }),
     );
@@ -191,13 +222,20 @@ describe("launching a member", () => {
     mocks.prepareTaskRun.mockResolvedValue({ id: "prepared" });
     mocks.startPreparedAttempt.mockResolvedValue({ ok: false, run: run(), error: "no terminal" });
     const deps = await build();
-    await expect(deps.launch("t1", { runId: "r", requestId: "q" }, live())).rejects.toThrow("no terminal");
+    await expect(deps.launch("t1", { runId: "r", requestId: "q" }, live())).rejects.toThrow(
+      "no terminal",
+    );
   });
 
   it("reads a run, treating one the store no longer holds as absent and any other failure as a failure", async () => {
     mocks.getTaskRun.mockResolvedValueOnce(run({ state: "exited", exit_code: 0 }));
     const deps = await build();
-    expect(await deps.getRun("r1", live())).toEqual({ state: "exited", exitCode: 0, cwd: "/wt/a", reason: "" });
+    expect(await deps.getRun("r1", live())).toEqual({
+      state: "exited",
+      exitCode: 0,
+      cwd: "/wt/a",
+      reason: "",
+    });
     mocks.getTaskRun.mockRejectedValueOnce(new WorkbenchError("not_found", "gone"));
     expect(await deps.getRun("r1", live())).toBeNull();
     mocks.getTaskRun.mockRejectedValueOnce(new WorkbenchError("transport_error", "down"));
@@ -208,7 +246,11 @@ describe("launching a member", () => {
 describe("verifying a member", () => {
   it("starts a plain verification and reports the first settled verdict with its head", async () => {
     mocks.runVerification.mockResolvedValue(undefined);
-    mocks.getVerification.mockResolvedValue({ state: "passed", stale: false, record: { head: "h1" } });
+    mocks.getVerification.mockResolvedValue({
+      state: "passed",
+      stale: false,
+      record: { head: "h1" },
+    });
     const deps = await build();
     expect(await deps.verify("t1", live())).toEqual({ state: "passed", stale: false, head: "h1" });
     expect(mocks.runVerification).toHaveBeenCalledWith("t1");
@@ -218,19 +260,29 @@ describe("verifying a member", () => {
   it("reports no head when the verdict carries no record", async () => {
     mocks.getVerification.mockResolvedValue({ state: "could_not_run", stale: true, record: null });
     const deps = await build();
-    expect(await deps.verify("t1", live())).toEqual({ state: "could_not_run", stale: true, head: null });
+    expect(await deps.verify("t1", live())).toEqual({
+      state: "could_not_run",
+      stale: true,
+      head: null,
+    });
   });
 
   it("judges a re-verify after a merge over the given base, and refuses a non-object answer", async () => {
     mocks.request.mockResolvedValueOnce({ ok: true });
-    mocks.getVerification.mockResolvedValue({ state: "passed", stale: false, record: { head: "tip" } });
+    mocks.getVerification.mockResolvedValue({
+      state: "passed",
+      stale: false,
+      record: { head: "tip" },
+    });
     const deps = await build();
     await deps.verify("t1", live(), { base: "b0", head: "tip" });
     expect(mocks.request).toHaveBeenCalledWith("verifications.run", { id: "t1", base: "b0" });
     expect(mocks.runVerification).not.toHaveBeenCalled();
 
     mocks.request.mockResolvedValueOnce(null);
-    await expect(deps.verify("t1", live(), { base: "b0", head: "tip" })).rejects.toThrow(/invalid verification/);
+    await expect(deps.verify("t1", live(), { base: "b0", head: "tip" })).rejects.toThrow(
+      /invalid verification/,
+    );
   });
 
   it("waits through a running verdict and one for an earlier head, and gives up waiting once the wave is stopped", async () => {
@@ -286,7 +338,10 @@ describe("the wave's view of worktrees", () => {
     mocks.invoke.mockResolvedValue(listing);
     const deps = await build();
     expect(await deps.headOf("/wt/a", live())).toBe("ha");
-    expect(mocks.invoke).toHaveBeenCalledWith("cmd_list_worktrees", { repoPath: "/repo", depth: "listing" });
+    expect(mocks.invoke).toHaveBeenCalledWith("cmd_list_worktrees", {
+      repoPath: "/repo",
+      depth: "listing",
+    });
     await expect(deps.headOf("/wt/missing", live())).rejects.toThrow(/no longer a worktree/);
   });
 
@@ -316,7 +371,12 @@ describe("resuming after a restart", () => {
 
   it("continues the wave a restart left running, holding the members it already has", async () => {
     const resumed = runner("done");
-    const record = { id: "w", repositoryId: "repo-1", maxPriority: 2, members: [{ taskId: "a" }, { taskId: "b" }] };
+    const record = {
+      id: "w",
+      repositoryId: "repo-1",
+      maxPriority: 2,
+      members: [{ taskId: "a" }, { taskId: "b" }],
+    };
     mocks.findActiveWave.mockResolvedValue({ record, complete: true });
     mocks.createWavePersister.mockReturnValue(async () => {});
     mocks.resumeWave.mockResolvedValue(resumed);
@@ -330,9 +390,13 @@ describe("resuming after a restart", () => {
 describe("starting and resuming the one wave", () => {
   it("refuses to start beside another wave on the board, or when the board was not read far enough", async () => {
     mocks.findActiveWave.mockResolvedValueOnce({ record: { id: "w" }, complete: true });
-    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/before a restart is still marked running/);
+    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(
+      /before a restart is still marked running/,
+    );
     mocks.findActiveWave.mockResolvedValueOnce({ record: null, complete: false });
-    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/couldn't be read far enough/);
+    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(
+      /couldn't be read far enough/,
+    );
     expect(mocks.startWave).not.toHaveBeenCalled();
   });
 
@@ -344,7 +408,10 @@ describe("starting and resuming the one wave", () => {
     const input = { repositoryId: "repo-1", n: 2, waves: 1, maxPriority: 1 };
     expect(await beginWave(input)).toBe(started);
     expect(currentWave()).toBe(started);
-    expect(mocks.startWave).toHaveBeenCalledWith(input, expect.objectContaining({ verifyLimit: 2 }));
+    expect(mocks.startWave).toHaveBeenCalledWith(
+      input,
+      expect.objectContaining({ verifyLimit: 2 }),
+    );
 
     await expect(beginWave(input)).rejects.toThrow(/already running/);
     expect(await resumeActiveWave()).toEqual({ runner: started, complete: true });

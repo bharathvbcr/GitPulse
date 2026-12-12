@@ -33,7 +33,13 @@ export function parsePs(text) {
   for (const line of text.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(.+?)\s*$/.exec(line);
     if (match) {
-      rows.push({ pid: Number(match[1]), ppid: Number(match[2]), rssKib: Number(match[3]), cpu: Number(match[4]), command: match[5] });
+      rows.push({
+        pid: Number(match[1]),
+        ppid: Number(match[2]),
+        rssKib: Number(match[3]),
+        cpu: Number(match[4]),
+        command: match[5],
+      });
     }
   }
   return rows;
@@ -89,10 +95,16 @@ export function summarize(samples) {
   return {
     samples: samples.length,
     hours: hours[hours.length - 1],
-    appRssMib: { first: rss[0] / 1024, last: rss[rss.length - 1] / 1024, min: Math.min(...rss) / 1024, max: Math.max(...rss) / 1024 },
+    appRssMib: {
+      first: rss[0] / 1024,
+      last: rss[rss.length - 1] / 1024,
+      min: Math.min(...rss) / 1024,
+      max: Math.max(...rss) / 1024,
+    },
     appRssSlopeMibPerHour: den === 0 ? null : num / den / 1024,
     appCpuMean: samples.reduce((a, s) => a + s.app.cpu, 0) / samples.length,
-    notMeasured: "WKWebView content/networking processes (launchd children, not attributable by ps)",
+    notMeasured:
+      "WKWebView content/networking processes (launchd children, not attributable by ps)",
   };
 }
 
@@ -107,7 +119,8 @@ function parseDuration(text) {
 /** @param {Row[]} rows */
 function findApp(rows) {
   const apps = rows.filter((row) => row.command.endsWith(APP_SUFFIX));
-  if (apps.length !== 1) throw new Error(`expected one running ${APP_SUFFIX}, found ${apps.length}`);
+  if (apps.length !== 1)
+    throw new Error(`expected one running ${APP_SUFFIX}, found ${apps.length}`);
   return apps[0].pid;
 }
 
@@ -122,7 +135,8 @@ async function main(argv) {
   const intervalMs = Number(arg("--interval", "60")) * 1_000;
   const out = arg("--out", null);
   if (!(intervalMs >= 1_000)) throw new Error("--interval must be at least 1 second");
-  const ps = () => parsePs(execFileSync("ps", ["-A", "-o", "pid=,ppid=,rss=,%cpu=,comm="], { encoding: "utf8" }));
+  const ps = () =>
+    parsePs(execFileSync("ps", ["-A", "-o", "pid=,ppid=,rss=,%cpu=,comm="], { encoding: "utf8" }));
   const root = Number(arg("--pid", "")) || findApp(ps());
   /** @type {{ t: number, app: { rssKib: number, cpu: number } }[]} */
   const samples = [];

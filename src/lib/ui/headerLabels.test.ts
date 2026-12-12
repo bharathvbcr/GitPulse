@@ -36,8 +36,12 @@ describe("readHeaderLabelMode", () => {
   });
 
   it("prefers the current key over a stale old one", () => {
-    expect(readHeaderLabelMode({ headerLabels: "auto", showHeaderActionLabels: false }, "auto")).toBe("auto");
-    expect(readHeaderLabelMode({ headerLabels: "icons", showHeaderActionLabels: true }, "auto")).toBe("icons");
+    expect(
+      readHeaderLabelMode({ headerLabels: "auto", showHeaderActionLabels: false }, "auto"),
+    ).toBe("auto");
+    expect(
+      readHeaderLabelMode({ headerLabels: "icons", showHeaderActionLabels: true }, "auto"),
+    ).toBe("icons");
   });
 
   it("ignores anything it cannot read, then falls back", () => {

@@ -9,7 +9,10 @@
  * The caller picks which item is in front. The inbox lists newest first and
  * shows that prefix. Toasts list oldest first and show the suffix.
  */
-export function notificationPile(count: number, expanded: boolean): { shown: number; peeks: number } {
+export function notificationPile(
+  count: number,
+  expanded: boolean,
+): { shown: number; peeks: number } {
   if (!Number.isFinite(count) || count <= 0) return { shown: 0, peeks: 0 };
   const total = Math.trunc(count);
   if (total <= 0) return { shown: 0, peeks: 0 };
@@ -32,7 +35,11 @@ export function buriedUnread(readAt: readonly (number | null)[], expanded: boole
  * The count is how many notices are loaded, not how many the store still
  * has — the older-page button is what says the listing continues.
  */
-export function pileToggleLabel(count: number, expanded: boolean, unreadBehind: number): string | null {
+export function pileToggleLabel(
+  count: number,
+  expanded: boolean,
+  unreadBehind: number,
+): string | null {
   if (!Number.isFinite(count) || Math.trunc(count) <= 1) return null;
   const total = Math.trunc(count);
   if (expanded) return "Show stack";

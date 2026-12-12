@@ -25,7 +25,9 @@ describe("what opens the echo window of the output write queue", () => {
       join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
       "utf8",
     );
-    expect(source).toContain("if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();");
+    expect(source).toContain(
+      "if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();",
+    );
     expect(source).not.toContain("if (data) lastKeystrokeAt");
   });
 });

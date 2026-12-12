@@ -122,7 +122,7 @@ export function planeTerminals(
       taskRunId: record.taskRunId ?? "",
       continuesRunId: record.continuesRunId ?? "",
       // Unknown stays unknown: no directory is not the repository root.
-      cwd: record.sessionId ? directories.get(record.sessionId) ?? null : null,
+      cwd: record.sessionId ? (directories.get(record.sessionId) ?? null) : null,
       attention: attention?.kind ?? null,
       attentionUrgency: attention?.urgency ?? null,
       attentionEvent: attention?.event ?? null,
@@ -137,7 +137,10 @@ export function planeTerminals(
   });
 }
 
-function mostUrgent(rows: readonly AgentRow[], pick: ReadonlySet<AttentionReason>): AttentionReason | null {
+function mostUrgent(
+  rows: readonly AgentRow[],
+  pick: ReadonlySet<AttentionReason>,
+): AttentionReason | null {
   const found = new Set<AttentionReason>();
   const walk = (row: AgentRow) => {
     for (const reason of row.attention) if (pick.has(reason)) found.add(reason);
@@ -168,9 +171,13 @@ export function probeFor(
   paths: PathIdentityOptions,
 ): PlaneProbe | undefined {
   const key = identityKey(repoPath, paths);
-  return probes.find((candidate) =>
-    identityKey(candidate.path, paths) === key ||
-    (candidate.snapshot?.worktrees?.items ?? []).some((item) => identityKey(item.path, paths) === key));
+  return probes.find(
+    (candidate) =>
+      identityKey(candidate.path, paths) === key ||
+      (candidate.snapshot?.worktrees?.items ?? []).some(
+        (item) => identityKey(item.path, paths) === key,
+      ),
+  );
 }
 
 const asked = new Set<string>();
@@ -227,11 +234,20 @@ export function repoAgentPill(input: {
   const live = countLive(rows);
   const reason = mostUrgent(rows, ASKS);
   if (reason) {
-    return { state: "attention", live, reason, tone: toneOf(reason), phrase: PHRASE[reason] ?? "Needs you", why: "" };
+    return {
+      state: "attention",
+      live,
+      reason,
+      tone: toneOf(reason),
+      phrase: PHRASE[reason] ?? "Needs you",
+      why: "",
+    };
   }
   const key = identityKey(repoPath, paths);
   const probe = probeFor(probes, repoPath, paths);
-  const gap = plane.gaps.some((entry) => entry.repoPath !== "" && identityKey(entry.repoPath, paths) === key);
+  const gap = plane.gaps.some(
+    (entry) => entry.repoPath !== "" && identityKey(entry.repoPath, paths) === key,
+  );
   const unread = mostUrgent(rows, UNREAD) !== null;
   if (!probe || probe.skipped || Boolean(probe.error) || gap || unread) {
     const why = !probe
@@ -247,7 +263,14 @@ export function repoAgentPill(input: {
           : gap
             ? "The agents read reported a gap for this repository."
             : "Part of the agents read for this repository couldn't be measured.";
-    return { state: "unknown", live, reason: null, tone: null, phrase: !probe && scanning ? "Reading" : "Not read", why };
+    return {
+      state: "unknown",
+      live,
+      reason: null,
+      tone: null,
+      phrase: !probe && scanning ? "Reading" : "Not read",
+      why,
+    };
   }
   // Agent checkouts on disk are not running agents: only a live terminal makes
   // the pill appear when nothing asks for the reader.

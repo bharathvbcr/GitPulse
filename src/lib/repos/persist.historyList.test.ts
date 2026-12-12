@@ -48,13 +48,18 @@ describe("restoring a session left on the reflog", () => {
   });
 
   it("keeps a session that never opened the reflog on the commit graph", () => {
-    expect(load({ viewTab: "history", viewSections: { history: "diff" } }).historyList).toBeUndefined();
+    expect(
+      load({ viewTab: "history", viewSections: { history: "diff" } }).historyList,
+    ).toBeUndefined();
     expect(load({ viewTab: "work" }).historyList).toBeUndefined();
   });
 
-  it("reads anything but the literal \"moves\" as the commit graph", () => {
+  it('reads anything but the literal "moves" as the commit graph', () => {
     for (const junk of [true, "MOVES", "commits", 1, null, {}, ["moves"], ["suspects"]]) {
-      expect(load({ viewTab: "history", historyList: junk }).historyList, String(junk)).toBeUndefined();
+      expect(
+        load({ viewTab: "history", historyList: junk }).historyList,
+        String(junk),
+      ).toBeUndefined();
     }
     expect(load({ viewTab: "history", historyList: "moves" }).historyList).toBe("moves");
   });
@@ -87,14 +92,24 @@ describe("restoring a session left on regression suspects", () => {
     // whenever Graph had last been left on HEAD moves, whatever section was on
     // screen. No newer build writes `history: "suspects"` (the section is
     // retired), so the section is the truer record of what was showing.
-    const tab = load({ viewTab: "history", viewSections: { history: "suspects" }, historyList: "moves" });
+    const tab = load({
+      viewTab: "history",
+      viewSections: { history: "suspects" },
+      historyList: "moves",
+    });
     expect(tab.historyList).toBe("suspects");
     expect(tab.viewSections).toEqual({ history: "graph" });
   });
 
   it("keeps a list a newer build wrote when the section is a live one", () => {
-    expect(load({ viewTab: "history", viewSections: { history: "graph" }, historyList: "moves" }).historyList).toBe("moves");
-    expect(load({ viewTab: "history", viewSections: { history: "diff" }, historyList: "suspects" }).historyList).toBe("suspects");
+    expect(
+      load({ viewTab: "history", viewSections: { history: "graph" }, historyList: "moves" })
+        .historyList,
+    ).toBe("moves");
+    expect(
+      load({ viewTab: "history", viewSections: { history: "diff" }, historyList: "suspects" })
+        .historyList,
+    ).toBe("suspects");
   });
 
   it("round-trips the Suspects list", () => {

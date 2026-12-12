@@ -88,14 +88,19 @@ describe("logoFolderView", () => {
     expect(all.files).toContain("assets/brand/logo.png");
     expect(all.files).toContain("assets/brand/logo-dark.png");
     expect(all.files).not.toContain("assets/banner.png");
-    expect(logoFolderView(images, "assets", "LOGO dark").files).toEqual(["assets/brand/logo-dark.png"]);
+    expect(logoFolderView(images, "assets", "LOGO dark").files).toEqual([
+      "assets/brand/logo-dark.png",
+    ]);
     // Below the folder only: the root's logo.svg is not under assets/.
     expect(logoFolderView(images, "assets", "logo").files).not.toContain("logo.svg");
     expect(logoFolderView(images, "", "   ").folders.length).toBeGreaterThan(0);
   });
 
   it("caps the entries shown, folders first, and reports the full count", () => {
-    const many = [...Array.from({ length: 5 }, (_, i) => `f${i}/x.png`), ...Array.from({ length: 5 }, (_, i) => `${i}.png`)];
+    const many = [
+      ...Array.from({ length: 5 }, (_, i) => `f${i}/x.png`),
+      ...Array.from({ length: 5 }, (_, i) => `${i}.png`),
+    ];
     const view = logoFolderView(many, "", "", 7);
     expect(view.folders).toHaveLength(5);
     expect(view.files).toHaveLength(2);
@@ -137,7 +142,11 @@ describe("rankLogoCandidates", () => {
 
   it("puts a root logo first and a project's art folder ahead of deep source trees", () => {
     const listing = ["src/components/ui/logo.svg", "assets/logo.png", "logo.svg"];
-    expect(rankLogoCandidates(listing, 3)).toEqual(["logo.svg", "assets/logo.png", "src/components/ui/logo.svg"]);
+    expect(rankLogoCandidates(listing, 3)).toEqual([
+      "logo.svg",
+      "assets/logo.png",
+      "src/components/ui/logo.svg",
+    ]);
   });
 
   it("takes JetBrains' .idea/icon.svg, the explicit project-icon convention, over everything", () => {
@@ -165,20 +174,26 @@ describe("rankLogoCandidates", () => {
   });
 
   it("ranks a plain logo above its theme variants", () => {
-    expect(rankLogoCandidates(["assets/logo-dark.svg", "assets/logo.svg"], 2)).toEqual(["assets/logo.svg", "assets/logo-dark.svg"]);
+    expect(rankLogoCandidates(["assets/logo-dark.svg", "assets/logo.svg"], 2)).toEqual([
+      "assets/logo.svg",
+      "assets/logo-dark.svg",
+    ]);
   });
 
   it("finds an Android launcher icon and an Xcode AppIcon set", () => {
-    expect(rankLogoCandidates(["app/src/main/res/mipmap-xxhdpi/ic_launcher.png", "README.md"], 1)).toEqual([
-      "app/src/main/res/mipmap-xxhdpi/ic_launcher.png",
-    ]);
+    expect(
+      rankLogoCandidates(["app/src/main/res/mipmap-xxhdpi/ic_launcher.png", "README.md"], 1),
+    ).toEqual(["app/src/main/res/mipmap-xxhdpi/ic_launcher.png"]);
     expect(rankLogoCandidates(["App/Assets.xcassets/AppIcon.appiconset/icon_128.png"], 1)).toEqual([
       "App/Assets.xcassets/AppIcon.appiconset/icon_128.png",
     ]);
   });
 
   it("is stable for ties and bounded by the limit", () => {
-    expect(rankLogoCandidates(["b/logo.png", "a/logo.png"], 2)).toEqual(["b/logo.png", "a/logo.png"]);
+    expect(rankLogoCandidates(["b/logo.png", "a/logo.png"], 2)).toEqual([
+      "b/logo.png",
+      "a/logo.png",
+    ]);
     expect(rankLogoCandidates(["logo.png", "icon.png", "favicon.ico"], 0)).toEqual([]);
   });
 
@@ -189,10 +204,16 @@ describe("rankLogoCandidates", () => {
 
   it("picks published *-mark assets (such as Manvi's) without beating GitPulse's Tauri icon or false-matching words", () => {
     expect(
-      rankLogoCandidates(["assets/manvi-mark.png", "assets/manvi-mark.svg", "docs/screenshot.png", "README.md"], 2),
+      rankLogoCandidates(
+        ["assets/manvi-mark.png", "assets/manvi-mark.svg", "docs/screenshot.png", "README.md"],
+        2,
+      ),
     ).toEqual(["assets/manvi-mark.svg", "assets/manvi-mark.png"]);
     expect(
-      rankLogoCandidates(["public/waylode-mark.svg", "art/brand/mark.png", "src-tauri/icons/128x128.png"], 1),
+      rankLogoCandidates(
+        ["public/waylode-mark.svg", "art/brand/mark.png", "src-tauri/icons/128x128.png"],
+        1,
+      ),
     ).toEqual(["src-tauri/icons/128x128.png"]);
     for (const nonLogo of ["benchmark.png", "bookmark.png", "watermark.png", "markdown.png"]) {
       expect(scoreLogoPath(nonLogo)).toBeNull();
@@ -207,7 +228,9 @@ describe("logoDataUrl", () => {
   });
 
   it("refuses bytes that are not the format the name claims", () => {
-    expect(logoDataUrl("icon.png", { base64: b64([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]) })).toBeNull();
+    expect(
+      logoDataUrl("icon.png", { base64: b64([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]) }),
+    ).toBeNull();
     expect(logoDataUrl("icon.png", { base64: "not base64!!" })).toBeNull();
     expect(logoDataUrl("icon.png", { text: "plain" })).toBeNull();
     expect(logoDataUrl("notes.txt", { base64: b64(PNG_HEAD) })).toBeNull();
@@ -219,10 +242,13 @@ describe("logoDataUrl", () => {
   });
 
   it("encodes an SVG read as text, including ones over 512 KiB, and refuses text that is not an SVG", () => {
-    const svg = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><title>é</title></svg>';
+    const svg =
+      '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><title>é</title></svg>';
     const url = logoDataUrl("logo.svg", { text: svg });
     expect(url?.startsWith("data:image/svg+xml;base64,")).toBe(true);
-    const decoded = new TextDecoder().decode(Uint8Array.from(atob(url!.split(",")[1]), (c) => c.charCodeAt(0)));
+    const decoded = new TextDecoder().decode(
+      Uint8Array.from(atob(url!.split(",")[1]), (c) => c.charCodeAt(0)),
+    );
     expect(decoded).toBe(svg);
     expect(logoDataUrl("logo.svg", { text: "<html><script>alert(1)</script></html>" })).toBeNull();
     const largeSvg = `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${"x".repeat(600 * 1024)} --></svg>`;
@@ -235,9 +261,20 @@ describe("logoDataUrl", () => {
   });
 
   it("knows the other image signatures", () => {
-    expect(logoDataUrl("a.gif", { base64: b64([...Array.from("GIF89a", (c) => c.charCodeAt(0)), 0, 0, 0, 0, 0, 0]) })).toMatch(/^data:image\/gif/);
-    expect(logoDataUrl("a.ico", { base64: b64([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 0, 0]) })).toMatch(/^data:image\/x-icon/);
-    const webp = [..."RIFF"].map((c) => c.charCodeAt(0)).concat([0, 0, 0, 0], [..."WEBP"].map((c) => c.charCodeAt(0)));
+    expect(
+      logoDataUrl("a.gif", {
+        base64: b64([...Array.from("GIF89a", (c) => c.charCodeAt(0)), 0, 0, 0, 0, 0, 0]),
+      }),
+    ).toMatch(/^data:image\/gif/);
+    expect(logoDataUrl("a.ico", { base64: b64([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 0, 0]) })).toMatch(
+      /^data:image\/x-icon/,
+    );
+    const webp = [..."RIFF"]
+      .map((c) => c.charCodeAt(0))
+      .concat(
+        [0, 0, 0, 0],
+        [..."WEBP"].map((c) => c.charCodeAt(0)),
+      );
     expect(logoDataUrl("a.webp", { base64: b64(webp) })).toMatch(/^data:image\/webp/);
   });
 });

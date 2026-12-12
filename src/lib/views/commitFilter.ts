@@ -36,7 +36,9 @@ export function findChordTarget(state: {
   section: string | null | undefined;
   historyList: string | null | undefined;
 }): "page-search" | "suspects-symptom" {
-  return state.tab === COMMIT_FILTER_VIEW && state.section === COMMIT_FILTER_SECTION && state.historyList === "suspects"
+  return state.tab === COMMIT_FILTER_VIEW &&
+    state.section === COMMIT_FILTER_SECTION &&
+    state.historyList === "suspects"
     ? "suspects-symptom"
     : "page-search";
 }

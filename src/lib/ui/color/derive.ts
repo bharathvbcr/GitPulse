@@ -323,7 +323,12 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     text: optional("text"),
     textMuted: optional("textMuted"),
   };
-  if (typeof inputs.contrast !== "number" || !Number.isFinite(inputs.contrast) || inputs.contrast < 0 || inputs.contrast > 1) {
+  if (
+    typeof inputs.contrast !== "number" ||
+    !Number.isFinite(inputs.contrast) ||
+    inputs.contrast < 0 ||
+    inputs.contrast > 1
+  ) {
     failures.push({ key: "contrast", message: "must be a number from 0 to 1" });
   }
   if (!base || !accent || failures.length > 0) return { ok: false, failures };
@@ -365,7 +370,9 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
       return requested;
     }
     // Moving away from the worst surface must not strand it on another one.
-    const weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(result.color, surfaceRgb)));
+    const weakest = Math.min(
+      ...against.map((surfaceRgb) => contrastRatio(result.color, surfaceRgb)),
+    );
     if (weakest < minimum) {
       failures.push({
         key,
@@ -386,7 +393,12 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     ...mutedPlaced,
     l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
   };
-  guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
+  guard(
+    "--c-text",
+    overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)),
+    surfaces,
+    TEXT_MIN,
+  );
   guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
   guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
@@ -399,7 +411,12 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     const ink = contrastRatio(WHITE, fill) >= TEXT_MIN ? WHITE : darkInk;
     const ratio = contrastRatio(ink, fill);
     if (ratio < TEXT_MIN) {
-      failures.push({ key, message: `no ink reaches ${TEXT_MIN}:1 on this fill`, ratio, minimum: TEXT_MIN });
+      failures.push({
+        key,
+        message: `no ink reaches ${TEXT_MIN}:1 on this fill`,
+        ratio,
+        minimum: TEXT_MIN,
+      });
     }
     report.push({ key, requested: ink, minimum: TEXT_MIN, ratio, adjusted: false });
     resolved.set(key, ink);
@@ -415,7 +432,8 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     ["--c-info", "--c-on-info", "info"],
   ] as const;
   for (const [key, onKey, role] of statusRoles) {
-    const requested = overrides[role] ?? oklchToRgb({ l: start.l, c: start.c, h: STATUS_HUES[role] });
+    const requested =
+      overrides[role] ?? oklchToRgb({ l: start.l, c: start.c, h: STATUS_HUES[role] });
     inkOn(onKey, guard(key, requested, surfaces, TEXT_MIN));
   }
   const unknown = guard(
@@ -431,7 +449,9 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   // The same guard, against the worst of those, so a palette that moves the
   // code background cannot strand the syntax colours that were tuned for the
   // shipped one.
-  const tintFills = (["--c-ok", "--c-danger", "--c-accent"] as const).map((key) => resolved.get(key));
+  const tintFills = (["--c-ok", "--c-danger", "--c-accent"] as const).map((key) =>
+    resolved.get(key),
+  );
   // A refused status or accent colour has already failed the palette; there is
   // no tint to measure against, and the palette is not applied either way.
   if (failures.length === 0 && tintFills.every((fill) => fill !== undefined)) {
@@ -439,12 +459,18 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     for (const surfaceRgb of surfaces) {
       for (const fill of tintFills) {
         if (!fill) continue;
-        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
+        const mix = (i: 0 | 1 | 2): number =>
+          fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
         codeBackgrounds.push([mix(0), mix(1), mix(2)]);
       }
     }
     for (const key of SYNTAX_KEYS) {
-      guard(key, oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])), codeBackgrounds, SYNTAX_MIN);
+      guard(
+        key,
+        oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])),
+        codeBackgrounds,
+        SYNTAX_MIN,
+      );
     }
   }
 

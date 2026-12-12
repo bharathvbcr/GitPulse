@@ -12,12 +12,7 @@ import type {
 export const MAX_MAVI_ATTACHMENTS = 12;
 export const MAX_MAVI_IMAGE_BYTES = 5 * 1024 * 1024;
 
-const INLINE_IMAGE_MIME_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
+const INLINE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -186,9 +181,7 @@ export function planPathAttachments(
  * Converts UI drafts into IPC inputs. Omits `dataBase64` whenever `path` is
  * present so local disk images are read directly by the Rust backend.
  */
-export function toAttachmentInputs(
-  drafts: readonly MaviAttachmentDraft[],
-): MaviAttachmentInput[] {
+export function toAttachmentInputs(drafts: readonly MaviAttachmentDraft[]): MaviAttachmentInput[] {
   return drafts.map((draft) => ({
     path: draft.path,
     name: draft.name,
@@ -353,9 +346,7 @@ function isImageFile(file: File): boolean {
 }
 
 /** Extracts pasted image files from a clipboard `DataTransfer` payload. */
-export function extractClipboardImageFiles(
-  clipboardData: DataTransfer | null | undefined,
-): File[] {
+export function extractClipboardImageFiles(clipboardData: DataTransfer | null | undefined): File[] {
   if (!clipboardData) return [];
 
   const fromItems: File[] = [];

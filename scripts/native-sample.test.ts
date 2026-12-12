@@ -33,7 +33,12 @@ describe("native sampler", () => {
     const hour = 3_600_000;
     const at = (h: number, mib: number) => ({ t: h * hour, app: { rssKib: mib * 1024, cpu: 1 } });
     const summary = summarize([at(0, 100), at(1, 110), at(2, 120), at(3, 130)]);
-    expect(summary).toMatchObject({ samples: 4, hours: 3, appRssMib: { first: 100, last: 130, min: 100, max: 130 }, appCpuMean: 1 });
+    expect(summary).toMatchObject({
+      samples: 4,
+      hours: 3,
+      appRssMib: { first: 100, last: 130, min: 100, max: 130 },
+      appCpuMean: 1,
+    });
     expect(summary.appRssSlopeMibPerHour).toBeCloseTo(10);
     expect(summary.notMeasured).toMatch(/WKWebView/);
     expect(summarize([])).toEqual({ samples: 0 });

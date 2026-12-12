@@ -144,7 +144,10 @@ function boundedText(value: unknown, max: number): string | null {
  */
 function parseSecondOpinion(value: unknown): SecondOpinion {
   if (value === undefined || value === null) return { state: "not_run" };
-  const raw = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  const raw =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
   switch (raw?.state) {
     case "not_installed":
       return { state: "not_installed" };
@@ -171,9 +174,7 @@ function parseSecondOpinion(value: unknown): SecondOpinion {
 }
 
 function count(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
-    : 0;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 }
 
 /**
@@ -224,7 +225,8 @@ export function parseSecretsReport(value: unknown): SecretsReport {
       skipped.push({
         path: k.path.slice(0, 4_096),
         reason: boundedText(k.reason, 200) ?? "was not read",
-        bytes: typeof k.bytes === "number" && Number.isFinite(k.bytes) && k.bytes >= 0 ? k.bytes : null,
+        bytes:
+          typeof k.bytes === "number" && Number.isFinite(k.bytes) && k.bytes >= 0 ? k.bytes : null,
       });
     }
   }
@@ -251,8 +253,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
           : null,
     diagnostic: boundedText(raw.diagnostic, 4_000),
     kingfisher_present: raw.kingfisher_present === true,
-    kingfisher_version:
-      typeof raw.kingfisher_version === "string" ? raw.kingfisher_version : null,
+    kingfisher_version: typeof raw.kingfisher_version === "string" ? raw.kingfisher_version : null,
     kingfisher_version_rejected: raw.kingfisher_version_rejected === true,
     nested_repos_scanned: raw.nested_repos_scanned !== false,
     excluded_paths: Array.isArray(raw.excluded_paths)

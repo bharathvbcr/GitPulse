@@ -47,7 +47,9 @@ describe("submodules stress", () => {
   it("deinit is the only destructive change, whether or not force is set", () => {
     expect(isDestructiveSubmoduleChange({ kind: "deinit", path: "x", force: false })).toBe(true);
     expect(isDestructiveSubmoduleChange({ kind: "deinit", path: "x", force: true })).toBe(true);
-    expect(isDestructiveSubmoduleChange({ kind: "update", path: null, recursive: true })).toBe(false);
+    expect(isDestructiveSubmoduleChange({ kind: "update", path: null, recursive: true })).toBe(
+      false,
+    );
     expect(isDestructiveSubmoduleChange({ kind: "sync", path: null, recursive: true })).toBe(false);
   });
 

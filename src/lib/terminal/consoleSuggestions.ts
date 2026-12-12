@@ -11,12 +11,7 @@ export type ConsoleSuggestionCategory =
   | "pinned"
   | "history";
 
-export type ConsoleSuggestionTone =
-  | "danger"
-  | "warn"
-  | "accent"
-  | "ok"
-  | "neutral";
+export type ConsoleSuggestionTone = "danger" | "warn" | "accent" | "ok" | "neutral";
 
 export interface ConsoleSuggestion {
   id: string;
@@ -153,8 +148,10 @@ function addCollisionSuggestions(
   if (overlap <= 0 && shared <= 0) return;
 
   const parts: string[] = [];
-  if (overlap > 0) parts.push(`${overlap} overlapping ${overlap === 1 ? "file" : "files"} across worktrees`);
-  if (shared > 0) parts.push(`${shared} dirty ${shared === 1 ? "file" : "files"} in shared worktree`);
+  if (overlap > 0)
+    parts.push(`${overlap} overlapping ${overlap === 1 ? "file" : "files"} across worktrees`);
+  if (shared > 0)
+    parts.push(`${shared} dirty ${shared === 1 ? "file" : "files"} in shared worktree`);
   const reason = parts.join(" · ");
 
   candidates.push(
@@ -386,11 +383,31 @@ function addContextSuggestions(candidates: ConsoleSuggestion[], context: Console
 
 function addBaselineSuggestions(candidates: ConsoleSuggestion[]): void {
   const baseline: Array<{ command: string; label: string; reason: string }> = [
-    { command: "git status --short", label: "Check working tree", reason: "Inspect modified and untracked files" },
-    { command: "git diff --stat", label: "Review diff summary", reason: "Summarize unstaged edits" },
-    { command: "git log -n 8 --oneline", label: "Recent commits", reason: "Inspect recent branch history" },
-    { command: "git branch -vv", label: "Branch tracking", reason: "Check local branches and upstreams" },
-    { command: "git worktree list", label: "List worktrees", reason: "Inspect checked-out worktrees" },
+    {
+      command: "git status --short",
+      label: "Check working tree",
+      reason: "Inspect modified and untracked files",
+    },
+    {
+      command: "git diff --stat",
+      label: "Review diff summary",
+      reason: "Summarize unstaged edits",
+    },
+    {
+      command: "git log -n 8 --oneline",
+      label: "Recent commits",
+      reason: "Inspect recent branch history",
+    },
+    {
+      command: "git branch -vv",
+      label: "Branch tracking",
+      reason: "Check local branches and upstreams",
+    },
+    {
+      command: "git worktree list",
+      label: "List worktrees",
+      reason: "Inspect checked-out worktrees",
+    },
   ];
 
   for (const item of baseline) {
@@ -445,9 +462,7 @@ function addPinnedAndHistory(
  * repository context, cross-worktree collisions, diagnostics, pinned items,
  * and command history.
  */
-export function buildConsoleSuggestions(
-  input: BuildConsoleSuggestionsInput,
-): ConsoleSuggestion[] {
+export function buildConsoleSuggestions(input: BuildConsoleSuggestionsInput): ConsoleSuggestion[] {
   const {
     context,
     collision = null,

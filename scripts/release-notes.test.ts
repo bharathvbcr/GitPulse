@@ -65,7 +65,10 @@ describe("release notes extraction", () => {
   });
 
   it("treats a heading with an empty body as missing", () => {
-    const result = extractNotes("# C\n\n## [2.0.0] - 2026-02-02\n\n## [1.0.0] - 2026-01-01\n\n- real\n", "2.0.0");
+    const result = extractNotes(
+      "# C\n\n## [2.0.0] - 2026-02-02\n\n## [1.0.0] - 2026-01-01\n\n- real\n",
+      "2.0.0",
+    );
     expect(result.found).toBe(false);
   });
 

@@ -60,7 +60,10 @@ describe("buildFileRail", () => {
 
   it("lists a comparison's files from its own read, as a compare rail", () => {
     const rail = buildFileRail(
-      input({ selectionKind: "compare", commitFiles: [commitFile("src/a.ts"), commitFile("src/b.ts")] }),
+      input({
+        selectionKind: "compare",
+        commitFiles: [commitFile("src/a.ts"), commitFile("src/b.ts")],
+      }),
     );
     expect(rail.source).toBe("compare");
     expect(rail.entries.map((e) => e.path)).toEqual(["src/a.ts", "src/b.ts"]);
@@ -69,12 +72,18 @@ describe("buildFileRail", () => {
   });
 
   it("renders nothing for a comparison whose files have not landed", () => {
-    expect(buildFileRail(input({ selectionKind: "compare", commitFiles: null }))).toEqual(EMPTY_RAIL);
+    expect(buildFileRail(input({ selectionKind: "compare", commitFiles: null }))).toEqual(
+      EMPTY_RAIL,
+    );
   });
 
   it("carries a cut comparison list's truncation", () => {
     const rail = buildFileRail(
-      input({ selectionKind: "compare", commitFiles: [commitFile("a")], commitFilesTruncated: true }),
+      input({
+        selectionKind: "compare",
+        commitFiles: [commitFile("a")],
+        commitFilesTruncated: true,
+      }),
     );
     expect(truncationNote(rail)).toBe("showing the first 1 files");
   });
@@ -212,20 +221,35 @@ describe("railPosition", () => {
 
 describe("labels", () => {
   it("shows churn only when there is any", () => {
-    expect(churnLabel({ path: "a", statusCode: "M", additions: 12, deletions: 3, isStaged: false }))
-      .toBe("+12 −3");
-    expect(churnLabel({ path: "a", statusCode: "A", additions: 0, deletions: 0, isStaged: false }))
-      .toBe("");
+    expect(
+      churnLabel({ path: "a", statusCode: "M", additions: 12, deletions: 3, isStaged: false }),
+    ).toBe("+12 −3");
+    expect(
+      churnLabel({ path: "a", statusCode: "A", additions: 0, deletions: 0, isStaged: false }),
+    ).toBe("");
   });
-
 });
 
-
 it("a native mixed status exposes both sides with separate churn", () => {
-  const rail = buildFileRail(input({ selectionKind: "file", statuses: [worktreeFile("mixed.txt", true, {
-    status_code: "MM", additions: 3, deletions: 2,
-    staged_additions: 1, staged_deletions: 1, unstaged_additions: 2, unstaged_deletions: 1,
-  })] }));
-  expect(rail.entries.map(e => [e.isStaged, e.additions, e.deletions])).toEqual([[true, 1, 1], [false, 2, 1]]);
+  const rail = buildFileRail(
+    input({
+      selectionKind: "file",
+      statuses: [
+        worktreeFile("mixed.txt", true, {
+          status_code: "MM",
+          additions: 3,
+          deletions: 2,
+          staged_additions: 1,
+          staged_deletions: 1,
+          unstaged_additions: 2,
+          unstaged_deletions: 1,
+        }),
+      ],
+    }),
+  );
+  expect(rail.entries.map((e) => [e.isStaged, e.additions, e.deletions])).toEqual([
+    [true, 1, 1],
+    [false, 2, 1],
+  ]);
   expect(new Set(rail.entries.map(entryKey)).size).toBe(2);
 });

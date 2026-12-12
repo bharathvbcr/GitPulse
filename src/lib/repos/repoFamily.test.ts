@@ -32,7 +32,9 @@ describe("familyFromCommonDir", () => {
 
   it("normalizes Windows and UNC paths without losing the prefix", () => {
     expect(familyFromCommonDir("C:\\code\\api\\.git", sensitive)?.root).toBe("C:/code/api");
-    expect(familyFromCommonDir("//server/share/repo/.git", sensitive)?.root).toBe("//server/share/repo");
+    expect(familyFromCommonDir("//server/share/repo/.git", sensitive)?.root).toBe(
+      "//server/share/repo",
+    );
   });
 
   it("refuses anything that is not a readable path rather than inventing a family", () => {
@@ -86,18 +88,25 @@ describe("checkoutName", () => {
 
   it("calls an agent worktree by its session and names the agent separately", () => {
     expect(
-      checkoutName("/x/GitPulse/.claude/worktrees/handoff-fix", "handoff-fix", "/x/GitPulse", identity),
+      checkoutName(
+        "/x/GitPulse/.claude/worktrees/handoff-fix",
+        "handoff-fix",
+        "/x/GitPulse",
+        identity,
+      ),
     ).toEqual({ name: "handoff-fix", primary: false, agent: "claude" });
   });
 
   it("falls back to the tab label for a hand-made worktree or an empty slug", () => {
-    expect(checkoutName("/x/GitPulse-feature", "GitPulse-feature", "/x/GitPulse", identity)).toEqual({
+    expect(
+      checkoutName("/x/GitPulse-feature", "GitPulse-feature", "/x/GitPulse", identity),
+    ).toEqual({
       name: "GitPulse-feature",
       primary: false,
       agent: "",
     });
-    expect(checkoutName("/x/GitPulse/.codex/worktrees", "worktrees", "/x/GitPulse", identity).name).toBe(
-      "worktrees",
-    );
+    expect(
+      checkoutName("/x/GitPulse/.codex/worktrees", "worktrees", "/x/GitPulse", identity).name,
+    ).toBe("worktrees");
   });
 });

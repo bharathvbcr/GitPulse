@@ -3,7 +3,12 @@ import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
 import { askConfirm } from "../stores/modalStore";
-import { harnessStore, verdictLabel, type Guarded, type PolicyVerdict } from "../stores/harnessStore";
+import {
+  harnessStore,
+  verdictLabel,
+  type Guarded,
+  type PolicyVerdict,
+} from "../stores/harnessStore";
 import { worktreeSetupNotices, type WorktreeCreated } from "../branches/types";
 
 /** A pull request checked out in its own worktree. Mirrors `github::pr_worktree::PrWorktreeOpened`. */
@@ -30,17 +35,24 @@ export function describePrWorktree(opened: PrWorktreeOpened): string {
   const verb = opened.reused ? "Reused" : "Opened";
   const parts = [`${verb} worktree ${opened.branch} at ${opened.path}`];
   if (opened.update_error) {
-    parts.push(`${opened.branch} was not brought up to the pull request head: ${opened.update_error}`);
+    parts.push(
+      `${opened.branch} was not brought up to the pull request head: ${opened.update_error}`,
+    );
   }
   const created = opened.created;
   if (created) {
     parts.push(...worktreeSetupNotices(created, "create"));
     if (created.low_disk) {
-      parts.push(`Build caches were not copied for want of disk: ${created.low_disk.skipped.join(", ")}`);
+      parts.push(
+        `Build caches were not copied for want of disk: ${created.low_disk.skipped.join(", ")}`,
+      );
     }
-    if (created.disk_unknown) parts.push("Free disk space couldn't be read, so no cache copy was limited on its account");
-    if (created.devmap?.status === "failed") parts.push(`Code map setup failed: ${created.devmap.error}`);
-    if (created.devmap?.status === "skipped") parts.push(`Code map setup was skipped: ${created.devmap.reason}`);
+    if (created.disk_unknown)
+      parts.push("Free disk space couldn't be read, so no cache copy was limited on its account");
+    if (created.devmap?.status === "failed")
+      parts.push(`Code map setup failed: ${created.devmap.error}`);
+    if (created.devmap?.status === "skipped")
+      parts.push(`Code map setup was skipped: ${created.devmap.reason}`);
   }
   return parts.join("; ");
 }
@@ -99,7 +111,8 @@ export async function confirmAndRunPrAction(
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const label =
+    action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);

@@ -233,10 +233,7 @@ describe("findMatches", () => {
     // The diff searches line content with the +/- marker stripped, without
     // materialising a second copy of a 300,000-line array.
     const raw = ["+added text", "-removed text", " context"];
-    const result = findMatches(
-      { length: raw.length, at: (i: number) => raw[i].slice(1) },
-      "added",
-    );
+    const result = findMatches({ length: raw.length, at: (i: number) => raw[i].slice(1) }, "added");
     expect(result.matches).toEqual([{ lineIndex: 0, colStart: 0, length: 5 }]);
   });
 
@@ -322,8 +319,12 @@ describe("match navigation", () => {
 
 describe("matchLabel", () => {
   it("counts the current hit against the total", () => {
-    expect(matchLabel({ matches: [{ lineIndex: 0, colStart: 0, length: 1 }], truncated: false, invalid: false }, 0))
-      .toBe("1 of 1");
+    expect(
+      matchLabel(
+        { matches: [{ lineIndex: 0, colStart: 0, length: 1 }], truncated: false, invalid: false },
+        0,
+      ),
+    ).toBe("1 of 1");
   });
 
   it("marks a capped count as a floor rather than a total", () => {
@@ -343,7 +344,9 @@ describe("matchLabel", () => {
 
   it("says no matches when there are none, and labels a truncated zero-match scan partial", () => {
     expect(matchLabel({ matches: [], truncated: false, invalid: false }, 0)).toBe("no matches");
-    expect(matchLabel({ matches: [], truncated: true, invalid: false }, 0)).toBe("no matches (partial)");
+    expect(matchLabel({ matches: [], truncated: true, invalid: false }, 0)).toBe(
+      "no matches (partial)",
+    );
   });
 });
 
@@ -377,7 +380,9 @@ describe("sliceTokensWithMatches", () => {
   const fallback = (text: string): TestToken => ({ text, color: "plain" });
 
   it("returns empty array for an empty line", () => {
-    expect(sliceTokensWithMatches("", [], [{ start: 0, end: 1, active: true }], fallback)).toEqual([]);
+    expect(sliceTokensWithMatches("", [], [{ start: 0, end: 1, active: true }], fallback)).toEqual(
+      [],
+    );
   });
 
   it("tags all tokens with match: 'none' when there are no valid matches", () => {

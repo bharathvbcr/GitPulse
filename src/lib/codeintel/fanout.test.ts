@@ -55,16 +55,13 @@ describe("omittedLayeredImpact", () => {
               truncated: false,
             },
           },
-
         },
         omittedLayeredImpact("late.ts"),
       ],
       ["kept.ts", "late.ts"],
     );
     expect(result.cancelled_seeds).toBe(0);
-    expect(result.unavailable_seeds).toEqual([
-      { seed: "late.ts", reason: FANOUT_OMITTED_REASON },
-    ]);
+    expect(result.unavailable_seeds).toEqual([{ seed: "late.ts", reason: FANOUT_OMITTED_REASON }]);
     expect(result.unmatched_targets).toEqual([]);
   });
 });

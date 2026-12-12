@@ -1,7 +1,4 @@
-import {
-  mergeActionEntries,
-  type AgentActionEntry,
-} from "../agents/activity";
+import { mergeActionEntries, type AgentActionEntry } from "../agents/activity";
 import type { PolicyVerdict } from "../stores/harnessStore";
 import type { LedgerEvent } from "./types";
 
@@ -151,15 +148,11 @@ export function eventToAction(event: LedgerEvent): AgentActionEntry {
 export function mergeEvents(
   existing: AgentActionEntry[],
   events: LedgerEvent[],
-  displayCap: number
+  displayCap: number,
 ): AgentActionEntry[] {
   const actions = events.filter(isJournalEvent);
   if (actions.length === 0) return existing;
-  const merged = mergeActionEntries(
-    existing,
-    actions.map(eventToAction),
-    displayCap,
-  );
+  const merged = mergeActionEntries(existing, actions.map(eventToAction), displayCap);
   // A *display* cap, not a data cap: the rows beyond it are still on disk and
   // still reachable by paging. That is the whole difference from the ring
   // buffer this replaced.

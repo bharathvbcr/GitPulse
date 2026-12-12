@@ -51,7 +51,12 @@ describe("open membership candidates", () => {
     ];
     const candidates = openMembershipCandidates(tabs, [gitpulse, manvi], ["r1"], ci);
     expect(candidates).toEqual([
-      { path: "/Users/me/Code/GitPulse", label: "GitPulse", registeredId: "r1", alreadyMember: true },
+      {
+        path: "/Users/me/Code/GitPulse",
+        label: "GitPulse",
+        registeredId: "r1",
+        alreadyMember: true,
+      },
       { path: "/Users/me/Code/Manvi", label: "Manvi", registeredId: "r2", alreadyMember: false },
       { path: "/Users/me/Code/Other", label: "Other", registeredId: null, alreadyMember: false },
     ]);

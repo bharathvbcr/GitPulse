@@ -19,7 +19,11 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { desktopNotificationsSupported, notificationUnavailableReason } from "../ui/platformCopy";
-  import { explainError, nativeNotificationStatus, type NativeNotificationStatus } from "../workbench/client";
+  import {
+    explainError,
+    nativeNotificationStatus,
+    type NativeNotificationStatus,
+  } from "../workbench/client";
   import {
     hookReplyMisses,
     loadSessionAlerts,
@@ -51,9 +55,12 @@
   const unavailable = $derived(
     supported
       ? null
-      : notificationUnavailableReason($hostPlatform.os, native?.available ?? false, native?.error ?? null),
+      : notificationUnavailableReason(
+          $hostPlatform.os,
+          native?.available ?? false,
+          native?.error ?? null,
+        ),
   );
-
 
   /**
    * Everything the notifier chose not to show, by reason.
@@ -127,7 +134,11 @@
       if (quiet && next.quiet_start === next.quiet_end) {
         throw new Error("Quiet-hour start and end must differ.");
       }
-      if (next.enabled && isTauri() && !["authorized", "provisional"].includes(native?.authorization ?? "")) {
+      if (
+        next.enabled &&
+        isTauri() &&
+        !["authorized", "provisional"].includes(native?.authorization ?? "")
+      ) {
         // The OS permission is shared with activity notifications, so asking
         // here grants both. Asked only when turning the feature on: a prompt
         // for a permission the user has not opted into is a prompt they cannot

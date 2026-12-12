@@ -19,7 +19,15 @@ describe("words", () => {
 
 describe("stem", () => {
   it("joins the common forms of a word", () => {
-    for (const [a, b] of [["crashes", "crash"], ["tests", "test"], ["running", "run"], ["stopped", "stop"], ["dependencies", "dependency"], ["issues", "issue"], ["logging", "log"]]) {
+    for (const [a, b] of [
+      ["crashes", "crash"],
+      ["tests", "test"],
+      ["running", "run"],
+      ["stopped", "stop"],
+      ["dependencies", "dependency"],
+      ["issues", "issue"],
+      ["logging", "log"],
+    ]) {
       expect(stem(a), `${a} ~ ${b}`).toBe(stem(b));
     }
   });

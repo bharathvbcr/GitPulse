@@ -89,10 +89,9 @@ describe("visibleViewNav", () => {
 
 describe("sanitizeHiddenSections & visibleSectionsFor", () => {
   it("keeps only real <view>:<section> entries", () => {
-    expect(sanitizeHiddenSections(["insights:storage", "work:remote", "bogus:x", "work:nope"])).toEqual([
-      "insights:storage",
-      "work:remote",
-    ]);
+    expect(
+      sanitizeHiddenSections(["insights:storage", "work:remote", "bogus:x", "work:nope"]),
+    ).toEqual(["insights:storage", "work:remote"]);
   });
 
   it("hides non-active sections while pinning active and work:overview under conflicts", () => {
@@ -103,7 +102,9 @@ describe("sanitizeHiddenSections & visibleSectionsFor", () => {
     expect(shown).toContain("overview");
     expect(shown).toContain("tasks");
     expect(shown).not.toContain("remote");
-    expect(pinnedSectionReason("work", "overview", { activeSection: "tasks", conflictedCount: 1 })).toBe("conflicts");
+    expect(
+      pinnedSectionReason("work", "overview", { activeSection: "tasks", conflictedCount: 1 }),
+    ).toBe("conflicts");
   });
 
   it("removes disabled sections even if active", () => {

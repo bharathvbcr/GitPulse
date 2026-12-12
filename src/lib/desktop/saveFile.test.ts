@@ -1,16 +1,25 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
-const invokeMock = vi.hoisted(() => vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>());
+const invokeMock = vi.hoisted(() =>
+  vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>(),
+);
 vi.mock("../ipc/invoke", () => ({ invoke: invokeMock }));
 
 import { anchorDownload, saveExport, type SaveRequest } from "./saveFile";
 
-const theme: SaveRequest = { kind: "theme", fileName: "Dusk.json", data: '{"schema":"gitpulse-theme/1"}' };
+const theme: SaveRequest = {
+  kind: "theme",
+  fileName: "Dusk.json",
+  data: '{"schema":"gitpulse-theme/1"}',
+};
 
 function recorder() {
   const downloads: { fileName: string; blob: Blob }[] = [];
-  return { downloads, download: (fileName: string, blob: Blob) => downloads.push({ fileName, blob }) };
+  return {
+    downloads,
+    download: (fileName: string, blob: Blob) => downloads.push({ fileName, blob }),
+  };
 }
 
 describe("saveExport in the app", () => {
@@ -28,13 +37,20 @@ describe("saveExport in the app", () => {
   });
 
   it("reports the name the person saved under, not the suggestion", async () => {
-    const outcome = await saveExport(theme, { native: true, saveNative: async () => "Renamed.json" });
+    const outcome = await saveExport(theme, {
+      native: true,
+      saveNative: async () => "Renamed.json",
+    });
     expect(outcome).toEqual({ status: "saved", fileName: "Renamed.json" });
   });
 
   it("a cancelled panel is cancelled: no download, no error", async () => {
     const { downloads, download } = recorder();
-    const outcome = await saveExport(theme, { native: true, saveNative: async () => null, download });
+    const outcome = await saveExport(theme, {
+      native: true,
+      saveNative: async () => null,
+      download,
+    });
     expect(outcome).toEqual({ status: "cancelled" });
     expect(downloads).toEqual([]);
   });
@@ -43,16 +59,22 @@ describe("saveExport in the app", () => {
     const { downloads, download } = recorder();
     const failure = new Error("The folder chosen for Dusk.json no longer exists.");
     await expect(
-      saveExport(theme, { native: true, saveNative: async () => { throw failure; }, download }),
+      saveExport(theme, {
+        native: true,
+        saveNative: async () => {
+          throw failure;
+        },
+        download,
+      }),
     ).rejects.toBe(failure);
     expect(downloads).toEqual([]);
   });
 
   it("an answer that is neither a name nor null is a failure, not a save", async () => {
     for (const answer of [true, "", undefined, 42]) {
-      await expect(saveExport(theme, { native: true, saveNative: async () => answer })).rejects.toThrow(
-        "The save finished without saying which file it wrote.",
-      );
+      await expect(
+        saveExport(theme, { native: true, saveNative: async () => answer }),
+      ).rejects.toThrow("The save finished without saying which file it wrote.");
     }
   });
 });
@@ -72,8 +94,14 @@ describe("saveExport without a native shell", () => {
 
   it("gives each kind its own media type", async () => {
     const { downloads, download } = recorder();
-    await saveExport({ kind: "pulse_card", fileName: "r-pulse-card.svg", data: "<svg/>" }, { native: false, download });
-    await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: "$ ls" }, { native: false, download });
+    await saveExport(
+      { kind: "pulse_card", fileName: "r-pulse-card.svg", data: "<svg/>" },
+      { native: false, download },
+    );
+    await saveExport(
+      { kind: "terminal_output", fileName: "terminal-output.txt", data: "$ ls" },
+      { native: false, download },
+    );
     expect(downloads.map((d) => d.blob.type)).toEqual(["image/svg+xml", "text/plain"]);
   });
 
@@ -98,8 +126,12 @@ describe("anchorDownload", () => {
     const link = {
       href: "",
       download: "",
-      click() { clicks.push({ href: this.href, download: this.download }); },
-      remove() { removed.push(this.download); },
+      click() {
+        clicks.push({ href: this.href, download: this.download });
+      },
+      remove() {
+        removed.push(this.download);
+      },
     };
     const doc = {
       createElement: () => link,
@@ -147,7 +179,9 @@ describe("the exports route through saveExport", () => {
       expect(source).toContain('outcome.status === "saved"');
       expect(source).toContain('outcome.status === "requested"');
       expect(source).not.toContain('outcome.status === "cancelled"');
-      expect(source).toMatch(/describeFailure\(\{ verb: "save", object: "the (theme|card)" \}, error\)/);
+      expect(source).toMatch(
+        /describeFailure\(\{ verb: "save", object: "the (theme|card)" \}, error\)/,
+      );
     }
   });
 });

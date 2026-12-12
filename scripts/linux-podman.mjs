@@ -97,7 +97,9 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
     const arg = argv[i];
     if (!arg.startsWith("-") && !modeSet) {
       if (!VALID_MODES.includes(arg)) {
-        throw new Error(`Unknown mode ${JSON.stringify(arg)}; expected one of ${VALID_MODES.join(", ")}`);
+        throw new Error(
+          `Unknown mode ${JSON.stringify(arg)}; expected one of ${VALID_MODES.join(", ")}`,
+        );
       }
       opts.mode = arg;
       modeSet = true;
@@ -123,7 +125,9 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
     if (arg === "--display") {
       const value = next();
       if (!VALID_DISPLAYS.includes(value)) {
-        throw new Error(`Invalid --display ${JSON.stringify(value)}; expected x11, wayland, or both`);
+        throw new Error(
+          `Invalid --display ${JSON.stringify(value)}; expected x11, wayland, or both`,
+        );
       }
       opts.display = /** @type {"x11" | "wayland" | "both"} */ (value);
     } else if (arg === "--image") {
@@ -131,7 +135,9 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
     } else if (arg === "--platform") {
       const value = next();
       if (!/^linux\/(?:arm64|amd64)$/.test(value)) {
-        throw new Error(`Invalid --platform ${JSON.stringify(value)}; expected linux/arm64 or linux/amd64`);
+        throw new Error(
+          `Invalid --platform ${JSON.stringify(value)}; expected linux/arm64 or linux/amd64`,
+        );
       }
       opts.platform = value;
     } else if (arg === "--harness") {
@@ -161,20 +167,47 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
 export function usage() {
   return formatUsage({
     name: "linux-podman",
-    summary: "Run GitPulse Linux tests (Ubuntu 22.04 floor, WebKitGTK 4.1, X11 + Wayland, tauri-driver) inside Podman.",
+    summary:
+      "Run GitPulse Linux tests (Ubuntu 22.04 floor, WebKitGTK 4.1, X11 + Wayland, tauri-driver) inside Podman.",
     flags: [
       { flag: "<mode>", description: `One of: ${VALID_MODES.join(" | ")} (default: gtk-runtime)` },
-      { flag: "--display <mode>", description: "Display server for GUI modes: x11 | wayland | both (default: x11)" },
-      { flag: "--harness <name>", description: "Harness name for `webview` mode (default: diagnostics)" },
+      {
+        flag: "--display <mode>",
+        description: "Display server for GUI modes: x11 | wayland | both (default: x11)",
+      },
+      {
+        flag: "--harness <name>",
+        description: "Harness name for `webview` mode (default: diagnostics)",
+      },
       { flag: "--all", description: "Run all registered browser harnesses in `webview` mode" },
-      { flag: "--filter <expr>", description: "cargo-nextest filter expression for `rust-test` mode" },
-      { flag: "--lib", description: "Compile and run only the library test target in `rust-test` mode" },
-      { flag: "--test <name>", description: "Compile and run a specific integration test target in `rust-test` mode (repeatable)" },
+      {
+        flag: "--filter <expr>",
+        description: "cargo-nextest filter expression for `rust-test` mode",
+      },
+      {
+        flag: "--lib",
+        description: "Compile and run only the library test target in `rust-test` mode",
+      },
+      {
+        flag: "--test <name>",
+        description:
+          "Compile and run a specific integration test target in `rust-test` mode (repeatable)",
+      },
       { flag: "--shard <M/N>", description: "Run nextest partition hash:M/N in `rust-test` mode" },
-      { flag: "--platform <arch>", description: "Override container arch: linux/arm64 or linux/amd64" },
-      { flag: "--artifacts <dir>", description: "Host output dir for E2E screenshots (default: .gitpulse/scratch/e2e-artifacts)" },
+      {
+        flag: "--platform <arch>",
+        description: "Override container arch: linux/arm64 or linux/amd64",
+      },
+      {
+        flag: "--artifacts <dir>",
+        description:
+          "Host output dir for E2E screenshots (default: .gitpulse/scratch/e2e-artifacts)",
+      },
       { flag: "--image <tag>", description: `Container image tag (default: ${DEFAULT_IMAGE})` },
-      { flag: "--rebuild-image", description: "Force rebuilding the container image before running" },
+      {
+        flag: "--rebuild-image",
+        description: "Force rebuilding the container image before running",
+      },
       { flag: "--help, -h", description: "Show this message" },
     ],
     exits: "0 passed · 1 test command failed · 2 podman unavailable or invalid options",
@@ -197,7 +230,7 @@ export function shellQuote(value) {
  */
 export function buildContainerScript(opts, display) {
   const syncFrontend = [
-    "if [ ! -f /workspace/node_modules/.gitpulse-bun-lock.sha ] || [ \"$(sha256sum /workspace/bun.lock | awk '{print $1}')\" != \"$(cat /workspace/node_modules/.gitpulse-bun-lock.sha)\" ]; then",
+    'if [ ! -f /workspace/node_modules/.gitpulse-bun-lock.sha ] || [ "$(sha256sum /workspace/bun.lock | awk \'{print $1}\')" != "$(cat /workspace/node_modules/.gitpulse-bun-lock.sha)" ]; then',
     "  bun install --frozen-lockfile",
     "  sha256sum /workspace/bun.lock | awk '{print $1}' > /workspace/node_modules/.gitpulse-bun-lock.sha",
     "fi",
@@ -206,10 +239,7 @@ export function buildContainerScript(opts, display) {
     syncFrontend,
     "if [ ! -f /workspace/dist/index.html ]; then bun run build; fi",
   ].join("\n");
-  const buildDistFresh = [
-    syncFrontend,
-    "bun run build",
-  ].join("\n");
+  const buildDistFresh = [syncFrontend, "bun run build"].join("\n");
 
   switch (opts.mode) {
     case "gtk-runtime":
@@ -330,11 +360,15 @@ function runPodman(args, capture = false) {
 function ensurePodmanReady(opts) {
   const probe = runPodman(["info", "--format", "{{.Host.Arch}}"], true);
   if (probe.error) {
-    console.error(`FAIL: podman could not run (${probe.error.message}). Install Podman and start its machine with \`podman machine start\`.`);
+    console.error(
+      `FAIL: podman could not run (${probe.error.message}). Install Podman and start its machine with \`podman machine start\`.`,
+    );
     return false;
   }
   if (probe.status !== 0) {
-    console.error(`FAIL: podman machine is not reachable (${(probe.stderr || probe.stdout).trim()}). Start it with \`podman machine start\`.`);
+    console.error(
+      `FAIL: podman machine is not reachable (${(probe.stderr || probe.stdout).trim()}). Start it with \`podman machine start\`.`,
+    );
     return false;
   }
   const hasImage = runPodman(["image", "exists", opts.image], true).status === 0;
@@ -382,18 +416,21 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   /** @type {Array<"x11" | "wayland">} */
-  const displays = opts.mode === "clippy"
-    ? ["x11"]
-    : opts.display === "both"
-      ? ["x11", "wayland"]
-      : [opts.display];
+  const displays =
+    opts.mode === "clippy"
+      ? ["x11"]
+      : opts.display === "both"
+        ? ["x11", "wayland"]
+        : [opts.display];
 
   for (const display of displays) {
     console.log(`=== Linux Podman [${opts.mode}] (display: ${display}) ===`);
     const script = buildContainerScript(opts, display);
     const res = runPodman(buildPodmanRunArgs(opts, script));
     if (res.error || res.status !== 0) {
-      console.error(`FAIL: linux-podman [${opts.mode}] (${display}) exited ${res.status ?? "error"}`);
+      console.error(
+        `FAIL: linux-podman [${opts.mode}] (${display}) exited ${res.status ?? "error"}`,
+      );
       return 1;
     }
   }

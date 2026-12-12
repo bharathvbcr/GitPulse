@@ -38,7 +38,11 @@ describe("blame and reflog commit navigation", () => {
     const table = read("CommitTable.svelte");
     const suspects = read("SuspectsList.svelte");
     const reflog = read("ReflogViewer.svelte");
-    for (const [name, source] of [["CommitTable", table], ["SuspectsList", suspects], ["ReflogViewer", reflog]] as const) {
+    for (const [name, source] of [
+      ["CommitTable", table],
+      ["SuspectsList", suspects],
+      ["ReflogViewer", reflog],
+    ] as const) {
       expect(source, name).toContain("repoStore.selectHistoryCommit(");
       expect(source, name).not.toContain("graphStore.selectCommit(");
       expect(source, name).not.toContain("graphStore.selectCommitById(");

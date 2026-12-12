@@ -19,9 +19,7 @@ function state(overrides: Partial<QuickCommitState> = {}): QuickCommitState {
   };
 }
 
-function deps(
-  overrides: Partial<QuickCommitPromptDeps> = {},
-): QuickCommitPromptDeps & {
+function deps(overrides: Partial<QuickCommitPromptDeps> = {}): QuickCommitPromptDeps & {
   errors: Array<string | null>;
   drafts: string[];
   amending: boolean[];
@@ -58,10 +56,13 @@ function deps(
 describe("promptQuickCommit", () => {
   it("does not commit to another repository after the message dialog", async () => {
     let current = state();
-    const d = deps({ getState: () => current, askMessage: async () => {
-      current = state({ currentPath: "/r/other" });
-      return "message for original repository";
-    } });
+    const d = deps({
+      getState: () => current,
+      askMessage: async () => {
+        current = state({ currentPath: "/r/other" });
+        return "message for original repository";
+      },
+    });
     expect((await promptQuickCommit(d)).ok).toBe(false);
     expect(d.commits).toEqual([]);
     expect(d.drafts).toEqual([]);
@@ -144,9 +145,7 @@ describe("promptQuickCommit", () => {
     expect(d.commits).toEqual(["feat: land it"]);
     expect(d.drafts).toEqual([""]);
     expect(d.amending).toEqual([false]);
-    expect(asked[0]?.message).toBe(
-      "Stage all changes and commit 2 files on feat/quick.",
-    );
+    expect(asked[0]?.message).toBe("Stage all changes and commit 2 files on feat/quick.");
     expect(asked[0]?.initialValue).toBe("wip");
     expect(asked[0]?.confirmLabel).toBe("Commit all");
   });
@@ -154,8 +153,7 @@ describe("promptQuickCommit", () => {
   it("singularizes the file count and falls back to HEAD when detached", async () => {
     const asked: string[] = [];
     const d = deps({
-      getState: () =>
-        state({ currentBranch: null, statuses: [{ is_conflicted: false }] }),
+      getState: () => state({ currentBranch: null, statuses: [{ is_conflicted: false }] }),
       askMessage: async (opts) => {
         asked.push(opts.message);
         return "msg";

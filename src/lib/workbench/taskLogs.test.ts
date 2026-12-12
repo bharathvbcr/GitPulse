@@ -14,7 +14,8 @@ describe("sanitizeLogs", () => {
   });
 
   it("strips OSC hyperlinks and leftover ESC sequences", () => {
-    const dumped = "\u001b]8;;https://example.test/e42\u001b\\click me\u001b]8;;\u001b\\\u001b]0;title\u0007 done";
+    const dumped =
+      "\u001b]8;;https://example.test/e42\u001b\\click me\u001b]8;;\u001b\\\u001b]0;title\u0007 done";
     expect(sanitizeLogs(dumped).text).toBe("click me done");
   });
 

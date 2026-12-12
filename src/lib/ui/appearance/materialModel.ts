@@ -131,7 +131,10 @@ export function derivedPalette(
   return {
     stack: {
       ...shipped,
-      plate: { color: appearance === "dark" ? bg : shipped.plate.color, alpha: shipped.plate.alpha },
+      plate: {
+        color: appearance === "dark" ? bg : shipped.plate.color,
+        alpha: shipped.plate.alpha,
+      },
       surface: { color: triplet(tokens["--c-surface"]), alpha: shipped.surface.alpha },
       hover: { color: triplet(tokens["--c-surface-hover"]), alpha: shipped.hover.alpha },
       fillBg: { color: bg, alpha: shipped.fillBg.alpha },
@@ -180,7 +183,11 @@ export interface Ground {
  * desktop, under each blob and under none. Nested panels only add coverage, so
  * one panel on the plate is the thinnest stack that exists.
  */
-export function grounds(appearance: Appearance, t: number, palette: Palette = shippedPalette(appearance)): Ground[] {
+export function grounds(
+  appearance: Appearance,
+  t: number,
+  palette: Palette = shippedPalette(appearance),
+): Ground[] {
   const { stack } = palette;
   const out: Ground[] = [];
   for (const desktop of Object.keys(DESKTOPS) as Desktop[]) {

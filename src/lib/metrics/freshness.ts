@@ -184,7 +184,8 @@ export const localCostStore: CostStore = {
       delete map[repoPath];
       map[repoPath] = ewmaMs;
       const keys = Object.keys(map);
-      for (const stale of keys.slice(0, Math.max(0, keys.length - COST_MAX_REPOS))) delete map[stale];
+      for (const stale of keys.slice(0, Math.max(0, keys.length - COST_MAX_REPOS)))
+        delete map[stale];
       globalThis.localStorage?.setItem(COST_KEY_PREFIX + metric, JSON.stringify(map));
     } catch {
       // Not persisted this time; the in-memory average still applies.
@@ -332,8 +333,11 @@ export function createMetric<T>(
   }
 
   function canMeasureAutomatically(repoPath: string, cell: Cell<T>): boolean {
-    return cell.listeners.size > 0 && (scope === null ||
-      (scope.visible && scope.activeKey === repoPath && scope.retainedKeys.includes(repoPath)));
+    return (
+      cell.listeners.size > 0 &&
+      (scope === null ||
+        (scope.visible && scope.activeKey === repoPath && scope.retainedKeys.includes(repoPath)))
+    );
   }
 
   function touch(repoPath: string): Cell<T> {
@@ -420,7 +424,9 @@ export function createMetric<T>(
     // Reserve before invoking either subscribers or the provider. Providers
     // may throw synchronously, and subscribers may request another refresh.
     let complete!: () => void;
-    const run = new Promise<void>((resolve) => { complete = resolve; });
+    const run = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
     cell.inflight = run;
     publish(repoPath, cell, { ...cell.snapshot, state: "loading" });
     const startedAt = clock.now();
@@ -494,7 +500,12 @@ export function createMetric<T>(
     cancelTimer(cell);
     cell.timer = clock.setTimeout(() => {
       cell.timer = null;
-      if (disposed || !cell.pending || (!cell.pendingManual && !canMeasureAutomatically(repoPath, cell))) return;
+      if (
+        disposed ||
+        !cell.pending ||
+        (!cell.pendingManual && !canMeasureAutomatically(repoPath, cell))
+      )
+        return;
       void measureNow(repoPath, cell);
     }, wait);
   }
@@ -665,10 +676,7 @@ export function createMetricRegistry(): MetricRegistry {
  * nothing at all rather than a reassuring "up to date" badge that would have
  * to be trusted.
  */
-export function describeStaleness(
-  snapshot: MetricSnapshot<unknown>,
-  now: number,
-): string | null {
+export function describeStaleness(snapshot: MetricSnapshot<unknown>, now: number): string | null {
   if (snapshot.stale === null) return null;
   switch (snapshot.stale) {
     case "never-measured":

@@ -18,16 +18,42 @@ function advice(over: Partial<TuningAdvice> = {}): TuningAdvice {
     report: {
       maintenance: { registered: false, strategy: null, auto: null },
       midx: false,
-      objects: { packs: 40, loose_objects: 10, loose_exact: true, gc_auto: 6700, loose_over_gc_auto: false },
-      index: { state: "present", version: 2, entries: 50_000, entries_exact: true, skip_hash: false, split_index: false, note: null },
+      objects: {
+        packs: 40,
+        loose_objects: 10,
+        loose_exact: true,
+        gc_auto: 6700,
+        loose_over_gc_auto: false,
+      },
+      index: {
+        state: "present",
+        version: 2,
+        entries: 50_000,
+        entries_exact: true,
+        skip_hash: false,
+        split_index: false,
+        note: null,
+      },
       partial_clone: false,
       sparse_checkout: false,
       keys: [],
-      family: { worktrees: 0, split_index_in: [], unverified_indexes: [], with_worktree_config: [], truncated: false },
+      family: {
+        worktrees: 0,
+        split_index_in: [],
+        unverified_indexes: [],
+        with_worktree_config: [],
+        truncated: false,
+      },
       config_note: null,
       notes: [],
     },
-    offers: [{ change: "untracked_cache", title: "Turn on the untracked cache", reason: "50000 tracked files" }],
+    offers: [
+      {
+        change: "untracked_cache",
+        title: "Turn on the untracked cache",
+        reason: "50000 tracked files",
+      },
+    ],
     warnings: [],
     ...over,
   };
@@ -64,7 +90,9 @@ const OUTCOME: TuningOutcome = {
   advice: advice({ offers: [] }),
 };
 
-function harness(overrides: Partial<Record<string, (args: Record<string, unknown>) => unknown>> = {}) {
+function harness(
+  overrides: Partial<Record<string, (args: Record<string, unknown>) => unknown>> = {},
+) {
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
   const invoke = vi.fn(async (command: string, args: Record<string, unknown>) => {
     calls.push({ command, args });
@@ -179,7 +207,10 @@ describe("the apply flow", () => {
     await h.flow.open(ONE);
     const running = h.flow.confirm();
     await h.flow.cancel();
-    expect(h.calls.at(-1)).toEqual({ command: "cmd_tuning_apply_cancel", args: { repoPath: "/repo" } });
+    expect(h.calls.at(-1)).toEqual({
+      command: "cmd_tuning_apply_cancel",
+      args: { repoPath: "/repo" },
+    });
     expect(h.step()).toMatchObject({ phase: "running", cancelling: true });
     release({ policy: {}, output: { ...OUTCOME, cancelled: true } });
     await running;

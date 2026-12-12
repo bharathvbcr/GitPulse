@@ -291,11 +291,13 @@ describe("whether the desktop-notification controls may be shown", () => {
       const reason = supported
         ? null
         : notificationUnavailableReason(os, native?.available ?? false, native?.error ?? null);
-      expect(supported ? reason === null : Boolean(reason?.trim()), `${os} / ${JSON.stringify(native)}`).toBe(true);
+      expect(
+        supported ? reason === null : Boolean(reason?.trim()),
+        `${os} / ${JSON.stringify(native)}`,
+      ).toBe(true);
     }
   });
 });
-
 
 describe("repository access guidance", () => {
   it.each([
@@ -339,7 +341,10 @@ describe("bundleInstallTip", () => {
 
   it("keeps the macOS wording out of the Setup wizard itself", async () => {
     const { readFileSync } = await import("node:fs");
-    const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
+    const wizard = readFileSync(
+      new URL("../components/onboarding/SetupWizard.svelte", import.meta.url),
+      "utf8",
+    );
     expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
     expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
   });

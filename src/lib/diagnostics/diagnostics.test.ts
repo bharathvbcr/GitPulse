@@ -275,9 +275,14 @@ describe("createDiagnostics", () => {
     const { store } = makeStore([10, 20]);
     store.error(
       "graph:load",
-      new Error("git log deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner"),
+      new Error(
+        "git log deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner",
+      ),
     );
-    store.error("graph:load", new Error("git log timed out after 90.000s waiting for a process slot"));
+    store.error(
+      "graph:load",
+      new Error("git log timed out after 90.000s waiting for a process slot"),
+    );
     const entries = get(store);
     expect(entries.map((entry) => entry.severity)).toEqual(["error", "warning"]);
     expect(entries[1].message).toContain("deferred under load");
@@ -429,7 +434,9 @@ describe("createDiagnostics", () => {
     store.error("unhandled-rejection", "undefined is not an object (evaluating 'module.default')");
     store.error("repo", "clone failed");
     expect(get(store).map((entry) => entry.message)).toEqual([
-      "clone failed", "undefined is not an object (evaluating 'module.default')", "Importing a module script failed.",
+      "clone failed",
+      "undefined is not an object (evaluating 'module.default')",
+      "Importing a module script failed.",
     ]);
     expect(get(store.health).suppressedRuntimeEvents).toBe(3);
   });
@@ -573,7 +580,10 @@ describe("createDiagnostics", () => {
         source: "uncaught-error",
         message: "https://svelte.dev/e/effect_update_depth_exceeded",
       },
-      { source: "repo:operation", message: "fatal: The current branch main has no upstream branch." },
+      {
+        source: "repo:operation",
+        message: "fatal: The current branch main has no upstream branch.",
+      },
     ]);
   });
 
@@ -642,10 +652,34 @@ describe("createDiagnostics", () => {
         buildId: entry.buildId,
       })),
     ).toEqual([
-      { id: 7, severity: "error", source: "console", message: "xterm.js: null", buildId: "current-build-id" },
-      { id: 4, severity: "error", source: "console", message: "xterm.js: Parsing error: bad escape", buildId: undefined },
-      { id: 3, severity: "warning", source: "console", message: "xterm.js: null", buildId: undefined },
-      { id: 2, severity: "error", source: "uncaught-error", message: "xterm.js: null", buildId: undefined },
+      {
+        id: 7,
+        severity: "error",
+        source: "console",
+        message: "xterm.js: null",
+        buildId: "current-build-id",
+      },
+      {
+        id: 4,
+        severity: "error",
+        source: "console",
+        message: "xterm.js: Parsing error: bad escape",
+        buildId: undefined,
+      },
+      {
+        id: 3,
+        severity: "warning",
+        source: "console",
+        message: "xterm.js: null",
+        buildId: undefined,
+      },
+      {
+        id: 2,
+        severity: "error",
+        source: "uncaught-error",
+        message: "xterm.js: null",
+        buildId: undefined,
+      },
     ]);
     // Rewrote storage so dropped historical entries from earlier/unstamped builds do not come back,
     // while the same-build regression stays persisted across restarts.
@@ -732,20 +766,44 @@ describe("createDiagnostics", () => {
     const storage = memoryStorage({
       [DIAGNOSTIC_STORAGE_KEY]: JSON.stringify([
         {
-          id: 4, at: 4, severity: "warning", source: "performance:ui",
-          message: ui(629), count: 1, version: APP_VERSION, buildId: "a",
+          id: 4,
+          at: 4,
+          severity: "warning",
+          source: "performance:ui",
+          message: ui(629),
+          count: 1,
+          version: APP_VERSION,
+          buildId: "a",
         },
         {
-          id: 3, at: 3, severity: "warning", source: "performance:ui",
-          message: ui(684), count: 1, version: APP_VERSION, buildId: "b",
+          id: 3,
+          at: 3,
+          severity: "warning",
+          source: "performance:ui",
+          message: ui(684),
+          count: 1,
+          version: APP_VERSION,
+          buildId: "b",
         },
         {
-          id: 2, at: 2, severity: "warning", source: "console",
-          message: "unrelated", count: 1, version: APP_VERSION, buildId: "a",
+          id: 2,
+          at: 2,
+          severity: "warning",
+          source: "console",
+          message: "unrelated",
+          count: 1,
+          version: APP_VERSION,
+          buildId: "a",
         },
         {
-          id: 1, at: 1, severity: "warning", source: "performance:ui",
-          message: ui(652), count: 1, version: APP_VERSION, buildId: "a",
+          id: 1,
+          at: 1,
+          severity: "warning",
+          source: "performance:ui",
+          message: ui(652),
+          count: 1,
+          version: APP_VERSION,
+          buildId: "a",
         },
       ]),
     });
@@ -780,10 +838,7 @@ describe("isHostRuntimeNoise", () => {
   it("does not classify ResizeObserver loop messages as host-runtime noise", () => {
     expect(isHostRuntimeNoise("ResizeObserver loop limit exceeded", false)).toBe(false);
     expect(
-      isHostRuntimeNoise(
-        "ResizeObserver loop completed with undelivered notifications.",
-        false,
-      ),
+      isHostRuntimeNoise("ResizeObserver loop completed with undelivered notifications.", false),
     ).toBe(false);
   });
 });
@@ -842,8 +897,22 @@ describe("formatDiagnosticReport", () => {
 
   it("sums coalesced occurrences and lists distinct entries", () => {
     const entries: DiagnosticEntry[] = [
-      { id: 2, at: Date.parse("2026-08-25T11:00:00Z"), severity: "warning", source: "console", message: "careful", count: 2 },
-      { id: 1, at: Date.parse("2026-08-25T10:00:00Z"), severity: "error", source: "repo", message: "boom", count: 3 },
+      {
+        id: 2,
+        at: Date.parse("2026-08-25T11:00:00Z"),
+        severity: "warning",
+        source: "console",
+        message: "careful",
+        count: 2,
+      },
+      {
+        id: 1,
+        at: Date.parse("2026-08-25T10:00:00Z"),
+        severity: "error",
+        source: "repo",
+        message: "boom",
+        count: 3,
+      },
     ];
     const report = formatDiagnosticReport(entries, generatedAt);
     expect(report).toContain("3 error(s), 2 warning(s), 2 distinct");
@@ -854,7 +923,15 @@ describe("formatDiagnosticReport", () => {
 
   it("indents multi-line messages so they stay inside one block", () => {
     const entries: DiagnosticEntry[] = [
-      { id: 1, at: 0, severity: "error", source: "t", message: "line one\nline two", count: 1, version: "1.2.3" },
+      {
+        id: 1,
+        at: 0,
+        severity: "error",
+        source: "t",
+        message: "line one\nline two",
+        count: 1,
+        version: "1.2.3",
+      },
     ];
     // Recorded by the running build, so the header carries no build note.
     const report = formatDiagnosticReport(entries, generatedAt, "1.2.3");
@@ -884,7 +961,14 @@ describe("formatDiagnosticTime", () => {
 });
 
 describe("installGlobalDiagnostics", () => {
-  type FailureEvent = { reason?: unknown; error?: unknown; message?: unknown; filename?: unknown; lineno?: unknown; colno?: unknown };
+  type FailureEvent = {
+    reason?: unknown;
+    error?: unknown;
+    message?: unknown;
+    filename?: unknown;
+    lineno?: unknown;
+    colno?: unknown;
+  };
   interface FakeTarget {
     addEventListener(type: string, listener: (event: FailureEvent) => void): void;
     removeEventListener(type: string, listener: (event: FailureEvent) => void): void;
@@ -1036,8 +1120,8 @@ describe("installGlobalDiagnostics", () => {
     target.emit("unhandledrejection", { reason: message });
     con.error(message);
     expect(recorded).toHaveLength(events.length + 2);
-    expect(recorded.every(entry => entry.severity === "error")).toBe(true);
-    expect(recorded.map(entry => entry.source)).toEqual([
+    expect(recorded.every((entry) => entry.severity === "error")).toBe(true);
+    expect(recorded.map((entry) => entry.source)).toEqual([
       "uncaught-error",
       "uncaught-error",
       "uncaught-error",
@@ -1062,7 +1146,13 @@ describe("installGlobalDiagnostics", () => {
     for (let i = 0; i < 10_000; i++) {
       const message = i % 2 ? limit : exact;
       if (i % 3 === 0) {
-        target.emit("error", { message, error: new Error(message), filename: "", lineno: 0, colno: 0 });
+        target.emit("error", {
+          message,
+          error: new Error(message),
+          filename: "",
+          lineno: 0,
+          colno: 0,
+        });
       } else if (i % 3 === 1) {
         target.emit("error", { message: `Uncaught Error: ${message}`, error: new Error(message) });
       } else {
@@ -1094,7 +1184,7 @@ describe("installGlobalDiagnostics", () => {
     store.error("uncaught-error", `Uncaught Error: ${exact}`);
     store.error("uncaught-error", new TypeError(exact));
     expect(get(store)).toHaveLength(2);
-    expect(get(store).every(entry => entry.severity === "error")).toBe(true);
+    expect(get(store).every((entry) => entry.severity === "error")).toBe(true);
     expect(get(store.health).suppressedRuntimeEvents).toBe(1);
   });
 
@@ -1102,12 +1192,17 @@ describe("installGlobalDiagnostics", () => {
     const storage = { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() };
     const store = createDiagnostics({ storage, development: false });
     const target = makeTarget();
-    const uninstall = installGlobalDiagnostics(store, { target, console: { error: vi.fn(), warn: vi.fn() } });
+    const uninstall = installGlobalDiagnostics(store, {
+      target,
+      console: { error: vi.fn(), warn: vi.fn() },
+    });
     const exact = "ResizeObserver loop completed with undelivered notifications.";
     target.emit("error", { message: exact, filename: "app.js", lineno: 0, colno: 0 });
     target.emit("error", { message: exact, error: new Error(exact), lineno: 12 });
     expect(get(store)).toHaveLength(2);
-    expect(get(store).every((entry) => entry.source === "uncaught-error" && entry.severity === "error")).toBe(true);
+    expect(
+      get(store).every((entry) => entry.source === "uncaught-error" && entry.severity === "error"),
+    ).toBe(true);
     expect(get(store).some((entry) => entry.message.includes("app.js"))).toBe(true);
     expect(get(store).some((entry) => entry.message.includes(":12:"))).toBe(true);
     store.flush();
@@ -1124,7 +1219,11 @@ describe("installGlobalDiagnostics", () => {
     target.emit("unhandledrejection", {
       reason: "undefined is not an object (evaluating 'module.default')",
     });
-    expect(recorded.map(entry => entry.source)).toEqual(["console", "console", "unhandled-rejection"]);
+    expect(recorded.map((entry) => entry.source)).toEqual([
+      "console",
+      "console",
+      "unhandled-rejection",
+    ]);
     expect(recorded[1].message).toBe("Importing a module script failed.");
     expect(originalWarn).toHaveBeenCalledTimes(1);
     expect(originalError).toHaveBeenCalled();
@@ -1239,11 +1338,15 @@ describe("message clamping keeps both ends", () => {
     expect(recordAndRead("x".repeat(2001))).toContain("characters elided");
   });
 
-  it("never loses both ends of a pathological single-line payload", () => {
-    const kept = recordAndRead(`START${"y".repeat(50_000)}END`);
-    expect(kept.startsWith("START")).toBe(true);
-    expect(kept.endsWith("END")).toBe(true);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "never loses both ends of a pathological single-line payload",
+    () => {
+      const kept = recordAndRead(`START${"y".repeat(50_000)}END`);
+      expect(kept.startsWith("START")).toBe(true);
+      expect(kept.endsWith("END")).toBe(true);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 /**
@@ -1307,7 +1410,15 @@ describe("build stamping", () => {
     // the older build produced something it never saw.
     const storage = memoryStorage({
       [DIAGNOSTIC_STORAGE_KEY]: JSON.stringify([
-        { id: 1, at: 1, severity: "error", source: "coverage", message: "boom", count: 1, version: "0.0.1" },
+        {
+          id: 1,
+          at: 1,
+          severity: "error",
+          source: "coverage",
+          message: "boom",
+          count: 1,
+          version: "0.0.1",
+        },
       ]),
     });
     const store = createDiagnostics({ storage, now: () => 99 });
@@ -1332,10 +1443,42 @@ describe("build stamping", () => {
   it("refuses a malformed version from a hostile persisted blob", () => {
     const storage = memoryStorage({
       [DIAGNOSTIC_STORAGE_KEY]: JSON.stringify([
-        { id: 4, at: 4, severity: "error", source: "s", message: "object", count: 1, version: { evil: true } },
-        { id: 3, at: 3, severity: "error", source: "s", message: "blank", count: 1, version: "   " },
-        { id: 2, at: 2, severity: "error", source: "s", message: "oversized", count: 1, version: "9".repeat(500) },
-        { id: 1, at: 1, severity: "error", source: "s", message: "fine", count: 1, version: "0.0.2" },
+        {
+          id: 4,
+          at: 4,
+          severity: "error",
+          source: "s",
+          message: "object",
+          count: 1,
+          version: { evil: true },
+        },
+        {
+          id: 3,
+          at: 3,
+          severity: "error",
+          source: "s",
+          message: "blank",
+          count: 1,
+          version: "   ",
+        },
+        {
+          id: 2,
+          at: 2,
+          severity: "error",
+          source: "s",
+          message: "oversized",
+          count: 1,
+          version: "9".repeat(500),
+        },
+        {
+          id: 1,
+          at: 1,
+          severity: "error",
+          source: "s",
+          message: "fine",
+          count: 1,
+          version: "0.0.2",
+        },
       ]),
     });
     const entries = get(createDiagnostics({ storage }));
@@ -1496,13 +1639,34 @@ describe("coalescing across per-run detail (regression)", () => {
     // `x2` alone would claim two identical occurrences. A summary must never
     // read as more exact than the evidence behind it.
     const varied = formatDiagnosticReport(
-      [{ id: 1, at: 0, severity: "error", source: "coverage", message: "boom", count: 2, varied: true, version: "0.0.3" }],
+      [
+        {
+          id: 1,
+          at: 0,
+          severity: "error",
+          source: "coverage",
+          message: "boom",
+          count: 2,
+          varied: true,
+          version: "0.0.3",
+        },
+      ],
       generatedAt,
       "0.0.3",
     );
     expect(varied).toContain("occurrences differed; showing the most recent");
     const identical = formatDiagnosticReport(
-      [{ id: 1, at: 0, severity: "error", source: "coverage", message: "boom", count: 2, version: "0.0.3" }],
+      [
+        {
+          id: 1,
+          at: 0,
+          severity: "error",
+          source: "coverage",
+          message: "boom",
+          count: 2,
+          version: "0.0.3",
+        },
+      ],
       generatedAt,
       "0.0.3",
     );
@@ -1512,7 +1676,15 @@ describe("coalescing across per-run detail (regression)", () => {
   it("survives a storm of messages that differ only by timestamp", () => {
     const storage = memoryStorage({
       [DIAGNOSTIC_STORAGE_KEY]: JSON.stringify([
-        { id: 1, at: 1, severity: "error", source: "repo", message: "the original failure", count: 1, version: APP_VERSION },
+        {
+          id: 1,
+          at: 1,
+          severity: "error",
+          source: "repo",
+          message: "the original failure",
+          count: 1,
+          version: APP_VERSION,
+        },
       ]),
     });
     const store = createDiagnostics({ storage, now: () => 5 });
@@ -1544,7 +1716,15 @@ describe("coalescing across per-run detail (regression)", () => {
   it("still refuses to fold across builds when only per-run detail differs", () => {
     const storage = memoryStorage({
       [DIAGNOSTIC_STORAGE_KEY]: JSON.stringify([
-        { id: 1, at: 1, severity: "error", source: "coverage", message: run("17.30s"), count: 1, version: "0.0.1" },
+        {
+          id: 1,
+          at: 1,
+          severity: "error",
+          source: "coverage",
+          message: run("17.30s"),
+          count: 1,
+          version: "0.0.1",
+        },
       ]),
     });
     const store = createDiagnostics({ storage, now: () => 9 });
@@ -1557,7 +1737,15 @@ describe("coalescing across per-run detail (regression)", () => {
   it("refuses a malformed varied flag from a hostile persisted blob", () => {
     const storage = memoryStorage({
       [DIAGNOSTIC_STORAGE_KEY]: JSON.stringify([
-        { id: 2, at: 2, severity: "error", source: "s", message: "truthy", count: 2, varied: "yes" },
+        {
+          id: 2,
+          at: 2,
+          severity: "error",
+          source: "s",
+          message: "truthy",
+          count: 2,
+          varied: "yes",
+        },
         { id: 1, at: 1, severity: "error", source: "s", message: "real", count: 2, varied: true },
       ]),
     });
@@ -1579,48 +1767,53 @@ describe("diagnostics ring under fuzz", () => {
 
   const shapes = [
     (n: number) => `Coverage command failed (exit ${n % 4}): no tests ran in ${n % 90}.${n % 100}s`,
-    (n: number) => `[2026-08-30T07:${String(n % 60).padStart(2, "0")}:0${n % 10}.000Z] socket closed`,
+    (n: number) =>
+      `[2026-08-30T07:${String(n % 60).padStart(2, "0")}:0${n % 10}.000Z] socket closed`,
     (n: number) => `wrote /var/folders/ab/T/tmp${n}/coverage.xml`,
     (n: number) => `panic at 0x${(n * 2654435761).toString(16)}`,
     (n: number) => `clone failed for repo-${n % 7}`,
     () => "plain unchanging failure",
   ];
 
-  it("holds its invariants across a random operation stream", () => {
-    const random = seeded(20260830);
-    const storage = memoryStorage();
-    const store = createDiagnostics({ storage, now: () => 1 });
-    let recorded = 0;
+  it(
+    "holds its invariants across a random operation stream",
+    () => {
+      const random = seeded(20260830);
+      const storage = memoryStorage();
+      const store = createDiagnostics({ storage, now: () => 1 });
+      let recorded = 0;
 
-    for (let i = 0; i < 4000; i += 1) {
-      const shape = shapes[Math.floor(random() * shapes.length)];
-      const message = shape(Math.floor(random() * 1000));
-      if (random() < 0.5) store.error("fuzz", message);
-      else store.warn("fuzz", message);
-      recorded += 1;
-    }
+      for (let i = 0; i < 4000; i += 1) {
+        const shape = shapes[Math.floor(random() * shapes.length)];
+        const message = shape(Math.floor(random() * 1000));
+        if (random() < 0.5) store.error("fuzz", message);
+        else store.warn("fuzz", message);
+        recorded += 1;
+      }
 
-    const entries = get(store);
-    expect(entries.length).toBeLessThanOrEqual(MAX_DIAGNOSTIC_ENTRIES);
-    for (let i = 1; i < entries.length; i += 1) {
-      expect(entries[i - 1].id).toBeGreaterThan(entries[i].id);
-    }
-    for (const entry of entries) {
-      expect(entry.count).toBeGreaterThanOrEqual(1);
-      expect(entry.message.length).toBeLessThanOrEqual(2000);
-      // A single occurrence cannot have diverged from anything.
-      if (entry.varied) expect(entry.count).toBeGreaterThan(1);
-    }
-    // At this size the ring overflows, so the surviving counts can only be a
-    // subset — never more than what actually happened.
-    const counted = entries.reduce((total, entry) => total + entry.count, 0);
-    expect(entries).toHaveLength(MAX_DIAGNOSTIC_ENTRIES);
-    expect(counted).toBeLessThanOrEqual(recorded);
+      const entries = get(store);
+      expect(entries.length).toBeLessThanOrEqual(MAX_DIAGNOSTIC_ENTRIES);
+      for (let i = 1; i < entries.length; i += 1) {
+        expect(entries[i - 1].id).toBeGreaterThan(entries[i].id);
+      }
+      for (const entry of entries) {
+        expect(entry.count).toBeGreaterThanOrEqual(1);
+        expect(entry.message.length).toBeLessThanOrEqual(2000);
+        // A single occurrence cannot have diverged from anything.
+        if (entry.varied) expect(entry.count).toBeGreaterThan(1);
+      }
+      // At this size the ring overflows, so the surviving counts can only be a
+      // subset — never more than what actually happened.
+      const counted = entries.reduce((total, entry) => total + entry.count, 0);
+      expect(entries).toHaveLength(MAX_DIAGNOSTIC_ENTRIES);
+      expect(counted).toBeLessThanOrEqual(recorded);
 
-    // The persisted blob restores an identical ring.
-    store.flush();
-    expect(get(createDiagnostics({ storage }))).toEqual(entries);
-  }, STRESS_TIMEOUT_MS);
+      // The persisted blob restores an identical ring.
+      store.flush();
+      expect(get(createDiagnostics({ storage }))).toEqual(entries);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("accounts for every event exactly while the ring has room", () => {
     const random = seeded(7);
@@ -1641,8 +1834,10 @@ describe("diagnostics ring under fuzz", () => {
     // able to stall the UI thread on regex work. Input is bounded by the
     // 2000-char clamp, and the patterns have no nested quantifiers, so there
     // is nothing here that can backtrack catastrophically.
-    const worst = Array.from({ length: 40 }, (_, i) =>
-      `2026-08-30T07:23:${String(i % 60).padStart(2, "0")}.575Z ran in ${i}.${i}s at 0x${i.toString(16)} in /var/folders/ab/T/tmp${i}/x`,
+    const worst = Array.from(
+      { length: 40 },
+      (_, i) =>
+        `2026-08-30T07:23:${String(i % 60).padStart(2, "0")}.575Z ran in ${i}.${i}s at 0x${i.toString(16)} in /var/folders/ab/T/tmp${i}/x`,
     ).join("\n");
     const started = performance.now();
     for (let i = 0; i < 1000; i += 1) diagnosticFingerprint(worst);
@@ -1736,25 +1931,29 @@ describe("credentials that appear as a JSON object key", () => {
 });
 
 describe("redaction cost stays linear in the number of object keys", () => {
-  it("does not blow up when every key redacts to the same text", () => {
-    // The adversarial shape is also the cheapest to mount: N distinct tokens of
-    // equal length all redact to identical text, so a rename that probes for a
-    // free name linearly from 2 pays n probes on key n. Measured at 20k such
-    // keys: 31s while probing, 277ms with a per-base counter. Quadratic misses
-    // this budget by 3x; linear clears it by 36x.
-    const hostile: Record<string, unknown> = {};
-    for (let index = 0; index < 20000; index += 1) {
-      hostile[`ghp_${String(index).padStart(36, "0")}`] = index;
-    }
-    const started = Date.now();
-    const out = redactDiagnosticText(JSON.stringify(hostile));
-    const elapsed = Date.now() - started;
+  it(
+    "does not blow up when every key redacts to the same text",
+    () => {
+      // The adversarial shape is also the cheapest to mount: N distinct tokens of
+      // equal length all redact to identical text, so a rename that probes for a
+      // free name linearly from 2 pays n probes on key n. Measured at 20k such
+      // keys: 31s while probing, 277ms with a per-base counter. Quadratic misses
+      // this budget by 3x; linear clears it by 36x.
+      const hostile: Record<string, unknown> = {};
+      for (let index = 0; index < 20000; index += 1) {
+        hostile[`ghp_${String(index).padStart(36, "0")}`] = index;
+      }
+      const started = Date.now();
+      const out = redactDiagnosticText(JSON.stringify(hostile));
+      const elapsed = Date.now() - started;
 
-    expect(out).not.toContain("ghp_000000000000000000000000000000000001");
-    // Collision disambiguation must not drop entries: 20k keys in, 20k out.
-    expect(Object.keys(JSON.parse(out)), "entries were dropped").toHaveLength(20000);
-    expectWithinBudget(elapsed, 2000, "redaction over 20k colliding keys");
-  }, STRESS_TIMEOUT_MS);
+      expect(out).not.toContain("ghp_000000000000000000000000000000000001");
+      // Collision disambiguation must not drop entries: 20k keys in, 20k out.
+      expect(Object.keys(JSON.parse(out)), "entries were dropped").toHaveLength(20000);
+      expectWithinBudget(elapsed, 2000, "redaction over 20k colliding keys");
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("terminates on a deeply nested document", () => {
     let document = '"leaf"';

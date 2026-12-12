@@ -92,7 +92,8 @@ export function createHydrateFlight(deps: HydrateFlightDeps): HydrateFlight {
       })
       .finally(() => {
         if (entry.running === run) entry.running = null;
-        if (entry.running === null && entry.trailing === null && entries.get(key) === entry) entries.delete(key);
+        if (entry.running === null && entry.trailing === null && entries.get(key) === entry)
+          entries.delete(key);
       });
     entry.running = run;
     return run;

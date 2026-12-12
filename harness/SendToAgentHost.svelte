@@ -4,7 +4,8 @@
 
   // A CI notice's row, and an attempt's run card, as the two places the action
   // is offered. A narrow column on purpose: the panel must fit where it is put.
-  let { signal, runId, cardRunId }: { signal: AttentionSignal; runId: string; cardRunId: string } = $props();
+  let { signal, runId, cardRunId }: { signal: AttentionSignal; runId: string; cardRunId: string } =
+    $props();
 </script>
 
 <div style="display:flex;gap:24px;padding:16px;background:rgb(11 14 23);color:#e6edf5;min-height:100vh">

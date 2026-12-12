@@ -49,8 +49,18 @@ describe("RunnerProbeFindings", () => {
   const checks = [
     { id: "git", status: "pass" as const, detail: "git 2.43", required: true },
     { id: "tmux", status: "fail" as const, detail: "tmux was not found", required: true },
-    { id: "claude_signin", status: "fail" as const, detail: "Claude Code is not signed in", required: false },
-    { id: "load", status: "not_run" as const, detail: "the probe did not report the load", required: false },
+    {
+      id: "claude_signin",
+      status: "fail" as const,
+      detail: "Claude Code is not signed in",
+      required: false,
+    },
+    {
+      id: "load",
+      status: "not_run" as const,
+      detail: "the probe did not report the load",
+      required: false,
+    },
   ];
 
   it("lists every check that did not pass, blocking apart from advisory and not-run", () => {
@@ -109,13 +119,17 @@ describe("BringBackReview", () => {
   });
 
   it("says the list is partial, with both numbers and how to see the rest", () => {
-    const { body } = render(BringBackReview, { props: { review: review({ files_truncated: true }) } });
+    const { body } = render(BringBackReview, {
+      props: { review: review({ files_truncated: true }) },
+    });
     expect(body).toContain("Showing first 1 of 600 files");
     expect(body).toContain("git diff abc123..refs/waylode/quarantine/x");
   });
 
   it("says nothing of truncation for a complete list", () => {
-    const { body } = render(BringBackReview, { props: { review: review({ files_truncated: false }) } });
+    const { body } = render(BringBackReview, {
+      props: { review: review({ files_truncated: false }) },
+    });
     expect(body).not.toContain("Showing first");
   });
 });
@@ -127,7 +141,13 @@ describe("RunnerApprovals", () => {
     const { body } = render(RunnerApprovals, {
       props: {
         list: list({
-          approvals: [approval({ use_mac_signin: true, mac_signin_label: "uses your Mac's sign-in", status: "unverified" })],
+          approvals: [
+            approval({
+              use_mac_signin: true,
+              mac_signin_label: "uses your Mac's sign-in",
+              status: "unverified",
+            }),
+          ],
         }),
         runners,
         ...handlers,
@@ -229,7 +249,9 @@ describe("RunnerApprovals", () => {
   });
 
   it("says it is still reading, and only says it could not read once the read failed", () => {
-    const reading = render(RunnerApprovals, { props: { list: null, pending: true, runners, ...handlers } }).body;
+    const reading = render(RunnerApprovals, {
+      props: { list: null, pending: true, runners, ...handlers },
+    }).body;
     expect(reading).toContain('data-testid="approvals-pending"');
     expect(reading).not.toContain("couldn't be read");
     const failed = render(RunnerApprovals, { props: { list: null, runners, ...handlers } }).body;

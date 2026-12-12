@@ -38,9 +38,7 @@ export function tipGuideDescId(key: string): string {
   return `gitpulse-view-guide-${key.replace(/[^a-z0-9-]+/gi, "-")}`;
 }
 
-export function parseTipGuideKey(
-  key: string,
-): { view: ViewTab; section: string | null } | null {
+export function parseTipGuideKey(key: string): { view: ViewTab; section: string | null } | null {
   const trimmed = key.trim();
   if (!trimmed) return null;
   const colon = trimmed.indexOf(":");

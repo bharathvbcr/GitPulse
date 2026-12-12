@@ -60,12 +60,15 @@ export function expectedTests(document) {
       const ignored = /** @type {any} */ (info)?.ignored;
       const status = /** @type {any} */ (info)?.["filter-match"]?.status;
       if (typeof ignored !== "boolean" || typeof status !== "string") {
-        throw new CouldNotRun(`test ${binary} ${name} lacks \`ignored\` or \`filter-match.status\``);
+        throw new CouldNotRun(
+          `test ${binary} ${name} lacks \`ignored\` or \`filter-match.status\``,
+        );
       }
       if (!ignored && status === "matches") expected.add(idOf(binary, name));
     }
   }
-  if (listed === 0 || expected.size === 0) throw new CouldNotRun("the test list holds no runnable tests");
+  if (listed === 0 || expected.size === 0)
+    throw new CouldNotRun("the test list holds no runnable tests");
   return expected;
 }
 
@@ -79,14 +82,17 @@ const XML_ENTITIES = /** @type {Record<string, string>} */ ({
 
 /** @param {string} text */
 function unescapeXml(text) {
-  return text.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(quot|apos|lt|gt|amp));/g, (_, hex, dec, named) => {
-    if (named) return XML_ENTITIES[named];
-    const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number(dec);
-    if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-      throw new CouldNotRun(`invalid XML character reference in JUnit report: ${hex ?? dec}`);
-    }
-    return String.fromCodePoint(cp);
-  });
+  return text.replace(
+    /&(?:#x([0-9a-fA-F]+)|#(\d+)|(quot|apos|lt|gt|amp));/g,
+    (_, hex, dec, named) => {
+      if (named) return XML_ENTITIES[named];
+      const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number(dec);
+      if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        throw new CouldNotRun(`invalid XML character reference in JUnit report: ${hex ?? dec}`);
+      }
+      return String.fromCodePoint(cp);
+    },
+  );
 }
 
 /**
@@ -129,9 +135,18 @@ export function compare(expected, shards) {
   for (const shard of shards) for (const id of shard) seen.set(id, (seen.get(id) ?? 0) + 1);
   const readable = (/** @type {string} */ id) => id.replaceAll("\t", " ");
   return {
-    missing: [...expected].filter((id) => !seen.has(id)).map(readable).sort(),
-    unlisted: [...seen.keys()].filter((id) => !expected.has(id)).map(readable).sort(),
-    duplicated: [...seen].filter(([, count]) => count > 1).map(([id]) => readable(id)).sort(),
+    missing: [...expected]
+      .filter((id) => !seen.has(id))
+      .map(readable)
+      .sort(),
+    unlisted: [...seen.keys()]
+      .filter((id) => !expected.has(id))
+      .map(readable)
+      .sort(),
+    duplicated: [...seen]
+      .filter(([, count]) => count > 1)
+      .map(([id]) => readable(id))
+      .sort(),
   };
 }
 
@@ -140,7 +155,10 @@ function usage() {
     name: "check-shard-coverage",
     summary: "Fail unless the Rust test shards between them ran every listed test exactly once.",
     flags: [
-      { flag: "--list <file>", description: "`cargo nextest list --message-format json` of the whole suite" },
+      {
+        flag: "--list <file>",
+        description: "`cargo nextest list --message-format json` of the whole suite",
+      },
       { flag: "--shards <n>", description: "How many reports to expect" },
       { flag: "<junit.xml>...", description: "One JUnit report per shard" },
       { flag: "--help, -h", description: "Show this message" },
@@ -165,7 +183,8 @@ export function main(argv = process.argv.slice(2)) {
     else reports.push(argv[i]);
   }
   try {
-    if (!list || !Number.isInteger(count) || count < 1) throw new CouldNotRun("--list and a positive --shards are required");
+    if (!list || !Number.isInteger(count) || count < 1)
+      throw new CouldNotRun("--list and a positive --shards are required");
     if (reports.length !== count) {
       throw new CouldNotRun(`expected ${count} shard reports, got ${reports.length}`);
     }
@@ -178,13 +197,22 @@ export function main(argv = process.argv.slice(2)) {
     const sizes = shards.map((shard) => shard.length).join(" + ");
     if (missing.length || unlisted.length || duplicated.length) {
       /** @type {[string, string[]][]} */
-      const groups = [["not run by any shard", missing], ["run but not listed", unlisted], ["run by more than one shard", duplicated]];
+      const groups = [
+        ["not run by any shard", missing],
+        ["run but not listed", unlisted],
+        ["run by more than one shard", duplicated],
+      ];
       for (const [label, ids] of groups) {
-        if (ids.length) console.error(`FAIL: ${ids.length} test(s) ${label}:\n  ${ids.slice(0, 20).join("\n  ")}${ids.length > 20 ? `\n  … and ${ids.length - 20} more` : ""}`);
+        if (ids.length)
+          console.error(
+            `FAIL: ${ids.length} test(s) ${label}:\n  ${ids.slice(0, 20).join("\n  ")}${ids.length > 20 ? `\n  … and ${ids.length - 20} more` : ""}`,
+          );
       }
       return 1;
     }
-    console.log(`OK: ${expected.size} listed tests each ran once across ${count} shards (${sizes})`);
+    console.log(
+      `OK: ${expected.size} listed tests each ran once across ${count} shards (${sizes})`,
+    );
     return 0;
   } catch (error) {
     if (error instanceof CouldNotRun || error instanceof SyntaxError) {

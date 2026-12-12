@@ -19,7 +19,13 @@
 
 import { agentLayout } from "../work/agentWorktree";
 import { checkoutName, familyName } from "../repos/repoFamily";
-import { displayName, identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions } from "../repos/paths";
+import {
+  displayName,
+  identityKey,
+  normalizeRepoPath,
+  sameRepo,
+  type PathIdentityOptions,
+} from "../repos/paths";
 import { launcherLabel, type LauncherKind } from "./tabs";
 
 /** The fields of an open repository tab this reads. */
@@ -179,7 +185,13 @@ export interface SessionRow extends CheckoutLabel {
 }
 
 export function sessionRow(
-  session: { repoPath: string; checkout?: string; launcher?: LauncherKind; taskRunId?: string; continuesRunId?: string },
+  session: {
+    repoPath: string;
+    checkout?: string;
+    launcher?: LauncherKind;
+    taskRunId?: string;
+    continuesRunId?: string;
+  },
   panelPath: string | null,
   tabs: readonly CheckoutTab[],
   options: PathIdentityOptions,
@@ -188,7 +200,8 @@ export function sessionRow(
   return {
     // Named by where it runs; `here` stays the panel that holds it.
     ...describeCheckout(session.checkout ?? session.repoPath, tabs, options),
-    agent: session.launcher && session.launcher !== "shell" ? launcherLabel(session.launcher) : null,
+    agent:
+      session.launcher && session.launcher !== "shell" ? launcherLabel(session.launcher) : null,
     here,
     taskRunId: session.taskRunId ?? session.continuesRunId ?? null,
   };

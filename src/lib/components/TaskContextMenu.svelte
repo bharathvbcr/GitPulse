@@ -1,11 +1,36 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
+  import {
+    Archive,
+    ArrowLeft,
+    Bot,
+    Calendar,
+    Check,
+    CircleDot,
+    Clipboard,
+    Copy,
+    Hash,
+    Minus,
+    Plus,
+    Sparkles,
+    SquareCheck,
+    SquarePen,
+    Tag,
+    Trash2,
+    User,
+  } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { popover, popoverExit } from "../ui/popover";
   import { cycleFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
-  import { menuPageItems, submenuTitle, typeAheadIndex, type TaskMenuIcon, type TaskMenuItem, type TaskMenuSubmenu } from "../workbench/taskMenu";
+  import {
+    menuPageItems,
+    submenuTitle,
+    typeAheadIndex,
+    type TaskMenuIcon,
+    type TaskMenuItem,
+    type TaskMenuSubmenu,
+  } from "../workbench/taskMenu";
 
   let {
     items,
@@ -67,7 +92,9 @@
 
   // The type-ahead buffer outlives any one open menu page, so its timer is
   // cleared on the component's own teardown rather than the popover's.
-  onMount(() => () => { if (typedTimer) clearTimeout(typedTimer); });
+  onMount(() => () => {
+    if (typedTimer) clearTimeout(typedTimer);
+  });
 
   /**
    * Every focusable row, in DOM order.
@@ -84,7 +111,9 @@
   $effect(() => {
     if (!menuEl) return;
     shown.length;
-    const timer = window.setTimeout(() => { allRows()[0]?.focus(); }, 0);
+    const timer = window.setTimeout(() => {
+      allRows()[0]?.focus();
+    }, 0);
     return () => window.clearTimeout(timer);
   });
 
@@ -103,7 +132,9 @@
   function typeAhead(key: string) {
     if (typedTimer) clearTimeout(typedTimer);
     typed += key.toLowerCase();
-    typedTimer = setTimeout(() => { typed = ""; }, 700);
+    typedTimer = setTimeout(() => {
+      typed = "";
+    }, 700);
     const elements = rows();
     const current = elements.indexOf(document.activeElement as HTMLElement);
     // A repeated single letter cycles matches; a longer buffer restarts the
@@ -136,17 +167,19 @@
       return;
     }
     if (!menuEl) return;
-    if (event.key === "ArrowDown") { event.preventDefault(); cycleFocus(menuEl, true); }
-    else if (event.key === "ArrowUp") { event.preventDefault(); cycleFocus(menuEl, false); }
-    else if (event.key === "Home") {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      cycleFocus(menuEl, true);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      cycleFocus(menuEl, false);
+    } else if (event.key === "Home") {
       event.preventDefault();
       allRows()[0]?.focus();
-    }
-    else if (event.key === "End") {
+    } else if (event.key === "End") {
       event.preventDefault();
       allRows().at(-1)?.focus();
-    }
-    else if (event.key === "ArrowRight") {
+    } else if (event.key === "ArrowRight") {
       const focused = event.target;
       if (!(focused instanceof HTMLElement)) return;
       const id = focused.dataset.menuId;
@@ -155,8 +188,13 @@
         event.preventDefault();
         page = item.action.submenu;
       }
-    }
-    else if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey && event.key !== " ") {
+    } else if (
+      event.key.length === 1 &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      event.key !== " "
+    ) {
       event.preventDefault();
       typeAhead(event.key);
     }

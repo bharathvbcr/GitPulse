@@ -25,7 +25,21 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import {
+    AlertCircle,
+    ArrowLeft,
+    ArrowRight,
+    Camera,
+    CornerUpLeft,
+    Crosshair,
+    ExternalLink,
+    FileCode2,
+    Globe,
+    LoaderCircle,
+    RefreshCw,
+    RotateCw,
+    Server,
+  } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
@@ -138,9 +152,11 @@
     const rect = host.getBoundingClientRect();
     const next = toWindowPoints(rect, get(pageZoom));
     if (!sameBounds(bounds, next)) bounds = next;
-    occluded = onscreen && opened
-      ? coveredByPortal(host, rect) || isOccluded(host, samplePoints(rect), (x, y) => document.elementFromPoint(x, y))
-      : false;
+    occluded =
+      onscreen && opened
+        ? coveredByPortal(host, rect) ||
+          isOccluded(host, samplePoints(rect), (x, y) => document.elementFromPoint(x, y))
+        : false;
   }
 
   /**
@@ -153,7 +169,8 @@
     for (const child of document.body.children) {
       if (child.contains(el)) continue;
       const style = getComputedStyle(child);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+        continue;
       if (overlapsRect(rect, child.getBoundingClientRect())) return true;
     }
     return false;
@@ -473,7 +490,8 @@
         picking = true;
       }
     } catch (cause) {
-      if (!disposed) error = `Couldn't start the element picker: ${describeError(cause, "browser")}`;
+      if (!disposed)
+        error = `Couldn't start the element picker: ${describeError(cause, "browser")}`;
     } finally {
       if (!disposed) capturing = false;
     }

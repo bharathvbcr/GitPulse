@@ -114,7 +114,8 @@ describe("HostLoadSection", () => {
           manvi_mode: "cloud",
           manvi_model: "claude-sonnet-4-6",
           model_generated: true,
-          summary: "Host severe (free disk space); reclaimed eligible caches and messaged sessions.",
+          summary:
+            "Host severe (free disk space); reclaimed eligible caches and messaged sessions.",
           directive: "Pause heavy builds and remove throwaway scratch targets until disk recovers.",
           messaged_sessions: 2,
           messaged_repositories: 1,
@@ -183,7 +184,7 @@ describe("HostLoadSection", () => {
     expect(isMasterStewardEnabled(globalOnRepoOff, null)).toBe(true);
     // A status from a build that predates `env_forced` carries no key at all:
     // that is "no override", not "forced to something".
-    const missingKey = (undefined as unknown) as boolean | null;
+    const missingKey = undefined as unknown as boolean | null;
     expect(isMasterStewardEnabled(globalOnRepoOff, missingKey)).toBe(true);
     expect(isMasterStewardEnabled({ ...globalOnRepoOff, enabled: false }, missingKey)).toBe(false);
     const activeBody = render(HostLoadSection).body;
@@ -357,7 +358,10 @@ describe("HostLoadSection refresh while a read is slow", () => {
     next.sensor.age_ms = 1234;
     let settle: (status: typeof next) => void = () => {};
     vi.mocked(invoke).mockImplementation(
-      () => new Promise((resolve) => { settle = resolve as typeof settle; }),
+      () =>
+        new Promise((resolve) => {
+          settle = resolve as typeof settle;
+        }),
     );
 
     // The component's wiring: the adaptive timer calling refreshHostLoad.
@@ -402,7 +406,15 @@ describe("HostLoadSection refresh while a read is slow", () => {
     let hidden = false;
     const host: AdaptiveHost = { ...fakeHost(), isHidden: () => hidden };
     const reads = vi.fn();
-    const stop = createAdaptiveTimer(() => { reads(); void refreshHostLoad(); }, 4_000, host, { readLag: () => lag });
+    const stop = createAdaptiveTimer(
+      () => {
+        reads();
+        void refreshHostLoad();
+      },
+      4_000,
+      host,
+      { readLag: () => lag },
+    );
     try {
       await vi.advanceTimersByTimeAsync(4_000);
       expect(reads).toHaveBeenCalledTimes(1);

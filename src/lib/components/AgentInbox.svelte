@@ -111,7 +111,10 @@
     focusThreadKey?: string | null;
     focusSeq?: number;
     onopenTask?: (taskId: string) => Promise<void>;
-    onkickoff?: (directive: MobileKickoffDirective, thread: AgentInboxThread) => Promise<void> | void;
+    onkickoff?: (
+      directive: MobileKickoffDirective,
+      thread: AgentInboxThread,
+    ) => Promise<void> | void;
     embedded?: boolean;
   }
 
@@ -130,11 +133,9 @@
   }: Props = $props();
 
   let threads = $state<AgentInboxThread[]>(
-    untrack(() => (initialThreads ? [...initialThreads] : []))
+    untrack(() => (initialThreads ? [...initialThreads] : [])),
   );
-  let lanes = $state<AgentLaneClaim[]>(
-    untrack(() => (initialLanes ? [...initialLanes] : []))
-  );
+  let lanes = $state<AgentLaneClaim[]>(untrack(() => (initialLanes ? [...initialLanes] : [])));
 
   $effect(() => {
     if (initialThreads) {
@@ -188,9 +189,7 @@
     }
   });
 
-  let selectedThreadKey = $state<string | null>(
-    untrack(() => focusThreadKey || null)
-  );
+  let selectedThreadKey = $state<string | null>(untrack(() => focusThreadKey || null));
   let lastAppliedFocusSeq = -1;
   $effect(() => {
     const target = focusThreadKey;
@@ -200,13 +199,16 @@
     statusFilter = "all";
     searchQuery = "";
     selectThread(target);
-    if (!initialThreads && repoPath && repoPath === lastLoadedRepoPath && inFlightRefreshRepo !== repoPath) {
+    if (
+      !initialThreads &&
+      repoPath &&
+      repoPath === lastLoadedRepoPath &&
+      inFlightRefreshRepo !== repoPath
+    ) {
       void refreshInbox();
     }
   });
-  let selectedKeys = $state<Set<string>>(
-    untrack(() => new Set(initialSelectedKeys ?? []))
-  );
+  let selectedKeys = $state<Set<string>>(untrack(() => new Set(initialSelectedKeys ?? [])));
   let batchNote = $state<string>("");
   let kickoffProvider = $state<KickoffProvider>("claude");
   let kickoffMode = $state<KickoffMode>("managed");
@@ -227,9 +229,7 @@
 
   // Composer drawer modes: New Ask (`cmd_inbox_post`), Task Breakdown (`cmd_inbox_decompose_task`), and Peers/Handoffs
   let activeDrawer = $state<"none" | "ask" | "decompose" | "peers">("none");
-  let peers = $state<ReconciledPeer[]>(
-    untrack(() => (initialPeers ? [...initialPeers] : []))
-  );
+  let peers = $state<ReconciledPeer[]>(untrack(() => (initialPeers ? [...initialPeers] : [])));
   /** What the backend's default listing left out (exited, dormant, resumable idle over a day). */
   let peersHidden = $state<HiddenPeerCounts | undefined>(untrack(() => initialPeersHidden));
   /** The person asked for every peer, hidden ones included (claim transfer from an exited peer). */
@@ -268,15 +268,21 @@
     breakdownSubtasksText
       .split("\n")
       .map((line) => line.replace(/^[-*\d.)\s]+/, "").trim())
-      .filter((line) => line.length > 0)
+      .filter((line) => line.length > 0),
   );
 
   const previewPlan = $derived(
     decomposeTask(
-      breakdownTitle.trim() ? `gp-${breakdownTitle.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 32)}` : "gp-task",
+      breakdownTitle.trim()
+        ? `gp-${breakdownTitle
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .slice(0, 32)}`
+        : "gp-task",
       breakdownTitle.trim() || "Untitled task",
-      parsedBreakdownLines
-    )
+      parsedBreakdownLines,
+    ),
   );
 
   onMount(() => {
@@ -347,7 +353,7 @@
   }
 
   const openAsksCount = $derived(
-    threads.filter((t) => t.status === "open" && t.ask_type !== null).length
+    threads.filter((t) => t.status === "open" && t.ask_type !== null).length,
   );
 
   const filteredThreads = $derived(
@@ -357,15 +363,18 @@
         const q = searchQuery.toLowerCase();
         const matchesTitle = t.title.toLowerCase().includes(q);
         const matchesKey = t.thread_key.toLowerCase().includes(q);
-        const matchesAgent = t.from_agent.toLowerCase().includes(q) || (t.to_agent && t.to_agent.toLowerCase().includes(q));
+        const matchesAgent =
+          t.from_agent.toLowerCase().includes(q) ||
+          (t.to_agent && t.to_agent.toLowerCase().includes(q));
         if (!matchesTitle && !matchesKey && !matchesAgent) return false;
       }
       return true;
-    })
+    }),
   );
 
   const selectedThread = $derived(
-    threads.find((t) => t.thread_key === selectedThreadKey) ?? (filteredThreads.length > 0 ? filteredThreads[0] : null)
+    threads.find((t) => t.thread_key === selectedThreadKey) ??
+      (filteredThreads.length > 0 ? filteredThreads[0] : null),
   );
 
   const currentAsk = $derived.by(() => {
@@ -376,7 +385,9 @@
         if (parsed) return parsed;
       }
     }
-    return selectedThread.latest_msg?.body ? parseStructuredAsk(selectedThread.latest_msg.body) : null;
+    return selectedThread.latest_msg?.body
+      ? parseStructuredAsk(selectedThread.latest_msg.body)
+      : null;
   });
 
   const currentDoSteps = $derived.by(() => {
@@ -511,15 +522,12 @@
       let persistedMsg: BusMessage | null = null;
 
       if (targetRepo) {
-        const receipt = await invoke<InboxMessageReceipt>(
-          "cmd_inbox_withdraw",
-          {
-            repoPath: targetRepo,
-            fromAgent: "developer",
-            threadKey: targetKey,
-            reason,
-          }
-        );
+        const receipt = await invoke<InboxMessageReceipt>("cmd_inbox_withdraw", {
+          repoPath: targetRepo,
+          fromAgent: "developer",
+          threadKey: targetKey,
+          reason,
+        });
         persistedMsg = receipt?.message ?? null;
       }
 
@@ -572,7 +580,12 @@
     error = "";
     notice = "";
     try {
-      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "ask";
+      const slug =
+        title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 40) || "ask";
       const threadKey = `${newAskType}-${slug}-${Date.now() % 100000}`;
       const payload: StructuredAsk = {
         ask_type: newAskType,
@@ -742,11 +755,12 @@
   }
 
   const linkedTaskId = $derived(
-    currentAsk?.task_id ?? (selectedThread ? extractTaskIdFromThreadKey(selectedThread.thread_key) : null)
+    currentAsk?.task_id ??
+      (selectedThread ? extractTaskIdFromThreadKey(selectedThread.thread_key) : null),
   );
 
   const selectedOpenCount = $derived(
-    threads.filter((t) => selectedKeys.has(t.thread_key) && t.status === "open").length
+    threads.filter((t) => selectedKeys.has(t.thread_key) && t.status === "open").length,
   );
 
   /** "some" draws the select-all checkbox mixed. */
@@ -1032,8 +1046,14 @@
     error = "";
     notice = "";
     try {
-      const files = handoffFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
-      const symbols = handoffSymbolsText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const files = handoffFilesText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const symbols = handoffSymbolsText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const res = await handoffWork({
         repoPath,
         action: "offer",
@@ -1093,7 +1113,10 @@
     error = "";
     notice = "";
     try {
-      const files = transferFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const files = transferFilesText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const res = await transferPeerClaims({
         repoPath,
         fromPeer: transferFromPeer.trim(),

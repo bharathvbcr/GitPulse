@@ -5,7 +5,12 @@ import {
   type DiagnosticsStore,
 } from "./diagnostics";
 import type { PersistedLog } from "./types";
-import { formatError, INTERNAL_ERROR_COPY, isProgrammingError, markProgrammingErrorRecorded } from "../ui/formatError";
+import {
+  formatError,
+  INTERNAL_ERROR_COPY,
+  isProgrammingError,
+  markProgrammingErrorRecorded,
+} from "../ui/formatError";
 
 /**
  * One seam between panel-level caught errors and the persistent diagnostics
@@ -113,9 +118,7 @@ export function withPersistedLogSection(report: string, log: PersistedLog): stri
   const header = log.path
     ? `Durable backend log (${log.lines.length} line(s) from ${redactDiagnosticText(log.path)})`
     : "Durable backend log — unavailable";
-  const note = log.degraded
-    ? [`  ! incomplete: ${redactDiagnosticText(log.degraded)}`]
-    : [];
+  const note = log.degraded ? [`  ! incomplete: ${redactDiagnosticText(log.degraded)}`] : [];
   return [
     report,
     "",

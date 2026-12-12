@@ -84,7 +84,9 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
   historySelectionLabel.set(null);
   toastStore.success(
     `${preview.branch ?? "HEAD"} reset to ${shortHash(preview.target)}` +
-      (preview.leaving_total > 0 ? ` — ${plural(preview.leaving_total, "commit")} left the branch` : ""),
+      (preview.leaving_total > 0
+        ? ` — ${plural(preview.leaving_total, "commit")} left the branch`
+        : ""),
   );
   return true;
 }

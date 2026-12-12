@@ -17,7 +17,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const staleWarnings = () => warn.mock.calls.filter((call: unknown[]) => String(call[0]).includes(STALE)).length;
+const staleWarnings = () =>
+  warn.mock.calls.filter((call: unknown[]) => String(call[0]).includes(STALE)).length;
 
 // Every harness installs `mockIPC(handler, { shouldMockEvents: true })` from
 // @tauri-apps/api/mocks directly. @tauri-apps/api 2.12.1 unlistened with
@@ -37,7 +38,9 @@ describe("upstream mockIPC with shouldMockEvents", () => {
   it("stops dispatching to a listener once it is unlistened", async () => {
     mockIPC(() => null, { shouldMockEvents: true });
     const received: unknown[] = [];
-    const unlisten = await listen<{ id: string }>("terminal-exit", event => { received.push(event.payload); });
+    const unlisten = await listen<{ id: string }>("terminal-exit", (event) => {
+      received.push(event.payload);
+    });
     await emit("terminal-exit", { id: "before" });
     expect(received).toEqual([{ id: "before" }]);
 
@@ -51,8 +54,12 @@ describe("upstream mockIPC with shouldMockEvents", () => {
     mockIPC(() => null, { shouldMockEvents: true });
     const first: unknown[] = [];
     const second: unknown[] = [];
-    const releaseFirst = await listen("terminal-output", event => { first.push(event.payload); });
-    await listen("terminal-output", event => { second.push(event.payload); });
+    const releaseFirst = await listen("terminal-output", (event) => {
+      first.push(event.payload);
+    });
+    await listen("terminal-output", (event) => {
+      second.push(event.payload);
+    });
     releaseFirst();
     await emit("terminal-output", "chunk");
     expect(first).toEqual([]);
@@ -62,7 +69,13 @@ describe("upstream mockIPC with shouldMockEvents", () => {
 
   it("passes every other command to the handler unchanged", async () => {
     const calls: Array<{ cmd: string; args: unknown }> = [];
-    mockIPC((cmd, args) => { calls.push({ cmd, args }); return "ok"; }, { shouldMockEvents: true });
+    mockIPC(
+      (cmd, args) => {
+        calls.push({ cmd, args });
+        return "ok";
+      },
+      { shouldMockEvents: true },
+    );
     const { invoke } = await import("@tauri-apps/api/core");
     await expect(invoke("cmd_status", { repoPath: "/fixture", eventId: 7 })).resolves.toBe("ok");
     expect(calls).toEqual([{ cmd: "cmd_status", args: { repoPath: "/fixture", eventId: 7 } }]);

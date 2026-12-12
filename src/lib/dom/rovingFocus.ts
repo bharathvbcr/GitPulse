@@ -13,21 +13,12 @@
  * gets null for the keys its own orientation does not own, so a vertical list
  * does not swallow ArrowLeft and a horizontal one does not swallow ArrowUp.
  */
-export type RovingKey =
-  | "ArrowLeft"
-  | "ArrowRight"
-  | "ArrowUp"
-  | "ArrowDown"
-  | "Home"
-  | "End";
+export type RovingKey = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End";
 
 export type RovingOrientation = "horizontal" | "vertical";
 
 /** The arrow key an orientation moves backward with; forward is the other. */
-function arrowDirection(
-  key: RovingKey,
-  orientation: RovingOrientation,
-): "back" | "forward" | null {
+function arrowDirection(key: RovingKey, orientation: RovingOrientation): "back" | "forward" | null {
   if (orientation === "horizontal") {
     if (key === "ArrowLeft") return "back";
     if (key === "ArrowRight") return "forward";

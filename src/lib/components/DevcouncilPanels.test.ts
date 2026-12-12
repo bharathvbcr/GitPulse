@@ -23,7 +23,13 @@ describe("DevcouncilSuitePanel", () => {
     // The point of the extraction: no `not reported` / `missing` / `nothing to
     // report` string may be assembled in markup, where it cannot be tested and
     // would drift from `devcouncilSuite.ts`.
-    for (const helper of ["versionText", "missingSummary", "healthSummary", "presetSummary", "needLabel"]) {
+    for (const helper of [
+      "versionText",
+      "missingSummary",
+      "healthSummary",
+      "presetSummary",
+      "needLabel",
+    ]) {
       expect(suite).toContain(helper);
     }
     expect(suite).not.toMatch(/version not reported/);
@@ -102,7 +108,9 @@ describe("Settings → Agents", () => {
   it("mounts both panels beside the managed-tool installer", () => {
     // The installer reconnects Manvi after a Manvi install, as the retired
     // Policy pane's compact copy of it did.
-    expect(settings).toMatch(/<ExternalToolsPanel onInstalled=\{\(tool\) => \{ if \(tool === "manvi"\) void harnessStore\.reconnect\(\); \}\} \/>/);
+    expect(settings).toMatch(
+      /<ExternalToolsPanel onInstalled=\{\(tool\) => \{ if \(tool === "manvi"\) void harnessStore\.reconnect\(\); \}\} \/>/,
+    );
     expect(settings).toContain("<DevcouncilSuitePanel");
     expect(settings).toContain("<AgentIntegrationPanel");
   });

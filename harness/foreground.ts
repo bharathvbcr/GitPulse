@@ -28,18 +28,24 @@ import { noteForegroundFocus, readBackgroundDocument } from "../src/lib/runtime/
 const PROBE_MS = 25;
 const seen = { blurs: 0, focuses: 0, reasserts: 0 };
 const probe = { ticks: 0, totalGapMs: 0, maxGapMs: 0, last: 0 };
-let watching = false, holding = false;
+let watching = false,
+  holding = false;
 
 /** Count window focus changes and measure timer drift. Call it before
  * `mount`, so a blur that lands during startup is counted. Idempotent. */
 export function watchForeground(): void {
   if (watching) return;
   watching = true;
-  window.addEventListener("blur", event => { if (event.target === window) seen.blurs++; });
-  window.addEventListener("focus", event => { if (event.target === window) seen.focuses++; });
+  window.addEventListener("blur", (event) => {
+    if (event.target === window) seen.blurs++;
+  });
+  window.addEventListener("focus", (event) => {
+    if (event.target === window) seen.focuses++;
+  });
   probe.last = performance.now();
   const tick = () => {
-    const now = performance.now(), gap = now - probe.last;
+    const now = performance.now(),
+      gap = now - probe.last;
     probe.last = now;
     probe.ticks++;
     probe.totalGapMs += gap;
@@ -60,7 +66,7 @@ export function holdForeground(): void {
   noteForegroundFocus(true);
   if (holding) return;
   holding = true;
-  window.addEventListener("blur", event => {
+  window.addEventListener("blur", (event) => {
     if (event.target !== window) return;
     setTimeout(() => {
       seen.reasserts++;
@@ -87,7 +93,11 @@ export function focusChanges(): number {
  * events seen, and how late a 25 ms timer has been running. */
 export function describeForeground(): string {
   let focused: string;
-  try { focused = String(document.hasFocus()); } catch (error) { focused = `threw ${error}`; }
+  try {
+    focused = String(document.hasFocus());
+  } catch (error) {
+    focused = `threw ${error}`;
+  }
   const mean = probe.ticks ? (probe.totalGapMs / probe.ticks).toFixed(1) : "n/a";
   return [
     `background=${readBackgroundDocument()}`,
@@ -97,6 +107,8 @@ export function describeForeground(): string {
     `blurs=${seen.blurs}`,
     `focuses=${seen.focuses}`,
     `reasserts=${holding ? seen.reasserts : "off"}`,
-    watching ? `timer${PROBE_MS}ms ticks=${probe.ticks} meanGap=${mean}ms maxGap=${probe.maxGapMs.toFixed(0)}ms` : "timer probe not started",
+    watching
+      ? `timer${PROBE_MS}ms ticks=${probe.ticks} meanGap=${mean}ms maxGap=${probe.maxGapMs.toFixed(0)}ms`
+      : "timer probe not started",
   ].join(" ");
 }

@@ -44,7 +44,12 @@ function sanitizeTemplate(node: unknown): RecipeTreeTemplate | null {
   if (!node || typeof node !== "object" || Array.isArray(node)) return null;
   const obj = node as Record<string, unknown>;
   if (obj.kind === "leaf") {
-    if (typeof obj.slot !== "number" || !Number.isInteger(obj.slot) || obj.slot < 0 || obj.slot >= MAX_SPLIT_PANES) {
+    if (
+      typeof obj.slot !== "number" ||
+      !Number.isInteger(obj.slot) ||
+      obj.slot < 0 ||
+      obj.slot >= MAX_SPLIT_PANES
+    ) {
       return null;
     }
     return { kind: "leaf", slot: obj.slot };
@@ -84,7 +89,10 @@ export function sanitizeSavedSplitRecipes(raw: unknown): SavedSplitRecipe[] {
       if (!isSupportedKind(pane.launcher)) continue;
       panes.push({
         slot: pane.slot,
-        label: typeof pane.label === "string" && pane.label.trim() ? pane.label.trim().slice(0, 64) : pane.launcher,
+        label:
+          typeof pane.label === "string" && pane.label.trim()
+            ? pane.label.trim().slice(0, 64)
+            : pane.launcher,
         launcher: pane.launcher,
         ...(typeof pane.initialCommand === "string" && pane.initialCommand.trim()
           ? { initialCommand: pane.initialCommand.trim() }
@@ -98,7 +106,10 @@ export function sanitizeSavedSplitRecipes(raw: unknown): SavedSplitRecipe[] {
       name: obj.name.trim().slice(0, 64),
       tree,
       panes,
-      createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now(),
+      createdAt:
+        typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt)
+          ? obj.createdAt
+          : Date.now(),
     });
     if (out.length >= MAX_SAVED_SPLIT_RECIPES) break;
   }
@@ -124,7 +135,10 @@ export function captureSplitRecipe(
       const tab = tabById.get(node.paneId);
       const slot = panes.length;
       if (slot >= MAX_SPLIT_PANES) return null;
-      const launcher: TabKind = tab?.launcher === "file" || tab?.launcher === "browser" ? "shell" : (tab?.launcher ?? "shell");
+      const launcher: TabKind =
+        tab?.launcher === "file" || tab?.launcher === "browser"
+          ? "shell"
+          : (tab?.launcher ?? "shell");
       const label = (tab?.title || tab?.launchName || launcher).trim().slice(0, 64) || launcher;
       panes.push({
         slot,

@@ -113,7 +113,14 @@
     if (!path || !plan || applying) return;
     // The app's own dialog: the native confirm answers null under WKWebView,
     // which read as "no" and left Apply doing nothing.
-    if (!(await askConfirm({ title: "Apply integration changes?", message: applyConfirmText(plan), confirmLabel: "Apply" }))) return;
+    if (
+      !(await askConfirm({
+        title: "Apply integration changes?",
+        message: applyConfirmText(plan),
+        confirmLabel: "Apply",
+      }))
+    )
+      return;
     applying = host;
     try {
       const outcome = acceptPreview(host, await applyDevmapIntegration(path, host));

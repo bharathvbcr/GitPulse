@@ -64,10 +64,7 @@ describe("native Cursor plugin package", () => {
     expect(path.isAbsolute(rel), "logo must be package-relative").toBe(false);
 
     const resolved = path.resolve(PLUGIN, rel);
-    expect(
-      resolved.startsWith(PLUGIN + path.sep),
-      "logo must stay inside the package",
-    ).toBe(true);
+    expect(resolved.startsWith(PLUGIN + path.sep), "logo must stay inside the package").toBe(true);
     expect(existsSync(resolved), `${rel} exists`).toBe(true);
 
     const bytes = readFileSync(resolved);
@@ -87,7 +84,9 @@ describe("native Cursor plugin package", () => {
       const skillPath = path.join(skillsDir, skill, "SKILL.md");
       expect(existsSync(skillPath), `${skill}/SKILL.md exists`).toBe(true);
       const body = readFileSync(skillPath, "utf8");
-      expect(body, `${skill} frontmatter`).toMatch(new RegExp(`^---\\n[\\s\\S]*?^name:\\s+${skill}$`, "m"));
+      expect(body, `${skill} frontmatter`).toMatch(
+        new RegExp(`^---\\n[\\s\\S]*?^name:\\s+${skill}$`, "m"),
+      );
       expect(body, `${skill} agent-plugins metadata`).toMatch(/agent-plugins:\s*"1\.0\.0"/);
     }
   });

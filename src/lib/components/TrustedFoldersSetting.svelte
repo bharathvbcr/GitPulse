@@ -79,7 +79,10 @@
       }
       // false is the person (or an undrawable dialog) not confirming: nothing
       // was granted, which is an answer rather than a fault.
-      const granted = await invoke<boolean>("cmd_grant_trusted_folder", { path: preview.path, expectedIdentity: preview.identity });
+      const granted = await invoke<boolean>("cmd_grant_trusted_folder", {
+        path: preview.path,
+        expectedIdentity: preview.identity,
+      });
       message = granted ? `Trusted ${preview.path}.` : FOLDER_NOT_CONFIRMED;
     } catch (cause) {
       failed = true;

@@ -1,17 +1,34 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
-  import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
+  import {
+    formatCoverageAgentPrompt,
+    type CoverageExclusionNotice,
+    type CoverageAgentFocus,
+  } from "../coverage/report";
   import type { CoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
-  import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
+  import {
+    PROMPT_LAUNCHERS,
+    terminalLaunchRequests,
+    type PromptLauncher,
+  } from "../terminal/launchRequests";
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
 
-  let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
+  let {
+    repoPath,
+    report,
+    exclusions = [],
+    scanFailed = false,
+    focus,
+    selectedScope = $bindable(false),
+    onRescan,
+    scanning = false,
+  }: {
     repoPath: string | null;
     report: CoverageReport | null;
     exclusions?: readonly CoverageExclusionNotice[];
@@ -22,16 +39,32 @@
     scanning?: boolean;
   } = $props();
 
-  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const prompt = $derived(
+    formatCoverageAgentPrompt(
+      report,
+      repoPath ?? "Open a repository first",
+      exclusions,
+      scanFailed,
+      selectedScope ? focus : undefined,
+    ),
+  );
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.
   const pathOptions = { caseInsensitive: isCaseInsensitiveFs() };
-  const recentSession = $derived(repoPath
-    ? $agentSessions.filter(session => sameRepo(session.repoPath, repoPath, pathOptions)).at(-1)
-    : undefined);
+  const recentSession = $derived(
+    repoPath
+      ? $agentSessions.filter((session) => sameRepo(session.repoPath, repoPath, pathOptions)).at(-1)
+      : undefined,
+  );
   let launcher = $state<PromptLauncher>("claude");
-  const actionLabel = $derived(selectedScope && focus ? "Improve this file" : report && report.overall.lines_found > 0 ? "Improve coverage" : "Generate coverage");
+  const actionLabel = $derived(
+    selectedScope && focus
+      ? "Improve this file"
+      : report && report.overall.lines_found > 0
+        ? "Improve coverage"
+        : "Generate coverage",
+  );
   let copied = $state(false);
   let copying = $state(false);
   let launching = $state(false);
@@ -71,9 +104,14 @@
     if (ok) {
       copied = true;
       clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => { copied = false; }, 1800);
+      copyTimer = setTimeout(() => {
+        copied = false;
+      }, 1800);
     } else {
-      failure = describeFailure({ verb: "copy", object: "the prompt" }, "Select and copy it from the preview.");
+      failure = describeFailure(
+        { verb: "copy", object: "the prompt" },
+        "Select and copy it from the preview.",
+      );
       previewOpen = true;
     }
   }
@@ -85,10 +123,17 @@
     notice = null;
     launchController = new AbortController();
     try {
-      const opened = terminalLaunchRequests.request(repoPath, launcher, prompt, launchController.signal);
+      const opened = terminalLaunchRequests.request(
+        repoPath,
+        launcher,
+        prompt,
+        launchController.signal,
+      );
       repoStore.setTerminalOpen(true);
       await opened;
-      if (!destroyed) notice = "Agent session opened in the terminal. Follow progress below, then Rescan coverage.";
+      if (!destroyed)
+        notice =
+          "Agent session opened in the terminal. Follow progress below, then Rescan coverage.";
     } catch (err: unknown) {
       if (!destroyed) failure = describeFailure({ verb: "run", object: "the agent" }, err);
     } finally {

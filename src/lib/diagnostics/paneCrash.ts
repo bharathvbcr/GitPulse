@@ -19,18 +19,38 @@ export function createPaneDetails() {
       return {
         update(repo: string | null, subview: string, requests: Record<string, number>) {
           if (owner !== token) return;
-          current = { repo, section, text: bounded(JSON.stringify({
-            subview: bounded(subview, 48),
-            requests: Object.fromEntries(Object.entries(requests).slice(0, 8)
-              .filter(([, value]) => Number.isSafeInteger(value) && value >= 0)
-              .map(([key, value]) => [bounded(key, 32), value])),
-          }), 300) };
+          current = {
+            repo,
+            section,
+            text: bounded(
+              JSON.stringify({
+                subview: bounded(subview, 48),
+                requests: Object.fromEntries(
+                  Object.entries(requests)
+                    .slice(0, 8)
+                    .filter(([, value]) => Number.isSafeInteger(value) && value >= 0)
+                    .map(([key, value]) => [bounded(key, 32), value]),
+                ),
+              }),
+              300,
+            ),
+          };
         },
-        dispose() { if (owner === token) { owner = null; current = null; } },
+        dispose() {
+          if (owner === token) {
+            owner = null;
+            current = null;
+          }
+        },
       };
     },
     read(context: PaneContext): string | null {
-      return context.view === "code" && current && current.repo === context.repo && current.section === context.section ? current.text : null;
+      return context.view === "code" &&
+        current &&
+        current.repo === context.repo &&
+        current.section === context.section
+        ? current.text
+        : null;
     },
   };
 }
@@ -60,7 +80,9 @@ function contextText(context: PaneContext): string {
 export function createPaneCrashReporter(
   sink: Pick<DiagnosticsStore, "error">,
   readContext: () => PaneContext,
-  defer: (work: () => void) => void = (work) => { setTimeout(work, 0); },
+  defer: (work: () => void) => void = (work) => {
+    setTimeout(work, 0);
+  },
 ) {
   const history: string[] = [];
   let previous = "";
@@ -85,7 +107,12 @@ export function createPaneCrashReporter(
     }
     let stack = "stack unavailable";
     try {
-      if (error !== null && typeof error === "object" && "stack" in error && typeof error.stack === "string") {
+      if (
+        error !== null &&
+        typeof error === "object" &&
+        "stack" in error &&
+        typeof error.stack === "string"
+      ) {
         stack = error.stack;
       }
     } catch {

@@ -19,9 +19,7 @@ describe("timestampFormat", () => {
 
   it("re-derives when the preference changes, so subscribers follow", () => {
     const seen: string[] = [];
-    const stop = timestampFormat.subscribe((format) =>
-      seen.push(format.text(SAMPLE, LATER)),
-    );
+    const stop = timestampFormat.subscribe((format) => seen.push(format.text(SAMPLE, LATER)));
     interfaceStore.setTimestampStyle("absolute");
     interfaceStore.setTimestampStyle("relative");
     stop();

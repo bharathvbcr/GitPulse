@@ -19,7 +19,9 @@ describe("formatSelectionRef", () => {
 describe("composeSelectionContent", () => {
   it("heads a fenced block with the path, range, checkout and language", () => {
     const out = composeSelectionContent({ ...base, lines: ["const a = 1;", "const b = 2;"] });
-    expect(out.text).toBe("File: src/a.ts, lines 3-4, checkout main\n```typescript\nconst a = 1;\nconst b = 2;\n```");
+    expect(out.text).toBe(
+      "File: src/a.ts, lines 3-4, checkout main\n```typescript\nconst a = 1;\nconst b = 2;\n```",
+    );
     expect(out.omittedLines).toBe(0);
   });
 
@@ -45,7 +47,11 @@ describe("composeSelectionContent", () => {
   });
 
   it("opens a fence longer than any backtick run so the text cannot close it early", () => {
-    const out = composeSelectionContent({ ...base, path: "a.md", lines: ["```", "inner ````` run", "```"] });
+    const out = composeSelectionContent({
+      ...base,
+      path: "a.md",
+      lines: ["```", "inner ````` run", "```"],
+    });
     const lines = out.text.split("\n");
     expect(lines[1]).toBe("``````markdown");
     expect(lines[lines.length - 1]).toBe("``````");
@@ -75,7 +81,9 @@ describe("composeSelectionContent", () => {
 
   it("keeps astral characters whole", () => {
     const smile = String.fromCodePoint(0x1f600);
-    expect(composeSelectionContent({ ...base, lines: [`x${smile}y`] }).text).toContain(`x${smile}y`);
+    expect(composeSelectionContent({ ...base, lines: [`x${smile}y`] }).text).toContain(
+      `x${smile}y`,
+    );
   });
 
   it("fits the bound exactly and says nothing when nothing was left out", () => {
@@ -105,7 +113,11 @@ describe("composeSelectionContent", () => {
   });
 
   it("reports a single line longer than the bound as left out, not as a shortened line", () => {
-    const out = composeSelectionContent({ ...base, path: "a.txt", lines: ["z".repeat(AGENT_MESSAGE_MAX_BYTES * 2)] });
+    const out = composeSelectionContent({
+      ...base,
+      path: "a.txt",
+      lines: ["z".repeat(AGENT_MESSAGE_MAX_BYTES * 2)],
+    });
     expect(bytes(out.text)).toBeLessThanOrEqual(AGENT_MESSAGE_MAX_BYTES);
     expect(out.text).not.toContain("zzzz");
     expect(out.omittedLines).toBe(1);
@@ -120,7 +132,11 @@ describe("composeSelectionContent", () => {
   });
 
   it("stays inside the bound even when the path alone is enormous", () => {
-    const out = composeSelectionContent({ ...base, path: "p".repeat(20_000) + ".ts", lines: ["x"] });
+    const out = composeSelectionContent({
+      ...base,
+      path: "p".repeat(20_000) + ".ts",
+      lines: ["x"],
+    });
     expect(bytes(out.text)).toBeLessThanOrEqual(AGENT_MESSAGE_MAX_BYTES);
   });
 });

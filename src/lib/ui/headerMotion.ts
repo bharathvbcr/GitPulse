@@ -29,7 +29,9 @@ export const HEADER_ENTER_MS = DURATION_MS.fast;
 export const HEADER_EXIT_MS = EXIT_MS.fast;
 
 const spatial = springEasing("spatial");
-const exit = cubicBezierEasing(...(EXIT_EASE.match(/-?[\d.]+/g)!.map(Number) as [number, number, number, number]));
+const exit = cubicBezierEasing(
+  ...(EXIT_EASE.match(/-?[\d.]+/g)!.map(Number) as [number, number, number, number]),
+);
 
 /** Transform and opacity at progress `t` (0 hidden, 1 shown). */
 type Frame = (t: number) => string;
@@ -42,24 +44,36 @@ function transition(frame: Frame, entering: boolean, media?: MediaMatch | null):
   };
 }
 
-const tabFrame: Frame = (t) => `opacity: ${Math.min(1, Math.max(0, t))}; transform: scale(${0.94 + 0.06 * t});`;
-const popupFrame: Frame = (t) => `opacity: ${Math.min(1, Math.max(0, t))}; transform: translate3d(0, ${(1 - t) * -4}px, 0) scale(${0.985 + 0.015 * t});`;
-const markFrame: Frame = (t) => `opacity: ${Math.min(1, Math.max(0, t))}; transform: scale(${0.6 + 0.4 * t});`;
+const tabFrame: Frame = (t) =>
+  `opacity: ${Math.min(1, Math.max(0, t))}; transform: scale(${0.94 + 0.06 * t});`;
+const popupFrame: Frame = (t) =>
+  `opacity: ${Math.min(1, Math.max(0, t))}; transform: translate3d(0, ${(1 - t) * -4}px, 0) scale(${0.985 + 0.015 * t});`;
+const markFrame: Frame = (t) =>
+  `opacity: ${Math.min(1, Math.max(0, t))}; transform: scale(${0.6 + 0.4 * t});`;
 
 /** The frames by name, so a test can play any of them under a given media preference. */
 export const HEADER_FRAMES = { tab: tabFrame, popup: popupFrame, mark: markFrame } as const;
 
-export function headerTransition(kind: keyof typeof HEADER_FRAMES, entering: boolean, media?: MediaMatch | null): TransitionConfig {
+export function headerTransition(
+  kind: keyof typeof HEADER_FRAMES,
+  entering: boolean,
+  media?: MediaMatch | null,
+): TransitionConfig {
   return transition(HEADER_FRAMES[kind], entering, media);
 }
 
 // Svelte calls a transition as (node, params, { direction }), so these take no
 // media argument: they read the live preference, as every other transition does.
-export const tabEnter = (_node?: Element, _params?: unknown, _options?: unknown) => headerTransition("tab", true);
-export const tabExit = (_node?: Element, _params?: unknown, _options?: unknown) => headerTransition("tab", false);
-export const popupEnter = (_node?: Element, _params?: unknown, _options?: unknown) => headerTransition("popup", true);
-export const markEnter = (_node?: Element, _params?: unknown, _options?: unknown) => headerTransition("mark", true);
-export const markExit = (_node?: Element, _params?: unknown, _options?: unknown) => headerTransition("mark", false);
+export const tabEnter = (_node?: Element, _params?: unknown, _options?: unknown) =>
+  headerTransition("tab", true);
+export const tabExit = (_node?: Element, _params?: unknown, _options?: unknown) =>
+  headerTransition("tab", false);
+export const popupEnter = (_node?: Element, _params?: unknown, _options?: unknown) =>
+  headerTransition("popup", true);
+export const markEnter = (_node?: Element, _params?: unknown, _options?: unknown) =>
+  headerTransition("mark", true);
+export const markExit = (_node?: Element, _params?: unknown, _options?: unknown) =>
+  headerTransition("mark", false);
 
 /**
  * Fades row 2's controls out or in as the global surface changes. The row keeps

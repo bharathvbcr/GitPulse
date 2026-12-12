@@ -4,7 +4,10 @@ import { recomputeWhileActive } from "./recomputeWhileActive";
 
 describe("recomputeWhileActive", () => {
   it("computes on first read even when inactive", () => {
-    const get = recomputeWhileActive(() => false, () => 7);
+    const get = recomputeWhileActive(
+      () => false,
+      () => 7,
+    );
     expect(get()).toBe(7);
   });
 
@@ -12,10 +15,13 @@ describe("recomputeWhileActive", () => {
     let active = true;
     let source = 1;
     let computed = 0;
-    const get = recomputeWhileActive(() => active, () => {
-      computed += 1;
-      return source;
-    });
+    const get = recomputeWhileActive(
+      () => active,
+      () => {
+        computed += 1;
+        return source;
+      },
+    );
     expect(get()).toBe(1);
     active = false;
     source = 2;
@@ -46,7 +52,9 @@ describe("App hands FleetView its real active state", () => {
   it("mounts Fleet with props={{ active: fleetOpen }} through LazyView, like TaskBoard", () => {
     const mount = app.match(/<LazyView load=\{loadFleetView\}[^>]*\/>/)?.[0] ?? "";
     expect(mount).toMatch(/props=\{\{\s*active:\s*fleetOpen\s*\}\}/);
-    expect(app).toMatch(/const fleetOpen = \$derived\(\$interfaceStore\.globalSurface === "fleet"\)/);
+    expect(app).toMatch(
+      /const fleetOpen = \$derived\(\$interfaceStore\.globalSurface === "fleet"\)/,
+    );
     expect(app).toMatch(/props=\{\{\s*active:\s*\$interfaceStore\.globalSurface\s*===\s*"tasks"/);
   });
 });

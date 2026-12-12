@@ -114,7 +114,12 @@ const MAX_KEY_LENGTH = 4096;
 const MAX_PATH_LENGTH = 1024;
 
 function validPath(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= MAX_PATH_LENGTH && !value.includes("\0");
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_PATH_LENGTH &&
+    !value.includes("\0")
+  );
 }
 
 /** Reads the remembered map. Anything malformed is dropped entry by entry. */
@@ -140,7 +145,8 @@ export function loadRememberedLogos(storage: StorageLike | null): Map<string, Re
     const record = value as Record<string, unknown>;
     const at = typeof record.at === "number" && Number.isFinite(record.at) ? record.at : null;
     if (at === null) continue;
-    const choice = record.choice === "file" || record.choice === "initials" ? record.choice : undefined;
+    const choice =
+      record.choice === "file" || record.choice === "initials" ? record.choice : undefined;
     const path = validPath(record.path) ? record.path : null;
     if (choice === "file" && path === null) continue;
     out.set(key, { path: choice === "initials" ? null : path, at, ...(choice ? { choice } : {}) });
@@ -148,10 +154,16 @@ export function loadRememberedLogos(storage: StorageLike | null): Map<string, Re
   return out;
 }
 
-function saveRememberedLogos(storage: StorageLike | null, remembered: Map<string, Remembered>): void {
+function saveRememberedLogos(
+  storage: StorageLike | null,
+  remembered: Map<string, Remembered>,
+): void {
   if (!storage) return;
   try {
-    storage.setItem(REPO_LOGO_STORAGE_KEY, JSON.stringify([...remembered.entries()].slice(-MAX_REMEMBERED_LOGOS)));
+    storage.setItem(
+      REPO_LOGO_STORAGE_KEY,
+      JSON.stringify([...remembered.entries()].slice(-MAX_REMEMBERED_LOGOS)),
+    );
   } catch {
     // Storage full or unavailable: the logo is still shown, only not remembered.
   }
@@ -249,7 +261,10 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
   }
 
   /** Reads one file into a URL. `refused` is a thrown read, as opposed to bytes that are not an image. */
-  async function read(target: LogoTarget, path: string): Promise<{ url: string | null; refused: boolean }> {
+  async function read(
+    target: LogoTarget,
+    path: string,
+  ): Promise<{ url: string | null; refused: boolean }> {
     try {
       const blob = await deps.blob(target.repoPath, path);
       return { url: logoDataUrl(path, blob), refused: false };
@@ -263,7 +278,12 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
    * the outcome; it is false while a person's chosen file stands, so a
    * fallback never overwrites their choice.
    */
-  async function tryCandidates(target: LogoTarget, candidates: string[], stamp: number, keep: boolean): Promise<void> {
+  async function tryCandidates(
+    target: LogoTarget,
+    candidates: string[],
+    stamp: number,
+    keep: boolean,
+  ): Promise<void> {
     let refused = 0;
     while (candidates.length > 0) {
       const path = candidates.shift() as string;
@@ -312,7 +332,10 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
     dropPreview(id);
     previews.set(id, url);
     previewChars += url?.length ?? 0;
-    while (previews.size > MAX_PREVIEWS || (previewChars > MAX_PREVIEW_CHARS && previews.size > 1)) {
+    while (
+      previews.size > MAX_PREVIEWS ||
+      (previewChars > MAX_PREVIEW_CHARS && previews.size > 1)
+    ) {
       const oldest = previews.keys().next();
       if (oldest.done || oldest.value === id) break;
       dropPreview(oldest.value);
@@ -406,7 +429,11 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
       if (target.blocked) return;
       const state = current[target.key];
       if (state && state.status !== "unavailable") return;
-      if (state?.status === "unavailable" && now() - (refusedAt.get(target.key) ?? 0) < retryDelay(target.key)) return;
+      if (
+        state?.status === "unavailable" &&
+        now() - (refusedAt.get(target.key) ?? 0) < retryDelay(target.key)
+      )
+        return;
       void start(target, options.priority === true);
     },
 
@@ -421,12 +448,16 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
       const stamp = generation.get(target.key) ?? 0;
       const rest = untried.get(target.key) ?? [];
       const chosen = remembered.get(target.key)?.choice === "file";
-      if (!chosen && state.path && remembered.get(target.key)?.path === state.path) forget(target.key);
+      if (!chosen && state.path && remembered.get(target.key)?.path === state.path)
+        forget(target.key);
       set(target.key, LOADING);
       // A chosen file that does not draw falls back to the automatic pick;
       // an automatic one moves on to the next candidate.
       const job = schedule(
-        () => (state.source === "file" ? autoPick(target, stamp, false) : tryCandidates(target, rest, stamp, !chosen)),
+        () =>
+          state.source === "file"
+            ? autoPick(target, stamp, false)
+            : tryCandidates(target, rest, stamp, !chosen),
         false,
       );
       inflight.set(target.key, job);
@@ -520,8 +551,10 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
       untried.delete(target.key);
       refusedAt.delete(target.key);
       refusals.delete(target.key);
-      if (choice.kind === "initials") remember(target.key, { path: null, at: now(), choice: "initials" });
-      else if (choice.kind === "file" && validPath(choice.path)) remember(target.key, { path: choice.path, at: now(), choice: "file" });
+      if (choice.kind === "initials")
+        remember(target.key, { path: null, at: now(), choice: "initials" });
+      else if (choice.kind === "file" && validPath(choice.path))
+        remember(target.key, { path: choice.path, at: now(), choice: "file" });
       else forget(target.key);
       const next = { ...current };
       delete next[target.key];

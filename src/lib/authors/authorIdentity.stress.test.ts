@@ -53,20 +53,24 @@ function randomEmail(rnd: () => number): string {
 describe("authorIdentity stress", () => {
   beforeEach(() => resetAuthorIdentityCache());
 
-  it("survives 20k adversarial authors with bounded output and cache", () => {
-    const rnd = lcg(0xc0ffee);
-    for (let i = 0; i < 20_000; i++) {
-      const name = randomName(rnd);
-      const email = randomEmail(rnd);
-      const id = authorIdentity(name, email);
-      expect(Number.isFinite(id.hue)).toBe(true);
-      expect(id.hue).toBeGreaterThanOrEqual(0);
-      expect(id.hue).toBeLessThan(360);
-      expect([...id.initials].length).toBeLessThanOrEqual(2);
-      expect(id.key.length).toBeLessThanOrEqual(512);
-    }
-    expect(authorIdentityCacheSize()).toBeLessThanOrEqual(512);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "survives 20k adversarial authors with bounded output and cache",
+    () => {
+      const rnd = lcg(0xc0ffee);
+      for (let i = 0; i < 20_000; i++) {
+        const name = randomName(rnd);
+        const email = randomEmail(rnd);
+        const id = authorIdentity(name, email);
+        expect(Number.isFinite(id.hue)).toBe(true);
+        expect(id.hue).toBeGreaterThanOrEqual(0);
+        expect(id.hue).toBeLessThan(360);
+        expect([...id.initials].length).toBeLessThanOrEqual(2);
+        expect(id.key.length).toBeLessThanOrEqual(512);
+      }
+      expect(authorIdentityCacheSize()).toBeLessThanOrEqual(512);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("is deterministic regardless of cache warmth or eviction order", () => {
     const rnd = lcg(42);
@@ -103,13 +107,17 @@ describe("authorIdentity stress", () => {
     // now cover a wide arc, not one sliver of the wheel.
     resetAuthorIdentityCache();
     const letters = "abcdefghijklmnopqrstuvwxyz".split("").map((c) => authorIdentity(c, ""));
-    const letterSpan = Math.max(...letters.map((l) => l.hue)) - Math.min(...letters.map((l) => l.hue));
+    const letterSpan =
+      Math.max(...letters.map((l) => l.hue)) - Math.min(...letters.map((l) => l.hue));
     expect(letterSpan).toBeGreaterThan(120);
 
     // Numbered teammates (the generated-repo pattern) likewise spread rather
     // than banded together under the old modulo-of-low-entropy hashes.
     resetAuthorIdentityCache();
-    const team = Array.from({ length: 40 }, (_, i) => authorIdentity(`dev${i}`, `dev${i}@corp.example`).hue);
+    const team = Array.from(
+      { length: 40 },
+      (_, i) => authorIdentity(`dev${i}`, `dev${i}@corp.example`).hue,
+    );
     const teamSpan = Math.max(...team) - Math.min(...team);
     expect(teamSpan).toBeGreaterThan(180);
 

@@ -100,7 +100,6 @@ export interface ResolvedRepo {
   common_dir?: string | null;
 }
 
-
 /** Wire shape of `cmd_branch_stats`; snake_case like every other command. */
 interface BranchStatsUpdate {
   name: string;
@@ -465,11 +464,7 @@ export interface RepoStoreDeps {
   caseInsensitive?: boolean;
   graph?: {
     showRepo(path: string | null): void;
-    loadGraph(
-      path: string,
-      query?: string,
-      revision?: string | null,
-    ): Promise<void>;
+    loadGraph(path: string, query?: string, revision?: string | null): Promise<void>;
     evict(path: string): void;
   };
   filter?: {

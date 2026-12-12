@@ -7,14 +7,22 @@ const CANCEL_READ_COMMAND = "cmd_cancel_read";
 
 /** A backend that answers each call when the test says so. */
 function backend() {
-  const pending: Array<{ cmd: string; args: Record<string, unknown> | undefined; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: Record<string, unknown> | undefined;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const raw = vi.fn(
     (cmd: string, args?: Record<string, unknown>) =>
       new Promise<unknown>((answer, fail) => {
         pending.push({ cmd, args, answer, fail });
       }),
   );
-  const invoke = withDeferralRetry(raw as never, { random: () => 0, whenShown: () => Promise.resolve() });
+  const invoke = withDeferralRetry(raw as never, {
+    random: () => 0,
+    whenShown: () => Promise.resolve(),
+  });
   const sent = (cmd: string) => pending.filter((call) => call.cmd === cmd);
   return { raw, pending, invoke, sent, cancels: () => sent(CANCEL_READ_COMMAND) };
 }
@@ -38,7 +46,9 @@ describe("a read nobody waits for any longer is cancelled in the backend", () =>
   it("sends the cancel when the only caller aborts, under the id the read went out with", async () => {
     const b = backend();
     const click = new AbortController();
-    void b.invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: click.signal }).catch(() => undefined);
+    void b
+      .invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: click.signal })
+      .catch(() => undefined);
     await settle();
     const read = b.pending[0];
     expect(read.args).toMatchObject({ repoPath: "/r", commitId: "a" });
@@ -55,13 +65,19 @@ describe("a read nobody waits for any longer is cancelled in the backend", () =>
     const b = backend();
     const first = new AbortController();
     const second = new AbortController();
-    void b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: first.signal }).catch(() => undefined);
-    void b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: second.signal }).catch(() => undefined);
+    void b
+      .invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: first.signal })
+      .catch(() => undefined);
+    void b
+      .invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: second.signal })
+      .catch(() => undefined);
     await settle();
     expect(b.sent(GRAPH)).toHaveLength(1);
     first.abort();
     await settle();
-    expect(b.cancels(), "one caller leaving must not stop a read the other waits for").toHaveLength(0);
+    expect(b.cancels(), "one caller leaving must not stop a read the other waits for").toHaveLength(
+      0,
+    );
     second.abort();
     await settle();
     expect(b.cancels()).toHaveLength(1);
@@ -71,7 +87,9 @@ describe("a read nobody waits for any longer is cancelled in the backend", () =>
   it("a caller that never gives up keeps the read alive whoever else leaves", async () => {
     const b = backend();
     const click = new AbortController();
-    void b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: click.signal }).catch(() => undefined);
+    void b
+      .invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: click.signal })
+      .catch(() => undefined);
     const patient = b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 });
     click.abort();
     await settle();
@@ -84,9 +102,15 @@ describe("a read nobody waits for any longer is cancelled in the backend", () =>
     const b = backend();
     const older = new AbortController();
     const newer = new AbortController();
-    void b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: older.signal }).catch(() => undefined);
+    void b
+      .invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: older.signal })
+      .catch(() => undefined);
     // The store issues the newer read, then gives up the older one.
-    const replacement = b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: newer.signal });
+    const replacement = b.invoke(
+      GRAPH,
+      { repoPath: "/r", maxCommits: 10 },
+      { signal: newer.signal },
+    );
     older.abort();
     await settle();
     expect(b.cancels()).toHaveLength(0);
@@ -97,7 +121,9 @@ describe("a read nobody waits for any longer is cancelled in the backend", () =>
   it("a newer click on a different read cancels only the older one", async () => {
     const b = backend();
     const older = new AbortController();
-    void b.invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: older.signal }).catch(() => undefined);
+    void b
+      .invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: older.signal })
+      .catch(() => undefined);
     const newer = new AbortController();
     void b.invoke(DIFF, { repoPath: "/r", commitId: "b" }, { signal: newer.signal });
     older.abort();
@@ -122,12 +148,18 @@ describe("a read nobody waits for any longer is cancelled in the backend", () =>
   it("a caller arriving after the cancel was sent starts its own read", async () => {
     const b = backend();
     const click = new AbortController();
-    void b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: click.signal }).catch(() => undefined);
+    void b
+      .invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: click.signal })
+      .catch(() => undefined);
     await settle();
     click.abort();
     await settle();
     expect(b.cancels()).toHaveLength(1);
-    const late = b.invoke(GRAPH, { repoPath: "/r", maxCommits: 10 }, { signal: new AbortController().signal });
+    const late = b.invoke(
+      GRAPH,
+      { repoPath: "/r", maxCommits: 10 },
+      { signal: new AbortController().signal },
+    );
     await settle();
     expect(b.sent(GRAPH)).toHaveLength(2);
     expect(b.sent(GRAPH)[1].args?.requestId).not.toBe(b.sent(GRAPH)[0].args?.requestId);
@@ -146,7 +178,9 @@ describe("a call without a signal, or to a read that cannot be stopped, is sent 
   it("adds no id to a read outside the list, and never cancels it", async () => {
     const b = backend();
     const click = new AbortController();
-    void b.invoke("cmd_list_tags", { repoPath: "/r" }, { signal: click.signal }).catch(() => undefined);
+    void b
+      .invoke("cmd_list_tags", { repoPath: "/r" }, { signal: click.signal })
+      .catch(() => undefined);
     await settle();
     expect(b.pending[0].args).toEqual({ repoPath: "/r" });
     click.abort();
@@ -157,7 +191,9 @@ describe("a call without a signal, or to a read that cannot be stopped, is sent 
   it("attaches requestId to cmd_get_status and cancels on abort", async () => {
     const b = backend();
     const click = new AbortController();
-    void b.invoke("cmd_get_status", { repoPath: "/r" }, { signal: click.signal }).catch(() => undefined);
+    void b
+      .invoke("cmd_get_status", { repoPath: "/r" }, { signal: click.signal })
+      .catch(() => undefined);
     await settle();
     const read = b.pending[0];
     expect(read.args).toMatchObject({ repoPath: "/r" });
@@ -174,7 +210,9 @@ describe("a call without a signal, or to a read that cannot be stopped, is sent 
     try {
       const b = backend();
       const click = new AbortController();
-      void b.invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: click.signal }).catch(() => undefined);
+      void b
+        .invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: click.signal })
+        .catch(() => undefined);
       await settle();
       expect(b.pending[0].args).toEqual({ repoPath: "/r", commitId: "a" });
       click.abort();
@@ -188,7 +226,9 @@ describe("a call without a signal, or to a read that cannot be stopped, is sent 
   it("a failing cancel is not an error for anyone", async () => {
     const b = backend();
     const click = new AbortController();
-    void b.invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: click.signal }).catch(() => undefined);
+    void b
+      .invoke(DIFF, { repoPath: "/r", commitId: "a" }, { signal: click.signal })
+      .catch(() => undefined);
     await settle();
     click.abort();
     await settle();
@@ -200,7 +240,13 @@ describe("a call without a signal, or to a read that cannot be stopped, is sent 
   it("ids do not repeat across calls", async () => {
     const b = backend();
     for (let n = 0; n < 5; n += 1) {
-      void b.invoke(DIFF, { repoPath: "/r", commitId: String(n) }, { signal: new AbortController().signal }).catch(() => undefined);
+      void b
+        .invoke(
+          DIFF,
+          { repoPath: "/r", commitId: String(n) },
+          { signal: new AbortController().signal },
+        )
+        .catch(() => undefined);
     }
     await settle();
     const ids = new Set(b.sent(DIFF).map((call) => call.args?.requestId));

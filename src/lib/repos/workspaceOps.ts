@@ -65,9 +65,7 @@ export interface BulkRunReport {
  * task itself decides what disqualifies a repo (dirty tree, parked operation,
  * no remote), because only it knows what it is about to do.
  */
-export type RepoTask = (
-  target: RepoTarget,
-) => Promise<void | { skip: string }>;
+export type RepoTask = (target: RepoTarget) => Promise<void | { skip: string }>;
 
 export interface RunOptions {
   /**
@@ -145,7 +143,9 @@ export async function runAcrossRepos(
   // spawn zero workers and report a run in which nothing happened as though
   // every repository had been visited.
   const requested = options.concurrency;
-  const bounded = Number.isFinite(requested) ? Math.floor(requested as number) : DEFAULT_BULK_CONCURRENCY;
+  const bounded = Number.isFinite(requested)
+    ? Math.floor(requested as number)
+    : DEFAULT_BULK_CONCURRENCY;
   const concurrency = Math.max(1, Math.min(bounded, deduped.length || 1));
 
   let done = 0;

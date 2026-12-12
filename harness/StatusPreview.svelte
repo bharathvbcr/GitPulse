@@ -13,11 +13,18 @@
   const snapshot = $derived.by(() => {
     const value = statusFixture(scenario);
     value.status.repository = scenario === "long names" ? value.status.repository : repo;
-    value.activePath = (scenario === "empty" || scenario === "agents empty") ? null : `/Projects/${repo}`;
-    value.repositories = value.repositories.map((entry) => ({ ...entry, active: entry.label === repo }));
+    value.activePath =
+      scenario === "empty" || scenario === "agents empty" ? null : `/Projects/${repo}`;
+    value.repositories = value.repositories.map((entry) => ({
+      ...entry,
+      active: entry.label === repo,
+    }));
     return value;
   });
-  function action(id: string) { lastAction = id; if (id.startsWith("activate-repo:")) repo = id.endsWith("ScholarLM") ? "ScholarLM" : "GitPulse"; }
+  function action(id: string) {
+    lastAction = id;
+    if (id.startsWith("activate-repo:")) repo = id.endsWith("ScholarLM") ? "ScholarLM" : "GitPulse";
+  }
 </script>
 <svelte:head><title>GitPulse status popover preview</title></svelte:head>
 <main class:dark={theme === "dark"}>

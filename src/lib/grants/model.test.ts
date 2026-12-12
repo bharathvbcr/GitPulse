@@ -51,9 +51,7 @@ describe("MANVI grant lifecycle", () => {
   it("does not count a consumed but unexpired grant as active", () => {
     const now = Date.parse("2026-09-01T12:30:00Z");
 
-    expect(activeGrants(grantsFromManvi, now).map((grant) => grant.id)).toEqual([
-      "G-live",
-    ]);
+    expect(activeGrants(grantsFromManvi, now).map((grant) => grant.id)).toEqual(["G-live"]);
     expect(grantLifecycle(grantsFromManvi[0], now)).toBe("expired");
     expect(grantLifecycle(grantsFromManvi[1], now)).toBe("used");
     expect(grantLifecycle(grantsFromManvi[2], now)).toBe("active");
@@ -62,9 +60,7 @@ describe("MANVI grant lifecycle", () => {
   it("returns newest grants first without mutating the ledger order", () => {
     const input = grantsFromManvi.slice(1);
 
-    expect(activeGrants(input, Date.parse("2026-09-01T12:30:00Z"))).toEqual([
-      grantsFromManvi[2],
-    ]);
+    expect(activeGrants(input, Date.parse("2026-09-01T12:30:00Z"))).toEqual([grantsFromManvi[2]]);
     expect(input.map((grant) => grant.id)).toEqual(["G-used", "G-live"]);
   });
 
@@ -74,11 +70,7 @@ describe("MANVI grant lifecycle", () => {
       expires_at: "",
     };
 
-    expect(grantLifecycle(incomplete, Date.parse("2026-09-01T12:30:00Z"))).toBe(
-      "unknown",
-    );
-    expect(activeGrants([incomplete], Date.parse("2026-09-01T12:30:00Z"))).toEqual(
-      [],
-    );
+    expect(grantLifecycle(incomplete, Date.parse("2026-09-01T12:30:00Z"))).toBe("unknown");
+    expect(activeGrants([incomplete], Date.parse("2026-09-01T12:30:00Z"))).toEqual([]);
   });
 });

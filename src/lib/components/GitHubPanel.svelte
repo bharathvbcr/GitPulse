@@ -9,8 +9,6 @@
   import type { WorkflowsReport, GitHubContext } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
 
-
-
   // Survive the per-tab remount so revisiting the GitHub view renders the
   // last-known context and workflow listing instantly; the fetches then
   // refresh them in place.

@@ -18,21 +18,17 @@ import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCHEMA_RS = path.join(
-  REPO,
-  "src-tauri",
-  "vendored",
-  "devmap-store",
-  "src",
-  "schema.rs",
-);
+const SCHEMA_RS = path.join(REPO, "src-tauri", "vendored", "devmap-store", "src", "schema.rs");
 
 function usage() {
   return formatUsage({
     name: "check-vendor-schema",
     summary: "Pin vendored CURRENT_SCHEMA_VERSION against the installed devmap CLI.",
     flags: [
-      { flag: "--allow-missing-cli", description: "Pass when `devmap` is not installed (CI without the CLI)" },
+      {
+        flag: "--allow-missing-cli",
+        description: "Pass when `devmap` is not installed (CI without the CLI)",
+      },
       { flag: "--json", description: "Machine-readable output" },
       { flag: "--help, -h", description: "Show this message" },
     ],
@@ -64,7 +60,9 @@ export function readVendoredSchema() {
  */
 export function versionToken(line, label) {
   const found = new Set(
-    [...line.matchAll(new RegExp(String.raw`(?<![\w./\\~-])${label} (\d+)(?=$|[\s,;)])`, "gi"))].map((match) => Number(match[1])),
+    [
+      ...line.matchAll(new RegExp(String.raw`(?<![\w./\\~-])${label} (\d+)(?=$|[\s,;)])`, "gi")),
+    ].map((match) => Number(match[1])),
   );
   return found.size === 1 ? [...found][0] : null;
 }
@@ -132,7 +130,14 @@ export function readCliSchema(bin = "devmap") {
   if (expected == null) {
     return { available: false, reason: `could not parse schema from: ${versionLine}` };
   }
-  return { available: true, expected, versionLine, source: "version", extract, lease: leaseFormat(versionLine) };
+  return {
+    available: true,
+    expected,
+    versionLine,
+    source: "version",
+    extract,
+    lease: leaseFormat(versionLine),
+  };
 }
 
 /** @param {string[]} argv */
@@ -195,6 +200,9 @@ export function main(argv = process.argv.slice(2)) {
   return result.ok ? 0 : 1;
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("check-vendor-schema.mjs")) {
+if (
+  import.meta.url === `file://${process.argv[1]}` ||
+  process.argv[1]?.endsWith("check-vendor-schema.mjs")
+) {
   process.exitCode = main();
 }

@@ -130,7 +130,11 @@ function parseVerdictPayload<TData>(rawBody: string): BrowserVerdict<TData> {
     // Allow direct JSON body fallback if a test page ever posts raw JSON.
     parsed = JSON.parse(rawBody);
   }
-  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { results?: unknown }).results)) {
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    !Array.isArray((parsed as { results?: unknown }).results)
+  ) {
     throw new Error(`Invalid browser verdict payload: ${rawBody.slice(0, 500)}`);
   }
   const obj = parsed as Partial<BrowserVerdict<TData>> & { results: BrowserCheckRow[] };
@@ -172,6 +176,7 @@ function createBufferedSilentLogger(viteLogs: string[]): Logger {
   const warnedMessages = new Set<string>();
   const pushLog = (level: "warn" | "error", msg: string) => {
     if (viteLogs.length >= 20) return;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     const clean = msg.replace(/\u001b\[[0-9;]*m/g, "").trim();
     if (clean) viteLogs.push(`[${level}] ${clean}`);
   };
@@ -226,7 +231,9 @@ async function removeProfileWithRetry(dir: string, waitForViteSettle = false): P
   }
 
   if (existsSync(dir)) {
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(
+      () => {},
+    );
   }
 }
 

@@ -50,17 +50,22 @@ const REFUSED_SCHEME =
  */
 export function resolveMarkdownLink(href: string, note: MarkdownNote | null): MarkdownLinkAction {
   const raw = href.trim();
-  if (!raw || raw === "#") return { kind: "refused", reason: "This link has no destination Waylode can open." };
-  if (raw.length > MAX_URL_LENGTH) return { kind: "refused", reason: "This link is too long to open." };
+  if (!raw || raw === "#")
+    return { kind: "refused", reason: "This link has no destination Waylode can open." };
+  if (raw.length > MAX_URL_LENGTH)
+    return { kind: "refused", reason: "This link is too long to open." };
   if (raw.startsWith("#")) {
     const id = decode(raw.slice(1));
-    return id ? { kind: "fragment", id } : { kind: "refused", reason: "This link names no section." };
+    return id
+      ? { kind: "fragment", id }
+      : { kind: "refused", reason: "This link names no section." };
   }
   if (isOpenableUrl(raw) || isMailto(raw)) return { kind: "external", url: raw };
   if (SCHEME.test(raw) || raw.startsWith("//") || raw.startsWith("\\")) {
     return { kind: "refused", reason: REFUSED_SCHEME };
   }
-  if (!note) return { kind: "refused", reason: "A relative link has nothing to resolve against here." };
+  if (!note)
+    return { kind: "refused", reason: "A relative link has nothing to resolve against here." };
 
   const hash = raw.indexOf("#");
   const beforeHash = hash < 0 ? raw : raw.slice(0, hash);
@@ -70,15 +75,25 @@ export function resolveMarkdownLink(href: string, note: MarkdownNote | null): Ma
   if (decoded === null) return { kind: "refused", reason: "This link is not a valid path." };
   if (!decoded) {
     // `?query` or `?q#frag` on the note itself.
-    return fragment ? { kind: "fragment", id: fragment } : { kind: "refused", reason: "This link names no file." };
+    return fragment
+      ? { kind: "fragment", id: fragment }
+      : { kind: "refused", reason: "This link names no file." };
   }
-  if (decoded.endsWith("/")) return { kind: "refused", reason: `${decoded} is a folder; Waylode opens files.` };
+  if (decoded.endsWith("/"))
+    return { kind: "refused", reason: `${decoded} is a folder; Waylode opens files.` };
 
   const folder = note.path.includes("/") ? note.path.slice(0, note.path.lastIndexOf("/")) : "";
-  const target = decoded.startsWith("/") ? decoded.slice(1) : folder ? `${folder}/${decoded}` : decoded;
+  const target = decoded.startsWith("/")
+    ? decoded.slice(1)
+    : folder
+      ? `${folder}/${decoded}`
+      : decoded;
   const resolved = resolveRepoFile(note.repoPath, { path: target, line: null, column: null });
   if (!resolved) {
-    return { kind: "refused", reason: `${decoded} is outside this repository — Waylode only opens files inside it.` };
+    return {
+      kind: "refused",
+      reason: `${decoded} is outside this repository — Waylode only opens files inside it.`,
+    };
   }
   return { kind: "file", path: resolved.path, fragment };
 }
@@ -253,7 +268,11 @@ const FOOTNOTE_ID_PREFIX = "fn:";
 function namespaceFootnotes(root: ParentNode): void {
   const renamed = new Set<string>();
   for (const definition of root.querySelectorAll(".footnote-definition[id]")) {
-    if (definition.id.startsWith(MARKDOWN_ID_PREFIX) || definition.id.startsWith(FOOTNOTE_ID_PREFIX)) continue;
+    if (
+      definition.id.startsWith(MARKDOWN_ID_PREFIX) ||
+      definition.id.startsWith(FOOTNOTE_ID_PREFIX)
+    )
+      continue;
     renamed.add(definition.id);
     definition.id = `${FOOTNOTE_ID_PREFIX}${definition.id}`;
   }
@@ -265,7 +284,8 @@ function namespaceFootnotes(root: ParentNode): void {
     } catch {
       continue;
     }
-    if (renamed.has(target)) anchor.setAttribute("href", `#${encodeURIComponent(FOOTNOTE_ID_PREFIX + target)}`);
+    if (renamed.has(target))
+      anchor.setAttribute("href", `#${encodeURIComponent(FOOTNOTE_ID_PREFIX + target)}`);
   }
 }
 
@@ -282,7 +302,11 @@ function namespaceFootnotes(root: ParentNode): void {
  * The work happens in an inert `<template>`, where nothing loads or runs.
  * Idempotent: preparing prepared HTML changes nothing.
  */
-export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null, doc: Document = document): string {
+export function prepareRenderedMarkdown(
+  html: string,
+  note: MarkdownNote | null,
+  doc: Document = document,
+): string {
   if (!html) return "";
   const template = doc.createElement("template");
   template.innerHTML = html;
@@ -290,14 +314,17 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
   const owner = root.ownerDocument;
   namespaceFootnotes(root);
   for (const element of root.querySelectorAll("[id]")) {
-    if (!element.id.startsWith(MARKDOWN_ID_PREFIX)) element.id = `${MARKDOWN_ID_PREFIX}${element.id}`;
+    if (!element.id.startsWith(MARKDOWN_ID_PREFIX))
+      element.id = `${MARKDOWN_ID_PREFIX}${element.id}`;
   }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;
     if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;
     const frame = owner.createElement("div");
     frame.className = CODE_FRAME_CLASS;
-    const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];
+    const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(
+      block.querySelector("code")?.className ?? "",
+    )?.[1];
     if (language) frame.setAttribute("data-language", language);
     const button = owner.createElement("button");
     button.setAttribute("type", "button");

@@ -51,7 +51,9 @@ export function readFileWriteError(cause: unknown): FileWriteError | null {
  */
 export class UnbasedDraft extends Error {
   constructor(path: string) {
-    super(`${path} has no recorded disk version, so a save cannot tell whether the file changed. Nothing was written.`);
+    super(
+      `${path} has no recorded disk version, so a save cannot tell whether the file changed. Nothing was written.`,
+    );
     this.name = "UnbasedDraft";
   }
 }

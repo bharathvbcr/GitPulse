@@ -15,14 +15,14 @@ describe("AgentCommitMenu", () => {
     const { body } = render(AgentCommitMenu, { props: { compact: false } });
     expect(body).toContain("Ask agent to commit");
     expect(body).toContain('aria-haspopup="dialog"');
-    expect(body).toContain('data-agent-commit-menu');
+    expect(body).toContain("data-agent-commit-menu");
   });
 
   it("renders compact button when compact is true", () => {
     const { body } = render(AgentCommitMenu, { props: { compact: true } });
     expect(body).toContain("Ask agent");
-    expect(body).toContain('gp-btn');
-    expect(body).toContain('data-agent-commit-menu');
+    expect(body).toContain("gp-btn");
+    expect(body).toContain("data-agent-commit-menu");
   });
 
   it("includes Antigravity and Claude Code launch options in source", () => {
@@ -74,7 +74,9 @@ describe("AgentCommitMenu", () => {
     // A bare `[data-agent-commit-menu]` matched all four mounts' triggers, so
     // opening a second menu counted as a click inside the first.
     expect(source).not.toContain('inside: "[data-agent-commit-menu]"');
-    expect(source).toContain('[data-agent-commit-menu="${uid}"], [data-agent-commit-panel="${uid}"]');
+    expect(source).toContain(
+      '[data-agent-commit-menu="${uid}"], [data-agent-commit-panel="${uid}"]',
+    );
     expect(source).toContain("$props.id()");
   });
 
@@ -85,7 +87,7 @@ describe("AgentCommitMenu", () => {
   });
 
   it("handles staging scope toggle and custom note", () => {
-    expect(source).toContain("scope === \"staged\"");
+    expect(source).toContain('scope === "staged"');
     expect(source).toContain("userNote");
     expect(source).toContain("agent-commit-note");
   });

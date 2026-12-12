@@ -61,8 +61,7 @@ describe("ViewTabBar has no menu left to dismiss", () => {
   });
 });
 
-const header = (conflictedCount = 0) =>
-  render(ViewTabBar, { props: { conflictedCount } }).body;
+const header = (conflictedCount = 0) => render(ViewTabBar, { props: { conflictedCount } }).body;
 
 describe("ViewTabBar view visibility", () => {
   afterEach(() => {
@@ -153,7 +152,9 @@ describe("ViewTabBar view visibility", () => {
     expect(flyout).toContain("data-tip-guide={sectionGuideKey}");
     // Its own description ids: the tabs of the view a row opens render the
     // same keys while the flyout plays its exit, and an id must be unique.
-    expect(flyout).toContain("{@const sectionDescId = `${tipGuideDescId(sectionGuideKey)}-flyout`}");
+    expect(flyout).toContain(
+      "{@const sectionDescId = `${tipGuideDescId(sectionGuideKey)}-flyout`}",
+    );
     expect(flyout).toContain("aria-describedby={sectionGuide ? sectionDescId : undefined}");
     // The card opens beside the flyout, not below the row, where it would
     // cover the rows under the one being read.
@@ -170,4 +171,3 @@ describe("ViewTabBar view visibility", () => {
     expect(source).toContain('interfaceStore.setGlobalSurface("repository")');
   });
 });
-

@@ -18,13 +18,7 @@ import { hasUnboundedNesting } from "../text/lineSearch";
 
 export type FileQueryKind = "all" | "substring" | "glob" | "regex" | "fuzzy";
 
-export type FileStatusScope =
-  | "all"
-  | "staged"
-  | "unstaged"
-  | "untracked"
-  | "conflict"
-  | "modified";
+export type FileStatusScope = "all" | "staged" | "unstaged" | "untracked" | "conflict" | "modified";
 
 export interface FileQuery {
   kind: FileQueryKind;
@@ -117,7 +111,10 @@ interface UnwrappedPathCandidate {
   column: number | null;
 }
 
-function stripLocationSuffix(input: string, allowBareWord: boolean): {
+function stripLocationSuffix(
+  input: string,
+  allowBareWord: boolean,
+): {
   text: string;
   line: number | null;
   column: number | null;
@@ -175,8 +172,7 @@ function unwrapPathCandidate(trimmed: string): UnwrappedPathCandidate {
   // Handle matching outer quotes around the entire string: `"..."` or `'...'`.
   if (
     text.length >= 2 &&
-    ((text.startsWith('"') && text.endsWith('"')) ||
-      (text.startsWith("'") && text.endsWith("'")))
+    ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))
   ) {
     wasQuoted = true;
     text = text.slice(1, -1).trim();
@@ -254,10 +250,7 @@ function isParentRelativePath(path: string): boolean {
   return path === ".." || path.startsWith("../") || path.startsWith("..\\");
 }
 
-function isPosixAbsolutePath(
-  candidate: UnwrappedPathCandidate,
-  originalTrimmed: string,
-): boolean {
+function isPosixAbsolutePath(candidate: UnwrappedPathCandidate, originalTrimmed: string): boolean {
   if (!candidate.text.startsWith("/")) return false;
   if (candidate.wasFileUri) return true;
   if (!candidate.wasQuoted && parseRegexLiteral(originalTrimmed)) return false;
@@ -427,7 +420,9 @@ export function classifyExplorerPathInput(
   if (!relativePath) {
     // Bare `./` refers to the current root.
     if (candidate.text === "." || candidate.text === "./" || candidate.text === ".\\") {
-      const display = currentRoot ? pathDisplayParts(normalizePathSlashes(currentRoot)) : { displayFolder: "", displayName: "" };
+      const display = currentRoot
+        ? pathDisplayParts(normalizePathSlashes(currentRoot))
+        : { displayFolder: "", displayName: "" };
       return {
         kind: "in-root",
         rawPath: "",
@@ -712,10 +707,7 @@ export function filterPathsByFileQuery(
  * it, so the one search surface that scans the most strings was the one left
  * unguarded.
  */
-function compileRegex(
-  body: string,
-  flags: string,
-): { regex: RegExp | null; error: string | null } {
+function compileRegex(body: string, flags: string): { regex: RegExp | null; error: string | null } {
   if (!body) return { regex: null, error: "Empty regular expression" };
   if (hasUnboundedNesting(body)) {
     return {

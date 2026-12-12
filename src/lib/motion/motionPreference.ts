@@ -25,8 +25,7 @@ export interface MotionTarget {
 
 export function applyReduceMotion(reduce: boolean, target?: MotionTarget | null): void {
   setReduceMotionOverride(reduce);
-  const root =
-    target ?? (typeof document !== "undefined" ? document.documentElement : null);
+  const root = target ?? (typeof document !== "undefined" ? document.documentElement : null);
   if (!root) return;
   if (reduce) root.setAttribute(MOTION_ATTRIBUTE, REDUCED);
   else root.removeAttribute(MOTION_ATTRIBUTE);

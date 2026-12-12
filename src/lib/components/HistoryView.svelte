@@ -79,7 +79,11 @@
       setQuery: (next) => filterStore.setSearch(next),
       chip: () =>
         $filterStore.selectedBranch
-          ? { label: $filterStore.selectedBranch, title: "Clear branch filter", clear: () => filterStore.selectBranch(null) }
+          ? {
+              label: $filterStore.selectedBranch,
+              title: "Clear branch filter",
+              clear: () => filterStore.selectBranch(null),
+            }
           : null,
     });
   });
@@ -93,7 +97,11 @@
       const { searchQuery, selectedBranch } = $filterStore;
       if (!searchQuery && !selectedBranch) return null;
       const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
-      return { label: `Commits: ${parts}`, title: "The commit filter applied in Graph. Clear it", clear: () => filterStore.clear() };
+      return {
+        label: `Commits: ${parts}`,
+        title: "The commit filter applied in Graph. Clear it",
+        clear: () => filterStore.clear(),
+      };
     }),
   );
 </script>

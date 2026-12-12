@@ -10,7 +10,15 @@
   import PageSearch from "../src/lib/components/PageSearch.svelte";
   import { providePageSearchScope, type PageScope } from "../src/lib/search/pageSearch.svelte";
 
-  let { scope, viewer, viewerProps = {} }: { scope: PageScope; viewer: Component<Record<string, unknown>>; viewerProps?: Record<string, unknown> } = $props();
+  let {
+    scope,
+    viewer,
+    viewerProps = {},
+  }: {
+    scope: PageScope;
+    viewer: Component<Record<string, unknown>>;
+    viewerProps?: Record<string, unknown>;
+  } = $props();
 
   // A page provides its place once, when it mounts, as History and Code do.
   // svelte-ignore state_referenced_locally

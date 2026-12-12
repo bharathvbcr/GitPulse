@@ -30,8 +30,22 @@ describe("interfaceStore preferredEditor", () => {
   });
 
   it("reads invalid values as auto while persisting all 11 presets and custom command templates", async () => {
-    for (const bad of ["code", "vim", "/usr/bin/vim", "", 1, null, true, ["zed"], "VSCODE", { custom: "" }, { custom: "  " }]) {
-      expect(get((await load({ preferredEditor: bad })).interfaceStore).preferredEditor).toBe("auto");
+    for (const bad of [
+      "code",
+      "vim",
+      "/usr/bin/vim",
+      "",
+      1,
+      null,
+      true,
+      ["zed"],
+      "VSCODE",
+      { custom: "" },
+      { custom: "  " },
+    ]) {
+      expect(get((await load({ preferredEditor: bad })).interfaceStore).preferredEditor).toBe(
+        "auto",
+      );
     }
     for (const good of [
       "auto",
@@ -46,10 +60,13 @@ describe("interfaceStore preferredEditor", () => {
       "sublime",
       "windsurf",
     ]) {
-      expect(get((await load({ preferredEditor: good })).interfaceStore).preferredEditor).toBe(good);
+      expect(get((await load({ preferredEditor: good })).interfaceStore).preferredEditor).toBe(
+        good,
+      );
     }
     expect(
-      get((await load({ preferredEditor: { custom: "  nvim +{line} {file}  " } })).interfaceStore).preferredEditor,
+      get((await load({ preferredEditor: { custom: "  nvim +{line} {file}  " } })).interfaceStore)
+        .preferredEditor,
     ).toEqual({ custom: "nvim +{line} {file}" });
   });
 
@@ -60,7 +77,9 @@ describe("interfaceStore preferredEditor", () => {
     interfaceStore.setPreferredEditor({ custom: "nvim +{line} {file}" });
     expect(get(interfaceStore).preferredEditor).toEqual({ custom: "nvim +{line} {file}" });
     interfaceStore.flush();
-    expect(JSON.parse(storage.getItem(KEY) ?? "{}").preferredEditor).toEqual({ custom: "nvim +{line} {file}" });
+    expect(JSON.parse(storage.getItem(KEY) ?? "{}").preferredEditor).toEqual({
+      custom: "nvim +{line} {file}",
+    });
     interfaceStore.reset();
     expect(get(interfaceStore).preferredEditor).toBe("auto");
   });

@@ -47,7 +47,10 @@ export function fontStack(family: string, fallback: string): string {
  * generic baselines; an installed font differs from at least one of them in
  * width, while a missing family renders as the baseline it fell back to.
  */
-export function isFamilyInstalled(family: string, canvas?: CanvasRenderingContext2D | null): boolean | null {
+export function isFamilyInstalled(
+  family: string,
+  canvas?: CanvasRenderingContext2D | null,
+): boolean | null {
   const normalized = normalizeFamily(family);
   if (normalized === null || normalized === "") return null;
   let context = canvas ?? null;

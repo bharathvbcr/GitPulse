@@ -71,10 +71,12 @@ const UNKNOWN: AppleIntelligenceStatus = {
 export function isAppleStatus(value: unknown): value is AppleIntelligenceStatus {
   if (!value || typeof value !== "object") return false;
   const raw = value as Partial<AppleIntelligenceStatus>;
-  return typeof raw.compiled === "boolean"
-    && (raw.state === "available" || raw.state === "unavailable" || raw.state === "unsupported_os")
-    && (raw.reason === null || typeof raw.reason === "string")
-    && typeof raw.detail === "string";
+  return (
+    typeof raw.compiled === "boolean" &&
+    (raw.state === "available" || raw.state === "unavailable" || raw.state === "unsupported_os") &&
+    (raw.reason === null || typeof raw.reason === "string") &&
+    typeof raw.detail === "string"
+  );
 }
 
 export function appleReady(status: AppleIntelligenceStatus | null): boolean {
@@ -154,10 +156,15 @@ export function appleGate(
   if (!status) return { ok: false, reason: "Checking Apple Intelligence…" };
   if (status.state !== "available") return { ok: false, reason: status.detail };
   if (!request.fields.length) return { ok: false, reason: "Choose a field to write." };
-  const size = [request.notes, request.title, request.description, request.context]
-    .reduce((total, text) => total + [...text].length, 0);
+  const size = [request.notes, request.title, request.description, request.context].reduce(
+    (total, text) => total + [...text].length,
+    0,
+  );
   if (size > MAX_APPLE_INPUT_CHARS) {
-    return { ok: false, reason: `Keep the task below ${MAX_APPLE_INPUT_CHARS.toLocaleString()} characters for the on-device model.` };
+    return {
+      ok: false,
+      reason: `Keep the task below ${MAX_APPLE_INPUT_CHARS.toLocaleString()} characters for the on-device model.`,
+    };
   }
   if (!request.notes.trim() && !request.title.trim() && !request.description.trim()) {
     return { ok: false, reason: "Write some notes first." };
@@ -192,6 +199,8 @@ export async function appleIntelligenceStatus(): Promise<AppleIntelligenceStatus
   }
 }
 
-export async function draftWithApple(request: AppleIntelligenceRequest): Promise<AppleIntelligenceDraft> {
+export async function draftWithApple(
+  request: AppleIntelligenceRequest,
+): Promise<AppleIntelligenceDraft> {
   return await invoke<AppleIntelligenceDraft>("cmd_apple_intelligence_draft", { request });
 }

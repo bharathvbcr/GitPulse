@@ -171,7 +171,10 @@ export function segmentRanges(
 /** Merges overlapping/adjacent ranges so boundary collection stays linear. */
 export function normalizeRanges(ranges: readonly Range[]): Range[] {
   const usable = ranges
-    .filter((range) => Number.isFinite(range.start) && Number.isFinite(range.end) && range.end > range.start)
+    .filter(
+      (range) =>
+        Number.isFinite(range.start) && Number.isFinite(range.end) && range.end > range.start,
+    )
     .map((range) => ({ start: Math.max(0, range.start), end: Math.max(0, range.end) }))
     .sort((a, b) => a.start - b.start || a.end - b.end);
   const merged: Range[] = [];
@@ -227,7 +230,10 @@ export function tokensFromSpans(code: string, spans: readonly TreeSitterSpan[]):
  * Line breaks are `\n` only (matching `String.split("\n")` in the viewers).
  * Spans that cross a newline are split so each line's tokens stay local.
  */
-export function lineTokensFromSpans(code: string, spans: readonly TreeSitterSpan[]): SyntaxToken[][] {
+export function lineTokensFromSpans(
+  code: string,
+  spans: readonly TreeSitterSpan[],
+): SyntaxToken[][] {
   const lines = code.split("\n");
   if (lines.length === 0) return [];
 
@@ -362,7 +368,12 @@ export function composeSpans(
       match: coveredBy(matchRanges, start, matchCursor),
     };
     const last = spans[spans.length - 1];
-    if (last && last.token === span.token && last.changed === span.changed && last.match === span.match) {
+    if (
+      last &&
+      last.token === span.token &&
+      last.changed === span.changed &&
+      last.match === span.match
+    ) {
       last.text += span.text;
     } else {
       spans.push(span);

@@ -15,13 +15,26 @@ import {
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require("@xterm/xterm") as {
-  Terminal: new (options: { cols: number; rows: number; scrollback: number; allowProposedApi: boolean }) => {
+  Terminal: new (options: {
+    cols: number;
+    rows: number;
+    scrollback: number;
+    allowProposedApi: boolean;
+  }) => {
     options: { scrollback?: number };
     rows: number;
     write(data: string, callback: () => void): void;
     resize(cols: number, rows: number): void;
     dispose(): void;
-    _core: { _bufferService: { buffer: { ydisp: number; ybase: number; lines: { length: number; get(i: number): { _data: { byteLength: number } } | undefined } } } };
+    _core: {
+      _bufferService: {
+        buffer: {
+          ydisp: number;
+          ybase: number;
+          lines: { length: number; get(i: number): { _data: { byteLength: number } } | undefined };
+        };
+      };
+    };
   };
 };
 
@@ -94,7 +107,13 @@ describe("ended terminal scrollback", () => {
       await new Promise<void>((resolve) => term.write(line.repeat(3), () => resolve()));
       releaseEndedScrollback(term, 1000);
       const buffer = () => term._core._bufferService.buffer;
-      for (const [cols, rows] of [[13, 5], [180, 7], [190, 7], [11, 5], [178, 7]]) {
+      for (const [cols, rows] of [
+        [13, 5],
+        [180, 7],
+        [190, 7],
+        [11, 5],
+        [178, 7],
+      ]) {
         term.resize(cols, rows);
         // `lines.get` wraps around instead of failing, so the bounds are
         // asserted on the indices, not on what `get` returns. 13x5 at 0 was

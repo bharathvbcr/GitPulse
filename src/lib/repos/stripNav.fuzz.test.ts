@@ -7,7 +7,12 @@
  * against the layout's own bookkeeping.
  */
 import { describe, expect, it } from "vitest";
-import { computeTabLayout, type GroupingOptions, type StackingOptions, type TabLayoutResult } from "./tabGroups";
+import {
+  computeTabLayout,
+  type GroupingOptions,
+  type StackingOptions,
+  type TabLayoutResult,
+} from "./tabGroups";
 import {
   activationStops,
   canMoveUnit,
@@ -28,7 +33,7 @@ const GROUPS = [null, null, "core", "agents"];
 
 function randomWorkspace(seed: number) {
   const next = rng(seed);
-  const pick = <T,>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
+  const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
   const count = 1 + Math.floor(next() * 14);
   const tabs: OpenRepoTab[] = [];
   for (let i = 0; i < count; i += 1) {
@@ -74,11 +79,26 @@ interface Collapse {
   terminals: Map<string, number>;
 }
 
-function draw(tabs: OpenRepoTab[], stacking: StackingOptions, collapsed: Collapse): TabLayoutResult {
-  return computeTabLayout(tabs, collapsed.groups, collapsed.terminals, [], stacking, collapsed.grouping);
+function draw(
+  tabs: OpenRepoTab[],
+  stacking: StackingOptions,
+  collapsed: Collapse,
+): TabLayoutResult {
+  return computeTabLayout(
+    tabs,
+    collapsed.groups,
+    collapsed.terminals,
+    [],
+    stacking,
+    collapsed.grouping,
+  );
 }
 
-function apply(tabs: OpenRepoTab[], order: string[], regroup?: { ids: string[]; group: string | null }) {
+function apply(
+  tabs: OpenRepoTab[],
+  order: string[],
+  regroup?: { ids: string[]; group: string | null },
+) {
   const byId = new Map(tabs.map((tab) => [tab.id, tab]));
   const moved = new Set(regroup?.ids ?? []);
   return order.map((id) => {
@@ -87,7 +107,12 @@ function apply(tabs: OpenRepoTab[], order: string[], regroup?: { ids: string[]; 
   });
 }
 
-function checkInvariants(seed: number, tabs: OpenRepoTab[], stacking: StackingOptions, collapsed: Collapse) {
+function checkInvariants(
+  seed: number,
+  tabs: OpenRepoTab[],
+  stacking: StackingOptions,
+  collapsed: Collapse,
+) {
   const where = `seed ${seed}`;
   const layout = draw(tabs, stacking, collapsed);
   const ids = tabs.map((t) => t.id);
@@ -146,7 +171,9 @@ function checkInvariants(seed: number, tabs: OpenRepoTab[], stacking: StackingOp
       if (item.kind !== "group-header" || !item.hasActiveTab) continue;
       const shown =
         layout.visibleTabs.some((t) => t.id === active.id) ||
-        layout.visibleItems.some((other) => other.kind === "stack-header" && other.current.id === active.id);
+        layout.visibleItems.some(
+          (other) => other.kind === "stack-header" && other.current.id === active.id,
+        );
       expect(item.hidesActiveTab, `${where}: hidesActiveTab`).toBe(!shown);
     }
   }
@@ -221,16 +248,23 @@ describe("strip navigation fuzz", () => {
           if (!plan) continue;
           const carried = unitIds(layout, unit);
           const groupsBefore = new Map(tabs.map((t) => [t.id, t.group ?? null]));
-          tabs = apply(tabs, plan.order, plan.group !== undefined ? { ids: carried, group: plan.group } : undefined);
+          tabs = apply(
+            tabs,
+            plan.order,
+            plan.group !== undefined ? { ids: carried, group: plan.group } : undefined,
+          );
           layout = checkInvariants(seed, tabs, stacking, collapsed);
           // Only the dragged unit may change group, and only to the plan's group.
           for (const tab of tabs) {
             const was = groupsBefore.get(tab.id);
-            if (carried.includes(tab.id) && plan.group !== undefined) expect(tab.group ?? null, `seed ${seed}`).toBe(plan.group);
+            if (carried.includes(tab.id) && plan.group !== undefined)
+              expect(tab.group ?? null, `seed ${seed}`).toBe(plan.group);
             else expect(tab.group ?? null, `seed ${seed}`).toBe(was);
           }
           if (plan.group === undefined) {
-            expect(layout.order, `seed ${seed}: same-container drop not a fixed point`).toEqual(plan.order);
+            expect(layout.order, `seed ${seed}: same-container drop not a fixed point`).toEqual(
+              plan.order,
+            );
           }
         }
       }
@@ -250,7 +284,10 @@ describe("strip navigation fuzz", () => {
           const source = unitForTab(layout, id)!;
           for (const member of stack.tabIds) {
             for (const before of [true, false]) {
-              expect(planDrop(layout, source, { kind: "tab", id: member }, before), `seed ${seed}`).toBeNull();
+              expect(
+                planDrop(layout, source, { kind: "tab", id: member }, before),
+                `seed ${seed}`,
+              ).toBeNull();
             }
           }
         }

@@ -50,7 +50,7 @@ describe("shortRefLabel", () => {
       for (const max of [4, 8, 16, REF_LABEL_MAX, 64]) {
         const short = shortRefLabel(name, max);
         expect(short.length, `${JSON.stringify(name)} @ ${max} -> ${short}`).toBeLessThanOrEqual(
-          Math.max(4, max)
+          Math.max(4, max),
         );
       }
     }

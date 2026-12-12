@@ -45,7 +45,11 @@ export function requestPin(repo: string, path: string, now: number = Date.now())
  * expired. An expired request is dropped as well, so it can never pin the
  * file when it is next opened for an unrelated reason.
  */
-export function consumePin(repo: string, path: string, now: number = Date.now()): PinRequest | null {
+export function consumePin(
+  repo: string,
+  path: string,
+  now: number = Date.now(),
+): PinRequest | null {
   const current = get(pending);
   if (!current) return null;
   if (now - current.at > PIN_TTL_MS) {

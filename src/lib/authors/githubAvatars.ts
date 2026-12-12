@@ -31,12 +31,16 @@ import { interfaceStore } from "../stores/interfaceStore";
 export const GITHUB_AUTHOR_AVATARS_COMMAND = "cmd_github_author_avatars";
 const LIST_REMOTES_COMMAND = "cmd_list_remotes";
 
-export interface AuthorAvatar { email: string; login: string; avatar_url: string }
+export interface AuthorAvatar {
+  email: string;
+  login: string;
+  avatar_url: string;
+}
 export interface AuthorAvatarReport {
-  available: boolean;        // false: no GitHub remote, gh missing/unauthenticated, request failed
+  available: boolean; // false: no GitHub remote, gh missing/unauthenticated, request failed
   avatars: AuthorAvatar[];
-  no_account: string[];      // emails with no linked GitHub account
-  unresolved: string[];      // not looked up / commits unknown to GitHub (unpushed) / past caps
+  no_account: string[]; // emails with no linked GitHub account
+  unresolved: string[]; // not looked up / commits unknown to GitHub (unpushed) / past caps
   truncated: boolean;
   error: string | null;
 }
@@ -86,7 +90,11 @@ export function parseAuthorAvatarReport(value: unknown): AuthorAvatarReport {
   for (const item of rec.avatars) {
     if (item === null || typeof item !== "object") return FAILED_REPORT;
     const a = item as Record<string, unknown>;
-    if (typeof a.email !== "string" || typeof a.login !== "string" || typeof a.avatar_url !== "string") {
+    if (
+      typeof a.email !== "string" ||
+      typeof a.login !== "string" ||
+      typeof a.avatar_url !== "string"
+    ) {
       return FAILED_REPORT;
     }
     avatars.push({ email: a.email, login: a.login, avatar_url: a.avatar_url });
@@ -101,7 +109,8 @@ export function parseAuthorAvatarReport(value: unknown): AuthorAvatarReport {
   };
 }
 
-const NOREPLY = /^(?:(\d{1,20})\+)?([a-z0-9](?:[a-z0-9-]{0,38}))(\[bot\])?@users\.noreply\.github\.com$/i;
+const NOREPLY =
+  /^(?:(\d{1,20})\+)?([a-z0-9](?:[a-z0-9-]{0,38}))(\[bot\])?@users\.noreply\.github\.com$/i;
 
 /**
  * The avatar URL a GitHub noreply address names, or null. Pure; no network.
@@ -268,7 +277,10 @@ async function hasGithubRemote(repoPath: string): Promise<boolean> {
   return probe;
 }
 
-async function runBatch(repoPath: string, candidates: Map<string, string[]>): Promise<Map<string, string[]>> {
+async function runBatch(
+  repoPath: string,
+  candidates: Map<string, string[]>,
+): Promise<Map<string, string[]>> {
   const asked = askedByRepo.get(repoPath) ?? new Set<string>();
   askedByRepo.set(repoPath, asked);
   const batch: { email: string; oids: string[] }[] = [];

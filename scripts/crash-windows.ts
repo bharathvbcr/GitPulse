@@ -275,10 +275,13 @@ function factsAt(src: Source, at: number): Omit<TestFacts, "count"> {
     ...fileCfgs(src),
   ];
   return {
-    isTest: attributes.some((attribute) => attribute.name === "test" || attribute.name.endsWith("::test")),
+    isTest: attributes.some(
+      (attribute) => attribute.name === "test" || attribute.name.endsWith("::test"),
+    ),
     ignored: attributes.some(
       (attribute) =>
-        attribute.name === "ignore" || (attribute.name === "cfg_attr" && /[(,\s]ignore\b/.test(attribute.body)),
+        attribute.name === "ignore" ||
+        (attribute.name === "cfg_attr" && /[(,\s]ignore\b/.test(attribute.body)),
     ),
     cfgs: [...new Set(cfgs)].sort(),
   };
@@ -323,7 +326,13 @@ function hookExists(sources: Record<string, string>, hook: Hook): "yes" | "no" |
   const source = sources[hook.file];
   if (source === undefined) return "unloaded";
   const src = prepare(source);
-  return hook.kind === "env" ? (envLiterals(src).includes(hook.name) ? "yes" : "no") : declarations(src, hook.name).length > 0 ? "yes" : "no";
+  return hook.kind === "env"
+    ? envLiterals(src).includes(hook.name)
+      ? "yes"
+      : "no"
+    : declarations(src, hook.name).length > 0
+      ? "yes"
+      : "no";
 }
 
 const hookKey = (hook: Hook) => `${hook.kind}:${hook.file}:${hook.name}`;
@@ -334,7 +343,12 @@ function sameSet(left: string[], right: string[]): boolean {
   return a.length === b.length && a.every((entry, index) => entry === b[index]);
 }
 
-function checkTest(id: string, ref: TestRef, sources: Record<string, string>, errors: string[]): void {
+function checkTest(
+  id: string,
+  ref: TestRef,
+  sources: Record<string, string>,
+  errors: string[],
+): void {
   const source = sources[ref.file];
   if (source === undefined) {
     errors.push(`${id}: cited file ${ref.file} was not loaded`);
@@ -346,7 +360,9 @@ function checkTest(id: string, ref: TestRef, sources: Record<string, string>, er
     return;
   }
   if (facts.count > 1) {
-    errors.push(`${id}: '${ref.name}' is declared ${facts.count} times in ${ref.file}; the citation is ambiguous`);
+    errors.push(
+      `${id}: '${ref.name}' is declared ${facts.count} times in ${ref.file}; the citation is ambiguous`,
+    );
     return;
   }
   if (!facts.isTest) {
@@ -355,27 +371,39 @@ function checkTest(id: string, ref: TestRef, sources: Record<string, string>, er
   }
   const declared = ref.cfg ?? [];
   if (!sameSet(facts.cfgs, declared)) {
-    const shown = (list: string[]) => (list.length === 0 ? "none" : list.map((entry) => `cfg(${compact(entry)})`).join(", "));
+    const shown = (list: string[]) =>
+      list.length === 0 ? "none" : list.map((entry) => `cfg(${compact(entry)})`).join(", ");
     errors.push(
       `${id}: test '${ref.name}' in ${ref.file} is gated by ${shown(facts.cfgs)} but the row declares cfg ${shown(declared)}`,
     );
   }
   if (facts.ignored && ref.ignored !== true) {
-    errors.push(`${id}: test '${ref.name}' in ${ref.file} is #[ignore]d but the row does not say ignored`);
+    errors.push(
+      `${id}: test '${ref.name}' in ${ref.file} is #[ignore]d but the row does not say ignored`,
+    );
   }
   if (!facts.ignored && ref.ignored === true) {
-    errors.push(`${id}: row claims '${ref.name}' is ignored but ${ref.file} has no #[ignore] on it`);
+    errors.push(
+      `${id}: row claims '${ref.name}' is ignored but ${ref.file} has no #[ignore] on it`,
+    );
   }
 }
 
 /** Every rule the table must keep. Returns the errors and the counts; throws nothing. */
-export function checkTable(table: Table, sources: Record<string, string>, scopeFiles: string[]): Report {
+export function checkTable(
+  table: Table,
+  sources: Record<string, string>,
+  scopeFiles: string[],
+): Report {
   const errors: string[] = [];
-  const byPath: Report["byPath"] = Object.fromEntries(table.paths.map((path) => [path, { covered: 0, uncovered: 0 }]));
+  const byPath: Report["byPath"] = Object.fromEntries(
+    table.paths.map((path) => [path, { covered: 0, uncovered: 0 }]),
+  );
   const byEngine: Report["byEngine"] = {};
   let covered = 0;
   let uncovered = 0;
-  if (scopeFiles.length === 0) errors.push("the scope is empty: the guard scanned no file, so it can vouch for nothing");
+  if (scopeFiles.length === 0)
+    errors.push("the scope is empty: the guard scanned no file, so it can vouch for nothing");
 
   const ids = new Map<string, number>();
   for (const row of table.rows) ids.set(row.id, (ids.get(row.id) ?? 0) + 1);
@@ -388,7 +416,8 @@ export function checkTable(table: Table, sources: Record<string, string>, scopeF
   for (const row of table.rows) {
     const id = row.id;
     const problems = errors.length;
-    if (!/^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+$/.test(id)) errors.push(`${id}: id must be UPPER-KEBAB with a path prefix`);
+    if (!/^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+$/.test(id))
+      errors.push(`${id}: id must be UPPER-KEBAB with a path prefix`);
     if (!table.paths.includes(row.path)) errors.push(`${id}: unknown path '${row.path}'`);
     if (!STATUSES.includes(row.status)) errors.push(`${id}: unknown status '${row.status}'`);
 
@@ -396,22 +425,31 @@ export function checkTable(table: Table, sources: Record<string, string>, scopeF
     if (row.status === "covered") {
       if (tests.length === 0) errors.push(`${id}: covered row cites no test`);
       if (row.injection.kind === "none") {
-        errors.push(`${id}: covered row has injection none; a window nothing can inject at is not covered`);
+        errors.push(
+          `${id}: covered row has injection none; a window nothing can inject at is not covered`,
+        );
       }
-      if (row.reason !== undefined && row.reason.trim() !== "") errors.push(`${id}: covered row carries a reason for being uncovered`);
+      if (row.reason !== undefined && row.reason.trim() !== "")
+        errors.push(`${id}: covered row carries a reason for being uncovered`);
     } else if (row.status === "uncovered") {
-      if (row.reason === undefined || row.reason.trim() === "") errors.push(`${id}: uncovered row has no reason`);
-      if (tests.length > 0) errors.push(`${id}: uncovered row lists tests; cover it, or move them to nearestTests`);
+      if (row.reason === undefined || row.reason.trim() === "")
+        errors.push(`${id}: uncovered row has no reason`);
+      if (tests.length > 0)
+        errors.push(`${id}: uncovered row lists tests; cover it, or move them to nearestTests`);
     }
 
     const { kind, hooks } = row.injection;
-    if (kind === "hook" && hooks.length === 0) errors.push(`${id}: injection kind hook names no hook`);
-    if (kind !== "hook" && hooks.length > 0) errors.push(`${id}: injection kind ${kind} lists hooks; use kind hook`);
+    if (kind === "hook" && hooks.length === 0)
+      errors.push(`${id}: injection kind hook names no hook`);
+    if (kind !== "hook" && hooks.length > 0)
+      errors.push(`${id}: injection kind ${kind} lists hooks; use kind hook`);
     for (const hook of hooks) {
       named.add(hookKey(hook));
       const where = hookExists(sources, hook);
-      if (where === "unloaded") errors.push(`${id}: hook '${hook.name}' cites ${hook.file}, which was not loaded`);
-      else if (where === "no") errors.push(`${id}: hook '${hook.name}' (${hook.kind}) no longer exists in ${hook.file}`);
+      if (where === "unloaded")
+        errors.push(`${id}: hook '${hook.name}' cites ${hook.file}, which was not loaded`);
+      else if (where === "no")
+        errors.push(`${id}: hook '${hook.name}' (${hook.kind}) no longer exists in ${hook.file}`);
     }
 
     for (const ref of tests) checkTest(id, ref, sources, errors);
@@ -435,8 +473,10 @@ export function checkTable(table: Table, sources: Record<string, string>, scopeF
   const setAside = new Set<string>();
   for (const hook of table.ignoredHooks) {
     setAside.add(hookKey(hook));
-    if (hook.reason.trim() === "") errors.push(`${hook.file}: hook '${hook.name}' is set aside with no reason`);
-    if (hookExists(sources, hook) === "no") errors.push(`${hook.file}: set-aside hook '${hook.name}' no longer exists`);
+    if (hook.reason.trim() === "")
+      errors.push(`${hook.file}: hook '${hook.name}' is set aside with no reason`);
+    if (hookExists(sources, hook) === "no")
+      errors.push(`${hook.file}: set-aside hook '${hook.name}' no longer exists`);
   }
 
   const hooksFound: Hook[] = [];

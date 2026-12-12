@@ -91,7 +91,10 @@ export function composerKeyAction(event: ComposerKeyEvent): "send" | "leave" | n
  * is an OSC 7501 "blocked" status from agents that report that way. Waiting at
  * the ordinary prompt (`idle_prompt`) is not blocking.
  */
-export function composerHold(agentLabel: string, facts: { blocking: boolean; oscBlocked: boolean }): string | null {
+export function composerHold(
+  agentLabel: string,
+  facts: { blocking: boolean; oscBlocked: boolean },
+): string | null {
   if (!facts.blocking && !facts.oscBlocked) return null;
   return `${agentLabel} is waiting for an answer in the terminal. Answer it there first: a prompt sent now would be typed into that question.`;
 }
@@ -111,7 +114,10 @@ export type ComposerOutcome =
   /** `inserted`: the text reached the session but was not submitted. */
   | { ok: false; inserted: boolean; reason: string };
 
-export async function submitComposedPrompt(raw: string, deps: ComposerDeps): Promise<ComposerOutcome> {
+export async function submitComposedPrompt(
+  raw: string,
+  deps: ComposerDeps,
+): Promise<ComposerOutcome> {
   const problem = composerProblem(raw);
   if (problem) return { ok: false, inserted: false, reason: problem };
   const heldBefore = deps.hold();
@@ -121,11 +127,19 @@ export async function submitComposedPrompt(raw: string, deps: ComposerDeps): Pro
   await deps.wait(COMPOSER_PASTE_SETTLE_MS);
   const heldAfter = deps.hold();
   if (heldAfter !== null) {
-    return { ok: false, inserted: true, reason: `The prompt is in the session but was not submitted: ${heldAfter}` };
+    return {
+      ok: false,
+      inserted: true,
+      reason: `The prompt is in the session but was not submitted: ${heldAfter}`,
+    };
   }
   const unsent = deps.submit();
   if (unsent !== null) {
-    return { ok: false, inserted: true, reason: `The prompt is in the session but was not submitted: ${unsent}` };
+    return {
+      ok: false,
+      inserted: true,
+      reason: `The prompt is in the session but was not submitted: ${unsent}`,
+    };
   }
   return { ok: true };
 }

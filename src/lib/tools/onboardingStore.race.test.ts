@@ -37,19 +37,27 @@ describe("setup wizard ladder replies are ticketed", () => {
     expect(get(store.onboardingStore.ladder)).toBeNull();
 
     gates.get("manvi")!.resolve(ladderFor("manvi", "toolchain_remote"));
-    await vi.waitFor(() => expect(get(store.onboardingStore.ladder)?.selected).toBe("toolchain_remote"));
+    await vi.waitFor(() =>
+      expect(get(store.onboardingStore.ladder)?.selected).toBe("toolchain_remote"),
+    );
     gates.get("devmap")!.resolve(ladderFor("devmap", "local_checkout"));
     await new Promise((r) => setTimeout(r, 10));
 
     expect(get(store.onboardingStore.ladder)?.tool).toBe("manvi");
     expect(get(store.onboardingStore.ladder)?.selected).toBe("toolchain_remote");
     // The late devmap reply must not start a devmap preflight either.
-    expect(invokeMock.mock.calls.filter(([cmd, a]) => cmd === "cmd_tool_preflight" && a?.tool === "devmap")).toHaveLength(0);
+    expect(
+      invokeMock.mock.calls.filter(
+        ([cmd, a]) => cmd === "cmd_tool_preflight" && a?.tool === "devmap",
+      ),
+    ).toHaveLength(0);
   });
 
   it("clears the ladder and preflight at the moment of the switch", async () => {
     invokeMock.mockImplementation(async (cmd: string, args?: { tool?: string }) =>
-      cmd === "cmd_tool_ladder" ? ladderFor(args?.tool ?? "", "path") : { tool: args?.tool, requirements: [], estimate: "s" },
+      cmd === "cmd_tool_ladder"
+        ? ladderFor(args?.tool ?? "", "path")
+        : { tool: args?.tool, requirements: [], estimate: "s" },
     );
     const store = await freshStore();
     store.openSetupWizard("devmap");
@@ -64,7 +72,12 @@ describe("setup wizard ladder replies are ticketed", () => {
 describe("tool-install-progress listener", () => {
   it("registers exactly one listener for quick open + install", async () => {
     let release!: (fn: () => void) => void;
-    listenMock.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
+    listenMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
     invokeMock.mockResolvedValue({});
     const store = await freshStore();
     store.openSetupWizard("devmap");

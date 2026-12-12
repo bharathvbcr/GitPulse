@@ -35,7 +35,9 @@ const LEGACY_STATUSES: Readonly<Record<string, TaskStatus>> = { inbox: "backlog"
 export function asTaskStatus(value: unknown): TaskStatus | null {
   const current = STATUSES.find((status) => status === value);
   if (current) return current;
-  return typeof value === "string" && Object.hasOwn(LEGACY_STATUSES, value) ? LEGACY_STATUSES[value] : null;
+  return typeof value === "string" && Object.hasOwn(LEGACY_STATUSES, value)
+    ? LEGACY_STATUSES[value]
+    : null;
 }
 
 /** Whether `value` is a retired status name rather than a current one. */
@@ -48,7 +50,14 @@ export function isLegacyStatus(value: unknown): boolean {
  * `bypass` turns the provider's permission checks and sandbox off and is the
  * only one that needs a per-launch acknowledgement.
  */
-export const PERMISSION_MODES = ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"] as const;
+export const PERMISSION_MODES = [
+  "inspect",
+  "ask",
+  "edit",
+  "auto_review",
+  "preapproved",
+  "bypass",
+] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 /**
@@ -92,7 +101,11 @@ export const PROVIDER_LABELS: Record<AgentProvider, string> = {
  * harness, and the four are checked against each other by
  * `managed-provider-parity-contract`.
  */
-export const MANAGED_PROVIDERS = ["codex", "claude", "agy"] as const satisfies readonly AgentProvider[];
+export const MANAGED_PROVIDERS = [
+  "codex",
+  "claude",
+  "agy",
+] as const satisfies readonly AgentProvider[];
 
 /** A provider a managed run may use — the type derived from that one list. */
 export type ManagedProvider = (typeof MANAGED_PROVIDERS)[number];

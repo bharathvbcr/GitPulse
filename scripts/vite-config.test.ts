@@ -27,9 +27,7 @@ describe("gitpulseManualChunk", () => {
     expect(gitpulseManualChunk("/repo/node_modules/svelte/src/internal/client/index.js")).toBe(
       "vendor-svelte",
     );
-    expect(gitpulseManualChunk("/repo/node_modules/@tauri-apps/api/core.js")).toBe(
-      "vendor-tauri",
-    );
+    expect(gitpulseManualChunk("/repo/node_modules/@tauri-apps/api/core.js")).toBe("vendor-tauri");
   });
 
   it("is cross-platform and leaves application modules in the entry graph", () => {

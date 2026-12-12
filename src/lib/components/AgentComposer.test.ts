@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import AgentComposer from "./AgentComposer.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentComposer.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "AgentComposer.svelte"),
+  "utf8",
+);
 const submit = async () => ({ ok: true }) as const;
 
 describe("AgentComposer", () => {
@@ -32,7 +35,9 @@ describe("AgentComposer", () => {
   });
 
   it("disables the field for a session that has ended", () => {
-    const { body } = render(AgentComposer, { props: { agentLabel: "Claude", submit, disabled: true } });
+    const { body } = render(AgentComposer, {
+      props: { agentLabel: "Claude", submit, disabled: true },
+    });
     expect(body.match(/<textarea[^>]*>/)?.[0] ?? "").toMatch(/disabled/);
   });
 
@@ -47,6 +52,6 @@ describe("AgentComposer", () => {
 
   it("clears only text that reached the session, and keeps an edit made while sending", () => {
     expect(source).toContain("if (outcome.ok || outcome.inserted)");
-    expect(source).toContain("if (text === sent) text = \"\";");
+    expect(source).toContain('if (text === sent) text = "";');
   });
 });

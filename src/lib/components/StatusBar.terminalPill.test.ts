@@ -91,7 +91,9 @@ describe("terminal pill", () => {
   it("is a pill, not the old 10px muted text button", () => {
     // The previous control was a borderless `text-[10px]` label. That class
     // string is the regression this test exists to fail on.
-    expect(source).not.toContain('class="inline-flex items-center gap-1 transition-colors text-[10px]');
+    expect(source).not.toContain(
+      'class="inline-flex items-center gap-1 transition-colors text-[10px]',
+    );
     const body = bar();
     const tag = pillTag(body);
     expect(tag).toContain("rounded-full");
@@ -226,8 +228,14 @@ describe("terminal pill", () => {
   });
 
   it("compiles both pill and hover menu with no Svelte accessibility warnings", () => {
-    const pillWarnings = compile(source, { generate: "client", filename: "TerminalPill.svelte" }).warnings;
-    const menuWarnings = compile(menuSource, { generate: "client", filename: "TerminalPillMenu.svelte" }).warnings;
+    const pillWarnings = compile(source, {
+      generate: "client",
+      filename: "TerminalPill.svelte",
+    }).warnings;
+    const menuWarnings = compile(menuSource, {
+      generate: "client",
+      filename: "TerminalPillMenu.svelte",
+    }).warnings;
     expect(pillWarnings.filter(({ code }) => code.startsWith("a11y_"))).toEqual([]);
     expect(menuWarnings.filter(({ code }) => code.startsWith("a11y_"))).toEqual([]);
   });

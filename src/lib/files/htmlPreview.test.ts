@@ -77,7 +77,14 @@ describe("htmlViewModeRequest one-shot store", () => {
 
   it("expires stale requests past TTL", () => {
     requestHtmlViewMode("/repo", "index.html", "preview", 1000);
-    expect(matchHtmlViewMode(get(htmlViewModeRequest), "/repo", "index.html", 1000 + HTML_MODE_TTL_MS + 1)).toBeNull();
+    expect(
+      matchHtmlViewMode(
+        get(htmlViewModeRequest),
+        "/repo",
+        "index.html",
+        1000 + HTML_MODE_TTL_MS + 1,
+      ),
+    ).toBeNull();
     clearHtmlViewModeIfMatches("/repo", "index.html", 1000 + HTML_MODE_TTL_MS + 1);
     expect(get(htmlViewModeRequest)).toBeNull();
   });
@@ -103,7 +110,12 @@ describe("htmlViewModeRequest one-shot store", () => {
     expect(requestHtmlViewMode("/repo", "docs/index.html", "split", 1000)).toBe(true);
     const req = get(htmlViewModeRequest);
     const firstHost = matchHtmlViewMode(req, "/repo", "docs/index.html", 1010);
-    const secondHost = matchHtmlViewMode(get(htmlViewModeRequest), "/repo", "docs/index.html", 1020);
+    const secondHost = matchHtmlViewMode(
+      get(htmlViewModeRequest),
+      "/repo",
+      "docs/index.html",
+      1020,
+    );
     expect(firstHost).not.toBeNull();
     expect(secondHost).toEqual(firstHost);
 
@@ -404,7 +416,9 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     expect(prepared.stats.localStylesheetRefs).toEqual([]);
     expect(prepared.srcdoc).toContain("<title>Guide to <script> tags</title>");
     expect(prepared.srcdoc).toContain("<script>console.log(1)</script>");
-    expect(prepared.srcdoc).toContain('style="background: url(&quot;data:image/png;base64,PAPER&quot;)"');
+    expect(prepared.srcdoc).toContain(
+      'style="background: url(&quot;data:image/png;base64,PAPER&quot;)"',
+    );
     expect(prepared.srcdoc).toContain("<h1>Body Survived</h1>");
     expect(prepared.srcdoc).not.toContain("alert(1)");
   });
@@ -485,7 +499,10 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     });
     expect(assets.images["./img/banner.svg"]?.startsWith("data:image/svg+xml;base64,")).toBe(true);
     const decodedBanner = new TextDecoder("utf-8").decode(
-      Uint8Array.from(atob(assets.images["./img/banner.svg"]!.slice("data:image/svg+xml;base64,".length)), (c) => c.charCodeAt(0)),
+      Uint8Array.from(
+        atob(assets.images["./img/banner.svg"]!.slice("data:image/svg+xml;base64,".length)),
+        (c) => c.charCodeAt(0),
+      ),
     );
     expect(decodedBanner).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(decodedBanner).toContain('viewBox="0 0 300 150"');
@@ -516,9 +533,23 @@ describe("inlineLocalHtmlAssets", () => {
       <img src="../../outside.png">
     `;
     const blobs: Record<string, FileBlob> = {
-      "docs/a.css": makeBlob({ path: "docs/a.css", mime: "text/css", text: "h1 { color: green; }" }),
-      "docs/huge.css": makeBlob({ path: "docs/huge.css", mime: "text/css", text: "x".repeat(MAX_INLINED_CSS_BYTES + 10) }),
-      "docs/logo.png": makeBlob({ path: "docs/logo.png", is_binary: true, is_image: true, mime: "image/png", base64: "iVBORw==" }),
+      "docs/a.css": makeBlob({
+        path: "docs/a.css",
+        mime: "text/css",
+        text: "h1 { color: green; }",
+      }),
+      "docs/huge.css": makeBlob({
+        path: "docs/huge.css",
+        mime: "text/css",
+        text: "x".repeat(MAX_INLINED_CSS_BYTES + 10),
+      }),
+      "docs/logo.png": makeBlob({
+        path: "docs/logo.png",
+        is_binary: true,
+        is_image: true,
+        mime: "image/png",
+        base64: "iVBORw==",
+      }),
       "docs/icon.svg": makeBlob({
         path: "docs/icon.svg",
         is_image: true,
@@ -546,7 +577,10 @@ describe("inlineLocalHtmlAssets", () => {
     expect(result.images["./logo.png"]).toBe("data:image/png;base64,iVBORw==");
     expect(result.images["./icon.svg"]?.startsWith("data:image/svg+xml;base64,")).toBe(true);
     const decodedIcon = new TextDecoder("utf-8").decode(
-      Uint8Array.from(atob(result.images["./icon.svg"]!.slice("data:image/svg+xml;base64,".length)), (c) => c.charCodeAt(0)),
+      Uint8Array.from(
+        atob(result.images["./icon.svg"]!.slice("data:image/svg+xml;base64,".length)),
+        (c) => c.charCodeAt(0),
+      ),
     );
     expect(decodedIcon).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(decodedIcon).toContain('viewBox="0 0 16 16"');
@@ -776,14 +810,20 @@ describe("isCellInTerminalRange", () => {
 
 describe("decodeBasicEntities decodes exactly once (CodeQL js/double-escaping)", () => {
   const titleOf = (title: string): string | null =>
-    analyzeHtmlDocument(`<!DOCTYPE html><html><head><title>${title}</title></head><body></body></html>`).title;
+    analyzeHtmlDocument(
+      `<!DOCTYPE html><html><head><title>${title}</title></head><body></body></html>`,
+    ).title;
 
   it("does not turn an escaped entity into markup", () => {
-    expect(titleOf("a &amp;lt;b&amp;gt; &amp;amp;quot; &amp;#39;")).toBe("a &lt;b&gt; &amp;quot; &#39;");
+    expect(titleOf("a &amp;lt;b&amp;gt; &amp;amp;quot; &amp;#39;")).toBe(
+      "a &lt;b&gt; &amp;quot; &#39;",
+    );
     expect(titleOf("&amp;amp;")).toBe("&amp;");
   });
 
   it("still decodes single-level entities case-insensitively", () => {
-    expect(titleOf("&LT;b&GT; &Quot;x&QUOT; &#39;y&apos; z&nbsp;w &AMP;")).toBe("<b> \"x\" 'y' z w &");
+    expect(titleOf("&LT;b&GT; &Quot;x&QUOT; &#39;y&apos; z&nbsp;w &AMP;")).toBe(
+      "<b> \"x\" 'y' z w &",
+    );
   });
 });

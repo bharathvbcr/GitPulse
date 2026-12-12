@@ -19,7 +19,10 @@ describe("Skeleton", () => {
     const { body } = render(Skeleton, { props: {} });
     expect(body).toContain("opacity-0");
     expect(body).toContain('data-skeleton-shown="false"');
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Skeleton.svelte"), "utf8");
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "Skeleton.svelte"),
+      "utf8",
+    );
     expect(source).toContain("startSkeletonGate(");
     expect(source).toContain("out:holdThenLeave|global");
     expect(source).toContain("gate?.holdRemainingMs()");
@@ -33,7 +36,10 @@ describe("Skeleton", () => {
     // List a caller here, with the reason, only if it swaps the skeleton into
     // the same box without taking flow space the replacement needs.
     const HOLD_KEPT: Record<string, string> = {};
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Skeleton.svelte"), "utf8");
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "Skeleton.svelte"),
+      "utf8",
+    );
     expect(source).toMatch(/hold = false,/);
     const root = join(dirname(fileURLToPath(import.meta.url)), "..");
     const offenders: string[] = [];
@@ -47,7 +53,8 @@ describe("Skeleton", () => {
           for (const tag of text.matchAll(/<Skeleton\b[^>]*?\/>/gs)) {
             seen += 1;
             const holds = /\bhold\b(?!=\{false\})/.test(tag[0]);
-            if (holds && !HOLD_KEPT[relative(root, full)]) offenders.push(`${relative(root, full)}: ${tag[0].replace(/\s+/g, " ")}`);
+            if (holds && !HOLD_KEPT[relative(root, full)])
+              offenders.push(`${relative(root, full)}: ${tag[0].replace(/\s+/g, " ")}`);
           }
         }
       }

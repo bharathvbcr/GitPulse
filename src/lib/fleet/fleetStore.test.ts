@@ -13,7 +13,13 @@ function snapshot(paths: string[]): FleetSnapshot {
       worktrees_ok: true,
       worktrees_error: "",
       worktrees: 1,
-      agents: { ok: true, sessions: 0, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+      agents: {
+        ok: true,
+        sessions: 0,
+        kinds: [],
+        truncated: false,
+        live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+      },
       last_commit_ok: true,
       last_commit_epoch: 1_757_000_000,
       commits_ok: true,
@@ -34,7 +40,7 @@ function snapshot(paths: string[]): FleetSnapshot {
 /** A fake invoke that records every call and answers per command. */
 function fakeInvoke(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
   const calls: { cmd: string; args: Record<string, unknown> }[] = [];
-  const fn = async <T,>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
+  const fn = async <T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
     calls.push({ cmd, args });
     const handler = handlers[cmd];
     if (!handler) throw new Error(`unexpected command ${cmd}`);
@@ -45,8 +51,22 @@ function fakeInvoke(handlers: Record<string, (args: Record<string, unknown>) => 
 
 const LANGUAGES = {
   stats: [
-    { language: "Rust", color_hex: "#000", category: "programming", code_lines: 900, file_count: 9, percentage: 90 },
-    { language: "TOML", color_hex: "#111", category: "data", code_lines: 100, file_count: 2, percentage: 10 },
+    {
+      language: "Rust",
+      color_hex: "#000",
+      category: "programming",
+      code_lines: 900,
+      file_count: 9,
+      percentage: 90,
+    },
+    {
+      language: "TOML",
+      color_hex: "#111",
+      category: "data",
+      code_lines: 100,
+      file_count: 2,
+      percentage: 10,
+    },
   ],
   truncated: false,
   scanned_files: 11,
@@ -189,7 +209,15 @@ describe("scanning one repository", () => {
           largest_files: [],
           worktrees: [],
           branches: {},
-          scan: { elapsed_ms: 1, files_visited: 1, permission_denied: 0, unreadable: 0, non_utf8: 0, unaudited: 0, truncated: false },
+          scan: {
+            elapsed_ms: 1,
+            files_visited: 1,
+            permission_denied: 0,
+            unreadable: 0,
+            non_utf8: 0,
+            unaudited: 0,
+            truncated: false,
+          },
         };
       },
       cmd_fleet_record_metrics: () => undefined,
@@ -306,7 +334,15 @@ describe("sweeping a family across the workspace", () => {
           largest_files: [],
           worktrees: [],
           branches: {},
-          scan: { elapsed_ms: 1, files_visited: 1, permission_denied: 0, unreadable: 0, non_utf8: 0, unaudited: 0, truncated: false },
+          scan: {
+            elapsed_ms: 1,
+            files_visited: 1,
+            permission_denied: 0,
+            unreadable: 0,
+            non_utf8: 0,
+            unaudited: 0,
+            truncated: false,
+          },
         };
       },
       cmd_fleet_record_metrics: () => undefined,
@@ -371,7 +407,9 @@ describe("reset", () => {
 describe("the commit window", () => {
   /** A store wired to a snapshot-only fake, for the window assertions. */
   function windowHarness() {
-    const { fn, calls } = fakeInvoke({ cmd_fleet_snapshot: (args) => snapshot(args.repoPaths as string[]) });
+    const { fn, calls } = fakeInvoke({
+      cmd_fleet_snapshot: (args) => snapshot(args.repoPaths as string[]),
+    });
     return { store: createFleetStore({ invoke: fn }), calls };
   }
 

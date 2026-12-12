@@ -213,7 +213,8 @@ export function freshnessBadge(f: ProvenanceFreshness): FreshnessBadge {
   //    an inference from time is weaker than a record.
   if (f.session) {
     const inferred = f.session.attribution === "inferred";
-    const windowSeconds = f.session.window_ms === null ? null : Math.round(f.session.window_ms / 1000);
+    const windowSeconds =
+      f.session.window_ms === null ? null : Math.round(f.session.window_ms / 1000);
     return {
       kind: "agent",
       tone: "warn",

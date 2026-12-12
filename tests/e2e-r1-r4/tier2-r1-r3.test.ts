@@ -133,9 +133,7 @@ function findButtonsInsideAriaHidden(html: string): string[] {
   ]);
   const stack: { tag: string; hidden: boolean }[] = [];
   const trapped: string[] = [];
-  for (const m of html.matchAll(
-    /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g,
-  )) {
+  for (const m of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)(\/?)>/g)) {
     if (m[0].startsWith("<!--")) continue;
     const [, closing, tag, attrs, selfClose] = m;
     if (closing) {
@@ -274,12 +272,12 @@ describe("[Tier 2] [R1] F1 Boundaries — Logo Variants, IDs & Asset Integrity",
 
     const seenIds = new Set<string>();
     for (const html of instances) {
-      const ids = [
-        ...html.matchAll(/id="(gp-[a-z0-9]+-(?:stroke|badge|glow))"/g),
-      ].map((m) => m[1]!);
-      const refs = [
-        ...html.matchAll(/url\(#(gp-[a-z0-9]+-(?:stroke|badge|glow))\)/g),
-      ].map((m) => m[1]!);
+      const ids = [...html.matchAll(/id="(gp-[a-z0-9]+-(?:stroke|badge|glow))"/g)].map(
+        (m) => m[1]!,
+      );
+      const refs = [...html.matchAll(/url\(#(gp-[a-z0-9]+-(?:stroke|badge|glow))\)/g)].map(
+        (m) => m[1]!,
+      );
 
       expect(ids.length).toBeGreaterThanOrEqual(1);
       expect(refs.length).toBeGreaterThanOrEqual(1);
@@ -384,17 +382,12 @@ describe("[Tier 2] [R1] F1 Boundaries — Logo Variants, IDs & Asset Integrity",
 // F2 Boundaries — macOS Notifications & Capability Boundaries (5 tests)
 // ---------------------------------------------------------------------------
 describe("[Tier 2] [R1] F2 Boundaries — macOS Notifications & Capability Boundaries", () => {
-  it(
-    "fails closed cleanly on unbundled macOS notification calls without panicking",
-    async () => {
-      const res = await execCargoSuite(
-        ["--lib", "workbench::notifications::macos::tests"],
-        { timeoutMs: 420_000 },
-      );
-      assertCargoPassed(res, "cargo test --lib workbench::notifications::macos::tests");
-    },
-    450_000,
-  );
+  it("fails closed cleanly on unbundled macOS notification calls without panicking", async () => {
+    const res = await execCargoSuite(["--lib", "workbench::notifications::macos::tests"], {
+      timeoutMs: 420_000,
+    });
+    assertCargoPassed(res, "cargo test --lib workbench::notifications::macos::tests");
+  }, 450_000);
 
   it("preserves role=img and aria-label accessibility fallback for custom and empty Logo title props", () => {
     const custom = render(Logo, { props: { title: "Build Alert" } }).body;
@@ -428,19 +421,19 @@ describe("[Tier 2] [R1] F2 Boundaries — macOS Notifications & Capability Bound
     const pluginSrc = tauriConf.bundle?.resources?.["../plugins/gitpulse/"];
     expect(pluginSrc).toBe("plugin/");
     const resolvedPluginDir = path.resolve(tauriDir, "../plugins/gitpulse/");
-    expect(existsSync(path.join(resolvedPluginDir, ".cursor-plugin/plugin.json"))).toBe(
-      true,
-    );
+    expect(existsSync(path.join(resolvedPluginDir, ".cursor-plugin/plugin.json"))).toBe(true);
     expect(existsSync(path.join(resolvedPluginDir, "assets/logo.png"))).toBe(true);
   });
 
   it("isolates status-popover capability to 4 app commands on window status-popover and scopes default capability to main", () => {
-    const statusCap = JSON.parse(
-      readRepoFile("src-tauri/capabilities/status-popover.json"),
-    ) as { windows?: string[]; permissions?: string[] };
-    const defaultCap = JSON.parse(
-      readRepoFile("src-tauri/capabilities/default.json"),
-    ) as { windows?: string[]; permissions?: string[] };
+    const statusCap = JSON.parse(readRepoFile("src-tauri/capabilities/status-popover.json")) as {
+      windows?: string[];
+      permissions?: string[];
+    };
+    const defaultCap = JSON.parse(readRepoFile("src-tauri/capabilities/default.json")) as {
+      windows?: string[];
+      permissions?: string[];
+    };
 
     expect(statusCap.windows).toEqual(["status-popover"]);
     const appPerms = (statusCap.permissions ?? []).filter((p) => p.startsWith("allow-cmd-"));
@@ -479,10 +472,7 @@ describe("[Tier 2] [R1] F3 Boundaries — In-App Notification Edge Cases", () =>
       toastStore[kind](`Msg-${kind}`);
       const { body } = render(ToastContainer);
       expect(body, kind).toContain(CANONICAL_PATH_FRAGMENT);
-      const alertBlock = body.slice(
-        body.indexOf('role="alert"'),
-        body.indexOf('role="status"'),
-      );
+      const alertBlock = body.slice(body.indexOf('role="alert"'), body.indexOf('role="status"'));
       const statusBlock = body.slice(
         body.indexOf('role="status"'),
         body.indexOf('data-testid="toast-pile"'),
@@ -551,19 +541,15 @@ describe("[Tier 2] [R1] F3 Boundaries — In-App Notification Edge Cases", () =>
 // F4 Boundaries — Tray Glyph Pixels & StatusPopover Bounds (5 tests)
 // ---------------------------------------------------------------------------
 describe("[Tier 2] [R1] [R2] F4 Boundaries — Tray Glyph Pixels & StatusPopover Bounds", () => {
-  it(
-    "verifies tray.rs Plain vs Attention dot alpha and border bounds plus G-ring glyph implementation",
-    async () => {
-      const res = await execCargoSuite(["--lib", "desktop::tray::tests"], {
-        timeoutMs: 280_000,
-      });
-      assertCargoPassed(res, "cargo test --lib desktop::tray::tests");
+  it("verifies tray.rs Plain vs Attention dot alpha and border bounds plus G-ring glyph implementation", async () => {
+    const res = await execCargoSuite(["--lib", "desktop::tray::tests"], {
+      timeoutMs: 280_000,
+    });
+    assertCargoPassed(res, "cargo test --lib desktop::tray::tests");
 
-      const trayRs = readRepoFile("src-tauri/src/desktop/tray.rs");
-      assertTrayPulseIconUpdated(trayRs);
-    },
-    300_000,
-  );
+    const trayRs = readRepoFile("src-tauri/src/desktop/tray.rs");
+    assertTrayPulseIconUpdated(trayRs);
+  }, 300_000);
 
   it("renders StatusPopover in light theme with visible Logo in .mark and height <= 640px in Chrome", async () => {
     const verdict = await runBrowserPage({

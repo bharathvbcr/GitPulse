@@ -26,7 +26,10 @@ function branch(name: string, tip: string, over: Partial<BranchInfo> = {}): Bran
   };
 }
 
-function repo(currentPath: string | null, branches: BranchInfo[]): Pick<RepoState, "currentPath" | "branches"> {
+function repo(
+  currentPath: string | null,
+  branches: BranchInfo[],
+): Pick<RepoState, "currentPath" | "branches"> {
   return { currentPath, branches };
 }
 
@@ -53,7 +56,10 @@ describe("headTip", () => {
 
   it("notifies only when HEAD moves, not on every publish of either store", () => {
     const repoState = writable(repo("/r", [branch("main", "aaa", { is_current: true })]));
-    const graph = writable<{ visiblePath: string | null; headId: string | null }>({ visiblePath: "/r", headId: "aaa" });
+    const graph = writable<{ visiblePath: string | null; headId: string | null }>({
+      visiblePath: "/r",
+      headId: "aaa",
+    });
     const seen: string[] = [];
     const stop = createHeadTipStore(repoState, graph).subscribe((tip) => seen.push(tip));
 

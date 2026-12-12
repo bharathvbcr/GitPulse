@@ -1,14 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { isReaderInput } from "../terminal/sessionActivity";
-import { createFrameProbe, FRAME_PROBE_OSC, frameStats, handleFrameProbeCommand } from "./frameProbe";
+import {
+  createFrameProbe,
+  FRAME_PROBE_OSC,
+  frameStats,
+  handleFrameProbeCommand,
+} from "./frameProbe";
 
 /** A rAF that runs only when the test advances it, at the times it gives. */
 function frames() {
   let pending: ((time: number) => void) | null = null;
   let cancelled = 0;
   return {
-    raf: (callback: (time: number) => void) => { pending = callback; return 1; },
-    cancel: () => { pending = null; cancelled += 1; },
+    raf: (callback: (time: number) => void) => {
+      pending = callback;
+      return 1;
+    },
+    cancel: () => {
+      pending = null;
+      cancelled += 1;
+    },
     at(...times: number[]) {
       for (const time of times) {
         const run = pending;
@@ -79,7 +90,9 @@ describe("OSC 7700 frame commands", () => {
     expect(handleFrameProbeCommand(probe, "frames-start;period=16.67")).toBeNull();
     clock.at(0, 16.67, 33.34, 66.68);
     const reply = handleFrameProbeCommand(probe, "frames-stop");
-    expect(reply).toBe(`\u001b]${FRAME_PROBE_OSC};frames;n=3;dropped=1;fraction=0.3333;period=16.67;p50=16.67;p95=33.34;ms=67\u0007`);
+    expect(reply).toBe(
+      `\u001b]${FRAME_PROBE_OSC};frames;n=3;dropped=1;fraction=0.3333;period=16.67;p50=16.67;p95=33.34;ms=67\u0007`,
+    );
     // The reply is xterm speaking, not the reader: it must not clear an
     // agent's waiting banner the way a typed answer does.
     expect(isReaderInput(reply ?? "")).toBe(false);
@@ -87,7 +100,9 @@ describe("OSC 7700 frame commands", () => {
 
   it("answers a stop with no frames as n=0", () => {
     const probe = createFrameProbe(frames());
-    expect(handleFrameProbeCommand(probe, "frames-stop")).toBe(`\u001b]${FRAME_PROBE_OSC};frames;n=0\u0007`);
+    expect(handleFrameProbeCommand(probe, "frames-stop")).toBe(
+      `\u001b]${FRAME_PROBE_OSC};frames;n=0\u0007`,
+    );
   });
 
   it("ignores an unusable period and unknown commands", () => {

@@ -30,9 +30,7 @@ export function mergeIncident(
   incoming: TerminalIncident,
 ): TerminalIncident[] {
   const rest = list.filter((incident) => incident.id !== incoming.id);
-  return [incoming, ...rest]
-    .sort((a, b) => b.at_ms - a.at_ms)
-    .slice(0, MAX_INCIDENTS_SHOWN);
+  return [incoming, ...rest].sort((a, b) => b.at_ms - a.at_ms).slice(0, MAX_INCIDENTS_SHOWN);
 }
 
 /** "pkill[89829]", or the stated reason there is no sender. */

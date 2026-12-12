@@ -8,7 +8,9 @@ describe("validateWorkResponse", () => {
   });
 
   it("accepts a valid cmd_task_scopes payload", () => {
-    expect(() => validateWorkResponse("cmd_task_scopes", [{ id: "T1", title: "Task name" }])).not.toThrow();
+    expect(() =>
+      validateWorkResponse("cmd_task_scopes", [{ id: "T1", title: "Task name" }]),
+    ).not.toThrow();
   });
 
   it("accepts an empty task scopes list when the store holds none of the tasks", () => {
@@ -53,13 +55,34 @@ describe("validateWorkResponse", () => {
   });
 
   const sharedRisk = () => ({
-    ok: true, truncated: false, error: "", overlapping_files: 0, worktrees_involved: 0,
-    scanned_worktrees: 1, unscanned_worktrees: 0, failed_worktrees: 0, items: [],
-    shared_worktree_files: 1, sessions_ok: false, sessions_error: "codex: not observable",
-    shared_worktrees: [{
-      path: "/repo", branch: "main", scanned: true, truncated: false, files: ["a.ts"],
-      sessions: [11, 12].map((pid) => ({ kind: "claude", pid, entrypoint: "cli", status: "busy", cwd: "/repo" })),
-    }],
+    ok: true,
+    truncated: false,
+    error: "",
+    overlapping_files: 0,
+    worktrees_involved: 0,
+    scanned_worktrees: 1,
+    unscanned_worktrees: 0,
+    failed_worktrees: 0,
+    items: [],
+    shared_worktree_files: 1,
+    sessions_ok: false,
+    sessions_error: "codex: not observable",
+    shared_worktrees: [
+      {
+        path: "/repo",
+        branch: "main",
+        scanned: true,
+        truncated: false,
+        files: ["a.ts"],
+        sessions: [11, 12].map((pid) => ({
+          kind: "claude",
+          pid,
+          entrypoint: "cli",
+          status: "busy",
+          cwd: "/repo",
+        })),
+      },
+    ],
   });
 
   it("accepts cmd_collision_risk payloads naming a worktree two live sessions share", () => {
@@ -70,7 +93,9 @@ describe("validateWorkResponse", () => {
     for (const drop of ["shared_worktree_files", "shared_worktrees", "sessions_ok"] as const) {
       const risk: Record<string, unknown> = sharedRisk();
       delete risk[drop];
-      expect(() => validateWorkResponse("cmd_collision_risk", risk), drop).toThrow(/invalid response/);
+      expect(() => validateWorkResponse("cmd_collision_risk", risk), drop).toThrow(
+        /invalid response/,
+      );
     }
     const unscanned = sharedRisk();
     (unscanned.shared_worktrees[0] as Record<string, unknown>).scanned = undefined;
@@ -113,17 +138,34 @@ describe("validateWorkResponse", () => {
 
   it("accepts a contended_line entity verdict carrying its contended_lines", () => {
     const risk = {
-      ok: true, truncated: false, error: "", overlapping_files: 1, worktrees_involved: 2,
-      scanned_worktrees: 2, unscanned_worktrees: 0, failed_worktrees: 0, shared_worktree_files: 0,
-      shared_worktrees: [], sessions_ok: true, sessions_error: "",
-      items: [{
-        path: "src/lib.rs",
-        worktrees: [{ path: "/a", agent_kind: "claude", branch: "main" }, { path: "/b", agent_kind: "", branch: "feat" }],
-        entity: {
-          path: "src/lib.rs", kind: "contended_line", reason: "edits touch at line 4",
-          shared_symbols: [], contended_lines: [[4, 6]],
+      ok: true,
+      truncated: false,
+      error: "",
+      overlapping_files: 1,
+      worktrees_involved: 2,
+      scanned_worktrees: 2,
+      unscanned_worktrees: 0,
+      failed_worktrees: 0,
+      shared_worktree_files: 0,
+      shared_worktrees: [],
+      sessions_ok: true,
+      sessions_error: "",
+      items: [
+        {
+          path: "src/lib.rs",
+          worktrees: [
+            { path: "/a", agent_kind: "claude", branch: "main" },
+            { path: "/b", agent_kind: "", branch: "feat" },
+          ],
+          entity: {
+            path: "src/lib.rs",
+            kind: "contended_line",
+            reason: "edits touch at line 4",
+            shared_symbols: [],
+            contended_lines: [[4, 6]],
+          },
         },
-      }],
+      ],
     };
     expect(() => validateWorkResponse("cmd_collision_risk", risk)).not.toThrow();
     const bad = structuredClone(risk);
@@ -133,19 +175,41 @@ describe("validateWorkResponse", () => {
 
   it("accepts file claims on a collision payload and rejects a claim that names no path", () => {
     const risk = {
-      ok: true, truncated: false, error: "", overlapping_files: 0, worktrees_involved: 0,
-      scanned_worktrees: 1, unscanned_worktrees: 0, failed_worktrees: 0, shared_worktree_files: 0,
-      shared_worktrees: [], sessions_ok: true, sessions_error: "", items: [],
+      ok: true,
+      truncated: false,
+      error: "",
+      overlapping_files: 0,
+      worktrees_involved: 0,
+      scanned_worktrees: 1,
+      unscanned_worktrees: 0,
+      failed_worktrees: 0,
+      shared_worktree_files: 0,
+      shared_worktrees: [],
+      sessions_ok: true,
+      sessions_error: "",
+      items: [],
       claims_error: "",
-      file_claims: [{ source: "declared", run_id: "run-x", path: "a.rs", worktree: "/other", ts_ms: 1 }],
+      file_claims: [
+        { source: "declared", run_id: "run-x", path: "a.rs", worktree: "/other", ts_ms: 1 },
+      ],
     };
     expect(() => validateWorkResponse("cmd_collision_risk", risk)).not.toThrow();
     const bad = structuredClone(risk);
     delete (bad.file_claims[0] as { path?: string }).path;
     expect(() => validateWorkResponse("cmd_collision_risk", bad)).toThrow(/invalid response/);
-    expect(() => validateWorkResponse("cmd_collision_risk", { ...risk, claims_total: 900, claims_truncated: true })).not.toThrow();
-    expect(() => validateWorkResponse("cmd_collision_risk", { ...risk, claims_total: "many" })).toThrow(/invalid response/);
-    expect(() => validateWorkResponse("cmd_collision_risk", { ...risk, claims_truncated: "yes" })).toThrow(/invalid response/);
+    expect(() =>
+      validateWorkResponse("cmd_collision_risk", {
+        ...risk,
+        claims_total: 900,
+        claims_truncated: true,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateWorkResponse("cmd_collision_risk", { ...risk, claims_total: "many" }),
+    ).toThrow(/invalid response/);
+    expect(() =>
+      validateWorkResponse("cmd_collision_risk", { ...risk, claims_truncated: "yes" }),
+    ).toThrow(/invalid response/);
   });
 
   it("rejects malformed non-object payloads with command-scoped error", () => {
@@ -175,7 +239,17 @@ describe("validateWorkResponse", () => {
     expect(() =>
       validateWorkResponse("cmd_github_context", {
         available: true,
-        pull_requests: [{ title: "x", head_ref: 1, url: "x", ci_status: "queued", review_decision: "approve", number: 1, is_draft: false }],
+        pull_requests: [
+          {
+            title: "x",
+            head_ref: 1,
+            url: "x",
+            ci_status: "queued",
+            review_decision: "approve",
+            number: 1,
+            is_draft: false,
+          },
+        ],
       }),
     ).toThrow("cmd_github_context: invalid response");
   });

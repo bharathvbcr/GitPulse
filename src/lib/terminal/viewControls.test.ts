@@ -16,11 +16,27 @@ import {
 } from "./viewControls";
 import { initialState, openTab, terminalTabDestination } from "./tabs";
 
-const key = (key: string, mods = {}) => ({ key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods });
+const key = (key: string, mods = {}) => ({
+  key,
+  metaKey: false,
+  ctrlKey: false,
+  altKey: false,
+  shiftKey: false,
+  ...mods,
+});
 
 describe("terminal view controls", () => {
   it("keeps shell editing, IME and application chords intact", () => {
-    for (const event of [key("f", { ctrlKey: true }), key("k", { metaKey: true }), key("c", { ctrlKey: true }), key("f", { metaKey: true, altKey: true }), key("f", { metaKey: true, isComposing: true }), key("f", { metaKey: true, keyCode: 229 }), key("f", { metaKey: true, ctrlKey: true }), key("f")]) {
+    for (const event of [
+      key("f", { ctrlKey: true }),
+      key("k", { metaKey: true }),
+      key("c", { ctrlKey: true }),
+      key("f", { metaKey: true, altKey: true }),
+      key("f", { metaKey: true, isComposing: true }),
+      key("f", { metaKey: true, keyCode: 229 }),
+      key("f", { metaKey: true, ctrlKey: true }),
+      key("f"),
+    ]) {
       expect(terminalViewChord(event)).toBeNull();
     }
   });
@@ -62,7 +78,12 @@ describe("terminal view controls", () => {
     expect(macLineEditing(left, "macos", true)).toBeNull();
     expect(macLineEditing({ ...left, isComposing: true }, "macos", false)).toBeNull();
     expect(macLineEditing({ ...left, keyCode: 229 }, "macos", false)).toBeNull();
-    for (const mods of [{ metaKey: true, shiftKey: true }, { metaKey: true, ctrlKey: true }, { metaKey: true, altKey: true }, {}]) {
+    for (const mods of [
+      { metaKey: true, shiftKey: true },
+      { metaKey: true, ctrlKey: true },
+      { metaKey: true, altKey: true },
+      {},
+    ]) {
       expect(macLineEditing(key("ArrowLeft", mods), "macos", false)).toBeNull();
     }
     for (const k of ["ArrowUp", "ArrowDown", "a", "Delete", "Enter"]) {
@@ -90,7 +111,11 @@ describe("terminal view controls", () => {
     expect(spawnGridSize({ rows: 6, cols: 11 }, false)).toEqual({ rows: 24, cols: 80 });
     expect(spawnGridSize({ rows: 50, cols: 200 }, false)).toEqual({ rows: 24, cols: 80 });
     expect(spawnGridSize({ rows: 6, cols: 11 }, true)).toEqual({ rows: 6, cols: 11 });
-    const box = (rects: number, width: number, height: number) => ({ getClientRects: () => ({ length: rects }), clientWidth: width, clientHeight: height });
+    const box = (rects: number, width: number, height: number) => ({
+      getClientRects: () => ({ length: rects }),
+      clientWidth: width,
+      clientHeight: height,
+    });
     expect(hasRenderedBox(box(1, 640, 300))).toBe(true);
     expect(hasRenderedBox(box(0, 0, 0))).toBe(false);
     expect(hasRenderedBox(box(1, 640, 0))).toBe(false);
@@ -103,9 +128,9 @@ describe("terminal view controls", () => {
   });
 
   it("keeps scrollback within bounds and falls back for anything unreadable", () => {
-    expect([-5, 0, 99, 100, 2500.4, 50_000, 1e9].map((n) => clampTerminalScrollback(n, 5000))).toEqual([
-      100, 100, 100, 100, 2500, 50_000, 50_000,
-    ]);
+    expect(
+      [-5, 0, 99, 100, 2500.4, 50_000, 1e9].map((n) => clampTerminalScrollback(n, 5000)),
+    ).toEqual([100, 100, 100, 100, 2500, 50_000, 50_000]);
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "5000", null, undefined, {}]) {
       expect(clampTerminalScrollback(bad, 1234)).toBe(1234);
     }
@@ -117,29 +142,50 @@ describe("terminal view controls", () => {
     expect(terminalScrollbackFor({ launcher: "claude" }, settings)).toBe(700);
     expect(terminalScrollbackFor({ launcher: "shell", taskRunId: "run-1" }, settings)).toBe(700);
     // A corrupt stored value degrades to the per-kind default, never to the other kind's.
-    expect(terminalScrollbackFor({ launcher: "shell" }, { terminalScrollback: Number.NaN, terminalAgentScrollback: 1 })).toBe(
-      TERMINAL_SCROLLBACK_DEFAULT,
-    );
-    expect(terminalScrollbackFor({ launcher: "codex" }, { terminalScrollback: 1, terminalAgentScrollback: Number.NaN })).toBe(
-      TERMINAL_AGENT_SCROLLBACK_DEFAULT,
-    );
+    expect(
+      terminalScrollbackFor(
+        { launcher: "shell" },
+        { terminalScrollback: Number.NaN, terminalAgentScrollback: 1 },
+      ),
+    ).toBe(TERMINAL_SCROLLBACK_DEFAULT);
+    expect(
+      terminalScrollbackFor(
+        { launcher: "codex" },
+        { terminalScrollback: 1, terminalAgentScrollback: Number.NaN },
+      ),
+    ).toBe(TERMINAL_AGENT_SCROLLBACK_DEFAULT);
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBeLessThan(TERMINAL_SCROLLBACK_DEFAULT);
   });
 
   it("treats Option as Meta on macOS only", () => {
-    expect(macOptionOptions("macos")).toEqual({ macOptionIsMeta: true, macOptionClickForcesSelection: true });
+    expect(macOptionOptions("macos")).toEqual({
+      macOptionIsMeta: true,
+      macOptionClickForcesSelection: true,
+    });
     for (const os of ["linux", "windows", undefined]) {
-      expect(macOptionOptions(os)).toEqual({ macOptionIsMeta: false, macOptionClickForcesSelection: false });
+      expect(macOptionOptions(os)).toEqual({
+        macOptionIsMeta: false,
+        macOptionClickForcesSelection: false,
+      });
     }
   });
 
   it("leaves Option alone when the setting is off, on every host", () => {
     for (const os of ["macos", "linux", "windows", undefined]) {
-      expect(macOptionOptions(os, false)).toEqual({ macOptionIsMeta: false, macOptionClickForcesSelection: false });
+      expect(macOptionOptions(os, false)).toEqual({
+        macOptionIsMeta: false,
+        macOptionClickForcesSelection: false,
+      });
     }
-    expect(macOptionOptions("macos", true)).toEqual({ macOptionIsMeta: true, macOptionClickForcesSelection: true });
+    expect(macOptionOptions("macos", true)).toEqual({
+      macOptionIsMeta: true,
+      macOptionClickForcesSelection: true,
+    });
     // Not on macOS, the setting being on changes nothing.
-    expect(macOptionOptions("linux", true)).toEqual({ macOptionIsMeta: false, macOptionClickForcesSelection: false });
+    expect(macOptionOptions("linux", true)).toEqual({
+      macOptionIsMeta: false,
+      macOptionClickForcesSelection: false,
+    });
   });
 
   it("distinguishes no matches, selection, and capped results", () => {
@@ -165,28 +211,44 @@ describe("terminal view controls", () => {
     expect(agentPromptKeymap(key("Enter", { shiftKey: true }), "shell", false)).toBe("\x1b\r");
     expect(agentPromptKeymap(key("Enter", { shiftKey: true }), "shell", true)).toBeNull();
     expect(agentPromptKeymap(key("Enter"), "claude", false)).toBeNull();
-    expect(agentPromptKeymap(key("Enter", { shiftKey: true, metaKey: true }), "claude", false)).toBeNull();
-    expect(agentPromptKeymap(key("Enter", { shiftKey: true, isComposing: true }), "claude", false)).toBeNull();
+    expect(
+      agentPromptKeymap(key("Enter", { shiftKey: true, metaKey: true }), "claude", false),
+    ).toBeNull();
+    expect(
+      agentPromptKeymap(key("Enter", { shiftKey: true, isComposing: true }), "claude", false),
+    ).toBeNull();
   });
 
   it("maps ⌘↑/⌘↓ on macOS and Ctrl+Shift+↑/↓ elsewhere to OSC 133 command jump on the normal buffer", () => {
     expect(commandJumpChord(key("ArrowUp", { metaKey: true }), "macos", false)).toBe("prev");
     expect(commandJumpChord(key("ArrowDown", { metaKey: true }), "macos", false)).toBe("next");
     expect(commandJumpChord(key("ArrowUp", { metaKey: true }), "macos", true)).toBeNull();
-    expect(commandJumpChord(key("ArrowUp", { ctrlKey: true, shiftKey: true }), "macos", false)).toBeNull();
-    expect(commandJumpChord(key("ArrowUp", { ctrlKey: true, shiftKey: true }), "linux", false)).toBe("prev");
-    expect(commandJumpChord(key("ArrowDown", { ctrlKey: true, shiftKey: true }), "windows", false)).toBe("next");
+    expect(
+      commandJumpChord(key("ArrowUp", { ctrlKey: true, shiftKey: true }), "macos", false),
+    ).toBeNull();
+    expect(
+      commandJumpChord(key("ArrowUp", { ctrlKey: true, shiftKey: true }), "linux", false),
+    ).toBe("prev");
+    expect(
+      commandJumpChord(key("ArrowDown", { ctrlKey: true, shiftKey: true }), "windows", false),
+    ).toBe("next");
   });
 
   it("maps copy chords while leaving plain Ctrl+C (SIGINT) untouched", () => {
     expect(terminalViewChord(key("c", { metaKey: true }), "macos")).toBe("copy-selection");
-    expect(terminalViewChord(key("C", { metaKey: true, shiftKey: true }), "macos")).toBe("copy-last-output");
+    expect(terminalViewChord(key("C", { metaKey: true, shiftKey: true }), "macos")).toBe(
+      "copy-last-output",
+    );
     expect(terminalViewChord(key("C", { ctrlKey: true, shiftKey: true }), "macos")).toBeNull();
     expect(terminalViewChord(key("c", { ctrlKey: true }), "macos")).toBeNull();
 
     for (const os of ["linux", "windows", undefined]) {
-      expect(terminalViewChord(key("C", { ctrlKey: true, shiftKey: true }), os)).toBe("copy-selection");
-      expect(terminalViewChord(key("c", { ctrlKey: true, altKey: true }), os)).toBe("copy-last-output");
+      expect(terminalViewChord(key("C", { ctrlKey: true, shiftKey: true }), os)).toBe(
+        "copy-selection",
+      );
+      expect(terminalViewChord(key("c", { ctrlKey: true, altKey: true }), os)).toBe(
+        "copy-last-output",
+      );
       expect(terminalViewChord(key("c", { ctrlKey: true }), os)).toBeNull();
     }
   });

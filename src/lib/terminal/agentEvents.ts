@@ -78,7 +78,8 @@ function validAgentMeta(raw: unknown): TerminalAgentMetaPayload | null {
     id: r.id,
     agent: r.agent,
     conversation_id: r.conversation_id,
-    artifact_dir: typeof r.artifact_dir === "string" && r.artifact_dir.length > 0 ? r.artifact_dir : null,
+    artifact_dir:
+      typeof r.artifact_dir === "string" && r.artifact_dir.length > 0 ? r.artifact_dir : null,
   };
 }
 
@@ -114,7 +115,9 @@ function validChildSpawned(raw: unknown): TerminalChildSpawnedPayload | null {
     ...(typeof r.name === "string" && r.name ? { name: r.name } : {}),
     ...(labels ? { labels } : {}),
     split: Boolean(r.split),
-    ...(typeof r.split_grid_seq === "number" && Number.isSafeInteger(r.split_grid_seq) && r.split_grid_seq > 0
+    ...(typeof r.split_grid_seq === "number" &&
+    Number.isSafeInteger(r.split_grid_seq) &&
+    r.split_grid_seq > 0
       ? { split_grid_seq: r.split_grid_seq }
       : {}),
   };
@@ -158,7 +161,8 @@ function validOpenFileRequest(raw: unknown): TerminalOpenFileRequestPayload | nu
     repo_path: r.repo_path,
     path: r.path,
     line: typeof r.line === "number" && Number.isInteger(r.line) && r.line > 0 ? r.line : null,
-    column: typeof r.column === "number" && Number.isInteger(r.column) && r.column > 0 ? r.column : null,
+    column:
+      typeof r.column === "number" && Number.isInteger(r.column) && r.column > 0 ? r.column : null,
   };
 }
 
@@ -306,9 +310,10 @@ export function createAgentEventBus(listenFn: EventListen) {
       set.add(handler);
       ensureAttached();
       const cached = cachedMeta.get(terminalId);
-      if (cached) queueMicrotask(() => {
-        if (metaSubscribers.get(terminalId)?.has(handler)) handler(cached);
-      });
+      if (cached)
+        queueMicrotask(() => {
+          if (metaSubscribers.get(terminalId)?.has(handler)) handler(cached);
+        });
       return () => {
         const current = metaSubscribers.get(terminalId);
         if (current) {
@@ -378,7 +383,8 @@ export function resetPendingChildSpawnsForTests(): void {
 
 /** Subscribes at boot so child spawns occurring before dock mount are buffered. */
 export async function installChildSpawnListener(
-  listenFn: EventListen = (event, handler) => (isTauri() ? listen(event, handler) : Promise.resolve(() => {})),
+  listenFn: EventListen = (event, handler) =>
+    isTauri() ? listen(event, handler) : Promise.resolve(() => {}),
 ): Promise<UnlistenFn> {
   const unSpawn = await listenFn<unknown>("terminal-child-spawned", (event) => {
     const parsed = validChildSpawned(event.payload);

@@ -47,11 +47,7 @@ export interface TabWidthTarget {
  * rather than writing an arbitrary number into the stylesheet.
  */
 export function applyTabWidth(width: number, target?: TabWidthTarget | null): void {
-  const root =
-    target ?? (typeof document !== "undefined" ? document.documentElement : null);
+  const root = target ?? (typeof document !== "undefined" ? document.documentElement : null);
   if (!root) return;
-  root.style.setProperty(
-    "--gp-tab-size",
-    String(isTabWidth(width) ? width : DEFAULT_TAB_WIDTH),
-  );
+  root.style.setProperty("--gp-tab-size", String(isTabWidth(width) ? width : DEFAULT_TAB_WIDTH));
 }

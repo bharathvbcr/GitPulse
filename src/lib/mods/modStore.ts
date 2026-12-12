@@ -1,7 +1,12 @@
 import { get, writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
-import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
+import {
+  slotRegistry,
+  isSlotId,
+  type SlotContribution,
+  type SlotContributionNode,
+} from "../ui/slotRegistry";
 import type { ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
@@ -139,7 +144,9 @@ function createModStore() {
      * Returns the unsubscribe function.
      */
     followFeatures(
-      source: { subscribe(run: (value: { disabled: readonly string[] }) => void): () => void } = featureStore,
+      source: {
+        subscribe(run: (value: { disabled: readonly string[] }) => void): () => void;
+      } = featureStore,
     ): () => void {
       const changed = featureChangeDetector();
       return source.subscribe(({ disabled: now }) => {

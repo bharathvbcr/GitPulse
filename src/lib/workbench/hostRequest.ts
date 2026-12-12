@@ -53,7 +53,8 @@ function decodeResponse(value: unknown): Record<string, unknown> {
   }
   if (decoded.ok === false) {
     const code = typeof decoded.code === "string" ? decoded.code : "store_error";
-    const message = typeof decoded.message === "string" ? decoded.message : "Workbench request failed.";
+    const message =
+      typeof decoded.message === "string" ? decoded.message : "Workbench request failed.";
     throw new WorkbenchError(code, message);
   }
   return decoded;
@@ -71,8 +72,7 @@ export async function hostRequest(
     return decodeResponse(raw);
   } catch (error) {
     if (error instanceof WorkbenchError) throw error;
-    const code =
-      isRecord(error) && typeof error.code === "string" ? error.code : "transport_error";
+    const code = isRecord(error) && typeof error.code === "string" ? error.code : "transport_error";
     throw new WorkbenchError(code, explainError(error));
   }
 }

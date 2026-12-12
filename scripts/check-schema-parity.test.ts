@@ -76,19 +76,27 @@ function fakeDevmap(versionLine: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), "gitpulse-fake-devmap-"));
   tempDirs.push(dir);
   const bin = path.join(dir, "devmap");
-  writeFileSync(bin, `#!/bin/sh\n[ "$1" = "--version" ] && { echo '${versionLine}'; exit 0; }\nexit 1\n`);
+  writeFileSync(
+    bin,
+    `#!/bin/sh\n[ "$1" = "--version" ] && { echo '${versionLine}'; exit 0; }\nexit 1\n`,
+  );
   chmodSync(bin, 0o755);
   return bin;
 }
 
 /** Writes DevCouncil's three schema files at these numbers under `rust/`. */
-function writeOwner(root: string, schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number }) {
+function writeOwner(
+  root: string,
+  schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number },
+) {
   const files: Record<string, string> = {
-    [SCHEMAS.store.file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
+    [SCHEMAS.store.file]:
+      `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
     [SCHEMAS.dcStore.file]: `pub const SCHEMA_VERSION: u32 = ${schemas.dcStore};\n`,
     [SCHEMAS.workbench.file]: `pub const WORKBENCH_SCHEMA: i64 = ${schemas.workbench};\n`,
     [SCHEMAS.extract.file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${schemas.extract}";\n`,
-    [SCHEMAS.lease.file]: `pub const STACK_FORMAT_VERSION: u32 = ${schemas.lease ?? owner.lease};\n`,
+    [SCHEMAS.lease.file]:
+      `pub const STACK_FORMAT_VERSION: u32 = ${schemas.lease ?? owner.lease};\n`,
   };
   for (const [file, text] of Object.entries(files)) {
     const full = path.join(root, "rust", file);
@@ -119,33 +127,64 @@ function devcouncilFixture() {
 
 describe("rustConstant", () => {
   it("reads the integer constant whatever its integer type", () => {
-    expect(rustConstant("pub const CURRENT_SCHEMA_VERSION: i32 = 27;", "CURRENT_SCHEMA_VERSION")).toBe(27);
+    expect(
+      rustConstant("pub const CURRENT_SCHEMA_VERSION: i32 = 27;", "CURRENT_SCHEMA_VERSION"),
+    ).toBe(27);
     expect(rustConstant("pub const SCHEMA_VERSION: u32 = 9;", "SCHEMA_VERSION")).toBe(9);
     expect(rustConstant("pub const WORKBENCH_SCHEMA: i64 = 13;", "WORKBENCH_SCHEMA")).toBe(13);
   });
 
   it("does not read one constant as another whose name it ends with", () => {
-    expect(rustConstant("pub const MIN_READER_SCHEMA_VERSION: i32 = 25;", "SCHEMA_VERSION")).toBeNull();
+    expect(
+      rustConstant("pub const MIN_READER_SCHEMA_VERSION: i32 = 25;", "SCHEMA_VERSION"),
+    ).toBeNull();
     expect(rustConstant("pub const DC_SCHEMA_VERSION: u32 = 4;", "SCHEMA_VERSION")).toBeNull();
   });
 
   it("reads devmap-extract's string constant as the number it names", () => {
-    expect(rustConstant('pub const EXTRACTION_SCHEMA_VERSION: &str = "94";', "EXTRACTION_SCHEMA_VERSION")).toBe(94);
-    expect(rustConstant("pub const EXTRACTION_SCHEMA_VERSION: &'static str = \"7\" ;", "EXTRACTION_SCHEMA_VERSION")).toBe(7);
+    expect(
+      rustConstant(
+        'pub const EXTRACTION_SCHEMA_VERSION: &str = "94";',
+        "EXTRACTION_SCHEMA_VERSION",
+      ),
+    ).toBe(94);
+    expect(
+      rustConstant(
+        'pub const EXTRACTION_SCHEMA_VERSION: &\'static str = "7" ;',
+        "EXTRACTION_SCHEMA_VERSION",
+      ),
+    ).toBe(7);
   });
 
   it("does not find a string constant that is not a whole number", () => {
     for (const bad of ['"94a"', '""', '"-1"', '"9.4"', '" 94"', '"0x5e"']) {
-      expect(rustConstant(`pub const EXTRACTION_SCHEMA_VERSION: &str = ${bad};`, "EXTRACTION_SCHEMA_VERSION")).toBeNull();
+      expect(
+        rustConstant(
+          `pub const EXTRACTION_SCHEMA_VERSION: &str = ${bad};`,
+          "EXTRACTION_SCHEMA_VERSION",
+        ),
+      ).toBeNull();
     }
   });
 
   it("counts only live declarations: comments are blanked, string contents are not", () => {
     const C = "EXTRACTION_SCHEMA_VERSION";
-    expect(rustConstant(`/* old\npub const ${C}: &str = "1";\nstill comment */\npub const ${C}: &str = "2";`, C)).toBe(2);
-    expect(rustConstant(`/* a /* nested */ pub const ${C}: &str = "1"; */\npub const ${C}: &str = "3";`, C)).toBe(3);
+    expect(
+      rustConstant(
+        `/* old\npub const ${C}: &str = "1";\nstill comment */\npub const ${C}: &str = "2";`,
+        C,
+      ),
+    ).toBe(2);
+    expect(
+      rustConstant(
+        `/* a /* nested */ pub const ${C}: &str = "1"; */\npub const ${C}: &str = "3";`,
+        C,
+      ),
+    ).toBe(3);
     expect(rustConstant(`pub const ${C}: &str = "4"; // pub const ${C}: &str = "9";`, C)).toBe(4);
-    expect(rustConstant(`const URL: &str = "http://x/*";\npub const ${C}: &str = "5";\n// */`, C)).toBe(5);
+    expect(
+      rustConstant(`const URL: &str = "http://x/*";\npub const ${C}: &str = "5";\n// */`, C),
+    ).toBe(5);
     expect(rustConstant(`const Q: char = '"';\npub const ${C}: &str = "6";`, C)).toBe(6);
   });
 
@@ -164,17 +203,25 @@ describe("rustConstant", () => {
 
 describe("judge", () => {
   it("matches a reader that reports what the owner writes", () => {
-    expect(judge(owner, { reader: "r", keys: [...ALL], schemas: { ...owner } }).verdict).toBe("match");
+    expect(judge(owner, { reader: "r", keys: [...ALL], schemas: { ...owner } }).verdict).toBe(
+      "match",
+    );
   });
 
   it("calls a reader one schema behind stale and names both numbers", () => {
-    const row = judge(owner, { reader: "waylode-mcp", keys: [...ALL], schemas: { ...owner, store: 26 } });
+    const row = judge(owner, {
+      reader: "waylode-mcp",
+      keys: [...ALL],
+      schemas: { ...owner, store: 26 },
+    });
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("devmap store 26, DevCouncil writes 27");
   });
 
   it("calls a reader ahead of the owner stale too: it is not reading what is written", () => {
-    expect(judge(owner, { reader: "r", keys: ["workbench"], schemas: { workbench: 14 } }).verdict).toBe("stale");
+    expect(
+      judge(owner, { reader: "r", keys: ["workbench"], schemas: { workbench: 14 } }).verdict,
+    ).toBe("stale");
   });
 
   it("never reads a schema the reader did not report as a match", () => {
@@ -184,39 +231,69 @@ describe("judge", () => {
   });
 
   it("calls a reader stale when one schema is behind even if another went unreported", () => {
-    const row = judge(owner, { reader: "old pin", keys: [...ALL], schemas: { store: 23, dcStore: 9 } });
+    const row = judge(owner, {
+      reader: "old pin",
+      keys: [...ALL],
+      schemas: { store: 23, dcStore: 9 },
+    });
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("devmap store 23, DevCouncil writes 27");
     expect(row.detail).toContain("does not report workbench");
   });
 
   it("calls a vendored extractor at 87 stale against DevCouncil's 94, and a match at 94", () => {
-    const stale = judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner, extract: 87 } });
+    const stale = judge(owner, {
+      reader: "Waylode vendored crates",
+      keys: [...ALL],
+      schemas: { ...owner, extract: 87 },
+    });
     expect(stale.verdict).toBe("stale");
     expect(stale.detail).toContain("devmap-extract 87, DevCouncil writes 94");
-    expect(judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner } }).verdict).toBe("match");
+    expect(
+      judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner } })
+        .verdict,
+    ).toBe("match");
   });
 
   it("calls a consumer that cannot report its extract version unverifiable, and the summary fails", () => {
     const { extract: _omitted, ...withoutExtract } = owner;
-    const row = judge(owner, { reader: "old waylode-mcp", keys: [...ALL], schemas: withoutExtract });
+    const row = judge(owner, {
+      reader: "old waylode-mcp",
+      keys: [...ALL],
+      schemas: withoutExtract,
+    });
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("does not report devmap-extract");
-    expect(summarize([judge(owner, { reader: "ok", keys: [...ALL], schemas: { ...owner } }), row]).ok).toBe(false);
+    expect(
+      summarize([judge(owner, { reader: "ok", keys: [...ALL], schemas: { ...owner } }), row]).ok,
+    ).toBe(false);
   });
 
   it("keeps a probe that failed apart from one that is not installed", () => {
-    expect(judge(owner, { reader: "r", keys: [...ALL], error: "no handshake" }).verdict).toBe("unverifiable");
-    expect(judge(owner, { reader: "r", keys: [...ALL], absent: "not on PATH" }).verdict).toBe("absent");
+    expect(judge(owner, { reader: "r", keys: [...ALL], error: "no handshake" }).verdict).toBe(
+      "unverifiable",
+    );
+    expect(judge(owner, { reader: "r", keys: [...ALL], absent: "not on PATH" }).verdict).toBe(
+      "absent",
+    );
   });
 
   it("compares only the keys a reader is asked for", () => {
-    expect(judge(owner, { reader: "dcstore", keys: ["workbench"], schemas: { workbench: 13 } }).verdict).toBe("match");
+    expect(
+      judge(owner, { reader: "dcstore", keys: ["workbench"], schemas: { workbench: 13 } }).verdict,
+    ).toBe("match");
   });
 });
 
 describe("devmapReading", () => {
-  const cli = (extract: number | null, lease: number | null = owner.lease) => ({ available: true as const, expected: 27, versionLine: "devmap 0.2.4", source: "version", extract, lease });
+  const cli = (extract: number | null, lease: number | null = owner.lease) => ({
+    available: true as const,
+    expected: 27,
+    versionLine: "devmap 0.2.4",
+    source: "version",
+    extract,
+    lease,
+  });
 
   it("is unverifiable for extract while devmap --version does not print it, and says what to change", () => {
     const row = judge(owner, devmapReading(cli(null)));
@@ -232,10 +309,19 @@ describe("devmapReading", () => {
 });
 
 describe("stack-lease format", () => {
-  const cli = (lease: number | null) => ({ available: true as const, expected: 27, versionLine: "devmap 0.2.5", source: "version", extract: 94, lease });
+  const cli = (lease: number | null) => ({
+    available: true as const,
+    expected: 27,
+    versionLine: "devmap 0.2.5",
+    source: "version",
+    extract: 94,
+    lease,
+  });
 
   it("reads the vendored writer's STACK_FORMAT_VERSION from source", () => {
-    expect(rustConstant("pub const STACK_FORMAT_VERSION: u32 = 2;", "STACK_FORMAT_VERSION")).toBe(2);
+    expect(rustConstant("pub const STACK_FORMAT_VERSION: u32 = 2;", "STACK_FORMAT_VERSION")).toBe(
+      2,
+    );
   });
 
   it("calls a devmap that reads only lease format 1 stale against a writer of format 2", () => {
@@ -257,18 +343,33 @@ describe("stack-lease format", () => {
   });
 
   // The fake devmap is a `#!/bin/sh` script, which Windows cannot execute.
-  it.skipIf(process.platform === "win32")("asks an installed devmap through its --version line", () => {
-    const bin = fakeDevmap("devmap 0.2.5 (store schema 27, code graph schema 2, extract schema 94, stack lease format 1, build abc)");
-    expect(readCliSchema(bin).lease).toBe(1);
-    expect(readCliSchema(fakeDevmap("devmap 0.2.5 (store schema 27, extract schema 94, build abc)")).lease).toBeNull();
-  });
+  it.skipIf(process.platform === "win32")(
+    "asks an installed devmap through its --version line",
+    () => {
+      const bin = fakeDevmap(
+        "devmap 0.2.5 (store schema 27, code graph schema 2, extract schema 94, stack lease format 1, build abc)",
+      );
+      expect(readCliSchema(bin).lease).toBe(1);
+      expect(
+        readCliSchema(fakeDevmap("devmap 0.2.5 (store schema 27, extract schema 94, build abc)"))
+          .lease,
+      ).toBeNull();
+    },
+  );
 });
 
 describe("summarize", () => {
-  const row = (verdict: "match" | "stale" | "unverifiable" | "absent") => ({ reader: verdict, verdict, detail: "" });
+  const row = (verdict: "match" | "stale" | "unverifiable" | "absent") => ({
+    reader: verdict,
+    verdict,
+    detail: "",
+  });
 
   it("passes only when every present reader matches", () => {
-    expect(summarize([row("match"), row("absent")])).toEqual({ ok: true, summary: "OK: 1 match · 1 absent (not checked)" });
+    expect(summarize([row("match"), row("absent")])).toEqual({
+      ok: true,
+      summary: "OK: 1 match · 1 absent (not checked)",
+    });
     expect(summarize([row("match"), row("stale")]).ok).toBe(false);
   });
 
@@ -296,69 +397,124 @@ describe("pins", () => {
     expect(jarvisPin(JSON.stringify({ devcouncil: { revision: "main" } }))).toBeNull();
   });
 
-  it("reads the constants at the pinned commit, not at HEAD", () => {
-    const { root, old, bump } = devcouncilFixture();
-    expect(schemasAt(root, old)).toEqual({ ...owner, store: 26 });
-    expect(schemasAt(root, bump)).toEqual(owner);
-  }, PIN_TEST_TIMEOUT_MS);
+  it(
+    "reads the constants at the pinned commit, not at HEAD",
+    () => {
+      const { root, old, bump } = devcouncilFixture();
+      expect(schemasAt(root, old)).toEqual({ ...owner, store: 26 });
+      expect(schemasAt(root, bump)).toEqual(owner);
+    },
+    PIN_TEST_TIMEOUT_MS,
+  );
 
-  it("calls a pin whose schemas DevCouncil has since moved stale", () => {
-    const { root, old, head } = devcouncilFixture();
-    const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
-    tempDirs.push(consumer);
-    writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: old } }));
-    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
-    expect(row.verdict).toBe("stale");
-    expect(row.detail).toContain("devmap store 26, DevCouncil writes 27");
-  }, PIN_TEST_TIMEOUT_MS);
+  it(
+    "calls a pin whose schemas DevCouncil has since moved stale",
+    () => {
+      const { root, old, head } = devcouncilFixture();
+      const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
+      tempDirs.push(consumer);
+      writeFileSync(
+        path.join(consumer, "upstream.lock.json"),
+        JSON.stringify({ devcouncil: { revision: old } }),
+      );
+      const row = judge(
+        owner,
+        pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin),
+      );
+      expect(row.verdict).toBe("stale");
+      expect(row.detail).toContain("devmap store 26, DevCouncil writes 27");
+    },
+    PIN_TEST_TIMEOUT_MS,
+  );
 
-  it("calls a pin behind HEAD with the same schemas a match, and says it is behind", () => {
-    const { root, bump, head } = devcouncilFixture();
-    const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
-    tempDirs.push(consumer);
-    writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: bump } }));
-    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
-    expect(row.verdict).toBe("match");
-    expect(row.detail).toContain(`pins ${bump.slice(0, 8)}, DevCouncil HEAD is ${head.slice(0, 8)}`);
-  }, PIN_TEST_TIMEOUT_MS);
+  it(
+    "calls a pin behind HEAD with the same schemas a match, and says it is behind",
+    () => {
+      const { root, bump, head } = devcouncilFixture();
+      const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
+      tempDirs.push(consumer);
+      writeFileSync(
+        path.join(consumer, "upstream.lock.json"),
+        JSON.stringify({ devcouncil: { revision: bump } }),
+      );
+      const row = judge(
+        owner,
+        pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin),
+      );
+      expect(row.verdict).toBe("match");
+      expect(row.detail).toContain(
+        `pins ${bump.slice(0, 8)}, DevCouncil HEAD is ${head.slice(0, 8)}`,
+      );
+    },
+    PIN_TEST_TIMEOUT_MS,
+  );
 
-  it("reports a pin the local clone does not have as unverifiable, not stale or matching", () => {
-    const { root, head } = devcouncilFixture();
-    const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
-    tempDirs.push(consumer);
-    writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: "c".repeat(40) } }));
-    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
-    expect(row.verdict).toBe("unverifiable");
-    expect(row.detail).toMatch(/fetch it/);
-  }, PIN_TEST_TIMEOUT_MS);
+  it(
+    "reports a pin the local clone does not have as unverifiable, not stale or matching",
+    () => {
+      const { root, head } = devcouncilFixture();
+      const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
+      tempDirs.push(consumer);
+      writeFileSync(
+        path.join(consumer, "upstream.lock.json"),
+        JSON.stringify({ devcouncil: { revision: "c".repeat(40) } }),
+      );
+      const row = judge(
+        owner,
+        pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin),
+      );
+      expect(row.verdict).toBe("unverifiable");
+      expect(row.detail).toMatch(/fetch it/);
+    },
+    PIN_TEST_TIMEOUT_MS,
+  );
 
-  it("reads a pin from before the extract constant existed as unverifiable for it, not a crash", () => {
-    const { root, old } = devcouncilFixture();
-    writeFileSync(path.join(root, "rust", SCHEMAS.extract.file), "// no constant yet\n");
-    git(root, "add", "-A");
-    git(root, "commit", "-q", "-m", "drop extract");
-    const row = judge(owner, { reader: "Manvi pin", keys: [...ALL], schemas: schemasAt(root, git(root, "rev-parse", "HEAD")) });
-    expect(row.verdict).toBe("unverifiable");
-    expect(schemasAt(root, old)).toHaveProperty("extract", 94);
-  }, PIN_TEST_TIMEOUT_MS);
+  it(
+    "reads a pin from before the extract constant existed as unverifiable for it, not a crash",
+    () => {
+      const { root, old } = devcouncilFixture();
+      writeFileSync(path.join(root, "rust", SCHEMAS.extract.file), "// no constant yet\n");
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "drop extract");
+      const row = judge(owner, {
+        reader: "Manvi pin",
+        keys: [...ALL],
+        schemas: schemasAt(root, git(root, "rev-parse", "HEAD")),
+      });
+      expect(row.verdict).toBe("unverifiable");
+      expect(schemasAt(root, old)).toHaveProperty("extract", 94);
+    },
+    PIN_TEST_TIMEOUT_MS,
+  );
 
-  it("reads a pin from before a schema was versioned as stale on what it did declare", () => {
-    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-early-"));
-    tempDirs.push(root);
-    git(root, "init", "-q");
-    writeOwner(root, { store: 23, dcStore: 9, workbench: 0, extract: 94 });
-    // Before the workbench schema existed: no constant in its file.
-    writeFileSync(path.join(root, "rust", SCHEMAS.workbench.file), "const SCHEMA: &str = \"\";\n");
-    git(root, "add", "-A");
-    git(root, "commit", "-q", "-m", "early");
-    const early = git(root, "rev-parse", "HEAD");
-    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2 });
-    const row = judge(owner, { reader: "Jarvis pin", keys: [...ALL], schemas: schemasAt(root, early) });
-    expect(row.verdict).toBe("stale");
-  }, PIN_TEST_TIMEOUT_MS);
+  it(
+    "reads a pin from before a schema was versioned as stale on what it did declare",
+    () => {
+      const root = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-early-"));
+      tempDirs.push(root);
+      git(root, "init", "-q");
+      writeOwner(root, { store: 23, dcStore: 9, workbench: 0, extract: 94 });
+      // Before the workbench schema existed: no constant in its file.
+      writeFileSync(path.join(root, "rust", SCHEMAS.workbench.file), 'const SCHEMA: &str = "";\n');
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "early");
+      const early = git(root, "rev-parse", "HEAD");
+      expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2 });
+      const row = judge(owner, {
+        reader: "Jarvis pin",
+        keys: [...ALL],
+        schemas: schemasAt(root, early),
+      });
+      expect(row.verdict).toBe("stale");
+    },
+    PIN_TEST_TIMEOUT_MS,
+  );
 
   it("reports a consumer that is not checked out here as absent", () => {
-    const row = judge(owner, pinReading("Jarvis pin", "/nowhere", "", null, "upstream.lock.json", jarvisPin));
+    const row = judge(
+      owner,
+      pinReading("Jarvis pin", "/nowhere", "", null, "upstream.lock.json", jarvisPin),
+    );
     expect(row.verdict).toBe("absent");
   });
 });
@@ -397,18 +553,29 @@ describe("GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
   // refused for the bound ends at "no DevCouncil checkout" without touching git.
   function run(bound: string) {
     const missing = path.join(tmpdir(), "gitpulse-no-such-checkout");
-    return spawnSync(process.execPath, [fileURLToPath(new URL("./check-schema-parity.mjs", import.meta.url))], {
-      encoding: "utf8",
-      timeout: wallClockBudget(30_000),
-      env: { ...process.env, GITPULSE_VENDOR_GIT_TIMEOUT_MS: bound, GITPULSE_DEVCOUNCIL_ROOT: missing },
-    });
+    return spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("./check-schema-parity.mjs", import.meta.url))],
+      {
+        encoding: "utf8",
+        timeout: wallClockBudget(30_000),
+        env: {
+          ...process.env,
+          GITPULSE_VENDOR_GIT_TIMEOUT_MS: bound,
+          GITPULSE_DEVCOUNCIL_ROOT: missing,
+        },
+      },
+    );
   }
 
-  it.each(["0", "abc", "-5", "600001", "1.5", ""])("refuses %j with a FAIL line that names it, and exits 2", (bound) => {
-    const result = run(bound);
-    expect(result.stderr).toContain("FAIL: GITPULSE_VENDOR_GIT_TIMEOUT_MS=");
-    expect(result.status).toBe(2);
-  });
+  it.each(["0", "abc", "-5", "600001", "1.5", ""])(
+    "refuses %j with a FAIL line that names it, and exits 2",
+    (bound) => {
+      const result = run(bound);
+      expect(result.stderr).toContain("FAIL: GITPULSE_VENDOR_GIT_TIMEOUT_MS=");
+      expect(result.status).toBe(2);
+    },
+  );
 
   it("does not refuse a usable bound", () => {
     const result = run("5000");
@@ -420,7 +587,11 @@ describe("GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
 
 describe("parseArgs", () => {
   it("accepts the documented flags and refuses anything else", () => {
-    expect(parseArgs(["--json", "--app", "/x/Waylode.app", "--timeout", "500"])).toEqual({ app: "/x/Waylode.app", timeoutMs: 500, json: true });
+    expect(parseArgs(["--json", "--app", "/x/Waylode.app", "--timeout", "500"])).toEqual({
+      app: "/x/Waylode.app",
+      timeoutMs: 500,
+      json: true,
+    });
     expect(parseArgs(["--timeout", "0"])).toHaveProperty("error");
     expect(parseArgs(["--bogus"])).toHaveProperty("error");
   });
@@ -445,20 +616,31 @@ pub const TOOL_NAMES: &[&str] = &[
 `;
   const upstream = { names: ["devmap_status", "devmap_search", "devmap_ask"] };
   const REV = "a".repeat(40);
-  const shown = (stdout: string) => ((..._a: unknown[]) => ({ status: 0, stdout, stderr: "" }) as never) as never;
+  const shown = (stdout: string) =>
+    ((..._a: unknown[]) => ({ status: 0, stdout, stderr: "" }) as never) as never;
 
   // The real list, parsed from the file GitPulse serves it from. Properties
   // only: a legitimate tool addition must not turn these red.
   const realNames = gitpulseToolNames(
-    readFileSync(fileURLToPath(new URL("../src-tauri/src/mcp/devmap_parity.rs", import.meta.url)), "utf8"),
+    readFileSync(
+      fileURLToPath(new URL("../src-tauri/src/mcp/devmap_parity.rs", import.meta.url)),
+      "utf8",
+    ),
   );
   // A fixture upstream built from the real list plus tools GitPulse does not serve.
-  const upstreamFixture = `const TOOLS: &[(&str, &str)] = &[${[...(realNames ?? []), "devmap_not_served_here"]
+  const upstreamFixture = `const TOOLS: &[(&str, &str)] = &[${[
+    ...(realNames ?? []),
+    "devmap_not_served_here",
+  ]
     .map((n) => `("${n}", "x"),`)
     .join("")}];`;
 
   it("parses upstream's TOOLS table and skips commented entries", () => {
-    expect(upstreamToolNames(UPSTREAM_SRC)).toEqual(["devmap_status", "devmap_search", "devmap_ask"]);
+    expect(upstreamToolNames(UPSTREAM_SRC)).toEqual([
+      "devmap_status",
+      "devmap_search",
+      "devmap_ask",
+    ]);
   });
   it("parses GitPulse's TOOL_NAMES and skips doc comments", () => {
     expect(gitpulseToolNames(GITPULSE_SRC)).toEqual(["devmap_search", "devmap_status"]);
@@ -504,7 +686,8 @@ pub const TOOL_NAMES: &[&str] = &[
     expect(toolNamesRowAt("/nowhere", null, shown(UPSTREAM_SRC)).verdict).toBe("unverifiable");
   });
   it("is unverifiable when git cannot show the file at the rev", () => {
-    const fail = ((..._a: unknown[]) => ({ status: 128, stdout: "", stderr: "fatal: bad object" }) as never) as never;
+    const fail = ((..._a: unknown[]) =>
+      ({ status: 128, stdout: "", stderr: "fatal: bad object" }) as never) as never;
     const row = toolNamesRowAt("/nowhere", REV, fail);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("bad object");

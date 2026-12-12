@@ -42,11 +42,25 @@ const manvi = (over: Partial<ManviStatus> = {}): ManviStatus => ({
 });
 
 const localManvi = (over: Partial<ManviStatus> = {}) =>
-  manvi({ mode: "local", provider: "local", model: "qwen3", selection: { provider: "local", ...local }, ...over });
+  manvi({
+    mode: "local",
+    provider: "local",
+    model: "qwen3",
+    selection: { provider: "local", ...local },
+    ...over,
+  });
 
 const ai = (m: ManviStatus, over: Partial<AiStatus> = {}) =>
   ({
-    harness: { available: true, binary: "manvi", protocol: 1, posture: "host", ops: [], error: "", error_code: "" },
+    harness: {
+      available: true,
+      binary: "manvi",
+      protocol: 1,
+      posture: "host",
+      ops: [],
+      error: "",
+      error_code: "",
+    },
     endpoints: [],
     ready: true,
     detail: "",
@@ -55,7 +69,9 @@ const ai = (m: ManviStatus, over: Partial<AiStatus> = {}) =>
     ...over,
   }) as unknown as AiStatus;
 
-const credential = (over: Partial<NonNullable<ClaudeCredentialState["status"]>> | null): ClaudeCredentialState => ({
+const credential = (
+  over: Partial<NonNullable<ClaudeCredentialState["status"]>> | null,
+): ClaudeCredentialState => ({
   status: over === null ? null : { keySaved: true, account: null, accountError: null, ...over },
   error: null,
 });
@@ -65,40 +81,74 @@ const unreadable = (state: ManviStatus["state"]) =>
 
 describe("aiReadiness", () => {
   it("cloud is ready when the credential has no problem", () => {
-    const r = deriveAiReadiness({ ai: ai(manvi(), { ready: false }), claudeCredential: credential({}) });
-    expect(r).toEqual({ ready: true, target: "cloud", via: "manvi", model: "claude-sonnet-5-5", reason: "" });
+    const r = deriveAiReadiness({
+      ai: ai(manvi(), { ready: false }),
+      claudeCredential: credential({}),
+    });
+    expect(r).toEqual({
+      ready: true,
+      target: "cloud",
+      via: "manvi",
+      model: "claude-sonnet-5-5",
+      reason: "",
+    });
   });
 
   it("cloud is not ready with a credential problem, and says why", () => {
-    const r = deriveAiReadiness({ ai: ai(manvi()), claudeCredential: credential({ keySaved: false }) });
+    const r = deriveAiReadiness({
+      ai: ai(manvi()),
+      claudeCredential: credential({ keySaved: false }),
+    });
     expect(r).toMatchObject({ ready: false, target: "cloud", via: "manvi" });
     expect(r.reason).toContain("No Claude credential");
   });
 
   it("cloud is not ready while the credential has not been checked", () => {
     const r = deriveAiReadiness({ ai: ai(manvi()), claudeCredential: credential(null) });
-    expect(r).toMatchObject({ ready: false, target: "cloud", reason: "Checking the Claude credential…" });
+    expect(r).toMatchObject({
+      ready: false,
+      target: "cloud",
+      reason: "Checking the Claude credential…",
+    });
   });
 
   it("a failed credential check is not ready and is not 'no credential'", () => {
-    const r = deriveAiReadiness({ ai: ai(manvi()), claudeCredential: { status: null, error: "keychain locked" } });
+    const r = deriveAiReadiness({
+      ai: ai(manvi()),
+      claudeCredential: { status: null, error: "keychain locked" },
+    });
     expect(r.ready).toBe(false);
     expect(r.reason).toContain("Couldn't check the Claude credential. keychain locked");
   });
 
   it("local mode through Manvi is ready when the local server is, and ignores the credential", () => {
-    const up = deriveAiReadiness({ ai: ai(localManvi()), claudeCredential: credential({ keySaved: false }) });
+    const up = deriveAiReadiness({
+      ai: ai(localManvi()),
+      claudeCredential: credential({ keySaved: false }),
+    });
     expect(up).toEqual({ ready: true, target: "local", via: "manvi", model: "qwen3", reason: "" });
     const down = deriveAiReadiness({
       ai: ai(localManvi(), { ready: false, detail: "No local model server answered." }),
       claudeCredential: credential(null),
     });
-    expect(down).toMatchObject({ ready: false, target: "local", via: "manvi", reason: "No local model server answered." });
+    expect(down).toMatchObject({
+      ready: false,
+      target: "local",
+      via: "manvi",
+      reason: "No local model server answered.",
+    });
   });
 
   it("a mode GitPulse cannot use is not ready and never borrows local readiness", () => {
     const r = deriveAiReadiness({
-      ai: ai(manvi({ mode: "other", provider: "gemini", selection: null, unsupported: "Manvi is set to gemini." })),
+      ai: ai(
+        manvi({
+          mode: "other",
+          provider: "gemini",
+          selection: null,
+          unsupported: "Manvi is set to gemini.",
+        }),
+      ),
       claudeCredential: credential({}),
     });
     expect(r).toMatchObject({ ready: false, via: "manvi", reason: "Manvi is set to gemini." });
@@ -106,19 +156,43 @@ describe("aiReadiness", () => {
 
   it("with Manvi unreadable (or unasked) it is GitPulse's own loopback client's verdict", () => {
     for (const state of ["not_installed", "needs_update", "failed"] as const) {
-      const r = deriveAiReadiness({ ai: ai(unreadable(state)), claudeCredential: credential(null) });
-      expect(r).toEqual({ ready: true, target: "local", via: "loopback", model: "qwen3", reason: "" });
+      const r = deriveAiReadiness({
+        ai: ai(unreadable(state)),
+        claudeCredential: credential(null),
+      });
+      expect(r).toEqual({
+        ready: true,
+        target: "local",
+        via: "loopback",
+        model: "qwen3",
+        reason: "",
+      });
     }
     const none = deriveAiReadiness({ ai: null, claudeCredential: credential(null) });
-    expect(none).toMatchObject({ ready: false, via: "loopback", reason: "Local models have not been checked." });
+    expect(none).toMatchObject({
+      ready: false,
+      via: "loopback",
+      reason: "Local models have not been checked.",
+    });
   });
 
   it("a Manvi on its unchosen default is never cloud: the loopback client answers and the pane may choose", () => {
     // What the backend sends for an unset Manvi config: the fields say cloud,
     // the state says nobody chose it, and there is no selection.
-    const unchosen = manvi({ state: "not_chosen", provider_from: "default", model_from: "default", selection: null });
+    const unchosen = manvi({
+      state: "not_chosen",
+      provider_from: "default",
+      model_from: "default",
+      selection: null,
+    });
     const r = deriveAiReadiness({ ai: ai(unchosen), claudeCredential: credential(null) });
-    expect(r).toEqual({ ready: true, target: "local", via: "loopback", model: "qwen3", reason: "" });
+    expect(r).toEqual({
+      ready: true,
+      target: "local",
+      via: "loopback",
+      model: "qwen3",
+      reason: "",
+    });
     expect(describeAiTarget(r)).toBe("the local model");
     expect(manviWritable(unchosen)).toBe(true);
     expect(manviWritable(manvi())).toBe(true);
@@ -129,7 +203,8 @@ describe("aiReadiness", () => {
   });
 
   it("names the destination for tooltips", () => {
-    const named = (s: ManviStatus, cred = credential({})) => describeAiTarget(deriveAiReadiness({ ai: ai(s), claudeCredential: cred }));
+    const named = (s: ManviStatus, cred = credential({})) =>
+      describeAiTarget(deriveAiReadiness({ ai: ai(s), claudeCredential: cred }));
     expect(named(manvi())).toBe("claude-sonnet-5-5 (Claude API, via Manvi)");
     expect(named(localManvi())).toBe("qwen3 (local model, via Manvi)");
     expect(named(unreadable("needs_update"))).toBe("the local model");
@@ -149,7 +224,8 @@ describe("the store", () => {
     const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
     const invokeFn = (async (cmd: string, args?: Record<string, unknown>) => {
       calls.push({ cmd, args: args ?? {} });
-      if (cmd === "cmd_claude_key_status") return { key_saved: true, account: null, account_error: null };
+      if (cmd === "cmd_claude_key_status")
+        return { key_saved: true, account: null, account_error: null };
       if (cmd === "cmd_ai_status") return ai(status);
       if (cmd === "cmd_manvi_use") return status;
       return { text: "ok" };
@@ -158,20 +234,38 @@ describe("the store", () => {
   }
 
   it.each([
-    ["cmd_ai_generate_commit_message", (s: ReturnType<typeof createHarnessStore>) => s.generateCommitMessage("/repo")],
-    ["cmd_ai_explain_commit", (s: ReturnType<typeof createHarnessStore>) => s.explainCommit("/repo", "abc")],
-    ["cmd_ai_suggest_branch_name", (s: ReturnType<typeof createHarnessStore>) => s.suggestBranchName("/repo")],
-    ["cmd_ai_fix_health", (s: ReturnType<typeof createHarnessStore>) => s.fixHealth("/repo", "report")],
-    ["cmd_ai_coverage_report", (s: ReturnType<typeof createHarnessStore>) => s.coverageReport("/repo", "report")],
-  ])("%s leaves the route to the backend and sends only the saved loopback fallback", async (cmd, call) => {
-    const { invokeFn, calls } = backend(manvi());
-    const store = createHarnessStore({ invoke: invokeFn, confirm: async () => false });
-    await store.selectModel(null);
-    await call(store);
-    const sent = calls.find((c) => c.cmd === cmd)!;
-    expect(sent.args.provider).toBeUndefined();
-    expect(sent.args).toMatchObject({ baseUrl: null, model: null });
-  });
+    [
+      "cmd_ai_generate_commit_message",
+      (s: ReturnType<typeof createHarnessStore>) => s.generateCommitMessage("/repo"),
+    ],
+    [
+      "cmd_ai_explain_commit",
+      (s: ReturnType<typeof createHarnessStore>) => s.explainCommit("/repo", "abc"),
+    ],
+    [
+      "cmd_ai_suggest_branch_name",
+      (s: ReturnType<typeof createHarnessStore>) => s.suggestBranchName("/repo"),
+    ],
+    [
+      "cmd_ai_fix_health",
+      (s: ReturnType<typeof createHarnessStore>) => s.fixHealth("/repo", "report"),
+    ],
+    [
+      "cmd_ai_coverage_report",
+      (s: ReturnType<typeof createHarnessStore>) => s.coverageReport("/repo", "report"),
+    ],
+  ])(
+    "%s leaves the route to the backend and sends only the saved loopback fallback",
+    async (cmd, call) => {
+      const { invokeFn, calls } = backend(manvi());
+      const store = createHarnessStore({ invoke: invokeFn, confirm: async () => false });
+      await store.selectModel(null);
+      await call(store);
+      const sent = calls.find((c) => c.cmd === cmd)!;
+      expect(sent.args.provider).toBeUndefined();
+      expect(sent.args).toMatchObject({ baseUrl: null, model: null });
+    },
+  );
 
   it("the Manvi writer sends the mode and shapes, then re-reads status and clears the credential answer", async () => {
     const { invokeFn, calls } = backend(manvi());
@@ -196,7 +290,10 @@ describe("the store", () => {
     const store = createHarnessStore({ invoke: live.invokeFn, confirm: async () => false });
     await store.refreshAi();
     await store.selectModel({ base_url: local.base_url, model: "llama" });
-    expect(live.calls.find((c) => c.cmd === "cmd_manvi_use")!.args).toMatchObject({ mode: "local", model: "llama" });
+    expect(live.calls.find((c) => c.cmd === "cmd_manvi_use")!.args).toMatchObject({
+      mode: "local",
+      model: "llama",
+    });
     expect(get(store).preferred).toEqual({ base_url: local.base_url, model: "llama" });
 
     const old = backend(unreadable("needs_update"));
@@ -207,11 +304,16 @@ describe("the store", () => {
     expect(get(fallbackStore).preferred).toEqual({ base_url: local.base_url, model: "llama" });
 
     // A Manvi with no chosen mode answered, so picking a model is that choice.
-    const fresh = backend(manvi({ state: "not_chosen", provider_from: "default", selection: null }));
+    const fresh = backend(
+      manvi({ state: "not_chosen", provider_from: "default", selection: null }),
+    );
     const freshStore = createHarnessStore({ invoke: fresh.invokeFn, confirm: async () => false });
     await freshStore.refreshAi();
     await freshStore.selectModel({ base_url: local.base_url, model: "llama" });
-    expect(fresh.calls.find((c) => c.cmd === "cmd_manvi_use")!.args).toMatchObject({ mode: "local", model: "llama" });
+    expect(fresh.calls.find((c) => c.cmd === "cmd_manvi_use")!.args).toMatchObject({
+      mode: "local",
+      model: "llama",
+    });
   });
 
   it("accepting the loopback consent dialog remembers GitPulse's own selection and never writes Manvi's config", async () => {
@@ -249,7 +351,10 @@ describe("the store", () => {
     expect(cloud.calls.some((c) => c.cmd === "cmd_claude_key_status")).toBe(true);
 
     const localSide = backend(localManvi());
-    const localStore = createHarnessStore({ invoke: localSide.invokeFn, confirm: async () => false });
+    const localStore = createHarnessStore({
+      invoke: localSide.invokeFn,
+      confirm: async () => false,
+    });
     await localStore.refreshAi();
     expect(localSide.calls.some((c) => c.cmd === "cmd_claude_key_status")).toBe(false);
   });

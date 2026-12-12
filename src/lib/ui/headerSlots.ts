@@ -45,7 +45,6 @@ export function reportViewBarWidth(width: number): void {
 }
 
 /** The slot, only while the bar is wide enough to take the content: otherwise null. */
-export const foldTarget: Readable<HTMLElement | null> = derived(
-  [slot, wide],
-  ([$slot, $wide]) => ($wide ? $slot : null),
+export const foldTarget: Readable<HTMLElement | null> = derived([slot, wide], ([$slot, $wide]) =>
+  $wide ? $slot : null,
 );

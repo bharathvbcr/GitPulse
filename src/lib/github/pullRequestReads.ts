@@ -21,9 +21,15 @@ export const MAX_REMEMBERED_REPOSITORIES = 64;
 
 const store = writable<ReadonlyMap<string, PullRequestRead>>(new Map());
 
-export const pullRequestReads: Readable<ReadonlyMap<string, PullRequestRead>> = { subscribe: store.subscribe };
+export const pullRequestReads: Readable<ReadonlyMap<string, PullRequestRead>> = {
+  subscribe: store.subscribe,
+};
 
-export function notePullRequests(repoPath: string, context: GitHubContext, at: number = Date.now()): void {
+export function notePullRequests(
+  repoPath: string,
+  context: GitHubContext,
+  at: number = Date.now(),
+): void {
   if (!repoPath || !context.available || context.error || context.prs_error) return;
   store.update((current) => {
     const next = new Map(current);

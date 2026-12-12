@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { computeTabLayout, stackKeyFor, type StackingOptions, type TabLayoutItem } from "./tabGroups";
+import {
+  computeTabLayout,
+  stackKeyFor,
+  type StackingOptions,
+  type TabLayoutItem,
+} from "./tabGroups";
 import { checkout, repoTab } from "./__tests__/stripFixtures";
 
 const ROOT = "/code/GitPulse";
@@ -44,7 +49,10 @@ describe("worktree stacks in the strip layout", () => {
   });
 
   it("folds aggregates across checkouts so a hidden worktree's trouble still shows", () => {
-    const counts = new Map([[wt("handoff-fix"), 2], [ROOT, 1]]);
+    const counts = new Map([
+      [wt("handoff-fix"), 2],
+      [ROOT, 1],
+    ]);
     const [stack] = computeTabLayout(tabs(), [], counts, [], ON).stacks;
     expect(stack.isDirty).toBe(true);
     expect(stack.conflictedCount).toBe(2);
@@ -70,7 +78,13 @@ describe("worktree stacks in the strip layout", () => {
   it("unfolds into a header followed by each checkout's own tab", () => {
     const key = stackKeyFor(null, `${ROOT}/.git`);
     const layout = computeTabLayout(tabs(), [], undefined, [], { enabled: true, expanded: [key] });
-    expect(drawn(layout.visibleItems)).toEqual(["{GitPulse:3}", "GitPulse", "handoff-fix", "agent-models", "Other"]);
+    expect(drawn(layout.visibleItems)).toEqual([
+      "{GitPulse:3}",
+      "GitPulse",
+      "handoff-fix",
+      "agent-models",
+      "Other",
+    ]);
     expect(layout.stacks[0].isExpanded).toBe(true);
   });
 
@@ -107,7 +121,13 @@ describe("worktree stacks in the strip layout", () => {
       checkout(ROOT, wt("d")),
     ];
     const layout = computeTabLayout(list, [], undefined, [], ON);
-    expect(drawn(layout.visibleItems)).toEqual(["[core]", "{GitPulse:2}", "[agents]", "{GitPulse:2}", "d"]);
+    expect(drawn(layout.visibleItems)).toEqual([
+      "[core]",
+      "{GitPulse:2}",
+      "[agents]",
+      "{GitPulse:2}",
+      "d",
+    ]);
     const keys = layout.stacks.map((s) => s.key);
     expect(new Set(keys).size).toBe(2);
     expect(layout.stacks.map((s) => s.group)).toEqual(["core", "agents"]);

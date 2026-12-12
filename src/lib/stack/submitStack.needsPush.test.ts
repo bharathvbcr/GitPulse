@@ -3,7 +3,11 @@ import type { BranchInfo } from "../branches/types";
 import { planStackPrChain } from "./submitStack";
 import type { StackedBranchNode } from "./types";
 
-const node = (branch_name: string, parent_branch_name: string | null, child_branch_names: string[]): StackedBranchNode => ({
+const node = (
+  branch_name: string,
+  parent_branch_name: string | null,
+  child_branch_names: string[],
+): StackedBranchNode => ({
   branch_name,
   tip_commit_id: branch_name,
   parent_branch_name,

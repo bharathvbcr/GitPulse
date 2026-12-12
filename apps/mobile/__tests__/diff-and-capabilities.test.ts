@@ -56,10 +56,7 @@ describe("Honest capability badges across harnesses", () => {
         },
       }),
     );
-    expect(badges.map((b) => b.label)).toEqual([
-      "Ungated / Native Only",
-      "Queued — Next Turn",
-    ]);
+    expect(badges.map((b) => b.label)).toEqual(["Ungated / Native Only", "Queued — Next Turn"]);
   });
 
   it("labels Codex Tier 1 as Codex App-Server and Manvi as Manvi Policy Authority", () => {
@@ -112,8 +109,8 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       [
         "@@ -118,3 +118,3 @@",
         " func main() {",
-        "-  paywall := \"testing\"",
-        "+  paywall := \"enforced\"",
+        '-  paywall := "testing"',
+        '+  paywall := "enforced"',
         " }",
       ].join("\n"),
     );
@@ -156,8 +153,16 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       ["short token", { pairing_token: "abc123" }, /pairing_token/],
       ["non-base64url token", { pairing_token: "a".repeat(21) + "+" }, /pairing_token/],
       ["oversized token", { pairing_token: "a".repeat(129) }, /pairing_token/],
-      ["16-byte host key", { host_x25519_pub_b64: Buffer.alloc(16).toString("base64") }, /32 bytes/],
-      ["33-byte host key", { host_x25519_pub_b64: Buffer.alloc(33).toString("base64") }, /32 bytes/],
+      [
+        "16-byte host key",
+        { host_x25519_pub_b64: Buffer.alloc(16).toString("base64") },
+        /32 bytes/,
+      ],
+      [
+        "33-byte host key",
+        { host_x25519_pub_b64: Buffer.alloc(33).toString("base64") },
+        /32 bytes/,
+      ],
       ["bad safety code", { safety_code: "hello" }, /safety_code/],
     ])("rejects %s", (_name, over, re) => {
       expect(() => parse(over)).toThrow(re);

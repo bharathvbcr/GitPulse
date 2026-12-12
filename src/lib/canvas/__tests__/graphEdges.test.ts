@@ -8,10 +8,7 @@ import {
   isLongConnection,
 } from "../graphEdges";
 
-function row(
-  id: string,
-  connections: Array<{ to_row_offset: number }> = [],
-): VisualCommitRow {
+function row(id: string, connections: Array<{ to_row_offset: number }> = []): VisualCommitRow {
   return {
     id,
     parent_ids: [],
@@ -46,9 +43,7 @@ describe("buildIncomingEdgeIndex", () => {
     ];
     const index = buildIncomingEdgeIndex(rows);
     const list = (t: number) =>
-      Array.from(
-        index.children.subarray(index.starts[t], index.starts[t + 1]),
-      );
+      Array.from(index.children.subarray(index.starts[t], index.starts[t + 1]));
     expect(list(2)).toEqual([1]);
     expect(list(3)).toEqual([0]);
     expect(list(0)).toEqual([]);
@@ -74,18 +69,14 @@ describe("buildIncomingEdgeIndex", () => {
     const index = buildIncomingEdgeIndex(rows);
     // Only the offset-1 edge lands inside; NaN must not corrupt the CSR fill
     // by advancing a cursor without a counted slot.
-    const list = Array.from(
-      index.children.subarray(index.starts[1], index.starts[2]),
-    );
+    const list = Array.from(index.children.subarray(index.starts[1], index.starts[2]));
     expect(list).toEqual([0]);
   });
 
   it("preserves duplicate edges from repeated parents", () => {
     const rows = [row("a", [{ to_row_offset: 1 }, { to_row_offset: 1 }]), row("b")];
     const index = buildIncomingEdgeIndex(rows);
-    const list = Array.from(
-      index.children.subarray(index.starts[1], index.starts[2]),
-    );
+    const list = Array.from(index.children.subarray(index.starts[1], index.starts[2]));
     expect(list).toEqual([0, 0]);
   });
 });

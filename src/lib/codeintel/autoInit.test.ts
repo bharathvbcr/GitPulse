@@ -9,7 +9,8 @@ function report(overrides: Partial<InitReport> = {}): InitReport {
     exclude: { status: "added", file: "/a/.git/info/exclude", pattern: "/.devmap/" },
     workspace_registry: "/a/.devmap/workspace.json",
     workspace_reason: null,
-    skipped_untrusted: [], skipped_unavailable: [],
+    skipped_untrusted: [],
+    skipped_unavailable: [],
     devmap_available: true,
     ...overrides,
   };
@@ -120,7 +121,8 @@ describe("autoInit", () => {
   });
 
   it("retries a deferred ignore check after the backoff instead of remembering it", async () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     const initialize = vi
       .fn<(repo: string, open: string[]) => Promise<InitReport>>()
       .mockResolvedValueOnce(
@@ -153,7 +155,8 @@ describe("autoInit", () => {
   });
 
   it("spreads a deferred retry upward, through the shared jitter", async () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     const shed = report({
       exclude: { status: "refused", reason: deferred },
       workspace_registry: null,
@@ -164,7 +167,12 @@ describe("autoInit", () => {
         .fn<(repo: string, open: string[]) => Promise<InitReport>>()
         .mockResolvedValueOnce(shed)
         .mockResolvedValue(report());
-      const index = createAutoInit({ debounceMs: 0, initialize, warn: () => {}, random: () => draw });
+      const index = createAutoInit({
+        debounceMs: 0,
+        initialize,
+        warn: () => {},
+        random: () => draw,
+      });
       index.setScope(scope("/a", ["/a"]));
       await vi.advanceTimersByTimeAsync(0);
       let waited = 0;
@@ -181,7 +189,8 @@ describe("autoInit", () => {
   });
 
   it("keeps initializing a different repository while one deferral is backing off", async () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     const initialize = vi.fn(async (repo: string) => {
       if (repo === "/a") {
         return report({
@@ -212,7 +221,8 @@ describe("autoInit", () => {
   });
 
   it("stops retrying a deferral that never clears", async () => {
-    const deferred = "git check-ignore deferred under load after 0.000s: background work is shed while the git spawn rate budget is low";
+    const deferred =
+      "git check-ignore deferred under load after 0.000s: background work is shed while the git spawn rate budget is low";
     const initialize = vi.fn(async () =>
       report({
         exclude: { status: "refused", reason: deferred },
@@ -272,7 +282,10 @@ describe("autoInit", () => {
       "devcouncil-init",
       "/a: cross-repository search omitted open tabs it couldn't register — /gone: Cannot access path '/gone'",
     );
-    expect(warn).not.toHaveBeenCalledWith("devcouncil-init", expect.stringContaining("has no registry"));
+    expect(warn).not.toHaveBeenCalledWith(
+      "devcouncil-init",
+      expect.stringContaining("has no registry"),
+    );
     index.reset();
   });
 
@@ -493,7 +506,8 @@ describe("blockedOnMissingTool", () => {
 
 describe("stoppedShortUnderLoad", () => {
   it("is only a probe the spawn gate did not run", () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     expect(
       stoppedShortUnderLoad(
         report({

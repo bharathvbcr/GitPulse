@@ -31,7 +31,9 @@ export function seedRebasePlan(commits: VisualCommitRow[], window = 12): Planner
  * backend rejects with the same rule, so the dialog stops it first. Pick and
  * reword keep a commit.
  */
-export function rebasePlanProblem(items: ReadonlyArray<Pick<PlannerItem, "id" | "action">>): string | null {
+export function rebasePlanProblem(
+  items: ReadonlyArray<Pick<PlannerItem, "id" | "action">>,
+): string | null {
   let hasKeptCommit = false;
   for (const item of items) {
     if (item.action === "Pick" || item.action === "Reword") {

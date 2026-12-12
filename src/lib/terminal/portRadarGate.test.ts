@@ -11,7 +11,11 @@ import {
 } from "./portRadarGate";
 
 /** Ticks the gate every 3 s for `seconds` and returns the times it probed. */
-function run(gate: ReturnType<typeof createPortRadarGate>, from: number, seconds: number): number[] {
+function run(
+  gate: ReturnType<typeof createPortRadarGate>,
+  from: number,
+  seconds: number,
+): number[] {
   const probes: number[] = [];
   for (let t = from; t < from + seconds * 1000; t += 3_000) {
     if (gate.due(t)) {

@@ -142,7 +142,8 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     label: "Fix issue",
     description: "Diagnose the root cause, fix it cleanly, and verify with tests",
     kind: "prompt",
-    insertText: "Diagnose the issue, identify the root cause, fix it cleanly, and verify with tests.",
+    insertText:
+      "Diagnose the issue, identify the root cause, fix it cleanly, and verify with tests.",
   },
   {
     id: "refactor",
@@ -465,14 +466,9 @@ export function filterAgentModels(
   const substringHits: AgentModelOption[] = [];
 
   for (const opt of options) {
-    const fields = [
-      opt.agent,
-      opt.agentLabel,
-      opt.model ?? "",
-      opt.label,
-      opt.detail,
-      opt.id,
-    ].map((value) => value.toLowerCase());
+    const fields = [opt.agent, opt.agentLabel, opt.model ?? "", opt.label, opt.detail, opt.id].map(
+      (value) => value.toLowerCase(),
+    );
 
     if (!fields.some((value) => value.includes(needle))) continue;
 

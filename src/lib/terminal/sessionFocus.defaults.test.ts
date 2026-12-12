@@ -34,7 +34,10 @@ describe("the app's own stores behind the session jump", () => {
   it("shows the repository surface, reads the tabs, and defers to the next render", async () => {
     repoStoreFocus.showRepositorySurface();
     expect(setGlobalSurface).toHaveBeenCalledWith("repository");
-    expect(repoStoreFocus.snapshot()).toEqual({ openTabs: [{ id: "t1", path: "/r/app" }], activeTabId: "t1" });
+    expect(repoStoreFocus.snapshot()).toEqual({
+      openTabs: [{ id: "t1", path: "/r/app" }],
+      activeTabId: "t1",
+    });
     await expect(repoStoreFocus.afterRender()).resolves.toBeUndefined();
   });
 
@@ -49,7 +52,11 @@ describe("the app's own stores behind the session jump", () => {
 
   it("jumps to a session in the tab already in front without switching", async () => {
     const reveal = vi.fn();
-    const outcome = await focusTerminalSession({ repoPath: "/r/app", reveal, family: null } as never);
+    const outcome = await focusTerminalSession({
+      repoPath: "/r/app",
+      reveal,
+      family: null,
+    } as never);
     expect(outcome).toEqual({ ok: true, switchedRepo: false, openedDock: true });
     expect(setGlobalSurface).toHaveBeenCalledWith("repository");
     expect(reveal).toHaveBeenCalledTimes(1);
@@ -65,7 +72,11 @@ describe("the app's own stores behind the session jump", () => {
       activeTabId: "t1",
     });
     const reveal = vi.fn();
-    const outcome = await focusTerminalSession({ repoPath: "/r/other", reveal, family: null } as never);
+    const outcome = await focusTerminalSession({
+      repoPath: "/r/other",
+      reveal,
+      family: null,
+    } as never);
     expect(outcome).toMatchObject({ ok: true, switchedRepo: true });
     expect(fakeRepoStore.activateTab).toHaveBeenCalledWith("t2");
   });
