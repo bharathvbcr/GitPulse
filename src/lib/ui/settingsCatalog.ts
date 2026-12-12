@@ -587,13 +587,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   {
     id: "agent-isolation",
-    section: "agents",
-    label: "Runtime isolation level",
-    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
+    section: "permissions",
+    label: "Security presets & runtime isolation",
+    keywords: "security preset standard local strict enterprise legacy native isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor org signer bundle egress",
   },
   {
     id: "trusted-folders",
-    section: "agents",
+    section: "permissions",
     label: "Trusted folders",
     keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
   },

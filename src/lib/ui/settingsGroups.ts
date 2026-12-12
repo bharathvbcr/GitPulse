@@ -97,7 +97,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
 
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
 
-  { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
+  { section: "agents", label: "Agent defaults", settings: ["agent-defaults"] },
   {
     section: "agents",
     label: "Sessions and limits",
@@ -126,9 +126,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
+  { section: "agents", label: "Plugins", settings: ["mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
 
+  { section: "permissions", label: "Security & isolation", settings: ["agent-isolation"] },
+  { section: "permissions", label: "Trusted folders", settings: ["trusted-folders"] },
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
   { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },

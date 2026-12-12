@@ -269,6 +269,14 @@ export interface AttemptNotice {
   tone: "progress" | "ok" | "error";
   text: string;
   at: number;
+  remediation?: {
+    action: string;
+    posture?: string;
+    run_id?: string;
+    provider?: string;
+    repo_path?: string;
+    label?: string;
+  };
 }
 
 /** Bounded like the queue: there are never more accepted attempts than this. */
@@ -281,13 +289,26 @@ const TONES: Record<AttemptNotice["phase"], AttemptNotice["tone"]> = {
 };
 
 /** Records the latest fact about one run's start, replacing the previous one. */
-export function noteAttempt(runId: string, phase: AttemptNotice["phase"], text: string, at: number = Date.now()): void {
+export function noteAttempt(
+  runId: string,
+  phase: AttemptNotice["phase"],
+  text: string,
+  at: number = Date.now(),
+  remediation?: AttemptNotice["remediation"],
+): void {
   if (!runId) return;
   const bounded = text.length > 400 ? `${text.slice(0, 399)}…` : text;
   notices.update((map) => {
     const next = new Map(map);
     next.delete(runId);
-    next.set(runId, { runId, phase, tone: TONES[phase], text: bounded, at });
+    next.set(runId, {
+      runId,
+      phase,
+      tone: TONES[phase],
+      text: bounded,
+      at,
+      ...(remediation ? { remediation } : {}),
+    });
     // Oldest first by insertion; evict from the front.
     while (next.size > MAX_NOTICES) next.delete(next.keys().next().value as string);
     return next;

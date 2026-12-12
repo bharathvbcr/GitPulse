@@ -42,7 +42,7 @@ import {
 import { handOverDetachedRun, isAdoptedSession } from "../terminal/detachedSessions";
 import { focusTerminalSession } from "../terminal/sessionFocus";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-import { explainError, findConversation, launchManagedRun, WorkbenchError, type TaskRun } from "./client";
+import { explainError, findConversation, getRepository, launchManagedRun, newID, prepareTaskRun, WorkbenchError, type Task, type TaskRun, type WorkbenchRemediation } from "./client";
 import { resolveGitRoot } from "../desktop/nativeShell";
 import { describeFailure } from "../ui/copy/describeFailure";
 import { identityKey, isCaseInsensitiveFs, normalizeRepoPath } from "../repos/paths";
@@ -595,6 +595,39 @@ export async function startPreparedAttempt(
   return startTerminal(run, label, deps);
 }
 
+/**
+ * Prepares and immediately starts an `external_terminal` fallback attempt when
+ * a managed run is refused under Container isolation posture.
+ *
+ * Lives in the module owner rather than `TaskAgentPanel` so the panel does not
+ * grow a second `prepareTaskRun` launch path and so an accepted attempt is still
+ * started even if the panel closes while preparation is in flight.
+ */
+export async function startContainerTerminalFallback(
+  task: Pick<Task, "id" | "revision">,
+  run: Pick<TaskRun, "repository_id" | "cwd" | "provider" | "permission_mode">,
+  remediation: WorkbenchRemediation,
+  deps: PreparedAttemptDeps = DEPS,
+): Promise<{ prepared: TaskRun; result: PreparedAttemptResult }> {
+  const repo = await getRepository(run.repository_id);
+  const repoPath = remediation.repo_path || run.cwd;
+  const prepared = await prepareTaskRun({
+    kind: "external_terminal",
+    id: newID(),
+    request_id: newID(),
+    task_id: task.id,
+    source_revision: task.revision,
+    repository_id: repo.id,
+    repository_revision: repo.revision,
+    repo_path: repoPath,
+    provider: run.provider,
+    permission_mode: run.permission_mode,
+    acknowledge_bypass: run.permission_mode === "bypass",
+  });
+  const result = await startPreparedAttempt(prepared, {}, deps);
+  return { prepared, result };
+}
+
 async function startManaged(
   run: TaskRun,
   label: string,
@@ -615,8 +648,12 @@ async function startManaged(
     }
     return { ok: true, run: started };
   } catch (cause) {
-    const error = `${startFailure(`managed ${label}`, explainError(cause))} Start or recover managed run retries this same run.`;
-    noteAttempt(run.id, "failed", error, deps.now());
+    const remediation = cause instanceof WorkbenchError ? cause.remediation : undefined;
+    const isContainerFallback = remediation?.action === "launch_container_terminal";
+    const error = isContainerFallback
+      ? startFailure(`managed ${label}`, explainError(cause))
+      : `${startFailure(`managed ${label}`, explainError(cause))} Start or recover managed run retries this same run.`;
+    noteAttempt(run.id, "failed", error, deps.now(), remediation);
     deps.toast.error(error);
     return { ok: false, run, error };
   }

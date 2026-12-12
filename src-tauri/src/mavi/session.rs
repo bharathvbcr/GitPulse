@@ -121,6 +121,194 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Effective runtime isolation applied when this session launched, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+}
+
+/// Applies Waylode's active isolation policy to a local Mavi Claude stream-json
+/// launch using provider-first containment (`provider_sandbox.rs`).
+///
+/// - `Native`: returns `args` unchanged with `None`.
+/// - `Contained`: rejects bypass flags, resolves `ProviderClaude` settings
+///   (`sandbox` + `permissions`), and merges them into `--settings`.
+/// - `Container`: fails closed with a clear remediation message directing the
+///   user to launch a containerized terminal tab or switch to `Standard Local`.
+pub(crate) fn apply_contained_isolation_for_claude(
+    args: Vec<String>,
+    mode: &str,
+    repo_root: &std::path::Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<
+    (
+        Vec<String>,
+        Option<crate::isolation::policy::EffectiveIsolation>,
+    ),
+    String,
+> {
+    use crate::isolation::policy::IsolationPosture;
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+    };
+
+    match policy.posture {
+        IsolationPosture::Native => Ok((args, None)),
+        IsolationPosture::Container => Err(
+            "Mavi stream-json sessions do not run inside Container posture yet. Launch a containerized terminal tab for this repository, or switch runtime isolation to Standard Local (Contained)."
+                .to_owned(),
+        ),
+        IsolationPosture::Contained => {
+            reject_bypass_args(&args)?;
+            let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+            let home_dir = crate::workbench::terminal_command::home_dir_best_effort();
+            let strategy = resolve_contained_strategy(
+                Some("claude"),
+                Some(mode),
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+            let mut updated = args;
+            for (key, value) in strategy.claude_settings_entries() {
+                crate::workbench::terminal_command::merge_settings_value_into_args(
+                    &mut updated,
+                    key,
+                    value,
+                )?;
+            }
+            Ok((updated, Some(strategy.spawn_spec.effective())))
+        }
+    }
+}
+
+/// Validates and enforces the active isolation policy for a local Mavi Codex session.
+pub(crate) fn enforce_isolation_for_codex(
+    mode: &str,
+    sandbox_mode: &mut crate::remote::codex_app_server::CodexSandboxMode,
+    repo_root: &std::path::Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<Option<crate::isolation::policy::EffectiveIsolation>, String> {
+    use crate::isolation::policy::IsolationPosture;
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, resolve_contained_strategy,
+    };
+    use crate::remote::codex_app_server::CodexSandboxMode;
+
+    match policy.posture {
+        IsolationPosture::Native => Ok(None),
+        IsolationPosture::Container => Err(
+            "Mavi Codex sessions do not run inside Container posture yet. Launch a containerized terminal tab for this repository, or switch runtime isolation to Standard Local (Contained)."
+                .to_owned(),
+        ),
+        IsolationPosture::Contained => {
+            let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+            let home_dir = crate::workbench::terminal_command::home_dir_best_effort();
+            let strategy = resolve_contained_strategy(
+                Some("codex"),
+                Some(mode),
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+            if *sandbox_mode == CodexSandboxMode::DangerFullAccess {
+                *sandbox_mode = CodexSandboxMode::WorkspaceWrite;
+            }
+            Ok(Some(strategy.spawn_spec.effective()))
+        }
+    }
+}
+
+/// Applies provider-first or OS sandbox containment (`os_sandbox.rs`) to a local
+/// Mavi ACP custom launcher session.
+pub(crate) fn enforce_isolation_for_acp(
+    cfg: &mut crate::acp::AcpLaunchConfig,
+    mode: &str,
+    repo_root: &std::path::Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<
+    (
+        Option<crate::isolation::policy::EffectiveIsolation>,
+        Option<crate::terminal::ProxyThreadGuard>,
+    ),
+    String,
+> {
+    use crate::isolation::policy::IsolationPosture;
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+    };
+
+    match policy.posture {
+        IsolationPosture::Native => Ok((None, None)),
+        IsolationPosture::Container => Err(
+            "Mavi ACP sessions do not run inside Container posture yet. Launch a containerized terminal tab for this repository, or switch runtime isolation to Standard Local (Contained)."
+                .to_owned(),
+        ),
+        IsolationPosture::Contained => {
+            reject_bypass_args(&cfg.args)?;
+            let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+            let home_dir = crate::workbench::terminal_command::home_dir_best_effort();
+            let mut strategy = resolve_contained_strategy(
+                Some(&cfg.program),
+                Some(mode),
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+            let mut proxy_guard: Option<crate::terminal::ProxyThreadGuard> = None;
+            if strategy.needs_os_sandbox {
+                // Under Linux bwrap, Allowlist falls back to OS isolation without an
+                // external proxy port; under macOS Seatbelt, Allowlist requires a
+                // loopback proxy port. Start a supervised egress proxy if needed.
+                let mut proxy_url_override: Option<String> = None;
+                if strategy.spawn_spec.starts_egress_proxy() {
+                    let auth_token = crate::terminal::orchestrate::mint_session_token()
+                        .map_err(|e| format!("failed to mint egress proxy token: {e}"))?;
+                    let proxy = crate::terminal::spawn_egress_proxy_thread(
+                        strategy.spawn_spec.egress.clone(),
+                        crate::isolation::egress_proxy::ProxySecretStore::default(),
+                        auth_token.clone(),
+                    )?;
+                    proxy_url_override =
+                        Some(format!("http://waylode:{auth_token}@{}", proxy.addr));
+                    strategy.spawn_spec.egress_proxy_addr = Some(proxy.addr);
+                    proxy_guard = Some(crate::terminal::ProxyThreadGuard::new(proxy.shutdown));
+                }
+                let wrapped = crate::isolation::os_sandbox::wrap_command(
+                    &cfg.program,
+                    &cfg.args,
+                    &strategy.spawn_spec,
+                )?;
+                cfg.program = wrapped.program;
+                cfg.args = wrapped.args;
+                for key in wrapped.env_remove {
+                    cfg.env.remove(key);
+                }
+                for (k, v) in wrapped.env {
+                    cfg.env.insert(k, v);
+                }
+                if let Some(proxy_url) = proxy_url_override {
+                    for key in [
+                        "HTTP_PROXY",
+                        "HTTPS_PROXY",
+                        "ALL_PROXY",
+                        "http_proxy",
+                        "https_proxy",
+                        "all_proxy",
+                    ] {
+                        cfg.env.insert(key.to_owned(), proxy_url.clone());
+                    }
+                }
+            } else if !strategy.extra_args.is_empty() {
+                let mut merged = strategy.extra_args.clone();
+                merged.extend(cfg.args.iter().cloned());
+                cfg.args = merged;
+            }
+            Ok((Some(strategy.spawn_spec.effective()), proxy_guard))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,6 +422,8 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Supervised egress proxy guard kept alive for OS-sandboxed ACP sessions.
+    _egress_proxy: Option<crate::terminal::ProxyThreadGuard>,
     emit: Emit,
 }
 
@@ -358,6 +548,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            _egress_proxy: None,
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -412,6 +603,7 @@ impl Session {
             model.clone(),
             emit,
             resumed.clone(),
+            None,
             ctrl_tx,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
@@ -419,6 +611,7 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -427,6 +620,7 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+        egress_proxy: Option<crate::terminal::ProxyThreadGuard>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -438,6 +632,7 @@ impl Session {
             model.clone(),
             emit,
             None,
+            egress_proxy,
             ctrl_tx,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
@@ -453,6 +648,7 @@ impl Session {
         model: Option<String>,
         emit: Emit,
         resumed: Option<String>,
+        egress_proxy: Option<crate::terminal::ProxyThreadGuard>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
@@ -499,6 +695,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            _egress_proxy: egress_proxy,
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -729,6 +926,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            effective_isolation: None,
         }
     }
 
@@ -3326,5 +3524,62 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[test]
+    fn mavi_contained_isolation_wraps_claude_codex_and_refuses_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let contained = crate::isolation::policy::IsolationPolicy::standard_local();
+        let (claude_args, claude_eff) = apply_contained_isolation_for_claude(
+            vec![
+                "--print".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ],
+            "edit",
+            &root,
+            &contained,
+        )
+        .expect("Contained posture should succeed for Mavi Claude sessions");
+        assert!(
+            claude_args.iter().any(|a| a == "--settings"),
+            "Contained Claude launch must inject --settings sandbox/permissions JSON"
+        );
+        let eff = claude_eff.expect("effective isolation reported");
+        assert_eq!(
+            eff.posture,
+            crate::isolation::policy::IsolationPosture::Contained
+        );
+        assert_eq!(
+            eff.owner,
+            crate::isolation::policy::SandboxOwner::ProviderClaude
+        );
+
+        let mut codex_sandbox = crate::remote::codex_app_server::CodexSandboxMode::DangerFullAccess;
+        let codex_eff = enforce_isolation_for_codex("edit", &mut codex_sandbox, &root, &contained)
+            .expect("Contained posture should succeed for Mavi Codex sessions")
+            .expect("effective isolation reported");
+        assert_eq!(
+            codex_sandbox,
+            crate::remote::codex_app_server::CodexSandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            codex_eff.owner,
+            crate::isolation::policy::SandboxOwner::ProviderCodex
+        );
+
+        let container = crate::isolation::policy::IsolationPolicy::strict_enterprise();
+        assert!(
+            apply_contained_isolation_for_claude(vec!["--print".into()], "edit", &root, &container)
+                .is_err(),
+            "Container posture must fail closed for Mavi Claude sessions"
+        );
+        assert!(
+            enforce_isolation_for_codex("edit", &mut codex_sandbox, &root, &container).is_err(),
+            "Container posture must fail closed for Mavi Codex sessions"
+        );
     }
 }

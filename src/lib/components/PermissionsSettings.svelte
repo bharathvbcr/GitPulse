@@ -385,7 +385,7 @@
 
     {#if trustedRepos.length === 0}
       <p class="text-micro text-textMuted" data-testid="permissions-trusted-empty">
-        No individual repository approvals are recorded. Repositories inside a trusted folder (Settings, Agents, Trusted folders) are trusted without one. A repository whose Git setup runs no code opens for Git and read-only tools without asking; scripts, installs, agents and terminals in it still need your approval.
+        No individual repository approvals are recorded. Repositories inside a trusted folder above are trusted without one. A repository whose Git setup runs no code opens for Git and read-only tools without asking; scripts, installs, agents and terminals in it still need your approval.
       </p>
     {:else}
       <div class="flex flex-col gap-2" data-testid="permissions-trusted-list">

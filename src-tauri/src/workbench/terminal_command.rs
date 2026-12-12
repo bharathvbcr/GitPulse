@@ -657,7 +657,7 @@ fn caller_settings_at(args: &[String]) -> Option<usize> {
 /// Fails closed if `--settings=...` is used, if multiple `--settings` flags appear before
 /// `--`, or if `--settings` was provided as a non-JSON path/invalid JSON so a Contained
 /// Claude Code launch never silently proceeds without sandbox/permission rules.
-fn merge_settings_value_into_args(
+pub(crate) fn merge_settings_value_into_args(
     args: &mut Vec<String>,
     key: &str,
     value: serde_json::Value,
@@ -712,7 +712,7 @@ fn merge_settings_value_into_args(
     Ok(())
 }
 
-fn home_dir_best_effort() -> Option<std::path::PathBuf> {
+pub(crate) fn home_dir_best_effort() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)

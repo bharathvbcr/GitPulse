@@ -37,8 +37,8 @@ pub use policy::{
     protected_git_admin_rel_paths, recommend_container_limits, resolve_core_hooks_path,
     resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation,
     EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
-    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
-    SignedEnterpriseFloorBundle,
+    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner, SecurityPreset,
+    SecurityPresetDescriptor, SignedEnterpriseFloorBundle,
 };
 pub use provider_sandbox::{
     build_claude_permissions_value, build_claude_sandbox_settings, build_claude_sandbox_value,

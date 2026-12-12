@@ -671,14 +671,14 @@ struct SessionEntry {
     last_output_ms: Arc<AtomicU64>,
 }
 
-struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+pub(crate) struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
 
 impl ProxyThreadGuard {
-    fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
+    pub(crate) fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
         Self(Mutex::new(Some(tx)))
     }
 
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         if let Some(tx) = self
             .0
             .lock()
@@ -804,12 +804,12 @@ impl Drop for ContainerLaneGuard {
     }
 }
 
-struct EgressProxyThread {
-    addr: String,
-    shutdown: std::sync::mpsc::Sender<()>,
+pub(crate) struct EgressProxyThread {
+    pub(crate) addr: String,
+    pub(crate) shutdown: std::sync::mpsc::Sender<()>,
 }
 
-fn spawn_egress_proxy_thread(
+pub(crate) fn spawn_egress_proxy_thread(
     policy: crate::isolation::policy::EgressPolicy,
     secrets: crate::isolation::egress_proxy::ProxySecretStore,
     auth_token: String,
