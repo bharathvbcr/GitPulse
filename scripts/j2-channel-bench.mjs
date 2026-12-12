@@ -362,14 +362,24 @@ async function main() {
   const pageHtml = buildBenchPageHtml();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    if (url.pathname === "/__j2_page") {
+    // The request's route, not a filesystem path.
+    const { pathname: route } = url;
+    if (route === "/__j2_page") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(pageHtml);
       return;
     }
-    if (url.pathname === "/__j2_fetch") {
+    if (route === "/__j2_fetch") {
+      // Only a size the bench prepared is served: the request names the size,
+      // and allocating whatever it names would let one request ask for any
+      // amount of memory.
       const size = Number(url.searchParams.get("size") || "64");
-      const buf = payloadBuffers.get(size) || Buffer.alloc(size);
+      const buf = payloadBuffers.get(size);
+      if (!buf) {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`unknown payload size; expected one of ${[...payloadBuffers.keys()].join(", ")}`);
+        return;
+      }
       res.writeHead(200, {
         "Content-Type": "application/octet-stream",
         "Content-Length": String(buf.length),
@@ -378,7 +388,7 @@ async function main() {
       res.end(buf);
       return;
     }
-    if (url.pathname === "/__j2_report" && req.method === "POST") {
+    if (route === "/__j2_report" && req.method === "POST") {
       let body = "";
       req.setEncoding("utf8");
       req.on("data", (chunk) => {

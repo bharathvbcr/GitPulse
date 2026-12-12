@@ -937,7 +937,7 @@ jobs:
             const file = path.join(process.env.RUNNER_TEMP, "tauri-headless-before-bundle.json");
             fs.writeFileSync(file, JSON.stringify({
               build: {
-                beforeBundleCommand: "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd"
+                beforeBundleCommand: "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-github-app --bin waylode-browserd"
               }
             }));
             process.stdout.write(file);
@@ -967,7 +967,7 @@ jobs:
           # `--` hands the rest to cargo: the shipping build resolves exactly
           # the committed Cargo.lock, not whatever it would resolve today.
           # `--config` runs `beforeBundleCommand` after `cargo build` so the
-          # four headless binaries are rebuilt without `gui` before bundling.
+          # six headless binaries are rebuilt without `gui` before bundling.
           # The sidecar `--config` adds the bundled DevCouncil binaries.
           args: ${{ matrix.args }} --config "${{ steps.headless_config.outputs.path }}" ${{ steps.bundle_args.outputs.args }} --config ${{ steps.sidecar_config.outputs.config }} -- --locked --bin waylode ${{ steps.bundle_args.outputs.cargo_args }}
 
@@ -1209,7 +1209,7 @@ jobs:
             const file = path.join(process.env.RUNNER_TEMP, "tauri-headless-before-bundle.json");
             fs.writeFileSync(file, JSON.stringify({
               build: {
-                beforeBundleCommand: "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd"
+                beforeBundleCommand: "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-github-app --bin waylode-browserd"
               }
             }));
             process.stdout.write(file);
@@ -1616,10 +1616,10 @@ jobs:
         run: |
           set -euo pipefail
           # Tauri CLI 2.x passes `--bins` to Cargo, so run `tauri build --no-bundle`
-          # first and then rebuild the four headless binaries with `--no-default-features`
+          # first and then rebuild the six headless binaries with `--no-default-features`
           # so the staged companion binaries stay free of GUI crates and symbols.
           bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked --bin waylode
-          cargo build --manifest-path src-tauri/Cargo.toml --release --target "$TRIPLE" --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd
+          cargo build --manifest-path src-tauri/Cargo.toml --release --target "$TRIPLE" --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-github-app --bin waylode-browserd
 
       - name: Confirm The Build Did Not Rebuild The Frontend
         run: |
@@ -1918,7 +1918,7 @@ jobs:
 
           identities=$(security find-identity -v -p codesigning "$keychain")
           echo "$identities"
-          if ! printf '%s\n' "$identities" | grep -q "Developer ID Application:"; then
+          if ! grep -q "Developer ID Application:" <<< "$identities"; then
             echo "::error::Imported keychain contains no valid Developer ID Application identity."
             exit 1
           fi
@@ -1982,9 +1982,9 @@ jobs:
             bin_path="$app/Contents/MacOS/$bin"
             codesign --verify --strict --verbose=2 "$bin_path"
             info=$(codesign -dvv "$bin_path" 2>&1)
-            printf '%s\n' "$info" | grep -q "Authority=Developer ID Application:" || { echo "::error::$bin_path is not signed with Developer ID Application"; exit 1; }
-            printf '%s\n' "$info" | grep -q "runtime" || { echo "::error::$bin_path lacks Hardened Runtime flag"; exit 1; }
-            printf '%s\n' "$info" | grep -q "Timestamp=" || { echo "::error::$bin_path lacks a secure timestamp"; exit 1; }
+            grep -q "Authority=Developer ID Application:" <<< "$info" || { echo "::error::$bin_path is not signed with Developer ID Application"; exit 1; }
+            grep -q "runtime" <<< "$info" || { echo "::error::$bin_path lacks Hardened Runtime flag"; exit 1; }
+            grep -q "Timestamp=" <<< "$info" || { echo "::error::$bin_path lacks a secure timestamp"; exit 1; }
           done < <(node --input-type=module -e 'import { readFileSync } from "node:fs"; import { declaredBinaryNames } from "./scripts/check-release-assets.mjs"; for (const n of declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"))) console.log(n);')
 
           spctl --assess --type execute --verbose "$app"
@@ -1992,8 +1992,8 @@ jobs:
 
           codesign --verify --verbose=2 "$dmg"
           dmg_info=$(codesign -dvv "$dmg" 2>&1)
-          printf '%s\n' "$dmg_info" | grep -q "Authority=Developer ID Application:" || { echo "::error::$dmg is not signed with Developer ID Application"; exit 1; }
-          printf '%s\n' "$dmg_info" | grep -q "Timestamp=" || { echo "::error::$dmg lacks a secure timestamp"; exit 1; }
+          grep -q "Authority=Developer ID Application:" <<< "$dmg_info" || { echo "::error::$dmg is not signed with Developer ID Application"; exit 1; }
+          grep -q "Timestamp=" <<< "$dmg_info" || { echo "::error::$dmg lacks a secure timestamp"; exit 1; }
           spctl --assess --type open --context context:primary-signature --verbose "$dmg"
           xcrun stapler validate "$dmg"
 
@@ -2403,8 +2403,8 @@ jobs:
           subject-path: ${{ steps.manifest.outputs.path }}
 
   # Isolated keyless signing job: holds id-token: write only to mint a
-  # short-lived Sigstore Fulcio certificate for SHA256SUMS.txt, and never runs
-  # bun install or third-party SBOM generators.
+  # short-lived Sigstore Fulcio certificate for SHA256SUMS.txt, and never
+  # installs frontend dependencies or runs third-party SBOM generators.
   sign:
     name: Sign Checksums Manifest
     needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, publish, attest]

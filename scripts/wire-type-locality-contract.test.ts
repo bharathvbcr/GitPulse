@@ -65,6 +65,11 @@ function body(source: string, from: number): string {
 function wireShapedTypesIn(source: string): string[] {
   const found: string[] = [];
   for (const match of source.matchAll(DECLARATION)) {
+    // A declaration that ends before any brace opens (`type Invoke = <T>(...)
+    // => Promise<T>;`) has no body; the next brace belongs to whatever follows.
+    const declared = (match.index ?? 0) + match[0].length - 1;
+    const open = source.indexOf("{", declared);
+    if (open === -1 || source.slice(declared, open).includes(";")) continue;
     const fields = new Set(
       [...body(source, match.index ?? 0).matchAll(/^\s*(\w+_\w+)\s*\??\s*:/gm)].map((f) => f[1]),
     );

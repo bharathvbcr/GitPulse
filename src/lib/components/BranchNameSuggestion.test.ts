@@ -34,7 +34,9 @@ describe("BranchNameSuggestion", () => {
     expect(functionBody(source, "suggestBranch")).toContain('branchError = describeFailureText({ verb: "suggest", object: "a branch name" }, err);');
     expect(source).toContain("branchWarnings = result.warnings;");
     expect(source).toContain("{#each branchWarnings as warning}");
-    expect(source).toContain('<div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>');
+    // One alert for both failures; a secret-scan refusal only changes how
+    // the same notice is set (preformatted, with its own test id).
+    expect(source).toMatch(/<div\s+class="gp-notice [^>]*data-tone="danger"[^>]*role="alert"\s*>\{branchError\}<\/div>/);
   });
 
   it("is safe inside the worktree form: no button submits it and Enter does not", () => {

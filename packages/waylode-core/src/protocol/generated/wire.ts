@@ -96,6 +96,131 @@ function expectArray<T>(
   return value.map((item, idx) => parseItem(item, idx));
 }
 
+export const AGENT_LIFECYCLE_ACTIONS = [
+  "interrupt",
+  "stop",
+  "resume",
+] as const;
+
+export type AgentLifecycleAction = (typeof AGENT_LIFECYCLE_ACTIONS)[number];
+
+const AGENT_LIFECYCLE_ACTIONS_SET = new Set<string>(AGENT_LIFECYCLE_ACTIONS);
+
+export function isAgentLifecycleAction(value: unknown): value is AgentLifecycleAction {
+  return typeof value === "string" && AGENT_LIFECYCLE_ACTIONS_SET.has(value);
+}
+
+export function parseAgentLifecycleAction(value: unknown, path = "AgentLifecycleAction"): AgentLifecycleAction {
+  if (!isAgentLifecycleAction(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid AgentLifecycleAction at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export interface AgentLifecycleReq {
+  action: AgentLifecycleAction;
+  request_id: string;
+  session_key: string;
+  signed: SignedAgentLifecycle;
+}
+
+export function parseAgentLifecycleReq(value: unknown, path = "AgentLifecycleReq"): AgentLifecycleReq {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_action = obj["action"];
+  out["action"] = parseAgentLifecycleAction(raw_action, `${path}.action`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_signed = obj["signed"];
+  out["signed"] = parseSignedAgentLifecycle(raw_signed, `${path}.signed`);
+  return out as unknown as AgentLifecycleReq;
+}
+
+export function isAgentLifecycleReq(value: unknown): value is AgentLifecycleReq {
+  try {
+    parseAgentLifecycleReq(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface AgentLifecycleResp {
+  action: AgentLifecycleAction;
+  fully_idle?: boolean;
+  presence?: string;
+  reason?: string;
+  request_id: string;
+  session_key: string;
+  status: AgentLifecycleStatus;
+  updated_at_ms: number;
+}
+
+export function parseAgentLifecycleResp(value: unknown, path = "AgentLifecycleResp"): AgentLifecycleResp {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_action = obj["action"];
+  out["action"] = parseAgentLifecycleAction(raw_action, `${path}.action`);
+  const raw_fully_idle = obj["fully_idle"];
+  if (raw_fully_idle !== undefined && raw_fully_idle !== null) {
+    out["fully_idle"] = expectBoolean(raw_fully_idle, `${path}.fully_idle`);
+  }
+  const raw_presence = obj["presence"];
+  if (raw_presence !== undefined && raw_presence !== null) {
+    out["presence"] = expectString(raw_presence, `${path}.presence`);
+  }
+  const raw_reason = obj["reason"];
+  if (raw_reason !== undefined && raw_reason !== null) {
+    out["reason"] = expectString(raw_reason, `${path}.reason`);
+  }
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_status = obj["status"];
+  out["status"] = parseAgentLifecycleStatus(raw_status, `${path}.status`);
+  const raw_updated_at_ms = obj["updated_at_ms"];
+  out["updated_at_ms"] = expectInteger(raw_updated_at_ms, `${path}.updated_at_ms`, undefined, undefined);
+  return out as unknown as AgentLifecycleResp;
+}
+
+export function isAgentLifecycleResp(value: unknown): value is AgentLifecycleResp {
+  try {
+    parseAgentLifecycleResp(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const AGENT_LIFECYCLE_STATUSES = [
+  "applied",
+  "unsupported",
+  "not_found",
+  "rejected",
+] as const;
+
+export type AgentLifecycleStatus = (typeof AGENT_LIFECYCLE_STATUSES)[number];
+
+const AGENT_LIFECYCLE_STATUSES_SET = new Set<string>(AGENT_LIFECYCLE_STATUSES);
+
+export function isAgentLifecycleStatus(value: unknown): value is AgentLifecycleStatus {
+  return typeof value === "string" && AGENT_LIFECYCLE_STATUSES_SET.has(value);
+}
+
+export function parseAgentLifecycleStatus(value: unknown, path = "AgentLifecycleStatus"): AgentLifecycleStatus {
+  if (!isAgentLifecycleStatus(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid AgentLifecycleStatus at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 export const APPROVAL_CHANNELS = [
   "presence_gated_hook",
   "codex_app_server",
@@ -284,14 +409,79 @@ export function isApprovalTicket(value: unknown): value is ApprovalTicket {
   }
 }
 
+export interface BlastRadiusSummary {
+  affected_tests: string[];
+  direct_callers: number;
+  impacted_files: string[];
+  target_symbol: string;
+  truncated: boolean;
+  unattributed_count: number;
+  walk_incomplete: boolean;
+}
+
+export function parseBlastRadiusSummary(value: unknown, path = "BlastRadiusSummary"): BlastRadiusSummary {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_affected_tests = obj["affected_tests"];
+  if (raw_affected_tests === undefined) {
+    out["affected_tests"] = [];
+  } else {
+    out["affected_tests"] = expectArray(raw_affected_tests, `${path}.affected_tests`, (item, idx) => expectString(item, `${`${path}.affected_tests`}[${idx}]`));
+  }
+  const raw_direct_callers = obj["direct_callers"];
+  if (raw_direct_callers === undefined) {
+    out["direct_callers"] = 0;
+  } else {
+    out["direct_callers"] = expectInteger(raw_direct_callers, `${path}.direct_callers`, 0, undefined);
+  }
+  const raw_impacted_files = obj["impacted_files"];
+  if (raw_impacted_files === undefined) {
+    out["impacted_files"] = [];
+  } else {
+    out["impacted_files"] = expectArray(raw_impacted_files, `${path}.impacted_files`, (item, idx) => expectString(item, `${`${path}.impacted_files`}[${idx}]`));
+  }
+  const raw_target_symbol = obj["target_symbol"];
+  out["target_symbol"] = expectString(raw_target_symbol, `${path}.target_symbol`);
+  const raw_truncated = obj["truncated"];
+  if (raw_truncated === undefined) {
+    out["truncated"] = false;
+  } else {
+    out["truncated"] = expectBoolean(raw_truncated, `${path}.truncated`);
+  }
+  const raw_unattributed_count = obj["unattributed_count"];
+  if (raw_unattributed_count === undefined) {
+    out["unattributed_count"] = 0;
+  } else {
+    out["unattributed_count"] = expectInteger(raw_unattributed_count, `${path}.unattributed_count`, 0, undefined);
+  }
+  const raw_walk_incomplete = obj["walk_incomplete"];
+  if (raw_walk_incomplete === undefined) {
+    out["walk_incomplete"] = false;
+  } else {
+    out["walk_incomplete"] = expectBoolean(raw_walk_incomplete, `${path}.walk_incomplete`);
+  }
+  return out as unknown as BlastRadiusSummary;
+}
+
+export function isBlastRadiusSummary(value: unknown): value is BlastRadiusSummary {
+  try {
+    parseBlastRadiusSummary(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface CapabilitySet {
   approval_channel: ApprovalChannel;
   harness: string;
   pty_input_enabled: boolean;
   queued_steering_ttl_sec?: number;
+  stop_channel?: StopChannel;
   supports_active_steering: boolean;
   supports_idle_wake: boolean;
   supports_remote_approval: boolean;
+  supports_remote_stop: boolean;
   ungated: boolean;
 }
 
@@ -312,12 +502,22 @@ export function parseCapabilitySet(value: unknown, path = "CapabilitySet"): Capa
   if (raw_queued_steering_ttl_sec !== undefined && raw_queued_steering_ttl_sec !== null) {
     out["queued_steering_ttl_sec"] = expectInteger(raw_queued_steering_ttl_sec, `${path}.queued_steering_ttl_sec`, 0, undefined);
   }
+  const raw_stop_channel = obj["stop_channel"];
+  if (raw_stop_channel !== undefined && raw_stop_channel !== null) {
+    out["stop_channel"] = parseStopChannel(raw_stop_channel, `${path}.stop_channel`);
+  }
   const raw_supports_active_steering = obj["supports_active_steering"];
   out["supports_active_steering"] = expectBoolean(raw_supports_active_steering, `${path}.supports_active_steering`);
   const raw_supports_idle_wake = obj["supports_idle_wake"];
   out["supports_idle_wake"] = expectBoolean(raw_supports_idle_wake, `${path}.supports_idle_wake`);
   const raw_supports_remote_approval = obj["supports_remote_approval"];
   out["supports_remote_approval"] = expectBoolean(raw_supports_remote_approval, `${path}.supports_remote_approval`);
+  const raw_supports_remote_stop = obj["supports_remote_stop"];
+  if (raw_supports_remote_stop === undefined) {
+    out["supports_remote_stop"] = false;
+  } else {
+    out["supports_remote_stop"] = expectBoolean(raw_supports_remote_stop, `${path}.supports_remote_stop`);
+  }
   const raw_ungated = obj["ungated"];
   out["ungated"] = expectBoolean(raw_ungated, `${path}.ungated`);
   return out as unknown as CapabilitySet;
@@ -343,13 +543,31 @@ export const CONTROL_PLANE_EVENT_TYPES = [
   "steering_confirm_req",
   "steering_confirm_resp",
   "steering_expired",
+  "session_stop_req",
+  "session_stop_ack",
   "cursor_gap",
   "snapshot_resync_req",
+  "pty_subscribe",
+  "pty_snapshot",
   "pty_output",
+  "pty_unlock_session",
   "pty_input",
+  "pty_resize",
   "revocation_list_update",
+  "session_diff_req",
+  "session_diff_resp",
+  "agent_lifecycle_req",
+  "agent_lifecycle_resp",
   "ping",
   "pong",
+  "workspace_inspect_req",
+  "workspace_stream_chunk",
+  "workspace_stream_ack",
+  "workspace_tx_plan_req",
+  "workspace_tx_plan_resp",
+  "workspace_tx_commit_req",
+  "workspace_tx_step_receipt",
+  "workspace_tx_result",
 ] as const;
 
 export type ControlPlaneEvent =
@@ -402,6 +620,14 @@ export type ControlPlaneEvent =
       type: "steering_expired";
     }
   | {
+      req: SessionStopReq;
+      type: "session_stop_req";
+    }
+  | {
+      ack: SessionStopAck;
+      type: "session_stop_ack";
+    }
+  | {
       current_epoch: number;
       latest_seq: number;
       oldest_available_seq: number;
@@ -412,10 +638,29 @@ export type ControlPlaneEvent =
       type: "snapshot_resync_req";
     }
   | {
+      max_snapshot_bytes?: number;
+      session_key: string;
+      type: "pty_subscribe";
+    }
+  | {
+      cols: number;
+      data_b64: string;
+      rows: number;
+      session_key: string;
+      truncated: boolean;
+      type: "pty_snapshot";
+    }
+  | {
       chunk_seq: number;
       data_b64: string;
       session_key: string;
       type: "pty_output";
+    }
+  | {
+      consent_grant_id: string;
+      session_key: string;
+      step_up: SignedApprovalDecision;
+      type: "pty_unlock_session";
     }
   | {
       consent_grant_id: string;
@@ -424,8 +669,31 @@ export type ControlPlaneEvent =
       type: "pty_input";
     }
   | {
+      cols: number;
+      consent_grant_id?: string;
+      rows: number;
+      session_key: string;
+      type: "pty_resize";
+    }
+  | {
       list: SignedRevocationList;
       type: "revocation_list_update";
+    }
+  | {
+      req: SessionDiffReq;
+      type: "session_diff_req";
+    }
+  | {
+      resp: SessionDiffResp;
+      type: "session_diff_resp";
+    }
+  | {
+      req: AgentLifecycleReq;
+      type: "agent_lifecycle_req";
+    }
+  | {
+      resp: AgentLifecycleResp;
+      type: "agent_lifecycle_resp";
     }
   | {
       ts_ms: number;
@@ -434,6 +702,38 @@ export type ControlPlaneEvent =
   | {
       ts_ms: number;
       type: "pong";
+    }
+  | {
+      req: WorkspaceInspectReq;
+      type: "workspace_inspect_req";
+    }
+  | {
+      chunk: WorkspaceStreamChunk;
+      type: "workspace_stream_chunk";
+    }
+  | {
+      ack: WorkspaceStreamAck;
+      type: "workspace_stream_ack";
+    }
+  | {
+      req: WorkspaceTxPlanReq;
+      type: "workspace_tx_plan_req";
+    }
+  | {
+      plan: WorkspaceTxPlan;
+      type: "workspace_tx_plan_resp";
+    }
+  | {
+      commit: SignedWorkspaceTxCommit;
+      type: "workspace_tx_commit_req";
+    }
+  | {
+      receipt: WorkspaceStepReceipt;
+      type: "workspace_tx_step_receipt";
+    }
+  | {
+      result: WorkspaceTxResult;
+      type: "workspace_tx_result";
     };
 
 export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent"): ControlPlaneEvent {
@@ -546,6 +846,24 @@ export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent
       out["type"] = expectLiteral(raw_type, "steering_expired", `${path}.type`);
       return out as unknown as ControlPlaneEvent;
     }
+    case "session_stop_req": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_req = obj["req"];
+      out["req"] = parseSessionStopReq(raw_req, `${path}.req`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "session_stop_req", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "session_stop_ack": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_ack = obj["ack"];
+      out["ack"] = parseSessionStopAck(raw_ack, `${path}.ack`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "session_stop_ack", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
     case "cursor_gap": {
       const obj = expectPlainObject(value, path);
       const out: Record<string, unknown> = {};
@@ -568,6 +886,48 @@ export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent
       out["type"] = expectLiteral(raw_type, "snapshot_resync_req", `${path}.type`);
       return out as unknown as ControlPlaneEvent;
     }
+    case "pty_subscribe": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_max_snapshot_bytes = obj["max_snapshot_bytes"];
+      if (raw_max_snapshot_bytes !== undefined && raw_max_snapshot_bytes !== null) {
+        out["max_snapshot_bytes"] = expectInteger(raw_max_snapshot_bytes, `${path}.max_snapshot_bytes`, 0, undefined);
+      }
+      const raw_session_key = obj["session_key"];
+      out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "pty_subscribe", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "pty_snapshot": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_cols = obj["cols"];
+      if (raw_cols === undefined) {
+        out["cols"] = 0;
+      } else {
+        out["cols"] = expectInteger(raw_cols, `${path}.cols`, 0, 65535);
+      }
+      const raw_data_b64 = obj["data_b64"];
+      out["data_b64"] = expectString(raw_data_b64, `${path}.data_b64`);
+      const raw_rows = obj["rows"];
+      if (raw_rows === undefined) {
+        out["rows"] = 0;
+      } else {
+        out["rows"] = expectInteger(raw_rows, `${path}.rows`, 0, 65535);
+      }
+      const raw_session_key = obj["session_key"];
+      out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+      const raw_truncated = obj["truncated"];
+      if (raw_truncated === undefined) {
+        out["truncated"] = false;
+      } else {
+        out["truncated"] = expectBoolean(raw_truncated, `${path}.truncated`);
+      }
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "pty_snapshot", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
     case "pty_output": {
       const obj = expectPlainObject(value, path);
       const out: Record<string, unknown> = {};
@@ -579,6 +939,19 @@ export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent
       out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
       const raw_type = obj["type"];
       out["type"] = expectLiteral(raw_type, "pty_output", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "pty_unlock_session": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_consent_grant_id = obj["consent_grant_id"];
+      out["consent_grant_id"] = expectString(raw_consent_grant_id, `${path}.consent_grant_id`);
+      const raw_session_key = obj["session_key"];
+      out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+      const raw_step_up = obj["step_up"];
+      out["step_up"] = parseSignedApprovalDecision(raw_step_up, `${path}.step_up`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "pty_unlock_session", `${path}.type`);
       return out as unknown as ControlPlaneEvent;
     }
     case "pty_input": {
@@ -594,6 +967,23 @@ export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent
       out["type"] = expectLiteral(raw_type, "pty_input", `${path}.type`);
       return out as unknown as ControlPlaneEvent;
     }
+    case "pty_resize": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_cols = obj["cols"];
+      out["cols"] = expectInteger(raw_cols, `${path}.cols`, 0, 65535);
+      const raw_consent_grant_id = obj["consent_grant_id"];
+      if (raw_consent_grant_id !== undefined && raw_consent_grant_id !== null) {
+        out["consent_grant_id"] = expectString(raw_consent_grant_id, `${path}.consent_grant_id`);
+      }
+      const raw_rows = obj["rows"];
+      out["rows"] = expectInteger(raw_rows, `${path}.rows`, 0, 65535);
+      const raw_session_key = obj["session_key"];
+      out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "pty_resize", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
     case "revocation_list_update": {
       const obj = expectPlainObject(value, path);
       const out: Record<string, unknown> = {};
@@ -601,6 +991,42 @@ export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent
       out["list"] = parseSignedRevocationList(raw_list, `${path}.list`);
       const raw_type = obj["type"];
       out["type"] = expectLiteral(raw_type, "revocation_list_update", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "session_diff_req": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_req = obj["req"];
+      out["req"] = parseSessionDiffReq(raw_req, `${path}.req`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "session_diff_req", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "session_diff_resp": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_resp = obj["resp"];
+      out["resp"] = parseSessionDiffResp(raw_resp, `${path}.resp`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "session_diff_resp", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "agent_lifecycle_req": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_req = obj["req"];
+      out["req"] = parseAgentLifecycleReq(raw_req, `${path}.req`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "agent_lifecycle_req", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "agent_lifecycle_resp": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_resp = obj["resp"];
+      out["resp"] = parseAgentLifecycleResp(raw_resp, `${path}.resp`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "agent_lifecycle_resp", `${path}.type`);
       return out as unknown as ControlPlaneEvent;
     }
     case "ping": {
@@ -619,6 +1045,78 @@ export function parseControlPlaneEvent(value: unknown, path = "ControlPlaneEvent
       out["ts_ms"] = expectInteger(raw_ts_ms, `${path}.ts_ms`, undefined, undefined);
       const raw_type = obj["type"];
       out["type"] = expectLiteral(raw_type, "pong", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_inspect_req": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_req = obj["req"];
+      out["req"] = parseWorkspaceInspectReq(raw_req, `${path}.req`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_inspect_req", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_stream_chunk": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_chunk = obj["chunk"];
+      out["chunk"] = parseWorkspaceStreamChunk(raw_chunk, `${path}.chunk`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_stream_chunk", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_stream_ack": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_ack = obj["ack"];
+      out["ack"] = parseWorkspaceStreamAck(raw_ack, `${path}.ack`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_stream_ack", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_tx_plan_req": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_req = obj["req"];
+      out["req"] = parseWorkspaceTxPlanReq(raw_req, `${path}.req`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_tx_plan_req", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_tx_plan_resp": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_plan = obj["plan"];
+      out["plan"] = parseWorkspaceTxPlan(raw_plan, `${path}.plan`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_tx_plan_resp", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_tx_commit_req": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_commit = obj["commit"];
+      out["commit"] = parseSignedWorkspaceTxCommit(raw_commit, `${path}.commit`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_tx_commit_req", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_tx_step_receipt": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_receipt = obj["receipt"];
+      out["receipt"] = parseWorkspaceStepReceipt(raw_receipt, `${path}.receipt`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_tx_step_receipt", `${path}.type`);
+      return out as unknown as ControlPlaneEvent;
+    }
+    case "workspace_tx_result": {
+      const obj = expectPlainObject(value, path);
+      const out: Record<string, unknown> = {};
+      const raw_result = obj["result"];
+      out["result"] = parseWorkspaceTxResult(raw_result, `${path}.result`);
+      const raw_type = obj["type"];
+      out["type"] = expectLiteral(raw_type, "workspace_tx_result", `${path}.type`);
       return out as unknown as ControlPlaneEvent;
     }
     default:
@@ -711,10 +1209,56 @@ export function parseDeviceKind(value: unknown, path = "DeviceKind"): DeviceKind
   return value;
 }
 
+export interface DiffHunkFile {
+  additions: number;
+  deletions: number;
+  path: string;
+  truncated: boolean;
+  unified_diff: string;
+}
+
+export function parseDiffHunkFile(value: unknown, path = "DiffHunkFile"): DiffHunkFile {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_additions = obj["additions"];
+  if (raw_additions === undefined) {
+    out["additions"] = 0;
+  } else {
+    out["additions"] = expectInteger(raw_additions, `${path}.additions`, 0, undefined);
+  }
+  const raw_deletions = obj["deletions"];
+  if (raw_deletions === undefined) {
+    out["deletions"] = 0;
+  } else {
+    out["deletions"] = expectInteger(raw_deletions, `${path}.deletions`, 0, undefined);
+  }
+  const raw_path = obj["path"];
+  out["path"] = expectString(raw_path, `${path}.path`);
+  const raw_truncated = obj["truncated"];
+  if (raw_truncated === undefined) {
+    out["truncated"] = false;
+  } else {
+    out["truncated"] = expectBoolean(raw_truncated, `${path}.truncated`);
+  }
+  const raw_unified_diff = obj["unified_diff"];
+  out["unified_diff"] = expectString(raw_unified_diff, `${path}.unified_diff`);
+  return out as unknown as DiffHunkFile;
+}
+
+export function isDiffHunkFile(value: unknown): value is DiffHunkFile {
+  try {
+    parseDiffHunkFile(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const FRAME_CLASSES = [
   "control",
   "approval",
   "pty",
+  "workspace",
 ] as const;
 
 export type FrameClass = (typeof FRAME_CLASSES)[number];
@@ -783,6 +1327,130 @@ export function isOuterFrame(value: unknown): value is OuterFrame {
   }
 }
 
+export interface SessionDiffReq {
+  file_path?: string;
+  ignore_whitespace: boolean;
+  max_bytes?: number;
+  page_offset: number;
+  request_id: string;
+  session_key: string;
+  staged: boolean;
+}
+
+export function parseSessionDiffReq(value: unknown, path = "SessionDiffReq"): SessionDiffReq {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_file_path = obj["file_path"];
+  if (raw_file_path !== undefined && raw_file_path !== null) {
+    out["file_path"] = expectString(raw_file_path, `${path}.file_path`);
+  }
+  const raw_ignore_whitespace = obj["ignore_whitespace"];
+  if (raw_ignore_whitespace === undefined) {
+    out["ignore_whitespace"] = false;
+  } else {
+    out["ignore_whitespace"] = expectBoolean(raw_ignore_whitespace, `${path}.ignore_whitespace`);
+  }
+  const raw_max_bytes = obj["max_bytes"];
+  if (raw_max_bytes !== undefined && raw_max_bytes !== null) {
+    out["max_bytes"] = expectInteger(raw_max_bytes, `${path}.max_bytes`, 0, undefined);
+  }
+  const raw_page_offset = obj["page_offset"];
+  if (raw_page_offset === undefined) {
+    out["page_offset"] = 0;
+  } else {
+    out["page_offset"] = expectInteger(raw_page_offset, `${path}.page_offset`, 0, undefined);
+  }
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_staged = obj["staged"];
+  if (raw_staged === undefined) {
+    out["staged"] = false;
+  } else {
+    out["staged"] = expectBoolean(raw_staged, `${path}.staged`);
+  }
+  return out as unknown as SessionDiffReq;
+}
+
+export function isSessionDiffReq(value: unknown): value is SessionDiffReq {
+  try {
+    parseSessionDiffReq(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface SessionDiffResp {
+  error?: string;
+  files: DiffHunkFile[];
+  has_more: boolean;
+  page_offset: number;
+  request_id: string;
+  session_key: string;
+  total_files: number;
+  truncated: boolean;
+  truncation_reason?: string;
+}
+
+export function parseSessionDiffResp(value: unknown, path = "SessionDiffResp"): SessionDiffResp {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_error = obj["error"];
+  if (raw_error !== undefined && raw_error !== null) {
+    out["error"] = expectString(raw_error, `${path}.error`);
+  }
+  const raw_files = obj["files"];
+  if (raw_files === undefined) {
+    out["files"] = [];
+  } else {
+    out["files"] = expectArray(raw_files, `${path}.files`, (item, idx) => parseDiffHunkFile(item, `${`${path}.files`}[${idx}]`));
+  }
+  const raw_has_more = obj["has_more"];
+  if (raw_has_more === undefined) {
+    out["has_more"] = false;
+  } else {
+    out["has_more"] = expectBoolean(raw_has_more, `${path}.has_more`);
+  }
+  const raw_page_offset = obj["page_offset"];
+  if (raw_page_offset === undefined) {
+    out["page_offset"] = 0;
+  } else {
+    out["page_offset"] = expectInteger(raw_page_offset, `${path}.page_offset`, 0, undefined);
+  }
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_total_files = obj["total_files"];
+  if (raw_total_files === undefined) {
+    out["total_files"] = 0;
+  } else {
+    out["total_files"] = expectInteger(raw_total_files, `${path}.total_files`, 0, undefined);
+  }
+  const raw_truncated = obj["truncated"];
+  if (raw_truncated === undefined) {
+    out["truncated"] = false;
+  } else {
+    out["truncated"] = expectBoolean(raw_truncated, `${path}.truncated`);
+  }
+  const raw_truncation_reason = obj["truncation_reason"];
+  if (raw_truncation_reason !== undefined && raw_truncation_reason !== null) {
+    out["truncation_reason"] = expectString(raw_truncation_reason, `${path}.truncation_reason`);
+  }
+  return out as unknown as SessionDiffResp;
+}
+
+export function isSessionDiffResp(value: unknown): value is SessionDiffResp {
+  try {
+    parseSessionDiffResp(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface SessionSnapshot {
   active_subagents: SubagentSummary[];
   attention?: string;
@@ -798,8 +1466,10 @@ export interface SessionSnapshot {
   repo_label: string;
   repo_path: string;
   session_key: string;
+  spend?: SessionSpendSnapshot;
   title: string;
   updated_at_ms: number;
+  workspace_summary?: WorkspaceSummary;
   worktree_path: string;
 }
 
@@ -856,10 +1526,18 @@ export function parseSessionSnapshot(value: unknown, path = "SessionSnapshot"): 
   out["repo_path"] = expectString(raw_repo_path, `${path}.repo_path`);
   const raw_session_key = obj["session_key"];
   out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_spend = obj["spend"];
+  if (raw_spend !== undefined && raw_spend !== null) {
+    out["spend"] = parseSessionSpendSnapshot(raw_spend, `${path}.spend`);
+  }
   const raw_title = obj["title"];
   out["title"] = expectString(raw_title, `${path}.title`);
   const raw_updated_at_ms = obj["updated_at_ms"];
   out["updated_at_ms"] = expectInteger(raw_updated_at_ms, `${path}.updated_at_ms`, undefined, undefined);
+  const raw_workspace_summary = obj["workspace_summary"];
+  if (raw_workspace_summary !== undefined && raw_workspace_summary !== null) {
+    out["workspace_summary"] = parseWorkspaceSummary(raw_workspace_summary, `${path}.workspace_summary`);
+  }
   const raw_worktree_path = obj["worktree_path"];
   out["worktree_path"] = expectString(raw_worktree_path, `${path}.worktree_path`);
   return out as unknown as SessionSnapshot;
@@ -868,6 +1546,237 @@ export function parseSessionSnapshot(value: unknown, path = "SessionSnapshot"): 
 export function isSessionSnapshot(value: unknown): value is SessionSnapshot {
   try {
     parseSessionSnapshot(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface SessionSpendSnapshot {
+  breaker_reason?: string;
+  breaker_state: SpendBreakerState;
+  cache_creation_tokens: number;
+  cache_read_tokens: number;
+  cost_nano_usd: number;
+  daily_cap_nano_usd?: number;
+  daily_cost_nano_usd: number;
+  input_tokens: number;
+  model?: string;
+  output_tokens: number;
+  session_cap_nano_usd?: number;
+}
+
+export function parseSessionSpendSnapshot(value: unknown, path = "SessionSpendSnapshot"): SessionSpendSnapshot {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_breaker_reason = obj["breaker_reason"];
+  if (raw_breaker_reason !== undefined && raw_breaker_reason !== null) {
+    out["breaker_reason"] = expectString(raw_breaker_reason, `${path}.breaker_reason`);
+  }
+  const raw_breaker_state = obj["breaker_state"];
+  out["breaker_state"] = parseSpendBreakerState(raw_breaker_state, `${path}.breaker_state`);
+  const raw_cache_creation_tokens = obj["cache_creation_tokens"];
+  if (raw_cache_creation_tokens === undefined) {
+    out["cache_creation_tokens"] = 0;
+  } else {
+    out["cache_creation_tokens"] = expectInteger(raw_cache_creation_tokens, `${path}.cache_creation_tokens`, 0, undefined);
+  }
+  const raw_cache_read_tokens = obj["cache_read_tokens"];
+  if (raw_cache_read_tokens === undefined) {
+    out["cache_read_tokens"] = 0;
+  } else {
+    out["cache_read_tokens"] = expectInteger(raw_cache_read_tokens, `${path}.cache_read_tokens`, 0, undefined);
+  }
+  const raw_cost_nano_usd = obj["cost_nano_usd"];
+  out["cost_nano_usd"] = expectInteger(raw_cost_nano_usd, `${path}.cost_nano_usd`, 0, undefined);
+  const raw_daily_cap_nano_usd = obj["daily_cap_nano_usd"];
+  if (raw_daily_cap_nano_usd !== undefined && raw_daily_cap_nano_usd !== null) {
+    out["daily_cap_nano_usd"] = expectInteger(raw_daily_cap_nano_usd, `${path}.daily_cap_nano_usd`, 0, undefined);
+  }
+  const raw_daily_cost_nano_usd = obj["daily_cost_nano_usd"];
+  out["daily_cost_nano_usd"] = expectInteger(raw_daily_cost_nano_usd, `${path}.daily_cost_nano_usd`, 0, undefined);
+  const raw_input_tokens = obj["input_tokens"];
+  out["input_tokens"] = expectInteger(raw_input_tokens, `${path}.input_tokens`, 0, undefined);
+  const raw_model = obj["model"];
+  if (raw_model !== undefined && raw_model !== null) {
+    out["model"] = expectString(raw_model, `${path}.model`);
+  }
+  const raw_output_tokens = obj["output_tokens"];
+  out["output_tokens"] = expectInteger(raw_output_tokens, `${path}.output_tokens`, 0, undefined);
+  const raw_session_cap_nano_usd = obj["session_cap_nano_usd"];
+  if (raw_session_cap_nano_usd !== undefined && raw_session_cap_nano_usd !== null) {
+    out["session_cap_nano_usd"] = expectInteger(raw_session_cap_nano_usd, `${path}.session_cap_nano_usd`, 0, undefined);
+  }
+  return out as unknown as SessionSpendSnapshot;
+}
+
+export function isSessionSpendSnapshot(value: unknown): value is SessionSpendSnapshot {
+  try {
+    parseSessionSpendSnapshot(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface SessionStopAck {
+  mode: SessionStopMode;
+  outcome: SessionStopOutcome;
+  reason?: string;
+  request_id: string;
+  resolved_at: number;
+  session_key: string;
+}
+
+export function parseSessionStopAck(value: unknown, path = "SessionStopAck"): SessionStopAck {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_mode = obj["mode"];
+  out["mode"] = parseSessionStopMode(raw_mode, `${path}.mode`);
+  const raw_outcome = obj["outcome"];
+  out["outcome"] = parseSessionStopOutcome(raw_outcome, `${path}.outcome`);
+  const raw_reason = obj["reason"];
+  if (raw_reason !== undefined && raw_reason !== null) {
+    out["reason"] = expectString(raw_reason, `${path}.reason`);
+  }
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_resolved_at = obj["resolved_at"];
+  out["resolved_at"] = expectInteger(raw_resolved_at, `${path}.resolved_at`, undefined, undefined);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  return out as unknown as SessionStopAck;
+}
+
+export function isSessionStopAck(value: unknown): value is SessionStopAck {
+  try {
+    parseSessionStopAck(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const SESSION_STOP_MODES = [
+  "interrupt_turn",
+  "stop_session",
+] as const;
+
+export type SessionStopMode = (typeof SESSION_STOP_MODES)[number];
+
+const SESSION_STOP_MODES_SET = new Set<string>(SESSION_STOP_MODES);
+
+export function isSessionStopMode(value: unknown): value is SessionStopMode {
+  return typeof value === "string" && SESSION_STOP_MODES_SET.has(value);
+}
+
+export function parseSessionStopMode(value: unknown, path = "SessionStopMode"): SessionStopMode {
+  if (!isSessionStopMode(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid SessionStopMode at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export const SESSION_STOP_OUTCOMES = [
+  "interrupted",
+  "stopped",
+  "already_idle",
+  "unsupported",
+  "rejected",
+  "revoked",
+] as const;
+
+export type SessionStopOutcome = (typeof SESSION_STOP_OUTCOMES)[number];
+
+const SESSION_STOP_OUTCOMES_SET = new Set<string>(SESSION_STOP_OUTCOMES);
+
+export function isSessionStopOutcome(value: unknown): value is SessionStopOutcome {
+  return typeof value === "string" && SESSION_STOP_OUTCOMES_SET.has(value);
+}
+
+export function parseSessionStopOutcome(value: unknown, path = "SessionStopOutcome"): SessionStopOutcome {
+  if (!isSessionStopOutcome(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid SessionStopOutcome at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export interface SessionStopReq {
+  mode: SessionStopMode;
+  request_id: string;
+  session_key: string;
+  signed?: SignedSessionStop;
+}
+
+export function parseSessionStopReq(value: unknown, path = "SessionStopReq"): SessionStopReq {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_mode = obj["mode"];
+  out["mode"] = parseSessionStopMode(raw_mode, `${path}.mode`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_signed = obj["signed"];
+  if (raw_signed !== undefined && raw_signed !== null) {
+    out["signed"] = parseSignedSessionStop(raw_signed, `${path}.signed`);
+  }
+  return out as unknown as SessionStopReq;
+}
+
+export function isSessionStopReq(value: unknown): value is SessionStopReq {
+  try {
+    parseSessionStopReq(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface SignedAgentLifecycle {
+  action: AgentLifecycleAction;
+  device_id: string;
+  expires_at: number;
+  host_id: string;
+  issued_at: number;
+  nonce: string;
+  request_id: string;
+  session_key: string;
+  sig_p256_der_b64: string;
+}
+
+export function parseSignedAgentLifecycle(value: unknown, path = "SignedAgentLifecycle"): SignedAgentLifecycle {
+  const obj = expectPlainObject(value, path);
+  assertNoUnknownKeys(obj, ["action", "device_id", "expires_at", "host_id", "issued_at", "nonce", "request_id", "session_key", "sig_p256_der_b64"], path, "SignedAgentLifecycle");
+  const out: Record<string, unknown> = {};
+  const raw_action = obj["action"];
+  out["action"] = parseAgentLifecycleAction(raw_action, `${path}.action`);
+  const raw_device_id = obj["device_id"];
+  out["device_id"] = expectString(raw_device_id, `${path}.device_id`);
+  const raw_expires_at = obj["expires_at"];
+  out["expires_at"] = expectInteger(raw_expires_at, `${path}.expires_at`, undefined, undefined);
+  const raw_host_id = obj["host_id"];
+  out["host_id"] = expectString(raw_host_id, `${path}.host_id`);
+  const raw_issued_at = obj["issued_at"];
+  out["issued_at"] = expectInteger(raw_issued_at, `${path}.issued_at`, undefined, undefined);
+  const raw_nonce = obj["nonce"];
+  out["nonce"] = expectString(raw_nonce, `${path}.nonce`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_sig_p256_der_b64 = obj["sig_p256_der_b64"];
+  out["sig_p256_der_b64"] = expectString(raw_sig_p256_der_b64, `${path}.sig_p256_der_b64`);
+  return out as unknown as SignedAgentLifecycle;
+}
+
+export function isSignedAgentLifecycle(value: unknown): value is SignedAgentLifecycle {
+  try {
+    parseSignedAgentLifecycle(value);
     return true;
   } catch {
     return false;
@@ -883,12 +1792,13 @@ export interface SignedApprovalDecision {
   issued_at: number;
   nonce: string;
   sig_p256_der_b64: string;
+  step_up_confirmed: boolean;
   ticket_id: string;
 }
 
 export function parseSignedApprovalDecision(value: unknown, path = "SignedApprovalDecision"): SignedApprovalDecision {
   const obj = expectPlainObject(value, path);
-  assertNoUnknownKeys(obj, ["decision", "device_id", "expires_at", "host_id", "input_sha256", "issued_at", "nonce", "sig_p256_der_b64", "ticket_id"], path, "SignedApprovalDecision");
+  assertNoUnknownKeys(obj, ["decision", "device_id", "expires_at", "host_id", "input_sha256", "issued_at", "nonce", "sig_p256_der_b64", "step_up_confirmed", "ticket_id"], path, "SignedApprovalDecision");
   const out: Record<string, unknown> = {};
   const raw_decision = obj["decision"];
   out["decision"] = parseApprovalDecisionKind(raw_decision, `${path}.decision`);
@@ -906,6 +1816,12 @@ export function parseSignedApprovalDecision(value: unknown, path = "SignedApprov
   out["nonce"] = expectString(raw_nonce, `${path}.nonce`);
   const raw_sig_p256_der_b64 = obj["sig_p256_der_b64"];
   out["sig_p256_der_b64"] = expectString(raw_sig_p256_der_b64, `${path}.sig_p256_der_b64`);
+  const raw_step_up_confirmed = obj["step_up_confirmed"];
+  if (raw_step_up_confirmed === undefined) {
+    out["step_up_confirmed"] = false;
+  } else {
+    out["step_up_confirmed"] = expectBoolean(raw_step_up_confirmed, `${path}.step_up_confirmed`);
+  }
   const raw_ticket_id = obj["ticket_id"];
   out["ticket_id"] = expectString(raw_ticket_id, `${path}.ticket_id`);
   return out as unknown as SignedApprovalDecision;
@@ -951,6 +1867,52 @@ export function parseSignedRevocationList(value: unknown, path = "SignedRevocati
 export function isSignedRevocationList(value: unknown): value is SignedRevocationList {
   try {
     parseSignedRevocationList(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface SignedSessionStop {
+  device_id: string;
+  expires_at: number;
+  host_id: string;
+  issued_at: number;
+  mode: SessionStopMode;
+  nonce: string;
+  request_id: string;
+  session_key: string;
+  sig_p256_der_b64: string;
+}
+
+export function parseSignedSessionStop(value: unknown, path = "SignedSessionStop"): SignedSessionStop {
+  const obj = expectPlainObject(value, path);
+  assertNoUnknownKeys(obj, ["device_id", "expires_at", "host_id", "issued_at", "mode", "nonce", "request_id", "session_key", "sig_p256_der_b64"], path, "SignedSessionStop");
+  const out: Record<string, unknown> = {};
+  const raw_device_id = obj["device_id"];
+  out["device_id"] = expectString(raw_device_id, `${path}.device_id`);
+  const raw_expires_at = obj["expires_at"];
+  out["expires_at"] = expectInteger(raw_expires_at, `${path}.expires_at`, undefined, undefined);
+  const raw_host_id = obj["host_id"];
+  out["host_id"] = expectString(raw_host_id, `${path}.host_id`);
+  const raw_issued_at = obj["issued_at"];
+  out["issued_at"] = expectInteger(raw_issued_at, `${path}.issued_at`, undefined, undefined);
+  const raw_mode = obj["mode"];
+  out["mode"] = parseSessionStopMode(raw_mode, `${path}.mode`);
+  const raw_nonce = obj["nonce"];
+  out["nonce"] = expectString(raw_nonce, `${path}.nonce`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_sig_p256_der_b64 = obj["sig_p256_der_b64"];
+  out["sig_p256_der_b64"] = expectString(raw_sig_p256_der_b64, `${path}.sig_p256_der_b64`);
+  return out as unknown as SignedSessionStop;
+}
+
+export function isSignedSessionStop(value: unknown): value is SignedSessionStop {
+  try {
+    parseSignedSessionStop(value);
     return true;
   } catch {
     return false;
@@ -1004,6 +1966,76 @@ export function isSignedSteeringConfirm(value: unknown): value is SignedSteering
   } catch {
     return false;
   }
+}
+
+export interface SignedWorkspaceTxCommit {
+  device_id: string;
+  expires_at: number;
+  host_id: string;
+  issued_at: number;
+  nonce: string;
+  plan_sha256: string;
+  session_key: string;
+  sig_p256_der_b64: string;
+  tx_id: string;
+}
+
+export function parseSignedWorkspaceTxCommit(value: unknown, path = "SignedWorkspaceTxCommit"): SignedWorkspaceTxCommit {
+  const obj = expectPlainObject(value, path);
+  assertNoUnknownKeys(obj, ["device_id", "expires_at", "host_id", "issued_at", "nonce", "plan_sha256", "session_key", "sig_p256_der_b64", "tx_id"], path, "SignedWorkspaceTxCommit");
+  const out: Record<string, unknown> = {};
+  const raw_device_id = obj["device_id"];
+  out["device_id"] = expectString(raw_device_id, `${path}.device_id`);
+  const raw_expires_at = obj["expires_at"];
+  out["expires_at"] = expectInteger(raw_expires_at, `${path}.expires_at`, undefined, undefined);
+  const raw_host_id = obj["host_id"];
+  out["host_id"] = expectString(raw_host_id, `${path}.host_id`);
+  const raw_issued_at = obj["issued_at"];
+  out["issued_at"] = expectInteger(raw_issued_at, `${path}.issued_at`, undefined, undefined);
+  const raw_nonce = obj["nonce"];
+  out["nonce"] = expectString(raw_nonce, `${path}.nonce`);
+  const raw_plan_sha256 = obj["plan_sha256"];
+  out["plan_sha256"] = expectString(raw_plan_sha256, `${path}.plan_sha256`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_sig_p256_der_b64 = obj["sig_p256_der_b64"];
+  out["sig_p256_der_b64"] = expectString(raw_sig_p256_der_b64, `${path}.sig_p256_der_b64`);
+  const raw_tx_id = obj["tx_id"];
+  out["tx_id"] = expectString(raw_tx_id, `${path}.tx_id`);
+  return out as unknown as SignedWorkspaceTxCommit;
+}
+
+export function isSignedWorkspaceTxCommit(value: unknown): value is SignedWorkspaceTxCommit {
+  try {
+    parseSignedWorkspaceTxCommit(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const SPEND_BREAKER_STATES = [
+  "ok",
+  "warning",
+  "tripped_session",
+  "tripped_daily",
+] as const;
+
+export type SpendBreakerState = (typeof SPEND_BREAKER_STATES)[number];
+
+const SPEND_BREAKER_STATES_SET = new Set<string>(SPEND_BREAKER_STATES);
+
+export function isSpendBreakerState(value: unknown): value is SpendBreakerState {
+  return typeof value === "string" && SPEND_BREAKER_STATES_SET.has(value);
+}
+
+export function parseSpendBreakerState(value: unknown, path = "SpendBreakerState"): SpendBreakerState {
+  if (!isSpendBreakerState(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid SpendBreakerState at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
 }
 
 export interface SteeringConfirmReq {
@@ -1208,8 +2240,32 @@ export function parseSteeringStatus(value: unknown, path = "SteeringStatus"): St
   return value;
 }
 
+export const STOP_CHANNELS = [
+  "codex_turn_interrupt",
+  "mavi_control",
+  "unsupported",
+] as const;
+
+export type StopChannel = (typeof STOP_CHANNELS)[number];
+
+const STOP_CHANNELS_SET = new Set<string>(STOP_CHANNELS);
+
+export function isStopChannel(value: unknown): value is StopChannel {
+  return typeof value === "string" && STOP_CHANNELS_SET.has(value);
+}
+
+export function parseStopChannel(value: unknown, path = "StopChannel"): StopChannel {
+  if (!isStopChannel(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid StopChannel at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 export interface SubagentSummary {
   agent_id: string;
+  attention_observed?: boolean;
   kind: string;
   label?: string;
   parent_session_id: string;
@@ -1223,6 +2279,10 @@ export function parseSubagentSummary(value: unknown, path = "SubagentSummary"): 
   const out: Record<string, unknown> = {};
   const raw_agent_id = obj["agent_id"];
   out["agent_id"] = expectString(raw_agent_id, `${path}.agent_id`);
+  const raw_attention_observed = obj["attention_observed"];
+  if (raw_attention_observed !== undefined && raw_attention_observed !== null) {
+    out["attention_observed"] = expectBoolean(raw_attention_observed, `${path}.attention_observed`);
+  }
   const raw_kind = obj["kind"];
   out["kind"] = expectString(raw_kind, `${path}.kind`);
   const raw_label = obj["label"];
@@ -1307,4 +2367,627 @@ export function parseWakePushKind(value: unknown, path = "WakePushKind"): WakePu
     );
   }
   return value;
+}
+
+export interface WorkspaceFileSummary {
+  additions: number;
+  deletions: number;
+  path: string;
+  staged: boolean;
+  status_code: string;
+}
+
+export function parseWorkspaceFileSummary(value: unknown, path = "WorkspaceFileSummary"): WorkspaceFileSummary {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_additions = obj["additions"];
+  if (raw_additions === undefined) {
+    out["additions"] = 0;
+  } else {
+    out["additions"] = expectInteger(raw_additions, `${path}.additions`, 0, undefined);
+  }
+  const raw_deletions = obj["deletions"];
+  if (raw_deletions === undefined) {
+    out["deletions"] = 0;
+  } else {
+    out["deletions"] = expectInteger(raw_deletions, `${path}.deletions`, 0, undefined);
+  }
+  const raw_path = obj["path"];
+  out["path"] = expectString(raw_path, `${path}.path`);
+  const raw_staged = obj["staged"];
+  if (raw_staged === undefined) {
+    out["staged"] = false;
+  } else {
+    out["staged"] = expectBoolean(raw_staged, `${path}.staged`);
+  }
+  const raw_status_code = obj["status_code"];
+  out["status_code"] = expectString(raw_status_code, `${path}.status_code`);
+  return out as unknown as WorkspaceFileSummary;
+}
+
+export function isWorkspaceFileSummary(value: unknown): value is WorkspaceFileSummary {
+  try {
+    parseWorkspaceFileSummary(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface WorkspaceInspectReq {
+  kind: WorkspaceStreamKind;
+  request_id: string;
+  resume_after_chunk?: number;
+  resume_stream_id?: string;
+  session_key: string;
+}
+
+export function parseWorkspaceInspectReq(value: unknown, path = "WorkspaceInspectReq"): WorkspaceInspectReq {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_kind = obj["kind"];
+  out["kind"] = parseWorkspaceStreamKind(raw_kind, `${path}.kind`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_resume_after_chunk = obj["resume_after_chunk"];
+  if (raw_resume_after_chunk !== undefined && raw_resume_after_chunk !== null) {
+    out["resume_after_chunk"] = expectInteger(raw_resume_after_chunk, `${path}.resume_after_chunk`, 0, undefined);
+  }
+  const raw_resume_stream_id = obj["resume_stream_id"];
+  if (raw_resume_stream_id !== undefined && raw_resume_stream_id !== null) {
+    out["resume_stream_id"] = expectString(raw_resume_stream_id, `${path}.resume_stream_id`);
+  }
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  return out as unknown as WorkspaceInspectReq;
+}
+
+export function isWorkspaceInspectReq(value: unknown): value is WorkspaceInspectReq {
+  try {
+    parseWorkspaceInspectReq(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface WorkspacePlannedStep {
+  command_preview: string;
+  kind: WorkspaceStepKind;
+  label: string;
+  rollback_hint: string;
+  step_index: number;
+}
+
+export function parseWorkspacePlannedStep(value: unknown, path = "WorkspacePlannedStep"): WorkspacePlannedStep {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_command_preview = obj["command_preview"];
+  out["command_preview"] = expectString(raw_command_preview, `${path}.command_preview`);
+  const raw_kind = obj["kind"];
+  out["kind"] = parseWorkspaceStepKind(raw_kind, `${path}.kind`);
+  const raw_label = obj["label"];
+  out["label"] = expectString(raw_label, `${path}.label`);
+  const raw_rollback_hint = obj["rollback_hint"];
+  out["rollback_hint"] = expectString(raw_rollback_hint, `${path}.rollback_hint`);
+  const raw_step_index = obj["step_index"];
+  out["step_index"] = expectInteger(raw_step_index, `${path}.step_index`, 0, undefined);
+  return out as unknown as WorkspacePlannedStep;
+}
+
+export function isWorkspacePlannedStep(value: unknown): value is WorkspacePlannedStep {
+  try {
+    parseWorkspacePlannedStep(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const WORKSPACE_RECIPE_KINDS = [
+  "safe_stop_and_stash",
+  "commit_and_switch_branch",
+  "stash_and_switch_branch",
+  "agent_stop",
+  "agent_restart",
+] as const;
+
+export type WorkspaceRecipeKind = (typeof WORKSPACE_RECIPE_KINDS)[number];
+
+const WORKSPACE_RECIPE_KINDS_SET = new Set<string>(WORKSPACE_RECIPE_KINDS);
+
+export function isWorkspaceRecipeKind(value: unknown): value is WorkspaceRecipeKind {
+  return typeof value === "string" && WORKSPACE_RECIPE_KINDS_SET.has(value);
+}
+
+export function parseWorkspaceRecipeKind(value: unknown, path = "WorkspaceRecipeKind"): WorkspaceRecipeKind {
+  if (!isWorkspaceRecipeKind(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid WorkspaceRecipeKind at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export const WORKSPACE_STEP_KINDS = [
+  "agent_stop",
+  "agent_restart",
+  "git_stage_all",
+  "git_commit",
+  "git_stash_save",
+  "git_checkout_branch",
+  "git_verify_clean",
+] as const;
+
+export type WorkspaceStepKind = (typeof WORKSPACE_STEP_KINDS)[number];
+
+const WORKSPACE_STEP_KINDS_SET = new Set<string>(WORKSPACE_STEP_KINDS);
+
+export function isWorkspaceStepKind(value: unknown): value is WorkspaceStepKind {
+  return typeof value === "string" && WORKSPACE_STEP_KINDS_SET.has(value);
+}
+
+export function parseWorkspaceStepKind(value: unknown, path = "WorkspaceStepKind"): WorkspaceStepKind {
+  if (!isWorkspaceStepKind(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid WorkspaceStepKind at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export interface WorkspaceStepReceipt {
+  error?: string;
+  kind: WorkspaceStepKind;
+  output?: string;
+  recorded_at_ms: number;
+  session_key: string;
+  status: WorkspaceStepStatus;
+  step_index: number;
+  summary: string;
+  tx_id: string;
+}
+
+export function parseWorkspaceStepReceipt(value: unknown, path = "WorkspaceStepReceipt"): WorkspaceStepReceipt {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_error = obj["error"];
+  if (raw_error !== undefined && raw_error !== null) {
+    out["error"] = expectString(raw_error, `${path}.error`);
+  }
+  const raw_kind = obj["kind"];
+  out["kind"] = parseWorkspaceStepKind(raw_kind, `${path}.kind`);
+  const raw_output = obj["output"];
+  if (raw_output !== undefined && raw_output !== null) {
+    out["output"] = expectString(raw_output, `${path}.output`);
+  }
+  const raw_recorded_at_ms = obj["recorded_at_ms"];
+  out["recorded_at_ms"] = expectInteger(raw_recorded_at_ms, `${path}.recorded_at_ms`, undefined, undefined);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_status = obj["status"];
+  out["status"] = parseWorkspaceStepStatus(raw_status, `${path}.status`);
+  const raw_step_index = obj["step_index"];
+  out["step_index"] = expectInteger(raw_step_index, `${path}.step_index`, 0, undefined);
+  const raw_summary = obj["summary"];
+  out["summary"] = expectString(raw_summary, `${path}.summary`);
+  const raw_tx_id = obj["tx_id"];
+  out["tx_id"] = expectString(raw_tx_id, `${path}.tx_id`);
+  return out as unknown as WorkspaceStepReceipt;
+}
+
+export function isWorkspaceStepReceipt(value: unknown): value is WorkspaceStepReceipt {
+  try {
+    parseWorkspaceStepReceipt(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const WORKSPACE_STEP_STATUSES = [
+  "pending",
+  "running",
+  "succeeded",
+  "failed",
+  "skipped",
+  "rolled_back",
+  "manual_recovery_required",
+] as const;
+
+export type WorkspaceStepStatus = (typeof WORKSPACE_STEP_STATUSES)[number];
+
+const WORKSPACE_STEP_STATUSES_SET = new Set<string>(WORKSPACE_STEP_STATUSES);
+
+export function isWorkspaceStepStatus(value: unknown): value is WorkspaceStepStatus {
+  return typeof value === "string" && WORKSPACE_STEP_STATUSES_SET.has(value);
+}
+
+export function parseWorkspaceStepStatus(value: unknown, path = "WorkspaceStepStatus"): WorkspaceStepStatus {
+  if (!isWorkspaceStepStatus(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid WorkspaceStepStatus at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export interface WorkspaceStreamAck {
+  complete: boolean;
+  last_chunk_index: number;
+  request_id: string;
+  stream_id: string;
+}
+
+export function parseWorkspaceStreamAck(value: unknown, path = "WorkspaceStreamAck"): WorkspaceStreamAck {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_complete = obj["complete"];
+  out["complete"] = expectBoolean(raw_complete, `${path}.complete`);
+  const raw_last_chunk_index = obj["last_chunk_index"];
+  out["last_chunk_index"] = expectInteger(raw_last_chunk_index, `${path}.last_chunk_index`, 0, undefined);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_stream_id = obj["stream_id"];
+  out["stream_id"] = expectString(raw_stream_id, `${path}.stream_id`);
+  return out as unknown as WorkspaceStreamAck;
+}
+
+export function isWorkspaceStreamAck(value: unknown): value is WorkspaceStreamAck {
+  try {
+    parseWorkspaceStreamAck(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface WorkspaceStreamChunk {
+  chunk_index: number;
+  chunk_sha256: string;
+  data_b64: string;
+  kind: WorkspaceStreamKind;
+  payload_sha256: string;
+  request_id: string;
+  session_key: string;
+  stream_id: string;
+  total_bytes: number;
+  total_chunks: number;
+}
+
+export function parseWorkspaceStreamChunk(value: unknown, path = "WorkspaceStreamChunk"): WorkspaceStreamChunk {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_chunk_index = obj["chunk_index"];
+  out["chunk_index"] = expectInteger(raw_chunk_index, `${path}.chunk_index`, 0, undefined);
+  const raw_chunk_sha256 = obj["chunk_sha256"];
+  out["chunk_sha256"] = expectString(raw_chunk_sha256, `${path}.chunk_sha256`);
+  const raw_data_b64 = obj["data_b64"];
+  out["data_b64"] = expectString(raw_data_b64, `${path}.data_b64`);
+  const raw_kind = obj["kind"];
+  out["kind"] = parseWorkspaceStreamKind(raw_kind, `${path}.kind`);
+  const raw_payload_sha256 = obj["payload_sha256"];
+  out["payload_sha256"] = expectString(raw_payload_sha256, `${path}.payload_sha256`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_stream_id = obj["stream_id"];
+  out["stream_id"] = expectString(raw_stream_id, `${path}.stream_id`);
+  const raw_total_bytes = obj["total_bytes"];
+  out["total_bytes"] = expectInteger(raw_total_bytes, `${path}.total_bytes`, 0, undefined);
+  const raw_total_chunks = obj["total_chunks"];
+  out["total_chunks"] = expectInteger(raw_total_chunks, `${path}.total_chunks`, 0, undefined);
+  return out as unknown as WorkspaceStreamChunk;
+}
+
+export function isWorkspaceStreamChunk(value: unknown): value is WorkspaceStreamChunk {
+  try {
+    parseWorkspaceStreamChunk(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const WORKSPACE_STREAM_KINDS = [
+  "diff",
+  "blast_radius",
+  "workspace_bundle",
+] as const;
+
+export type WorkspaceStreamKind = (typeof WORKSPACE_STREAM_KINDS)[number];
+
+const WORKSPACE_STREAM_KINDS_SET = new Set<string>(WORKSPACE_STREAM_KINDS);
+
+export function isWorkspaceStreamKind(value: unknown): value is WorkspaceStreamKind {
+  return typeof value === "string" && WORKSPACE_STREAM_KINDS_SET.has(value);
+}
+
+export function parseWorkspaceStreamKind(value: unknown, path = "WorkspaceStreamKind"): WorkspaceStreamKind {
+  if (!isWorkspaceStreamKind(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid WorkspaceStreamKind at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export interface WorkspaceSummary {
+  blast_radius?: BlastRadiusSummary;
+  staged_files: number;
+  top_files: WorkspaceFileSummary[];
+  total_dirty_files: number;
+  truncated: boolean;
+  unstaged_files: number;
+  untracked_files: number;
+}
+
+export function parseWorkspaceSummary(value: unknown, path = "WorkspaceSummary"): WorkspaceSummary {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_blast_radius = obj["blast_radius"];
+  if (raw_blast_radius !== undefined && raw_blast_radius !== null) {
+    out["blast_radius"] = parseBlastRadiusSummary(raw_blast_radius, `${path}.blast_radius`);
+  }
+  const raw_staged_files = obj["staged_files"];
+  if (raw_staged_files === undefined) {
+    out["staged_files"] = 0;
+  } else {
+    out["staged_files"] = expectInteger(raw_staged_files, `${path}.staged_files`, 0, undefined);
+  }
+  const raw_top_files = obj["top_files"];
+  if (raw_top_files === undefined) {
+    out["top_files"] = [];
+  } else {
+    out["top_files"] = expectArray(raw_top_files, `${path}.top_files`, (item, idx) => parseWorkspaceFileSummary(item, `${`${path}.top_files`}[${idx}]`));
+  }
+  const raw_total_dirty_files = obj["total_dirty_files"];
+  out["total_dirty_files"] = expectInteger(raw_total_dirty_files, `${path}.total_dirty_files`, 0, undefined);
+  const raw_truncated = obj["truncated"];
+  if (raw_truncated === undefined) {
+    out["truncated"] = false;
+  } else {
+    out["truncated"] = expectBoolean(raw_truncated, `${path}.truncated`);
+  }
+  const raw_unstaged_files = obj["unstaged_files"];
+  if (raw_unstaged_files === undefined) {
+    out["unstaged_files"] = 0;
+  } else {
+    out["unstaged_files"] = expectInteger(raw_unstaged_files, `${path}.unstaged_files`, 0, undefined);
+  }
+  const raw_untracked_files = obj["untracked_files"];
+  if (raw_untracked_files === undefined) {
+    out["untracked_files"] = 0;
+  } else {
+    out["untracked_files"] = expectInteger(raw_untracked_files, `${path}.untracked_files`, 0, undefined);
+  }
+  return out as unknown as WorkspaceSummary;
+}
+
+export function isWorkspaceSummary(value: unknown): value is WorkspaceSummary {
+  try {
+    parseWorkspaceSummary(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const WORKSPACE_TX_OUTCOMES = [
+  "committed",
+  "rolled_back",
+  "manual_recovery_required",
+  "rejected",
+  "expired",
+] as const;
+
+export type WorkspaceTxOutcome = (typeof WORKSPACE_TX_OUTCOMES)[number];
+
+const WORKSPACE_TX_OUTCOMES_SET = new Set<string>(WORKSPACE_TX_OUTCOMES);
+
+export function isWorkspaceTxOutcome(value: unknown): value is WorkspaceTxOutcome {
+  return typeof value === "string" && WORKSPACE_TX_OUTCOMES_SET.has(value);
+}
+
+export function parseWorkspaceTxOutcome(value: unknown, path = "WorkspaceTxOutcome"): WorkspaceTxOutcome {
+  if (!isWorkspaceTxOutcome(value)) {
+    throw new WireSchemaValidationError(
+      `Invalid WorkspaceTxOutcome at ${path}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+export interface WorkspaceTxPlan {
+  created_at: number;
+  expires_at: number;
+  host_id: string;
+  plan_sha256: string;
+  pre_branch?: string;
+  pre_dirty_files: number;
+  pre_head_oid?: string;
+  recipe: WorkspaceRecipeKind;
+  repo_path: string;
+  request_id: string;
+  session_key: string;
+  steps: WorkspacePlannedStep[];
+  tx_id: string;
+  warnings: string[];
+  worktree_path: string;
+}
+
+export function parseWorkspaceTxPlan(value: unknown, path = "WorkspaceTxPlan"): WorkspaceTxPlan {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_created_at = obj["created_at"];
+  out["created_at"] = expectInteger(raw_created_at, `${path}.created_at`, undefined, undefined);
+  const raw_expires_at = obj["expires_at"];
+  out["expires_at"] = expectInteger(raw_expires_at, `${path}.expires_at`, undefined, undefined);
+  const raw_host_id = obj["host_id"];
+  out["host_id"] = expectString(raw_host_id, `${path}.host_id`);
+  const raw_plan_sha256 = obj["plan_sha256"];
+  out["plan_sha256"] = expectString(raw_plan_sha256, `${path}.plan_sha256`);
+  const raw_pre_branch = obj["pre_branch"];
+  if (raw_pre_branch !== undefined && raw_pre_branch !== null) {
+    out["pre_branch"] = expectString(raw_pre_branch, `${path}.pre_branch`);
+  }
+  const raw_pre_dirty_files = obj["pre_dirty_files"];
+  out["pre_dirty_files"] = expectInteger(raw_pre_dirty_files, `${path}.pre_dirty_files`, 0, undefined);
+  const raw_pre_head_oid = obj["pre_head_oid"];
+  if (raw_pre_head_oid !== undefined && raw_pre_head_oid !== null) {
+    out["pre_head_oid"] = expectString(raw_pre_head_oid, `${path}.pre_head_oid`);
+  }
+  const raw_recipe = obj["recipe"];
+  out["recipe"] = parseWorkspaceRecipeKind(raw_recipe, `${path}.recipe`);
+  const raw_repo_path = obj["repo_path"];
+  out["repo_path"] = expectString(raw_repo_path, `${path}.repo_path`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_steps = obj["steps"];
+  out["steps"] = expectArray(raw_steps, `${path}.steps`, (item, idx) => parseWorkspacePlannedStep(item, `${`${path}.steps`}[${idx}]`));
+  const raw_tx_id = obj["tx_id"];
+  out["tx_id"] = expectString(raw_tx_id, `${path}.tx_id`);
+  const raw_warnings = obj["warnings"];
+  if (raw_warnings === undefined) {
+    out["warnings"] = [];
+  } else {
+    out["warnings"] = expectArray(raw_warnings, `${path}.warnings`, (item, idx) => expectString(item, `${`${path}.warnings`}[${idx}]`));
+  }
+  const raw_worktree_path = obj["worktree_path"];
+  out["worktree_path"] = expectString(raw_worktree_path, `${path}.worktree_path`);
+  return out as unknown as WorkspaceTxPlan;
+}
+
+export function isWorkspaceTxPlan(value: unknown): value is WorkspaceTxPlan {
+  try {
+    parseWorkspaceTxPlan(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface WorkspaceTxPlanReq {
+  commit_message?: string;
+  create_branch?: boolean;
+  include_untracked?: boolean;
+  recipe: WorkspaceRecipeKind;
+  request_id: string;
+  session_key: string;
+  stash_message?: string;
+  target_branch?: string;
+}
+
+export function parseWorkspaceTxPlanReq(value: unknown, path = "WorkspaceTxPlanReq"): WorkspaceTxPlanReq {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_commit_message = obj["commit_message"];
+  if (raw_commit_message !== undefined && raw_commit_message !== null) {
+    out["commit_message"] = expectString(raw_commit_message, `${path}.commit_message`);
+  }
+  const raw_create_branch = obj["create_branch"];
+  if (raw_create_branch !== undefined && raw_create_branch !== null) {
+    out["create_branch"] = expectBoolean(raw_create_branch, `${path}.create_branch`);
+  }
+  const raw_include_untracked = obj["include_untracked"];
+  if (raw_include_untracked !== undefined && raw_include_untracked !== null) {
+    out["include_untracked"] = expectBoolean(raw_include_untracked, `${path}.include_untracked`);
+  }
+  const raw_recipe = obj["recipe"];
+  out["recipe"] = parseWorkspaceRecipeKind(raw_recipe, `${path}.recipe`);
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_stash_message = obj["stash_message"];
+  if (raw_stash_message !== undefined && raw_stash_message !== null) {
+    out["stash_message"] = expectString(raw_stash_message, `${path}.stash_message`);
+  }
+  const raw_target_branch = obj["target_branch"];
+  if (raw_target_branch !== undefined && raw_target_branch !== null) {
+    out["target_branch"] = expectString(raw_target_branch, `${path}.target_branch`);
+  }
+  return out as unknown as WorkspaceTxPlanReq;
+}
+
+export function isWorkspaceTxPlanReq(value: unknown): value is WorkspaceTxPlanReq {
+  try {
+    parseWorkspaceTxPlanReq(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface WorkspaceTxResult {
+  completed_at_ms: number;
+  failed_step_index?: number;
+  failure_reason?: string;
+  manual_recovery_instructions?: string;
+  outcome: WorkspaceTxOutcome;
+  post_branch?: string;
+  post_dirty_files?: number;
+  request_id: string;
+  rollback_summary?: string;
+  session_key: string;
+  step_receipts: WorkspaceStepReceipt[];
+  tx_id: string;
+}
+
+export function parseWorkspaceTxResult(value: unknown, path = "WorkspaceTxResult"): WorkspaceTxResult {
+  const obj = expectPlainObject(value, path);
+  const out: Record<string, unknown> = {};
+  const raw_completed_at_ms = obj["completed_at_ms"];
+  out["completed_at_ms"] = expectInteger(raw_completed_at_ms, `${path}.completed_at_ms`, undefined, undefined);
+  const raw_failed_step_index = obj["failed_step_index"];
+  if (raw_failed_step_index !== undefined && raw_failed_step_index !== null) {
+    out["failed_step_index"] = expectInteger(raw_failed_step_index, `${path}.failed_step_index`, 0, undefined);
+  }
+  const raw_failure_reason = obj["failure_reason"];
+  if (raw_failure_reason !== undefined && raw_failure_reason !== null) {
+    out["failure_reason"] = expectString(raw_failure_reason, `${path}.failure_reason`);
+  }
+  const raw_manual_recovery_instructions = obj["manual_recovery_instructions"];
+  if (raw_manual_recovery_instructions !== undefined && raw_manual_recovery_instructions !== null) {
+    out["manual_recovery_instructions"] = expectString(raw_manual_recovery_instructions, `${path}.manual_recovery_instructions`);
+  }
+  const raw_outcome = obj["outcome"];
+  out["outcome"] = parseWorkspaceTxOutcome(raw_outcome, `${path}.outcome`);
+  const raw_post_branch = obj["post_branch"];
+  if (raw_post_branch !== undefined && raw_post_branch !== null) {
+    out["post_branch"] = expectString(raw_post_branch, `${path}.post_branch`);
+  }
+  const raw_post_dirty_files = obj["post_dirty_files"];
+  if (raw_post_dirty_files !== undefined && raw_post_dirty_files !== null) {
+    out["post_dirty_files"] = expectInteger(raw_post_dirty_files, `${path}.post_dirty_files`, 0, undefined);
+  }
+  const raw_request_id = obj["request_id"];
+  out["request_id"] = expectString(raw_request_id, `${path}.request_id`);
+  const raw_rollback_summary = obj["rollback_summary"];
+  if (raw_rollback_summary !== undefined && raw_rollback_summary !== null) {
+    out["rollback_summary"] = expectString(raw_rollback_summary, `${path}.rollback_summary`);
+  }
+  const raw_session_key = obj["session_key"];
+  out["session_key"] = expectString(raw_session_key, `${path}.session_key`);
+  const raw_step_receipts = obj["step_receipts"];
+  if (raw_step_receipts === undefined) {
+    out["step_receipts"] = [];
+  } else {
+    out["step_receipts"] = expectArray(raw_step_receipts, `${path}.step_receipts`, (item, idx) => parseWorkspaceStepReceipt(item, `${`${path}.step_receipts`}[${idx}]`));
+  }
+  const raw_tx_id = obj["tx_id"];
+  out["tx_id"] = expectString(raw_tx_id, `${path}.tx_id`);
+  return out as unknown as WorkspaceTxResult;
+}
+
+export function isWorkspaceTxResult(value: unknown): value is WorkspaceTxResult {
+  try {
+    parseWorkspaceTxResult(value);
+    return true;
+  } catch {
+    return false;
+  }
 }

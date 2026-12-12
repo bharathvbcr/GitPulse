@@ -296,7 +296,9 @@ describe("connect UI wiring", () => {
     expect(panel).toContain("await askConfirm(");
     expect(panel).not.toContain("window.confirm");
     expect(panel).toContain("Copy setup prompt");
-    expect(panel).toContain("buildSetupPrompt(plan");
+    // The panel copies the prompt for the plan it is showing (the effective
+    // plan, which may be a refreshed one), built for the host platform.
+    expect(panel).toContain("buildSetupPrompt(activePlan, isWindows)");
     expect(panel).toContain('data-testid="host-guard-badge"');
     expect(panel).toContain('data-testid="host-guard-row"');
   });

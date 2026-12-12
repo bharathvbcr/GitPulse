@@ -534,6 +534,9 @@
    */
   const currentFilePath = $derived($repoStore.selectedFilePath);
   const currentCommitId = $derived($repoStore.selectedCommitId);
+  // Read by effects, which must not subscribe to every store publish.
+  const currentSelectionKind = $derived($repoStore.selectionKind);
+  const activeViewTab = $derived($repoStore.activeTab);
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
@@ -736,7 +739,11 @@
 
   const diffWorkerClient = getSharedDiffWorkerClient();
   let rawSelectedDiff = $derived($repoStore.selectedDiff);
-  let workerParsedDoc = $state<ParsedDiffDocument>(EMPTY_PARSED_DOC);
+  // Raw, not deep state: the document is replaced whole, never edited in place
+  // by a reader, and word-diff annotation writes onto its line objects while a
+  // row renders. A deep proxy turns that write into state_unsafe_mutation and
+  // no diff draws at all.
+  let workerParsedDoc = $state.raw<ParsedDiffDocument>(EMPTY_PARSED_DOC);
   let activeDiffParseId: number | null = null;
 
   // Synchronous fallback for test/SSR environments without Web Workers.
@@ -860,8 +867,8 @@
     void baseLines;
     void isStaged;
     void currentCommitId;
-    void $repoStore.selectionKind;
-    void $repoStore.selectedFilePath;
+    void currentSelectionKind;
+    void currentFilePath;
     untrack(() => {
       if (fileContextCache.size > 0) fileContextCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
@@ -1009,7 +1016,7 @@
             updated = true;
           }
         }
-        if (updated) backendTokenRev += 1;
+        if (updated) untrack(() => (backendTokenRev += 1));
       });
     }
 
@@ -1371,9 +1378,11 @@
   let pendingJumpComment = $state<ReviewComment | null>(null);
 
   $effect(() => {
+    // Clamp when the batch list changes; the index itself is not a trigger.
+    const index = untrack(() => activeReviewBatchIndex);
     if (reviewCommentBatches.length === 0) {
-      activeReviewBatchIndex = 0;
-    } else if (activeReviewBatchIndex >= reviewCommentBatches.length) {
+      if (index !== 0) activeReviewBatchIndex = 0;
+    } else if (index >= reviewCommentBatches.length) {
       activeReviewBatchIndex = reviewCommentBatches.length - 1;
     }
   });
@@ -1405,6 +1414,11 @@
     openRailEntry(entry);
   }
 
+  /** The jump landed: clearing the request re-runs the effect once, which then has nothing to do. */
+  function clearPendingJump() {
+    pendingJumpComment = null;
+  }
+
   $effect(() => {
     const target = pendingJumpComment;
     if (!target) return;
@@ -1412,10 +1426,10 @@
     const lineIdx = findLineIndexForComment(target);
     if (lineIdx !== null) {
       scrollToLine(lineIdx);
-      pendingJumpComment = null;
+      clearPendingJump();
     } else if (activeViewedPath === target.filePath && lines.length > 0) {
       scrollToLine(0);
-      pendingJumpComment = null;
+      clearPendingJump();
     }
   });
 
@@ -2259,7 +2273,7 @@
   // `FileViewer` via Back to Diff or `Alt+Left`.
   $effect(() => {
     const pending = $symbolNavigationStore.pendingRestore;
-    const activeTab = $repoStore.activeTab;
+    const activeTab = activeViewTab;
     if (!pending || activeTab !== "history" || pending.origin.tab !== "history") return;
     const { nonce, origin } = pending;
     untrack(() => {
@@ -2980,8 +2994,8 @@
     untrack(() => {
       const restored = consumeDiffReturnRestore(
         $currentRepoPath,
-        $repoStore.selectedFilePath,
-        $repoStore.selectedCommitId,
+        currentFilePath,
+        currentCommitId,
       );
       selectedLines = new Set();
       isDragging = false;

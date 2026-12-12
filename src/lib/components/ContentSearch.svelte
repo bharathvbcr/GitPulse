@@ -426,7 +426,9 @@
   });
 
   $effect(() => {
-    if (revisionActive && replaceOpen) {
+    // Runs when a revision becomes active. The toggle is disabled and the
+    // replace row hidden while one is, so `replaceOpen` is only a guard here.
+    if (revisionActive && untrack(() => replaceOpen)) {
       replaceOpen = false;
     }
   });

@@ -47,8 +47,10 @@ describe("background work shares one foreground rule", () => {
   });
 
   it("polls a live task run through the shared delay", () => {
+    // The panel holds the shared live-runs store, which owns the poll.
     const panel = read("components/TaskAgentPanel.svelte");
-    expect(panel).toContain("nextTaskRunPollDelay");
+    expect(panel).toContain("liveRunsStore.acquire()");
+    expect(read("workbench/liveRuns.ts")).toContain("const delay = nextTaskRunPollDelay({");
     expect(panel).not.toMatch(/setTimeout\([^)]*1500\)/);
   });
 

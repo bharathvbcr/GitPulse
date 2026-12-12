@@ -138,8 +138,8 @@ export interface BatchResolveError {
 
 export interface BatchResolveEntry {
   input_path: string;
-  resolved?: ResolvedRepo | null;
-  error?: BatchResolveError | null;
+  resolved?: ResolvedRepo;
+  error?: BatchResolveError;
 }
 
 
@@ -223,7 +223,7 @@ export interface OpenRepoTab {
 }
 
 /** One line in `DiffPayload.text` flagged by `dc_redact::find_secret`. */
-export interface SecretFinding {
+export interface DiffSecretFinding {
   /** 0-based line index into `DiffPayload.text` (split on `\n`). */
   line_index: number;
   /** The `dc_redact` rule name that matched (never the secret value). */
@@ -249,7 +249,7 @@ export interface DiffPayload {
    * Lines in `text` that matched `dc_redact::find_secret`, capped at
    * `MAX_REPORTED_HITS` (200). `text` stays unmodified so hunk staging works.
    */
-  secret_findings?: SecretFinding[];
+  secret_findings?: DiffSecretFinding[];
   /** Total matched secret lines in `text` (may exceed `secret_findings.length`). */
   secret_findings_total?: number;
 }
@@ -304,7 +304,7 @@ export interface RepoSession {
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
   /** Lines in `selectedDiff` flagged by `dc_redact::find_secret` (capped at 200). */
-  selectedDiffSecretFindings: readonly SecretFinding[];
+  selectedDiffSecretFindings: readonly DiffSecretFinding[];
   /** Total matched secret lines in `selectedDiff`. */
   selectedDiffSecretFindingsTotal: number;
   /**
@@ -468,7 +468,7 @@ export interface RepoState {
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
   /** Lines in `selectedDiff` flagged by `dc_redact::find_secret` (capped at 200). */
-  selectedDiffSecretFindings: readonly SecretFinding[];
+  selectedDiffSecretFindings: readonly DiffSecretFinding[];
   /** Total matched secret lines in `selectedDiff`. */
   selectedDiffSecretFindingsTotal: number;
   /**

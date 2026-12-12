@@ -7,7 +7,9 @@
  * can type, copy, and edit every filter directly.
  */
 
-export type MergeFilterValue = "only" | "no";
+/** Mirrors `MergeFilter` in src-tauri/src/analyzer/filter.rs. */
+export type MergeFilter = "only" | "no";
+export type MergeFilterValue = MergeFilter;
 
 export interface ParsedFilterState {
   since: string;

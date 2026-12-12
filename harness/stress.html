@@ -147,6 +147,8 @@
         limit_notices: [],
         go_modules: [],
         go_modules_partial: false,
+        // No gate configured, nothing stale, no diff scope requested.
+        gate_evaluation: null, stale_files: [], diff_coverage: null,
       });
       // Complete FileCoverage, per src/lib/coverage/types.ts. CoverageViewer
       // loads this when a file is selected; a null here would throw on
@@ -158,6 +160,7 @@
         lines: [{ line_no: 1, hits: 4 }, { line_no: 2, hits: 0 }],
         totals: { lines_found: 50, lines_hit: 40, percentage: 80 },
         truncated: false,
+        stale: false,
         lines_truncated: false,
       });
       // Complete DepsHealthReport, per src/lib/health/types.ts. The previous
@@ -213,7 +216,8 @@
           url: "https://github.com/bharathvbcr/GitPulse/security/dependabot/1",
           created_at: "2026-01-01T00:00:00Z",
         }],
-        truncated: false, partial_tiers: [], error: null, unavailable_reason: undefined,
+        truncated: false, total_count: 1, has_more: false, next_cursor: null,
+        partial_tiers: [], error: null, unavailable_reason: undefined,
       });
       const codeScanningReport = () => ({
         available: true, cli_present: true, is_github_remote: true,
@@ -226,7 +230,8 @@
           dismissed_reason: "", created_at: "2026-01-02T00:00:00Z",
           updated_at: "2026-01-03T00:00:00Z",
         }],
-        truncated: false, partial_tiers: [], error: null, unavailable_reason: undefined,
+        truncated: false, total_count: 1, has_more: false, next_cursor: null,
+        partial_tiers: [], error: null, unavailable_reason: undefined,
       });
       // Complete CodeintelResponse<CodeintelDeadSymbol>, per
       // src/lib/codeintel/types.ts. Missing from FIXTURES, invoke returned
@@ -242,6 +247,8 @@
           {
             symbol_name: "unused_helper", file_path: "src/legacy.rs",
             confidence: 0.9, is_exempt: false, exemption_reason: null,
+            // Rust omits `evidence` on a confident row.
+            evidence: undefined,
           },
           {
             symbol_name: "kept_for_api", file_path: "src/api.rs",
@@ -254,6 +261,11 @@
         walk_incomplete: undefined,
         overlay_note: undefined,
         rungs: { deterministic: 2, high: 1, speculative: 2, filtered_out: 0 },
+        // Optional on the wire; Rust omits each when it has nothing to say.
+        hidden: 0,
+        dead_clusters: undefined, dead_clusters_truncated: undefined,
+        dead_clusters_incomplete: undefined,
+        excluded: undefined, unresolved_namesakes: undefined,
       });
       const codeintelStatus = () => ({
         available: true,
@@ -268,10 +280,14 @@
         total_symbols: 2100,
         total_edges: 5400,
         reason: null,
+        // A healthy, queryable index: nothing degraded, nothing quarantined.
+        query_ready: true, rebuild_required: false, schema_outdated: false,
+        degraded_reason: null, coverage_gaps: null, quarantined_count: 0,
+        resolution_rate: null,
       });
       const terminalRun = (args) => ({
         command: Array.isArray(args?.args) ? args.args.join(" ") : "true",
-        gated: false, policy: null, timed_out: false, exit_code: 0,
+        gated: false, policy: null, timed_out: false, cancelled: false, exit_code: 0,
         stdout_tail: "ok", stderr_tail: "", truncated: false,
         truncation_reason: null, duration_ms: 12,
       });
@@ -367,7 +383,7 @@
         cmd_codeintel_status: codeintelStatus,
         cmd_manvi_run_action: terminalRun,
         cmd_terminal_run: terminalRun,
-        cmd_list_branches: () => [],
+        cmd_count_branches: () => null, cmd_list_branches: () => [],
         // Same array every call: a repository whose changed files did not
         // change must read as unchanged, as it does from the real backend.
         cmd_get_status: () => statusFixture,
@@ -443,6 +459,8 @@
           cwd: args?.repoPath ?? ALL_REPOS[0],
           // A harness session runs natively: Rust omits the field then.
           isolation: undefined,
+          // A fresh spawn replays nothing: Rust omits all three then.
+          written_offset: undefined, replayed_bytes: undefined, delta_replayed: undefined,
         }),
         cmd_terminal_write: () => null,
         cmd_terminal_resize: () => null,

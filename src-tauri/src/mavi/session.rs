@@ -4181,7 +4181,12 @@ read never
             .iter()
             .map(|l| l["type"].as_str().unwrap_or("?"))
             .collect();
-        assert_eq!(kinds.first(), Some(&"mavi_user"));
+        // A local session records a turn-start checkpoint marker before the
+        // user's line; the user's line is the first of the conversation itself.
+        assert_eq!(
+            kinds.iter().find(|kind| **kind != "mavi_turn_checkpoint"),
+            Some(&"mavi_user")
+        );
         assert!(kinds.contains(&"mavi_answered"));
         assert!(kinds.contains(&"mavi_stderr"));
         let turn = lines

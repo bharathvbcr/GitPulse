@@ -10,6 +10,7 @@ const EXPECTED_SKILLS = [
   "a2a",
   "collisions",
   "commit-and-merge",
+  "coverage",
   "insights",
   "load",
   "merge-prs",
@@ -44,7 +45,7 @@ describe("native Codex plugin package", () => {
     expect(manifest.mcpServers).toBe("./.mcp.json");
   });
 
-  it("declares one portable stdio server and exposes all 12 shared skills", () => {
+  it("declares one portable stdio server and exposes all 13 shared skills", () => {
     const mcp = readJson(path.join(PLUGIN, ".mcp.json"));
     expect(mcp).toEqual({
       mcpServers: {
@@ -94,12 +95,15 @@ describe("Codex peer-inbox push delivery", () => {
     expect(commands("Stop")).toContain("waylode-hook deliver");
   });
 
-  it("registers synchronous PreToolUse collision-guard and command-gate within the host timeout budget", () => {
+  it("registers synchronous PreToolUse collision-guard, command-gate and spend-gate within the host timeout budget", () => {
     const pre = events().PreToolUse;
-    expect(pre).toHaveLength(2);
+    // Three deciding hooks: the two gates, plus the spend breaker that may
+    // refuse any tool call once a cap is reached.
+    expect(pre).toHaveLength(3);
     const preCommands = commands("PreToolUse");
     expect(preCommands).toContain("waylode-hook collision-guard");
     expect(preCommands).toContain("waylode-hook command-gate");
+    expect(preCommands).toContain("waylode-hook spend-gate");
 
     for (const entry of pre) {
       expect(entry.matcher).toBeTruthy();

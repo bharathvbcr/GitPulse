@@ -5,7 +5,7 @@ Ask these two before reading files. They answer different questions, neither sub
 
 **DevMap — where the code is and what it touches.** `devmap_search` to locate, `devmap_explore` for structure, `devmap_neighbors` and `devmap_impact` for callers and blast radius, `devmap_trace` for how two symbols connect, `devmap_affected_tests` for what to run, `devmap_dead_symbols` before deleting, `devmap_clones` before adding a near-copy, `devmap_preview` to ask what an unsaved edit would break. The `devmap` CLI answers the same questions when the MCP tools are not loaded. Pass `repo_path` (the absolute repository path) on every `devmap_*` call and check `repository.root` in the envelope. Read `truncated` and `walk_incomplete` before treating an empty list as "nothing exists" — on an unbuilt or degraded index every question answers "nothing", and `devmap_status` is what distinguishes the two. Generated state is per-worktree and is not copied by Git; if the store is missing, run `devmap build --manifest` from this worktree's root rather than copying a sibling's database.
 
-**Waylode Insights — who else is in this repository right now.** `waylode_insights` first: it names the other worktrees, the running agent sessions, uncommitted work, contended files and index health in one call. Then `waylode_collision_risk` before touching a file another worktree may hold, `waylode_active_changes` for what is in flight, `waylode_change_context` / `waylode_provenance` for what changed and why, and `waylode_ledger_events` for the recorded history. It is served over MCP; when that connection is not loaded or has dropped, the same tools answer from the shell through the same binary: `waylode-mcp tools`, `waylode-mcp describe <tool>`, `waylode-mcp call <tool> repo_path=<absolute path> [key=value ...]`, and `waylode-mcp read <waylode:// URI>` (a write needs `--write`; exit 3 means the answer is incomplete (`ok: false`, `available: false`, a non-empty `error`, `deferred`, `truncated`, `deadline_expired`, a non-empty `walk_incomplete`, or a cut result), and exit 4 that it timed out). Set `WAYLODE_MCP_NO_DEVMAP=1` when pairing `waylode-mcp` with a standalone `devmap mcp` server to avoid duplicate `devmap_*` registrations. That covers a missing or dead connection, not load: a read deferred under load is deferred there too. Its facets fail independently: check each `ok`, because a facet that could not scan is not a facet that came back clean.
+**Waylode Insights — who else is in this repository right now.** `waylode_insights` first: it names the other worktrees, the running agent sessions, uncommitted work, contended files and index health in one call. Then `waylode_collision_risk` before touching a file another worktree may hold, `waylode_active_changes` for what is in flight, `waylode_change_context` / `waylode_provenance` for what changed and why, and `waylode_ledger_events` for the recorded history. It is served over MCP; when that connection is not loaded or has dropped, the same tools answer from the shell through the same binary: `waylode-mcp tools`, `waylode-mcp describe <tool>`, `waylode-mcp call <tool> repo_path=<absolute path> [key=value ...]`, and `waylode-mcp read <waylode:// URI>` (pass JSON for array and object arguments, e.g. `paths='["src/a.rs","src/b.rs"]'`, or pass a full JSON payload with `--json '{...}'`; a bare string also works for a single-item string array; a write needs `--write`; exit 3 means the answer is incomplete (`ok: false`, `available: false`, a non-empty `error`, `deferred`, `truncated`, `deadline_expired`, a non-empty `walk_incomplete`, or a cut result), and exit 4 that it timed out). Set `WAYLODE_MCP_NO_DEVMAP=1` when pairing `waylode-mcp` with a standalone `devmap mcp` server to avoid duplicate `devmap_*` registrations. That covers a missing or dead connection, not load: a read deferred under load is deferred there too. Its facets fail independently: check each `ok`, because a facet that could not scan is not a facet that came back clean.
 
 Navigating the graph perfectly and then editing a file a sibling lane is holding is still a collision, which is why both are named here.
 
@@ -45,9 +45,15 @@ workspace tabs.
 - Use `devmap_affected_tests` / `devmap affected <target> --json` for candidate
   tests. Read `truncated`, `shown`, `total`, and `walk_incomplete`; partial
   results never justify skipping the full required checks.
-- Prefer the full `devmap_*` tool set on `waylode-mcp` (status, search,
-  dependencies, impact, trace, neighbors, dead_symbols, clones, preview,
-  explore, affected_tests), or pair `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.
+- Prefer the embedded `devmap_*` tool subset on `waylode-mcp` (`devmap_status`,
+  `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`,
+  `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`,
+  `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`,
+  `devmap_blast`, `devmap_suspects`, `devmap_doc_drift`), or pair standalone
+  `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1` for the full 24-tool catalog.
+  Calling one of the other upstream `devmap_*` tools on `waylode-mcp` returns
+  an in-band tool error (`isError: true`) naming the matching `devmap` CLI
+  command; use that CLI command or the standalone server for those.
   Preview needs the parse frontend: when `waylode-mcp` reports it unavailable,
   use `devmap preview` or the global `devmap mcp` server.
 - If DevMap is unavailable or stale, state the reason and use source inspection
@@ -72,7 +78,10 @@ DevMap is the primary index. Before editing, use DevMap impact and source
 inspection to assess callers and risk. Before committing, review the full Git
 diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
-repository's required verification commands.
+repository's required verification commands (including `bun run design:gate` for
+strict UI design-rule parity with CI's `Design Lint` job). Run `bun run check:failset` to
+verify `plugins/waylode/skills/merge-train/failset` (`go vet` and `go test`)
+locally.
 
 Use these installed DevMap skills for code navigation:
 
@@ -145,6 +154,52 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete verification suite, cont
 
 `bun install` (or `bun install --frozen-lockfile`) runs the `prepare` script (`scripts/setup-githooks.mjs`), which sets `core.hooksPath` to `.githooks` automatically in local clones and worktrees (skipped when `CI` is set or `--ignore-scripts` is passed). `.githooks/pre-commit` validates commit author/committer identities first, then runs `scripts/pre-commit-checks.mjs` to execute path-scoped checks (`bun run check`, `bun run design:gate`, `bun run check:workflows`, `bun run check:ipc`, `bun run check:types`, `bun run check:release`, and `cargo fmt --manifest-path <manifest> --all -- --check`) against staged files in one pass without short-circuiting. Run `bun run ci:local` for the full local CI suite before opening a pull request. Use `git commit --no-verify` only for an intentional exception.
 
+## Local coverage checks (companion crates)
+
+`bun run check:coverage` validates the default frontend (`coverage/lcov.info`) and `src-tauri` (`lcov.info`) reports used by `scripts/ci-local.mjs`. To measure and validate an individual standalone Rust crate locally against its named floor in `scripts/check-coverage-floor.mjs`, run `cargo llvm-cov --branch` with the pinned nightly toolchain (`nightly-2026-10-05`) and pass `--rust-only --crate <name>`:
+
+```bash
+# crates/waylode-gate-proxy (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --lcov --output-path waylode-gate-proxy-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-gate-proxy --rust waylode-gate-proxy-lcov.info
+
+# src-tauri/crates/waylode-vt (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --lcov --output-path waylode-vt-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-vt --rust waylode-vt-lcov.info
+
+# crates/waylode-worktree (depends on src-tauri)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-worktree --rust worktree-lcov.info
+
+# src-tauri/crates/waylode-protocol (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --workspace --locked --lcov --output-path protocol-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-protocol --rust protocol-lcov.info
+```
+
+## Benchmarks and regression gate
+
+`.github/workflows/benches.yml` runs all 21 shared-harness benchmarks in smoke mode on `ubuntu-latest` and `macos-latest` (`schedule` and `workflow_dispatch` only, never `pull_request`). After uploading `bench-<os>`, it fetches the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run on `main`, builds a temporary `prior-baseline.json` with `node scripts/bench-compare.mjs --results <prior-dir> --write-baseline <tmp>/prior-baseline.json`, and compares the current run against it. Scheduled runs fail closed with exit code `2` when no valid prior artifact exists, and exit code `1` on work-counter changes or gated timing regressions.
+
+To seed the first CI baseline artifact or recover after artifact retention expires, trigger `.github/workflows/benches.yml` via `workflow_dispatch` with `bootstrap_baseline=true` on `main` (skips comparison only for that dispatch while uploading a fresh `bench-<os>` artifact).
+
+For local developer comparisons against the committed `src-tauri/benches/baselines/local-macos-aarch64.json` baseline:
+
+```bash
+GITPULSE_BENCH_JSON_DIR="$PWD/bench-results" \
+  cargo bench --manifest-path src-tauri/Cargo.toml --bench <bench> -- --smoke
+node scripts/bench-compare.mjs \
+  --results bench-results \
+  --baseline src-tauri/benches/baselines/local-macos-aarch64.json
+```
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
+
+## Dependency audit
+
+`.github/workflows/bun-audit.yml` audits all three Bun lockfiles and all five primary Cargo manifests (sharing `src-tauri/deny.toml`). Local equivalents:
+
+- Bun (root, with the two dated dev-only ignores): `bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf`
+- Bun (clean packages, zero ignores): `(cd apps/mobile && bun audit)` and `(cd packages/waylode-core && bun audit)`
+- Cargo (all five primary manifests against the shared policy): `cargo deny --manifest-path <Cargo.toml> --all-features check --config src-tauri/deny.toml` for `src-tauri/Cargo.toml`, `crates/waylode-worktree/Cargo.toml`, `src-tauri/crates/waylode-vt/Cargo.toml`, `src-tauri/crates/waylode-protocol/Cargo.toml`, and `crates/waylode-gate-proxy/Cargo.toml`. Smaller crates emit non-fatal `warning[advisory-not-detected]` messages for the four `src-tauri`-only advisory ignores.

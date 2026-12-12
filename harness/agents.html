@@ -122,7 +122,7 @@
           is_bare: false,
           common_dir: `${args.repoPath}/.git`,
         }),
-        cmd_list_branches: () => [branch("main")],
+        cmd_markdown_render: (a) => ({ html: `<p>${String(a.text ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }), cmd_count_branches: () => null, cmd_list_branches: () => [branch("main")],
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,

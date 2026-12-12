@@ -2007,7 +2007,9 @@
   <!-- Main Tree Viewport -->
   <!-- The rows come from the Rust workspace index a window at a time
        (`fetchTreeWindow` via `onWindowChange`); this wrapper takes drops onto
-       the repository root, outside the tree the primitive owns. -->
+       the repository root, outside the tree the primitive owns.
+       Justified: a drop zone only; the same move is reachable from each
+       row's keyboard-operable menu. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="flex-1 min-h-0 relative flex flex-col"

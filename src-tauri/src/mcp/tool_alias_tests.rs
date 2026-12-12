@@ -452,7 +452,7 @@ fn discover_instructions_state_85_canonical_tools_and_devmap_split() {
         .as_str()
         .expect("instructions string");
     assert!(
-        instructions.contains("92 canonical tools by default: 80 waylode_* + 12 devmap_*"),
+        instructions.contains("97 canonical tools by default: 82 waylode_* + 15 devmap_*"),
         "{instructions}"
     );
     assert!(

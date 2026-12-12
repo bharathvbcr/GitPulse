@@ -7,8 +7,8 @@ export const HOST_LOAD_POLL_MS = 5000;
 /**
  * Keeps a row's live reading fresh while it is on screen: one read now, then
  * one every `HOST_LOAD_POLL_MS`. The cadence is `createAdaptiveTimer`'s, so it
- * stops while the window is in the background and rejoins with one immediate
- * read, and the read itself is single-flight. Returns the stop function.
+ * stops while the window is in the background and rejoins with one scheduled
+ * (staggered) read, and the read itself is single-flight. Returns the stop function.
  */
 export function pollHostLoad(
   refresh: () => Promise<unknown> = refreshHostLoad,

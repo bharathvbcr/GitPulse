@@ -2202,7 +2202,7 @@ html.macos
 /*
  * The same arithmetic one rung down, where the author picked the alpha.
  *
- * `bg-background/30` to `/60` are recesses: the base colour thinned against
+ * `bg-background/20` to `/60` are recesses: the base colour thinned against
  * the `--c-surface` panel around them, which opaque is a nine-unit colour step
  * and translucent is half a layer of coverage on top of three others. Measured
  * over a white desktop, the commit-details preview landed at rgb(22, 26, 36)
@@ -2216,6 +2216,7 @@ html.macos
  */
 html.macos
   :where(
+    [class~="bg-background/20"],
     [class~="bg-background/30"],
     [class~="bg-background/40"],
     [class~="bg-background/50"],
@@ -2672,13 +2673,6 @@ html.macos .gp-glass.gp-status-bar {
   box-shadow: inset 0 0 0 2px rgb(var(--c-accent) / 0.75);
 }
 
-@media (forced-colors: active) {
-  .gp-scroll[tabindex="0"]:focus-visible {
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
-  }
-}
-
 /* Title-bar clusters must scroll without a 8px track eating the 40px header. */
 .gp-header-scroll {
   overflow-x: auto;
@@ -2826,7 +2820,11 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-field-shell, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-code, .gp-md-copy, .gp-scroll-cue-btn),
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-field-shell, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-code, .gp-md-copy, .gp-scroll-cue-btn) {
+    transition: none !important;
+  }
+
+  /* A pseudo-element cannot sit inside :is(), so it has its own rule. */
   html .gp-md-code[data-language]::before {
     transition: none !important;
   }
@@ -2844,7 +2842,10 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-field-shell, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-code, .gp-md-copy, .gp-scroll-cue-btn),
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-field-shell, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-code, .gp-md-copy, .gp-scroll-cue-btn) {
+  transition: none !important;
+}
+
 html[data-motion="reduced"] .gp-md-code[data-language]::before {
   transition: none !important;
 }
@@ -4094,6 +4095,13 @@ html.dark {
   .gp-focus-flash:focus-visible {
     outline: 2px solid Highlight !important;
     outline-offset: 2px;
+  }
+
+  /* A focusable scroll pane draws its ring inside its own edge: an outset
+   outline would be clipped by the pane's neighbours. */
+  .gp-scroll[tabindex="0"]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 
   /* Meaning carried only by a translucent tint is lost when the system

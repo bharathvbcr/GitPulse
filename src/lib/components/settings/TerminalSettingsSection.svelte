@@ -263,40 +263,38 @@
 
     <div class="flex items-center justify-between gap-4">
       <div>
-        <div class="text-xs font-medium text-textPrimary">
-          Minimum contrast ratio ({contrastLabel})
-        </div>
+        <div class="text-xs font-medium text-textPrimary">Minimum contrast ratio</div>
         <p class="text-micro text-textMuted">Automatically boosts low-contrast ANSI text in xterm (1 disables, 4.5 WCAG AA, 7 AAA).</p>
       </div>
-      <input
-        type="range"
-        aria-label="Terminal minimum contrast ratio"
-        min={TERMINAL_CONTRAST_MIN}
-        max={TERMINAL_CONTRAST_MAX}
-        step={0.5}
-        value={$interfaceStore.terminalMinimumContrastRatio}
-        oninput={(e) =>
-          interfaceStore.setTerminalMinimumContrastRatio(Number((e.currentTarget as HTMLInputElement).value))}
-      />
+      <div class="w-48 shrink-0">
+        <Slider
+          ariaLabel="Terminal minimum contrast ratio"
+          min={TERMINAL_CONTRAST_MIN}
+          max={TERMINAL_CONTRAST_MAX}
+          step={0.5}
+          value={$interfaceStore.terminalMinimumContrastRatio}
+          format={(n) => (n <= 1 ? "Off (1:1)" : `${n.toFixed(1)}:1`)}
+          oninput={(next) => interfaceStore.setTerminalMinimumContrastRatio(next)}
+        />
+      </div>
     </div>
 
     <div class="flex items-center justify-between gap-4">
       <div>
-        <div class="text-xs font-medium text-textPrimary">
-          Line height ({$interfaceStore.terminalLineHeight.toFixed(2)}×)
-        </div>
+        <div class="text-xs font-medium text-textPrimary">Line height</div>
         <p class="text-micro text-textMuted">Vertical spacing multiplier between terminal rows.</p>
       </div>
-      <input
-        type="range"
-        aria-label="Terminal line height"
-        min={TERMINAL_LINE_HEIGHT_MIN}
-        max={TERMINAL_LINE_HEIGHT_MAX}
-        step={0.05}
-        value={$interfaceStore.terminalLineHeight}
-        oninput={(e) =>
-          interfaceStore.setTerminalLineHeight(Number((e.currentTarget as HTMLInputElement).value))}
-      />
+      <div class="w-48 shrink-0">
+        <Slider
+          ariaLabel="Terminal line height"
+          min={TERMINAL_LINE_HEIGHT_MIN}
+          max={TERMINAL_LINE_HEIGHT_MAX}
+          step={0.05}
+          value={$interfaceStore.terminalLineHeight}
+          format={(n) => `${n.toFixed(2)}×`}
+          oninput={(next) => interfaceStore.setTerminalLineHeight(next)}
+        />
+      </div>
     </div>
 
     <div class="flex flex-col gap-1.5">

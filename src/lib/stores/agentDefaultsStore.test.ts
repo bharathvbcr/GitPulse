@@ -12,7 +12,11 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
 const tauri = vi.fn(() => true);
-vi.mock("../platform", () => ({ isTauri: () => tauri() }));
+vi.mock("../platform", async (importOriginal) => ({
+  // Partial: platformStore reads fallbackHostPlatform at module load.
+  ...(await importOriginal<typeof import("../platform")>()),
+  isTauri: () => tauri(),
+}));
 
 const {
   agentDefaults,

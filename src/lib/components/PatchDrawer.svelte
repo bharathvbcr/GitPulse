@@ -11,7 +11,7 @@
     Loader2,
     RefreshCw,
   } from "@lucide/svelte";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { saveExport } from "../desktop/saveFile";
   import { displayName } from "../repos/paths";
@@ -85,7 +85,8 @@
   let applyError = $state<string | null>(null);
   let applyNotice = $state<string | null>(null);
 
-  const repoPath = $derived($repoStore.currentPath);
+  const repoPath = $derived($currentRepoPath);
+  const selectedCommitId = $derived($repoStore.selectedCommitId);
   const repoLabel = $derived(repoPath ? displayName(repoPath) : "No repository");
   const activeMailboxOp = $derived(
     $repoStore.operation.operation?.kind === "ApplyMailbox" ? $repoStore.operation : null,
@@ -118,8 +119,8 @@
       if (initialCommitId) {
         exportSource = "single_commit";
         commitId = initialCommitId;
-      } else if ($repoStore.selectedCommitId && exportSource === "single_commit") {
-        commitId = $repoStore.selectedCommitId;
+      } else if (selectedCommitId && exportSource === "single_commit") {
+        commitId = selectedCommitId;
       }
       if (initialSource) exportSource = initialSource;
       if (initialApplyMode) applyMode = initialApplyMode;

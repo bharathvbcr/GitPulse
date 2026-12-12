@@ -124,7 +124,7 @@
 
   $effect(() => {
     const repo = $currentRepoPath;
-    const tab = $repoStore.activeTab;
+    const tab = activeView;
     untrack(() => {
       if (repo !== persistentPaneRepo) {
         persistentPaneRepo = repo;
@@ -390,7 +390,7 @@
   }
 
   $effect(() => {
-    if ($repoStore.currentPath) {
+    if ($currentRepoPath) {
       markChecklistItem("openRepo");
     }
   });
@@ -1170,23 +1170,23 @@
           interfaceStore.resetZoom();
           return true;
         case "repo.open":
-          return dispatchNativeMenu({ id: "open" }, shellHandlers);
+          return runMenuCommand("open");
         case "repo.clone":
-          return dispatchNativeMenu({ id: "clone" }, shellHandlers);
+          return runMenuCommand("clone");
         case "repo.close_tab":
-          return dispatchNativeMenu({ id: "close-tab" }, shellHandlers);
+          return runMenuCommand("close-tab");
         case "repo.reopen_tab":
-          return dispatchNativeMenu({ id: "reopen-repo-tab" }, shellHandlers);
+          return runMenuCommand("reopen-repo-tab");
         case "repo.refresh":
-          return dispatchNativeMenu({ id: "refresh" }, shellHandlers);
+          return runMenuCommand("refresh");
         case "repo.fetch":
-          return dispatchNativeMenu({ id: "fetch" }, shellHandlers);
+          return runMenuCommand("fetch");
         case "repo.pull":
-          return dispatchNativeMenu({ id: "pull" }, shellHandlers);
+          return runMenuCommand("pull");
         case "repo.push":
-          return dispatchNativeMenu({ id: "push" }, shellHandlers);
+          return runMenuCommand("push");
         case "theme.toggle":
-          return dispatchNativeMenu({ id: "toggle-theme" }, shellHandlers);
+          return runMenuCommand("toggle-theme");
         default:
           return false;
       }
@@ -1596,6 +1596,15 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    /**
+     * A rebound chord runs the menu command it names through the same guarded
+     * handlers a pick from the native menu does. It is the one reader of the
+     * handlers object besides the boot hand-off; nothing writes to it.
+     */
+    function runMenuCommand(id: string): boolean {
+      return dispatchNativeMenu({ id }, shellHandlers);
+    }
+
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,

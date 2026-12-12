@@ -229,6 +229,8 @@ fn no_library_test_helper_spawns_git_on_the_inherited_environment() {
     const PRODUCTION: &[&str] = &[
         "engine/git_cli.rs",
         "engine/ref_cache.rs",
+        // The host workspace executor's own `run_git`, not a test helper.
+        "remote/workspace_broker.rs",
         "test_support.rs",
     ];
     fn visit(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

@@ -3,13 +3,11 @@
    * Compact inline Claude model pill and anchored popover for the active
    * Mavi composer toolbar. Mirrors `MaviModePicker.svelte` primitives.
    */
+  import { untrack } from "svelte";
+  import MaviPopoverDialog from "./MaviPopoverDialog.svelte";
   import { Check, ChevronDown, Cpu, LoaderCircle, RefreshCw } from "@lucide/svelte";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { HANDOFF_MODEL_CHOICES } from "../../terminal/agentDefaults";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
 
   const FALLBACK_MODELS = HANDOFF_MODEL_CHOICES.claude?.model ?? ["fable", "opus", "sonnet", "haiku"];
 
@@ -65,24 +63,10 @@
     return out;
   });
 
-  let popoverOptions: PopoverOptions = $derived({
-    anchor: { kind: "element", element: triggerEl, gap: 6, place, align: "start" },
-    inset: 8,
-    revision: `${catalogModels.length}:${catalogLoading}`,
-    dismiss: {
-      inside: `[data-mavi-model-pop="${uid}"]`,
-      escape: "capture",
-      resize: true,
-    },
-    onDismiss: (reason) => {
-      if (isBusy) return;
-      open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
-    },
-  });
-
   $effect(() => {
-    if (disabled && open) open = false;
+    // Becoming disabled closes the popover; `toggle` already refuses to open
+    // it while disabled, so `open` itself need not re-run this.
+    if (disabled && untrack(() => open)) open = false;
   });
 
   function toggle() {
@@ -104,11 +88,9 @@
     const normalized = next?.trim() || null;
     if (normalized === activeModel) {
       open = false;
-      restoreFocusTo(triggerEl);
       return;
     }
     open = false;
-    restoreFocusTo(triggerEl);
     submitting = true;
     try {
       await onSelect(normalized);
@@ -148,18 +130,19 @@
     <ChevronDown size={11} class="text-textMuted shrink-0" aria-hidden="true" />
   </button>
 
-  {#if open}
-    <div
-      use:portal={"body"}
-      use:popover={popoverOptions}
-      in:popupEnter
-      out:popoverExit
-      data-mavi-model-pop={uid}
-      class="fixed gp-menu w-72"
-      style:z-index={LAYERS.MENU}
-      role="dialog"
-      aria-label="Claude model"
-    >
+  <!-- The shared shell owns the portal, placement, focus trap, exit motion
+       and the return of focus to the trigger on Escape or a pick. -->
+  <MaviPopoverDialog
+    bind:open
+    anchor={triggerEl}
+    {place}
+    align="start"
+    inside={`[data-mavi-model-pop="${uid}"]`}
+    revision={`${catalogModels.length}:${catalogLoading}`}
+    dismissable={!isBusy}
+    label="Claude model"
+    widthClass="w-72"
+  >
       <div class="p-2 flex flex-col gap-2">
         <div class="flex items-center justify-between gap-2 px-1">
           <span class="gp-label">Model</span>
@@ -218,6 +201,5 @@
           </button>
         </form>
       </div>
-    </div>
-  {/if}
+  </MaviPopoverDialog>
 </div>

@@ -38,7 +38,7 @@ export interface PreReviewResult {
   readonly generation: AiGeneration;
   readonly skipped_files: number;
   readonly skipped_file_names: string[];
-  readonly parse_warning?: string | null;
+  readonly parse_warning?: string;
   readonly downgraded_count: number;
 }
 

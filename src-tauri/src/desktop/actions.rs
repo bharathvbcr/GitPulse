@@ -125,6 +125,7 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
         entries: &[
             ("section:history:graph", "Graph"),
             ("section:history:diff", "Diff"),
+            ("section:history:investigate", "Investigate"),
         ],
     },
     SectionMenu {
@@ -405,7 +406,7 @@ mod tests {
             .iter()
             .flat_map(|group| group.entries)
             .collect();
-        // 12 is owned by `scripts/view-menu-contract.test.ts`, which compares
+        // 13 is owned by `scripts/view-menu-contract.test.ts`, which compares
         // this catalog against the frontend view registry entry by entry and
         // label by label. This assertion is the cheap smoke check beside it —
         // it went stale at 16 once when the section count dropped, again at 15
@@ -416,9 +417,11 @@ mod tests {
         // at 14 when Work's Resolve folded into Policy (13), at 13 when
         // Policy's cards moved to Overview, Remote and Settings (12), and at
         // 12 when History's Suspects folded into Graph as a list (11), and at
-        // 11 when Insights gained Search (12); the parity contract is what
+        // 11 when Insights gained Search (12), and at 12 when History gained
+        // Investigate, which the frontend registered and this catalog did not
+        // (13); the parity contract is what
         // proves the number is the right one rather than just the current one.
-        assert_eq!(entries.len(), 12);
+        assert_eq!(entries.len(), 13);
         let unique: std::collections::HashSet<_> = entries.iter().map(|(id, _)| id).collect();
         assert_eq!(unique.len(), entries.len());
         for (id, _) in entries {

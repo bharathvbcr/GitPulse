@@ -7,9 +7,12 @@ import { invoke } from "../ipc/invoke";
 
 export const RATE_LIMIT_RESUME_EVENT = "rate-limit-resume-updated";
 
+/** Mirrors `ResumeKind` in src-tauri/src/workbench/resume_scheduler.rs. */
+export type ResumeKind = "mavi" | "terminal";
+
 export interface ScheduledResume {
   readonly session_id: string;
-  readonly kind: "mavi" | "terminal";
+  readonly kind: ResumeKind;
   readonly provider: string;
   readonly provider_session_id?: string | null;
   readonly resume_at_ms: number;

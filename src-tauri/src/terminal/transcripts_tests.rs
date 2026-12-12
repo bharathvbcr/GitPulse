@@ -1393,10 +1393,12 @@ fn read_range_redacts_secrets_and_resets_when_offset_rotates_out() {
         store.current_offset("term-1-1") == 6
     }));
     tap.chunk(secret.as_bytes());
-    let after_secret = 6 + secret.len() as u64;
-    assert!(wait_until(Duration::from_secs(2), || {
-        store.current_offset("term-1-1") == after_secret
-    }));
+    // The store masks as it writes, so its offsets count the bytes it kept,
+    // not the bytes it was handed: the line is on disk, shorter than it came.
+    assert!(store.flush(Duration::from_secs(2)));
+    let after_secret = store.current_offset("term-1-1");
+    assert!(after_secret > 6, "{after_secret}");
+    assert!(after_secret < 6 + secret.len() as u64, "{after_secret}");
 
     let chunk = match store.read_range("term-1-1", Some(6), 4096, true, None) {
         TranscriptRangeRead::Found(c) => c,
@@ -1418,10 +1420,9 @@ fn read_range_redacts_secrets_and_resets_when_offset_rotates_out() {
     // Push enough data to rotate out the oldest segment so offset 0 is behind retained history.
     let filler = vec![b'z'; 5000];
     tap.chunk(&filler);
-    let expected = after_secret + filler.len() as u64;
-    assert!(wait_until(Duration::from_secs(2), || {
-        store.current_offset("term-1-1") == expected
-    }));
+    assert!(store.flush(Duration::from_secs(2)));
+    let expected = store.current_offset("term-1-1");
+    assert!(expected > after_secret + 1024, "{expected}");
     let rotated = match store.read_range("term-1-1", Some(0), 4096, true, None) {
         TranscriptRangeRead::Found(c) => c,
         other => panic!("expected Found after rotation, got {other:?}"),

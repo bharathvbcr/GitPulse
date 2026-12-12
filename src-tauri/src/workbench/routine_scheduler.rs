@@ -1439,9 +1439,22 @@ mod tests {
         }
     }
 
+    /// The checkout the seeded repository is registered at. A run is prepared
+    /// only against the Git common directory its repository was registered
+    /// with, and the store resolves that directory, so it has to exist.
+    fn trusted_checkout(dir: &Path) -> String {
+        let checkout = dir.join("trusted-repo");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::canonicalize(&checkout)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn seed_store_with_repo(dir: &Path) -> Store {
         let store = Store::open(dir.join("wb.sqlite")).unwrap();
         store.upgrade_workbench_profile().unwrap();
+        let common = Path::new(&trusted_checkout(dir)).join(".git");
         query(
             &store,
             "repositories.put",
@@ -1450,7 +1463,7 @@ mod tests {
                 "id": "repo-acme",
                 "expected_revision": 0,
                 "name": "acme/demo",
-                "identity_key": "github:acme/demo",
+                "identity_key": format!("local:{}", common.to_string_lossy()),
                 "remote_url": "https://github.com/acme/demo",
             })
             .to_string(),
@@ -1536,7 +1549,7 @@ mod tests {
                 "expected_revision": 0,
                 "name": "Hourly lint",
                 "repository_id": "repo-acme",
-                "repo_path": "/tmp/trusted-repo",
+                "repo_path": trusted_checkout(dir.path()),
                 "prompt": "Lint code",
                 "provider": "codex",
                 "permission_mode": "auto_review",
@@ -1562,7 +1575,7 @@ mod tests {
         .unwrap();
 
         let mut backend = MockBackend::new(now);
-        backend.trusted_paths.insert("/tmp/trusted-repo".into());
+        backend.trusted_paths.insert(trusted_checkout(dir.path()));
         backend
             .governor
             .record_rate_limit("codex", Some(Duration::from_secs(30)));
@@ -1598,7 +1611,7 @@ mod tests {
                     "expected_revision": 0,
                     "name": id,
                     "repository_id": "repo-acme",
-                    "repo_path": "/tmp/trusted-repo",
+                    "repo_path": trusted_checkout(dir.path()),
                     "prompt": "Check health",
                     "provider": "codex",
                     "permission_mode": "auto_review",
@@ -1625,7 +1638,7 @@ mod tests {
         }
 
         let mut backend = MockBackend::new(wake);
-        backend.trusted_paths.insert("/tmp/trusted-repo".into());
+        backend.trusted_paths.insert(trusted_checkout(dir.path()));
         let mut scheduler = Scheduler::default();
         let report = scheduler.sweep(&store, &backend);
 
@@ -1659,7 +1672,7 @@ mod tests {
                 "expected_revision": 0,
                 "name": "PR triage",
                 "repository_id": "repo-acme",
-                "repo_path": "/tmp/trusted-repo",
+                "repo_path": trusted_checkout(dir.path()),
                 "prompt": "Review PR",
                 "provider": "claude",
                 "permission_mode": "inspect",
@@ -1674,7 +1687,7 @@ mod tests {
         .unwrap();
 
         let mut backend = MockBackend::new(now);
-        backend.trusted_paths.insert("/tmp/trusted-repo".into());
+        backend.trusted_paths.insert(trusted_checkout(dir.path()));
         backend.prs = vec![
             RoutinePullRequestInfo {
                 number: 42,
@@ -1728,7 +1741,7 @@ mod tests {
                 "expected_revision": 0,
                 "name": "Nightly audit",
                 "repository_id": "repo-acme",
-                "repo_path": "/tmp/trusted-repo",
+                "repo_path": trusted_checkout(dir.path()),
                 "prompt": "Audit deps",
                 "provider": "codex",
                 "permission_mode": "inspect",
@@ -1753,7 +1766,7 @@ mod tests {
         .unwrap();
 
         let mut backend = MockBackend::new(now);
-        backend.trusted_paths.insert("/tmp/trusted-repo".into());
+        backend.trusted_paths.insert(trusted_checkout(dir.path()));
         let mut scheduler = Scheduler::default();
         let r1 = scheduler.sweep(&store, &backend);
         assert_eq!(r1.launched, 1);
@@ -1769,16 +1782,52 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Mark the underlying work_runs row as exited with exit_code=0.
+        // Walk the attempt through the lifecycle its owner reports (claimed,
+        // started, then exited with exit_code=0): the store accepts an exit
+        // only from the recorded owner of a running attempt.
+        let pid = std::process::id();
+        let birth = crate::workbench::process_birth::read(pid).unwrap();
+        query(
+            &store,
+            "runs.claim",
+            &json!({
+                "request_id": "claim-1",
+                "id": run_id,
+                "expected_revision": 1,
+                "owner_id": "owner-1",
+                "session_id": "sess-1",
+                "kind": "managed",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        query(
+            &store,
+            "runs.started",
+            &json!({
+                "request_id": "start-1",
+                "id": run_id,
+                "expected_revision": 2,
+                "owner_id": "owner-1",
+                "session_id": "sess-1",
+                "process_id": pid,
+                "process_start": birth,
+            })
+            .to_string(),
+        )
+        .unwrap();
         query(
             &store,
             "runs.finish",
             &json!({
                 "request_id": "fin-1",
                 "id": run_id,
-                "expected_revision": 1,
-                "state": "exited",
+                "expected_revision": 3,
+                "owner_id": "owner-1",
+                "session_id": "sess-1",
+                "outcome": "exited",
                 "exit_code": 0,
+                "reason": "the routine's agent exited",
             })
             .to_string(),
         )

@@ -46,11 +46,15 @@ describe("native mutation policy contract", () => {
       // is testable without the async runtime) is judged by that delegate's
       // body, which must itself call the gate: `docs_rename_guarded` judges
       // the move and every path the rename writes.
-      const delegate = /\b(docs_rename_guarded)\(/.exec(body)?.[1];
+      // `execute_patch_apply_session` is the same arrangement for applying a
+      // patch session: it judges the apply line before the writer runs it.
+      const delegate = /\b(docs_rename_guarded|execute_patch_apply_session)\(/.exec(body)?.[1];
       if (delegate) {
         const start = source.indexOf(`fn ${delegate}(`);
         expect(start, `${name} delegates to ${delegate}, which must exist`).toBeGreaterThanOrEqual(0);
         body = source.slice(start, source.indexOf("\n}\n", start));
+      }
+      if (delegate === "docs_rename_guarded") {
         // Each rewritten path is judged on its own path: one at a time, or as
         // one batch of per-path verdicts (`guard_files`), every one recorded.
         const perPath = body.includes('guard_file(repo_path, path, "modify")')
@@ -64,8 +68,10 @@ describe("native mutation policy contract", () => {
       // those two, which the next test pins so it cannot become a bypass.
       // `guard_background` is the same gate for a command nobody clicked (the
       // auto-fetch timer); the next-but-one test pins that it is a real call.
+      // `guard_user_initiated` is the same gate for a push a person clicked,
+      // judged with that context; the test after that pins it the same way.
       const judged = body.includes("guard(") || body.includes("guard_file(") || body.includes("guard_move(")
-        || body.includes("guard_background(");
+        || body.includes("guard_background(") || body.includes("guard_user_initiated(");
       expect(judged, `${name} returns Guarded<..> but never calls the write gate`).toBe(true);
     }
   });
@@ -84,6 +90,13 @@ describe("native mutation policy contract", () => {
     expect(start).toBeGreaterThanOrEqual(0);
     const body = source.slice(start, source.indexOf("\n}\n", start));
     expect(body).toContain("crate::harness::guard_command(repo_path, argv)");
+  });
+
+  it("keeps the user-initiated delegate a real gate call", () => {
+    const start = source.indexOf("fn guard_user_initiated(");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const body = source.slice(start, source.indexOf("\n}\n", start));
+    expect(body).toContain("crate::harness::guard_command_user_initiated(repo_path, argv)");
   });
 
   it("keeps the historically hand-listed commands covered", () => {

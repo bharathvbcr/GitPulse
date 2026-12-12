@@ -454,6 +454,9 @@ fn a_refused_add_is_reported_per_action() {
     let fx = fixture();
     let mut runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
     runner.add_ok = false;
+    // Claude is set up plugin first; the refused `mcp add` is only reached
+    // once the plugin install has failed too.
+    runner.plugin_install_ok = false;
     let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
     let out = apply(&env(&fx, &runner, &only_claude));
     let result = out
@@ -892,10 +895,22 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
         Some(format!("/fake/bin/{name}"))
     };
     let plan = build_plan(&env(&fx, &runner, &find));
-    assert_eq!(*probes.borrow(), vec!["claude", "cursor", "codex", "agy"]);
+    // One probe per program, in one pass: the four hosts, then the programs
+    // the expanded discovery looks for.
+    assert_eq!(
+        *probes.borrow(),
+        vec!["claude", "cursor", "codex", "agy", "opencode", "devmap", "grok"]
+    );
     assert_eq!(
         plan.agents_found,
-        vec!["claude", "codex", "antigravity", "cursor"]
+        vec![
+            "claude",
+            "codex",
+            "antigravity",
+            "cursor",
+            "opencode",
+            "grok"
+        ]
     );
     assert_eq!(
         plan.agent_commands

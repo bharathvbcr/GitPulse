@@ -381,6 +381,14 @@ export const GATES = [
     covers: ["bun run check:rust-crates:clippy"],
   },
   {
+    id: "wire-schemas",
+    name: "Wire schema parity",
+    program: "bun",
+    args: ["run", "check:wire-schemas"],
+    covers: ["bun run check:wire-schemas"],
+    why: "ci.yml regenerates packages/waylode-core/src/protocol/generated/ from src-tauri/crates/waylode-protocol/src/wire.rs and fails on any difference; a wire type changed without regenerating is found nowhere else",
+  },
+  {
     id: "rust-crates-tests",
     name: "Standalone Rust crates tests",
     program: "bun",

@@ -252,7 +252,7 @@ healthy majority noisy and the exceptions invisible.
 
 *Implemented in `src-tauri/src/github/mod.rs`,
 [`src/lib/github/prVelocity.ts`](../src/lib/github/prVelocity.ts), and
-[`GitHubPanel.svelte`](../src/lib/components/GitHubPanel.svelte).*
+[`RemotePanel.svelte`](../src/lib/components/RemotePanel.svelte).*
 
 On the entry's warning: every added field name — `createdAt`, `updatedAt`,
 `reviewDecision`, `reviews` — was checked against `gh pr list --json` with no

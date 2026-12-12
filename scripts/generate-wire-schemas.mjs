@@ -440,11 +440,30 @@ function expectArray<T>(
 }
 `);
 
-  // 3. Emit types & validators in deterministic alphabetical order
-  const names = Object.keys(bundle.schemas).sort();
+  // 3. Emit types & validators in deterministic alphabetical order.
+  //
+  // A type the export list does not name, but which a listed type refers to,
+  // arrives only in that type's `$defs`. It is emitted too: a reference to a
+  // name nothing declares compiles nowhere, and the consumers typecheck this
+  // file. Two roots describing one name differently is refused, not guessed.
+  const schemas = { ...bundle.schemas };
+  for (const rootName of Object.keys(bundle.schemas).sort()) {
+    const defs = bundle.schemas[rootName]?.$defs ?? {};
+    for (const defName of Object.keys(defs).sort()) {
+      if (defName in bundle.schemas) continue;
+      if (defName in schemas) {
+        if (JSON.stringify(schemas[defName]) !== JSON.stringify(defs[defName])) {
+          throw new Error(`Wire type ${defName} is described differently under ${rootName}`);
+        }
+        continue;
+      }
+      schemas[defName] = defs[defName];
+    }
+  }
+  const names = Object.keys(schemas).sort();
 
   for (const name of names) {
-    const schema = bundle.schemas[name];
+    const schema = schemas[name];
 
     const stringVariants = extractStringEnumVariants(schema);
     if (stringVariants) {

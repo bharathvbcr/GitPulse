@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { untrack } from "svelte";
   import { TriangleAlert, Coins, ShieldOff } from "@lucide/svelte";
   import {
@@ -60,11 +61,10 @@
       void refreshSpend(repo);
     });
     if (!isTauri()) return;
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    // Stops while the window is in the background and rejoins with one read.
+    return createAdaptiveTimer(() => {
       void refreshSpend(repo);
     }, POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
   });
 
   $effect(() => {

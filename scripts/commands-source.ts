@@ -18,6 +18,13 @@ export function readCommandsSource(): string {
     .filter((name) => name !== "tests.rs" && !name.endsWith("_tests.rs"))
     .sort();
   return [...groups, "mod.rs"]
-    .map((name) => readFileSync(new URL(name, COMMANDS_DIR), "utf8"))
+    .map((name) => {
+      const source = readFileSync(new URL(name, COMMANDS_DIR), "utf8");
+      // A group file may end in its own inline `#[cfg(test)] mod tests { .. }`.
+      // Left in, the first one would be where `production()` cuts the joined
+      // text, silently dropping every group that sorts after it.
+      const inlineTests = name === "mod.rs" ? -1 : source.search(/#\[cfg\(test\)\]\s*\nmod tests\s*\{/);
+      return inlineTests === -1 ? source : source.slice(0, inlineTests);
+    })
     .join("\n");
 }

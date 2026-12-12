@@ -15,6 +15,7 @@
    * reads the gate through `onGate` — so a modal can put the button in a
    * footer and a panel can put it inline without this file knowing.
    */
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { onDestroy, onMount, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { FolderOpen } from "@lucide/svelte";
@@ -269,10 +270,9 @@
   $effect(() => {
     if (!queuedTicket) return;
     queueClockNow = Date.now();
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       queueClockNow = Date.now();
     }, 1000);
-    return () => clearInterval(timer);
   });
 
   const waiting = $derived(waitEntry !== null);
@@ -372,10 +372,9 @@
     }
     const started = waitStartedAt;
     waitElapsedMs = Math.max(0, Date.now() - started);
-    const interval = setInterval(() => {
+    return createAdaptiveTimer(() => {
       waitElapsedMs = Math.max(0, Date.now() - started);
     }, 1000);
-    return () => clearInterval(interval);
   });
 
   // Cancel any waiting auto-retry cleanly if the task changes or becomes dirty.

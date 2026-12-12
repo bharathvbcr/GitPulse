@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { onMount } from "svelte";
   import {
     Activity,
@@ -125,12 +126,11 @@
   // Automatically clears the interval when paused, switched to FTS, or unmounted.
   $effect(() => {
     if (tab !== "mcp" || !livePolling) return;
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       if (!mcpLoading) {
         void refreshInspector({ silent: true });
       }
     }, 2000);
-    return () => clearInterval(timer);
   });
 
   onMount(() => {

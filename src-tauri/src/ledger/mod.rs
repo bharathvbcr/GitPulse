@@ -4568,8 +4568,14 @@ fn normalize_legacy_event(
 fn same_event_payload(left: &LedgerEvent, right: &LedgerEvent) -> bool {
     let mut left = left.clone();
     let mut right = right.clone();
-    left.id = 0;
-    right.id = 0;
+    // The row id and the hash-chain position belong to the ledger a row sits
+    // in, not to the event: the same event holds a different place in each.
+    for event in [&mut left, &mut right] {
+        event.id = 0;
+        event.chain_seq = None;
+        event.prev_sha256 = None;
+        event.row_sha256 = None;
+    }
     left == right
 }
 

@@ -46,7 +46,7 @@
         </button>
       </div>
       {#if draft[section.key].length === 0}
-        <p class="text-textMuted/80 italic">No commands</p>
+        <p class="text-textMuted italic">No commands</p>
       {:else}
         <div class="space-y-1">
           {#each draft[section.key] as cmd, idx (`${section.key}-${idx}`)}

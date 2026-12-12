@@ -455,8 +455,13 @@ describe("App overlay wiring", () => {
     // Keyed on the canonical path store and a derived trust flag, both
     // compared by value, so a status poll does not re-run it.
     expect(script).toContain("const trustRequired = $derived($repoStore.trustRequired);");
-    const start = script.indexOf("const path = $currentRepoPath;\n    if (trustRequired) return;");
-    expect(start).toBeGreaterThan(-1);
+    // The untrusted branch stands the daemon down (itself untracked) before
+    // returning, so the effect is sliced from the trusted branch onward.
+    const head = script.indexOf("const path = $currentRepoPath;\n    if (trustRequired) {");
+    expect(head).toBeGreaterThan(-1);
+    const start = script.indexOf("let disposeTimer", head);
+    expect(start).toBeGreaterThan(head);
+    expect(script.slice(head, start)).toContain("return;");
     const effect = script.slice(start, start + 400);
     expect(effect).toContain("untrack(() => {");
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(
@@ -720,6 +725,6 @@ describe("window overlay event wiring (Phase 1 compatibility shims)", () => {
     const body = source.slice(start, end);
     expect(body).toContain('if (typeof section !== "string" || section.length === 0)');
     expect(body).toContain("isSettingsModalOpen = true;\n        return;");
-    expect(body).toContain("requestedSettingsSection = typed;");
+    expect(body).toContain("requestedSettingsSection = section;");
   });
 });

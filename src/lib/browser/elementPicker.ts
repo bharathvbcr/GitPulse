@@ -870,13 +870,21 @@ export function isAllowedEditAttribute(name: string): boolean {
   return ALLOWED_EDIT_ATTR_SET.has(lower);
 }
 
-/** Returns true when `value` contains no `javascript:`, `vbscript:`, or `data:text/html` URL schemes. */
+/** The only `data:` URLs an edit may set: raster images, which carry no markup or script. */
+const INERT_DATA_URL = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp)[;,]/;
+
+/**
+ * Returns true when `value` contains no `javascript:` or `vbscript:` scheme and
+ * is not a `data:` URL that can carry markup or script. Every `data:` type but
+ * a raster image is refused, so `data:image/svg+xml` and
+ * `data:application/xhtml+xml` are turned away with `data:text/html`.
+ */
 export function isSafeEditAttributeValue(value: string): boolean {
   const compact = value.replace(/[\x00-\x20\x7f]+/g, "").toLowerCase();
+  if (compact.startsWith("data:") && !INERT_DATA_URL.test(compact)) return false;
   return (
     !compact.startsWith("javascript:") &&
     !compact.startsWith("vbscript:") &&
-    !compact.startsWith("data:text/html") &&
     !compact.includes("javascript:") &&
     !compact.includes("vbscript:")
   );

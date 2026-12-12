@@ -4,6 +4,7 @@ import type { AgentLifecycleAction } from "@waylode/crypto";
 import type { AgentLifecycleResp, SessionSnapshot } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
 import { colors, radii, spacing } from "../theme/tokens";
+import { MONO_FONT_FAMILY } from "../ui";
 
 /**
  * Compact hardware-signed lifecycle control bar (Interrupt / Stop / Resume).
@@ -146,7 +147,7 @@ const styles = StyleSheet.create({
   },
   presenceText: {
     fontSize: 11,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     color: colors.textDim,
   },
   buttonRow: {

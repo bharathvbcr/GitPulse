@@ -655,7 +655,13 @@
             data-variant="danger"
             disabled={commitBusy}
             title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-            onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, approval); }}
+            onclick={() => {
+              // Read the approval before clearing the error: `approval` is
+              // derived from `commitError`, and clearing it closes this block.
+              const override = approval;
+              commitError = null;
+              void handleCommit(lastAttemptQuick, override);
+            }}
           >
             Commit anyway
           </button>
@@ -760,7 +766,7 @@
           type="button"
           class="shrink-0 text-micro text-textMuted hover:text-textPrimary cursor-pointer"
           aria-expanded={showSigningKey}
-          aria-controls={signingKeyInputId}
+          aria-controls={showSigningKey ? signingKeyInputId : undefined}
           onclick={() => (showSigningKey = !showSigningKey)}
         >
           Signing key

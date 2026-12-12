@@ -597,29 +597,18 @@ describe("WorktreesPanel active state, busy feedback, and keyboard visibility", 
   });
 });
 
-describe("WorktreesPanel list preview bound and scan notice", () => {
-  const reset = source.slice(
-    source.indexOf("const tabScope = repoScope("),
-    source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
-  );
-
-  it("slices only the rendered row loop with LIST_PREVIEW_ROWS and mounts ListPreviewToggle", () => {
-    expect(source).toContain('import ListPreviewToggle from "./ListPreviewToggle.svelte";');
-    expect(source).toContain('import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";');
-    expect(source).toContain("let expandedWorktrees = $state(false);");
-    expect(source).toContain("{#each previewSlice(worktrees, expandedWorktrees, LIST_PREVIEW_ROWS) as wt (wt.path)}");
-    expect(source).toContain("<ListPreviewToggle");
-    expect(source).toContain("total={worktrees.length}");
-    expect(source).toContain('noun="worktrees"');
-    expect(source).toContain("bind:expanded={expandedWorktrees}");
-    // Queue and empty-state derivations must keep reading the full list, never the preview slice.
+describe("WorktreesPanel full list and scan notice", () => {
+  it("lists every worktree: the sidebar is a navigator, never a five-row preview", () => {
+    // ui/listPreview.contract keeps this list whole (the sixth worktree may be
+    // the current one), so the row loop reads the full list and no preview
+    // toggle is mounted.
+    expect(source).toContain("{#each worktrees as wt (wt.path)}");
+    expect(source).not.toContain("ListPreviewToggle");
+    expect(source).not.toContain("previewSlice(");
+    // Queue and empty-state derivations read the same full list.
     expect(source).toContain("const dirtyQueue = $derived(dirtyReviewQueue(worktrees));");
     expect(source).toContain("const eligibleLand = $derived(eligibleLandWorktrees(worktrees));");
     expect(source).toContain("const scanSummary = $derived(worktreeScanSummary(worktrees));");
-  });
-
-  it("resets expandedWorktrees to false on repository switch inside tabScope", () => {
-    expect(reset).toContain("expandedWorktrees = false;");
   });
 
   it("renders a panel-level scan notice and a row-level not scanned label when worktrees are unscanned", () => {

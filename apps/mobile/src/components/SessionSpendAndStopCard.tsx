@@ -10,6 +10,7 @@ import {
 import type { SessionSnapshot, SessionStopAck, SessionStopMode } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
 import { colors, radii, spacing } from "../theme/tokens";
+import { MONO_FONT_FAMILY } from "../ui";
 
 const TONE_STYLES = {
   success: { bg: colors.successBg, border: colors.success, fg: colors.success },
@@ -283,7 +284,7 @@ const styles = StyleSheet.create({
   },
   capValue: {
     color: colors.text,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 12,
     fontWeight: "700",
   },
@@ -319,14 +320,14 @@ const styles = StyleSheet.create({
   },
   tokenValue: {
     color: colors.text,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 13,
     fontWeight: "700",
     marginTop: 2,
   },
   modelMeta: {
     color: colors.textDim,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 11,
   },
   breakerReason: {
@@ -347,7 +348,7 @@ const styles = StyleSheet.create({
   },
   channelTag: {
     color: colors.textDim,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 11,
   },
   unsupportedNote: {

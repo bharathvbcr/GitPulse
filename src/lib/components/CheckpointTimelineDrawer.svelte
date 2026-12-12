@@ -495,7 +495,7 @@
                 placeholder="Filter turns…"
                 aria-label="Filter turn checkpoints"
                 data-testid="checkpoint-drawer-filter"
-                class="h-7 w-full rounded-md border border-border/65 bg-surface pl-8 pr-2.5 text-micro text-textPrimary outline-none placeholder:text-textMuted focus:border-accent"
+                class="gp-field w-full pl-8"
               />
             </div>
             <button
@@ -785,10 +785,10 @@
                               ? 'bg-danger/10 text-textPrimary'
                               : 'text-textMuted'}"
                         >
-                          <span class="w-10 shrink-0 select-none bg-background/80 pr-2 text-right text-micro tabular-nums {line.kind === 'del' ? 'text-danger/80' : 'text-textMuted/70'}">
+                          <span class="w-10 shrink-0 select-none bg-background/80 pr-2 text-right text-micro tabular-nums {line.kind === 'del' ? 'text-danger/80' : 'text-textMuted'}">
                             {line.oldLine ?? ""}
                           </span>
-                          <span class="w-10 shrink-0 select-none bg-background/80 pr-2 text-right text-micro tabular-nums {line.kind === 'add' ? 'text-ok/80' : 'text-textMuted/70'}">
+                          <span class="w-10 shrink-0 select-none bg-background/80 pr-2 text-right text-micro tabular-nums {line.kind === 'add' ? 'text-ok/80' : 'text-textMuted'}">
                             {line.newLine ?? ""}
                           </span>
                           <pre class="overflow-x-auto px-3">{#if line.kind === 'add'}<span class="mr-1 text-ok">+</span>{:else if line.kind === 'del'}<span class="mr-1 text-danger">-</span>{:else}<span class="mr-1 opacity-0"> </span>{/if}{line.text}</pre>

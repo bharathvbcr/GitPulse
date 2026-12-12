@@ -88,7 +88,8 @@ describe("OutgoingCommitReview", () => {
 
   it("is mounted by GitHubPanel before, and outside, the GitHub availability branch", () => {
     const at = panel.indexOf("<OutgoingCommitReview />");
-    const chain = panel.indexOf("{#if (loading && !ctx) || (workflowsLoading && !workflows)}");
+    // Workflows are a GitHub-only read, so only a GitHub forge waits on them.
+    const chain = panel.indexOf("{#if (loading && !ctx) || (isGitHubForge && workflowsLoading && !workflows)}");
     expect(at).toBeGreaterThan(0);
     expect(at).toBeLessThan(chain);
     // Nothing between the mount and the availability chain opens a branch that could hide it.

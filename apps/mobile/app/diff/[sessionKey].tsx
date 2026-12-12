@@ -5,6 +5,7 @@ import { DiffHunkList } from "@/components/DiffHunkList";
 import type { DiffHunkFile, SessionDiffResp } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
+import { MONO_FONT_FAMILY } from "@/ui";
 
 function makeDiffRequestId(): string {
   return `diff-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -193,7 +194,7 @@ const styles = StyleSheet.create({
   },
   scopeSub: {
     color: colors.textDim,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 11,
     marginTop: 2,
   },

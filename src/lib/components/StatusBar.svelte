@@ -312,6 +312,7 @@
     {#if conflictedCount > 0}
       <button
         type="button"
+        data-waylode-protected="true"
         onclick={openConflicts}
         class="inline-flex min-h-6 min-w-6 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 rounded-md font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
         title="{conflictedCount} unresolved conflict{conflictedCount === 1 ? '' : 's'}"

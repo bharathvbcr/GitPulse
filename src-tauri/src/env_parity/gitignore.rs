@@ -30,7 +30,7 @@ impl GitignoreStatus {
 ///
 /// Runs at most two `git` invocations per worktree:
 /// 1. `git ls-files -z -- <paths>` to identify tracked files.
-/// 2. `git check-ignore -z --no-index -- <paths>` to identify ignored files.
+/// 2. `git check-ignore --no-index -- <paths>` to identify ignored files.
 ///
 /// `git check-ignore` exits with code 1 when none of the paths are ignored,
 /// which is treated as a normal empty result rather than an error.
@@ -106,16 +106,37 @@ fn git_check_ignore(worktree_root: &Path, paths: &[&str]) -> Result<HashSet<Stri
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree_root)
-        .args(["check-ignore", "-z", "--no-index", "--"])
+        // No `-z`: Git only accepts it together with `--stdin`, and the
+        // locked spawn closes stdin. One path per line instead.
+        .args(["-c", "core.quotePath=false"])
+        .args(["check-ignore", "--no-index", "--"])
         .args(paths)
         .output_locked()
         .map_err(|_| ())?;
 
     match output.status.code() {
-        Some(0) => Ok(parse_nul_paths(&output.stdout)),
+        Some(0) => parse_line_paths(&output.stdout),
         Some(1) => Ok(HashSet::new()),
         _ => Err(()),
     }
+}
+
+/// One path per line. A C-quoted line (a name with a quote, backslash or
+/// control character) cannot be matched back to the path that was asked
+/// about, so the whole answer is refused rather than read as "not ignored".
+fn parse_line_paths(bytes: &[u8]) -> Result<HashSet<String>, ()> {
+    let mut paths = HashSet::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('"') {
+            return Err(());
+        }
+        paths.insert(line.to_string());
+    }
+    Ok(paths)
 }
 
 fn parse_nul_paths(bytes: &[u8]) -> HashSet<String> {

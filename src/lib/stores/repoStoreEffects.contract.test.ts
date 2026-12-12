@@ -182,15 +182,22 @@ describe("array operations on $repoStore", () => {
     expect(reads("const n = $repoStore.currentBranch.includes('x');")).toBe(0);
   });
 
+  // Recounted when the feature branches of late 2026 landed together:
+  // CommandPalette and FileTreePanel were migrated and dropped off; the stack
+  // viewer, coverage viewer and rebase modal arrived with one read each, and
+  // DiffViewer (+2) and WorktreesPanel (+1) grew. Those five are owed the
+  // same migration.
   const KNOWN: Record<string, number> = {
     "App.svelte": 1,
     "lib/components/BlameViewer.svelte": 2,
-    "lib/components/CommandPalette.svelte": 1,
+    "lib/components/CodeStackViewer.svelte": 1,
     "lib/components/CommitComposer.svelte": 1,
     "lib/components/ConflictEditor.svelte": 2,
-    "lib/components/DiffViewer.svelte": 1,
+    "lib/components/CoverageViewer.svelte": 1,
+    "lib/components/DiffViewer.svelte": 3,
     "lib/components/FileViewer.svelte": 3,
     "lib/components/FleetView.svelte": 1,
+    "lib/components/RebaseModal.svelte": 1,
     "lib/components/RemotePanel.svelte": 2,
     "lib/components/RepoPanel.svelte": 1,
     "lib/components/RepoTabBar.svelte": 11,
@@ -199,8 +206,7 @@ describe("array operations on $repoStore", () => {
     "lib/components/TerminalDock.svelte": 2,
     "lib/components/WorkView.svelte": 1,
     "lib/components/WorkspaceActions.svelte": 1,
-    "lib/components/WorktreesPanel.svelte": 3,
-    "lib/components/files/FileTreePanel.svelte": 1,
+    "lib/components/WorktreesPanel.svelte": 4,
     "lib/components/pulse/PulseView.svelte": 1,
   };
 

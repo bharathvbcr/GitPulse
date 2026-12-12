@@ -92,7 +92,7 @@ describe("gitpulseBundleBudget", () => {
     expect(typeof (plugin.generateBundle as { handler?: unknown })?.handler).toBe("function");
   });
 
-  it("allows chunks at or below 640,000 bytes and fails when a chunk exceeds the ceiling", () => {
+  it("allows chunks at or below 656,000 bytes and fails when a chunk exceeds the ceiling", () => {
     const plugin = gitpulseBundleBudget();
     const hook = plugin.generateBundle as {
       order: "post";
@@ -103,7 +103,7 @@ describe("gitpulseBundleBudget", () => {
       { error: okError as unknown as (message: string) => never },
       {},
       {
-        "assets/main-ok.js": { type: "chunk", fileName: "assets/main-ok.js", code: "a".repeat(640_000) },
+        "assets/main-ok.js": { type: "chunk", fileName: "assets/main-ok.js", code: "a".repeat(656_000) },
         "assets/style.css": { type: "asset", fileName: "assets/style.css", source: "b".repeat(700_000) },
       },
     );
@@ -117,10 +117,10 @@ describe("gitpulseBundleBudget", () => {
         { error: failError as unknown as (message: string) => never },
         {},
         {
-          "assets/main-big.js": { type: "chunk", fileName: "assets/main-big.js", code: "a".repeat(640_001) },
+          "assets/main-big.js": { type: "chunk", fileName: "assets/main-big.js", code: "a".repeat(656_001) },
         },
       ),
-    ).toThrow("production chunk assets/main-big.js is 640001 bytes; the GitPulse limit is 640000 bytes");
+    ).toThrow("production chunk assets/main-big.js is 656001 bytes; the GitPulse limit is 656000 bytes");
     expect(failError).toHaveBeenCalledTimes(1);
   });
 });

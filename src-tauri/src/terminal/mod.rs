@@ -1842,7 +1842,7 @@ impl TerminalSessions {
             if let Err(error) = self.host.set_protected(session_id, protected) {
                 log::warn!(
                     target: "terminal",
-                    "could not sync protected={protected} for session '{session_id}' to terminal host: {error}"
+                    "could not sync protected={protected} for a session to the terminal host: {error}"
                 );
             }
         }
@@ -8042,7 +8042,7 @@ pub(in crate::terminal) fn engine_try_reap_idle_shell(
 
     log::info!(
         target: "terminal",
-        "reaping detached idle plain shell '{session_id}' after {:?} TTL",
+        "reaping a detached idle plain shell after {:?} TTL",
         ttl
     );
     terminate_pty_child(&child, &master, &closing)?;

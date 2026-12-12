@@ -700,8 +700,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
   it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {
     const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
     expect(real.hostWorkbench).not.toBeNull();
-    expect(real.hostWorkbench?.declaredCount).toBe(1);
-    expect(real.hostWorkbench?.invokedCount).toBe(1);
+    // Thirteen methods are multiplexed today. The count is a floor so a new
+    // method does not fail here; every declared method must still be invoked.
+    expect(real.hostWorkbench?.declaredCount).toBeGreaterThanOrEqual(13);
+    expect(real.hostWorkbench?.invokedCount).toBe(real.hostWorkbench?.declaredCount);
     expect(real.hostWorkbench?.missing).toEqual([]);
     expect(real.hostWorkbench?.orphans).toEqual([]);
     expect(real.hostWorkbench?.unimplemented).toEqual([]);

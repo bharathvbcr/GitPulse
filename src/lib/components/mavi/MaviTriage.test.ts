@@ -917,10 +917,16 @@ describe("PolicyActivity scoped capability grant reason validation", () => {
     expect(changesSource).toContain("setDiffMaviOrigin(threadKey, root)");
     expect(changesSource).toContain("restoreTurnCheckpoint(root, refName");
     expect(changesSource).toContain('"cmd_undo_op_snapshot"');
-    expect(changesSource).toContain('"cmd_stage_file"');
-    expect(changesSource).toContain('"cmd_unstage_file"');
-    expect(changesSource).toContain('"cmd_discard_changes"');
-    expect(changesSource).toContain('"cmd_commit"');
+    // The index and commit writes go through the store by path (the thread's
+    // worktree is often not the open tab): repoStoreOutcome.contract forbids
+    // a component from sending a mutating command itself.
+    expect(changesSource).toContain("repoStore.stageFileAt(root, path)");
+    expect(changesSource).toContain("repoStore.unstageFileAt(root, path)");
+    expect(changesSource).toContain("repoStore.discardChangesAt(root, path)");
+    expect(changesSource).toContain("repoStore.commitAt(root, message)");
+    for (const command of ["cmd_stage_file", "cmd_unstage_file", "cmd_discard_changes", "cmd_commit"]) {
+      expect(changesSource).not.toContain(`"${command}"`);
+    }
 
     const diffSource = readFileSync(new URL("../DiffViewer.svelte", import.meta.url), "utf8");
     expect(diffSource).toContain('data-testid="diff-mavi-origin-banner"');

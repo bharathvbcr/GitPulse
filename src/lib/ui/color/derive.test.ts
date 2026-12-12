@@ -336,11 +336,15 @@ describe("derive: accent and overrides", () => {
     expect(guarded.report.find((e) => e.key === "--gp-ansi-blue")?.adjusted).toBe(true);
     expect(guarded.report.find((e) => e.key === "--gp-ansi-bright-green")?.adjusted).toBe(false);
 
-    const refused = deriveTokens(inputsFor("dark", { ansi: { black: "#000000" } }), "dark");
+    // A text role that cannot be made readable is refused. (ANSI black on a
+    // dark theme is the background-side neutral and is taken as declared.)
+    const refused = deriveTokens(inputsFor("dark", { ansi: { red: "#000000" } }), "dark");
     expect(refused.ok).toBe(false);
     if (!refused.ok) {
-      expect(refused.failures.some((f) => f.key === "--gp-ansi-black")).toBe(true);
+      expect(refused.failures.some((f) => f.key === "--gp-ansi-red")).toBe(true);
     }
+    const declared = derive("dark", { ansi: { black: "#000000" } });
+    expect(declared.ansi["--gp-ansi-black"]).toBe("#000000");
   });
 });
 

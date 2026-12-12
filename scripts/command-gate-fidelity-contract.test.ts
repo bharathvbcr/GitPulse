@@ -91,6 +91,15 @@ const DERIVED_ARGV = Object.freeze({
   cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
   cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
+  cmd_bisect_start: "engine::bisect::start_with builds the git bisect start line and hands it to the gate (the `judge` closure) before it spawns; the handler holds no argv",
+  cmd_bisect_mark: "engine::bisect::mark_with builds the git bisect good/bad/skip line and judges it before it spawns",
+  cmd_bisect_run: "engine::bisect::run_with builds the git bisect run line from the caller's command and judges it before it spawns",
+  cmd_bisect_replay: "engine::bisect::replay_with judges the reset and the replay line, each before it runs",
+  cmd_bisect_reset: "engine::bisect::reset_with builds the git bisect reset line and judges it before it spawns",
+  cmd_forge_pr_action: "shells out to a forge CLI, not git; github::pr_action_argv or forge::forge_pr_action_argv builds the one argv the gate judges and the executor runs",
+  cmd_github_set_default_remote: "github::set_default_github_remote_plan builds the command list; every line is judged, then apply_default_github_remote_plan runs that same list",
+  cmd_create_dir: "creates through the sandbox, gated by path not command",
+  cmd_patch_apply_session: "execute_patch_apply_session judges GitWriter::apply_patch_argv or apply_mailbox_argv, the builders apply_patch_content and apply_mailbox_content run",
 });
 
 function production(source: string): string {

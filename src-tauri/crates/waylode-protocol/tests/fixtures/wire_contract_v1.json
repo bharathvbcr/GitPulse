@@ -48,7 +48,8 @@
             "supports_idle_wake": false,
             "ungated": true,
             "queued_steering_ttl_sec": 7200,
-            "pty_input_enabled": false
+            "pty_input_enabled": false,
+            "supports_remote_stop": false
           },
           "updated_at_ms": 1700000000000
         }
@@ -95,7 +96,8 @@
           "supports_active_steering": true,
           "supports_idle_wake": true,
           "ungated": false,
-          "pty_input_enabled": false
+          "pty_input_enabled": false,
+          "supports_remote_stop": false
         },
         "pending_approval_ids": ["tkt-101"],
         "updated_at_ms": 1700000001000

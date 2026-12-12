@@ -1,11 +1,20 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { functionBody } from "../stores/sourceScan";
 import { render } from "svelte/server";
 import { compile } from "svelte/compiler";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 import CommitRow from "./CommitRow.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
+import { fetchRemoteImageBlobUrl, resetRemoteImagesForTests } from "../net/remoteImage";
+
+// Profile pictures never load from GitHub in the webview: the bytes come
+// through cmd_fetch_remote_image and the <img> is given a local blob: URL.
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (cmd: string) =>
+    cmd === "cmd_fetch_remote_image" ? { contentType: "image/png", dataBase64: "iVBORw0KGgo=" } : undefined,
+  ),
+}));
 
 const source = readFileSync(new URL("./CommitRow.svelte", import.meta.url), "utf8");
 
@@ -67,7 +76,10 @@ describe("CommitRow accessible graph context", () => {
       // No interactive <button> nested inside another <button>.
       expect(button.match(/<button\b/g)).toHaveLength(1);
     }
-    expect(buttons[0]).toContain(`aria-label="Copy full SHA ${row.id}"`);
+    // Label-in-name (WCAG 2.5.3): the name starts with the visible short SHA;
+    // the full SHA is carried by the description.
+    expect(buttons[0]).toContain(`aria-label="${row.id.substring(0, 7)}, copy full SHA"`);
+    expect(buttons[0]).toContain("aria-describedby=");
     expect(buttons[1]).toContain('aria-pressed="false"');
     expect(buttons[1]).toContain('aria-haspopup="menu"');
     expect(buttons[1]).toContain('aria-expanded="false"');
@@ -292,10 +304,24 @@ describe("CommitRow copy SHA control keyboard access", () => {
 
 describe("CommitRow GitHub profile picture", () => {
   const withPicture: VisualCommitRow = { ...row, author_email: "42+ada@users.noreply.github.com" };
+  const REMOTE = "https://avatars.githubusercontent.com/u/42?s=64&v=4";
+  // Opt-in (off by default), and primed the way a lookup would leave it.
+  beforeEach(async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test-avatar-42");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    interfaceStore.setShowGithubAvatars(true);
+    await fetchRemoteImageBlobUrl(REMOTE, "avatar");
+  });
+  afterEach(() => {
+    resetRemoteImagesForTests();
+    interfaceStore.reset();
+    vi.restoreAllMocks();
+  });
 
   it("overlays the picture on the initials base when a URL is known", () => {
     const { body } = render(CommitRow, { props: { row: withPicture } });
-    expect(body).toContain('src="https://avatars.githubusercontent.com/u/42?s=64&amp;v=4"');
+    expect(body).toContain('src="blob:test-avatar-42"');
+    expect(body, "the remote URL never reaches the DOM").not.toContain("avatars.githubusercontent.com");
     expect(body).toContain('referrerpolicy="no-referrer"');
     expect(body).toContain("AL");
   });

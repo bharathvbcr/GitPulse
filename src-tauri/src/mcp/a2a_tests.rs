@@ -3837,16 +3837,21 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
         }),
     )
     .expect("register victim peer");
-    handle_tool_call(
-        "waylode_worktree_claim",
-        &json!({
-            "repo_path": repo,
-            "agent_id": "victim-peer",
-            "branch": "main",
-            "claimed_files": ["src/victim.rs"],
-        }),
-    )
-    .expect("claim victim lane");
+    {
+        // A lane is claimed under a registered peer's name only by that
+        // peer's own process.
+        let _victim = TestAncestor::bind(victim_proc.pid());
+        handle_tool_call(
+            "waylode_worktree_claim",
+            &json!({
+                "repo_path": repo,
+                "agent_id": "victim-peer",
+                "branch": "main",
+                "claimed_files": ["src/victim.rs"],
+            }),
+        )
+        .expect("claim victim lane");
+    }
 
     handle_tool_call(
         "waylode_agent_register",
@@ -3910,6 +3915,9 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
     );
 
     // 3. Unproven standalone caller cannot deregister a session-bound peer or release its lane.
+    // The refusal is the hard one actor verification gives every MCP write
+    // tool (pinned for teardown in actor_sweep_tests), raised before any
+    // terminal, run, peer or lane is touched.
     let unproven = handle_tool_call(
         "waylode_session_teardown",
         &json!({
@@ -3918,10 +3926,8 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
             "release_lane": true,
         }),
     )
-    .expect("tool returns structured error outcome");
-    assert_eq!(unproven["ok"], false, "{unproven}");
-    assert_eq!(unproven["deregistered_peer"], Value::Null, "{unproven}");
-    assert_eq!(unproven["lane_released"], false, "{unproven}");
+    .expect_err("an unproven caller is refused");
+    assert!(unproven.contains("sender_spoof_refused"), "{unproven}");
 
     // 4. Another proven session cannot deregister victim-peer or release its lane.
     {
@@ -3934,10 +3940,8 @@ fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
                 "release_lane": true,
             }),
         )
-        .expect("tool returns structured error outcome");
-        assert_eq!(cross["ok"], false, "{cross}");
-        assert_eq!(cross["deregistered_peer"], Value::Null, "{cross}");
-        assert_eq!(cross["lane_released"], false, "{cross}");
+        .expect_err("another proven session is refused");
+        assert!(cross.contains("sender_spoof_refused"), "{cross}");
     }
 
     // Verify victim-peer and its lane claim are still intact.

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
-  import { shortcutTextLabel } from "../../ui/platformCopy";
+  import { platformChord, shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, resolveRowHeight } from "../../ui/density";
@@ -1201,7 +1201,8 @@
   });
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_tabindex — role="textbox" and tabindex={0} are paired dynamically when !isEditing -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- Justified: role="textbox" and tabindex={0} are paired dynamically when !isEditing. -->
 <div
   bind:this={codeViewerRoot}
   class="flex flex-col h-full bg-background font-sans text-xs min-h-0 relative overflow-hidden select-text"
@@ -1268,7 +1269,7 @@
           placeholder="Find in file…"
           shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
           goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
-          replaceShortcut={$hostPlatform.os === "macos" ? "⌥⌘F" : "Ctrl+H"}
+          replaceShortcut={platformChord("⌥⌘F", "Ctrl+H", $hostPlatform.os)}
           replaceDisabledReason={replaceDisabledReason}
           lineCount={totalLineCount}
           status={matchLabel(displayTruncated ? { ...searchResult, truncated: true } : searchResult, currentMatchIdx)}

@@ -22,6 +22,7 @@
   import { formatAge } from "../storage/format";
   import { shortHash } from "../format";
   import type { BlameLine, BlameOptions } from "../files/types";
+  import type { DiffPayload } from "../repos/storeTypes";
   import type {
     FileHistoryEntry,
     FileHistoryReport,
@@ -39,12 +40,6 @@
   } from "../investigation/investigationStore";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
-
-  interface DiffPayload {
-    text: string;
-    truncated: boolean;
-    truncation_reason?: string | null;
-  }
 
   const MODES: { id: InvestigationMode; label: string; hint: string }[] = [
     { id: "pickaxe_s", label: "Pickaxe -S", hint: "Commits that added or removed occurrences of a string" },

@@ -200,15 +200,21 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    fn nothing_open(_: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     fn test_state(path: &Path) -> WorkbenchState {
         WorkbenchState(Arc::new(Inner {
             path: Some(path.to_path_buf()),
+            open_files: Some(nothing_open),
             ..Inner::default()
         }))
     }
 
     fn init_repo(dir: &Path) {
         git_global(&["init", "-q", "-b", "main", &dir.to_string_lossy()]).unwrap();
+        crate::test_support::trust_repo(dir);
         git_global(&["-C", &dir.to_string_lossy(), "config", "user.name", "Test"]).unwrap();
         git_global(&[
             "-C",
@@ -232,54 +238,43 @@ mod tests {
     }
 
     fn prepare_attempt(state: &WorkbenchState, repo: &Path, run_id: &str) -> Value {
-        let reg = state
-            .request(
-                "repositories.register",
-                &json!({
-                    "id": "repo-1",
-                    "request_id": "reg-1",
-                    "name": "repo",
-                    "path": repo.to_string_lossy(),
-                })
-                .to_string(),
-            )
+        // The same three calls the app makes: register the checkout, save the
+        // task, prepare an external-terminal attempt for it.
+        state
+            .register(&repo.to_string_lossy(), "repo-1", "reg-1")
             .unwrap();
-        let repo_rev = reg["item"]["revision"].as_u64().unwrap();
-        let task = state
+        state
             .request(
-                "tasks.create",
+                "items.put",
                 &json!({
                     "id": "task-1",
                     "request_id": "task-create-1",
+                    "expected_revision": 0,
                     "title": "Run on remote host",
                     "description": "Verify remote runner attempt link.",
-                    "status": "ready",
-                    "priority": "medium",
                     "repository_ids": ["repo-1"],
                     "primary_repository_id": "repo-1",
                 })
                 .to_string(),
             )
             .unwrap();
-        let task_rev = task["item"]["revision"].as_u64().unwrap();
-        state
-            .request(
-                "runs.prepare_external_terminal",
-                &json!({
-                    "id": run_id,
-                    "request_id": format!("prep-{run_id}"),
-                    "task_id": "task-1",
-                    "source_revision": task_rev,
-                    "repository_id": "repo-1",
-                    "repository_revision": repo_rev,
-                    "repo_path": repo.to_string_lossy(),
-                    "provider": "claude",
-                    "permission_mode": "ask",
-                    "acknowledge_bypass": false,
-                })
-                .to_string(),
-            )
-            .unwrap()
+        super::super::terminal_launch::prepare(
+            state,
+            &json!({
+                "id": run_id,
+                "request_id": format!("prep-{run_id}"),
+                "task_id": "task-1",
+                "source_revision": 1,
+                "repository_id": "repo-1",
+                "repository_revision": 1,
+                "repo_path": repo.to_string_lossy(),
+                "provider": "claude",
+                "permission_mode": "ask",
+                "acknowledge_bypass": false,
+            })
+            .to_string(),
+        )
+        .unwrap()
     }
 
     #[test]

@@ -397,10 +397,42 @@ describe("Unified host-confirmed mutation state machine", () => {
     getSocket().onopen?.();
     sent.length = 0;
 
+    // pty_input is refused for a session the host has not reported, so the
+    // session is in the inbox before the grant arrives.
+    client.applyEvent({
+      type: "session_delta",
+      host_epoch: 1,
+      seq: 1,
+      session: {
+        session_key: "claude:repo:1",
+        repo_path: "/Users/dev/repo",
+        repo_label: "repo",
+        worktree_path: "/Users/dev/repo",
+        branch: "main",
+        harness: "claude",
+        title: "Terminal session",
+        presence: "idle",
+        fully_idle: true,
+        capabilities: {
+          harness: "claude",
+          approval_channel: "native_only",
+          supports_remote_approval: false,
+          supports_active_steering: true,
+          supports_idle_wake: false,
+          ungated: true,
+          queued_steering_ttl_sec: 7200,
+          pty_input_enabled: true,
+        },
+        active_subagents: [],
+        pending_approval_ids: [],
+        updated_at_ms: 1_700_000_000_000,
+      },
+    });
+
     client.applyEvent({
       type: "pty_consent_granted",
       host_epoch: 1,
-      seq: 1,
+      seq: 2,
       grant: {
         session_key: "claude:repo:1",
         host_id: "macbook-pro-1",

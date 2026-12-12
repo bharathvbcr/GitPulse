@@ -3,6 +3,9 @@
   import { shortHash } from "../../format";
   import { selectInspectorSections, type PrReviewSessionState } from "../../github/prReviewSession";
   import type { PrReviewVerdict, PullRequestReviewThread } from "../../github/types";
+  import { isMacOS } from "../../platform";
+
+  const macos = isMacOS();
 
   interface Props {
     number: number;
@@ -114,7 +117,7 @@
       </div>
     {/if}
 
-    <div class="gp-segmented flex w-full p-0.5!" role="tablist" aria-label="Review Inspector filters">
+    <div class="gp-segmented flex w-full p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Review Inspector filters">
       <button
         type="button"
         role="tab"

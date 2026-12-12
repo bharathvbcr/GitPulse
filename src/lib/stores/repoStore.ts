@@ -500,10 +500,31 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return session;
   }
 
+  /**
+   * Value equality for the small plain records a listing answers with
+   * (`branchCounts`, `remoteBranchPagination`): numbers, strings, nulls and
+   * records of those. Every read builds them afresh, so identity would call
+   * an unchanged listing a change and republish the whole session.
+   */
+  function plainRecordsEqual(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+    if (Array.isArray(a) || Array.isArray(b)) return false;
+    const left = a as Record<string, unknown>;
+    const right = b as Record<string, unknown>;
+    const keys = Object.keys(left);
+    if (keys.length !== Object.keys(right).length) return false;
+    return keys.every((key) => Object.hasOwn(right, key) && plainRecordsEqual(left[key], right[key]));
+  }
+
   function patchIsNoop(session: RepoSession, patch: Partial<RepoSession>): boolean {
     for (const key of Object.keys(patch) as (keyof RepoSession)[]) {
       const incoming = patch[key];
       if (incoming === session[key]) continue;
+      if (key === "branchCounts" || key === "remoteBranchPagination") {
+        if (plainRecordsEqual(session[key], incoming)) continue;
+        return false;
+      }
       if (key === "watch") {
         if (watchStatesEqual(session.watch, incoming as unknown as WatchState)) continue;
         return false;
@@ -1093,6 +1114,43 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         filePath,
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
+      ),
+    /**
+     * The same index and worktree mutations for a checkout named by path
+     * rather than by tab. A Mavi thread's worktree is usually not the open
+     * repository, so these carry an explicit `repoPath`; they still pass
+     * through `runMutating`, which queues them behind other writes to that
+     * path, asks for trust on a refusal and files the policy verdict and the
+     * action with the harness store. A direct `invoke` from the view did
+     * none of that.
+     */
+    stageFileAt: async (repoPath: string, filePath: string) =>
+      runMutating(
+        "stage",
+        filePath,
+        (path) => invokeFn("cmd_stage_file", { repoPath: path, filePath }),
+        { repoPath, ...WORKTREE_ONLY },
+      ),
+    unstageFileAt: async (repoPath: string, filePath: string) =>
+      runMutating(
+        "unstage",
+        filePath,
+        (path) => invokeFn("cmd_unstage_file", { repoPath: path, filePath }),
+        { repoPath, ...WORKTREE_ONLY },
+      ),
+    discardChangesAt: async (repoPath: string, filePath: string) =>
+      runMutating(
+        "discard",
+        filePath,
+        (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
+        { repoPath, ...WORKTREE_ONLY },
+      ),
+    commitAt: async (repoPath: string, message: string) =>
+      runMutating(
+        "commit",
+        message.split("\n")[0].slice(0, 80),
+        (path) => invokeFn("cmd_commit", { repoPath: path, message, amend: false }),
+        { repoPath, singleFlightGroup: "commit" },
       ),
     /**
      * Reads the active repository's commit-signing configuration without

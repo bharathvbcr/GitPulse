@@ -272,7 +272,7 @@
         }
       }
       backendTokensByLine = next;
-      backendTokenGen += 1;
+      untrack(() => (backendTokenGen += 1));
     })();
 
     return () => {

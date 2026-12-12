@@ -38,6 +38,9 @@ describe("MaviTimeline variable-height virtualization", () => {
         thread: makeLongThread(200),
         root: "/repo",
         working: true,
+        // The docked progress strip owns the working status by default; the
+        // footer chip this test places is the undocked one.
+        dockedStatus: false,
         onAnswer: vi.fn(async () => {}),
         onShowTurn: vi.fn(),
         onOpenFile: vi.fn(),

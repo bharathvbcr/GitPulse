@@ -22,6 +22,7 @@
    * column, the customize popover and the end-agent dialog stay with the page
    * (`MaviView`), which points them at the focused pane.
    */
+  import { formatError } from "../../ui/formatError";
   import { onMount, tick, type Snippet } from "svelte";
   import {
     ArrowRightLeft,
@@ -92,6 +93,8 @@
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import MaviRateLimitBar from "./MaviRateLimitBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import { hostPlatform } from "../../stores/platformStore";
+  import { shortcutTextLabel } from "../../ui/platformCopy";
   import LauncherIcon from "../LauncherIcon.svelte";
 
   let {
@@ -356,7 +359,7 @@
         await maviStore.reconfigure(record.key, { model: chosen.model ?? null });
         pendingHandoff = null;
       } catch (e) {
-        toastStore.warning(e instanceof Error ? e.message : String(e));
+        toastStore.warning(formatError(e));
       }
       return;
     }
@@ -943,7 +946,7 @@
             type="button"
             class="gp-icon-btn"
             aria-label="Find in conversation"
-            title="Find in conversation (⌘F)"
+            title={`Find in conversation (${shortcutTextLabel("⌘F", $hostPlatform.os)})`}
             disabled={!thread}
             data-testid="mavi-find-btn"
             onclick={() => timelineRef?.openFind()}

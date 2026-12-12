@@ -17,6 +17,7 @@
 import {
   ACHROMATIC_ACCENT_CHROMA,
   MIN_STATUS_ACCENT_SEPARATION,
+  NON_TEXT_MIN,
   TEXT_MIN,
   clearHueFromAccent,
   ensureContrast,
@@ -632,12 +633,23 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   }
 
   // Terminal ANSI overrides. Guarded against the terminal surfaces (`--c-bg`
-  // and `--c-surface`) so custom ANSI palettes stay readable at AA.
+  // and `--c-surface`) so custom ANSI palettes stay readable at AA, each role
+  // held to what a terminal uses it for. On a dark theme ANSI black is the
+  // background-side neutral (programs paint bars and blocks with it and write
+  // light text on top), so lifting it to text contrast would wash those out:
+  // it is taken as declared. Bright black is the dim ink (comments, hints) and
+  // is held to the non-text floor. Every other role is text.
   const terminalSurfaces: readonly Rgb[] = [bg, surface];
   for (const key of ANSI_KEYS) {
     const requested = ansiOverrides[key];
     if (!requested) continue;
-    guard(key, requested, terminalSurfaces, TEXT_MIN);
+    if (key === "--gp-ansi-black" && appearance === "dark") {
+      const ratio = Math.min(...terminalSurfaces.map((surfaceRgb) => contrastRatio(requested, surfaceRgb)));
+      report.push({ key, requested, minimum: 1, ratio, adjusted: false });
+      resolved.set(key, requested);
+      continue;
+    }
+    guard(key, requested, terminalSurfaces, key === "--gp-ansi-bright-black" ? NON_TEXT_MIN : TEXT_MIN);
   }
 
   if (failures.length > 0) return { ok: false, failures };

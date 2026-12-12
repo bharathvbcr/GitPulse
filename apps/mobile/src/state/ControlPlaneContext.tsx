@@ -867,7 +867,7 @@ export function ControlPlaneProvider({
       async launchNativeStopConfirmSheet(session: SessionSnapshot, mode: SessionStopMode) {
         const requestId = `stop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const sheet = await WaylodeCrypto.presentStopConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: resolveVerifiedHostId(session, pairedHostRef.current),
           session_key: session.session_key,
           request_id: requestId,
           mode,

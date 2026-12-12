@@ -62,11 +62,12 @@ describe("TerminalPanel lifecycle hygiene", () => {
     const effectEnd = source.indexOf("});", pollIdx);
     const block = source.slice(effectStart, effectEnd);
     expect(block).toContain("let inFlight = false;");
-    expect(block).toContain("if (inFlight) return;");
+    // One guard line covers both a torn-down effect and an overlapping read.
+    expect(block).toMatch(/if \((?:cancelled \|\| )?inFlight\) return;/);
     expect(block).toContain("inFlight = true;");
     expect(block).toContain(".finally(() => {");
     expect(block).toContain("inFlight = false;");
-    expect(block.indexOf("if (inFlight) return;")).toBeLessThan(block.indexOf("getCollisionRisk(here)"));
+    expect(block.search(/inFlight\) return;/)).toBeLessThan(block.indexOf("getCollisionRisk(here)"));
   });
 });
 

@@ -967,7 +967,7 @@ match cmd {
     const tools = gitpulseToolSchemas(paritySrc);
     const statusFields = gitpulseStatusFields(codeintelSrc);
     expect(tools).not.toBeNull();
-    expect(Object.keys(tools ?? {})).toHaveLength(12);
+    expect(Object.keys(tools ?? {})).toHaveLength(15);
     expect(tools?.devmap_search?.properties).toContain("semantic");
     expect(tools?.devmap_impact?.properties).toContain("layers");
     expect(tools?.devmap_impact?.properties).not.toContain("min_confidence");

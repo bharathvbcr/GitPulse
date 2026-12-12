@@ -847,6 +847,9 @@ pub fn forge_snapshot_document(repo: &str, max_age_s: Option<u64>) -> Result<Val
 fn coverage_document(repo: &str) -> Result<Value, ReadError> {
     let report = crate::analyzer::coverage::CoverageScanner::scan(repo)
         .map_err(|error| ReadError::Internal(error.into_message()))?;
+    // Counted before the facet caps the list, so a reader can tell how many
+    // files the capped `files` array stands for.
+    let files_total = report.files.len();
     let summary = crate::insights::CoverageFacet::from_report(report);
     Ok(json!({
         "repo_path": repo,
@@ -855,6 +858,7 @@ fn coverage_document(repo: &str) -> Result<Value, ReadError> {
         "languages": summary.languages,
         "artifacts": summary.artifacts,
         "families": summary.families,
+        "files_total": files_total,
         "files": summary.files,
         "truncated": summary.truncated,
         "limit_notices": summary.limit_notices,

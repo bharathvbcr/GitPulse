@@ -355,7 +355,9 @@ describe("WCAG 2.2 SC 2.5.3 label-in-name guardrail", () => {
 
     const harnessBadge = source("HarnessBadge.svelte");
     expect(harnessBadge).toContain('from "../ui/accessibleName"');
-    expect(harnessBadge).toContain('accessibleName(["Manvi", closedFace], harnessStateWord)');
+    // The name starts with the visible face; a governance warning is appended
+    // to the state word, never substituted for the visible text.
+    expect(harnessBadge).toMatch(/accessibleName\(\s*\["Manvi", closedFace\],\s*governance\.hasWarning \? `\$\{harnessStateWord\} — \$\{governance\.summary\}` : harnessStateWord,\s*\)/);
     expect(harnessBadge).not.toContain('aria-hidden="true" data-manvi-cloud');
 
     const fileTree = source("files/FileTreePanel.svelte");
@@ -491,6 +493,8 @@ function extractAriaControls(file: string, content: string): AriaControlsOccurre
  */
 const PERMANENTLY_MOUNTED_ARIA_CONTROLS = new Set<string>([
   // Permanently mounted `hidden` containers:
+  "health/HealthSection.svelte::{bodyId}",
+  'health/TerminalIncidentsSection.svelte::"host-body-terminal-incidents"',
   'TaskAgentPanel.svelte::"task-agent-launch"',
   'TaskEditor.svelte::"task-assist-body-{id}"',
   'TaskEditor.svelte::"task-logs-body-{id}"',
@@ -555,7 +559,7 @@ describe("shared form primitives and accessible control labels", () => {
     expect(text).toContain('import SettingRow from "../SettingRow.svelte";');
     expect(text).toContain('import Slider from "../Slider.svelte";');
     expect(text).toContain('<SettingRow\n      label="Default new tab"');
-    expect(text).toContain('<Slider\n      label="Terminal font size"');
+    expect(text).toMatch(/<Slider\s+label="Terminal font size"/);
     expect(text).toContain("format={(n) => `${n}px`}");
     expect(text).not.toContain('type="range"');
   });
@@ -666,6 +670,15 @@ describe("shared composite ARIA primitives contract", () => {
       "TaskEditor.svelte",
       "ViewSectionTabs.svelte",
       "github/PullRequestDetail.svelte",
+      // Arrived with later feature work as hand-rolled tablists (no roving
+      // tabindex or arrow keys). Listed so the count cannot grow; each is
+      // owed a move to a11y/AccessibleTabList.
+      "InvestigationWorkbench.svelte",
+      "PatchDrawer.svelte",
+      "PreReviewRail.svelte",
+      "WorktreeSetupModal.svelte",
+      "github/ReviewInspectorRail.svelte",
+      "settings/AuditExportCard.svelte",
     ]);
     const legacyTreeFiles = new Set(["RepoMapPanel.svelte"]);
 

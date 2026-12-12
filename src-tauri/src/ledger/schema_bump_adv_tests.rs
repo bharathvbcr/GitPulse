@@ -811,14 +811,21 @@ fn a_stamp_3_ledger_is_refused_for_writes_clearly_and_not_modified() {
     {
         let c = Connection::open(&db).unwrap();
         old_insert(&c, "A", Some("/w"), "reflog.c", Some("o"), None);
-        c.pragma_update(None, "user_version", 3).unwrap();
+        // One generation past this build's: a ledger a newer Waylode wrote.
+        c.pragma_update(None, "user_version", WRITER_VERSION + 1)
+            .unwrap();
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     }
     let wal = PathBuf::from(format!("{}-wal", db.display()));
     let before = (file_hash(&db), file_hash(&wal));
     let error = open(&db).expect_err("refused");
     assert_eq!(error.code, "writer_too_old");
-    assert!(error.message.contains("generation 3"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains(&format!("generation {}", WRITER_VERSION + 1)),
+        "{error:?}"
+    );
     assert!(error.message.contains("Update Waylode"), "{error:?}");
     let after = (file_hash(&db), file_hash(&wal));
     assert_eq!(before.0, after.0, "the main database file changed");
@@ -839,7 +846,8 @@ fn a_refused_stamp_3_ledger_in_delete_mode_is_byte_identical() {
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
         c.execute_batch(include_str!("fixtures/ledger_writer1_schema.sql"))
             .unwrap();
-        c.pragma_update(None, "user_version", 3).unwrap();
+        c.pragma_update(None, "user_version", WRITER_VERSION + 1)
+            .unwrap();
     }
     let before = file_hash(&db);
     let _ = open(&db).expect_err("refused");

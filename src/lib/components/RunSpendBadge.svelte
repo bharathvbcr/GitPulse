@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { untrack } from "svelte";
   import { AlertTriangle, Coins } from "@lucide/svelte";
   import {
@@ -64,11 +65,10 @@
     });
 
     if (!isLive || !isTauri()) return;
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    // Stops while the window is in the background and rejoins with one read.
+    return createAdaptiveTimer(() => {
       void refreshRunSpend(repo, ids);
     }, RUN_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
   });
 
   const badge = $derived(computeRunSpendBadge(summary));

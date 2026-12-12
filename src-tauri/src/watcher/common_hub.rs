@@ -802,7 +802,10 @@ mod tests {
             scan_before,
             "sibling worktree A activity must not bump quiet scan watch PollSkip epoch"
         );
-        // Tab subscriber B still receives Refs (`branch-a`), GitState (`wt-a/HEAD`), and Objects.
+        // Tab subscriber B still receives Refs (`branch-a`) and GitState
+        // (`wt-a/HEAD`). The object store does not reach it: the forwarder's
+        // own filter drops `objects/**` as git-internal noise, since any
+        // change a reader can see also writes a ref or the index.
         let forwarded_b: Vec<PathBuf> = rx_b
             .try_iter()
             .filter_map(|r| r.ok())
@@ -817,8 +820,8 @@ mod tests {
             "tab watcher must still receive sibling worktree HEAD updates: {forwarded_b:?}"
         );
         assert!(
-            forwarded_b.contains(&common_dir.join("objects/ab/cdef0123456789")),
-            "tab watcher must still receive object store updates: {forwarded_b:?}"
+            !forwarded_b.contains(&common_dir.join("objects/ab/cdef0123456789")),
+            "object store writes are filtered before the tab watcher: {forwarded_b:?}"
         );
         assert!(
             !forwarded_b.contains(&common_dir.join("refs/gitpulse/turns/session-1")),

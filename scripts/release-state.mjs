@@ -67,7 +67,7 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Rust Tests (Windows, shard 2/4)",
     "Rust Tests (Windows, shard 3/4)",
     "Rust Tests (Windows, shard 4/4)",
-    "Rust Tests (Windows, doctests and suite list)",
+    "Rust Tests (Windows, doctests, companion crates, and suite list)",
     "Rust Tests (macOS, build for the shards)",
     "Rust Tests (macOS, shard 1/3)",
     "Rust Tests (macOS, shard 2/3)",
@@ -77,6 +77,7 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Gusset engine (Linux)",
     "No commit authored as a test fixture",
     "Design Lint",
+    "MCP Stdio Conformance (Linux)",
   ]),
   "coverage.yml": Object.freeze([
     "Generate Code Coverage Reports",

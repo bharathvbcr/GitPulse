@@ -1237,6 +1237,13 @@ pub const CLAUDE_FORK_SESSION_FLAG: &str = "--fork-session";
 /// detector's fallback in `sysload::procscan`) takes the spelling from here,
 /// so the flag is written in one place.
 pub const CLAUDE_SESSION_ID_FLAG: &str = "--session-id";
+/// The flag each provider's CLI takes to reopen a saved conversation
+/// (`claude --resume <uuid>`, `agy --conversation <uuid>`). The recovery
+/// adapters in [`super::provider_recovery`] assemble the argument list that
+/// [`resume`] hands out, and take the spelling from here, so this file stays
+/// the only one that writes a resume flag.
+pub const CLAUDE_RESUME_FLAG: &str = "--resume";
+pub const AGY_CONVERSATION_FLAG: &str = "--conversation";
 pub const CLAUDE_FORK_DOC_URL: &str = "https://code.claude.com/docs/en/cli-reference";
 pub const CLAUDE_FORK_VERIFIED_VERSION: &str = "2.1.325";
 
@@ -4245,7 +4252,8 @@ mod hook_launch_tests {
             .iter()
             .map(|group| &group["hooks"][0])
             .collect();
-        assert_eq!(handlers.len(), 2);
+        // The collision guard, the command gate and the spend gate.
+        assert_eq!(handlers.len(), 3);
         for handler in handlers {
             let command = handler["command"].as_str().unwrap();
             if cfg!(windows) {
@@ -4324,7 +4332,8 @@ mod hook_launch_tests {
         // The caller's own value wins over the launch's.
         assert_eq!(settings["preferredNotifChannel"], "iterm2");
         let groups = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(groups.len(), 3);
+        // The caller's own group, then the launch's three deciding hooks.
+        assert_eq!(groups.len(), 4);
         assert_eq!(groups[0]["hooks"][0]["command"], "mine");
         assert_eq!(argv[argv.len() - 2..], ["--", "hello"]);
     }

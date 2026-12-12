@@ -66,7 +66,7 @@ const ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> = {
     "gitpulse_density_mode",
   ]),
   "src/lib/stores/themeStore.ts": new Set(["gitpulse_theme_preference"]),
-  "src/lib/ui/panelMode.ts": new Set(["gitpulse_panel_modes"]),
+  "src/lib/ui/panelModeConfig.ts": new Set(["gitpulse_panel_modes"]),
 };
 
 interface Finding {

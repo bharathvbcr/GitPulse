@@ -1192,7 +1192,13 @@ fn release_covers_claim(rel: &ReleasedMarker, claim: &FileClaim) -> bool {
         claim.mono_ms,
     ) {
         if !rb.is_empty() && rb == cb {
-            return rm >= cm;
+            // The monotonic reading has millisecond resolution, so a release
+            // and a claim written in the same tick compare equal and the tick
+            // alone cannot say which came first. Calling the release the
+            // winner there revoked a claim recorded just after it. Within one
+            // tick the wall clock cannot have been stepped far enough to
+            // matter, so it breaks the tie.
+            return rm > cm || (rm == cm && rel.ts_ms >= claim.ts_ms);
         }
     }
     rel.ts_ms >= claim.ts_ms

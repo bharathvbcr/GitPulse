@@ -2128,7 +2128,7 @@ mod tests {
         let first_writes =
             sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook), false)
                 .expect("initial sync");
-        assert_eq!(first_writes, 22, "initial sync must stage all 22 files");
+        assert_eq!(first_writes, 23, "initial sync must stage all 23 files");
 
         let plugin_dir = home.join(".gemini/config/plugins/waylode");
         let marker = std::fs::read_to_string(plugin_dir.join(PRODUCER_MARKER)).unwrap();
@@ -2143,7 +2143,7 @@ mod tests {
                 .expect("steady-state sync");
         assert_eq!(
             second_writes, 0,
-            "unchanged steady-state sync must skip rewriting all 22 files"
+            "unchanged steady-state sync must skip rewriting all 23 files"
         );
 
         // Modifying one file on disk must rewrite only that file.

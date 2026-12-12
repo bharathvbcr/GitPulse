@@ -247,6 +247,24 @@ export function canonicalAction(raw: string): string {
 }
 
 /** Hardcoded, unbindable escape hatch: Ctrl+Alt+Shift+Escape. */
+/**
+ * Copies the fields chord matching reads, with `code` always a string.
+ *
+ * Field by field, never `{ ...e }`: on a real `KeyboardEvent` `key`, `code`
+ * and the modifiers are accessors on the prototype, so a spread copies none
+ * of them and the matcher then reads `undefined.trim()`.
+ */
+function withCode(e: KeyEventLike) {
+  return {
+    key: e.key,
+    code: e.code ?? "",
+    metaKey: Boolean(e.metaKey),
+    ctrlKey: Boolean(e.ctrlKey),
+    altKey: Boolean(e.altKey),
+    shiftKey: Boolean(e.shiftKey),
+  };
+}
+
 export function isEscapeHatchEvent(e: KeyEventLike): boolean {
   return (
     e.ctrlKey &&
@@ -1041,7 +1059,7 @@ function createKeymapStore() {
     const canonical = canonicalAction(actionId);
     const bound = boundChordInGlobal(canonical);
     if (!bound) return false;
-    const eventWithCode = { ...e, code: e.code ?? "" };
+    const eventWithCode = withCode(e);
     if (eventMatchesChord(eventWithCode, bound, os)) return true;
     if (!isActionOverriddenOrUnbound(canonical, os)) {
       return LENIENT_DEFAULTS[canonical]?.(eventWithCode) ?? false;
@@ -1060,7 +1078,7 @@ function createKeymapStore() {
     if (isEscapeHatchEvent(e)) return null;
     const isInput = Boolean(options?.isInput);
     const isFeatureDisabled = options?.isFeatureDisabled;
-    const eventWithCode = { ...e, code: e.code ?? "" };
+    const eventWithCode = withCode(e);
 
     // 1. Exact chord match against state.keys.global
     for (const [rawChord, rawAction] of Object.entries(state.keys.global)) {

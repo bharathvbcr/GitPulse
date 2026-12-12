@@ -2,7 +2,10 @@ import { invoke } from "../ipc/invoke";
 import type { Freshness } from "./types";
 
 /** Mirrors `AuditExportFormat` in src-tauri/src/ledger/audit_export.rs. */
-export type AuditExportFormat = "json" | "csv";
+export type AuditExportFormat = "json" | "csv" | "ndjson" | "ocsf" | "cef";
+
+/** The two formats the settings card offers as a file to save. */
+export type AuditExportFileFormat = Extract<AuditExportFormat, "json" | "csv">;
 
 /** Mirrors `SiemSinkKind` in src-tauri/src/remote/config.rs. */
 export type SiemSinkKind = "webhook" | "syslog_tls" | "s3";

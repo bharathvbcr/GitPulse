@@ -76,7 +76,7 @@ const MANY_CURRENT = "team-05/topic-1";
 if(params.has("many")) {current = MANY_CURRENT;branches = manyBranches();}
 const fixture = {
   cmd_resolve_repo: a => ({path:a.path,name:"GitPulse",is_bare:false}),
-  cmd_list_branches: () => branches.map(b => ({...b,is_current:!b.is_remote&&b.name===current})),
+  cmd_count_branches: () => null, cmd_list_branches: () => branches.map(b => ({...b,is_current:!b.is_remote&&b.name===current})),
   cmd_get_status: () => operation ? [{path:"conflict.txt",status_code:"UU",is_staged:false,is_conflicted:true,additions:0,deletions:0}] : [],
   cmd_last_fetch_at: () => null, cmd_note_tab_activated: () => null, cmd_list_tags: () => {if(failTags)throw Error("Fixture tag read failed");return {tags,truncated:tagsTruncated};},
   // A non-forced delete of an unmerged branch is refused with git's own words.

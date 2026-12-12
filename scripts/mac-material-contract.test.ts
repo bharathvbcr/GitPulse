@@ -70,8 +70,13 @@ describe("macOS material", () => {
 
   it("finds the dialog scrims it is meant to be checking", () => {
     // A discovery test that discovers nothing passes every other assertion
-    // below vacuously. Eight dialogs carry a scrim today.
-    expect(scrims.length).toBeGreaterThanOrEqual(8);
+    // below vacuously. Dialog.svelte paints the scrim for every modal built on
+    // it and the command palette paints its own, so the scrim sites are few
+    // and the dialogs that inherit one are many.
+    expect(scrims.map((scrim) => scrim.file)).toContain("Dialog.svelte");
+    expect(scrims.length).toBeGreaterThanOrEqual(2);
+    const dialogs = svelteFiles(componentsDir).filter((file) => /<Dialog[\s>]/.test(readFileSync(file, "utf8")));
+    expect(dialogs.length).toBeGreaterThanOrEqual(8);
   });
 
   it("routes every full-screen scrim through .gp-scrim", () => {

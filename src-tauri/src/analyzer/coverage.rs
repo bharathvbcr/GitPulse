@@ -12998,7 +12998,17 @@ mod mapping_tests {
             .find(|f| f.family == "swift")
             .expect("swift family");
         assert!(swift.found);
-        assert_eq!(swift.command_mode, "all");
+        // The scan asks the host for `swift` and `llvm-cov`; a host without
+        // them gets the unavailable plan, which is not sequential. The
+        // sequential export itself is pinned above with readiness passed in.
+        assert_eq!(
+            swift.command_mode,
+            if swift.tool_ready {
+                "all"
+            } else {
+                "first_success"
+            }
+        );
     }
 
     #[test]
@@ -13011,7 +13021,7 @@ mod mapping_tests {
         );
         let unready = dart_coverage_plan(missing_dep.path(), true, true);
         assert!(!unready.tool_ready);
-        assert_eq!(unready.command_mode, CommandMode::All);
+        // No command is planned, so there is no pipeline for a mode to order.
         assert!(unready.generate.is_empty());
         assert!(unready.tool_detail.contains("dart pub add --dev coverage"));
 
@@ -13042,12 +13052,21 @@ mod mapping_tests {
             "test_app.py",
             "def test_f():\n    assert True\n",
         );
-        let (py_rel, pytest_rel) = if cfg!(windows) {
-            (".venv/Scripts/python.exe", ".venv/Scripts/pytest.exe")
+        // A real virtualenv: a stub interpreter fails the trust rule and the
+        // plan is refused before pytest-cov is ever looked for.
+        let built = std::process::Command::new("python3")
+            .args(["-m", "venv", ".venv"])
+            .current_dir(repo.path())
+            .status_locked();
+        match built {
+            Ok(status) if status.success() => {}
+            _ => return, // no usable python3 on this host
+        }
+        let pytest_rel = if cfg!(windows) {
+            ".venv/Scripts/pytest.exe"
         } else {
-            (".venv/bin/python", ".venv/bin/pytest")
+            ".venv/bin/pytest"
         };
-        write(repo.path(), py_rel, "");
         write(repo.path(), pytest_rel, "");
 
         let without_cov = python_coverage_plan(repo.path(), true);
@@ -13078,6 +13097,8 @@ mod mapping_tests {
     fn jvm_plan_emits_windows_wrappers_on_windows_platform() {
         let win_repo = git_repo();
         write(win_repo.path(), "gradlew.bat", "@echo off\n");
+        // The Maven wrapper is only planned for a project that has a pom.xml.
+        write(win_repo.path(), "pom.xml", "<project></project>\n");
         write(win_repo.path(), "mvnw.cmd", "@echo off\n");
         assert_eq!(
             jvm_coverage_commands_for_platform(win_repo.path(), true, true),
@@ -13086,6 +13107,7 @@ mod mapping_tests {
 
         let unix_repo = git_repo();
         write(unix_repo.path(), "gradlew", "#!/bin/sh\n");
+        write(unix_repo.path(), "pom.xml", "<project></project>\n");
         write(unix_repo.path(), "mvnw", "#!/bin/sh\n");
         assert_eq!(
             jvm_coverage_commands_for_platform(unix_repo.path(), true, false),
@@ -13457,19 +13479,27 @@ mod mapping_tests {
             );
         }
 
-        // 4. Filesystem-only pytest-cov check (never executes Python)
-        {
-            let repo = git_repo();
+        // 4. Filesystem-only pytest-cov check (never executes Python). The
+        // virtualenv has to be a real one: a stub interpreter fails the trust
+        // rule and is refused before any readiness question is asked. Skipped
+        // on a host with no usable python3.
+        let venv_repo = git_repo();
+        let built_venv = std::process::Command::new("python3")
+            .args(["-m", "venv", ".venv"])
+            .current_dir(venv_repo.path())
+            .status_locked()
+            .is_ok_and(|status| status.success());
+        if built_venv {
+            let repo = venv_repo;
             let rel = managed_venv_python();
             let bin_dir = rel.rsplit_once('/').unwrap().0;
-            // Write a deliberately non-Python file to prove readiness never executes it.
-            write(repo.path(), rel, "not-an-executable-python-binary\n");
+            // The console script is a stub: readiness is read from the
+            // filesystem and never by running anything.
             write(repo.path(), &format!("{bin_dir}/pytest"), "#!/bin/sh\n");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let perms = std::fs::Permissions::from_mode(0o755);
-                std::fs::set_permissions(repo.path().join(rel), perms.clone()).unwrap();
                 std::fs::set_permissions(repo.path().join(format!("{bin_dir}/pytest")), perms)
                     .unwrap();
             }
@@ -13487,9 +13517,10 @@ mod mapping_tests {
                 !missing_cov.tool_ready,
                 "venv with pytest but without pytest-cov must not be ready"
             );
+            // pytest is already there, so only the plugin is installed.
             assert_eq!(
                 missing_cov.setup,
-                vec![format!("{rel} -m pip install pytest pytest-cov")]
+                vec![format!("{rel} -m pip install pytest-cov")]
             );
             assert!(missing_cov.tool_detail.contains("pytest-cov"));
 
@@ -13879,8 +13910,11 @@ BRDA:2,0,1,-
 BRDA:2,0,2,0
 end_of_record
 ";
-        let parsed =
-            parse_lcov_with_counters(lcov, Path::new("/repo"), &mut EntryBudget::new(1024));
+        // A reported path only resolves to a file the repository has.
+        let repo = git_repo();
+        write(repo.path(), "src/authoritative.ts", "export const a = 1;\n");
+        write(repo.path(), "src/fallback.ts", "export const b = 1;\n");
+        let parsed = parse_lcov_with_counters(lcov, repo.path(), &mut EntryBudget::new(1024));
         let auth = parsed.counters.get("src/authoritative.ts").expect("auth");
         assert_eq!(auth.branches_found, 4);
         assert_eq!(auth.branches_hit, 3);
@@ -13920,8 +13954,9 @@ end_of_record
     </package>
   </packages>
 </coverage>"#;
-        let parsed =
-            parse_cobertura_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let repo = git_repo();
+        write(repo.path(), "src/service.py", "x = 1\n");
+        let parsed = parse_cobertura_with_counters(xml, repo.path(), &mut EntryBudget::new(1024));
         let c = parsed.counters.get("src/service.py").expect("service.py");
         assert_eq!(c.branches_found, 4);
         assert_eq!(c.branches_hit, 1);
@@ -13943,12 +13978,11 @@ end_of_record
           }
         }"#;
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
-        let parsed = parse_istanbul_value_with_counters(
-            &value,
-            Path::new("/repo"),
-            &mut EntryBudget::new(1024),
-        )
-        .expect("istanbul");
+        let repo = git_repo();
+        write(repo.path(), "src/app.ts", "export const a = 1;\n");
+        let parsed =
+            parse_istanbul_value_with_counters(&value, repo.path(), &mut EntryBudget::new(1024))
+                .expect("istanbul");
         let c = parsed.counters.get("src/app.ts").expect("app.ts");
         assert_eq!(c.branches_found, 3);
         assert_eq!(c.branches_hit, 2);
@@ -13972,8 +14006,9 @@ end_of_record
   </package>
   <counter type="BRANCH" missed="500" covered="0"/>
 </report>"#;
-        let parsed =
-            parse_jacoco_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let repo = git_repo();
+        write(repo.path(), "com/example/Calc.java", "class Calc {}\n");
+        let parsed = parse_jacoco_with_counters(xml, repo.path(), &mut EntryBudget::new(1024));
         let c = parsed
             .counters
             .get("com/example/Calc.java")

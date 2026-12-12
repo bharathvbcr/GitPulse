@@ -54,6 +54,8 @@ describe("every shipped binary is wired for diagnostics", () => {
     // Without this the loop below passes vacuously on a parser change.
     expect(binaries.map((b) => b.name).sort()).toEqual([
       "waylode",
+      "waylode-browserd",
+      "waylode-github-app",
       "waylode-hook",
       "waylode-mcp",
       "waylode-ptyd",
@@ -67,7 +69,11 @@ describe("every shipped binary is wired for diagnostics", () => {
       // main.rs delegates to lib.rs's `run()`; follow that one hop rather
       // than demanding the calls sit in a file that only forwards.
       const source = /waylode_lib::run\(\)/.test(entry) ? production(LIB_RS) : entry;
-      expect(source, `${name} never calls logging::init()`).toMatch(/logging::init\(\)/);
+      // The hook is spawned per tool call and uses the lazy variant, which
+      // shares the durable log but writes nothing on a wake that logs nothing.
+      expect(source, `${name} never calls logging::init()`).toMatch(
+        /logging::init(?:_for_headless_tick)?\(\)/,
+      );
       expect(source, `${name} never installs a panic hook`).toMatch(
         /logging::install_panic_hook\(\)/,
       );

@@ -46,13 +46,15 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_campaign_audit` | Multi-lane campaign health, convergence, and stalled-lane audit (see `waylode:worktrees`) |
 | `waylode_coverage_report` | Local test-coverage totals, language splits, artifact staleness counts, advisory toolchain plans, and filtered file summaries (see `waylode:coverage`; requires trust) |
 | `waylode_coverage_file` | Per-file coverage totals and compacted `[start, end]` uncovered line ranges (or per-line hits when `group_ranges: false`; see `waylode:coverage`; requires trust) |
+| `waylode_list_refs` | Branches, remote branches and tags, filtered by `kind`, `prefix` or `remote` and paged with `cursor` / `limit` |
+| `waylode_forge_snapshot` | The cached forge snapshot for the repository (pull requests, runs, issues); `max_age_s` bounds how old a cached answer may be |
 
 ### Code intelligence (`waylode_codeintel_*` & embedded `devmap_*`)
 
 | Tool | When |
 | --- | --- |
-| `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap symbol search, callers/impact, dependencies, shortest call trace, dead symbols, regression suspects, and change-set blast radius |
-| `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence` | Embedded DevMap parity (12 tools: suppressed when `WAYLODE_MCP_NO_DEVMAP=1` is set alongside standalone `devmap mcp`) |
+| `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap regression suspects and change-set blast radius. Symbol search, callers/impact, dependencies, call traces and dead symbols are the `devmap_*` tools below; the five older codeintel aliases for them still route there when called directly but are no longer listed |
+| `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`, `devmap_blast`, `devmap_suspects`, `devmap_doc_drift` | Embedded DevMap parity (15 tools: suppressed when `WAYLODE_MCP_NO_DEVMAP=1` is set alongside standalone `devmap mcp`) |
 
 ### Worktrees, stacks, commits, landing, and checkpoints (see `waylode:worktrees`, `waylode:collisions`, `waylode:commit-and-merge`)
 
@@ -62,6 +64,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_stack_restack`, `waylode_land_proposals` | write | Create/switch/isolate worktrees, sync DevMap overlays, scoped secret-gated commits, ODB stack restack, and conflict land proposals |
 | `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message` | write | Pre-edit file/symbol lane claims, release, and lane bus notices |
 | `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_worktree_prune`, `waylode_checkpoint_restore` | destructive | Single-branch guarded merge, batched `LandQueue` merge, 6-point verified prune, and checkpoint/op-snapshot restore |
+| `waylode_worktree_cache_prune` | destructive | Report or prune the worktree build cache (`prune`, `max_bytes`) |
 
 ### A2A peer messaging and structured inbox (see `waylode:a2a`)
 
@@ -81,6 +84,9 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_terminal_spawn`, `waylode_terminal_exec`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_list`, `waylode_terminal_open_file` | write/read | Option A scoped child terminal/agent orchestration and split-pane file preview |
 | `waylode_session_teardown` | destructive | Safely wind down single or idle repo sessions, stop managed runs, deregister peers, and release lanes (`dry_run: true` first) |
 | `waylode_browser_open` | write | Open/reload a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in Waylode's Browser pane (macOS) |
+| `waylode_browser_list`, `waylode_browser_inspect`, `waylode_browser_snapshot` | read | List this worktree's open Browser panes, inspect a DOM element in one (`selector` or `query`), and capture a viewport PNG |
+| `waylode_browser_session_list`, `waylode_browser_session_inspect`, `waylode_browser_session_snapshot` | read | The same reads against the caller's own headless browser sessions (`caller_session_id`, `caller_token`); the screenshot is written `0600` |
+| `waylode_browser_patch`, `waylode_browser_close` | write | Apply declarative CSS, class, text and safe attribute patches to a DOM element in an owned session; close an owned headless session |
 | `waylode_awake_session` | write | Start, extend, or end the running app's host-wide Keep Awake session (`action`: `start`/`extend`/`end`, optional `duration_secs`, `auto_agents`, `screen_awake`) over its single-instance mailbox; macOS only, refused when Waylode is not running or while the `awake` tool family is off (the default), and not repository-scoped |
 
 ### MCP Prompts (user-invocable templates)

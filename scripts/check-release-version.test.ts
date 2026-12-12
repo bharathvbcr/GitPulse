@@ -462,6 +462,9 @@ describe("release version gate", () => {
       pluginClaude: beta,
       pluginCodex: beta,
       wix: "0.2.0.3",
+      // A beta also owes the matching macOS bundle version; without it the
+      // tree fails for that reason and the targets rule is never reached.
+      macosBundleVersion: "0.2.0.3",
     };
     const allTargets = await runScript(["--root", await scratchTree("beta-all-targets", { ...betaBase, targets: "all" })]);
     expect(allTargets.code).toBe(1);

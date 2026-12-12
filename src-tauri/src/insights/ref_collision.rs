@@ -1182,7 +1182,9 @@ mod tests {
     use tempfile::TempDir;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let mut command = Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
             .current_dir(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Test")

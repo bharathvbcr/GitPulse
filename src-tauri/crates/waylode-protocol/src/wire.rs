@@ -1851,6 +1851,7 @@ mod pty_wire_tests {
                 issued_at: 100,
                 expires_at: 200,
                 device_id: "mob-1".into(),
+                step_up_confirmed: true,
                 sig_p256_der_b64: "MEUCIQ==".into(),
             },
         };

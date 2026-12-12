@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Check, ChevronDown, ChevronRight } from "@lucide/svelte";
-  import { repoStore } from "../../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { openSetupWizard } from "../../tools/onboardingStore";
@@ -16,7 +16,7 @@
   const paletteShortcut = $derived(shortcutTextLabel("⌘K", $hostPlatform.os));
 
   $effect(() => {
-    if ($repoStore.currentPath) {
+    if ($currentRepoPath) {
       markChecklistItem("openRepo");
     }
   });
@@ -45,7 +45,7 @@
           type="button"
           class="flex items-center gap-1.5 min-w-0 text-left hover:text-textPrimary transition-colors"
           aria-expanded={!$gettingStartedStore.collapsed}
-          aria-controls="getting-started-checklist-body"
+          aria-controls={!$gettingStartedStore.collapsed ? "getting-started-checklist-body" : undefined}
           onclick={() => toggleChecklistCollapsed()}
         >
           {#if $gettingStartedStore.collapsed}

@@ -228,6 +228,38 @@ describe("Wire schema parity across ControlPlaneClient and NoiseRelayTransport",
     expect(client.sendPtyResize("term-42", 80, 24, null)).toBe(false);
     expect(sent.some((m) => m.type === "pty_resize")).toBe(false);
 
+    // pty_input is refused for a session the host has not reported, so the
+    // session is in the inbox before the grant arrives.
+    client.applyEvent({
+      type: "session_delta",
+      host_epoch: 1,
+      seq: 1,
+      session: {
+        session_key: "term-42",
+        repo_path: "/Users/dev/repo",
+        repo_label: "repo",
+        worktree_path: "/Users/dev/repo",
+        branch: "main",
+        harness: "claude",
+        title: "Terminal session",
+        presence: "idle",
+        fully_idle: true,
+        capabilities: {
+          harness: "claude",
+          approval_channel: "native_only",
+          supports_remote_approval: false,
+          supports_active_steering: true,
+          supports_idle_wake: false,
+          ungated: true,
+          queued_steering_ttl_sec: 7200,
+          pty_input_enabled: true,
+        },
+        active_subagents: [],
+        pending_approval_ids: [],
+        updated_at_ms: 1_700_000_000_000,
+      },
+    });
+
     // Grant Desktop consent and unlock session
     client.applyEvent({
       type: "pty_consent_granted",

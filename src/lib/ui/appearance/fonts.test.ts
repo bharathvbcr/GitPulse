@@ -55,7 +55,9 @@ describe("stacks", () => {
 
   it("routes the macOS body and the Markdown code font through the hooks", () => {
     expect(css).toMatch(/html\.macos body \{\s*font-family: var\(--gp-font-ui, /);
-    expect(css.match(/font-family: var\(--gp-font-mono, /g)?.length).toBe(3);
+    // Every monospace rule in app.css: the Markdown code faces, and the
+    // command, notebook and rich-diff blocks added since.
+    expect(css.match(/font-family: var\(--gp-font-mono, /g)?.length).toBe(8);
   });
 });
 

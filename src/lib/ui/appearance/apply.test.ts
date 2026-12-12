@@ -759,7 +759,9 @@ describe("terminal ANSI palette override", () => {
   it("preserves customTheme.ansi when terminalAnsiPreset is theme and overrides it for high-contrast/classic", () => {
     const customAnsi = {
       black: "#101010",
-      red: "#e11d48",
+      // Readable on this base as declared: the theme guard lifts a red that
+      // is not, and this test is about the declared palette being kept.
+      red: "#f87171",
       green: "#10b981",
       yellow: "#f59e0b",
       blue: "#3b82f6",
@@ -784,11 +786,11 @@ describe("terminal ANSI palette override", () => {
     };
 
     const matchPlan = planAppearance(prefs({ customTheme, terminalAnsiPreset: "theme" }), mac);
-    expect(matchPlan.vars["--gp-ansi-red"]).toBe("#e11d48");
+    expect(matchPlan.vars["--gp-ansi-red"]).toBe("#f87171");
     expect(matchPlan.vars["--gp-ansi-bright-red"]).toBe("#fb7185");
 
     const hcPlan = planAppearance(prefs({ customTheme, terminalAnsiPreset: "high-contrast" }), mac);
-    expect(hcPlan.vars["--gp-ansi-red"]).not.toBe("#e11d48");
+    expect(hcPlan.vars["--gp-ansi-red"]).not.toBe("#f87171");
     expect(hcPlan.vars["--gp-ansi-bright-red"]).not.toBe(hcPlan.vars["--gp-ansi-red"]);
 
     const classicDark = planAppearance(prefs({ terminalAnsiPreset: "classic" }), mac);

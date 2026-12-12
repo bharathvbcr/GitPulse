@@ -274,11 +274,12 @@ describe("check:workflows", () => {
       );
       writeFileSync(
         path.join(root, "valid-empty.yml"),
-        "on: push\npermissions: {}\njobs:\n  a:\n    permissions:\n      issues: write\n    runs-on: ubuntu-latest\n",
+        // A valid workflow also declares its concurrency group, a separate rule.
+        "on: push\nconcurrency:\n  group: fixture\npermissions: {}\njobs:\n  a:\n    permissions:\n      issues: write\n    runs-on: ubuntu-latest\n",
       );
       writeFileSync(
         path.join(root, "valid-read.yml"),
-        "on: push\npermissions:\n  contents: read\n  checks: none\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+        "on: push\nconcurrency:\n  group: fixture\npermissions:\n  contents: read\n  checks: none\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
       );
 
       const findings = workflowPolicyFindings(root);

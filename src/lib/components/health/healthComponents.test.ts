@@ -423,7 +423,10 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
     // button live inside `githubSections()` directly above Dependabot, after
     // the verdict card; before a report or error exists, the strip still leads.
     const githubStart = panel.indexOf("{#snippet githubSections()}");
-    const dependabotStart = panel.indexOf('<GithubAlertsSection\n      id="dependabot"', githubStart);
+    // (Indentation-free: each alerts section sits inside its own visibility branch.)
+    const dependabotOffset = panel.slice(githubStart).search(/<GithubAlertsSection\s+id="dependabot"/);
+    expect(dependabotOffset).toBeGreaterThan(-1);
+    const dependabotStart = githubStart + dependabotOffset;
     const inGithub = panel.indexOf("{@render githubFreshness()}", githubStart);
     const lead = panel.indexOf("{#if !shownReport && !errorMsg}\n      {@render githubFreshness()}");
     const verdict = panel.indexOf("<HealthSummaryCard");

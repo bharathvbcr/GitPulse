@@ -174,7 +174,7 @@ install_waylode_cli() {
   esac
 
   resolve_cli_version
-  if ! printf '%s' "$CLI_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<<"$CLI_VERSION"; then
     CLI_STATUS="waylode-cli: UNAVAILABLE: could not resolve release version (manual source build in docs/CLOUD_SESSIONS.md)"
     return 0
   fi

@@ -71,7 +71,7 @@ function rustCommands(): Map<string, CommandParams> {
       const ident = param.slice(0, colon).trim();
       const type = param.slice(colon + 1).trim();
       // Injected by Tauri rather than sent by the caller.
-      if (/^(AppHandle|State<|Window<|Webview)/.test(type)) continue;
+      if (/^(?:tauri::)?(AppHandle|State<|Window<|Webview)/.test(type)) continue;
       if (["app", "state", "window"].includes(ident)) continue;
       (type.startsWith("Option<") ? optional : required).add(snakeToCamel(ident));
     }
@@ -82,8 +82,11 @@ function rustCommands(): Map<string, CommandParams> {
 
 /** Keys of an object literal, including shorthand properties. */
 function objectKeys(body: string): Set<string> {
+  // A comment between two properties is not part of either: one holding a
+  // comma or a colon would otherwise swallow the key that follows it.
+  const code = body.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/[^\n]*/g, "$1");
   return new Set(
-    splitTopLevel(body)
+    splitTopLevel(code)
       .map((entry) => entry.split(":")[0].trim())
       .filter((key) => /^\w+$/.test(key)),
   );

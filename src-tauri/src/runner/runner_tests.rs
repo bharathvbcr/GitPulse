@@ -1603,7 +1603,17 @@ fn adding_a_runner_asks_natively_with_the_target_and_the_ungated_warning() {
         .ends_with("runners/mini/bin/claude"));
     assert!(tools.tmux.ends_with("runners/mini/bin/tmux"));
     assert_eq!(stored.origin, Origin::User);
-    assert_eq!(stored.ssh, SshRef::user());
+    // The user's own SSH configuration, bound to the host key it already
+    // trusted: that key is copied into a file only this runner reads.
+    let pinned = pinned_files(&w);
+    assert_eq!(pinned.len(), 1, "{pinned:?}");
+    assert_eq!(
+        stored.ssh,
+        SshRef {
+            known_hosts_file: Some(pinned[0].to_string_lossy().into_owned()),
+            ..SshRef::user()
+        }
+    );
     // Adding the same alias again is refused.
     assert_eq!(
         code_of(w.service.add("mini", None, None)),
@@ -5723,6 +5733,19 @@ fn preflight_alias_resolves_direct_and_proxy_hosts_without_connecting() {
         &w.root().join("ssh-keygen"),
         "#!/bin/sh\nentry=$2\nfile=$4\ngrep -F \"$entry \" \"$file\"\n",
     );
+
+    // Every machine the world makes is a host the user already knows, so the
+    // unknown hosts this test needs have their lines taken back out.
+    let world_known_hosts = w.root().join("runners/known_hosts");
+    let kept: String = std::fs::read_to_string(&world_known_hosts)
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            !line.starts_with("direct-box.test ") && !line.starts_with("bastion-box.test ")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&world_known_hosts, kept).unwrap();
 
     let direct = w.service.preflight_alias("direct-box").unwrap();
     assert_eq!(direct.host, "direct-box.test");

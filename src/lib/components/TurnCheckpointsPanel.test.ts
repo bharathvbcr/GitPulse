@@ -105,7 +105,8 @@ describe("TurnCheckpointsPanel per-file diff and DiffViewer handoff (#1046)", ()
     const turnsSnippet = diffViewerSource.slice(turnsIdx, diffViewerSource.indexOf("{/snippet}", turnsIdx));
     expect(turnsSnippet).toContain("onCompare: compareCommits");
     expect(turnsSnippet).toContain("onRestored: handleTurnCheckpointRestored");
-    expect(diffViewerSource).toContain("repoStore.selectCompareDiff(base, target)");
+    // A handoff from a turn compares the two commits directly (two-dot).
+    expect(diffViewerSource).toContain('repoStore.selectCompareDiff(base, target, "two_dot")');
   });
 
   it("uses per-file turn APIs instead of dumping the combined 256 KB patch", () => {

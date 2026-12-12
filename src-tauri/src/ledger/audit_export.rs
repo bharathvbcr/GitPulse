@@ -543,6 +543,8 @@ mod tests {
             .status_locked()
             .expect("git init");
         assert!(status.success());
+        // Exporting is a repository command, so the repository must be trusted.
+        crate::test_support::trust_repo(dir.path());
         let repo = dir.path().canonicalize().unwrap();
         let repo_str = repo.to_string_lossy().into_owned();
         (dir, repo_str)

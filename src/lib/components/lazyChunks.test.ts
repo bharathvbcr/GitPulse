@@ -168,7 +168,11 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     // Nothing reaches into the object after the literal: every other mention of
     // `shellHandlers` is the declaration or the plain hand-off as an argument.
     const mentions = [...app.matchAll(/\bshellHandlers\b(\s*[^\s])?/g)].map((match) => match[1]?.trim());
-    expect(mentions, "the declaration and one hand-off, nothing assigned or spread into it").toEqual([":", ","]);
+    // The keymap's rebindable repository chords dispatch through the same
+    // guarded handlers, by one helper that reads the object and returns.
+    expect(mentions, "the declaration, the keymap dispatch and the boot hand-off, nothing assigned or spread into it").toEqual([":", ")", ","]);
+    expect(app.match(/dispatchNativeMenu\(\{ id \}, shellHandlers\);/g)).toHaveLength(1);
+    expect(app.match(/\bdispatchNativeMenu\(/g)).toHaveLength(1);
     // The hand-off to boot is the bare identifier, alone on its line as the last
     // argument. A spread followed by overrides (`{ ...shellHandlers, checkUpdates }`),
     // `Object.assign({}, shellHandlers, {...})` or any other wrapper puts something

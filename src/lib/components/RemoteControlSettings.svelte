@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
     Check,
     Copy,
@@ -18,6 +19,8 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import { isTauri } from "../platform";
+  import { hostPlatform } from "../stores/platformStore";
+  import { trustAnchorStoreName } from "../ui/platformCopy";
   import { copyText } from "../desktop/clipboard";
   import { formatError } from "../ui/formatError";
   import { encodeQrMatrix, type QrMatrix } from "../remote/qr";
@@ -117,10 +120,9 @@
   $effect(() => {
     if (!active || !isTauri()) return;
     void refresh();
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       nowSecs = Math.floor(Date.now() / 1000);
     }, 1000);
-    return () => clearInterval(timer);
   });
 
   async function runAction<T>(fn: () => Promise<T>, successMessage?: string): Promise<T | null> {
@@ -446,7 +448,7 @@
           <div>
             <h3 class="gp-label">OS Keychain Trust Anchors</h3>
             <p class="text-meta text-textMuted">
-              Pinned Ed25519 identity key &amp; X25519 host key stored in macOS Data Protection Keychain or Linux Secret Service.
+              Pinned Ed25519 identity key &amp; X25519 host key stored in {trustAnchorStoreName($hostPlatform.os)}.
             </p>
           </div>
         </div>

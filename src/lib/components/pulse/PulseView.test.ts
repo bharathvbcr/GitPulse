@@ -61,9 +61,15 @@ describe("PulseView honesty contracts", () => {
     expect(source).toContain("authorFilter");
   });
 
-  it("lazy-loads coverage on the hotspots tab", () => {
+  it("reads coverage from the shared metric instead of scanning for itself", () => {
     expect(source).toContain('activeTab === "hotspots"');
-    expect(source).toContain("cmd_scan_coverage");
+    // The header chips show repository and diff coverage on every tab, so the
+    // view subscribes to the one measurement CoverageViewer and DiffViewer
+    // share (metrics/repoMetrics.ts) and never sends the scan command itself.
+    expect(source).toContain("coverageMetric.subscribe(path, (snap) => {");
+    expect(source).not.toContain("cmd_scan_coverage");
+    const metrics = readFileSync(new URL("../../metrics/repoMetrics.ts", import.meta.url), "utf8");
+    expect(metrics).toContain('invoke<CoverageReport>("cmd_scan_coverage", { repoPath })');
   });
 
   it("keys the load effect on the repository alone so it cannot self-invalidate", () => {

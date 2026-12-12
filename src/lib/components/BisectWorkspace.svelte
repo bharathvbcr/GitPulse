@@ -83,15 +83,13 @@
     };
   });
 
+  function scrollLogToEnd() {
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+  }
+
   $effect(() => {
     const lineCount = runner.lines.length;
-    if (lineCount > 0 && logEl) {
-      void tick().then(() => {
-        if (logEl) {
-          logEl.scrollTop = logEl.scrollHeight;
-        }
-      });
-    }
+    if (lineCount > 0 && logEl) void tick().then(scrollLogToEnd);
   });
 
   function selectCommit(oid: string | null, label: string) {

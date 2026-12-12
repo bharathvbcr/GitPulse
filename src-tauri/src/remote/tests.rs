@@ -3373,16 +3373,28 @@ async fn relay_supervisor_stops_without_reconnect_on_4003_and_keychain_locked() 
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
     let accepts_clone = Arc::clone(&accepts);
+    // The supervisor asks the relay's HTTP API for the revocation list and the
+    // pending enrollments before it opens the tunnel, on the same address. A
+    // server that took the first connection as the tunnel consumed one of
+    // those requests instead, went away, and left the supervisor retrying a
+    // closed port for ever. Plain HTTP requests are dropped here (the
+    // supervisor logs and carries on); only WebSocket upgrades are tunnel
+    // connections, and the server keeps listening so a reconnect would be
+    // counted rather than refused.
     let srv = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        accepts_clone.fetch_add(1, Ordering::SeqCst);
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        ws.send(Message::Close(Some(CloseFrame {
-            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
-            reason: "revoked".into(),
-        })))
-        .await
-        .unwrap();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            accepts_clone.fetch_add(1, Ordering::SeqCst);
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+                reason: "revoked".into(),
+            })))
+            .await
+            .unwrap();
+        }
     });
 
     let state_dir = tempfile::tempdir().unwrap();
@@ -3402,9 +3414,9 @@ async fn relay_supervisor_stops_without_reconnect_on_4003_and_keychain_locked() 
         rx2,
     )
     .await;
-    srv.await.unwrap();
     assert!(matches!(exit_4003, SupervisorExit::RevokedOrDowngraded(_)));
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    srv.abort();
 }
 
 #[test]

@@ -937,7 +937,12 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
 
 describe("gate posture on the tab strip (spec 004 T-05)", () => {
   it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
-    expect(source).toContain('import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";');
+    // The posture helpers come from the shared module (whose import list has
+    // grown since), never from a list declared in the panel.
+    const dockAgentsImport = source.match(/import \{([^}]*)\} from "\.\.\/terminal\/dockAgents";/)?.[1] ?? "";
+    for (const name of ["gatePostureBadge", "isolationReducedBadge", "oscAttentionLabel", "oscStatusBadge"]) {
+      expect(dockAgentsImport, name).toMatch(new RegExp(`\\b${name}\\b`));
+    }
     expect(source).toContain("{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}");
     expect(source).toContain('data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>');
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);

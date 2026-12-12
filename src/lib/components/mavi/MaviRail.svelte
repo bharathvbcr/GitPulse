@@ -62,10 +62,9 @@
   $effect(() => {
     if (!hasRateLimited) return;
     now = Date.now();
-    const id = setInterval(() => {
+    return createAdaptiveTimer(() => {
       now = Date.now();
     }, 1000);
-    return () => clearInterval(id);
   });
 
   type RailFilter = "all" | "needs_you" | "working" | "failed" | "high_context";

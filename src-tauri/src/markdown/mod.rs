@@ -790,6 +790,8 @@ Visible %%hidden%% ==hi== #topic [[Other]] ^blk
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(repo.join("docs")).unwrap();
+        // `![[...]]` embeds are Obsidian syntax, read only in a detected vault.
+        std::fs::create_dir_all(repo.join(".obsidian")).unwrap();
         crate::test_support::git_in(&repo, &["init", "-b", "main"]);
         std::fs::write(repo.join("docs/demo.mp4"), b"fake-mp4").unwrap();
         std::fs::write(repo.join("docs/clip.mp3"), b"fake-mp3").unwrap();

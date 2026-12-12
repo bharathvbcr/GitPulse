@@ -37,7 +37,7 @@
     cmd_get_language_stats: () => ({ stats: [], truncated: false }),
     // Enough branches and changed files that the sidebar's body scrolls inside
     // the 520 px shell, and a dirty repository so the rail shows its Ask agent.
-    cmd_list_branches: () => [
+    cmd_count_branches: () => null, cmd_list_branches: () => [
       { name: "main", is_current: true, is_default: true },
       ...Array.from({ length: 10 }, (_, i) => ({ name: `feat/branch-${i}`, is_current: false, is_default: false })),
     ].map((b) => ({

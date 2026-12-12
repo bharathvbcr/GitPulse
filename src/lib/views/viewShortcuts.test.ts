@@ -166,7 +166,10 @@ describe("the cheat sheet is derived, not restated", () => {
   });
 
   it("renders the derived rows rather than a hand-written list", () => {
-    expect(sheet).toContain("...viewShortcutRows(os, $featureStore.disabled)");
+    // The view rows are still derived; each takes its keys from the live
+    // keymap before it is spread into the sheet, so a rebound view chord shows.
+    expect(sheet).toContain("const liveViewRows = viewShortcutRows(os, $featureStore.disabled).map(");
+    expect(sheet).toContain("...liveViewRows,");
     expect(sheet).toContain("...sectionShortcutRows($featureStore.disabled)");
   });
 

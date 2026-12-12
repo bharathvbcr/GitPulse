@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { wallClockBudget } from "../testing/wallClock";
 import {
   filterCoverageFiles,
   missedLineBlocks,
@@ -363,7 +364,7 @@ describe("coverage exploration", () => {
     const rows = flattenCoverageTree(many, "coverage", "branches", new Set(["packages", "packages/pkg-0"]));
     const elapsed = performance.now() - start;
     expect(rows.length).toBeGreaterThan(20);
-    expect(elapsed).toBeLessThan(250);
+    expect(elapsed).toBeLessThan(wallClockBudget(250));
   });
 
   it("filters and sorts diff coverage files while keeping unmeasured changed files visible", () => {

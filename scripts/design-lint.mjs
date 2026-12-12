@@ -2215,13 +2215,15 @@ export const RULES = [
 
       /** @param {string} s @returns {string} */
       const decodeEntities = (s) =>
+        // `&amp;` is decoded last: decoded first, `&amp;lt;` would become `<`
+        // instead of the `&lt;` the author wrote.
         s
-          .replace(/&amp;/gi, "&")
           .replace(/&lt;/gi, "<")
           .replace(/&gt;/gi, ">")
           .replace(/&quot;/gi, '"')
           .replace(/&apos;|&#39;/gi, "'")
-          .replace(/&(?:times|larr|rarr|uarr|darr|nbsp|middot|hellip|mdash|ndash|bull);/gi, " ");
+          .replace(/&(?:times|larr|rarr|uarr|darr|nbsp|middot|hellip|mdash|ndash|bull);/gi, " ")
+          .replace(/&amp;/gi, "&");
 
       /** @param {number} tag @returns {string} */
       const visibleInnerText = (tag) => {

@@ -643,7 +643,10 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(plainIdx).toBeLessThan(fnIdx);
     expect(imageIdx).toBeLessThan(fnIdx);
     const plainBody = source.slice(plainIdx, imageIdx);
-    expect(plainBody).toContain("current.paste(plan.text);\n      if (options?.focus !== false) current.focus();");
+    // The paste itself goes through one `deliver` (which also tells a
+    // broadcast group, without echoing the emulator's own data event).
+    expect(plainBody).toContain("withoutBroadcastEmission(() => current.paste(plan.text));");
+    expect(plainBody).toContain("deliver();\n      if (options?.focus !== false) current.focus();");
     expect(plainBody).toContain("if (disposed || exited || term !== current) return;");
   });
 

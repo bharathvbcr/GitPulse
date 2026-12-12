@@ -5,6 +5,7 @@
    * and agents/models directly at the caret, while anchored popovers in the
    * card toolbar hold agent/model, target, and permission mode choices.
    */
+  import { formatError } from "../../ui/formatError";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     AtSign,
@@ -222,16 +223,20 @@
   // fail-closed on the host (start, mode switch and reconnect); mirror it here.
   let activeFloorPosture = $derived($isolationStore.floor?.min_posture ?? null);
   let sshBlockedByFloor = $derived(isSshBlockedByFloor($isolationStore.floor));
+  // The two fallbacks are named functions so each effect below only reads the
+  // state it guards: it must re-run when the choice or the policy changes.
+  function fallBackToLocal() {
+    where = "local";
+  }
+  function fallBackToAsk() {
+    mode = "ask";
+    acknowledged = false;
+  }
   $effect(() => {
-    if (sshBlockedByFloor && where === "ssh") {
-      where = "local";
-    }
+    if (sshBlockedByFloor && where === "ssh") fallBackToLocal();
   });
   $effect(() => {
-    if (bypassDisabled && mode === "bypass") {
-      mode = "ask";
-      acknowledged = false;
-    }
+    if (bypassDisabled && mode === "bypass") fallBackToAsk();
   });
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
@@ -438,7 +443,7 @@
       if (seq === hooksRequestSeq && hooksRepo === repo) hooksPreview = preview;
     } catch (err: unknown) {
       if (seq === hooksRequestSeq && hooksRepo === repo) {
-        hooksError = err instanceof Error ? err.message : String(err);
+        hooksError = formatError(err);
       }
     } finally {
       if (seq === hooksRequestSeq) hooksBusy = false;
@@ -456,7 +461,7 @@
       await invoke("cmd_approve_worktree_hooks", { repoPath: repo, content: shown.content });
     } catch (err: unknown) {
       if (seq === hooksRequestSeq && hooksRepo === repo) {
-        hooksError = err instanceof Error ? err.message : String(err);
+        hooksError = formatError(err);
       }
     } finally {
       if (seq === hooksRequestSeq) hooksBusy = false;

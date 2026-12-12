@@ -464,17 +464,19 @@
 
   $effect(() => {
     const current = sectionTones;
+    // Only a tone change drives this; the overrides are read to be edited.
+    const overrides = untrack(() => sectionOverrides);
     let nextOverrides: Record<string, boolean> | null = null;
     for (const id of COLLAPSIBLE_SECTION_IDS) {
       const prev = prevSectionTones[id];
       const now = current[id];
       if (prev !== undefined && !isUrgentTone(prev) && isUrgentTone(now)) {
-        if (sectionOverrides[id] === false) {
-          nextOverrides ??= { ...sectionOverrides };
+        if (overrides[id] === false) {
+          nextOverrides ??= { ...overrides };
           delete nextOverrides[id];
         }
         if (!defaultSectionOpen(id)) {
-          nextOverrides ??= { ...sectionOverrides };
+          nextOverrides ??= { ...overrides };
           nextOverrides[id] = true;
         }
       }
@@ -1661,7 +1663,7 @@
           data-health-fix-trigger
           aria-haspopup="true"
           aria-expanded={fixMenuOpen}
-          aria-controls="health-fix-popover"
+          aria-controls={fixMenuOpen && $repoStore.currentPath ? "health-fix-popover" : undefined}
           disabled={!$repoStore.currentPath}
           onclick={() => (fixMenuOpen = !fixMenuOpen)}
           title="Generate a Manvi remediation plan or send a health task to a coding agent"

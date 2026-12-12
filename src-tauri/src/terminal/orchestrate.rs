@@ -7336,6 +7336,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// Waits until the hosted shell has printed its prompt and gone quiet.
+    ///
+    /// A deferred screen is first built from the host's transcript while the
+    /// feed is already delivering. Output that lands in that window is counted
+    /// by the feed before the transcript is applied, and the transcript is
+    /// then taken for older than the screen and dropped: a first read made
+    /// while the prompt is still arriving shows the prompt and none of the
+    /// history. That window is a product gap these tests do not cover; they
+    /// read a shell that has finished starting.
+    #[cfg(unix)]
+    fn wait_for_quiet_shell(state: &TerminalSessions, session_id: &str) {
+        let recorded = || {
+            state
+                .test_engine
+                .sessions
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .map_or(0, |entry| entry.ring.lock().unwrap().snapshot_bytes().len())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = recorded();
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            let now = recorded();
+            if now != last {
+                last = now;
+                quiet_since = Instant::now();
+            } else if now > 0 && quiet_since.elapsed() >= Duration::from_millis(250) {
+                return;
+            }
+        }
+    }
+
     fn init_trusted_repo() -> (TrustedTestRepo, String) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_string_lossy().into_owned();
@@ -9819,6 +9854,7 @@ pub(crate) mod tests {
         }
         // Push output through the session's ring (which taps into waylode-ptyd's
         // transcript) so lazy hydration on Read recovers it without losing lines.
+        wait_for_quiet_shell(&state, &user_shell.id);
         {
             let sessions = state.test_engine.sessions.lock().unwrap();
             sessions
@@ -11297,6 +11333,7 @@ pub(crate) mod tests {
         assert!(state.orchestration.feed.lag(restored_id).is_some());
 
         // 4. Calling Read on the un-adopted plain shell lazily hydrates from waylode-ptyd's transcript.
+        wait_for_quiet_shell(&state, &shell.id);
         {
             let sessions = state.test_engine.sessions.lock().unwrap();
             sessions

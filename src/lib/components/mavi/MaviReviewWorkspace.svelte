@@ -23,7 +23,6 @@
     Trash,
     TriangleAlert,
   } from "@lucide/svelte";
-  import { invoke } from "../../ipc/invoke";
   import {
     changedTurns,
     collectChanges,
@@ -57,7 +56,9 @@
   import ReviewCommentComposer from "../diff/ReviewCommentComposer.svelte";
   import ReviewCommentsDrawer from "../ReviewCommentsDrawer.svelte";
   import { askConfirm, isPromptOpen } from "../../stores/modalStore";
+  import { repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
+  import { failureLine } from "../../ui/copy/describeFailure";
   import { LAYERS } from "../../ui/layers";
 
   let {
@@ -392,7 +393,11 @@
     if (!confirmed) return;
     busyFile = change.path;
     try {
-      await invoke("cmd_discard_changes", { repoPath: root, filePath: change.path });
+      const outcome = await repoStore.discardChangesAt(root, change.path);
+      if (!outcome.ok) {
+        toastStore.error(failureLine("Couldn't revert file", outcome.error));
+        return;
+      }
       const nextReverted = new Map(revertedFileVersions);
       nextReverted.set(change.path, changeFingerprint(change));
       revertedFileVersions = nextReverted;

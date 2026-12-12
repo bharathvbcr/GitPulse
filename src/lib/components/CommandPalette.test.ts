@@ -126,9 +126,19 @@ describe("CommandPalette", () => {
       source.indexOf("function handleKeyDown("),
       source.indexOf("if (!isOpen) return;"),
     );
-    expect(handler).toContain('key === "p"');
+    // The chords are resolved through the unified keymap, so a rebinding
+    // moves them; the handler only answers the resolved action.
+    const keymap = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../stores/keymapStore.ts"),
+      "utf8",
+    );
+    expect(keymap).toContain('"CmdOrCtrl+P": "palette.quick_open"');
+    expect(keymap).toContain('"CmdOrCtrl+Shift+S": "palette.symbols"');
+    // ⌘⇧O stays the native File menu's Clone Repository.
+    expect(keymap).toContain('"CmdOrCtrl+Shift+O": "repo.clone"');
+    expect(handler).toContain('paletteAction === "palette.quick_open"');
     expect(handler).toContain('requestOpen("/")');
-    expect(handler).toContain('key === "s"');
+    expect(handler).toContain('paletteAction === "palette.symbols"');
     expect(handler).not.toContain('key === "o"');
     expect(handler).toContain('requestOpen(":")');
     expect(handler).toContain("if (shellOwnsKey(event)) return;");

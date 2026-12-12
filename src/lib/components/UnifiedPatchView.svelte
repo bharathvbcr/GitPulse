@@ -726,7 +726,7 @@
             updated = true;
           }
         }
-        if (updated) backendTokenRev += 1;
+        if (updated) untrack(() => (backendTokenRev += 1));
       });
     }
   });

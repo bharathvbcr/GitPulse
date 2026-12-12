@@ -3,12 +3,10 @@
    * Compact inline reasoning-effort pill and anchored popover for the active
    * Mavi composer toolbar. Mirrors `MaviModePicker.svelte` primitives.
    */
+  import { untrack } from "svelte";
+  import MaviPopoverDialog from "./MaviPopoverDialog.svelte";
   import { Check, ChevronDown, Gauge, LoaderCircle } from "@lucide/svelte";
   import { EFFORT_LEVELS, type EffortLevel } from "../../terminal/agentDefaults";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
 
   const EFFORT_META: Record<EffortLevel, { label: string; hint: string }> = {
     low: { label: "Low", hint: "Fastest responses with minimal reasoning." },
@@ -45,23 +43,10 @@
   let isBusy = $derived(busy || submitting);
   let activeLabel = $derived(effort ? EFFORT_META[effort].label : "Effort");
 
-  let popoverOptions: PopoverOptions = $derived({
-    anchor: { kind: "element", element: triggerEl, gap: 6, place, align: "start" },
-    inset: 8,
-    dismiss: {
-      inside: `[data-mavi-effort-pop="${uid}"]`,
-      escape: "capture",
-      resize: true,
-    },
-    onDismiss: (reason) => {
-      if (isBusy) return;
-      open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
-    },
-  });
-
   $effect(() => {
-    if (disabled && open) open = false;
+    // Becoming disabled closes the popover; `toggle` already refuses to open
+    // it while disabled, so `open` itself need not re-run this.
+    if (disabled && untrack(() => open)) open = false;
   });
 
   function toggle() {
@@ -73,11 +58,9 @@
     if (disabled || isBusy) return;
     if (next === effort) {
       open = false;
-      restoreFocusTo(triggerEl);
       return;
     }
     open = false;
-    restoreFocusTo(triggerEl);
     submitting = true;
     try {
       await onSelect(next);
@@ -112,18 +95,18 @@
     <ChevronDown size={11} class="text-textMuted shrink-0" aria-hidden="true" />
   </button>
 
-  {#if open}
-    <div
-      use:portal={"body"}
-      use:popover={popoverOptions}
-      in:popupEnter
-      out:popoverExit
-      data-mavi-effort-pop={uid}
-      class="fixed gp-menu w-64"
-      style:z-index={LAYERS.MENU}
-      role="dialog"
-      aria-label="Reasoning effort"
-    >
+  <!-- The shared shell owns the portal, placement, focus trap, exit motion
+       and the return of focus to the trigger on Escape or a pick. -->
+  <MaviPopoverDialog
+    bind:open
+    anchor={triggerEl}
+    {place}
+    align="start"
+    inside={`[data-mavi-effort-pop="${uid}"]`}
+    dismissable={!isBusy}
+    label="Reasoning effort"
+    widthClass="w-64"
+  >
       <div class="p-1.5 flex flex-col gap-0.5">
         <div class="px-2 py-1">
           <span class="gp-label">Reasoning effort</span>
@@ -147,6 +130,5 @@
           </button>
         {/each}
       </div>
-    </div>
-  {/if}
+  </MaviPopoverDialog>
 </div>

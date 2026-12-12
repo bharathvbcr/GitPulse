@@ -275,6 +275,22 @@ export function platformChord(macChord: string, otherChord: string, os: HostOS):
   return os === "macos" ? macChord : otherChord;
 }
 
+/**
+ * Where Remote Control keeps its pinned identity and host keys
+ * (`PlatformTrustAnchor` in src-tauri/src/remote/commands.rs): the Data
+ * Protection Keychain on macOS, the Secret Service on Linux.
+ */
+export function trustAnchorStoreName(os: HostOS): string {
+  switch (os) {
+    case "macos":
+      return "the macOS Data Protection Keychain";
+    case "linux":
+      return "the Linux Secret Service";
+    default:
+      return "the operating system's credential store";
+  }
+}
+
 export function shortcutKeyLabels(keys: readonly string[], os: HostOS): string[] {
   return keys.map((key) => shortcutKeyLabel(key, os));
 }

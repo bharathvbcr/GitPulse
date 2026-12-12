@@ -61,7 +61,7 @@
           created_at: new Date().toISOString(), updated_at: new Date().toISOString(), review_decision: "", first_review_at: "" });
         const fixtures = {
           cmd_resolve_repo: a => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: isBareScenario }),
-          cmd_list_branches: () => branches,
+          cmd_active_policy_bundle: () => ({ active: false }), cmd_wayloded_status: () => ({ mode: "stopped", running: false, managed: false, pid: null, version: null, app_version: "0.0.0", mismatch: false, repos: [], last_cycle: 0, last_recorded: 0, error: null }), cmd_count_branches: () => null, cmd_list_branches: () => branches,
           cmd_get_status: () => statuses,
           cmd_get_file_diff: () => ({ text: "diff --git a/src/change-0.ts b/src/change-0.ts\n", truncated: false, truncation_reason: null }),
           cmd_list_tags: () => ({ tags: [], truncated: false }),

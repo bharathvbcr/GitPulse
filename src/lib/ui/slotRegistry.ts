@@ -7,7 +7,9 @@ export type UIExtensionSlotId =
   | "titlebar:right"
   | "sidebar:footer";
 
-export type SlotTone = "neutral" | "accent" | "ok" | "warn" | "danger";
+/** Mirrors `ModSlotTone` in src-tauri/src/mods/schema.rs. */
+export type ModSlotTone = "neutral" | "accent" | "ok" | "warn" | "danger";
+export type SlotTone = ModSlotTone;
 
 export type SlotContributionNode =
   | { readonly kind: "text"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }

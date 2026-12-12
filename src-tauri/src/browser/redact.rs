@@ -92,6 +92,16 @@ fn sensitive_query_re() -> &'static Regex {
     })
 }
 
+/// The ledger redactor, run after this module's own passes.
+///
+/// It reads the `[redacted` those passes leave after `token=` as a credential
+/// value and rewrites it, which leaves `<redacted>]`. Fold that back to the
+/// one marker this module emits. The order stays as it is because the ledger
+/// pass run first also swallows a URL fragment after the value.
+fn ledger_pass(text: &str) -> String {
+    crate::ledger::redact::text(text).replace("<redacted>]", "[redacted]")
+}
+
 fn sensitive_input_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)password|secret|token|cc-").expect("valid regex"))
@@ -129,7 +139,7 @@ pub fn sanitize_url(raw: &str) -> String {
     }
     let redacted_query = sensitive_query_re().replace_all(&val, "${1}[redacted]");
     let redacted_jwt = inline_jwt_re().replace_all(&redacted_query, "[redacted]");
-    let redacted_ledger = crate::ledger::redact::text(&redacted_jwt);
+    let redacted_ledger = ledger_pass(&redacted_jwt);
     cap(&redacted_ledger, MAX_URL_CHARS)
 }
 
@@ -145,7 +155,7 @@ pub fn sanitize_free_text(raw: &str, max_chars: usize) -> String {
     }
     let redacted_query = sensitive_query_re().replace_all(&val, "${1}[redacted]");
     let redacted_jwt = inline_jwt_re().replace_all(&redacted_query, "[redacted]");
-    let redacted_ledger = crate::ledger::redact::text(&redacted_jwt);
+    let redacted_ledger = ledger_pass(&redacted_jwt);
     cap(&redacted_ledger, max_chars)
 }
 
@@ -243,7 +253,7 @@ pub fn sanitize_html_snippet(raw: &str, sensitive: bool) -> String {
     let redacted_data = Regex::new(r#"(?i)(?:data|blob):[^\s"'<>]+"#)
         .expect("valid regex")
         .replace_all(&redacted_jwt, "[redacted]");
-    let redacted_ledger = crate::ledger::redact::text(&redacted_data);
+    let redacted_ledger = ledger_pass(&redacted_data);
     cap(&redacted_ledger, MAX_HTML_SNIPPET_CHARS)
 }
 

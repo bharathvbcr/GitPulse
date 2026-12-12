@@ -68,7 +68,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "git-code", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
   { section: "git-code", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
   { section: "git-code", label: "Code display", settings: ["tab-width", "preferred-editor"] },
-  { section: "git-code", label: "Analysis", settings: ["auto-github-alerts", "auto-coverage"] },
+  { section: "git-code", label: "Analysis", settings: ["auto-github-alerts", "auto-coverage", "coverage-thresholds"] },
   { section: "git-code", label: "Hygiene", settings: ["default-clone-dir", "hygiene-defaults", "global-cleaner"] },
 
   // Terminal
@@ -99,7 +99,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "keybindings-sync", label: "Config export & import", settings: ["config-portability"] },
   { section: "keybindings-sync", label: "Workspace presets", settings: ["profiles-presets"] },
   { section: "keybindings-sync", label: "Profile export & import", settings: ["profiles-portable"] },
-  { section: "keybindings-sync", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  {
+    section: "keybindings-sync",
+    label: "Releases & Network",
+    settings: ["offline-mode", "update-check", "update-betas", "update-now"],
+  },
 
   // System & Privacy (merged permissions + import/support)
   { section: "system-privacy", label: "Install & signing", settings: ["permissions-environment"] },

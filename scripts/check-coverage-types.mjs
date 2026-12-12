@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 185 contracts over
- * 491 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 218 contracts over
+ * 584 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -457,6 +457,38 @@ export const CONTRACTS = Object.freeze([
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary", "SessionSpendRow", "RunSpendSummary"] },
   { label: "offline-mode", rustPath: rust("offline.rs"), tsPath: ts("net", "offlineMode.ts"), structs: ["OfflineModeStatus"] },
   { label: "remote-image", rustPath: rust("remote_image.rs"), tsPath: ts("net", "remoteImage.ts"), structs: ["RemoteImagePayload"] },
+  // Payloads that arrived with a command and a TypeScript twin but no entry
+  // here, so nothing compared the two until the IPC coverage contract counted
+  // them. Each is read by a panel that would show `undefined` on a rename.
+  { label: "policy-bundle-inspector", rustPath: rust("commands", "policy.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["ActivePolicyBundleInspector"] },
+  { label: "batch-resolve", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["BatchResolveEntry"] },
+  { label: "bisect", rustPath: rust("engine", "bisect.rs"), tsPath: ts("bisect", "bisectStore.ts"), structs: ["BisectCommandOutcome", "BisectRunOutcome"] },
+  { label: "runner-types", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["BootstrapOutcome", "DiscoveredHosts", "IncrementalSyncResult", "RunnerAliasPreflight"] },
+  { label: "runner-machine-status", rustPath: rust("runner", "transport", "supervisor.rs"), tsPath: ts("runners", "client.ts"), structs: ["MachineStatusSnapshot"] },
+  { label: "runner-snapshot-page", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotFilePage"] },
+  { label: "branch-page", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["BranchCounts", "BranchPage"] },
+  { label: "browser-edits", rustPath: rust("browser", "edits.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["BrowserEditBatchResult"] },
+  { label: "worktree-hooks-import", rustPath: rust("engine", "worktree_hooks_import.rs"), tsPath: ts("branches", "types.ts"), structs: ["CompetitorHooksCandidate"] },
+  { label: "worktree-include", rustPath: rust("engine", "cow_clone", "worktree_include.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeIncludeFile"] },
+  { label: "worktree-run-launched", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeRunLaunched"] },
+  { label: "content-replace", rustPath: rust("engine", "content_search.rs"), tsPath: ts("search", "types.ts"), structs: ["ContentReplaceReport"] },
+  { label: "document-buffer", rustPath: rust("engine", "document_buffer.rs"), tsPath: ts("files", "documentBufferClient.ts"), structs: ["DocumentLinesResponse", "DocumentSearchResponse", "OpenDocumentResponse"] },
+  { label: "investigation", rustPath: rust("engine", "investigation.rs"), tsPath: ts("investigation", "types.ts"), structs: ["FileHistoryReport", "LineHistoryReport", "PickaxeReport"] },
+  { label: "imported-mcp-server", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["ImportedMcpServer"] },
+  { label: "markdown-media", rustPath: rust("markdown", "mod.rs"), tsPath: ts("files", "markdevRender.ts"), structs: ["MarkdownMedia"] },
+  { label: "mavi-backend", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviBackendCapabilities", "MaviHistory"] },
+  { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorStats"] },
+  { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsSearchResponse"] },
+  { label: "remote-pairing", rustPath: rust("remote", "commands.rs"), tsPath: ts("remote", "types.ts"), structs: ["PairMobileDeviceResult", "PairingQrResult", "RemoteControlStatusSnapshot"] },
+  { label: "pty-input-consent", rustPath: rust("remote", "pty_gate.rs"), tsPath: ts("remote", "types.ts"), structs: ["PtyInputConsentToken"] },
+  { label: "patch-session", rustPath: rust("engine", "patch_session.rs"), tsPath: ts("patches", "types.ts"), structs: ["PatchApplyResult", "PatchExportPreview", "PatchFolderExportResult", "PatchSessionSnapshot"] },
+  { label: "terminal-snapshot", rustPath: rust("terminal", "snapshots.rs"), tsPath: ts("terminal", "scrollbackSnapshot.ts"), structs: ["PersistedTerminalSnapshot"] },
+  { label: "pre-review", rustPath: rust("ai", "mod.rs"), tsPath: ts("diff", "preReview.ts"), structs: ["PreReviewResult"] },
+  { label: "rebase-plan-range", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebasePlanRange"] },
+  { label: "scheduled-resume", rustPath: rust("workbench", "resume_scheduler.rs"), tsPath: ts("terminal", "rateLimitResume.svelte.ts"), structs: ["ScheduledResume"] },
+  { label: "workspace-tree", rustPath: rust("engine", "workspace_tree.rs"), tsPath: ts("files", "workspaceTreeClient.ts"), structs: ["TreeWindowResponse", "WorkspaceFileQueryResult"] },
+  { label: "turn-checkpoint-restore", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointFilesRestore", "TurnCheckpointRestorePreview"] },
+  { label: "turn-checkpoint-policy", rustPath: rust("tool_config.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointPolicyView"] },
 ]);
 
 /**

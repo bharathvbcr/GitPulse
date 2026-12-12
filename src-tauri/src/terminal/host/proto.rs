@@ -674,7 +674,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 9);
+        assert_eq!(PROTOCOL, 10);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -957,7 +957,7 @@ mod tests {
 
     #[test]
     fn protocol_eight_attach_since_offset_and_output_written_round_trip() {
-        assert_eq!(PROTOCOL, 9);
+        assert_eq!(PROTOCOL, 10);
 
         // Request::Attach omits since_offset when None and carries it when Some.
         let attach_none = Envelope {

@@ -112,12 +112,14 @@ describe("ErrorNotice and formatError wiring across Mavi, Settings, and Worktree
     // The hooks consent moved into the create-worktree modal with the form.
     const modal = read("CreateWorktreeModal.svelte");
     expect(modal).toContain('testId="worktrees-hooks-error"');
-    expect(modal).toContain("onRetry={() => void readHooksPreview()}");
+    // Retry repeats what failed: the save while editing, the read otherwise.
+    expect(modal).toContain("onRetry={() => void (hooksEditing ? saveEditedHooks() : readHooksPreview())}");
     expect(modal).toContain("onDismiss={() => (hooksError = null)}");
     const src = read("WorktreesPanel.svelte");
     expect(src).toContain('testId="worktrees-panel-error"');
     expect(src).toContain("onRetry={() => void load()}");
-    expect(src).toContain("onDismiss={() => (error = null)}");
+    // Dismissing also withdraws the force-remove offer that hangs off the error.
+    expect(src).toMatch(/onDismiss=\{\(\) => \{\s*error = null;\s*forceRemoveFallback = null;\s*\}\}/);
   });
 
   it("catches modStore.uninstall and renders settings errors via ErrorNotice with role=alert", () => {

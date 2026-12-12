@@ -3,7 +3,7 @@
   import { saveExport } from "../../desktop/saveFile";
   import {
     generateAuditExport,
-    type AuditExportFormat,
+    type AuditExportFileFormat,
     type AuditExportReport,
   } from "../../ledger/auditExport";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -12,7 +12,7 @@
   let { repoPath = undefined }: { repoPath?: string | null } = $props();
 
   let activeTab = $state<"local" | "siem">("local");
-  let format = $state<AuditExportFormat>("json");
+  let format = $state<AuditExportFileFormat>("json");
   let startDate = $state("");
   let limit = $state(1000);
   let busy = $state(false);

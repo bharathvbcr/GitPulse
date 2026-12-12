@@ -6709,10 +6709,12 @@ fn with_legacy_codeintel_args<'a>(
     requested: &str,
     arguments: &'a Value,
 ) -> std::borrow::Cow<'a, Value> {
-    if matches!(
-        requested,
-        "waylode_codeintel_dependencies" | "gitpulse_codeintel_dependencies"
-    ) {
+    // Either prefix names the retired tool; the alias prefix is spelled once,
+    // in `TOOL_ALIAS_PREFIX`.
+    let retired = requested
+        .strip_prefix(TOOL_PREFIX)
+        .or_else(|| requested.strip_prefix(TOOL_ALIAS_PREFIX));
+    if retired == Some("codeintel_dependencies") {
         if let Some(obj) = arguments.as_object() {
             if obj.contains_key("file_path") && !obj.contains_key("target") {
                 let mut mapped = obj.clone();
@@ -9832,6 +9834,19 @@ fn is_env_proposal_path(path: &str) -> bool {
     basename.starts_with(".env")
 }
 
+/// A proposal summary as it leaves the process. `resolver` and `requested_by`
+/// are free text the proposing caller supplied, so they are scrubbed the same
+/// way a blob preview is.
+fn land_proposal_summary_json(summary: &crate::engine::land_proposals::ProposalSummary) -> Value {
+    let mut value = json!(summary);
+    for key in ["resolver", "requested_by"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            value[key] = json!(crate::ledger::redact::scrub_text(text));
+        }
+    }
+    value
+}
+
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     use crate::engine::land_proposals as lp;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
@@ -9847,7 +9862,11 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 "ok": true,
                 "action": "list",
                 "repo_path": a.repo_path,
-                "proposals": report.proposals,
+                "proposals": report
+                    .proposals
+                    .iter()
+                    .map(land_proposal_summary_json)
+                    .collect::<Vec<_>>(),
                 "total": report.proposals.len(),
                 "malformed_refs": report.skipped,
             }))
@@ -9896,7 +9915,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     })
                     .collect();
                 json!({
-                    "summary": p.summary,
+                    "summary": land_proposal_summary_json(&p.summary),
                     "files": files,
                 })
             });
@@ -17449,7 +17468,7 @@ mod tests {
         for (what, body) in [
             (
                 "handle_tool_call",
-                between(mod_rs, "fn handle_tool_call(", "\nfn meta_object("),
+                between(mod_rs, "fn handle_tool_call(", "\nfn invalid_params("),
             ),
             (
                 "devmap_parity::handle",
@@ -21522,7 +21541,7 @@ done
         let discover = discover_result(true);
         let instructions = discover["instructions"].as_str().unwrap();
         assert!(
-            instructions.contains("92 canonical tools by default: 80 waylode_* + 12 devmap_*"),
+            instructions.contains("97 canonical tools by default: 82 waylode_* + 15 devmap_*"),
             "{instructions}"
         );
         assert!(instructions.contains("waylode_list_refs"), "{instructions}");
@@ -22178,6 +22197,10 @@ done
     #[test]
     fn land_proposals_read_with_include_blobs_omits_env_and_redacts_secrets() {
         let dir = crate::test_support::git_repo();
+        // The fixture is an empty repository; a proposal needs a tip to sit on.
+        std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "README.md"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "initial"]);
         let repo_path = dir.path().to_string_lossy().into_owned();
 
         let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
@@ -22509,7 +22532,8 @@ done
             "expected traversal error: {traversal:?}"
         );
 
-        // 6. Resource facet `waylode://coverage{+repo_path}` returns bounded summary without per-file arrays.
+        // 6. Resource facet `waylode://coverage{+repo_path}` returns a bounded summary: the
+        // total, and at most the facet's cap of per-file rows.
         let uri = uri::repo_uri("coverage", repo_path);
         let res = modern_call("resources/read", json!({ "uri": uri }));
         let res_doc: Value =
@@ -22517,8 +22541,8 @@ done
         assert_eq!(res_doc["overall"]["lines_found"], 7, "{res_doc}");
         assert_eq!(res_doc["files_total"], 2, "{res_doc}");
         assert!(
-            res_doc.get("files").is_none(),
-            "resource must omit files array: {res_doc}"
+            res_doc["files"].as_array().map_or(0, Vec::len) <= crate::insights::COVERAGE_FILES_CAP,
+            "resource must cap its files array: {res_doc}"
         );
 
         // 7. Prompt `waylode_coverage_brief` embeds the coverage resource facet.

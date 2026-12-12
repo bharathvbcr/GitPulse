@@ -7,6 +7,8 @@
  * ended-buffer release or split rehydration) without unbounded memory growth.
  */
 
+import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../runtime/adaptiveTimer";
+
 export const MAX_SCROLLBACK_SNAPSHOT_BYTES = 256 * 1024;
 export const MAX_SCROLLBACK_SNAPSHOT_ENTRIES = 32;
 /** Default periodic snapshot cadence for dirty live tabs (30 seconds). */
@@ -95,6 +97,12 @@ export interface SnapshotPersisterOptions {
   }) => Promise<void> | void;
   /** Periodic interval in ms (defaults to `PERIODIC_SNAPSHOT_INTERVAL_MS`). */
   intervalMs?: number;
+  /**
+   * Where the periodic timer runs. Defaults to the browser host, which stops
+   * it while the window is in the background; the page-hide flush has saved
+   * the buffer by then, and the host ring replays what arrives after it.
+   */
+  host?: AdaptiveHost | null;
   /** Quiet window in ms before periodic serialization runs (defaults to `SNAPSHOT_QUIET_MS`). */
   quietMs?: number;
   /** Max UTF-8 bytes per serialized snapshot (defaults to `MAX_SCROLLBACK_SNAPSHOT_BYTES`). */
@@ -135,7 +143,7 @@ export function createSnapshotPersister(
   let dirty = false;
   let lastOutputAt = -Infinity;
   let lastSavedKey: string | null = null;
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let stopTimer: (() => void) | null = null;
   let disposed = false;
 
   function persist(force: boolean): boolean {
@@ -204,14 +212,15 @@ export function createSnapshotPersister(
       return persist(false);
     },
     start() {
-      if (disposed || timer !== null) return;
-      timer = setInterval(tick, intervalMs);
+      if (disposed || stopTimer !== null) return;
+      const host = options.host === undefined ? browserAdaptiveHost() : options.host;
+      stopTimer = createAdaptiveTimer(tick, intervalMs, host);
     },
     dispose() {
       disposed = true;
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
+      if (stopTimer !== null) {
+        stopTimer();
+        stopTimer = null;
       }
     },
   };

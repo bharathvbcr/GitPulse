@@ -1955,7 +1955,8 @@ mod tests {
             let stored_body: String = store
                 .conn
                 .query_row(
-                    "SELECT body FROM fts_docs WHERE doc_id = ?1",
+                    // The body is stored once, in the FTS table itself.
+                    "SELECT body FROM provenance_fts WHERE doc_id = ?1",
                     params![format!("tx-pem-{idx}")],
                     |row| row.get(0),
                 )

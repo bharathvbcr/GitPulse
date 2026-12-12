@@ -230,7 +230,10 @@ describe("CodeStackViewer cascade contracts", () => {
     );
     const captureIdx = submitFn.indexOf("repoStore.captureTarget()");
     const confirmIdx = submitFn.indexOf("askConfirm(");
-    const pushIdx = submitFn.indexOf("repoStore.push(undefined, item.branch, forcePushWithLease, target)");
+    // A diverged branch always pushes with lease; the checkbox extends that
+    // to every rewritten branch, so the flag passed is the union of the two.
+    expect(submitFn).toContain('const force = forcePushWithLease || item.pushMode === "force_with_lease";');
+    const pushIdx = submitFn.indexOf("repoStore.push(undefined, item.branch, force, target)");
     expect(captureIdx).toBeGreaterThan(-1);
     expect(confirmIdx).toBeGreaterThan(captureIdx);
     expect(pushIdx).toBeGreaterThan(confirmIdx);

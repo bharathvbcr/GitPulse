@@ -3,6 +3,8 @@
  * and `src-tauri/src/remote/config.rs` field-for-field.
  */
 
+import type { DeviceCertificate } from "@waylode/core/protocol";
+
 export type RemoteTier = "free" | "pro" | "team" | "enterprise";
 
 export type KeychainStatus =
@@ -91,7 +93,7 @@ export interface PairMobileDeviceRequest {
 }
 
 export interface PairMobileDeviceResult {
-  certificate: unknown;
+  certificate: DeviceCertificate;
   status: RemoteControlStatusSnapshot;
 }
 

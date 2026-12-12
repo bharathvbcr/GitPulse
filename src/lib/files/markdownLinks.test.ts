@@ -474,6 +474,8 @@ describe("prepareRenderedMarkdown code frames", () => {
         insertBefore: vi.fn(),
       },
       querySelector: (selector: string) => (selector === "code" ? codeEl : null),
+      // Not inside a Mermaid figure, which is the one frame the pass skips.
+      closest: () => null,
     };
     const fakeDoc = {
       createElement: (tag: string) => {
@@ -491,6 +493,9 @@ describe("prepareRenderedMarkdown code frames", () => {
             content: {
               ownerDocument: null as unknown,
               querySelectorAll: (selector: string) => (selector === "pre" ? [preEl] : []),
+              // The string form serialises the prepared fragment through a
+              // second template; this fake reads the result from `created`.
+              append: () => {},
             },
           };
         }
@@ -918,11 +923,22 @@ function createMockDocument(): MockDocument {
         const root = doc.createElement("div");
         const content = {
           ownerDocument: doc,
+          root,
           querySelectorAll(selector: string) {
             if (selector === "audio, video") {
               return root.children.filter((c) => c.tagName === "AUDIO" || c.tagName === "VIDEO");
             }
             return [];
+          },
+          // Appending a fragment moves its children, as the DOM does: the
+          // string form serialises a prepared fragment through a second
+          // template.
+          append(...fragments: { root: MockDomElement }[]) {
+            for (const fragment of fragments) {
+              const moved = [...fragment.root.children];
+              fragment.root.children = [];
+              root.append(...moved);
+            }
           },
         };
         Object.defineProperty(el, "content", { value: content });

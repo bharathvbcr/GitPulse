@@ -119,6 +119,14 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["WorkspaceSearchResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSnapshot", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorktreeRouteInfo", { reason: "worktree route scanner result; mirrored in src/lib/branches/types.ts" }],
+  [
+    "RebaseOutcome",
+    { reason: "internally tagged enum, not a struct, so the field checker has nothing to compare; its `status` tags are held against the `RebaseOutcome` union in src/lib/rebase/planner.ts by enum-variant-contract.test.ts" },
+  ],
+  [
+    "SupervisionEvent",
+    { reason: "the frontend never types the raw payload: validSupervisionEvent in src/lib/terminal/agentEvents.ts reads each field off an unknown value and builds its own normalised TerminalSupervisionEventPayload (null where the wire omits a field), pinned by agentEvents.test.ts" },
+  ],
 ]);
 
 /**

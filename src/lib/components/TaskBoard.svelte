@@ -1355,7 +1355,8 @@
     const propPath = repositoryPath;
     untrack(() => {
       userChoseScope = false;
-      void initialize(propPath ?? $repoStore.currentPath ?? null);
+      // `currentRepoPath` is the same `repositoryPath ?? store path ?? null`.
+      void initialize(propPath ?? currentRepoPath);
     });
   });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the

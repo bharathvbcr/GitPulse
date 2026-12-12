@@ -59,7 +59,7 @@ describe("pollHostLoad", () => {
     stop();
   });
 
-  it("stops reading while the window is hidden and resumes with one immediate read", () => {
+  it("stops reading while the window is hidden and resumes with one scheduled read", () => {
     const clock = fakeHost();
     let reads = 0;
     const stop = pollHostLoad(async () => void reads++, clock.host);
@@ -68,6 +68,12 @@ describe("pollHostLoad", () => {
     clock.advance(HOST_LOAD_POLL_MS * 10);
     expect(reads).toBe(1);
     clock.setHidden(false);
+    // The rejoin read is scheduled, never run inside the visibility event:
+    // the shared timer staggers catch-up so a window of rows does not all
+    // read in the same task. Exactly one timer is armed for it.
+    expect(reads).toBe(1);
+    expect(clock.armed()).toBe(1);
+    clock.advance(HOST_LOAD_POLL_MS);
     expect(reads).toBe(2);
     clock.advance(HOST_LOAD_POLL_MS);
     expect(reads).toBe(3);

@@ -84,13 +84,14 @@ describe("dispatchNativeMenu", () => {
       }
     }
     // Written out so a registry that collapsed to nothing could not make the
-    // comparison below pass against an equally empty call list. 12 since
-    // Insights -> Host split out of Health (previously 11 after Secrets folded
+    // comparison below pass against an equally empty call list. 13 since
+    // History gained Investigate (12 after Insights -> Host split out of
+    // Health; previously 11 after Secrets folded
     // into Insights → Health, Code's Search and Blame became toggles inside
     // Explorer, Reflog and Suspects folded into History › Graph, Work's Resolve
     // folded into Policy, and Policy's cards moved to Overview, Remote and
     // Settings).
-    expect(expected).toHaveLength(12);
+    expect(expected).toHaveLength(13);
     expect(h.calls).toEqual(expected);
   });
 

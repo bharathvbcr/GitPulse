@@ -764,6 +764,7 @@ impl Default for QuorumVerificationPolicy {
 /// Verifies a consolidated [`SignedQuorumVerdict`] JWS against cached `jwks`,
 /// enforcing ticket bindings, expiry, distinct OIDC approver roles, unexpired
 /// reviewer OIDC claims, WebAuthn step-up, and no self-approvals.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_quorum_verdict(
     token: &str,
     jwks: &JwkSet,

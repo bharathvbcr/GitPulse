@@ -131,7 +131,8 @@ describe("AccessibleTree", () => {
   });
 
   it("keeps ScrollCue as a sibling outside VirtualList's scroller role=tree", () => {
-    const scrollerRoleIdx = virtualListSource.indexOf("role={scrollerRole}");
+    // The scroller takes the caller's role, or `region` when it is only focusable.
+    const scrollerRoleIdx = virtualListSource.indexOf("role={scrollerRole ?? ");
     const scrollerCloseIdx = virtualListSource.indexOf("</div>", scrollerRoleIdx);
     const scrollCueIdx = virtualListSource.indexOf("<ScrollCue target={scrollerEl}");
     expect(scrollerRoleIdx).toBeGreaterThan(-1);

@@ -246,11 +246,16 @@
   $effect(() => {
     if (!isOpen) return;
     const repo = $currentRepoPath;
-    if (!parentDir && repo) {
+    // Seed the parent folder once per open; the person's later edits win.
+    if (repo && !untrack(() => parentDir)) {
       parentDir = defaultWorktreeParentDir(repo);
     }
+  });
+
+  $effect(() => {
+    if (!isOpen) return;
     if (!pathManuallyEdited) {
-      newPath = suggestWorktreePath(repo, newBranch, parentDir);
+      newPath = suggestWorktreePath($currentRepoPath, newBranch, parentDir);
     }
   });
 

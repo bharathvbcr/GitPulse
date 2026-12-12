@@ -685,6 +685,10 @@ describe("staged live-preview edit helpers", () => {
     expect(isSafeEditAttributeValue("javascript:alert(1)")).toBe(false);
     expect(isSafeEditAttributeValue("vbscript:msgbox(1)")).toBe(false);
     expect(isSafeEditAttributeValue("data:text/html,<script>alert(1)</script>")).toBe(false);
+    expect(isSafeEditAttributeValue("data:image/svg+xml,<svg onload=alert(1)>")).toBe(false);
+    expect(isSafeEditAttributeValue("data:application/xhtml+xml,<script>alert(1)</script>")).toBe(false);
+    expect(isSafeEditAttributeValue(" DATA:text/javascript,alert(1)")).toBe(false);
+    expect(isSafeEditAttributeValue("data:image/png;base64,iVBORw0KGgo=")).toBe(true);
 
     expect(isSafeStyleValue("16px")).toBe(true);
     expect(isSafeStyleValue("rgb(37, 99, 235)")).toBe(true);

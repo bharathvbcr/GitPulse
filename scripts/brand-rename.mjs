@@ -134,6 +134,9 @@ const MD_EXCLUDED = new Set([
 export function kindOf(path) {
   if (TEST_FILE.test(path)) return null;
   if (path === "index.html") return "html";
+  // The copy vocabulary names the legacy brand in order to ban it; renaming it
+  // there would make the lint rule ban the current name instead.
+  if (path === "src/lib/ui/copy/vocabulary.ts") return null;
   if (path.startsWith("src/")) {
     if (path.endsWith(".svelte")) return "svelte";
     if (path.endsWith(".ts")) return AGENT_FACING_TS.test(path) ? null : "ts";

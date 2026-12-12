@@ -25,6 +25,7 @@
       import { get } from "svelte/store";
       import { createChecks } from "./checks";
       import { mockIPC } from "@tauri-apps/api/mocks";
+      import { createTreeWindowFixture } from "./treeWindowFixture.ts";
 
       const params = new URLSearchParams(location.search);
       // `?shot=failure&theme=light` stops on the failed CommitDetails read, for looking at it.
@@ -69,6 +70,8 @@
         html_url: "", pull_requests: [], prs_truncated: false, issues: [], issues_truncated: false, issues_error: null,
         workflow_runs: [], runs_error: null, runs_truncated: false, releases: [], releases_truncated: false,
         releases_error: null, warnings: [], error: "" };
+      // The tree rows the host's tree service would build from the listing.
+      const treeWindow = createTreeWindowFixture(() => ["README.md", "src/a.ts"]);
       const fixtures = {
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
@@ -77,7 +80,7 @@
         cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
         cmd_tool_capability_refresh: () => null,
         cmd_external_tools_status: () => ({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
-        cmd_list_branches: () => [branch("main", "m1"), branch("feature/a", "a1")],
+        cmd_count_branches: () => null, cmd_list_branches: () => [branch("main", "m1"), branch("feature/a", "a1")],
         cmd_get_status: () => statusRows,
         cmd_commit: (a) => { commits.push({ kind: "commit", message: a.message, amend: a.amend }); return "ok"; },
         cmd_quick_commit: (a) => { commits.push({ kind: "quick", message: a.message }); return "ok"; },
@@ -86,6 +89,7 @@
         cmd_stash_list: () => ({ entries: [], truncated: false }),
         cmd_watch_repo: (a) => a.repoPath, cmd_unwatch_repo: () => null,
         cmd_list_repo_files: () => ["README.md", "src/a.ts"],
+        cmd_get_tree_window: (a) => treeWindow.window(a), cmd_toggle_tree_dir: (a) => treeWindow.toggle(a),
         cmd_get_commit_graph: () => ({ nodes: [graphNode("c".repeat(40))], edges: [], total_commits: 1, truncated: false }),
         cmd_set_recent_menu: () => null, cmd_workspace_sync: () => ({ repos: [] }),
         cmd_devcouncil_init: () => ({ repo: REPO, state_dir: `${REPO}/.devmap`, exclude: { status: "already_ignored", source: "harness" },
@@ -254,8 +258,10 @@
         // Otherwise every check below passes because nothing happened.
         check(`the probe publishes the store (${published} publishes)`, () => published >= 6);
 
-        // ---- FileTreePanel: one listing per repository, not per publish.
-        await quietUnderChurn("FileTreePanel", FileTreePanel, ["cmd_list_repo_files"]);
+        // ---- FileTreePanel: one tree window per repository, not per publish.
+        // The rows come from the host's tree service now, so that is the
+        // panel's own call; the listing behind it is the host's business.
+        await quietUnderChurn("FileTreePanel", FileTreePanel, ["cmd_get_tree_window"]);
 
         // ---- WorktreesPanel: an armed confirmation is local state.
         await show(WorktreesPanel);

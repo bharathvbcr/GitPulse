@@ -171,6 +171,10 @@ interface RowsCache {
   nth: number;
   /** Ids of every tool placed in `prefixRows`, nested descendants included. */
   prefixToolIds: Set<string>;
+  /** Ids in the prefix that a child call may attach under. */
+  prefixAttachableIds: Set<string>;
+  /** Prefix tools that name a parent, in order: indexed again once the tail's parents are known. */
+  prefixChildCandidates: ToolItem[];
 }
 
 /**
@@ -180,33 +184,6 @@ interface RowsCache {
 const rowsCache = new WeakMap<readonly TimelineItem[], RowsCache>();
 
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
-  // Identify tools that will appear in a `tools` row (directly or as a nested
-  // descendant) so child calls can be indexed by parentId, while orphaned
-  // children whose parent was truncated from history fall back to the active
-  // tool group. This pass covers the whole array: a tail group's children can
-  // sit anywhere after it.
-  const attachableIds = new Set<string>();
-  for (const item of items) {
-    if (item.kind !== "tool") continue;
-    if (item.approval?.state === "open") continue;
-    if (!item.parentId && isQuestionTool(item)) continue;
-    attachableIds.add(item.id);
-  }
-
-  const allChildrenByParent = new Map<string, ToolItem[]>();
-  for (const item of items) {
-    if (item.kind !== "tool") continue;
-    if (item.approval?.state === "open") continue;
-    if (item.parentId && attachableIds.has(item.parentId) && item.parentId !== item.id) {
-      let list = allChildrenByParent.get(item.parentId);
-      if (!list) {
-        list = [];
-        allChildrenByParent.set(item.parentId, list);
-      }
-      list.push(item);
-    }
-  }
-
   const cached = rowsCache.get(items);
   const canReuse =
     cached !== undefined &&
@@ -217,6 +194,41 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
 
   const start = canReuse ? cached.prefixEnd : 0;
   const rows: Row[] = canReuse ? cached.prefixRows.slice() : [];
+
+  // Identify tools that will appear in a `tools` row (directly or as a nested
+  // descendant) so child calls can be indexed by parentId, while orphaned
+  // children whose parent was truncated from history fall back to the active
+  // tool group. A tail group's children can sit anywhere after it, so this
+  // covers the whole array, but the settled prefix is not read again: what it
+  // contributes (which ids can take children, which tools name a parent) is
+  // kept beside its rows, and only the tail is scanned.
+  const prefixAttachableIds: Set<string> = canReuse ? cached.prefixAttachableIds : new Set();
+  const prefixChildCandidates: ToolItem[] = canReuse ? cached.prefixChildCandidates : [];
+  const tailAttachableIds = new Set<string>();
+  const tailChildCandidates: ToolItem[] = [];
+  for (let i = start; i < items.length; i++) {
+    const item = items[i]!;
+    if (item.kind !== "tool") continue;
+    if (item.approval?.state === "open") continue;
+    if (item.parentId || !isQuestionTool(item)) tailAttachableIds.add(item.id);
+    if (item.parentId && item.parentId !== item.id) tailChildCandidates.push(item);
+  }
+  const attachable = (id: string) => prefixAttachableIds.has(id) || tailAttachableIds.has(id);
+
+  const allChildrenByParent = new Map<string, ToolItem[]>();
+  const indexChild = (item: ToolItem) => {
+    const parentId = item.parentId!;
+    if (!attachable(parentId)) return;
+    let list = allChildrenByParent.get(parentId);
+    if (!list) {
+      list = [];
+      allChildrenByParent.set(parentId, list);
+    }
+    list.push(item);
+  };
+  for (const item of prefixChildCandidates) indexChild(item);
+  for (const item of tailChildCandidates) indexChild(item);
+
   // Every tool id (descendants included) placed in the reused prefix rows. A
   // tail child whose parent sits there but which is not itself placed would
   // land in a cached row's stale childrenByParent, so the cache is dropped.
@@ -321,7 +333,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       // Subagent calls whose parent is present attach under their parent's
       // Task/Agent row; orphans whose parent was truncated fall through into
       // the active group so they remain visible.
-      if (item.parentId && attachableIds.has(item.parentId) && item.parentId !== item.id) {
+      if (item.parentId && attachable(item.parentId) && item.parentId !== item.id) {
         checkpoint(i);
         continue;
       }
@@ -374,6 +386,22 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
     }
   }
 
+  // Items that joined the settled prefix in this call hand their part of the
+  // scan to the cache, under the same conditions the tail scan applied.
+  let nextPrefixAttachableIds = prefixAttachableIds;
+  let nextPrefixChildCandidates = prefixChildCandidates;
+  if (nextPrefixEnd > start) {
+    nextPrefixAttachableIds = new Set(prefixAttachableIds);
+    nextPrefixChildCandidates = prefixChildCandidates.slice();
+    for (let i = start; i < nextPrefixEnd; i++) {
+      const item = items[i]!;
+      if (item.kind !== "tool") continue;
+      if (item.approval?.state === "open") continue;
+      if (tailAttachableIds.has(item.id)) nextPrefixAttachableIds.add(item.id);
+      if (item.parentId && item.parentId !== item.id) nextPrefixChildCandidates.push(item);
+    }
+  }
+
   rowsCache.set(items, {
     root,
     firstItem: items[0],
@@ -383,6 +411,8 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
     anchor: nextAnchor,
     nth: nextNth,
     prefixToolIds: nextPrefixToolIds,
+    prefixAttachableIds: nextPrefixAttachableIds,
+    prefixChildCandidates: nextPrefixChildCandidates,
   });
 
   return rows;

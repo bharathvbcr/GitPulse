@@ -1120,7 +1120,7 @@
               type="button"
               data-testid="settings-advanced-toggle"
               aria-expanded={isAdvancedOpen}
-              aria-controls="settings-advanced-sections"
+              aria-controls={isAdvancedOpen ? "settings-advanced-sections" : undefined}
               onclick={() => (advancedManualExpanded = !isAdvancedOpen)}
               class="w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs text-textMuted hover:text-textPrimary hover:bg-surface/60 transition-colors"
             >
@@ -1142,6 +1142,7 @@
                   {@const Icon = SECTION_ICONS[entry.id]}
                   {@const active = activeSection === entry.id}
                   {@const modified = isSectionModified(entry.id, $interfaceStore)}
+                  {@const railBadge = settingsSectionBadge(entry.id, $hostPlatform)}
                   <button
                     type="button"
                     role="tab"
@@ -1158,6 +1159,11 @@
                   >
                     <Icon size={14} class="shrink-0" />
                     <span class="truncate flex-1">{entry.label}</span>
+                    {#if railBadge}
+                      <span class="text-micro font-normal tracking-tight text-textMuted shrink-0" data-testid="settings-rail-badge-{entry.id}">
+                        {railBadge}
+                      </span>
+                    {/if}
                     {#if modified}
                       <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
                     {/if}

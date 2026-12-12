@@ -329,9 +329,27 @@ describe("documentation does not cite files that will not exist", () => {
     expect("HOME=/private/tmp/gpe-perf and /tmp/".match(TMP_EVIDENCE)).toBeNull();
   });
 
+  /**
+   * Not evidence: a scratch file a workflow writes on its own runner, which
+   * the documentation of that workflow has to name as the workflow spells it
+   * (bench-gate-adversary.test.ts pins docs/PERFORMANCE.md to this one). Each
+   * entry must still appear in the workflow it is listed for.
+   */
+  const WORKFLOW_SCRATCH: ReadonlyMap<string, string> = new Map([
+    ["/tmp/prior-baseline.json", ".github/workflows/benches.yml"],
+  ]);
+
+  it("lists only scratch paths their workflow still writes", () => {
+    for (const [path, workflow] of WORKFLOW_SCRATCH) {
+      expect(read(workflow), `${workflow} no longer names ${path}`).toContain(path);
+    }
+  });
+
   it("cites no /tmp log as evidence", () => {
     const offenders = tracked.flatMap((doc) =>
-      [...read(doc).matchAll(TMP_EVIDENCE)].map((m) => `${doc}: ${m[0]}`),
+      [...read(doc).matchAll(TMP_EVIDENCE)]
+        .filter((m) => !WORKFLOW_SCRATCH.has(m[0]))
+        .map((m) => `${doc}: ${m[0]}`),
     );
     expect(
       offenders,

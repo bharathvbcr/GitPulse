@@ -370,7 +370,8 @@ describe("per-caller single-flight guards and sequence tokens", () => {
     expect(taskVerification).toContain("await refresh(taskId, true);");
 
     // AwakeSettings: refreshingStatus + loading skip + statusSeq.
-    expect(awakeSettings).toContain("if (!isMac || !isTauri() || loading || refreshingStatus) return;");
+    // The platform gate is the host capability (`keep_awake`), not an OS name.
+    expect(awakeSettings).toContain("if (!keepAwakeSupported || !isTauri() || loading || refreshingStatus) return;");
     expect(awakeSettings).toContain("const token = ++statusSeq;");
   });
 });

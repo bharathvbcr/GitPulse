@@ -5,6 +5,7 @@
    * countdown to the host-scheduled auto-resume, attempt budget, auto-resume
    * switch, and manual "Resume now" / "Cancel" controls.
    */
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { Clock, Play } from "@lucide/svelte";
   import type { MaviRateLimit } from "../../mavi/types";
   import { formatRateLimitCountdown, formatResetClock } from "../../mavi/rateLimit";
@@ -29,10 +30,9 @@
   $effect(() => {
     now = Date.now();
     if (!rateLimit.auto_resume || !rateLimit.resume_at_ms) return;
-    const id = setInterval(() => {
+    return createAdaptiveTimer(() => {
       now = Date.now();
     }, 1000);
-    return () => clearInterval(id);
   });
 
   let remainingMs = $derived(rateLimit.resume_at_ms ? Math.max(0, rateLimit.resume_at_ms - now) : 0);

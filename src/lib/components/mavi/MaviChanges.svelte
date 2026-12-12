@@ -339,12 +339,22 @@
     busyPaths = { ...busyPaths, [path]: true };
     actionError = null;
     try {
-      if (action === "stage") {
-        await invoke<Guarded<void>>("cmd_stage_file", { repoPath: root, filePath: path });
-      } else if (action === "unstage") {
-        await invoke<Guarded<void>>("cmd_unstage_file", { repoPath: root, filePath: path });
-      } else {
-        await invoke<Guarded<void>>("cmd_discard_changes", { repoPath: root, filePath: path });
+      // Through the store, by path: the thread's worktree is often not the
+      // open tab, and the store is what queues the write and files its
+      // policy verdict. It never rejects, so a failure is read off the outcome.
+      const outcome =
+        action === "stage"
+          ? await repoStore.stageFileAt(root, path)
+          : action === "unstage"
+            ? await repoStore.unstageFileAt(root, path)
+            : await repoStore.discardChangesAt(root, path);
+      if (!outcome.ok) {
+        const msg = outcome.error ?? "Another change to this checkout is still running.";
+        actionError = msg;
+        toastStore.error(msg);
+        return;
+      }
+      if (action === "discard") {
         confirmingDiscardPath = null;
         fetched = {};
       }
@@ -368,11 +378,13 @@
     committing = true;
     actionError = null;
     try {
-      await invoke<Guarded<string>>("cmd_commit", {
-        repoPath: root,
-        message,
-        amend: false,
-      });
+      const outcome = await repoStore.commitAt(root, message);
+      if (!outcome.ok) {
+        const msg = outcome.error ?? "A commit to this checkout is already running.";
+        actionError = msg;
+        toastStore.error(msg);
+        return;
+      }
       commitMessage = "";
       fetched = {};
       toastStore.success("Committed staged changes.");
@@ -848,7 +860,7 @@
       >
         <input
           type="text"
-          class="min-w-0 flex-1 rounded border border-edge bg-background px-2 py-1 text-xs text-textPrimary placeholder:text-textMuted focus:border-accent focus:outline-none"
+          class="gp-field min-w-0 flex-1"
           data-testid="mavi-commit-input"
           placeholder="Commit message…"
           aria-label="Commit message"

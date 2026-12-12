@@ -199,7 +199,7 @@
       if (count > 0) void tick().then(() => scrollToRowKey(findResult.rowKeys[0] ?? null));
     } else if (count === 0) {
       activeMatchIdx = -1;
-    } else if (activeMatchIdx >= count) {
+    } else if (untrack(() => activeMatchIdx) >= count) {
       activeMatchIdx = count - 1;
     }
   });

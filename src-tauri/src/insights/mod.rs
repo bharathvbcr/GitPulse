@@ -6176,7 +6176,7 @@ mod tests {
         let handlers = windows_handlers(binary);
         for (sub, handler) in &handlers {
             match sub.as_str() {
-                "collision-guard" | "command-gate" => {
+                "collision-guard" | "command-gate" | "spend-gate" => {
                     assert_eq!(handler["command"], binary, "{sub}");
                     assert_eq!(handler["args"], serde_json::json!([sub]), "{sub}");
                     assert_eq!(handler["onFailure"], "block", "{sub}");

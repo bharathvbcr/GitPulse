@@ -129,6 +129,8 @@ describe("every popover the action places leaves with the shared exit", () => {
     const callers = [
       { file: "MaviCustomizePopover.svelte", count: 1 },
       { file: "MaviModePicker.svelte", count: 1 },
+      { file: "MaviEffortPicker.svelte", count: 1 },
+      { file: "MaviModelPicker.svelte", count: 1 },
       { file: "MaviShareContext.svelte", count: 1 },
       { file: "MaviNewThread.svelte", count: 2 },
     ];

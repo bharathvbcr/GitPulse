@@ -9,6 +9,7 @@ import type {
 } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
 import { colors, radii, spacing } from "../theme/tokens";
+import { MONO_FONT_FAMILY } from "../ui";
 
 const RECIPES: ReadonlyArray<{
   readonly kind: WorkspaceRecipeKind;
@@ -321,7 +322,7 @@ const styles = StyleSheet.create({
     borderColor: colors.accent,
   },
   recipeLabel: { color: colors.text, fontSize: 14, fontWeight: "700" },
-  recipeSub: { color: colors.textMuted, fontSize: 11, fontFamily: "Courier", marginTop: 2 },
+  recipeSub: { color: colors.textMuted, fontSize: 11, fontFamily: MONO_FONT_FAMILY, marginTop: 2 },
   inputGroup: { gap: 4 },
   inputLabel: { color: colors.textMuted, fontSize: 11, fontWeight: "700" },
   input: {
@@ -354,8 +355,8 @@ const styles = StyleSheet.create({
   rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   planTitle: { color: colors.text, fontSize: 14, fontWeight: "800" },
   planDirty: { color: colors.warning, fontSize: 11, fontWeight: "700" },
-  planHash: { color: colors.accent, fontFamily: "Courier", fontSize: 11 },
-  planMeta: { color: colors.textDim, fontFamily: "Courier", fontSize: 11 },
+  planHash: { color: colors.accent, fontFamily: MONO_FONT_FAMILY, fontSize: 11 },
+  planMeta: { color: colors.textDim, fontFamily: MONO_FONT_FAMILY, fontSize: 11 },
   warnBox: {
     backgroundColor: colors.warningBg,
     borderWidth: 1,
@@ -372,7 +373,7 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   stepTitle: { color: colors.text, fontSize: 13, fontWeight: "700" },
-  stepCmd: { color: colors.textMuted, fontFamily: "Courier", fontSize: 11 },
+  stepCmd: { color: colors.textMuted, fontFamily: MONO_FONT_FAMILY, fontSize: 11 },
   stepRollback: { color: colors.textDim, fontSize: 11 },
   signBtn: {
     marginTop: spacing.xs,
@@ -401,7 +402,7 @@ const styles = StyleSheet.create({
     padding: spacing.md,
   },
   recoveryTitle: { color: colors.danger, fontSize: 13, fontWeight: "800" },
-  recoveryBody: { color: colors.text, fontSize: 12, fontFamily: "Courier", marginTop: 4, lineHeight: 17 },
+  recoveryBody: { color: colors.text, fontSize: 12, fontFamily: MONO_FONT_FAMILY, marginTop: 4, lineHeight: 17 },
   committedBanner: {
     backgroundColor: colors.successBg,
     borderWidth: 1,
@@ -426,5 +427,5 @@ const styles = StyleSheet.create({
   statusWarn: { color: colors.warning },
   statusErr: { color: colors.danger },
   receiptSummary: { color: colors.textMuted, fontSize: 12 },
-  receiptError: { color: colors.danger, fontFamily: "Courier", fontSize: 11 },
+  receiptError: { color: colors.danger, fontFamily: MONO_FONT_FAMILY, fontSize: 11 },
 });

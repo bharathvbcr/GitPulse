@@ -109,11 +109,15 @@ describe("egress audit contract", () => {
     expect(defaultsEnd).toBeGreaterThan(defaultsStart);
     const defaultsBlock = interfaceStore.slice(defaultsStart, defaultsEnd);
 
+    // `includeBetaUpdates` is not in this list: it sends nothing. It only
+    // chooses the channel a check compares against, and a check runs only
+    // when `checkForUpdates` (which is listed, and off) allows it or the
+    // person asks for one. A beta build defaults it to its own channel.
+    expect(defaultsBlock).toMatch(/\bincludeBetaUpdates:\s*isBetaVersion\(APP_VERSION\)/);
     for (const pref of [
       "showGithubAvatars",
       "autoScanGithubAlerts",
       "checkForUpdates",
-      "includeBetaUpdates",
       "offlineMode",
     ]) {
       expect(defaultsBlock, `${pref} must default to false`).toMatch(
@@ -132,7 +136,12 @@ describe("egress audit contract", () => {
       devCspForPort(5173),
     ]) {
       expect(csp["img-src"]).toBe("'self' data: blob:");
+      // Remote media is the one exception, and only by a click: Markdown
+      // audio and video render as click-to-load cards, so nothing is fetched
+      // until the reader asks. scripts/dev-port.test.ts pins the exact value.
+      expect(csp["media-src"]).toBe("blob: https:");
       for (const [directive, value] of Object.entries(csp)) {
+        if (directive === "media-src") continue;
         expect(value.split(/\s+/), `${directive} must not admit https:`).not.toContain("https:");
       }
     }

@@ -112,8 +112,15 @@ describe("devmap pin contract", () => {
     const vendor = JSON.parse(read("src-tauri/vendored/VENDOR.json")) as {
       crates: { name: string; origin: { repo: string; commit: string } }[];
     };
+    // `devmap-wire-budget` is left out on purpose: it entered DevCouncil after
+    // the pinned commit, so it cannot come from it. It is a JSON budgeting
+    // library with no store or extract code (its one dependency is
+    // serde_json), so nothing the pinned CLI writes passes through it.
+    const NOT_IN_THE_PINNED_CLI = new Set(["devmap-wire-budget"]);
     const devmapCommits = new Set(
-      vendor.crates.filter((c) => c.origin.repo === "devcouncil" && c.name.startsWith("devmap-")).map((c) => c.origin.commit),
+      vendor.crates
+        .filter((c) => c.origin.repo === "devcouncil" && c.name.startsWith("devmap-") && !NOT_IN_THE_PINNED_CLI.has(c.name))
+        .map((c) => c.origin.commit),
     );
     expect(devmapCommits.size, `the vendored devmap crates come from ${[...devmapCommits].join(", ")}`).toBe(1);
     const [vendored] = devmapCommits;

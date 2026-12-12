@@ -108,7 +108,8 @@ impl ForgeProvider for BitbucketProvider {
             pipelines: true,
             releases: false,
             comments: true,
-            checkout: true,
+            // Bitbucket Cloud exposes no fetchable pull request ref.
+            checkout: false,
         }
     }
 

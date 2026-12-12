@@ -14,6 +14,10 @@ fn call(host: &WorkbenchState, method: &str, body: Value) -> Result<Value, Workb
     host.with_store(|store| query(store, method, &body.to_string()))
 }
 
+/// A provider thread id in the canonical UUID shape: the peer roster keeps a
+/// `provider_session_id` only in that shape and drops any other value.
+const THREAD_SYNC_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
 fn setup_checkout(root: &Path, name: &str) -> (String, String) {
     let dir = root.join(name);
     std::fs::create_dir_all(dir.join(".git")).unwrap();
@@ -93,6 +97,23 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
     let (cwd4, git4) = setup_checkout(dir.path(), "repo4");
     let (cwd5, git5) = setup_checkout(dir.path(), "repo5");
 
+    // The peer sync writes under the repository's Git common directory and
+    // refuses a path that is not an admitted repository, so the checkout
+    // whose roster this test reads is a real, approved one.
+    {
+        use crate::procguard::LockedSpawn;
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main", &cwd1])
+            .output_locked()
+            .expect("git init");
+        assert!(
+            out.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        crate::test_support::trust_repo(Path::new(&cwd1));
+    }
+
     seed_repo_and_task(&host, "r1", "t1", &git1);
     seed_repo_and_task(&host, "r2", "t2", &git2);
     seed_repo_and_task(&host, "r3", "t3", &git3);
@@ -154,22 +175,31 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
         }),
     )
     .unwrap();
-    // Attach provider_thread_id so sync_peer_from_run_item is triggered.
+    // Attach provider_thread_id so sync_peer_from_run_item is triggered. A
+    // managed attempt reports its thread through `runs.protocol`;
+    // `runs.bind_thread` is for external terminal and Mavi attempts.
     call(
         &host,
-        "runs.bind_thread",
+        "runs.protocol",
         json!({
             "id": "run-running",
             "request_id": "bind-running",
             "expected_revision": 3,
             "owner_id": "owner-1",
             "session_id": "sess-1",
-            "provider_thread_id": "thread-sync-1",
+            "provider_state": "ready",
+            "provider_thread_id": THREAD_SYNC_ID,
+            "effective_configuration": json!({"cwd": cwd1, "sandbox": {"type": "none"}}).to_string(),
+            "output": "",
+            "output_truncated": false,
         }),
     )
     .unwrap();
 
-    // Create 2 actionable provider decisions + 2 host review decisions on run-running.
+    // Two actionable provider decisions on run-running, and two host review
+    // decisions asked for on it. A review is raised only for a run that has
+    // ended, so the store refuses those on a live run: that refusal is why a
+    // holding run never shows one as pending.
     let deadline = unix_now() + 300;
     for (idx, kind) in [
         (1, "permission"),
@@ -177,7 +207,7 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
         (3, "change_review"),
         (4, "merge_unreviewed"),
     ] {
-        call(
+        let created = call(
             &host,
             "decisions.create",
             json!({
@@ -187,7 +217,7 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
                 "run_id": "run-running",
                 "owner_id": "owner-1",
                 "session_id": "sess-1",
-                "provider_thread_id": "thread-sync-1",
+                "provider_thread_id": THREAD_SYNC_ID,
                 "provider_turn_id": "turn-1",
                 "protocol_request_id": format!("proto-{idx}"),
                 "kind": kind,
@@ -195,8 +225,12 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
                 "payload_digest": "a".repeat(64),
                 "deadline": deadline,
             }),
-        )
-        .unwrap();
+        );
+        if idx <= 2 {
+            created.unwrap();
+        } else {
+            assert_eq!(created.unwrap_err().code, "invalid_state", "{kind}");
+        }
     }
 
     // 2. Starting external_terminal run
@@ -304,7 +338,8 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
         store
             .connection()
             .execute(
-                "UPDATE task_runs SET state='unresolved', body=json_set(body,'$.state','unresolved') WHERE id='run-unresolved'",
+                // `state` is generated from the body.
+                "UPDATE work_runs SET body=json_set(body,'$.state','unresolved') WHERE id='run-unresolved'",
                 [],
             )
             .unwrap();
@@ -405,7 +440,7 @@ fn returns_exact_holding_runs_filters_host_review_decisions_and_syncs_peers() {
     );
     let peers_text = std::fs::read_to_string(&peers_path).unwrap();
     assert!(
-        peers_text.contains("thread-sync-1"),
+        peers_text.contains(THREAD_SYNC_ID),
         "peers.json should contain provider_thread_id: {peers_text}"
     );
 }
@@ -449,8 +484,9 @@ fn reports_complete_and_working_complete_accurately_on_page_overflow() {
         })
         .to_string();
         conn.execute(
-            "INSERT INTO task_runs (id, revision, updated_at, task_id, repository_id, state, created_at, expires_at, body) VALUES (?1, 1, ?2, 't1', 'r1', 'prepared', ?2, ?3, ?4)",
-            rusqlite::params![id, now, now + 600, body],
+            // Every other column is generated from the body.
+            "INSERT INTO work_runs (id, revision, body) VALUES (?1, 1, ?2)",
+            rusqlite::params![id, body],
         )
         .unwrap();
     }
@@ -496,8 +532,9 @@ fn reports_complete_and_working_complete_accurately_on_page_overflow() {
         })
         .to_string();
         conn.execute(
-            "INSERT INTO task_runs (id, revision, updated_at, task_id, repository_id, state, created_at, expires_at, body) VALUES (?1, 1, ?2, 't1', 'r1', 'running', ?2, ?3, ?4)",
-            rusqlite::params![id, now, now + 600, body],
+            // Every other column is generated from the body.
+            "INSERT INTO work_runs (id, revision, body) VALUES (?1, 1, ?2)",
+            rusqlite::params![id, body],
         )
         .unwrap();
     }

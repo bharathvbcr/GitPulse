@@ -111,6 +111,16 @@ describe("createSnapshotPersister", () => {
       intervalMs: PERIODIC_SNAPSHOT_INTERVAL_MS,
       quietMs: 1_500,
       now: () => clock,
+      // The periodic timer is the adaptive one (it stops in a background
+      // window); this test has no DOM, so it runs on a foreground host built
+      // from the fake timers.
+      host: {
+        setTimeout: (handler, ms) => setTimeout(handler, ms),
+        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        isHidden: () => false,
+      },
     });
 
     persister.start();

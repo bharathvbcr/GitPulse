@@ -13,7 +13,11 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
 const tauri = vi.fn(() => true);
-vi.mock("../platform", () => ({ isTauri: () => tauri() }));
+vi.mock("../platform", async (importOriginal) => ({
+  // Partial: platformStore reads fallbackHostPlatform at module load.
+  ...(await importOriginal<typeof import("../platform")>()),
+  isTauri: () => tauri(),
+}));
 
 const { agentDefaults, loadAgentDefaults, saveAgentDefaults, resetAgentDefaultsForTests } = await import("./agentDefaultsStore");
 const { EFFORT_LEVELS, MODEL_FIELDS_BY_LAUNCHER, PERMISSION_LAUNCHERS, PERMISSION_MODES } = await import("../terminal/agentDefaults");

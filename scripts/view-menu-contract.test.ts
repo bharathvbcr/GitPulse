@@ -47,12 +47,13 @@ describe("native section menus match the frontend registry", () => {
     );
     // Written out so the registry side cannot collapse to nothing and let the
     // comparison below pass against an equally empty Rust side. Bump it when a
-    // section is added or removed — the edit is the review. 10 = 2 Work
+    // section is added or removed — the edit is the review. 13 = 2 Work
     // (Resolve and Policy folded into Overview; Tasks consolidated into the
     // global Tasks hub, leaving Overview and Remote) + 2 Code (Search and Blame
-    // are toggles inside Explorer now) + 2 History (Reflog and Suspects folded
-    // into Graph as lists) + 4 Insights (Secrets folded into Health).
-    expect(expected).toHaveLength(10);
+    // are toggles inside Explorer now) + 3 History (Reflog and Suspects folded
+    // into Graph as lists; Investigate added) + 6 Insights (Secrets folded
+    // into Health; Host and Search added).
+    expect(expected).toHaveLength(13);
     expect(entries.sort()).toEqual(expected.sort());
     expect(menu).toContain("actions::SECTION_MENUS");
   });
@@ -439,6 +440,13 @@ describe("off-macOS native menu accelerators are display-only and conflict-free 
       PULL: "repo.pull",
       PUSH: "repo.push",
       SHORTCUTS: "shortcuts.open",
+      // The view tabs: the native menu and the in-app keymap bind the same
+      // chord to each, and both mean the same destination.
+      TAB_WORK: "view.work",
+      TAB_CODE: "view.code",
+      TAB_HISTORY: "view.history",
+      TAB_INSIGHTS: "view.insights",
+      TAB_MAVI: "view.mavi",
     };
 
     const bindings = declaredMenuBindings();

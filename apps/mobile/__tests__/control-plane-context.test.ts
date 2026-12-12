@@ -74,6 +74,20 @@ function createHookTestHarness() {
       }
       return existing.value;
     },
+    // The provider memoizes handlers with useCallback; same slot rule as useMemo.
+    useCallback: <T,>(callback: T, deps: readonly unknown[]): T => {
+      const idx = cursor++;
+      const existing = slots[idx]?.value as { value: T; deps: readonly unknown[] } | undefined;
+      const changed =
+        !existing ||
+        existing.deps.length !== deps.length ||
+        deps.some((d, i) => !Object.is(d, existing.deps[i]));
+      if (changed) {
+        slots[idx] = { value: { value: callback, deps } };
+        return callback;
+      }
+      return existing.value;
+    },
     useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
       const idx = effectCursor++;
       const existing = effects[idx];

@@ -634,7 +634,7 @@ describe("remote release lifecycle", () => {
     for (const target of ["Waylode_1.2.3_amd64.deb", checksumsAssetName]) {
       const {run, patches} = fixture({failAttestation: target});
       const deps = bundleDeps();
-      expect(() => runReleaseStage({...finalize, ...deps}, run)).toThrow(new RegExp(`SLSA provenance verification failed for ${target.replace(/\./g, "\\.")}`));
+      expect(() => runReleaseStage({...finalize, ...deps}, run)).toThrow(new RegExp(`SLSA provenance verification failed for ${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
       expect(deps.inspected).toHaveLength(0);
       expect(patches).toHaveLength(0);
     }

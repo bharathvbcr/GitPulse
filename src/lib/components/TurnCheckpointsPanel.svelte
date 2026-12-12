@@ -541,6 +541,10 @@
     };
   });
 
+  function closePopover() {
+    popoverOpen = false;
+  }
+
   $effect(() => {
     if (!selected && !previewTarget && !popoverOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -548,7 +552,7 @@
         event.preventDefault();
         event.stopPropagation();
         if (popoverOpen) {
-          popoverOpen = false;
+          closePopover();
         } else if (previewTarget) {
           closeRewindPreview();
         } else if (selected) {

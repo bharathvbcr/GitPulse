@@ -713,8 +713,29 @@ pub fn managed_radar_subcommand(handler: &Value) -> Option<&'static str> {
         let sub = args.first().and_then(Value::as_str)?;
         return RADAR_SUBCOMMANDS.iter().copied().find(|&c| c == sub);
     }
+    if handler.get("shell").and_then(Value::as_str) == Some("powershell") {
+        return powershell_radar_subcommand(command);
+    }
     let (program, rest) = split_shell_program_and_rest(command)?;
     if !is_waylode_hook_binary_name(&program) {
+        return None;
+    }
+    let sub = rest.split_whitespace().next()?;
+    RADAR_SUBCOMMANDS.iter().copied().find(|&c| c == sub)
+}
+
+/// The managed subcommand of the one Windows handler that stays in shell form:
+/// the pinned PowerShell `session-brief` that
+/// [`crate::insights::windows_hook_handler`] writes, which ends
+/// `; & '<binary>' <args>; exit $LASTEXITCODE`.
+fn powershell_radar_subcommand(command: &str) -> Option<&'static str> {
+    const CALL: &str = "; & '";
+    let call = command.strip_suffix("; exit $LASTEXITCODE")?;
+    let call = &call[call.rfind(CALL)? + CALL.len()..];
+    // PowerShell doubles a quote inside single quotes, and the arguments are
+    // plain words, so the program ends at the last quote followed by a space.
+    let (program, rest) = call.rsplit_once("' ")?;
+    if !is_waylode_hook_binary_name(&program.replace("''", "'")) {
         return None;
     }
     let sub = rest.split_whitespace().next()?;
@@ -964,7 +985,13 @@ pub fn remote_pre_tool_use_hooks(
             if let Some(rest) = command.strip_prefix(&prefix) {
                 hook["command"] = json!(format!("{quoted} {rest}"));
                 let subcommand = rest.split_whitespace().next().unwrap_or("");
-                if add_on_failure && matches!(subcommand, "collision-guard" | "command-gate") {
+                // The deciding hooks: the same three the Windows renderer marks.
+                if add_on_failure
+                    && matches!(
+                        subcommand,
+                        "collision-guard" | "command-gate" | "spend-gate"
+                    )
+                {
                     hook["onFailure"] = json!("block");
                 }
             }

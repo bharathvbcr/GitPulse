@@ -5,6 +5,7 @@ import {
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   RELAY_CLOSE_REVOKED_OR_DOWNGRADED,
+  RESYNC_TIMEOUT_MS,
   type EncryptedTunnelSocket,
 } from "../src/client/ControlPlaneClient";
 import {
@@ -486,10 +487,13 @@ describe("ControlPlaneClient state machine", () => {
     getSocket().onopen?.();
     expect(client.getState().resyncing).toBe(true);
     expect(sent).toHaveLength(1);
-    expect(getTimers()).toHaveLength(1);
+    // A connected tunnel arms its keepalive beside the resync deadline.
+    const resyncTimers = getTimers().filter((t) => t.ms === RESYNC_TIMEOUT_MS);
+    expect(resyncTimers).toHaveLength(1);
+    expect(getTimers()).toHaveLength(2);
 
     // Simulate resync timeout expiring without an inbox_snapshot
-    const timeoutCallback = getTimers()[0]!.fn;
+    const timeoutCallback = resyncTimers[0]!.fn;
     timeoutCallback();
     expect(client.getState().resyncing).toBe(false);
   });
@@ -1806,7 +1810,9 @@ describe("Transport watchdog, lifecycle hooks, socket guards, and epoch re-hands
       deviceId: "ios-dev-1",
       now: () => clock,
       random: () => 0.5,
-      heartbeatIntervalMs: 10_000,
+      // Not the resync deadline (RESYNC_TIMEOUT_MS): the fake registry fires
+      // by delay, and a connect arms both.
+      heartbeatIntervalMs: 12_000,
       livenessTimeoutMs: 4_000,
       scheduleTimer: timers.scheduleTimer,
       clearTimer: timers.clearTimer,
@@ -1844,8 +1850,8 @@ describe("Transport watchdog, lifecycle hooks, socket guards, and epoch re-hands
     sent.length = 0;
 
     // Idle interval fires -> client sends encrypted ping and arms liveness deadline.
-    clock += 10_000;
-    expect(timers.fireByDelay(10_000)).toBe(true);
+    clock += 12_000;
+    expect(timers.fireByDelay(12_000)).toBe(true);
     expect(sent).toContainEqual({ type: "ping", ts_ms: clock });
 
     // Answering with pong cancels liveness timeout and keeps the socket healthy.
@@ -1856,8 +1862,8 @@ describe("Transport watchdog, lifecycle hooks, socket guards, and epoch re-hands
     expect(timers.fireByDelay(4_000)).toBe(false);
 
     // Next idle interval fires ping, but peer stays completely silent -> watchdog closes and schedules reconnect.
-    clock += 10_000;
-    expect(timers.fireByDelay(10_000)).toBe(true);
+    clock += 12_000;
+    expect(timers.fireByDelay(12_000)).toBe(true);
     clock += 4_000;
     expect(timers.fireByDelay(4_000)).toBe(true);
 

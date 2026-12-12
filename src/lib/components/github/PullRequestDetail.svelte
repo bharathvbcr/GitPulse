@@ -408,9 +408,10 @@
     repoStore.setActiveTab("code");
   }
 
+  const activeViewTab = $derived($repoStore.activeTab);
   $effect(() => {
     const pending = $symbolNavigationStore.pendingRestore;
-    const currentTab = $repoStore.activeTab;
+    const currentTab = activeViewTab;
     if (
       !pending ||
       currentTab !== "work" ||
@@ -555,9 +556,11 @@
   );
 
   $effect(() => {
+    // Clamp when the batch list changes; the index itself is not a trigger.
+    const index = untrack(() => activePrBatchIndex);
     if (prCommentBatches.length === 0) {
-      activePrBatchIndex = 0;
-    } else if (activePrBatchIndex >= prCommentBatches.length) {
+      if (index !== 0) activePrBatchIndex = 0;
+    } else if (index >= prCommentBatches.length) {
       activePrBatchIndex = prCommentBatches.length - 1;
     }
   });
@@ -1182,7 +1185,7 @@
   $effect(() => {
     if (!detail) return;
     const key = `${repoPath}:${number}`;
-    if (disclosureInitKey === key) return;
+    if (untrack(() => disclosureInitKey) === key) return;
     disclosureInitKey = key;
     checksOpen = shouldExpandChecksByDefault(detail.checks);
     discussionOpen = shouldExpandDiscussionByDefault(
@@ -1190,6 +1193,11 @@
       Boolean(detail.comments_truncated || detail.reviews_truncated),
     );
   });
+
+  /** Clearing the selection re-runs the effect below, which then reloads the whole-PR diff. */
+  function clearSelectedCommit() {
+    selectedCommitSha = "";
+  }
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
@@ -1200,7 +1208,8 @@
     ) {
       // The selected commit left the PR (force-push): fall back to all changes;
       // the key mismatch below reloads the whole-PR diff.
-      selectedCommitSha = "";
+      clearSelectedCommit();
+      return;
     }
     const commitSha = resolvedKind === "git_hub" ? selectedCommitSha : "";
     const diffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
@@ -1876,7 +1885,7 @@
           type="button"
           class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta font-medium text-textPrimary hover:bg-surface/80 rounded-lg"
           aria-expanded={checksOpen}
-          aria-controls="pr-checks-{number}"
+          aria-controls={checksOpen ? `pr-checks-${number}` : undefined}
           onclick={() => (checksOpen = !checksOpen)}
         >
           <span class="flex items-center gap-1.5 min-w-0">
@@ -1958,7 +1967,7 @@
           type="button"
           class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta font-medium text-textPrimary hover:bg-surface/80 rounded-lg"
           aria-expanded={discussionOpen}
-          aria-controls="pr-discussion-{number}"
+          aria-controls={discussionOpen ? `pr-discussion-${number}` : undefined}
           onclick={() => (discussionOpen = !discussionOpen)}
         >
           <span class="flex items-center gap-1.5 min-w-0">

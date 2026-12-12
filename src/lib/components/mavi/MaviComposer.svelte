@@ -10,6 +10,7 @@
    * The text is the thread's draft, held by the store, so switching threads
    * neither carries it to another thread nor loses it.
    */
+  import { formatError } from "../../ui/formatError";
   import { tick, untrack } from "svelte";
   import {
     ArrowDown,
@@ -207,7 +208,7 @@
       return (agent: MaviDefaultAgent, model: string | null) => {
         error = null;
         return Promise.resolve(pick(agent, model)).catch((e: unknown) => {
-          error = e instanceof Error ? e.message : String(e);
+          error = formatError(e);
         });
       };
     },
@@ -223,6 +224,8 @@
   // External draft updates (e.g. staging from the browser element picker)
   // sync into the composer; the thread's own typing comes back through
   // `onDraft` as the same text and changes nothing.
+  // Justified: the initial read only seeds the comparison; the effect below
+  // tracks every later change to `draft`.
   // svelte-ignore state_referenced_locally
   let lastSyncedDraft = draft;
   $effect(() => {
@@ -287,7 +290,9 @@
   );
 
   $effect(() => {
-    if (editingIndex !== null && editingIndex >= queue.length) {
+    // The queue shrinking is the trigger; the edit cursor is only inspected.
+    const editing = untrack(() => editingIndex);
+    if (editing !== null && editing >= queue.length) {
       editingIndex = null;
       editingText = "";
     }
@@ -369,7 +374,7 @@
     try {
       await onSteerQueue(index);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       steeringIndex = null;
     }
@@ -396,7 +401,7 @@
     try {
       await onChangeModel(next);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       changingModel = false;
     }
@@ -409,7 +414,7 @@
     try {
       await onChangeEffort(next);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       changingEffort = false;
     }
@@ -882,7 +887,7 @@
   }
   .mavi-queue-item-expanded {
     padding: 6px 8px;
-    background: rgb(var(--c-surface-elevated, var(--c-surface)) / 0.75);
+    background: rgb(var(--c-surface) / 0.75);
     border: 1px solid var(--gp-edge-soft);
   }
   .mavi-queue-editor {

@@ -88,6 +88,14 @@
     settleRetry(true);
   });
 
+  /** Asks the load effect to run again; resolves once that attempt settles. */
+  function requestRetry(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      retryResolve = resolve;
+      attempt += 1;
+    });
+  }
+
   $effect(() => {
     const loader = load;
     // Read so a retry re-runs this effect; the loader identity has not changed.
@@ -121,11 +129,7 @@
           isResolved: () => resolved.has(loader),
           setResolved: (component) => resolved.set(loader, component),
           isMounted: () => mounted,
-          retryMounted: () =>
-            new Promise<boolean>((resolve) => {
-              retryResolve = resolve;
-              attempt += 1;
-            }),
+          retryMounted: requestRetry,
           onError,
           onRetry,
         });

@@ -1217,10 +1217,19 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // `CoverageScanner`, which reads build artifacts and runs toolchain version
     // probes (`capture_command`) after `validate_repo` (`repository_trust::require`),
     // so both require explicit repository trust rather than inert admission.
+    // The `waylode_browser_*` reads talk to the loopback browser daemon on
+    // behalf of the repository and were merged requiring approval; they keep
+    // it until someone decides otherwise, like the agent reads above.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_browser_inspect",
+        "waylode_browser_list",
+        "waylode_browser_session_inspect",
+        "waylode_browser_session_list",
+        "waylode_browser_session_snapshot",
+        "waylode_browser_snapshot",
         "waylode_coverage_file",
         "waylode_coverage_report",
     ];

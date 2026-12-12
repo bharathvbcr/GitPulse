@@ -7,6 +7,7 @@ import {
 } from "../protocol/spend";
 import type { SessionSpendSnapshot } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
+import { MONO_FONT_FAMILY } from "../ui";
 
 const TONE_STYLES = {
   success: { bg: colors.successBg, border: colors.success, fg: colors.success },
@@ -61,7 +62,7 @@ const styles = StyleSheet.create({
   },
   metricText: {
     color: colors.textMuted,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 11,
     fontWeight: "600",
     flexShrink: 1,

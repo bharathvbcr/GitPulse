@@ -56,10 +56,16 @@ describe("DiffViewer source contracts", () => {
     // rule above (which returns on defaultPrevented) never sees them.
     expect(source).toContain("<FindField");
     const field = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "FindField.svelte"), "utf8");
-    const keys = field.slice(field.indexOf("function onkeydown"), field.indexOf("</script>"));
-    expect(keys).toContain('event.key === "Enter"');
-    expect(keys).toContain('event.key === "Escape"');
-    expect((keys.match(/event\.preventDefault\(\)/g) ?? []).length).toBe(2);
+    // Two fields since replace arrived, each with its own handler; both own
+    // their Enter and Escape the same way.
+    const findStart = field.indexOf("function onkeydown");
+    const replaceStart = field.indexOf("function onReplaceKeydown");
+    expect(replaceStart).toBeGreaterThan(findStart);
+    for (const keys of [field.slice(findStart, replaceStart), field.slice(replaceStart, field.indexOf("</script>"))]) {
+      expect(keys).toContain('event.key === "Enter"');
+      expect(keys).toContain('event.key === "Escape"');
+      expect((keys.match(/event\.preventDefault\(\)/g) ?? []).length).toBe(2);
+    }
     expect(field).toMatch(/<input[\s\S]*?\{onkeydown\}/);
   });
 

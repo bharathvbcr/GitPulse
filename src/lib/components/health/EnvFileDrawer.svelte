@@ -395,7 +395,7 @@
                 <div class="flex items-center gap-2">
                   <input
                     type="text"
-                    class="flex-1 min-w-0 rounded-lg border border-edge bg-surface px-2.5 py-1.5 font-mono text-xs text-textPrimary focus:outline-none focus:border-accent"
+                    class="gp-field flex-1 min-w-0 font-mono"
                     aria-label={`Value for ${row.key}`}
                     value={memory.drafts[row.key] ?? ""}
                     oninput={(e) => {

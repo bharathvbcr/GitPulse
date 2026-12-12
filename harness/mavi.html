@@ -196,6 +196,7 @@
     switch (cmd) {
       case "cmd_resolve_repo":
         return { path: args.repoPath, name: "payments", is_bare: false, common_dir: `${args.repoPath}/.git` };
+      case "cmd_count_branches": return null;
       case "cmd_list_branches":
         return [{ name: "main", is_current: true, is_remote: false, remote_name: null, tip_commit_id: "abc123456789", is_default: true, is_gone: false, last_commit_timestamp: 1700000000, last_author: "Alex", last_summary: "Work" }];
       case "cmd_get_status":

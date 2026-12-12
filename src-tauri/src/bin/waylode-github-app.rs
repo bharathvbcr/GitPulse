@@ -34,6 +34,10 @@ fn decode_hex_key(raw: &str) -> Option<Vec<u8>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A webhook service runs unattended: without a durable log and a panic
+    // hook, a crash leaves nothing behind to diagnose.
+    waylode_lib::logging::init();
+    waylode_lib::logging::install_panic_hook();
     let bind_addr =
         std::env::var("WAYLODE_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
     let webhook_secret = std::env::var("WAYLODE_WEBHOOK_SECRET")

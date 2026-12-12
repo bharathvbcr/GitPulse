@@ -169,6 +169,7 @@
     nextSplitChildGrids,
     SplitSeqBook,
   } from "../terminal/splitChildGrid";
+  import { interruptSupervisedSession, stopSupervisedSession } from "../terminal/supervisedChild";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, peekAdoptedSession, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
@@ -1807,10 +1808,9 @@
   $effect(() => {
     if (!rateLimitResumeStore.hasAny()) return;
     rateLimitNow = Date.now();
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       rateLimitNow = Date.now();
     }, 1000);
-    return () => clearInterval(timer);
   });
   const activeChildTabs = $derived(
     childTabsForParent(tabState, activeBackendSessionId, tabStatuses),
@@ -2032,7 +2032,7 @@
     const backendId = row.sessionId ?? backendSessionIdByTabId[row.id];
     if (!backendId) return;
     try {
-      await invoke("cmd_terminal_write", { sessionId: backendId, data: "\x03" });
+      await interruptSupervisedSession(backendId);
     } catch (error) {
       toastStore.error(`Could not interrupt ${row.title}: ${String(error)}`);
     }
@@ -2061,9 +2061,9 @@
     }
     if (isTauri() && !row.ended) {
       try {
-        await invoke("cmd_terminal_kill", { sessionId: backendId, origin: "tab_close" });
+        await stopSupervisedSession(backendId);
       } catch {
-        /* already exited */
+        /* already exited, or a protected session the host spared */
       }
     }
   }
@@ -3102,7 +3102,9 @@
   const defaultWorktreeSetting = $derived(defaultsToAgentWorktree($agentDefaultsStore.defaults));
   let syncedDefaultWorktree = $state(defaultsToAgentWorktree(get(agentDefaultsStore).defaults));
   $effect(() => {
-    if (defaultWorktreeSetting !== syncedDefaultWorktree) {
+    // `syncedDefaultWorktree` remembers the last setting seen; only the
+    // setting changing should run this.
+    if (defaultWorktreeSetting !== untrack(() => syncedDefaultWorktree)) {
       syncedDefaultWorktree = defaultWorktreeSetting;
       dockWorktreeOverride = null;
     }
@@ -4495,7 +4497,9 @@
         for (const entry of entries) {
           if (entry.target === viewport) {
             const nextHeight = Math.max(0, Math.round(entry.contentRect.height));
-            if (nextHeight !== panesViewportHeight) panesViewportHeight = nextHeight;
+            untrack(() => {
+              if (nextHeight !== panesViewportHeight) panesViewportHeight = nextHeight;
+            });
           }
         }
       }

@@ -27,7 +27,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
 }));
 
-vi.mock("../platform", () => ({
+vi.mock("../platform", async (importOriginal) => ({
+  // Partial: platformStore reads fallbackHostPlatform at module load.
+  ...(await importOriginal<typeof import("../platform")>()),
   isTauri: () => true,
 }));
 

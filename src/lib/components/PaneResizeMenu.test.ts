@@ -44,7 +44,11 @@ describe("PaneResizeMenu", () => {
     for (const rel of nineComponents) {
       const content = readFileSync(new URL(rel, import.meta.url), "utf8");
       expect(content, `${rel} should mount PaneResizeMenu`).toContain("<PaneResizeMenu");
-      expect(content, `${rel} should preserve role="separator"`).toContain('role="separator"');
+      // The two previews share one split pane, which owns their separator.
+      const separatorOwner = content.includes("<PreviewSplitPane")
+        ? readFileSync(new URL("./files/PreviewSplitPane.svelte", import.meta.url), "utf8")
+        : content;
+      expect(separatorOwner, `${rel} should preserve role="separator"`).toContain('role="separator"');
     }
   });
 });

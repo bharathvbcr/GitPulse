@@ -59,7 +59,9 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(body).toContain('data-testid="policy-dry-run-form"');
     expect(body).toContain('data-testid="policy-dry-run-input"');
     expect(body).toContain('data-testid="policy-open-grant-modal"');
-    expect(read("PolicyActivity.svelte")).toContain('data-testid="policy-grant-modal"');
+    // The grant modal is the shared Dialog, which stamps the test id itself.
+    expect(read("PolicyActivity.svelte")).toContain('<Dialog bind:open={grantModalOpen} size="md" testid="policy-grant-modal">');
+    expect(read("Dialog.svelte")).toContain("data-testid={testid}");
   });
 
   it("renders Submit / Sync Stack button and preview wiring in CodeStackViewer", () => {

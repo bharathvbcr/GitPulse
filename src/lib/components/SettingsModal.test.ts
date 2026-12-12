@@ -17,6 +17,7 @@ import { TAB_WIDTHS } from "../ui/codeDisplay";
 import { VIEW_TABS } from "../repos/persist";
 import { viewNavItemFor } from "../views/viewNav";
 import { resetHostPlatformForTests } from "../stores/platformStore";
+import { fallbackHostPlatform } from "../platform";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
 
 const source = readFileSync(
@@ -295,12 +296,13 @@ describe("SettingsModal view visibility", () => {
 });
 
 describe("SettingsModal automatic GitHub alerts", () => {
-  it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
+  it("offers checking GitHub alerts on launch, off by default, and names the gh CLI cost", () => {
     const analysis = panel(open(), "git-code");
     expect(analysis).toContain(
       'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
     );
-    expect(analysis).toContain("On by default");
+    // Opt-in: the check spends the GitHub CLI's credentials and the network.
+    expect(analysis).toContain("Off by default. When on, opening a repository uses the GitHub CLI");
     expect(analysis).toContain("GitHub CLI");
     expect(analysis).toContain("Critical and high");
   });
@@ -877,8 +879,11 @@ describe("SettingsModal System & Privacy panel", () => {
     });
     const body = open();
     const permissions = panel(body, "system-privacy");
-    expect(body).toContain('data-testid="settings-rail-badge-awake"');
-    expect(body).toContain("macOS only");
+    // Keep Awake sits under Advanced, so its rail entry (and the badge on it)
+    // is drawn once that disclosure is open.
+    const advanced = render(SettingsModal, { props: { isOpen: true, requestedSection: "awake" } }).body;
+    expect(advanced).toContain('data-testid="settings-rail-badge-awake"');
+    expect(advanced).toContain("macOS only");
     expect(permissions).toContain(
       "Host executable location, folder permissions, trusted repositories, and notification availability on Windows.",
     );
@@ -995,8 +1000,18 @@ describe("SettingsModal group pills and rail tooltips", () => {
       const fromGroups = SETTINGS_GROUPS.filter((group) => group.section === id).flatMap(
         (group) => group.settings,
       );
+      // Keep Awake draws its rows only on a host that supports it.
+      let page = body;
+      if (id === "awake") {
+        resetHostPlatformForTests({ ...fallbackHostPlatform(), os: "macos", keep_awake: true });
+        try {
+          page = open();
+        } finally {
+          resetHostPlatformForTests();
+        }
+      }
       const onPage = [
-        ...new Set([...panel(body, id).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1])),
+        ...new Set([...panel(page, id).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1])),
       ];
       expect(fromGroups).toEqual(onPage);
     },

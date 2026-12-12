@@ -26,7 +26,9 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).not.toContain("load={loadProductTour}");
     const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
-    expect(gate).toContain("onMount(() => tour.initialize());");
+    // The gate is the first-run entry point, so it is the one caller that asks
+    // the tour to open itself for someone who has not seen it.
+    expect(gate).toContain("onMount(() => tour.initialize({ autoOpen: true }));");
     expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
     expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");

@@ -1,9 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
+import { fetchRemoteImageBlobUrl, resetRemoteImagesForTests } from "../net/remoteImage";
+
+// Profile pictures never load from GitHub in the webview: the bytes come
+// through cmd_fetch_remote_image and the <img> is given a local blob: URL.
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (cmd: string) =>
+    cmd === "cmd_fetch_remote_image" ? { contentType: "image/png", dataBase64: "iVBORw0KGgo=" } : undefined,
+  ),
+}));
 
 const row: VisualCommitRow = {
   id: "0123456789abcdef0123456789abcdef01234567",
@@ -238,10 +247,24 @@ describe("tag chips in the graph tooltip", () => {
 
 describe("GraphNodeTooltip GitHub profile picture", () => {
   const withPicture: VisualCommitRow = { ...row, author_email: "42+ada@users.noreply.github.com" };
+  const REMOTE = "https://avatars.githubusercontent.com/u/42?s=64&v=4";
+  // Opt-in (off by default), and primed the way a lookup would leave it.
+  beforeEach(async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test-avatar-42");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    interfaceStore.setShowGithubAvatars(true);
+    await fetchRemoteImageBlobUrl(REMOTE, "avatar");
+  });
+  afterEach(() => {
+    resetRemoteImagesForTests();
+    interfaceStore.reset();
+    vi.restoreAllMocks();
+  });
 
   it("overlays the picture on both author discs, initials stay as the base", () => {
     const { body } = render(GraphNodeTooltip, { props: { row: withPicture, hitKind: "node", authorCommitCount: 3 } });
-    expect(body.match(/avatars\.githubusercontent\.com\/u\/42/g)).toHaveLength(2);
+    expect(body.match(/src="blob:test-avatar-42"/g)).toHaveLength(2);
+    expect(body, "the remote URL never reaches the DOM").not.toContain("avatars.githubusercontent.com");
     expect(body.match(/>\s*AL\s*</g)?.length ?? 0).toBeGreaterThanOrEqual(2);
   });
 

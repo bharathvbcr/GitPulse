@@ -37,7 +37,7 @@
   let diffExpanded = $state(true);
 
   $effect(() => {
-    if (review.id !== lastReviewId) {
+    if (review.id !== untrack(() => lastReviewId)) {
       lastReviewId = review.id;
       targetBranch = defaultBranchFor(review);
       actionError = null;

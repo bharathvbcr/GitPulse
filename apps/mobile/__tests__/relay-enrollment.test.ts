@@ -307,6 +307,7 @@ describe("PairedRelayHost secure storage (Opus M2)", () => {
     let rawSocket: RawCarrierSocketLike | null = null;
     const sentFrames: string[] = [];
     const scheduledTimers: Array<() => void> = [];
+    const liveTimers = new Set<number>();
 
     const transport = createNoiseRelayTransport({
       relayBaseUrl: restored!.relayUrl!,
@@ -367,11 +368,18 @@ describe("PairedRelayHost secure storage (Opus M2)", () => {
       relayWsBaseUrl: restored!.relayUrl!,
       deviceId: SAMPLE_DEVICE_KEYS.device_id,
       transport,
+      // A connected tunnel keeps a heartbeat and a resync deadline armed, so
+      // the test tracks which timers are still live rather than every timer
+      // ever scheduled: revocation must leave none of them, reconnect included.
       scheduleTimer: (fn) => {
         scheduledTimers.push(fn);
-        return scheduledTimers.length as unknown as ReturnType<typeof setTimeout>;
+        const id = scheduledTimers.length;
+        liveTimers.add(id);
+        return id as unknown as ReturnType<typeof setTimeout>;
       },
-      clearTimer: () => {},
+      clearTimer: (id) => {
+        liveTimers.delete(id as unknown as number);
+      },
     });
 
     client.connect();
@@ -397,6 +405,7 @@ describe("PairedRelayHost secure storage (Opus M2)", () => {
     // Relay close 4003 transitions to revoked and schedules zero reconnects.
     rawSocket!.onclose?.({ code: RELAY_CLOSE_REVOKED_OR_DOWNGRADED, reason: "device_revoked" });
     expect(client.getState().connectionState).toBe("revoked");
-    expect(scheduledTimers).toHaveLength(0);
+    expect(scheduledTimers.length).toBeGreaterThan(0);
+    expect([...liveTimers]).toEqual([]);
   });
 });

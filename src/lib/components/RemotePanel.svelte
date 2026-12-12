@@ -264,11 +264,12 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
 
+  const activeViewTab = $derived($repoStore.activeTab);
   $effect(() => {
     const pending = $symbolNavigationStore.pendingRestore;
     if (
       !pending ||
-      $repoStore.activeTab !== "work" ||
+      activeViewTab !== "work" ||
       pending.origin.tab !== "work" ||
       pending.origin.section !== "remote" ||
       !pending.origin.prContext

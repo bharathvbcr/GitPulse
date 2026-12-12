@@ -227,10 +227,11 @@ fn command_line_arguments_are_answered_without_serving() {
         // build grants, and the desktop build answers it with a pointer to the
         // app and exit 1 rather than "unexpected argument". What each build
         // does with it is `trust_cli_process.rs`, which is cfg-split by build.
+        // `collisions` joined the list with the one-shot collision report.
         assert_eq!(
             stdout,
             format!(
-                "waylode-mcp {}\ncommands: tools, describe, call, read, trust\n",
+                "waylode-mcp {}\ncommands: tools, describe, call, read, trust, collisions\n",
                 env!("CARGO_PKG_VERSION")
             ),
             "{flag}"

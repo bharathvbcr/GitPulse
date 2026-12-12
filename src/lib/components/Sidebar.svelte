@@ -1105,6 +1105,8 @@
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <!-- Justified: the row only adds a context menu; every action in it is
+                           also reachable from the focusable buttons inside the row. -->
                       <div
                         class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
                         oncontextmenu={(e) => openUnstagedMenu(f.path, e)}

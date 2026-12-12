@@ -726,8 +726,12 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
       `orphan: "${name}" is registered (${repoRelative(libPath)}:${site?.line}) but no frontend caller exists`,
     );
   }
-  for (const name of staleAllowlist) {
-    violations.push(`allowlist: "${name}" is listed in ORPHAN_ALLOWLIST but not registered`);
+  // The allowlist names commands of the real crate; a fixture registry passed
+  // with --lib never registers them, and that says nothing about the list.
+  if (path.resolve(libPath) === DEFAULT_LIB_RS) {
+    for (const name of staleAllowlist) {
+      violations.push(`allowlist: "${name}" is listed in ORPHAN_ALLOWLIST but not registered`);
+    }
   }
   const ungranted = ungrantedCommands(capabilitiesPath, registered, invoked);
   for (const name of ungranted ?? []) {

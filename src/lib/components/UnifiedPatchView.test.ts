@@ -226,8 +226,11 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("beta.ts");
     expect(body).toContain('data-testid="unified-file-viewed-checkbox"');
     // Viewed file starts collapsed while unviewed file starts expanded.
-    expect(body).not.toContain("const b = 3;");
-    expect(body).toContain("return 42;");
+    // Rows are syntax-highlighted, so a line is spread over token spans:
+    // compare the text a reader sees, not the markup.
+    const text = body.replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]+>/g, "");
+    expect(text).not.toContain("const b = 3;");
+    expect(text).toContain("return 42;");
   });
 
   it("omits viewed controls when optional viewed props are not passed (TurnCheckpointsPanel compatibility)", () => {

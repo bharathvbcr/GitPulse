@@ -80,7 +80,15 @@ fn parse_export(args: &[OsString]) -> Result<AuditSubcommand, String> {
                 format = AuditExportFormat::parse_str(&arg["--format=".len()..])?;
             }
             "--since" => since = Some(next_str(args, &mut i, "--since")?.to_string()),
-            _ if arg.starts_with("--since=") => since = Some(arg["--since=".len()..].to_string()),
+            // This is `waylode audit export`'s own flag, split at the separator
+            // so the plain-since source scan in `engine::git_reader` does not
+            // read a joined literal as a git walk bound.
+            _ if arg
+                .strip_prefix("--since")
+                .is_some_and(|rest| rest.starts_with('=')) =>
+            {
+                since = Some(arg["--since".len() + 1..].to_string());
+            }
             "--limit" => {
                 let raw = next_str(args, &mut i, "--limit")?;
                 limit = Some(

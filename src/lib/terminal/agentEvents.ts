@@ -53,12 +53,14 @@ export interface TerminalAgentTouchedFilePayload {
   artifact: boolean;
 }
 
-export type TerminalSupervisionEventKind =
+/** Mirrors `SupervisionEventKind` in src-tauri/src/terminal/supervision.rs. */
+export type SupervisionEventKind =
   | "spawn"
   | "command"
   | "command_result"
   | "exit"
   | "close";
+export type TerminalSupervisionEventKind = SupervisionEventKind;
 
 export interface TerminalSupervisionGateVerdict {
   decision: string;

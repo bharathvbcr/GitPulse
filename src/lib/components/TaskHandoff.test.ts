@@ -21,6 +21,7 @@ const form = read("TaskHandoffForm");
 const sheet = read("TaskHandoffSheet");
 const panel = read("TaskAgentPanel");
 const owner = readFileSync(new URL("../workbench/taskTerminal.ts", import.meta.url), "utf8");
+const liveRunsSource = readFileSync(new URL("../workbench/liveRuns.ts", import.meta.url), "utf8");
 
 describe("the agent handoff has one implementation", () => {
   it("compiles all three without warnings", () => {
@@ -84,7 +85,8 @@ describe("the agent handoff has one implementation", () => {
     // reader off the sheet that launched it. Showing is the pane's button.
     // The form hands an accepted attempt to the module owner, which starts
     // (never shows) its terminal; showing is the pane's button.
-    expect(form).toContain("startPreparedAttempt(run, { remember: chosen })");
+    // (A chosen remote runner rides along in the same options object.)
+    expect(form).toMatch(/startPreparedAttempt\(run, \{\s*remember: chosen,/);
     expect(form).not.toContain("startTaskTerminal(");
     expect(form).not.toContain("showTaskTerminal(");
     expect(owner).toContain("startTerminal: startTaskTerminal,");
@@ -272,7 +274,14 @@ describe("the agent handoff has one implementation", () => {
     // refresh" (an agent older than a page of history). What the fixture
     // never serves is an `unresolved` attempt, which a hand-copied state
     // list here once dropped; the helper is what keeps it polled.
-    expect(panel).toContain("live: allRuns.some((run) => runHoldsCheckout(run, clock)),");
+    // The poll itself moved to the shared live-runs store, which every task
+    // surface holds through acquire(); it keeps a run only while the helper
+    // says it holds its checkout, and polls only while such a run exists.
+    expect(panel).toContain("liveRunsStore.acquire()");
+    expect(liveRunsSource).toContain("const shouldPoll = eventsUnavailable || state.runs.length > 0;");
+    expect(liveRunsSource).toContain("live: shouldPoll,");
+    expect(liveRunsSource).toContain("snapshot.runs.filter((run) => runHoldsCheckout(run, readAt))");
+    expect(liveRunsSource).toContain("state.runs.filter((run) => runHoldsCheckout(run, now))");
     expect(panel).not.toMatch(/live: allRuns\.some\(\(run\) => \[/);
   });
   it("answers 'keep polling' and 'still live' from one instant", () => {
@@ -281,11 +290,14 @@ describe("the agent handoff has one implementation", () => {
     // the panel could stop polling a row and go on rendering it as live. The
     // shared `clock` is advanced where polling is reconsidered, which is also
     // the last tick after an expiry, and that tick is what flips the row.
-    expect(panel).toContain("let clock = $state(Date.now());");
-    expect(panel).toContain("clock = Date.now();");
-    // Nothing may reach for the wall clock again behind `clock`'s back.
-    const body = panel.slice(panel.indexOf("function schedule()"));
-    expect(body.slice(0, body.indexOf("async function refresh"))).not.toMatch(/expires_at[^\n]*Date\.now\(\)/);
+    // The instant is now the shared store's: the read that decided which runs
+    // are still live is stamped `readAt`, and the panel renders against that
+    // same stamp (its own one-second `now` only until the first read lands).
+    expect(panel).toContain("const clock = $derived($liveRunsStore.readAt ?? now);");
+    expect(liveRunsSource).toContain("state = { runs: live, complete: snapshot.complete, pending, readAt, error: null };");
+    expect(liveRunsSource).toContain("state = { ...state, runs: nextRuns, pending: nextPending, readAt: now };");
+    // Nothing may compare an expiry against the wall clock behind `clock`'s back.
+    expect(panel).not.toMatch(/expires_at[^\n]*Date\.now\(\)/);
   });
 
   it("exposes an opt-in multi-turn warm session toggle on managed handoffs and preserves keepWarm across pending restoration", () => {

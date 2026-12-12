@@ -893,7 +893,9 @@ mod tests {
     use tempfile::TempDir;
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let mut command = Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "Tester")
             .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")

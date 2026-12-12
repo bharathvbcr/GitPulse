@@ -218,6 +218,9 @@ impl Drop for Batch<'_> {
             }
         }
         let mut queue = lock(&self.inner.queue);
+        if std::thread::panicking() {
+            queue.writer_down = true;
+        }
         // A marker the writer will never append no longer holds its bytes back
         // from a read: the session is marked failed above, which a read says.
         for op in self.ops.drain(..) {
@@ -234,6 +237,9 @@ impl Drop for Batch<'_> {
 #[derive(Default)]
 struct Queue {
     ops: VecDeque<Op>,
+    /// The writer panicked and has not started again. Until it does, nothing
+    /// queued can finish, so a read queues no flush to wait on.
+    writer_down: bool,
     /// Bytes (and per-op costs) of `ops`, which the bound is on.
     cost: usize,
     /// Bytes dropped per session that no gap marker has been queued for: held
@@ -847,12 +853,19 @@ impl Inner {
     fn settle(&self, within: Duration) -> bool {
         let deadline = std::time::Instant::now() + within;
         let mut queue = lock(&self.queue);
-        if !queue.shutdown {
+        if !queue.shutdown && !queue.writer_down {
             queue.push(Op::Flush, 0);
             self.work.notify_one();
         }
         let target = queue.queued;
         while queue.done < target {
+            if queue.writer_down {
+                // The writer panicked after this flush was queued. What it
+                // had taken is counted finished and its sessions are marked
+                // failed, which the read reports; what is still queued waits
+                // for the writer to start again, and a read does not.
+                break;
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return false;
@@ -871,6 +884,7 @@ impl Inner {
     /// The writer's body: runs until shut down and drained. Safe to run again
     /// after a panic, since everything it keeps is in `self`.
     fn run(&self) {
+        lock(&self.queue).writer_down = false;
         loop {
             // Read before the queue is taken: the queue's lock is the
             // reader's, and nothing here may hold it while waiting on a file.

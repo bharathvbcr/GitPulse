@@ -45,7 +45,9 @@ const AUDITED_SURFACES: AuditedSurface[] = [
     fields: ["c.note"],
   },
   {
-    path: "lib/components/DiffViewer.svelte",
+    // The diff viewer's review comments are listed by the drawer it mounts
+    // (and the Mavi review workspace mounts the same one).
+    path: "lib/components/ReviewCommentsDrawer.svelte",
     fields: ["comment.note"],
   },
   {

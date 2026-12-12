@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { colors, radii, spacing } from "../theme/tokens";
-import { Button } from "../ui";
+import { Button, MONO_FONT_FAMILY } from "../ui";
 import {
   handleComposerChange,
   handleComposerSubmit,
@@ -176,7 +176,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.sm,
     paddingHorizontal: spacing.sm,
     paddingVertical: 7,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 13,
   },
   keyRow: {

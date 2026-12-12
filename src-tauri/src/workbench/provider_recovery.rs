@@ -151,7 +151,10 @@ impl ProviderRecoveryAdapter for ClaudeRecoveryAdapter {
                 "Claude Code resume requires a canonical session UUID, got {sid:?}."
             ));
         }
-        Ok(vec!["--resume".into(), sid.to_ascii_lowercase()])
+        Ok(vec![
+            super::terminal_command::CLAUDE_RESUME_FLAG.into(),
+            sid.to_ascii_lowercase(),
+        ])
     }
 }
 
@@ -213,7 +216,10 @@ impl ProviderRecoveryAdapter for AntigravityRecoveryAdapter {
                 "Antigravity resume requires a canonical conversation UUID, got {sid:?}."
             ));
         }
-        Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        Ok(vec![
+            super::terminal_command::AGY_CONVERSATION_FLAG.into(),
+            sid.to_ascii_lowercase(),
+        ])
     }
 }
 

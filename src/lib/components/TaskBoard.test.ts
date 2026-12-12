@@ -96,7 +96,7 @@ describe("TaskBoard source contracts", () => {
   it("uses a named section rather than a nested <main> landmark", () => {
     expect(source).not.toMatch(/<main\b/);
     expect(source).not.toContain("</main>");
-    expect(source).toContain('<section class="board-main" aria-label="Task board">');
+    expect(source).toMatch(/<section [^>]*class="board-main" aria-label="Task board">/);
   });
 
   it("binds aria-controls conditionally and uses aria-expanded on panel disclosure buttons", () => {
@@ -113,7 +113,9 @@ describe("TaskBoard source contracts", () => {
     const statusRegion = source.match(/<div role="status" aria-live="polite" aria-atomic="false">[\s\S]*?<ul class="read-notes[\s\S]*?<\/ul>[\s\S]*?<\/div>/)?.[0];
     expect(statusRegion, "ul.read-notes must be wrapped in a persistent polite status live region").toBeDefined();
     const listMarkup = statusRegion?.match(/<ul class="read-notes[\s\S]*?<\/ul>/)?.[0] ?? "";
-    expect(listMarkup).toContain('data-testid="board-read-notes"');
+    // The test id sits on the notice that frames the list (it also carries
+    // the dismiss control), inside the same live region.
+    expect(statusRegion).toContain('data-testid="board-read-notes"');
     expect(listMarkup).toContain('data-testid="board-verdicts-error"');
     expect(listMarkup).toContain('data-testid="board-lineage-error"');
     expect(listMarkup).toContain('data-testid="board-agents-error"');

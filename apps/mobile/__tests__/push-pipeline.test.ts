@@ -23,7 +23,7 @@ import {
   handleApprovalNotificationResponse,
 } from "../src/notifications/notificationResponse";
 import { registerDevicePushToken } from "../src/notifications/pushRegistration";
-import { parsePairingQrPayload } from "../src/protocol/types";
+import { derivePairingSafetyCode, parsePairingQrPayload } from "../src/protocol/types";
 
 const MOBILE_ROOT = path.resolve(__dirname, "..");
 
@@ -753,7 +753,8 @@ describe("Requirement 5 & 6: Pinned host key persistence and bounded Android JNI
         host_x25519_pub_b64: VALID_32B_KEY_B64,
         host_ed25519_pub_b64: VALID_32B_KEY_B64,
         pairing_token: "a".repeat(32),
-        safety_code: "123-456",
+        // A payload is refused unless its code is the one the host key yields.
+        safety_code: derivePairingSafetyCode("host-mac-1", VALID_32B_KEY_B64),
         expires_at_ms: Date.now() + 60_000,
       }),
     );

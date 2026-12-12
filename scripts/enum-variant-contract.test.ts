@@ -361,6 +361,48 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used internally by rate_governor.rs and formatted into error strings by orchestrate.rs; no command or event returns it",
   ],
+  [
+    "DaemonRequest",
+    "the app's half of the socket protocol with waylode-browserd (browser/daemon/proto.rs); client.rs and server.rs are both Rust, and no command or event carries it",
+  ],
+  ["DaemonResponse", "the daemon's half of the same waylode-browserd socket protocol; read only by browser/daemon/client.rs"],
+  [
+    "CheckRunStatus",
+    "a field of the Checks API body the GitHub App service posts to GitHub (github/check_runs.rs); no command or event returns it",
+  ],
+  ["CheckRunConclusion", "a field of the same Checks API body posted to GitHub; the frontend never receives it"],
+  ["CheckAnnotationLevel", "the level of a Checks API annotation posted to GitHub; the frontend never receives it"],
+  ["CheckRunAction", "create-or-update choice inside the GitHub App service's check-run planner; it never leaves the process"],
+  [
+    "LiveAgentOverlapKind",
+    "rides in PresenceJoinReport, which the GitHub App webhook service renders into a Check Run summary; no command or event returns it",
+  ],
+  [
+    "PresenceJoinReport",
+    "internally tagged enum built and consumed by the GitHub App webhook service (github/webhook_service.rs) for the Check Run summary; no command or event returns it",
+  ],
+  [
+    "RemoteGateDecision",
+    "the Mac's signed verdict to waylode-gate-proxy on the remote host (hooks/remote_gate.rs); both ends are Rust and nothing in the frontend reads it",
+  ],
+  ["RemoteGateOutcome", "what waylode-gate-proxy hands back after verifying that verdict; Rust on both ends"],
+  [
+    "SymbolExtractionSource",
+    "rides in the ref-collision report's `extraction_source`, which only the GitHub App webhook service builds and renders into a Check Run; no command or event returns it",
+  ],
+  [
+    "RelayControlRequest",
+    "the control-socket protocol between the remote-control CLI and the relay daemon (remote/control_socket.rs); both ends are Rust",
+  ],
+  ["RelayControlResponse", "the relay daemon's reply on the same control socket; read only by Rust"],
+  [
+    "ClientRole",
+    "the role a peer declares in the terminal host protocol's `HelloPeer` / `SetRole` requests (terminal/host/proto.rs), spoken between the app and waylode-pty-host; both ends are Rust",
+  ],
+  [
+    "TranscriptRangeRead",
+    "internally tagged reply in the same terminal host protocol; terminal/transcripts.rs turns it into the saved-transcript shapes the frontend does parse",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

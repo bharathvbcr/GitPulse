@@ -133,7 +133,7 @@ fn the_arguments_are_bounded_at_the_wire() {
     let repo = git_repo();
     let path = repo.path().to_str().unwrap();
     for bad in [
-        json!({ "repo_path": path, "limit": 51 }),
+        json!({ "repo_path": path, "limit": crate::engine::turn_checkpoint::MAX_LIST_LIMIT + 1 }),
         json!({ "repo_path": path, "limit": 0 }),
         json!({ "repo_path": path, "id": "1".repeat(21) }),
         json!({ "repo_path": path, "unknown": true }),

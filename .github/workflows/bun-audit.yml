@@ -3,7 +3,7 @@ name: Dependency audit
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alerts or security PRs for transitive JS dependencies. The bun matrix covers
 # all primary bun.lock files (root, apps/mobile, packages/waylode-core). The
-# cargo-deny matrix covers all five primary Cargo manifests under the shared
+# cargo-deny matrix covers all six primary Cargo manifests under the shared
 # src-tauri/deny.toml policy: RustSec advisories (including unsound,
 # unmaintained and yanked crates), licences and sources. The weekly run catches
 # advisories published against unchanged lockfiles.
@@ -29,6 +29,8 @@ on:
       - "crates/waylode-gate-proxy/Cargo.lock"
       - "crates/waylode-worktree/Cargo.toml"
       - "crates/waylode-worktree/Cargo.lock"
+      - "crates/waylode-headless-tests/Cargo.toml"
+      - "crates/waylode-headless-tests/Cargo.lock"
       - ".github/workflows/bun-audit.yml"
   pull_request:
     paths:
@@ -51,6 +53,8 @@ on:
       - "crates/waylode-gate-proxy/Cargo.lock"
       - "crates/waylode-worktree/Cargo.toml"
       - "crates/waylode-worktree/Cargo.lock"
+      - "crates/waylode-headless-tests/Cargo.toml"
+      - "crates/waylode-headless-tests/Cargo.lock"
       - ".github/workflows/bun-audit.yml"
   schedule:
     - cron: "0 6 * * 1"
@@ -123,6 +127,8 @@ jobs:
             manifest-path: src-tauri/crates/waylode-protocol/Cargo.toml
           - name: waylode-gate-proxy
             manifest-path: crates/waylode-gate-proxy/Cargo.toml
+          - name: waylode-headless-tests
+            manifest-path: crates/waylode-headless-tests/Cargo.toml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -138,5 +144,6 @@ jobs:
         with:
           manifest-path: ${{ matrix.manifest-path }}
           command: check
-          arguments: --all-features
-          command-arguments: --config src-tauri/deny.toml
+          # `--config` is one of cargo-deny's own options, read before the
+          # subcommand; `check` rejects it ("unexpected argument '--config'").
+          arguments: --all-features --config src-tauri/deny.toml

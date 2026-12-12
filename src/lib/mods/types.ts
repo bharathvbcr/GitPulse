@@ -9,7 +9,7 @@ export interface ModPaletteCommand {
 }
 
 /** Wire format of a validated Rust `ModSlotNode` (`snake_case` `action_id` on button nodes). */
-export type ModSlotNodeManifest =
+export type ModSlotNode =
   | { readonly kind: "text"; readonly text: string; readonly title?: string | null; readonly tone?: SlotTone | null }
   | { readonly kind: "badge"; readonly text: string; readonly title?: string | null; readonly tone?: SlotTone | null }
   | {
@@ -22,6 +22,7 @@ export type ModSlotNodeManifest =
   | { readonly kind: "divider" }
   | { readonly kind: "progress"; readonly label: string; readonly value: number; readonly max?: number | null }
   | { readonly kind: "spacer" };
+export type ModSlotNodeManifest = ModSlotNode;
 
 export interface ModSlotContributionManifest {
   readonly id: string;

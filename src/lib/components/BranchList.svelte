@@ -224,7 +224,7 @@
 
   $effect(() => {
     const q = debouncedQuery.trim();
-    const path = $repoStore.currentPath;
+    const path = $currentRepoPath;
     const unloaded = hasUnloadedRemotes;
     const tab = activeTab;
     if (!q || !path || !unloaded || tab === "tags" || tab === "pinned") {

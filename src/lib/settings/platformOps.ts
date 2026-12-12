@@ -104,14 +104,19 @@ export function applyWorkspaceImport(
   });
 }
 
-export function listImportedMcpServers(): Promise<ImportedMcpServer[]> {
-  return invoke<ImportedMcpServer[]>("cmd_imported_mcp_servers_list");
+/** A host that answers with anything but a list has no servers to show; the card reads `.length`. */
+function importedServerList(value: unknown): ImportedMcpServer[] {
+  return Array.isArray(value) ? (value as ImportedMcpServer[]) : [];
 }
 
-export function saveImportedMcpServers(
+export async function listImportedMcpServers(): Promise<ImportedMcpServer[]> {
+  return importedServerList(await invoke<unknown>("cmd_imported_mcp_servers_list"));
+}
+
+export async function saveImportedMcpServers(
   servers: ImportedMcpServer[],
 ): Promise<ImportedMcpServer[]> {
-  return invoke<ImportedMcpServer[]>("cmd_imported_mcp_servers_save", { servers });
+  return importedServerList(await invoke<unknown>("cmd_imported_mcp_servers_save", { servers }));
 }
 
 export function exportDiagnosticsBundle(

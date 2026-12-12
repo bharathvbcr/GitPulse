@@ -138,16 +138,18 @@ describe("importing an untrusted file", () => {
   it("rejects a native theme with an unfixable ANSI or syntax color", () => {
     const unfixableAnsi = {
       schema: "waylode-theme/1",
-      name: "Black ANSI on Dark",
+      name: "Black ANSI red on Dark",
       appearance: "dark",
       colors: { base: "#0b0e17", accent: "#809eff" },
-      ansi: { black: "#000000" },
+      // A text role: ANSI black itself is the background-side neutral on a
+      // dark theme and is taken as declared.
+      ansi: { red: "#000000" },
     };
     const result = importThemeText(JSON.stringify(unfixableAnsi));
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.errors.some((error) => error.path === "--gp-ansi-black")).toBe(true);
-    expect(result.reason).toContain("--gp-ansi-black");
+    expect(result.errors.some((error) => error.path === "--gp-ansi-red")).toBe(true);
+    expect(result.reason).toContain("--gp-ansi-red");
   });
 
   it("accepts a native theme with adjustable syntax, ANSI, and colliding status colors without mutating the file", () => {

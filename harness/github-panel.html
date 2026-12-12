@@ -184,7 +184,7 @@
 
       const fixtures = {
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
-        cmd_list_branches: (a) => branches(a.repoPath),
+        cmd_count_branches: () => null, cmd_list_branches: (a) => branches(a.repoPath),
         // The panel asks which forge the origin remote names, to offer GitLab or Bitbucket
         // imports; every fixture repository is on github.com, so it names GitHub.
         cmd_forge_discover: (a) => {

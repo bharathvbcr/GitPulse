@@ -7,6 +7,7 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { formatError } from "../ui/formatError";
 import { get } from "svelte/store";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
@@ -65,7 +66,6 @@ const FALLBACK_BACKENDS: readonly MaviBackendCapabilities[] = [
     backend: "claude",
     id: "claude",
     label: "Claude Code",
-    launcher_id: null,
     installed: true,
     binary: "claude",
     supports_local: true,
@@ -73,14 +73,13 @@ const FALLBACK_BACKENDS: readonly MaviBackendCapabilities[] = [
     supports_resume: true,
     supports_live_mode_switch: true,
     supports_attachments: true,
-    local_modes: DEFAULT_LOCAL_MODES,
-    ssh_modes: DEFAULT_SSH_MODES,
+    local_modes: [...DEFAULT_LOCAL_MODES],
+    ssh_modes: [...DEFAULT_SSH_MODES],
   },
   {
     backend: "codex",
     id: "codex",
     label: "Codex",
-    launcher_id: null,
     installed: true,
     binary: "codex",
     supports_local: true,
@@ -88,8 +87,8 @@ const FALLBACK_BACKENDS: readonly MaviBackendCapabilities[] = [
     supports_resume: true,
     supports_live_mode_switch: true,
     supports_attachments: false,
-    local_modes: DEFAULT_LOCAL_MODES,
-    ssh_modes: DEFAULT_SSH_MODES,
+    local_modes: [...DEFAULT_LOCAL_MODES],
+    ssh_modes: [...DEFAULT_SSH_MODES],
   },
 ];
 
@@ -1143,7 +1142,7 @@ class MaviStore {
       } catch (error) {
         const current = this.record(key);
         if (!current || current.sessionId) return;
-        status = { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+        status = { status: "unavailable", reason: formatError(error) };
       }
     }
     // No saved transcript to show: hydrate from the bounded replay cache instead.
@@ -2037,7 +2036,7 @@ class MaviStore {
           forgotten: false,
           worktreeRemoved: false,
           branchDeleted: false,
-          error: `Couldn't stop the thread's agent: ${error instanceof Error ? error.message : String(error)}`,
+          error: `Couldn't stop the thread's agent: ${formatError(error)}`,
           notices: [],
         };
       }
@@ -2078,7 +2077,7 @@ class MaviStore {
         forgotten: false,
         worktreeRemoved: false,
         branchDeleted: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: formatError(error),
         notices: [],
       };
     }

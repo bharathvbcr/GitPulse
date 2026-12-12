@@ -210,13 +210,15 @@ describe("cloud and SSH text", () => {
 
   it("documents the headless host path with prebuilt tarball and source-build fallback", () => {
     expect(cloud).toMatch(/Headless host \(prebuilt tarball or source build\)/);
-    expect(cloud).toMatch(/--no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/);
+    // `waylode-ptyd` requires the `ptyd` feature, which `--no-default-features`
+    // turns off, so the line has to turn it back on or cargo refuses the target.
+    expect(cloud).toMatch(/--no-default-features --features ptyd --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/);
     expect(cloud).toMatch(/waylode-mcp trust/);
     expect(cloud).toMatch(/GITPULSE_SESSION_BOOTSTRAP=1/);
   });
 
   it("the documented build line names every Cargo.toml bin that does not require the gui feature", () => {
-    // The document lists the four binaries that do not require the `gui` feature.
+    // The document lists every binary that does not require the `gui` feature.
     const manifest = read("src-tauri/Cargo.toml");
     const gated = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g)].map(
       (match) => match[1],

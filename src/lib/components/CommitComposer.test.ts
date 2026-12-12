@@ -89,11 +89,15 @@ describe("CommitComposer", () => {
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
     expect(branch).toContain("Commit anyway");
-    expect(branch).toContain("handleCommit(lastAttemptQuick, approval)");
+    // The approval is read before the error is cleared: it is derived from
+    // `commitError`, and clearing that closes the block it was declared in.
+    expect(branch.indexOf("const override = approval;")).toBeGreaterThan(-1);
+    expect(branch.indexOf("const override = approval;")).toBeLessThan(branch.indexOf("commitError = null;"));
+    expect(branch).toContain("handleCommit(lastAttemptQuick, override)");
     // Every other call leaves the override undefined.
     const calls = source.match(/handleCommit\([^)]*\)/g) ?? [];
-    const overriding = calls.filter((call) => /,\s*approval\)$/.test(call));
-    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, approval)"]);
+    const overriding = calls.filter((call) => /,\s*(?:approval|override)\)$/.test(call));
+    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, override)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
     expect(source).toContain("repoStore.quickCommit(message, overrideApproval, commitOptions)");

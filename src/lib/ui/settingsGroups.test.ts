@@ -112,7 +112,7 @@ describe("tooltips", () => {
         "Terminal",
         visibleGroups("terminal", () => true),
       ),
-    ).toBe("Terminal\nTerminal dock & default new tab\nTerminal font size & scrollback\nTerminal input & rendering");
+    ).toBe("Terminal\nTerminal dock & default new tab\nDisplay & palette\nTerminal font size & scrollback\nTerminal input & rendering");
     expect(
       visibleGroups("git-code", () => true)
         .find((group) => group.label === "Hygiene")

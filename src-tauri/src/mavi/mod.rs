@@ -2941,6 +2941,8 @@ mod tests {
         run_git(&["init", "-b", "main"]);
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test User"]);
+        // Reverting a hunk is a guarded write, so the worktree must be trusted.
+        crate::test_support::trust_repo(root);
 
         let file = root.join("sample.txt");
         let original = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();

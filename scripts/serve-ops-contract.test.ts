@@ -249,9 +249,10 @@ describe("what GitPulse sends is declared by the contract", () => {
   });
 
   it("policy.check.command params are declared and complete", () => {
-    // `check_command_allowing` delegates to `check_command_on`, which builds
-    // the params for every lane; that is the function that sends them.
-    const keys = paramKeys(block(policyRs, /pub\(crate\) fn check_command_on\(/));
+    // `check_command_allowing`, `check_command_on` and the user-initiated
+    // entry all delegate to `check_command_on_with_origin`, which builds the
+    // params for every lane; that is the function that sends them.
+    const keys = paramKeys(block(policyRs, /fn check_command_on_with_origin\(/));
     expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope", "enforce_allowlist"]));
     expect(undeclared(keys, "CommandCheckParams")).toEqual([]);
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
@@ -320,8 +321,14 @@ describe("the ops GitPulse names are served", () => {
     expect(allow, "profile worker allowlist not found").not.toBeNull();
     const ops = [...allow![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(ops.filter((op) => !served.has(op))).toEqual([]);
-    expect(ops).toHaveLength(17);
-    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue"]));
+    expect(ops).toHaveLength(14);
+    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.assist.complete", "work.runs.managed.continue"]));
+    // Suggest, organize and refine run in this process now
+    // (workbench/suggest.rs, organize.rs, refine.rs), so the worker is no
+    // longer asked for them and must refuse them like any other unlisted op.
+    for (const native of ["work.enhancements.refine", "work.tasks.suggest", "work.tasks.organize"]) {
+      expect(ops, native).not.toContain(native);
+    }
   });
 
   it("what GitPulse sends work.verify.task and work.verify.get is declared, and nothing required is missing", () => {
@@ -363,7 +370,7 @@ describe("the ops GitPulse names are served", () => {
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
   });
 
-  it("what GitPulse sends work.scan.* and work.enhancements.refine is declared, and the root is always sent", () => {
+  it("what GitPulse sends work.scan.* is declared, and refine is no longer sent to the worker", () => {
     const fnBody = (name: string) => {
       const at = proposalsRs.indexOf(`pub(crate) fn ${name}(`);
       expect(at, `${name} not found`).toBeGreaterThanOrEqual(0);
@@ -376,8 +383,9 @@ describe("the ops GitPulse names are served", () => {
     const ref = paramKeys(fnBody("scan_ref_params"));
     expect(undeclared(ref, "GapScanReadParams")).toEqual([]);
     expect(missingRequired(ref, "GapScanReadParams")).toEqual([]);
-    // refine: id, request_id and expected_revision come from the generation request; the root is added by the host.
-    expect(workbenchRs).toMatch(/params\["repo_root"\] = json!\(root\);\s*return self\.worker_call\("work\.enhancements\.refine"/);
+    // refine is answered natively (workbench/refine.rs); Manvi still declares
+    // the op for other hosts, so its params stay pinned in the contract.
+    expect(workbenchRs).not.toMatch(/worker_call\("work\.enhancements\.refine"/);
     expect(declared("RefineParams")).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "repo_root"]));
   });
 
@@ -386,7 +394,11 @@ describe("the ops GitPulse names are served", () => {
     expect(aiRs).toContain('pub const OP_ASSIST_COMPLETE: &str = "work.assist.complete";');
     expect(contract.ops.optional).toContain("work.assist.complete");
     // Both the capability call and the real call, from run_cloud.
-    const body = aiRs.slice(aiRs.indexOf("fn run_manvi("));
+    // Production code only: the test module below holds reply fixtures that
+    // also carry `max_output_tokens`, and a reply is not a set of params.
+    const testsAt = aiRs.indexOf("\n#[cfg(test)]\nmod tests {");
+    expect(testsAt).toBeGreaterThan(0);
+    const body = aiRs.slice(aiRs.indexOf("fn run_manvi("), testsAt);
     const sent = [...body.matchAll(/serde_json::json!\(\{([^}]*)\}\)/g)]
       .map((m) => [...m[1].matchAll(/"(\w+)":/g)].map((k) => k[1]))
       .filter((keys) => keys.includes("max_output_tokens"));

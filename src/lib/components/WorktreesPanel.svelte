@@ -15,10 +15,8 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import ErrorNotice from "./ErrorNotice.svelte";
-  import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import Skeleton from "./Skeleton.svelte";
   import LazyMount from "./LazyMount.svelte";
-  import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import { worktreeSetupNotices, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskLeasesView, TaskScope } from "../tasks/types";
@@ -191,7 +189,6 @@
   let batchConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   /** Latest Land Queue result per repository path, preserved even when `eligibleLand` clears. */
   let batchResultsByRepo = $state<Record<string, WorktreeMergeBatchResult>>({});
-  let expandedWorktrees = $state(false);
   let inflight: AsyncGuard | null = null;
 
   const activeBatchResult = $derived(
@@ -310,7 +307,6 @@
       disarmBatchConfirm();
       batchBusy = false;
       batchActiveCount = 0;
-      expandedWorktrees = false;
     },
   );
 
@@ -1367,7 +1363,7 @@
       </div>
     {/if}
     <div class="space-y-0.5">
-      {#each previewSlice(worktrees, expandedWorktrees, LIST_PREVIEW_ROWS) as wt (wt.path)}
+      {#each worktrees as wt (wt.path)}
         {@const active = isActiveWorktree(wt)}
         {@const openTab = hasOpenTab(wt)}
         {@const isLocking = lockingPaths.has(wt.path)}
@@ -1772,14 +1768,6 @@
           {/if}
         </div>
       {/each}
-    </div>
-    <div class="px-1">
-      <ListPreviewToggle
-        class="mt-2"
-        total={worktrees.length}
-        noun="worktrees"
-        bind:expanded={expandedWorktrees}
-      />
     </div>
   {/if}
 

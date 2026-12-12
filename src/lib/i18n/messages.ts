@@ -7,10 +7,8 @@
  * Pilot subsystem: the optional-tools setup wizard chrome.
  */
 export const EN = {
-  "setup.dialogLabel": "Optional tools setup",
   "setup.title": "Set up optional tools",
   "setup.subtitle": "Code map and policy are optional",
-  "setup.close": "Close",
   "setup.step.explain": "Choose capabilities",
   "setup.step.install": "Install & verify",
   "setup.step.connect": "Connect agent",

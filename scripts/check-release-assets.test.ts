@@ -248,7 +248,9 @@ describe("installer manifest follows the release matrix", () => {
       expect(build).toBeGreaterThan(step);
       expect(job).toContain('node scripts/check-release-assets.mjs --bundle-args "$PLATFORM"');
       expect(job).toContain("PLATFORM: ${{ matrix.platform }}");
-      expect(job.slice(build)).toMatch(/args: [^\n]*\$\{\{ steps\.bundle_args\.outputs\.args \}\} -- --locked/);
+      // Further `--config` overlays (the sidecar bundle) may sit between the
+      // bundle args and the `--` that hands the rest to cargo.
+      expect(job.slice(build)).toMatch(/args: [^\n]*\$\{\{ steps\.bundle_args\.outputs\.args \}\}[^\n]* -- --locked/);
     }
   });
 });
@@ -449,15 +451,23 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the five executables this crate builds, so a sixth would be required automatically", () => {
+  it("finds the seven executables this crate builds, so an eighth would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual([
+      "waylode",
+      "waylode-browserd",
+      "waylode-github-app",
+      "waylode-hook",
+      "waylode-mcp",
+      "waylode-ptyd",
+      "wayloded",
+    ]);
   });
 });
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const BINS = ["waylode", "waylode-browserd", "waylode-github-app", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
 const WINDOWS_BINS = BINS.filter((bin) => !UNIX_ONLY_BINARIES.has(bin));
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;

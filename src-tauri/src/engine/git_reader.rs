@@ -283,9 +283,11 @@ pub struct BlameLine {
 /// One line in [`DiffPayload::text`] that matched `dc_redact::find_secret`.
 ///
 /// Deliberately carries only the 0-based line index and matched rule name —
-/// never the credential value or raw line content.
+/// never the credential value or raw line content. Named apart from
+/// `secrets::parse::SecretFinding` (a scanner finding with a path and a
+/// confidence), so the two wire shapes cannot be mistaken for one another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretFinding {
+pub struct DiffSecretFinding {
     /// 0-based line index in `DiffPayload::text` (split on `\n`).
     pub line_index: usize,
     /// The `dc_redact` rule name that matched, e.g. `"github personal access token"`.
@@ -294,7 +296,7 @@ pub struct SecretFinding {
 
 /// Scans `text` line-by-line with `dc_redact::find_secret`, returning at most
 /// [`crate::leak_scan::MAX_REPORTED_HITS`] findings alongside the total match count.
-pub(crate) fn scan_diff_secrets(text: &str) -> (Vec<SecretFinding>, usize) {
+pub(crate) fn scan_diff_secrets(text: &str) -> (Vec<DiffSecretFinding>, usize) {
     let mut findings = Vec::new();
     let mut total = 0usize;
     for (line_index, raw_line) in text.split('\n').enumerate() {
@@ -302,7 +304,7 @@ pub(crate) fn scan_diff_secrets(text: &str) -> (Vec<SecretFinding>, usize) {
         if let Some(found) = dc_redact::find_secret(line) {
             total += 1;
             if findings.len() < crate::leak_scan::MAX_REPORTED_HITS {
-                findings.push(SecretFinding {
+                findings.push(DiffSecretFinding {
                     line_index,
                     rule: found.name.to_string(),
                 });
@@ -333,7 +335,7 @@ pub struct DiffPayload {
     /// [`crate::leak_scan::MAX_REPORTED_HITS`]. `text` itself is never mutated
     /// so hunk and line staging operate on exact Git diff bytes.
     #[serde(default)]
-    pub secret_findings: Vec<SecretFinding>,
+    pub secret_findings: Vec<DiffSecretFinding>,
     /// Total number of lines in `text` that matched `dc_redact::find_secret`
     /// (may exceed `secret_findings.len()` when capped).
     #[serde(default)]
@@ -16005,10 +16007,12 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
             );
             assert_eq!(second.scanned_lines, first.scanned_lines);
 
-            git_in(
-                &root,
-                &["commit", "--allow-empty", "-m", "chore: move HEAD"],
-            );
+            // The commit has to touch a sampled file: a fast-forward that
+            // changes no sampled path reuses every per-file blame it kept, so
+            // an empty commit rightly spawns nothing.
+            std::fs::write(root.join("src/c000.rs"), "fn cold() {}\nfn warm() {}\n").unwrap();
+            git_in(&root, &["add", "-A"]);
+            git_in(&root, &["commit", "-m", "chore: move HEAD"]);
             GitReader::knowledge_report(path, None).expect("after a commit");
             assert!(blame_spawns(&root) > cold, "a moved HEAD is measured again");
         });
@@ -22535,7 +22539,7 @@ mod relocated_cli_cycle_tests {
         assert_eq!(payload.secret_findings_total, 1);
         assert_eq!(
             payload.secret_findings,
-            vec![SecretFinding {
+            vec![DiffSecretFinding {
                 line_index: 5,
                 rule: "github personal access token".to_string(),
             }]

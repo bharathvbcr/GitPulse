@@ -1533,10 +1533,14 @@ describe("maviStore rAF batching, LRU eviction, and summary cleanup", () => {
     const raf = vi.fn(() => 1);
     vi.stubGlobal("requestAnimationFrame", raf);
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
-    vi.stubGlobal("document", { hidden: true });
 
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    // The page goes hidden once the store is up: the store reads
+    // `document.hidden` when entries arrive, and a bare `{ hidden }` stub in
+    // place while its modules load would be taken for a real document by the
+    // theme and appearance stores they import.
+    vi.stubGlobal("document", { hidden: true });
 
     host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "hidden-tab", turn: 1 }) }]);
     expect(raf).not.toHaveBeenCalled();

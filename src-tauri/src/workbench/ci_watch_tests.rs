@@ -1515,7 +1515,8 @@ fn candidate_of_and_matching_watch_mavi_branches() {
 #[test]
 fn a_mavi_branch_ci_finish_records_signal_and_wakes_notifications_for_trusted_repo() {
     let world = world();
-    let _repo = world.attempt("mavi", Some("refs/heads/mavi/lifecycle-9f3a"));
+    // `attempt` adds the `refs/heads/` prefix itself.
+    let _repo = world.attempt("mavi", Some("mavi/lifecycle-9f3a"));
     let fake = Fake::new();
     fake.say(listing(vec![ci_run(
         501,

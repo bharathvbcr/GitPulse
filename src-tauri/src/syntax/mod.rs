@@ -1011,9 +1011,16 @@ mod tests {
             "supports() must not hydrate SyntaxSet"
         );
 
-        let spans = highlight("go", "package main\nfunc main() {}\n").expect("highlight go");
+        // Asked of the syntect path by name: `highlight` hands a language the
+        // native highlighter knows (Go is one) to that engine, which never
+        // loads the SyntaxSet.
+        let spans =
+            highlight_with_syntect("go", "package main\nfunc main() {}\n").expect("highlight go");
         assert!(!spans.is_empty());
-        assert!(is_syntax_set_loaded(), "highlight() must hydrate SyntaxSet");
+        assert!(
+            is_syntax_set_loaded(),
+            "a syntect highlight must hydrate SyntaxSet"
+        );
 
         assert!(trim_idle(), "first trim_idle should drop loaded SyntaxSet");
         assert!(!is_syntax_set_loaded(), "SyntaxSet should be dropped");
@@ -1022,7 +1029,8 @@ mod tests {
             "second trim_idle should report nothing to drop"
         );
 
-        let reloaded = highlight("go", "package main\nfunc main() {}\n").expect("reload go");
+        let reloaded =
+            highlight_with_syntect("go", "package main\nfunc main() {}\n").expect("reload go");
         assert_eq!(
             reloaded, spans,
             "reloaded SyntaxSet must produce identical spans"

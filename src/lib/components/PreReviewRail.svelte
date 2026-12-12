@@ -207,7 +207,7 @@
                 <span class="truncate text-textMuted" title={finding.file_path}>
                   {findingBasename(finding.file_path)}
                 </span>
-                <span class="shrink-0 text-textMuted/80">
+                <span class="shrink-0 text-textMuted">
                   {findingLocationLabel(finding)}
                 </span>
               </div>

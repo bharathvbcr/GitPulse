@@ -47,6 +47,7 @@
             held.get(args.cancelToken)?.({ matches: [match("src/a.ts", 3, "partial")], files: 1, truncated: true, truncated_reason: "cancelled", revision: null });
             held.delete(args.cancelToken);
             return true;
+          case "cmd_count_branches": return null;
           case "cmd_list_branches": return [];
           case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": return [];
           case "cmd_stash_list": return { entries: [], truncated: false };

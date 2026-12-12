@@ -17,7 +17,7 @@ import { formatDirtyFilesBadge } from "@/inbox/filterSessions";
 import { deriveCapabilityBadges, getSessionDirtyFileCount } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
-import { Button, MonoText, ScreenLayout } from "@/ui";
+import { Button, MONO_FONT_FAMILY, MonoText, ScreenLayout } from "@/ui";
 
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
@@ -332,7 +332,7 @@ const styles = StyleSheet.create({
   },
   streamMetaWrap: { flex: 1 },
   streamTitle: { color: colors.text, fontSize: 13, fontWeight: "800" },
-  streamSub: { color: colors.textMuted, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  streamSub: { color: colors.textMuted, fontFamily: MONO_FONT_FAMILY, fontSize: 11, marginTop: 2 },
   streamBtn: {
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
@@ -379,7 +379,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.4,
   },
   gitBranch: {
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 12,
     fontWeight: "700",
     color: colors.accent,
@@ -412,7 +412,7 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
   topFileStatus: {
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 11,
     fontWeight: "800",
     color: colors.warning,
@@ -420,7 +420,7 @@ const styles = StyleSheet.create({
   },
   topFilePath: {
     flex: 1,
-    fontFamily: "Courier",
+    fontFamily: MONO_FONT_FAMILY,
     fontSize: 12,
     color: colors.text,
   },

@@ -39,9 +39,17 @@ const cargoToml = readFileSync(join(REPO_ROOT, "src-tauri/Cargo.toml"), "utf8");
 const tauriConf = readFileSync(join(REPO_ROOT, "src-tauri/tauri.conf.json"), "utf8");
 const tauriRunner = readFileSync(join(REPO_ROOT, "scripts/tauri.mjs"), "utf8");
 
-const declaredBinaries = [...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(
-  (match) => match[1],
-);
+const sidecarsConfPath = join(REPO_ROOT, "src-tauri/tauri.sidecars.conf.json");
+/** Bundled sidecars (`externalBin`) land beside the helpers and are signed with them. */
+const sidecarBinaries: string[] = existsSync(sidecarsConfPath)
+  ? ((JSON.parse(readFileSync(sidecarsConfPath, "utf8")).bundle?.externalBin ?? []) as string[]).map(
+      (entry) => entry.split("/").pop() ?? entry,
+    )
+  : [];
+const declaredBinaries = [
+  ...[...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map((match) => match[1]),
+  ...sidecarBinaries,
+];
 const MAIN_BINARY = /"mainBinaryName"\s*:\s*"([^"]+)"/.exec(tauriConf)?.[1] ?? "";
 const helpers = declaredBinaries.filter((bin) => bin !== MAIN_BINARY);
 

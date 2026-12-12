@@ -2129,7 +2129,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if trimmed.is_empty() {
             return Ok(None);
         }
-        if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        // Control characters are looked for in the value as given: trimming
+        // first would quietly accept `key\r` as `key`.
+        if trimmed.starts_with('-') || key.chars().any(char::is_control) {
             return Err("Signing key cannot start with '-' or contain control characters".into());
         }
         Ok(Some(trimmed.to_string()))
@@ -15658,7 +15660,21 @@ mod cooperative_cancel_tests {
         run_git(dir.path(), &["commit", "-m", "commit b"]);
         let c2 = run_git(dir.path(), &["rev-parse", "HEAD"]);
 
-        // Install a slow post-commit hook so cherry-pick stays in flight long
+        // Replay onto a sibling of `base`, not `base` itself. The native
+        // sequencer fast-forwards a pick whose parent is already the tip, so
+        // a replay onto the commits' own parent creates no commit and never
+        // runs the post-commit hook this test parks the rebase in.
+        run_git(dir.path(), &["checkout", "-b", "cancel-onto", &base]);
+        std::fs::write(dir.path().join("side.txt"), "side\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(
+            dir.path(),
+            &["commit", "-m", "sibling of the replayed range"],
+        );
+        let base = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        run_git(dir.path(), &["checkout", "feature/cancel-test"]);
+
+        // Install a slow post-commit hook so the replay stays in flight long
         // enough for cancel_rebase to interrupt it and verify rollback.
         let sentinel = dir.path().join(".git/rebase-hook-entered");
         let hook_path = dir.path().join(".git/hooks/post-commit");
@@ -15691,6 +15707,13 @@ mod cooperative_cancel_tests {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while !sentinel.exists() {
+            if worker.is_finished() {
+                let ended = worker.join().expect("rebase worker panicked");
+                panic!(
+                    "the rebase ended before its post-commit hook ran: {:?}",
+                    ended.map(|_| ()).map_err(|e| e.message().to_string())
+                );
+            }
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for cherry-pick post-commit hook to start"

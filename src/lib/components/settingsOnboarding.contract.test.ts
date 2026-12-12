@@ -54,8 +54,13 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   const shortcuts = read("ShortcutsModal.svelte");
 
   it("both dialogs ignore an IME Escape", () => {
-    expect(settings).toContain("isDialogEscape(e) && onClose?.()");
-    expect(shortcuts).toContain("isDialogEscape(e) && close()");
+    // Both are the shared Dialog now, whose one Escape rule is the IME-aware
+    // helper; neither keeps a key handler of its own for closing.
+    const dialog = read("Dialog.svelte");
+    expect(dialog).toContain("return dismissable && isDialogEscape(event);");
+    expect(dialog).toContain("if (!closesOnKey(event, dismissable)) return;");
+    expect(settings).toMatch(/<Dialog\b[^>]*\bonclose=\{onClose\}/);
+    expect(shortcuts).toMatch(/<Dialog\b[^>]*\bonclose=\{close\}/);
     expect(settings).not.toContain('e.key === "Escape" && onClose');
     expect(shortcuts).not.toContain('e.key === "Escape" && close');
   });
@@ -65,7 +70,7 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   });
 
   it("the '?' shortcut stands down while another modal is open", () => {
-    expect(shortcuts).toContain("!isOpen && !isModalOccupied()");
+    expect(shortcuts).toMatch(/!isOpen &&\s*!isModalOccupied\(\)/);
   });
 });
 
@@ -164,7 +169,9 @@ describe("Run setup from Settings (SO-3)", () => {
   });
 
   it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {
-    expect(wizard).toContain("style=\"z-index: {LAYERS.PROMPT}\"");
+    // Through the shared Dialog's `layer`, which is what it writes as z-index.
+    expect(wizard).toMatch(/<Dialog\b[^>]*\blayer=\{LAYERS\.PROMPT\}/);
+    expect(read("Dialog.svelte")).toContain('style="z-index: {layer};"');
     expect(wizard).not.toMatch(/\bz-50\b/);
   });
 });

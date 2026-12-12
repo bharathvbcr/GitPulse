@@ -150,7 +150,7 @@ export interface MaviBackendCapabilities {
   readonly backend: MaviBackend;
   readonly id: string;
   readonly label: string;
-  readonly launcher_id?: string | null;
+  readonly launcher_id?: string;
   readonly installed: boolean;
   readonly binary: string;
   readonly supports_local: boolean;
@@ -158,8 +158,8 @@ export interface MaviBackendCapabilities {
   readonly supports_resume: boolean;
   readonly supports_live_mode_switch: boolean;
   readonly supports_attachments: boolean;
-  readonly local_modes: readonly string[];
-  readonly ssh_modes: readonly string[];
+  readonly local_modes: string[];
+  readonly ssh_modes: string[];
 }
 
 /** `MaviTranscriptState` in src-tauri/src/mavi/history.rs. */

@@ -296,9 +296,13 @@ describe("visibility", () => {
     h.setHidden(true);
     h.advance(60_000);
     h.setHidden(false);
+    // `createAdaptiveTimer` schedules the catch-up tick on rejoin (staggered,
+    // never run inside the visibility event itself), so what is on screen is
+    // current just after someone looks at it.
+    expect(pollCount(), "the catch-up is scheduled, not synchronous").toBe(0);
+    expect(h.liveTimers).toBe(1);
+    h.fire();
     await Promise.resolve();
-    // `createAdaptiveTimer` runs the tick immediately on rejoin, so what is
-    // on screen is current at the moment someone looks at it.
     expect(pollCount()).toBe(1);
     live.dispose();
   });

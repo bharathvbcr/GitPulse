@@ -640,6 +640,10 @@ fn push_planned_classifies_non_fast_forward_only_when_not_forced() {
     run_git(bare.path(), &["init", "--bare", "-b", "main"]);
 
     let repo_a = crate::test_support::git_repo();
+    // The fixture is an empty repository: `main` needs a commit to be pushed.
+    std::fs::write(repo_a.path().join("base.txt"), "base\n").unwrap();
+    run_git(repo_a.path(), &["add", "base.txt"]);
+    run_git(repo_a.path(), &["commit", "-m", "base commit"]);
     run_git(
         repo_a.path(),
         &["remote", "add", "origin", bare.path().to_str().unwrap()],

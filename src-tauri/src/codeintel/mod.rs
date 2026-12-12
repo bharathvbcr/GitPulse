@@ -325,6 +325,10 @@ fn merge_source_freshness(left: SourceFreshness, right: SourceFreshness) -> Sour
     }
 }
 
+fn legacy_status_source_freshness() -> SourceFreshness {
+    SourceFreshness::unverified("this status was recorded before source_freshness existed")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelStatus {
     pub available: bool,
@@ -334,6 +338,8 @@ pub struct CodeintelStatus {
     pub freshness_reason: Option<String>,
     /// Structured 4-field whole-tree freshness object (`fresh`, `generation_id`,
     /// `reason`, `verified_age_ms`), matching `devmap mcp` and `devmap status --json`.
+    /// A payload written before the object existed reads as unverified.
+    #[serde(default = "legacy_status_source_freshness")]
     pub source_freshness: SourceFreshness,
     #[serde(default)]
     pub analyzer_freshness: Option<bool>,
