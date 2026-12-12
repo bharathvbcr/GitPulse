@@ -133,7 +133,7 @@ provenance=""
 case "$stamp" in
   "release "*)
     rel="${stamp#release }"
-    provenance=" Installed from verified prebuilt release (${rel%% *})." ;;
+    provenance=" Installed from verified prebuilt release (${rel%% *}), which is UNVERIFIED against the repo's pin${pin:+ (${pin:0:12})}; treat graph answers as unverified unless confirmed compatible." ;;
   "source "*)
     built="${stamp#source }"
     if [ -z "$pin" ]; then provenance=" Could not read the repo's pin from .github/workflows/ci.yml, so whether this build matches it is UNVERIFIED."

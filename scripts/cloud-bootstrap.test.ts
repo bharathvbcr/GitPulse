@@ -308,13 +308,12 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     expect(text).not.toMatch(/no Linux build is published|desktop-only|not available in remote sessions/);
   });
 
-  it("recognizes a verified prebuilt release stamp as valid provenance", () => {
+  it("reports prebuilt release provenance while keeping UNVERIFIED status against the repo pin", () => {
     const s = sandbox();
     s.installDevmap("true", `release v0.3.0 ${"a".repeat(64)}`);
     const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
-    expect(text).toMatch(/DevMap is available \(devmap 9\.9\.9\)/);
-    expect(text).toMatch(/Installed from verified prebuilt release \(v0\.3\.0\)/);
-    expect(text).not.toMatch(/WARNING|UNVERIFIED/);
+    expect(text).toMatch(/DevMap is present \(devmap 9\.9\.9\) .*not verified to match the repo/);
+    expect(text).toMatch(/Installed from verified prebuilt release \(v0\.3\.0\), which is UNVERIFIED/);
   });
 
   it("reports the version and the probe's answer, and does not call that trusted", () => {
@@ -700,6 +699,67 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     });
     expect(fallback.status).toBe(0);
     expect(lastLine(fallback.stdout)).toMatch(/^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/);
+
+    // Checksum-valid but unrunnable prebuilt binary (e.g. missing interpreter) falls back to cargo without stamping.
+    const s3 = sandbox();
+    const brokenPkg = path.join(s3.dir, "broken-pkg");
+    mkdirSync(brokenPkg, { recursive: true });
+    writeFileSync(path.join(brokenPkg, "devmap"), "#!/this-interpreter-does-not-exist\n");
+    chmodSync(path.join(brokenPkg, "devmap"), 0o755);
+    const brokenArchive = path.join(s3.dir, "devmap-cli-broken.tar.gz");
+    expect(spawnSync("tar", ["-czf", brokenArchive, "-C", brokenPkg, "devmap"]).status).toBe(0);
+    const brokenSha = createHash("sha256").update(readFileSync(brokenArchive)).digest("hex");
+    s3.stub("curl", `out=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\ncp "${brokenArchive}" "$out"`);
+    s3.stub("cargo", cargoOk);
+    const brokenRun = s3.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      DEVMAP_RELEASE_TAG: "v0.3.1",
+      DEVMAP_RELEASE_SHA256: brokenSha,
+      DEVMAP_RELEASE_URL: url,
+    });
+    expect(brokenRun.status).toBe(0);
+    expect(lastLine(brokenRun.stdout)).toMatch(/^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/);
+    expect(readFileSync(path.join(s3.home, "state/stamp"), "utf8").trim()).toMatch(/^source /);
+  });
+
+  it("invalidates the existing waylode-headless stamp before replacing binaries on upgrade", () => {
+    const s = sandbox();
+    const makeArchive = (ver: string) => {
+      const pkgDir = path.join(s.dir, `pkg-${ver}`);
+      mkdirSync(pkgDir, { recursive: true });
+      for (const bin of ["waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]) {
+        const p = path.join(pkgDir, bin);
+        writeFileSync(p, `#!/bin/bash\necho "${bin} ${ver}"\n`);
+        chmodSync(p, 0o755);
+      }
+      const archive = path.join(s.dir, `Waylode_${ver}_linux_x86_64_headless.tar.gz`);
+      expect(spawnSync("tar", ["-czf", archive, "-C", pkgDir, "waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]).status).toBe(0);
+      const sha = createHash("sha256").update(readFileSync(archive)).digest("hex");
+      return { archive, sha };
+    };
+    const a = makeArchive("0.2.6");
+    const b = makeArchive("0.2.7");
+    s.stub("cargo", cargoOk);
+    s.stub("curl", `out=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\ncp "${a.archive}" "$out"`);
+    const first = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      WAYLODE_HEADLESS_VERSION: "0.2.6",
+      WAYLODE_HEADLESS_SHA256: a.sha,
+    });
+    expect(first.status).toBe(0);
+    expect(existsSync(path.join(s.home, "state/waylode-headless.stamp"))).toBe(true);
+
+    // Simulate a mid-upgrade failure on the 4th binary so the first three are replaced and the 4th fails.
+    s.stub("curl", `out=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\ncp "${b.archive}" "$out"`);
+    s.stub("install", `case "$*" in *waylode-ptyd*) exit 1 ;; *) exec /usr/bin/install "$@" ;; esac`);
+    const failedUpgrade = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      WAYLODE_HEADLESS_VERSION: "0.2.7",
+      WAYLODE_HEADLESS_SHA256: b.sha,
+    });
+    expect(failedUpgrade.status).toBe(0);
+    expect(failedUpgrade.stdout).toMatch(/waylode-headless: UNAVAILABLE: cannot install waylode-ptyd/);
+    expect(existsSync(path.join(s.home, "state/waylode-headless.stamp"))).toBe(false);
   });
 });
 

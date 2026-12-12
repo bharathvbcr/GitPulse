@@ -185,11 +185,11 @@ fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
     )
 }
 
-fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
-    if let Err(reason) = platform_supported(tool) {
-        return ReleaseAvailability::Unavailable { reason };
-    }
-    let target = platform_target();
+fn release_urls_for_target(
+    table: &[PinnedRelease],
+    tool: ExternalTool,
+    target: &str,
+) -> ReleaseAvailability {
     match pinned_for(table, tool, target) {
         Some(pin) => ReleaseAvailability::Available {
             asset_url: pinned_asset_url(tool, pin),
@@ -205,6 +205,13 @@ fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvaila
             ),
         },
     }
+}
+
+fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
+    if let Err(reason) = platform_supported(tool) {
+        return ReleaseAvailability::Unavailable { reason };
+    }
+    release_urls_for_target(table, tool, platform_target())
 }
 
 pub fn release_urls(tool: ExternalTool) -> ReleaseAvailability {
@@ -1305,7 +1312,7 @@ mod tests {
                 "manvi-linux-arm64",
             ),
         ] {
-            match release_urls_in(&pins, tool, target, None) {
+            match release_urls_for_target(&pins, tool, target) {
                 ReleaseAvailability::Available {
                     asset_name, sha256, ..
                 } => {

@@ -194,8 +194,9 @@ place_binary() { # $1 = source file
 }
 
 report_ok() { # $1 = how
-  local ver
-  ver="$("$BIN_DIR/devmap" --version 2>&1 | head -n 1 || true)"
+  local out ver
+  out="$(run_bounded 10 "$BIN_DIR/devmap" --version 2>&1)" || unavailable "installed binary failed to run --version"
+  ver="$(printf '%s\n' "$out" | head -n 1)"
   [ -n "$ver" ] || unavailable "installed binary failed to run --version"
   if [ -n "$MCP_STATUS" ]; then echo "$MCP_STATUS"; fi
   echo "devmap: AVAILABLE $ver at $BIN_DIR/devmap ($1)"
@@ -269,6 +270,7 @@ install_waylode_headless() {
       return 0
     fi
   done
+  rm -f "$HEADLESS_STAMP"
   for bin in waylode-hook waylode-mcp wayloded waylode-ptyd; do
     install -m 0755 "$tmp_dir/extract/$bin" "$BIN_DIR/$bin" || { rm -rf "$tmp_dir"; MCP_STATUS="waylode-headless: UNAVAILABLE: cannot install $bin into $BIN_DIR"; return 0; }
   done
@@ -315,10 +317,14 @@ if [ -n "$DEVMAP_REL_TAG" ] || [ -n "$DEVMAP_REL_SHA" ] || [ -n "$DEVMAP_REL_URL
       if [ "$extract_ok" = 1 ]; then
         dm_bin="$(find "$dm_tmp/extract" -type f -name devmap | head -n 1 || true)"
         if [ -n "$dm_bin" ]; then
-          place_binary "$dm_bin"
-          rm -rf "$dm_tmp"
-          write_stamp "$DEVMAP_REL_STAMP"
-          report_ok "installed from verified prebuilt release $DEVMAP_REL_TAG"
+          dm_stage="$BIN_DIR/.devmap.prebuilt.$$"
+          if install -m 0755 "$dm_bin" "$dm_stage" && run_bounded 10 "$dm_stage" --version >/dev/null 2>&1; then
+            mv -f "$dm_stage" "$BIN_DIR/devmap"
+            rm -rf "$dm_tmp"
+            write_stamp "$DEVMAP_REL_STAMP"
+            report_ok "installed from verified prebuilt release $DEVMAP_REL_TAG"
+          fi
+          rm -f "$dm_stage"
         fi
       fi
       rm -rf "$dm_tmp"
