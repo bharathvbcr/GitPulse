@@ -232,7 +232,8 @@
   let offsetY = $derived(rowTop(rowOffsets, win.start));
 
   function treeItemId(row: FlatRow): string {
-    return `branch-tree-item-${encodeURIComponent(row.key).replaceAll("%", "_")}`;
+    const encoded = row.key.replace(/[^A-Za-z0-9-]/g, (ch) => `_${ch.codePointAt(0)!.toString(16)}_`);
+    return `branch-tree-item-${encoded}`;
   }
 
   // Only expose aria-activedescendant when the active row is currently mounted
@@ -562,7 +563,10 @@
     // arrow key pressed before the first scroll's event landed was measured
     // against a stale offset and left its row clipped at the edge.
     const top = scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX);
-    if (top !== null) containerEl.scrollTo({ top });
+    if (top !== null) {
+      containerEl.scrollTo({ top });
+      scrollTop = containerEl.scrollTop;
+    }
   }
 
   async function submitCreate() {
@@ -1099,7 +1103,7 @@
     !branch.is_current &&
     !branch.is_default}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <!-- Justified: keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
   <div
     id={treeItemId(row)}
     role="treeitem"
@@ -1219,7 +1223,7 @@
 
 {#snippet tagRow(row: TagRow, globalIdx: number, isRowSelected: boolean)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <!-- Justified: keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
   <div
     id={treeItemId(row)}
     role="treeitem"
@@ -1259,7 +1263,7 @@
 {#snippet folderHeader(row: FolderHeaderRow, globalIdx: number, isRowSelected: boolean)}
   {@const closed = isCollapsed(row.folderId, "local")}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <!-- Justified: keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
   <div
     id={treeItemId(row)}
     role="treeitem"
@@ -1287,7 +1291,7 @@
 {#snippet sectionHeader(row: SectionHeaderRow, globalIdx: number, isRowSelected: boolean)}
   {@const closed = isCollapsed(row.sectionId, row.section.kind)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- Keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
+  <!-- Justified: keyboard activation is owned by the role="tree" container via aria-activedescendant. -->
   <div
     id={treeItemId(row)}
     role="treeitem"
@@ -1425,7 +1429,11 @@
       {#if query}
         <button
           type="button"
-          onclick={() => { query = ""; debouncedQuery = ""; }}
+          onclick={() => {
+            applyFilter.cancel();
+            query = "";
+            debouncedQuery = "";
+          }}
           title="Clear filter"
           aria-label="Clear branch filter"
           class="text-textMuted hover:text-textPrimary p-0.5"
@@ -1531,7 +1539,7 @@
 
   <!-- Virtual Scroller Container -->
   <div class="relative flex-1 min-h-0">
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_static_element_interactions -->
   <!-- Justified: `tree` is a composite widget role, so it is required to be
        focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
        View) with aria-activedescendant pointing to the active treeitem. -->
@@ -1539,10 +1547,10 @@
     bind:this={containerEl}
     bind:clientHeight={viewportHeight}
     onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
-    role="tree"
-    aria-label="Branch list"
-    aria-activedescendant={activeDescendantId}
-    tabindex="0"
+    role={allRows.length > 0 ? "tree" : undefined}
+    aria-label={allRows.length > 0 ? "Branch list" : undefined}
+    aria-activedescendant={allRows.length > 0 ? activeDescendantId : undefined}
+    tabindex={allRows.length > 0 ? 0 : undefined}
     onfocus={() => {
       if (selectedIndex < 0 && allRows.length > 0) {
         selectedIndex = Math.min(win.start, allRows.length - 1);

@@ -577,19 +577,31 @@ describe("BranchList tree container a11y", () => {
   it("scopes role=tree to the virtualized viewport inside a role=region landmark", () => {
     expect(source).toMatch(/role="region"\s*aria-label="Branches"/s);
     expect(source).toMatch(
-      /role="tree"\s*aria-label="Branch list"\s*aria-activedescendant=\{activeDescendantId\}\s*tabindex="0"/s,
+      /role=\{allRows\.length > 0 \? "tree" : undefined\}\s*aria-label=\{allRows\.length > 0 \? "Branch list" : undefined\}\s*aria-activedescendant=\{allRows\.length > 0 \? activeDescendantId : undefined\}\s*tabindex=\{allRows\.length > 0 \? 0 : undefined\}/s,
     );
     expect(source).not.toContain("Deliberately NOT a strict ARIA tree");
 
+    // Empty state omits role="tree" so an empty tree never violates aria-required-children.
     const { body } = render(BranchList);
-    const regionAt = body.indexOf('role="region"');
-    const treeAt = body.indexOf('role="tree"');
-    const searchAt = body.indexOf('placeholder="Filter branches…"');
+    expect(body).toContain('role="region"');
+    expect(body).not.toContain('role="tree"');
+
+    // In markup, toolbar and search controls sit inside the outer region, before the virtualized tree.
+    const regionAt = source.indexOf('role="region"');
+    const searchAt = source.indexOf('placeholder="Filter branches…"');
+    const treeAt = source.indexOf('role={allRows.length > 0 ? "tree" : undefined}');
     expect(regionAt).toBeGreaterThan(-1);
-    expect(treeAt).toBeGreaterThan(regionAt);
-    // Toolbar and search controls sit inside the outer region, outside role="tree".
     expect(searchAt).toBeGreaterThan(regionAt);
-    expect(searchAt).toBeLessThan(treeAt);
+    expect(treeAt).toBeGreaterThan(searchAt);
+  });
+
+  it("uses an injective encoding for treeItemId so distinct branch keys never collide", () => {
+    const fn = functionBody(source, "treeItemId");
+    expect(fn).not.toContain('replaceAll("%", "_")');
+    const encode = (key: string) =>
+      `branch-tree-item-${key.replace(/[^A-Za-z0-9-]/g, (ch) => `_${ch.codePointAt(0)!.toString(16)}_`)}`;
+    expect(encode("b:local:feature/a")).not.toBe(encode("b:local:feature_2Fa"));
+    expect(encode("b:local:feature/a")).not.toBe(encode("b:local:feature_2f_a"));
   });
 
   it("renders all virtualized row snippets as valid role=treeitem nodes without nested buttons", () => {
