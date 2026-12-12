@@ -715,7 +715,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, ACP, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}

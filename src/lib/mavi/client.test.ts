@@ -68,6 +68,17 @@ describe("maviClient", () => {
     ]);
   });
 
+  it("forwards backend and launcherId on StartRequest", async () => {
+    const codexReq = { repoPath: "/r", mode: "ask" as const, backend: "codex" as const };
+    const acpReq = { repoPath: "/r", mode: "edit" as const, backend: "acp" as const, launcherId: "my-acp" };
+    await maviClient.start(codexReq);
+    await maviClient.start(acpReq);
+    expect(calls.invoke).toEqual([
+      ["cmd_mavi_start", { request: codexReq }],
+      ["cmd_mavi_start", { request: acpReq }],
+    ]);
+  });
+
   it("orders the modes from least authority to most, Bypass last", () => {
     expect(MAVI_MODES.map((m) => m.id)).toEqual(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
   });

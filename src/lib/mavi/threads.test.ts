@@ -66,6 +66,21 @@ describe("thread records in storage", () => {
     ]);
   });
 
+  it("persists valid backend and launcherId and drops invalid values", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-t", { backend: "codex", lastActivityAt: 3 }),
+      record("acp-t", { backend: "acp", launcherId: "my-acp", lastActivityAt: 2 }),
+      record("bad-t", { backend: "unknown" as never, launcherId: "   ", lastActivityAt: 1 }),
+    ]);
+    const read = readThreadRecords(storage);
+    expect(read.find((r) => r.key === "codex-t")).toMatchObject({ backend: "codex" });
+    expect(read.find((r) => r.key === "codex-t")?.launcherId).toBeUndefined();
+    expect(read.find((r) => r.key === "acp-t")).toMatchObject({ backend: "acp", launcherId: "my-acp" });
+    expect(read.find((r) => r.key === "bad-t")?.backend).toBeUndefined();
+    expect(read.find((r) => r.key === "bad-t")?.launcherId).toBeUndefined();
+  });
+
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
     const storage = new MemoryStorage();
     expect(readThreadRecords(null)).toEqual([]);

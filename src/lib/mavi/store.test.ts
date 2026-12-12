@@ -235,6 +235,45 @@ describe("maviStore", () => {
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
   });
 
+  it("forwards and persists backend and launcherId across create and resume", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      backend: "codex",
+      firstMessage: "run codex",
+    });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex" });
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(codexKey)).toMatchObject({ backend: "codex" });
+
+    host.status!(summary("s1", { phase: "ended" }));
+    await store.resume(codexKey);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex" });
+
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo-acp" },
+      mode: "edit",
+      backend: "acp",
+      launcherId: "custom-acp",
+      firstMessage: "run acp",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo-acp",
+      backend: "acp",
+      launcherId: "custom-acp",
+    });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "custom-acp" });
+
+    host.status!(summary("s3", { phase: "ended" }));
+    await store.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo-acp",
+      backend: "acp",
+      launcherId: "custom-acp",
+    });
+  });
+
   it("adopts a terminal's conversation under its first prompt's title, and reuses the thread it came from", async () => {
     const store = await freshStore();
     host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "Refactor the parser", turn: 1 }) }] });

@@ -29,7 +29,9 @@
     document.documentElement.classList.remove("dark");
     document.documentElement.classList.add("light");
   }
-  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], errors: [] };
+  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], starts: [], errors: [] };
+  let startErrorMode = params.get("startError") ?? "";
+  let repoTrusted = startErrorMode !== "trust";
   let liveSeq = 1000;
   const show = () => { const el = document.getElementById("result"); el.textContent = JSON.stringify(calls); };
   addEventListener("error", e => { calls.errors.push(e.message); show(); });
@@ -214,6 +216,72 @@
         return { repo: args.repoPath, state_dir: `${args.repoPath}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
       case "cmd_devmap_maybe_refresh":
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
+      case "cmd_mavi_start": {
+        const request = args?.request ?? {};
+        calls.starts.push(request);
+        show();
+        if (startErrorMode === "trust" && !repoTrusted) {
+          throw {
+            kind: "repository_trust_required",
+            message: "This repository is not trusted for agents.",
+            detail: { path: request.repoPath ?? ROOT },
+          };
+        }
+        if (startErrorMode === "missing_cli") {
+          throw new Error("Claude Code is not installed, or not on the PATH Waylode sees.");
+        }
+        const id = `mavi-new-${calls.starts.length}`;
+        const started = summary(id, "idle", {
+          backend: request.backend ?? "claude",
+          mode: request.mode ?? "ask",
+          model: request.model ?? null,
+          touched: [],
+        });
+        sessionStates.set(id, { phase: "idle", extra: started });
+        return started;
+      }
+      case "cmd_repository_trust":
+        return {
+          path: args?.repoPath ?? ROOT,
+          git_dir: `${args?.repoPath ?? ROOT}/.git`,
+          common_dir: `${args?.repoPath ?? ROOT}/.git`,
+          identity: "harness-repo",
+          scope: repoTrusted ? "repository" : "inert",
+          worktrees: 1,
+        };
+      case "cmd_grant_repository_trust":
+        repoTrusted = true;
+        return true;
+      case "cmd_custom_launchers_list":
+        return [
+          {
+            id: "goose-acp",
+            label: "Goose ACP",
+            binary: "goose-acp",
+            args: ["--stdio"],
+            env: {},
+            mode: "acp",
+            ready_pattern: null,
+          },
+          {
+            id: "opencode-acp",
+            label: "OpenCode ACP",
+            binary: "opencode",
+            args: ["acp"],
+            env: {},
+            mode: "acp",
+            ready_pattern: null,
+          },
+          {
+            id: "plain-term",
+            label: "Terminal Helper",
+            binary: "helper",
+            args: [],
+            env: {},
+            mode: "terminal",
+            ready_pattern: null,
+          },
+        ];
       case "cmd_mavi_list":
         return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION)];
       case "cmd_mavi_events": {
@@ -330,7 +398,23 @@
           "docs/MAVI.md",
         ];
       case "cmd_agent_models": {
-        const launcher = args?.launcher === "agy" ? "agy" : "claude";
+        const launcher = args?.launcher === "agy" ? "agy" : args?.launcher === "codex" ? "codex" : "claude";
+        if (launcher === "codex") {
+          return {
+            launcher: "codex",
+            models: [
+              { id: "gpt-5-codex", label: "GPT-5 Codex", source: "cli" },
+              { id: "o3", label: "o3", source: "cli" },
+            ],
+            listing: "listed",
+            command: "codex models",
+            fetched_at: Date.now(),
+            cached: false,
+            skipped: 0,
+            truncated: false,
+            error: null,
+          };
+        }
         if (launcher === "agy") {
           return {
             launcher: "agy",
