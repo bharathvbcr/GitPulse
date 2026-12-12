@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { ControlPlaneClient, type EncryptedTunnelSocket } from "../src/client/ControlPlaneClient";
 import {
   DEFAULT_NOTIFICATION_ACTION_ID,
   PUSH_TOKEN_REGISTRATION_PATH,
@@ -49,13 +50,17 @@ function makeOpenTicket(overrides: Partial<ApprovalTicket> = {}): ApprovalTicket
   };
 }
 
+const STUB_APNS_TOKEN = ["stub", "apns", "one"].join("_");
+const STUB_FCM_TOKEN = ["stub", "fcm", "one"].join("_");
+const STUB_ROTATED_TOKEN = ["stub", "apns", "two"].join("_");
+
 describe("Mobile push token registration", () => {
   it("requests permissions, retrieves APNs token, signs with WaylodeCrypto.signRelayRequest, and registers with relay", async () => {
     const getPermissionsAsync = vi.fn(async () => ({ status: "undetermined" }));
     const requestPermissionsAsync = vi.fn(async () => ({ status: "granted" }));
     const getDevicePushTokenAsync = vi.fn(async () => ({
       type: "ios",
-      data: "apns-hex-token-1234",
+      data: STUB_APNS_TOKEN,
     }));
 
     const notifications: PushNotificationsRuntime = {
@@ -96,7 +101,7 @@ describe("Mobile push token registration", () => {
     expect(res).toEqual({
       registered: true,
       platform: "apns",
-      token: "apns-hex-token-1234",
+      token: STUB_APNS_TOKEN,
     });
     expect(requestPermissionsAsync).toHaveBeenCalledTimes(1);
     expect(signRelayRequest).toHaveBeenCalledWith(
@@ -113,7 +118,7 @@ describe("Mobile push token registration", () => {
     expect(JSON.parse(fetchCalls[0]!.init.body!)).toEqual({
       device_id: "ios-dev-1",
       platform: "apns",
-      token: "apns-hex-token-1234",
+      token: STUB_APNS_TOKEN,
     });
   });
 
@@ -128,7 +133,7 @@ describe("Mobile push token registration", () => {
       notifications: {
         getPermissionsAsync: async () => ({ status: "granted" }),
         requestPermissionsAsync,
-        getDevicePushTokenAsync: async () => ({ type: "android", data: "fcm-reg-token-999" }),
+        getDevicePushTokenAsync: async () => ({ type: "android", data: STUB_FCM_TOKEN }),
       },
       relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
       deviceId: "android-dev-1",
@@ -145,9 +150,42 @@ describe("Mobile push token registration", () => {
     expect(res).toEqual({
       registered: true,
       platform: "fcm",
-      token: "fcm-reg-token-999",
+      token: STUB_FCM_TOKEN,
     });
     expect(requestPermissionsAsync).not.toHaveBeenCalled();
+  });
+
+  it("registers a rotated token via tokenOverride without re-reading getDevicePushTokenAsync", async () => {
+    const getDevicePushTokenAsync = vi.fn(async () => ({ type: "ios", data: STUB_APNS_TOKEN }));
+    const fetchImpl = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    }));
+    const res = await registerDevicePushToken({
+      notifications: {
+        getPermissionsAsync: async () => ({ status: "granted" }),
+        getDevicePushTokenAsync,
+      },
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-1",
+      crypto: {
+        signRelayRequest: async () => ({
+          "X-GitPulse-Device": "ios-dev-1",
+          "X-GitPulse-Timestamp": "1700000000000",
+          "X-GitPulse-Signature": "sig==",
+        }),
+      },
+      fetchImpl,
+      tokenOverride: { type: "ios", data: STUB_ROTATED_TOKEN },
+    });
+
+    expect(res).toEqual({
+      registered: true,
+      platform: "apns",
+      token: STUB_ROTATED_TOKEN,
+    });
+    expect(getDevicePushTokenAsync).not.toHaveBeenCalled();
   });
 
   it("skips registration when notification permission is denied", async () => {
@@ -349,5 +387,102 @@ describe("Notification tap deep linking & foreground Deny routing", () => {
     expect(ok).toBe(true);
     expect(submitApprovalDecision).toHaveBeenCalledTimes(1);
     expect(ACTION_DENY_ID).toBe("WAYLODE_ACTION_DENY");
+  });
+
+  it("refuses to sign forged external deep links when requireOpenTicketMatch is enabled", async () => {
+    const signDenyWithoutApprove = vi.fn();
+    const submitApprovalDecision = vi.fn();
+    const requestInboxSnapshot = vi.fn();
+    const navigate = vi.fn();
+
+    const forgedOk = await executeForegroundDenyAction({
+      decision: "deny",
+      ticketId: "tkt-unknown",
+      hostId: "attacker-host",
+      inputSha256: "b".repeat(64),
+      expiresAt: 1_700_000_600,
+      target: {
+        requestInboxSnapshot,
+        submitApprovalDecision,
+        getOpenTickets: () => [makeOpenTicket()],
+      },
+      crypto: { signDenyWithoutApprove },
+      navigate,
+      requireOpenTicketMatch: true,
+    });
+
+    expect(forgedOk).toBe(false);
+    expect(signDenyWithoutApprove).not.toHaveBeenCalled();
+    expect(submitApprovalDecision).not.toHaveBeenCalled();
+    expect(requestInboxSnapshot).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith("/approvals/tkt-unknown");
+
+    // When ticket matches an open ticket, authoritative ticket metadata is signed (not URL params).
+    const signReal = vi.fn(async (req) => makeSignedDecision({ ...req }));
+    const matchedOk = await executeForegroundDenyAction({
+      decision: "deny",
+      ticketId: "tkt-42",
+      hostId: "spoofed-host",
+      inputSha256: "f".repeat(64),
+      expiresAt: 999,
+      target: {
+        requestInboxSnapshot,
+        submitApprovalDecision,
+        getOpenTickets: () => [makeOpenTicket()],
+      },
+      crypto: { signDenyWithoutApprove: signReal },
+      navigate,
+      requireOpenTicketMatch: true,
+    });
+
+    expect(matchedOk).toBe(true);
+    expect(signReal).toHaveBeenCalledWith({
+      host_id: "host-mac-1",
+      ticket_id: "tkt-42",
+      input_sha256: "a".repeat(64),
+      decision: "deny",
+      expires_at: 1_700_000_600,
+    });
+  });
+
+  it("queues signed approval decisions on ControlPlaneClient until the Noise tunnel opens", () => {
+    const sentFrames: Array<Record<string, unknown>> = [];
+    let activeSocket: EncryptedTunnelSocket | null = null;
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-dev-1",
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted: () => {
+          const sock: EncryptedTunnelSocket = {
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+            sendEncryptedEvent: (ev) => {
+              sentFrames.push(ev);
+            },
+            close: () => {},
+          };
+          activeSocket = sock;
+          return sock;
+        },
+      },
+    });
+
+    const signed = makeSignedDecision({ ticket_id: "tkt-cold-1", decision: "deny" });
+    // Cold launch before connect(): queued, not dropped
+    client.submitApprovalDecision(signed);
+    expect(sentFrames).toHaveLength(0);
+
+    client.connect();
+    activeSocket!.onopen?.();
+
+    expect(sentFrames).toHaveLength(2);
+    expect(sentFrames[0]!.type).toBe("snapshot_resync_req");
+    expect(sentFrames[1]).toEqual({
+      type: "approval_decide",
+      decision: signed,
+    });
   });
 });

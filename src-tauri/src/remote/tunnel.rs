@@ -853,6 +853,8 @@ pub async fn run_host_tunnel_once(
     // Subscribe before emitting the initial snapshot so tickets opened
     // concurrently during connect are not missed.
     let mut ticket_opened_rx = snapshot_provider.subscribe_ticket_opened();
+    let mut emitted_wake_tickets: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     // Opus R6: Host is source of truth — emit full `inbox_snapshot` on every
     // connect/reconnect re-announcing all open approval tickets.
@@ -867,6 +869,25 @@ pub async fn run_host_tunnel_once(
     .await
     {
         return TunnelSessionEnd::TransportError(err);
+    }
+
+    // Emit metadata-free wakes for any tickets that were already pending before
+    // `subscribe_ticket_opened()` attached (e.g. opened while the tunnel was
+    // connecting or reconnecting).
+    for ticket in snapshot_provider.open_approvals() {
+        if emitted_wake_tickets.insert(ticket.ticket_id) {
+            snapshot_seq += 1;
+            let wake = build_metadata_free_approval_wake(
+                params.host_device_id.clone(),
+                snapshot_seq,
+                ticket.expires_at,
+            );
+            if let Ok(json) = serde_json::to_string(&wake) {
+                if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                    return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                }
+            }
+        }
     }
 
     loop {
@@ -884,32 +905,62 @@ pub async fn run_host_tunnel_once(
                     return TunnelSessionEnd::Shutdown;
                 }
             }
-            maybe_ticket = async {
+            ticket_event = async {
                 match ticket_opened_rx.as_mut() {
-                    Some(rx) => loop {
-                        match rx.recv().await {
-                            Ok(ticket) => break Some(ticket),
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
-                        }
-                    },
+                    Some(rx) => Some(rx.recv().await),
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(ticket) = maybe_ticket {
-                    snapshot_seq += 1;
-                    let wake = build_metadata_free_approval_wake(
-                        params.host_device_id.clone(),
-                        snapshot_seq,
-                        ticket.expires_at,
-                    );
-                    if let Ok(json) = serde_json::to_string(&wake) {
-                        if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
-                            return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                match ticket_event {
+                    Some(Ok(ticket)) => {
+                        if emitted_wake_tickets.insert(ticket.ticket_id) {
+                            snapshot_seq += 1;
+                            let wake = build_metadata_free_approval_wake(
+                                params.host_device_id.clone(),
+                                snapshot_seq,
+                                ticket.expires_at,
+                            );
+                            if let Ok(json) = serde_json::to_string(&wake) {
+                                if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                                    return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                                }
+                            }
                         }
                     }
-                } else {
-                    ticket_opened_rx = None;
+                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        // Recover skipped ticket-open events by resnapshotting and
+                        // emitting wakes for any open tickets not yet notified.
+                        snapshot_seq += 1;
+                        if let Err(err) = emit_inbox_snapshot(
+                            &mut ws_sink,
+                            &params.host_device_id,
+                            snapshot_seq,
+                            noise_mgr,
+                            snapshot_provider,
+                        )
+                        .await
+                        {
+                            return TunnelSessionEnd::TransportError(err);
+                        }
+                        for ticket in snapshot_provider.open_approvals() {
+                            if emitted_wake_tickets.insert(ticket.ticket_id) {
+                                snapshot_seq += 1;
+                                let wake = build_metadata_free_approval_wake(
+                                    params.host_device_id.clone(),
+                                    snapshot_seq,
+                                    ticket.expires_at,
+                                );
+                                if let Ok(json) = serde_json::to_string(&wake) {
+                                    if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                                        return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => {
+                        ticket_opened_rx = None;
+                    }
                 }
             }
             maybe_out = async {

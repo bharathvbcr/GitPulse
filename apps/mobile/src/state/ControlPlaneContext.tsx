@@ -136,18 +136,19 @@ export function ControlPlaneProvider({
 
   // Request notification permissions, fetch APNs/FCM device token, and register with the relay
   // via WaylodeCrypto.signRelayRequest once hardware device keys are initialized.
+  // Also observe token rotation and retry transient network/5xx failures with bounded backoff.
   const registeredPushKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const deviceId = deviceKeys?.device_id;
     if (!deviceId || deviceId === "mobile-pending") {
       return;
     }
-    const registrationKey = `${relayWsBaseUrl}|${deviceId}`;
-    if (registeredPushKeyRef.current === registrationKey) {
-      return;
-    }
 
     let active = true;
+    let tokenSubRemove: (() => void) | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const retryDelaysMs = [5_000, 15_000, 45_000];
+
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const Notifications = require("expo-notifications") as PushNotificationsRuntime;
@@ -160,29 +161,87 @@ export function ControlPlaneProvider({
         // Platform unavailable in non-RN test runtime
       }
 
-      void registerDevicePushToken({
-        notifications: Notifications,
-        relayWsBaseUrl,
-        deviceId,
-        crypto: WaylodeCrypto,
-        osPlatform,
-      })
-        .then((res) => {
-          if (active && res.registered) {
-            registeredPushKeyRef.current = registrationKey;
-          }
+      const isTransientFailure = (reason?: string): boolean => {
+        if (!reason) return true;
+        if (reason === "permission_denied" || reason === "unsupported_platform") return false;
+        if (reason.startsWith("relay_http_4") && reason !== "relay_http_429") return false;
+        return true;
+      };
+
+      const attemptRegistration = (
+        attempt: number,
+        tokenOverride?: { type?: string; data?: string },
+      ) => {
+        if (!active) return;
+        const overrideValue =
+          typeof tokenOverride?.data === "string" ? tokenOverride.data.trim() : "";
+        if (
+          overrideValue &&
+          registeredPushKeyRef.current === `${relayWsBaseUrl}|${deviceId}|${overrideValue}`
+        ) {
+          return;
+        }
+
+        void registerDevicePushToken({
+          notifications: Notifications,
+          relayWsBaseUrl,
+          deviceId,
+          crypto: WaylodeCrypto,
+          osPlatform,
+          tokenOverride,
         })
-        .catch(() => {
-          // Non-fatal: retry on next mount or device key refresh
-        });
+          .then((res) => {
+            if (!active) return;
+            if (res.registered && res.token) {
+              registeredPushKeyRef.current = `${relayWsBaseUrl}|${deviceId}|${res.token}`;
+              return;
+            }
+            if (isTransientFailure(res.reason) && attempt < retryDelaysMs.length) {
+              const delay = retryDelaysMs[attempt]!;
+              retryTimer = setTimeout(() => {
+                retryTimer = null;
+                attemptRegistration(attempt + 1, tokenOverride);
+              }, delay);
+            }
+          })
+          .catch(() => {
+            if (!active || attempt >= retryDelaysMs.length) return;
+            const delay = retryDelaysMs[attempt]!;
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              attemptRegistration(attempt + 1, tokenOverride);
+            }, delay);
+          });
+      };
+
+      attemptRegistration(0);
+
+      const tokenSub = Notifications.addPushTokenListener?.((nextToken) => {
+        if (!active) return;
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        attemptRegistration(0, nextToken);
+      });
+      tokenSubRemove = () => tokenSub?.remove();
     } catch {
       // expo-notifications unavailable outside native mobile runtime
     }
 
     return () => {
       active = false;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+      }
+      tokenSubRemove?.();
     };
   }, [deviceKeys?.device_id, relayWsBaseUrl]);
+
+  // Keep deduplication state in refs so cold-launch responses are not replayed
+  // when `client` is replaced after device-key initialization.
+  const handledResponseKeysRef = useRef<Set<string>>(new Set());
+  const handledDenyUrlsRef = useRef<Set<string>>(new Set());
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve),
   // handle warm & cold notification taps (deep link + inbox snapshot sync), and route
@@ -192,8 +251,6 @@ export function ControlPlaneProvider({
     let subRemove: (() => void) | undefined;
     let linkingRemove: (() => void) | undefined;
     let active = true;
-    const handledResponseKeys = new Set<string>();
-    const handledDenyUrls = new Set<string>();
 
     const navigateToPath = (targetPath: string) => {
       try {
@@ -217,11 +274,12 @@ export function ControlPlaneProvider({
     const processNotificationResponse = (
       response: NotificationResponseLike | null | undefined,
       defaultActionId?: string,
+      clearLastResponse?: () => Promise<void> | undefined,
     ) => {
       if (!active || !response) return;
       const key = `${response.notification.request.identifier ?? ""}:${response.actionIdentifier}`;
-      if (handledResponseKeys.has(key)) return;
-      handledResponseKeys.add(key);
+      if (handledResponseKeysRef.current.has(key)) return;
+      handledResponseKeysRef.current.add(key);
 
       void handleApprovalNotificationResponse({
         response,
@@ -229,16 +287,21 @@ export function ControlPlaneProvider({
         target: actionTarget,
         crypto: WaylodeCrypto,
         navigate: navigateToPath,
-      }).catch(() => {
-        // Biometric cancelled or native module unavailable
-      });
+      })
+        .then(() => {
+          void clearLastResponse?.()?.catch(() => {});
+        })
+        .catch(() => {
+          // Biometric cancelled or native module unavailable: allow retry.
+          handledResponseKeysRef.current.delete(key);
+        });
     };
 
     const processDenyDeepLink = (url: string | null | undefined) => {
-      if (!active || !url || handledDenyUrls.has(url)) return;
+      if (!active || !url || handledDenyUrlsRef.current.has(url)) return;
       const parsed = parseAndroidDenyDeepLinkUrl(url);
       if (!parsed) return;
-      handledDenyUrls.add(url);
+      handledDenyUrlsRef.current.add(url);
 
       void executeForegroundDenyAction({
         decision: parsed.decision,
@@ -249,8 +312,12 @@ export function ControlPlaneProvider({
         target: actionTarget,
         crypto: WaylodeCrypto,
         navigate: navigateToPath,
+        // External deep links must match a synced open ticket; untrusted URL
+        // parameters are never signed directly.
+        requireOpenTicketMatch: true,
       }).catch(() => {
-        // Biometric cancelled or native module unavailable
+        // Biometric cancelled or native module unavailable: allow retry.
+        handledDenyUrlsRef.current.delete(url);
       });
     };
 
@@ -264,7 +331,11 @@ export function ControlPlaneProvider({
       // Cold-launch tap / action handling
       void Notifications.getLastNotificationResponseAsync?.()
         .then((lastResponse) => {
-          processNotificationResponse(lastResponse, Notifications.DEFAULT_ACTION_IDENTIFIER);
+          processNotificationResponse(
+            lastResponse,
+            Notifications.DEFAULT_ACTION_IDENTIFIER,
+            () => Notifications.clearLastNotificationResponseAsync?.(),
+          );
         })
         .catch(() => {});
 

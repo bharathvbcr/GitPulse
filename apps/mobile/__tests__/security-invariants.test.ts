@@ -225,6 +225,8 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
     expect(ktService).toContain("postVisibleApprovalNotification");
     expect(ktService).toContain('addAction(0, "Deny", denyPendingIntent)');
     expect(ktService).toContain('addAction(0, "Deny & Stop", denyStopPendingIntent)');
+    expect(ktService).toContain("PendingIntent.getActivity(");
+    expect(ktService).not.toContain("PendingIntent.getBroadcast(");
     expect(ktService).not.toMatch(/addAction\([^)]*Approve|addAction\([^)]*Allow/i);
     expect(ktService).not.toMatch(/\.setFullScreenIntent\s*\(/);
     expect(ktService).not.toContain("runBlocking");

@@ -141,6 +141,7 @@ export class ControlPlaneClient {
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
+  private pendingControlFrames: Array<Record<string, unknown>> = [];
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
@@ -211,6 +212,13 @@ export class ControlPlaneClient {
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
+      // Flush any signed approval decisions queued before the tunnel opened (e.g. cold-launch Deny).
+      if (this.pendingControlFrames.length > 0) {
+        const queued = this.pendingControlFrames.splice(0, this.pendingControlFrames.length);
+        for (const frame of queued) {
+          this.sendControlFrame(frame);
+        }
+      }
     };
 
     socket.onmessage = (event) => {
@@ -239,6 +247,7 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.pendingControlFrames = [];
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
     if (this.state.connectionState !== "revoked") {
@@ -261,10 +270,19 @@ export class ControlPlaneClient {
    */
   submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
     assertValidSignedApprovalDecision(signedDecision);
-    this.sendControlFrame({
+    const frame: Record<string, unknown> = {
       type: "approval_decide",
       decision: signedDecision,
-    });
+    };
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      // Retain signed decision until the Noise tunnel opens (bounded to 32 entries).
+      if (this.pendingControlFrames.length >= 32) {
+        this.pendingControlFrames.shift();
+      }
+      this.pendingControlFrames.push(frame);
+      return;
+    }
+    this.sendControlFrame(frame);
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
@@ -595,6 +613,7 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.pendingControlFrames = [];
     this.tunnel?.close(1000, "revoked");
     this.tunnel = null;
     this.setState({

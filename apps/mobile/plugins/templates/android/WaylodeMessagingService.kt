@@ -129,17 +129,59 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         inputSha256: String,
         expiresAt: Long,
     ): PendingIntent {
-        val intent = Intent(this, WaylodeNotificationActionReceiver::class.java).apply {
-            this.action = action
-            putExtra(EXTRA_TICKET_ID, ticketId)
-            putExtra(EXTRA_HOST_ID, hostId)
-            putExtra(EXTRA_INPUT_SHA256, inputSha256)
-            putExtra(EXTRA_EXPIRES_AT, expiresAt)
+        // Opus M1: ONLY allow Deny and Deny & Stop; never Approve.
+        val decision = when (action) {
+            ACTION_DENY -> "deny"
+            ACTION_DENY_AND_INTERRUPT -> "deny_and_interrupt"
+            else -> return PendingIntent.getActivity(
+                this,
+                requestCode,
+                Intent(Intent.ACTION_VIEW, Uri.parse("gitpulse://")).apply {
+                    setPackage(packageName)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
         }
-        return PendingIntent.getBroadcast(
+
+        // Metadata-free wakes omit ticket_id; open the inbox without signing when blank.
+        // Use an activity PendingIntent directly to comply with Android 12+ notification
+        // trampoline restrictions (which block startActivity from a BroadcastReceiver).
+        val actionUri = if (ticketId.isBlank()) {
+            Uri.parse("gitpulse://")
+        } else {
+            Uri.Builder()
+                .scheme("gitpulse")
+                .authority("")
+                .appendQueryParameter("waylode_action", decision)
+                .appendQueryParameter("ticket_id", ticketId)
+                .apply {
+                    if (hostId.isNotEmpty()) appendQueryParameter("host_id", hostId)
+                    if (inputSha256.isNotEmpty()) appendQueryParameter("input_sha256", inputSha256)
+                    if (expiresAt > 0L) appendQueryParameter("expires_at", expiresAt.toString())
+                }
+                .build()
+        }
+
+        val launchIntent = Intent(Intent.ACTION_VIEW, actionUri).apply {
+            setPackage(packageName)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (ticketId.isNotBlank()) {
+                putExtra(EXTRA_DECISION, decision)
+                putExtra(EXTRA_TICKET_ID, ticketId)
+                putExtra(EXTRA_HOST_ID, hostId)
+                putExtra(EXTRA_INPUT_SHA256, inputSha256)
+                putExtra(EXTRA_EXPIRES_AT, expiresAt)
+            }
+        }
+        return PendingIntent.getActivity(
             this,
             requestCode,
-            intent,
+            launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }

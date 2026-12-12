@@ -910,9 +910,17 @@ async fn tunnel_emits_metadata_free_wake_push_when_broker_opens_ticket() {
         let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         let (mut sink, mut source) = ws.split();
         let _ = connected_tx.send(());
-        let msg = source.next().await.unwrap().unwrap();
-        if let Message::Text(text) = msg {
-            let _ = wake_tx.send(text.to_string());
+        while let Some(Ok(msg)) = source.next().await {
+            if let Message::Text(text) = msg {
+                let raw = text.to_string();
+                if matches!(
+                    serde_json::from_str::<RelayWireMessage>(&raw),
+                    Ok(RelayWireMessage::WakePush(_))
+                ) {
+                    let _ = wake_tx.send(raw);
+                    break;
+                }
+            }
         }
         let _ = sink
             .send(Message::Close(Some(CloseFrame {

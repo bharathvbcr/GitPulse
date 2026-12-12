@@ -43,7 +43,9 @@ export interface PushNotificationsRuntime {
   getPermissionsAsync?: () => Promise<PushPermissionsResult>;
   requestPermissionsAsync?: () => Promise<PushPermissionsResult>;
   getDevicePushTokenAsync?: () => Promise<DevicePushTokenResult>;
+  addPushTokenListener?: (cb: (token: DevicePushTokenResult) => void) => { remove: () => void };
   getLastNotificationResponseAsync?: () => Promise<NotificationResponseLike | null>;
+  clearLastNotificationResponseAsync?: () => Promise<void>;
   addNotificationResponseReceivedListener?: (
     cb: (response: NotificationResponseLike) => void,
   ) => { remove: () => void };
@@ -93,6 +95,7 @@ export async function registerDevicePushToken(params: {
   readonly crypto: PushRegistrationCryptoFacade;
   readonly fetchImpl?: RelayFetchImpl;
   readonly osPlatform?: string;
+  readonly tokenOverride?: DevicePushTokenResult;
   readonly now?: () => number;
 }): Promise<PushTokenRegistrationResult> {
   const { notifications, relayWsBaseUrl, deviceId, crypto, osPlatform } = params;
@@ -108,7 +111,7 @@ export async function registerDevicePushToken(params: {
     return { registered: false, reason: "permission_denied" };
   }
 
-  const tokenResult = await notifications.getDevicePushTokenAsync?.();
+  const tokenResult = params.tokenOverride ?? (await notifications.getDevicePushTokenAsync?.());
   const token = typeof tokenResult?.data === "string" ? tokenResult.data.trim() : "";
   if (!token) {
     return { registered: false, reason: "missing_device_token" };
@@ -226,9 +229,16 @@ export async function executeForegroundDenyAction(params: {
   readonly target: ApprovalNotificationActionTarget;
   readonly crypto: DenySigningCryptoFacade;
   readonly navigate: (path: string) => void;
+  /**
+   * When true (used for external `gitpulse://` deep links), the ticket MUST match
+   * an already-synced open ticket in `target.getOpenTickets()` and only the
+   * authoritative synced ticket fields (`host_id`, `input_sha256`, `expires_at`)
+   * are signed. Untrusted URL parameters are never trusted for signing.
+   */
+  readonly requireOpenTicketMatch?: boolean;
   readonly now?: () => number;
 }): Promise<boolean> {
-  const { decision, ticketId, target, crypto, navigate } = params;
+  const { decision, ticketId, target, crypto, navigate, requireOpenTicketMatch } = params;
   if (decision !== "deny" && decision !== "deny_and_interrupt") {
     return false;
   }
@@ -236,11 +246,28 @@ export async function executeForegroundDenyAction(params: {
     ? target.getOpenTickets().find((t) => t.ticket_id === ticketId)
     : undefined;
 
-  const hostId = (params.hostId?.trim() || matchingTicket?.host_id || "").trim();
-  const inputSha256 = (params.inputSha256?.trim() || matchingTicket?.input_sha256 || "").trim();
+  if (requireOpenTicketMatch && !matchingTicket) {
+    // Untrusted deep link or cold launch before snapshot sync: never sign
+    // attacker-supplied metadata. Sync inbox and show the approval sheet.
+    target.requestInboxSnapshot();
+    navigate(ticketId ? `/approvals/${encodeURIComponent(ticketId)}` : "/");
+    return false;
+  }
+
+  const hostId = (
+    requireOpenTicketMatch
+      ? matchingTicket?.host_id ?? ""
+      : params.hostId?.trim() || matchingTicket?.host_id || ""
+  ).trim();
+  const inputSha256 = (
+    requireOpenTicketMatch
+      ? matchingTicket?.input_sha256 ?? ""
+      : params.inputSha256?.trim() || matchingTicket?.input_sha256 || ""
+  ).trim();
   const nowSec = Math.floor((params.now ?? (() => Date.now()))() / 1000);
-  const expiresAt =
-    typeof params.expiresAt === "number" && params.expiresAt > 0
+  const expiresAt = requireOpenTicketMatch
+    ? matchingTicket?.expires_at ?? nowSec + 300
+    : typeof params.expiresAt === "number" && params.expiresAt > 0
       ? params.expiresAt
       : matchingTicket?.expires_at ?? nowSec + 300;
 
