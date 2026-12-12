@@ -145,6 +145,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "internal ladder probe; the wizard sees RungStatus.available / block, never this enum",
   ],
   [
+    "AssetFormat",
+    "internal release-pin manifest packaging format deserialized from embedded release_pins.json (tool_install/release.rs); never crosses the Tauri IPC boundary",
+  ],
+  [
     "SigningKind",
     "part of `cmd_system_permissions_status`'s snapshot, which no frontend code calls yet (the command is among the orphaned permission commands); when a permissions view consumes it, it needs the named union",
   ],
