@@ -21,14 +21,17 @@ Switch modes anytime from **Settings → Profiles & Sync → Workspace Presets**
 
 Configure visual appearance in **Settings → Appearance** (see [macOS appearance](MACOS_APPEARANCE.md) for glass material, contrast floors, and accessibility fallbacks):
 
-- **21 built-in theme presets** on `main` (17 in `v0.2.0-beta.1`), grouped into:
-  - **Waylode Brand** (4, on `main`): *Waylode Cobalt*, *Waylode Lodestar*, *VBCR Oxblood*, *Waylode Gilded*
-  - **Standard** (7): *Neural HUD*, *Reactor*, *Pure Black*, *Crimson*, *Phosphor*, *Synthwave*, *Paper*
-  - **Developer** (6): *Amber CRT*, *Blueprint*, *Midnight IDE*, *Arctic*, *Solar Dark*, *Daylight*
-  - **Science Fiction** (4): *Nebula*, *Orbital*, *Neon City*, *Hyperspace*
+- **32 built-in theme presets** grouped under category tabs in **Settings → Appearance**:
+  - **Seasonal** (4): *Spring Blossom*, *Summer Coast*, *Autumn Ember*, *Winter Frost*
+  - **Diurnal** (4, paired light/dark sets): *Morning Mist* ↔ *Alpine Dusk*, *Solstice Day* ↔ *Solstice Night*
+  - **Festive** (3, with opt-in Festive highlights): *Winter Hearth*, *Lantern Festival*, *Vernal Equinox*
+  - **Waylode Brand** (4): *Waylode Cobalt*, *Waylode Lodestar*, *VBCR Oxblood*, *Waylode Gilded*
+  - **Developer** (8): *Pure Black*, *Amber CRT*, *Blueprint*, *Midnight IDE*, *Arctic*, *Solar Dark*, *Daylight*, *Paper*
+  - **Sci-Fi** (9): *Neural HUD*, *Reactor*, *Crimson*, *Phosphor*, *Synthwave*, *Nebula*, *Orbital*, *Neon City*, *Hyperspace*
+- **Diurnal Schedule**: local Dawn, Day, Dusk, and Night boundary scheduler with single-timer transitions (`startViewTransition`, respecting Reduce Motion) and per-appearance wallpaper bindings (`backdropByAppearance`).
 - **My themes shelf**: save up to 24 custom or imported themes (`waylode-theme/1` and `gitpulse-theme/1` JSON files). Saved themes are re-validated on read and preserved across **Reset appearance**.
 - **Brand logo styles & palettes** (on `main`): 3 logo styles (*Way-Arc*, *Folded Ribbon*, *Lode Compass*) and 4 palettes (*Cobalt*, *Lodestar*, *Oxblood*, *Gilded*), plus per-repository logos.
-- **Wallpapers & material** (macOS): 11 built-in static SVG backdrops or your own raster image, adjustable glass/material intensity, opt-in **Liquid Glass** (macOS 26+), opt-in **120 Hz** rendering, and opt-in wallpaper motion.
+- **Wallpapers & material** (macOS): 11 built-in static SVG backdrops, 7 bundled offline CC0-1.0 WebP atmospheric backdrops with appearance polarity badges and inline SPDX license provenance, or your own raster image/video, adjustable glass/material intensity, opt-in **Liquid Glass** (macOS 26+), opt-in **120 Hz** rendering, and opt-in wallpaper motion.
 - **Typography, density & accents**: UI and monospace font families, global UI font scale, density, accent colors, and corner radius scale.
 
 ## Views & Features

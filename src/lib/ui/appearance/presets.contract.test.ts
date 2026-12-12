@@ -5,7 +5,7 @@ import { contrastRatio } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
 import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
-import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
+import { PRESET_CATEGORIES, THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
 import { parseHex } from "../color/oklch";
 
@@ -31,6 +31,17 @@ describe("the preset list", () => {
     }
     // At least one light preset, so the gallery is not dark-only.
     expect(THEME_PRESETS.some((preset) => preset.theme.appearance === "light")).toBe(true);
+    // Every category has at least one preset, and paired diurnal presets reference valid counterparts.
+    for (const category of PRESET_CATEGORIES) {
+      expect(THEME_PRESETS.some((preset) => preset.category === category), category).toBe(true);
+    }
+    for (const preset of THEME_PRESETS) {
+      if (preset.diurnalPairId) {
+        const pair = presetById(preset.diurnalPairId);
+        expect(pair, preset.id).toBeDefined();
+        expect(pair?.theme.appearance).not.toBe(preset.theme.appearance);
+      }
+    }
   });
 
   it("Pure Black is black and draws no wallpaper or glow; Crimson is black with a red accent", () => {
@@ -86,7 +97,9 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     expect(plan.vars["--c-bg"]).toBeDefined();
     expect(plan.accentOverride).not.toBeNull();
     if (preset.backdrop !== "none") {
-      expect(plan.vars["--gp-backdrop"]).toMatch(/^url\("data:image\/svg\+xml,/);
+      expect(plan.vars["--gp-backdrop"]).toMatch(
+        /^url\("(?:data:image\/svg\+xml,|\/backdrops\/[a-z0-9-]+\.(?:avif|webp)")/,
+      );
       expect(plan.attributes["data-backdrop"]).toBe(preset.backdrop);
     } else {
       expect(plan.vars["--gp-backdrop"]).toBeUndefined();
@@ -208,5 +221,17 @@ describe("applying from the gallery", () => {
     const patch = themeSelectionPatch({ ...preset.theme, shape: { radiusScale: 0.5 } });
     expect(patch.radiusScale).toBe(0.5);
     expect("backdrop" in patch).toBe(false);
+  });
+
+  it("a paired diurnal preset populates both light and dark themes and backdrops", () => {
+    const dayPreset = presetById("morning-mist")!;
+    const nightPreset = presetById("alpine-dusk")!;
+    const patch = presetPatch(dayPreset, APPEARANCE_DEFAULTS);
+    expect(patch.customThemeByAppearance?.light?.name).toBe(dayPreset.theme.name);
+    expect(patch.customThemeByAppearance?.dark?.name).toBe(nightPreset.theme.name);
+    expect(patch.backdropByAppearance).toEqual({
+      light: dayPreset.backdrop,
+      dark: nightPreset.backdrop,
+    });
   });
 });

@@ -520,6 +520,31 @@ describe("the wallpaper", () => {
     expect(sanitizeAppearance({ backdrop: "url(evil)" }).backdrop).toBe("none");
     expect(sanitizeAppearance({ backdrop: "reactor" }).backdrop).toBe("reactor");
     expect(sanitizeAppearance({ savedThemes: [{ name: "x" }] }).savedThemes).toEqual([]);
+    expect(
+      sanitizeAppearance({
+        backdrop: "neural",
+        backdropByAppearance: { light: "morning-orchard", dark: "alpine-dusk" },
+      }).backdropByAppearance,
+    ).toEqual({ light: "morning-orchard", dark: "alpine-dusk" });
+    expect(
+      sanitizeAppearance({
+        backdropByAppearance: { light: "invalid-id", dark: "maple-ridge" },
+      }).backdropByAppearance,
+    ).toEqual({ light: null, dark: "maple-ridge" });
+  });
+
+  it("resolves per-appearance backdrops when switching between light and dark modes", () => {
+    const dual = prefs({
+      backdrop: "alpine-dusk",
+      backdropByAppearance: { light: "morning-mist", dark: "alpine-dusk" },
+    });
+    const lightPlan = planAppearance(dual, { theme: "light", nativeMaterial: true });
+    expect(lightPlan.vars["--gp-backdrop"]).toBe('url("/backdrops/morning-mist.webp")');
+    expect(lightPlan.attributes["data-backdrop"]).toBe("morning-mist");
+
+    const darkPlan = planAppearance(dual, { theme: "dark", nativeMaterial: true });
+    expect(darkPlan.vars["--gp-backdrop"]).toBe('url("/backdrops/alpine-dusk.webp")');
+    expect(darkPlan.attributes["data-backdrop"]).toBe("alpine-dusk");
   });
 
   it("is painted on body beneath the shell veil, and solid surfaces remove it", () => {

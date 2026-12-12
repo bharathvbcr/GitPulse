@@ -541,7 +541,7 @@ export function buildMenuState(
       return true;
     }),
   );
-  const checked = new Set([`theme-${theme}`]);
+  const checked = new Set(theme === "diurnal" ? [] : [`theme-${theme}`]);
   // Keyed by id: state.rs rejects a payload that labels the same item twice,
   // and `apply_presentation` would silently honour only the first row anyway.
   const labels = new Map<string, MenuLabel>();

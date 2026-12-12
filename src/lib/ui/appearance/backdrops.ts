@@ -21,7 +21,7 @@
  * shareable palette.
  */
 
-export const BUILTIN_BACKDROP_IDS = [
+export const SVG_BACKDROP_IDS = [
   "neural",
   "reactor",
   "hex",
@@ -34,10 +34,47 @@ export const BUILTIN_BACKDROP_IDS = [
   "skyline",
   "warp",
 ] as const;
+export type SvgBackdropId = (typeof SVG_BACKDROP_IDS)[number];
+
+export const RASTER_BACKDROP_IDS = [
+  "morning-orchard",
+  "coastal-sun",
+  "maple-ridge",
+  "winter-pine",
+  "morning-mist",
+  "alpine-dusk",
+  "lantern-glow",
+] as const;
+export type RasterBackdropId = (typeof RASTER_BACKDROP_IDS)[number];
+
+export const BUILTIN_BACKDROP_IDS = [
+  ...SVG_BACKDROP_IDS,
+  ...RASTER_BACKDROP_IDS,
+] as const;
 export type BuiltinBackdropId = (typeof BUILTIN_BACKDROP_IDS)[number];
 
 /** `none`, one of the built-ins, or the reader's own image (kept in IndexedDB). */
 export type BackdropId = "none" | BuiltinBackdropId | "custom";
+
+export type BackdropPolarity = "light" | "dark" | "both";
+
+/** Verified offline license and author provenance for bundled raster photography. */
+export interface BackdropProvenance {
+  readonly author: string;
+  readonly license: string;
+  readonly spdxId: string;
+  readonly sourceUrl: string;
+  readonly verifiedAt: string;
+  readonly checksumSha256: string;
+}
+
+export function isSvgBackdrop(value: unknown): value is SvgBackdropId {
+  return (SVG_BACKDROP_IDS as readonly string[]).includes(value as string);
+}
+
+export function isRasterBackdrop(value: unknown): value is RasterBackdropId {
+  return (RASTER_BACKDROP_IDS as readonly string[]).includes(value as string);
+}
 
 export function isBuiltinBackdrop(value: unknown): value is BuiltinBackdropId {
   return (BUILTIN_BACKDROP_IDS as readonly string[]).includes(value as string);
@@ -51,21 +88,146 @@ export interface BuiltinBackdrop {
   readonly id: BuiltinBackdropId;
   readonly label: string;
   readonly description: string;
+  readonly polarity: BackdropPolarity;
+  readonly kind: "svg" | "raster";
+  /** Relative static asset path under `public/backdrops/` for bundled raster imagery. */
+  readonly assetPath?: string;
+  /** Verified license and author metadata; required for every bundled raster asset. */
+  readonly provenance?: BackdropProvenance;
 }
 
+const WAYLODE_CC0_SOURCE = "https://creativecommons.org/publicdomain/zero/1.0/";
+const PROVENANCE_VERIFIED_AT = "2026-12-12";
+
 export const BUILTIN_BACKDROPS: readonly BuiltinBackdrop[] = [
-  { id: "neural", label: "Neural HUD", description: "A node graph under heads-up display rings, in cyan." },
-  { id: "reactor", label: "Reactor", description: "A glowing ringed core on red and gold plating." },
-  { id: "hex", label: "Hex plate", description: "Hexagonal armour plating, lit in red." },
-  { id: "circuit", label: "Circuit", description: "Phosphor-green circuit traces." },
-  { id: "horizon", label: "Horizon", description: "A retro sun over a perspective grid." },
-  { id: "scanlines", label: "CRT", description: "Amber phosphor scanlines with a curved-glass glow." },
-  { id: "blueprint", label: "Blueprint", description: "A drafting grid with dimension lines and a part outline." },
-  { id: "nebula", label: "Nebula", description: "A starfield with violet and teal gas clouds." },
-  { id: "orbit", label: "Orbit", description: "A ringed planet with orbit tracks and a small moon." },
-  { id: "skyline", label: "Skyline", description: "A neon city skyline at night." },
-  { id: "warp", label: "Warp", description: "Star streaks rushing toward a bright centre." },
+  { id: "neural", label: "Neural HUD", description: "A node graph under heads-up display rings, in cyan.", polarity: "dark", kind: "svg" },
+  { id: "reactor", label: "Reactor", description: "A glowing ringed core on red and gold plating.", polarity: "dark", kind: "svg" },
+  { id: "hex", label: "Hex plate", description: "Hexagonal armour plating, lit in red.", polarity: "dark", kind: "svg" },
+  { id: "circuit", label: "Circuit", description: "Phosphor-green circuit traces.", polarity: "dark", kind: "svg" },
+  { id: "horizon", label: "Horizon", description: "A retro sun over a perspective grid.", polarity: "dark", kind: "svg" },
+  { id: "scanlines", label: "CRT", description: "Amber phosphor scanlines with a curved-glass glow.", polarity: "dark", kind: "svg" },
+  { id: "blueprint", label: "Blueprint", description: "A drafting grid with dimension lines and a part outline.", polarity: "dark", kind: "svg" },
+  { id: "nebula", label: "Nebula", description: "A starfield with violet and teal gas clouds.", polarity: "dark", kind: "svg" },
+  { id: "orbit", label: "Orbit", description: "A ringed planet with orbit tracks and a small moon.", polarity: "dark", kind: "svg" },
+  { id: "skyline", label: "Skyline", description: "A neon city skyline at night.", polarity: "dark", kind: "svg" },
+  { id: "warp", label: "Warp", description: "Star streaks rushing toward a bright centre.", polarity: "dark", kind: "svg" },
+  {
+    id: "morning-orchard",
+    label: "Morning Orchard",
+    description: "Soft pastel spring blossoms and gentle morning light over tranquil hills.",
+    polarity: "light",
+    kind: "raster",
+    assetPath: "/backdrops/morning-orchard.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "313148f8737e1f2632a0db1bf06fccbc7e91a545aa2c41431dc84c48bfc12a63",
+    },
+  },
+  {
+    id: "coastal-sun",
+    label: "Coastal Sun",
+    description: "Bright turquoise ocean horizon bathed in clear summer daylight.",
+    polarity: "light",
+    kind: "raster",
+    assetPath: "/backdrops/coastal-sun.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "bcd0532b1ad75c5f634c41d648eff95f8d2fa1d6c53704e146a8026ed55dcd82",
+    },
+  },
+  {
+    id: "maple-ridge",
+    label: "Maple Ridge",
+    description: "Deep autumn mountain ridges bathed in warm amber dusk light.",
+    polarity: "dark",
+    kind: "raster",
+    assetPath: "/backdrops/maple-ridge.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "1bb103f78e876e8d21ee490b81713c2f0e0c7184a0ad3d603f22b4cfd15ed2e8",
+    },
+  },
+  {
+    id: "winter-pine",
+    label: "Winter Pine",
+    description: "Crisp snow-dusted alpine slopes under a pale winter morning sky.",
+    polarity: "light",
+    kind: "raster",
+    assetPath: "/backdrops/winter-pine.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "713ac6f1ccda8d654896e4d02bb3fb0424af64977d00b3e7b01a0935fda8ef65",
+    },
+  },
+  {
+    id: "morning-mist",
+    label: "Morning Mist",
+    description: "Quiet silver-blue valley mist layered over distant mountain ridges.",
+    polarity: "light",
+    kind: "raster",
+    assetPath: "/backdrops/morning-mist.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "95ef3800c9d62d59aa69e8f5b042ab7ba21321d6710f81352ed168e3f0eb7bb7",
+    },
+  },
+  {
+    id: "alpine-dusk",
+    label: "Alpine Dusk",
+    description: "Twilight indigo alpine silhouettes with a calm evening horizon glow.",
+    polarity: "dark",
+    kind: "raster",
+    assetPath: "/backdrops/alpine-dusk.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "bb47d409a42e900b01407310c63d46d30310f3d97e88b1922e54ffa305c81849",
+    },
+  },
+  {
+    id: "lantern-glow",
+    label: "Lantern Glow",
+    description: "Restrained midnight slate accented with warm festive lantern bokeh.",
+    polarity: "dark",
+    kind: "raster",
+    assetPath: "/backdrops/lantern-glow.webp",
+    provenance: {
+      author: "Waylode Studio",
+      license: "CC0 1.0 Public Domain",
+      spdxId: "CC0-1.0",
+      sourceUrl: WAYLODE_CC0_SOURCE,
+      verifiedAt: PROVENANCE_VERIFIED_AT,
+      checksumSha256: "b27c9cd0acc61903107258aef2d94bd92cd6ebf4c5646bc7ef9bcc388c52591a",
+    },
+  },
 ];
+
+export function builtinBackdropById(id: BuiltinBackdropId): BuiltinBackdrop | undefined {
+  return BUILTIN_BACKDROPS.find((entry) => entry.id === id);
+}
 
 // --- drawing helpers ---------------------------------------------------------
 
@@ -445,7 +607,7 @@ function warp(): string {
   );
 }
 
-const DRAW: Readonly<Record<BuiltinBackdropId, () => string>> = {
+const DRAW: Readonly<Record<SvgBackdropId, () => string>> = {
   neural,
   reactor,
   hex,
@@ -560,7 +722,7 @@ export const MOTION_TEXTURE_IDS = Object.keys(MOTION_TEXTURES) as readonly Motio
  * added without saying how it moves (`backdrops.test.ts` derives its cases
  * from the id list).
  */
-export const BACKDROP_MOTION: Readonly<Record<BuiltinBackdropId, readonly MotionLayer[]>> = {
+export const BACKDROP_MOTION: Readonly<Record<SvgBackdropId, readonly MotionLayer[]>> = {
   neural: [
     { kind: "drift", texture: "base", seconds: 90 },
     { kind: "fade", texture: "neural-glints", seconds: 5 },
@@ -638,30 +800,35 @@ export function motionTextureUrl(id: MotionTextureId): string {
 
 const cache = new Map<BuiltinBackdropId, string>();
 
-/** The SVG markup of a built-in wallpaper. Deterministic: the same string every call. */
-export function builtinBackdropSvg(id: BuiltinBackdropId): string {
+/** The SVG markup of a procedural built-in wallpaper. Deterministic: the same string every call. */
+export function builtinBackdropSvg(id: SvgBackdropId): string {
   return DRAW[id]();
 }
 
 /**
- * A `data:` URL for a built-in wallpaper, drawn once per session. Percent-encoded
- * with `encodeURIComponent`, so the URL can never contain a `"`, a backslash or
- * whitespace and is safe inside `url("…")`.
+ * URL for a built-in wallpaper: a validated `/backdrops/*.webp` static asset
+ * path for bundled raster photography, or a percent-encoded `data:image/svg+xml,`
+ * URL drawn once per session for procedural SVG art.
  */
 export function builtinBackdropUrl(id: BuiltinBackdropId): string {
   const known = cache.get(id);
   if (known !== undefined) return known;
-  const url = `data:image/svg+xml,${encodeURIComponent(builtinBackdropSvg(id))}`;
+  const entry = builtinBackdropById(id);
+  const url =
+    entry?.kind === "raster" && entry.assetPath
+      ? entry.assetPath
+      : `data:image/svg+xml,${encodeURIComponent(builtinBackdropSvg(id as SvgBackdropId))}`;
   cache.set(id, url);
   return url;
 }
 
 /**
  * The only URL shapes the applier writes into `--gp-backdrop`: our own SVG data
- * URLs and the object URLs `wallpaperStore.ts` mints. Anything else is refused,
- * so a value can never close the `url("…")` it is written into.
+ * URLs, object URLs `wallpaperStore.ts` mints, and validated relative static
+ * raster paths under `/backdrops/` served via `'self'` CSP. Anything else is
+ * refused so a value can never close the `url("…")` it is written into.
  */
-const SAFE_URL = /^(?:data:image\/svg\+xml,|blob:)[^"\\\s]*$/;
+const SAFE_URL = /^(?:(?:data:image\/svg\+xml,|blob:)[^"\\\s]*|\/backdrops\/[a-z0-9][a-z0-9-]*\.(?:avif|webp))$/;
 
 export function isSafeBackdropUrl(url: string): boolean {
   return SAFE_URL.test(url) && url.length < 2_000_000;

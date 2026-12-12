@@ -7,9 +7,41 @@
   var root = document.documentElement;
   try {
     var pref = localStorage.getItem("gitpulse_theme_preference");
-    var dark =
-      pref === "dark" ||
-      (pref !== "light" && !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches));
+    var dark;
+    if (pref === "dark") {
+      dark = true;
+    } else if (pref === "light") {
+      dark = false;
+    } else if (pref === "diurnal") {
+      var dawnMin = 6 * 60;
+      var duskMin = 18 * 60;
+      try {
+        var rawSched = localStorage.getItem("gitpulse_diurnal_schedule");
+        if (rawSched) {
+          var sched = JSON.parse(rawSched);
+          var parseMin = function (v) {
+            if (typeof v !== "string") return null;
+            var m = /^(\d{2}):(\d{2})$/.exec(v);
+            if (!m) return null;
+            var hh = Number(m[1]), mm = Number(m[2]);
+            return hh >= 0 && hh < 24 && mm >= 0 && mm < 60 ? hh * 60 + mm : null;
+          };
+          var pd = parseMin(sched && sched.dawn);
+          var pu = parseMin(sched && sched.dusk);
+          if (pd !== null && pu !== null && pd < pu) {
+            dawnMin = pd;
+            duskMin = pu;
+          }
+        }
+      } catch (e2) {
+        /* use default dawn/dusk */
+      }
+      var now = new Date();
+      var nowMin = now.getHours() * 60 + now.getMinutes();
+      dark = nowMin < dawnMin || nowMin >= duskMin;
+    } else {
+      dark = !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+    }
     root.classList.remove("light");
     root.classList.toggle("dark", dark);
     if (!dark) root.classList.add("light");

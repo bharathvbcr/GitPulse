@@ -29,7 +29,7 @@ import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
-import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
+import { BACKDROP_MOTION, builtinBackdropUrl, isSvgBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
 /** Load per logical core at or under which the host counts as quiet. */
@@ -200,7 +200,7 @@ export interface MotionLayerPlan {
 
 /** What the layer draws for a wallpaper choice, or null when it has no motion. */
 export function motionPlan(backdrop: BackdropId, custom: WallpaperState): MotionPlan | null {
-  if (isBuiltinBackdrop(backdrop)) {
+  if (isSvgBackdrop(backdrop)) {
     return {
       kind: "builtin",
       key: backdrop,

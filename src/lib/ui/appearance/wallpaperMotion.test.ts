@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
-import { BACKDROP_MOTION, BUILTIN_BACKDROP_IDS, builtinBackdropUrl } from "./backdrops";
+import { BACKDROP_MOTION, RASTER_BACKDROP_IDS, SVG_BACKDROP_IDS, builtinBackdropUrl } from "./backdrops";
 import {
   BUSY_LOAD,
   MOTION_IDLE,
@@ -192,13 +192,17 @@ describe("motionReasonText", () => {
 });
 
 describe("motionPlan", () => {
-  it.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("plans every layer of %s, the base being the still", (id) => {
+  it.each(SVG_BACKDROP_IDS.map((id) => [id] as const))("plans every layer of %s, the base being the still", (id) => {
     const plan = motionPlan(id, { status: "none" });
     expect(plan?.kind).toBe("builtin");
     if (plan?.kind !== "builtin") return;
     expect(plan.layers).toHaveLength(BACKDROP_MOTION[id].length);
     const base = BACKDROP_MOTION[id].findIndex((layer) => layer.texture === "base");
     if (base !== -1) expect(plan.layers[base].url).toBe(builtinBackdropUrl(id));
+  });
+
+  it.each(RASTER_BACKDROP_IDS.map((id) => [id] as const))("returns null for static raster backdrop %s", (id) => {
+    expect(motionPlan(id, { status: "none" })).toBeNull();
   });
 
   it("plays a custom video over its still, and has nothing for a custom image or none", () => {

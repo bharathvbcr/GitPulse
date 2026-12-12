@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -1182,7 +1182,19 @@ function createInterfaceStore() {
         nativeGlass: false,
         highRefresh: false,
       })),
-    setBackdrop: (backdrop: BackdropId) => patch({ backdrop }),
+    setBackdrop: (backdrop: BackdropId, appearance?: Appearance) =>
+      patch((prefs) => {
+        const target = appearance ?? get(themeStore);
+        return {
+          backdrop,
+          backdropByAppearance: {
+            dark: prefs.backdropByAppearance?.dark ?? null,
+            light: prefs.backdropByAppearance?.light ?? null,
+            [target]: backdrop,
+          },
+        };
+      }),
+    setFestiveHighlights: (on: boolean) => patch({ festiveHighlights: on }),
     /** 0.1..1; held to the range, so a stray value can only fade, never brighten. */
     setWallpaperIntensity: (intensity: number) =>
       patch({
@@ -1200,7 +1212,9 @@ function createInterfaceStore() {
      */
     applyPreset: (preset: ThemePreset) => {
       patch((prefs) => presetPatch(preset, prefs));
-      themeStore.setTheme(preset.theme.appearance);
+      if (!(preset.diurnalPairId && themeStore.preference() === "diurnal")) {
+        themeStore.setTheme(preset.theme.appearance);
+      }
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
     applyTheme: (theme: GitPulseTheme) => {
