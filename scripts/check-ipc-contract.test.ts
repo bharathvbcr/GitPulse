@@ -412,10 +412,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // (cmd_best_of_n_list, _start, _promote), cmd_transcript_fts_search,
     // cmd_mcp_inspector_recent, cmd_custom_launchers_list/_save and
     // cmd_workspace_import_preview. 416 + 49 = 465.
-    // 473 with the crash dialog's eight commands: pending, resolve, preflight,
-    // post, comment, bundle, and the two safe-mode ones.
+    // 474 with desktop::popout::cmd_open_popout_window.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(474);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -624,5 +623,81 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(text).toContain("missing workbench methods:");
     expect(text).toContain("orphaned workbench methods:");
     expect(text).toContain("unimplemented workbench methods:");
+  });
+
+  it("traces PopoutShell.svelte reachability and fails when capabilities/popout.json omits a reachable command", async () => {
+    const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
+    expect(real.popoutUngranted).toEqual([]);
+    expect(real.popoutReachableCount).toBeGreaterThan(200);
+    expect(formatReport(real, "src-tauri/src/lib.rs")).toContain("popout ungranted");
+
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-popout-acl-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const capabilities = path.join(dir, "src-tauri", "capabilities");
+    const componentsDir = path.join(dir, "src", "lib", "components");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(capabilities, { recursive: true });
+    await mkdir(componentsDir, { recursive: true });
+
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![cmd_features, cmd_terminal_grant_to_parent, cmd_open_popout_window];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "commands.rs"),
+      [
+        "#[tauri::command]",
+        "pub fn cmd_features() {}",
+        "#[tauri::command]",
+        "pub fn cmd_terminal_grant_to_parent() {}",
+        "#[tauri::command]",
+        "pub fn cmd_open_popout_window() {}",
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(componentsDir, "PopoutShell.svelte"),
+      '<script lang="ts">\nconst loadChild = () => import("./ChildPanel.svelte");\nvoid loadChild;\ninvoke("cmd_features");\n</script>\n',
+    );
+    await writeFile(
+      path.join(componentsDir, "ChildPanel.svelte"),
+      '<script lang="ts">\ninvoke("cmd_terminal_grant_to_parent");\ninvoke("cmd_open_popout_window");\n</script>\n',
+    );
+    await writeFile(
+      path.join(capabilities, "default.json"),
+      JSON.stringify({
+        identifier: "default",
+        permissions: [
+          "allow-cmd-features",
+          "allow-cmd-terminal-grant-to-parent",
+          "allow-cmd-open-popout-window",
+        ],
+      }),
+    );
+
+    const writePopout = (permissions: string[]) =>
+      writeFile(
+        path.join(capabilities, "popout.json"),
+        JSON.stringify({ identifier: "popout", windows: ["waylode-popout-*"], permissions }),
+      );
+
+    await writePopout(["allow-cmd-features"]);
+    const missing = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.popoutUngranted).toEqual(["cmd_terminal_grant_to_parent"]);
+    expect(missing.violations.join("\n")).toContain("popout-ungranted:");
+    expect(formatReport(missing, "lib.rs")).toContain("popout ungranted commands:");
+
+    // Granting the reachable command (without granting main-only cmd_open_popout_window) passes.
+    await writePopout(["allow-cmd-features", "allow-cmd-terminal-grant-to-parent"]);
+    const granted = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(granted.ok).toBe(true);
+    expect(granted.popoutUngranted).toEqual([]);
   });
 });

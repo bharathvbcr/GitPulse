@@ -1,4 +1,7 @@
 import { isTauri } from "../platform";
+import { invoke as defaultInvoke } from "../ipc/invoke";
+import { elementHidden, HIDDEN_REASON } from "../features/clamp";
+import { disabledFeatures } from "../features/featureStore";
 
 export type PopoutKind = "diff" | "terminal";
 
@@ -50,13 +53,29 @@ export function popoutWindowTitle(kind: PopoutKind, repoPath: string | null): st
   return leaf ? `${base} — ${leaf}` : base;
 }
 
+/**
+ * Why a popout of `kind` is blocked by Settings → Features, or `null` when
+ * allowed. Terminal popouts follow `hide:terminal`.
+ */
+export function popoutBlockedReason(
+  kind: PopoutKind,
+  disabled: readonly string[],
+): string | null {
+  if (kind === "terminal" && elementHidden("terminal", disabled)) {
+    return HIDDEN_REASON;
+  }
+  return null;
+}
+
 export interface PopoutWindowDeps {
   tauri?: boolean;
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   createWebviewWindow?: (
     label: string,
     options: { url: string; title: string; width: number; height: number },
   ) => Promise<void> | void;
   openBrowserWindow?: (url: string, label: string) => unknown;
+  disabledFeatures?: readonly string[];
   baseHref?: string;
 }
 
@@ -70,27 +89,39 @@ export async function openPopoutWindow(
   const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
+  const blocked = popoutBlockedReason(kind, deps.disabledFeatures ?? disabledFeatures());
+
+  if (blocked) {
+    return {
+      opened: false,
+      mode: inTauri ? "tauri" : "unavailable",
+      label,
+      url,
+      reason: blocked,
+    };
+  }
 
   if (inTauri) {
+    const width = kind === "diff" ? 1180 : 960;
+    const height = kind === "diff" ? 820 : 620;
     try {
       if (deps.createWebviewWindow) {
         await deps.createWebviewWindow(label, {
           url,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
+          width,
+          height,
         });
       } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
-          url,
+        const invokeFn = deps.invoke ?? defaultInvoke;
+        const normalizedRepo = repoPath && repoPath.trim() ? repoPath.trim() : null;
+        await invokeFn<void>("cmd_open_popout_window", {
+          label,
+          kind,
+          repoPath: normalizedRepo,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
+          width,
+          height,
         });
       }
       return { opened: true, mode: "tauri", label, url };

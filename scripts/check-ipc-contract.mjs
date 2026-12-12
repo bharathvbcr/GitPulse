@@ -60,6 +60,78 @@ export function capabilitiesPathFor(libPath) {
 }
 
 /**
+ * The detached popout window's capability file, beside `default.json`.
+ * Popout windows (`waylode-popout-*`) get a least-privilege subset of the
+ * main window's permissions; every command reachable from `PopoutShell.svelte`
+ * must be granted here unless explicitly main-window-only.
+ *
+ * @param {string} libPath
+ */
+export function popoutCapabilitiesPathFor(libPath) {
+  return path.resolve(path.dirname(libPath), "..", "capabilities", "popout.json");
+}
+
+/**
+ * Commands referenced by modules shared with `PopoutShell.svelte` (such as
+ * `DiffViewer.svelte` and `TerminalPanel.svelte`) that are intentionally
+ * restricted to the main window. Popout windows hide nested popout triggers
+ * and must not hold window-creation permissions.
+ */
+export const POPOUT_MAIN_ONLY_COMMANDS = Object.freeze({
+  cmd_open_popout_window:
+    "Popout windows hide nested popout triggers; only the main window may spawn detached windows",
+});
+
+/**
+ * Trace the relative static and dynamic import graph starting at `entryFile`.
+ *
+ * @param {string} entryFile
+ * @param {string[]} allFiles
+ * @returns {string[]}
+ */
+export function collectReachableFiles(entryFile, allFiles) {
+  const byResolved = new Map(allFiles.map((file) => [path.resolve(file), file]));
+  const start = byResolved.get(path.resolve(entryFile));
+  if (!start) return [];
+
+  /** @param {string} fromFile @param {string} spec */
+  const resolveImport = (fromFile, spec) => {
+    if (!spec.startsWith(".")) return null;
+    const base = path.resolve(path.dirname(fromFile), spec);
+    for (const candidate of [
+      base,
+      `${base}.ts`,
+      `${base}.svelte`,
+      path.join(base, "index.ts"),
+    ]) {
+      const hit = byResolved.get(candidate);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  // Matches static `import ... from './...'`, `export ... from './...'`,
+  // bare `import './...'`, and dynamic `import('./...')`.
+  const importRe =
+    /(?:(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?|import\s*\(\s*)(['"])(\.[^'"\n]+)\1/g;
+
+  const visited = new Set([start]);
+  const queue = [start];
+  while (queue.length > 0) {
+    const file = /** @type {string} */ (queue.shift());
+    const content = readFileSync(file, "utf8");
+    for (const match of content.matchAll(importRe)) {
+      const target = resolveImport(file, match[2]);
+      if (target && !visited.has(target)) {
+        visited.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  return [...visited].sort();
+}
+
+/**
  * Tauri's generated permission for a command: `cmd_foo_bar` -> `allow-cmd-foo-bar`.
  *
  * @param {string} command
@@ -684,9 +756,15 @@ export function compareContract(registered, invoked) {
  *   libPath: string,
  *   srcDirs: string[],
  *   capabilitiesPath?: string,
+ *   popoutCapabilitiesPath?: string,
  * }} input
  */
-export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabilitiesPathFor(libPath) }) {
+export function runContractCheck({
+  libPath,
+  srcDirs,
+  capabilitiesPath = capabilitiesPathFor(libPath),
+  popoutCapabilitiesPath = popoutCapabilitiesPathFor(libPath),
+}) {
   const libSource = readFileSync(libPath, "utf8");
   const { handlers: registered, errors } = parseRegisteredHandlers(libSource);
   // The Rust crate root is lib.rs's directory: scan it for annotated commands
@@ -736,6 +814,47 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
     violations.push(`capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`);
   }
+
+  // Popout reachability check: trace commands reachable from PopoutShell.svelte
+  // and verify capabilities/popout.json grants every one of them (excluding
+  // explicitly main-window-only commands).
+  const popoutEntry = files.find((file) =>
+    file.replace(/\\/g, "/").endsWith("/lib/components/PopoutShell.svelte"),
+  );
+  /** @type {string[] | null} */
+  let popoutUngranted = null;
+  let popoutReachableCount = 0;
+  if (popoutEntry) {
+    const popoutFiles = collectReachableFiles(popoutEntry, files);
+    const popoutScan = scanInvokeCallSites(popoutFiles);
+    /** @type {Map<string, Array<{ file: string, line: number }>>} */
+    const popoutRequired = new Map();
+    for (const [name, sites] of popoutScan.invoked) {
+      if (Object.hasOwn(POPOUT_MAIN_ONLY_COMMANDS, name)) continue;
+      popoutRequired.set(name, sites);
+    }
+    popoutReachableCount = popoutRequired.size;
+    for (const name of Object.keys(POPOUT_MAIN_ONLY_COMMANDS)) {
+      if (!registered.has(name)) {
+        violations.push(
+          `popout-allowlist: "${name}" is listed in POPOUT_MAIN_ONLY_COMMANDS but not registered`,
+        );
+      }
+    }
+    popoutUngranted = ungrantedCommands(popoutCapabilitiesPath, registered, popoutRequired);
+    for (const name of popoutUngranted ?? []) {
+      const sites = popoutRequired.get(name) ?? [];
+      violations.push(
+        `popout-ungranted: "${name}" is reachable from PopoutShell.svelte (${sites.map((s) => `${s.file}:${s.line}`).join(", ")}) but ${repoRelative(popoutCapabilitiesPath)} has no "${allowPermissionFor(name)}"`,
+      );
+    }
+    if (popoutUngranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
+      violations.push(
+        `capabilities: ${repoRelative(popoutCapabilitiesPath)} is missing, so popout command grants could not be checked`,
+      );
+    }
+  }
+
   for (const review of manualReviews) {
     violations.push(`manual-review needed: ${review.file}:${review.line} ${review.detail}`);
   }
@@ -822,6 +941,8 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     allowedOrphans,
     staleAllowlist,
     ungranted,
+    popoutUngranted,
+    popoutReachableCount,
     manualReviews,
     hostWorkbench,
     violations,
@@ -861,6 +982,14 @@ export function formatReport(result, libLabel) {
       label: "ungranted commands",
       value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
       note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+    },
+    {
+      label: "popout ungranted",
+      value: result.popoutUngranted === null || result.popoutUngranted === undefined ? "not checked" : String(result.popoutUngranted.length),
+      note:
+        result.popoutUngranted === null || result.popoutUngranted === undefined
+          ? "no popout capability file to read"
+          : `${result.popoutReachableCount ?? 0} reachable from PopoutShell.svelte vs capabilities/popout.json`,
     },
     {
       label: "manual-review sites",
@@ -905,6 +1034,7 @@ export function formatReport(result, libLabel) {
   detail("missing commands", result.missing);
   detail("orphaned handlers", result.orphans);
   detail("ungranted commands", result.ungranted ?? []);
+  detail("popout ungranted commands", result.popoutUngranted ?? []);
   detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   detail("annotated but never registered", result.unregistered ?? []);
   if (hw) {
@@ -920,7 +1050,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+        !/^(missing|orphan|unregistered|ungranted|popout-ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
           v,
         ),
     ),
