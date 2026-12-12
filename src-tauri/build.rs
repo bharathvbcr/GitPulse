@@ -159,7 +159,7 @@ fn embed_test_manifest() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests.manifest");
     let path = manifest.display();
     println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{path}");
+    println!("cargo:rustc-link-arg=/MANIFESTINPUT:\"{path}\"");
 }
 
 /// Compiles the Swift Apple Intelligence bridge, when this host can.

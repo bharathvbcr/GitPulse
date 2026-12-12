@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
@@ -76,9 +77,12 @@ fn output_is_appended_in_order_and_the_files_are_the_users_alone() {
     drop(running);
     assert_eq!(tail.retained, 200);
     assert_eq!(tail.gap_markers, 0);
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&files(&dir)), 0o700);
-    assert_eq!(mode(&files(&dir).join("term-1-1.log")), 0o600);
+    #[cfg(unix)]
+    {
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&files(&dir)), 0o700);
+        assert_eq!(mode(&files(&dir).join("term-1-1.log")), 0o600);
+    }
 }
 
 #[test]
@@ -160,6 +164,7 @@ fn a_session_with_no_transcript_is_missing_and_a_bad_name_is_not() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_transcript_that_is_a_link_is_unreadable_and_never_followed() {
     let dir = private_tempdir();
@@ -181,6 +186,7 @@ fn a_transcript_that_is_a_link_is_unreadable_and_never_followed() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_in_the_way_of_a_new_session_is_replaced_not_written_through() {
     let dir = private_tempdir();
@@ -202,6 +208,7 @@ fn a_link_in_the_way_of_a_new_session_is_replaced_not_written_through() {
     assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_file_with_wider_permissions_is_narrowed_before_anything_is_written() {
     let dir = private_tempdir();
@@ -693,6 +700,7 @@ fn the_end_marker_never_pushes_a_segment_past_its_size() {
 
 // -- hazards on the way in ----------------------------------------------------
 
+#[cfg(unix)]
 fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -703,6 +711,7 @@ fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static)
         .unwrap_or_else(|_| panic!("{what} did not return: it is blocked on a file"))
 }
 
+#[cfg(unix)]
 fn fifo(path: &Path) {
     let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
     // SAFETY: `name` is a valid NUL-terminated path for the length of the call.
@@ -711,6 +720,7 @@ fn fifo(path: &Path) {
 
 /// Anything the user can plant in a `0700` directory: a named pipe in place of
 /// a segment must be reported, not waited on.
+#[cfg(unix)]
 #[test]
 fn a_named_pipe_in_place_of_a_transcript_is_unreadable_and_blocks_nothing() {
     let dir = private_tempdir();
@@ -726,6 +736,7 @@ fn a_named_pipe_in_place_of_a_transcript_is_unreadable_and_blocks_nothing() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_named_pipe_in_the_way_of_a_new_segment_is_refused_and_blocks_nothing() {
     let dir = private_tempdir();
@@ -1156,6 +1167,7 @@ fn a_kept_transcript_is_held_to_the_directory_limits_under_its_own_name() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_run_record_is_private_and_a_link_in_its_place_is_unreadable() {
     let dir = private_tempdir();

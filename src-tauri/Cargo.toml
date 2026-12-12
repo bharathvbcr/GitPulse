@@ -17,7 +17,7 @@ default-run = "waylode"
 # or WebKit in the graph (spec 004 T-25). `scripts/headless-build-contract.test.ts` pins
 # that every GUI-only crate is optional and enabled only here.
 [features]
-default = ["gui"]
+default = ["gui", "ptyd"]
 gui = [
     "dep:tauri",
     "dep:tauri-build",
@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Unix detached PTY host daemon (`waylode-ptyd`). Enabled by default so tests
+# and Unix builds compile it, and omitted on Windows release bundles where
+# terminals run in-process with cross-platform transcripts.
+ptyd = []
 
 [lib]
 name = "waylode_lib"
@@ -67,6 +71,7 @@ path = "src/bin/waylode-hook.rs"
 [[bin]]
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
+required-features = ["ptyd"]
 
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,

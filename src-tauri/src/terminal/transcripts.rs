@@ -57,7 +57,10 @@ use base64::Engine;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -99,7 +102,7 @@ const MIN_SEGMENT_BYTES: u64 = 256;
 
 /// How much a host keeps.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Limits {
+pub(in crate::terminal) struct Limits {
     /// Most bytes in one segment; a session keeps at most two.
     pub segment_bytes: u64,
     /// Most bytes in the directory, running sessions aside.
@@ -122,7 +125,7 @@ impl Default for Limits {
 }
 
 #[derive(Debug)]
-pub(super) enum ArmError {
+pub(in crate::terminal) enum ArmError {
     /// The session is already being recorded.
     Duplicate,
     /// The store has stopped.
@@ -235,8 +238,12 @@ struct Queue {
 }
 
 /// One session's open log, owned by the writer.
+///
+/// `file` is an `Option` so [`Inner::rotate`] can close the OS handle before
+/// renaming the current segment on Windows (where renaming an open handle fails
+/// with `ERROR_SHARING_VIOLATION`).
 struct Log {
-    file: File,
+    file: Option<File>,
     len: u64,
     dirty: bool,
 }
@@ -269,8 +276,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The host's transcript store.
-pub(super) struct Transcripts {
+/// The transcript store.
+pub(in crate::terminal) struct Transcripts {
     inner: Arc<Inner>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -297,8 +304,8 @@ impl Drop for SessionTap {
 impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
     /// what the limits no longer allow already deleted.
-    pub(super) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
-        crate::local_socket::private_dir(&dir)?;
+    pub(in crate::terminal) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
+        private_dir(&dir)?;
         let limits = Limits {
             segment_bytes: limits.segment_bytes.max(MIN_SEGMENT_BYTES),
             ..limits
@@ -329,7 +336,7 @@ impl Transcripts {
 
     /// Starts recording `session`, spawned for `run_id` when it has one. The
     /// tap goes to the session's ring.
-    pub(super) fn arm(
+    pub(in crate::terminal) fn arm(
         &self,
         session: &str,
         run_id: Option<&str>,
@@ -362,7 +369,7 @@ impl Transcripts {
     }
 
     /// The session never started: nothing it recorded is worth keeping.
-    pub(super) fn discard(&self, session: &str) {
+    pub(in crate::terminal) fn discard(&self, session: &str) {
         let mut queue = lock(&self.inner.queue);
         if queue.recording.contains(session) || queue.shutdown {
             return;
@@ -373,14 +380,15 @@ impl Transcripts {
     }
 
     /// Waits until everything queued so far is on disk, or `within` passes.
-    pub(super) fn flush(&self, within: Duration) -> bool {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(in crate::terminal) fn flush(&self, within: Duration) -> bool {
         self.inner.settle(within)
     }
 
     /// The newest `max_bytes` of `session`'s output. With `run_id`, only that
     /// run's: an id a later session reused answers [`TranscriptRead::Reused`]
     /// (or the run's own kept transcript, when it was kept).
-    pub(super) fn read(
+    pub(in crate::terminal) fn read(
         &self,
         session: &str,
         max_bytes: usize,
@@ -391,7 +399,7 @@ impl Transcripts {
     }
 
     /// Writes out what is queued and stops the writer.
-    pub(super) fn shutdown(&self) {
+    pub(in crate::terminal) fn shutdown(&self) {
         lock(&self.inner.queue).shutdown = true;
         self.inner.work.notify_all();
         let writer = lock(&self.writer).take();
@@ -642,8 +650,10 @@ impl Inner {
                             self.fail(&session, error);
                         }
                     }
-                    if let Err(error) = log.file.sync_data() {
-                        log::warn!(target: "terminal_host", "a transcript could not be synced as its session ended: {error}");
+                    if let Some(file) = log.file.as_ref() {
+                        if let Err(error) = file.sync_data() {
+                            log::warn!(target: "terminal_host", "a transcript could not be synced as its session ended: {error}");
+                        }
                     }
                 }
                 self.enforce();
@@ -685,31 +695,52 @@ impl Inner {
 
     /// A segment file: appended to, `0600`, never through a link, and ours.
     ///
-    /// `O_NONBLOCK` is for the open alone: a named pipe planted by the same
-    /// user would otherwise block it for ever. It does nothing to a regular
+    /// On Unix, `O_NONBLOCK` is for the open alone: a named pipe planted by the
+    /// same user would otherwise block it for ever. It does nothing to a regular
     /// file, and a pipe is refused by the check below.
     fn create_file(path: &Path) -> Result<File, String> {
-        let mut options = OpenOptions::new();
-        options
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let file = options
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
-            return Err(format!("{} is not a file this host owns", path.display()));
-        }
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        #[cfg(unix)]
+        {
+            let mut options = OpenOptions::new();
+            options
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = options
+                .open(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            // SAFETY: `getuid` reads this process's real user id and cannot fail.
+            if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+                return Err(format!("{} is not a file this host owns", path.display()));
+            }
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Ok(file)
         }
-        Ok(file)
+        #[cfg(not(unix))]
+        {
+            reject_symlink(path)?;
+            let mut options = OpenOptions::new();
+            options.append(true).create(true);
+            #[cfg(windows)]
+            options.share_mode(WINDOWS_SHARE_ALL);
+            let file = options
+                .open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{} is not a file this host owns", path.display()));
+            }
+            Ok(file)
+        }
     }
 
     /// Writes [`ENDED`] as the last bytes of the session's newest segment,
@@ -720,8 +751,11 @@ impl Inner {
         if room < ENDED.len() as u64 {
             self.rotate(session, log)?;
         }
-        log.file
-            .write_all(ENDED)
+        let file = log
+            .file
+            .as_mut()
+            .ok_or_else(|| format!("{}: segment handle is closed", self.path(session).display()))?;
+        file.write_all(ENDED)
             .map_err(|e| format!("{}: {e}", self.path(session).display()))?;
         log.len += ENDED.len() as u64;
         log.dirty = true;
@@ -741,21 +775,29 @@ impl Inner {
     /// Replaces the small file at `path` with the first `max` bytes of `text`
     /// (cut on a character boundary): `0600`, never through a link, and ours.
     fn write_small(path: &Path, text: &str, max: usize) -> Result<(), String> {
+        #[cfg(not(unix))]
+        reject_symlink(path)?;
         let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
         options
-            .write(true)
-            .create(true)
-            .truncate(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.share_mode(WINDOWS_SHARE_ALL);
         let mut file = options
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
         // SAFETY: `getuid` reads this process's real user id and cannot fail.
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+            return Err(format!("{} is not a file this host owns", path.display()));
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
             return Err(format!("{} is not a file this host owns", path.display()));
         }
         let mut end = text.len().min(max);
@@ -771,18 +813,27 @@ impl Inner {
     /// there is no such file, and an error saying why when there is one that
     /// cannot be read (a link, a file of another user, a failed read).
     fn read_small(path: &Path, max: usize) -> Result<Option<String>, String> {
+        #[cfg(not(unix))]
+        reject_symlink(path)?;
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.share_mode(WINDOWS_SHARE_ALL);
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
         let meta = file.metadata().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         // SAFETY: `getuid` reads this process's real user id and cannot fail.
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+            return Err("it is not a file this host wrote".to_owned());
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
             return Err("it is not a file this host wrote".to_owned());
         }
         let mut bytes = Vec::new();
@@ -875,7 +926,7 @@ impl Inner {
         let file = Self::create_file(&path)?;
         let len = file.metadata().map_err(|e| e.to_string())?.len();
         Ok(Log {
-            file,
+            file: Some(file),
             len,
             dirty: false,
         })
@@ -936,7 +987,11 @@ impl Inner {
                     continue;
                 }
                 let take = usize::try_from(room).map_or(bytes.len(), |r| r.min(bytes.len()));
-                if let Err(error) = log.file.write_all(&bytes[..take]) {
+                let write_res = match log.file.as_mut() {
+                    Some(file) => file.write_all(&bytes[..take]),
+                    None => Err(std::io::Error::other("segment handle is closed")),
+                };
+                if let Err(error) = write_res {
                     let path = self.path(session);
                     drop(files);
                     if appended > 0 {
@@ -966,8 +1021,13 @@ impl Inner {
     /// The current segment becomes the previous one, replacing it, and a new
     /// current one starts with [`CONTINUED`].
     fn rotate(&self, session: &str, log: &mut Log) -> Result<(), String> {
-        if let Err(error) = log.file.sync_data() {
-            log::warn!(target: "terminal_host", "a transcript segment could not be synced as it was closed: {error}");
+        if let Some(file) = log.file.take() {
+            if let Err(error) = file.sync_data() {
+                log::warn!(target: "terminal_host", "a transcript segment could not be synced as it was closed: {error}");
+            }
+            // Drop the writer's handle before renaming so Windows does not fail
+            // with ERROR_SHARING_VIOLATION.
+            drop(file);
         }
         let (current, previous) = (self.path(session), self.previous(session));
         std::fs::rename(&current, &previous).map_err(|e| format!("{}: {e}", current.display()))?;
@@ -975,7 +1035,7 @@ impl Inner {
         file.write_all(CONTINUED)
             .map_err(|e| format!("{}: {e}", current.display()))?;
         *log = Log {
-            file,
+            file: Some(file),
             len: CONTINUED.len() as u64,
             dirty: true,
         };
@@ -984,10 +1044,12 @@ impl Inner {
 
     fn sync_dirty(&self) {
         for log in lock(&self.files).values_mut().filter(|log| log.dirty) {
-            match log.file.sync_data() {
-                Ok(()) => log.dirty = false,
-                Err(error) => {
-                    log::warn!(target: "terminal_host", "a transcript could not be synced: {error}")
+            if let Some(file) = log.file.as_ref() {
+                match file.sync_data() {
+                    Ok(()) => log.dirty = false,
+                    Err(error) => {
+                        log::warn!(target: "terminal_host", "a transcript could not be synced: {error}")
+                    }
                 }
             }
         }
@@ -996,8 +1058,10 @@ impl Inner {
     fn close_all(&self) {
         let logs: Vec<Log> = lock(&self.files).drain().map(|(_, log)| log).collect();
         for log in logs {
-            if let Err(error) = log.file.sync_data() {
-                log::warn!(target: "terminal_host", "a transcript could not be synced as the host stopped: {error}");
+            if let Some(file) = log.file.as_ref() {
+                if let Err(error) = file.sync_data() {
+                    log::warn!(target: "terminal_host", "a transcript could not be synced as the host stopped: {error}");
+                }
             }
         }
     }
@@ -1338,9 +1402,7 @@ impl Inner {
             let (from, to) = (at.max(start), (at + segment.effective).min(retained));
             if from < to {
                 let mut part = vec![0u8; (to - from) as usize];
-                segment
-                    .file
-                    .read_exact_at(&mut part, segment.skip + (from - at))
+                read_exact_at(&segment.file, &mut part, segment.skip + (from - at))
                     .map_err(|e| format!("{}: {e}", segment.path.display()))?;
                 bytes.extend_from_slice(&part);
             }
@@ -1367,13 +1429,77 @@ struct RawTail {
     ended: bool,
 }
 
+/// Platform-specific identity of a segment file, to tell it from whatever the
+/// name points to after a rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(windows)]
+    windows: (u64, [u8; 16]),
+}
+
+impl FileId {
+    #[cfg(unix)]
+    fn of_file(_file: &File, meta: &std::fs::Metadata) -> Result<Self, String> {
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn of_file(file: &File, _meta: &std::fs::Metadata) -> Result<Self, String> {
+        let windows = crate::fs_entry::windows_file_identity(file).map_err(|e| e.to_string())?;
+        Ok(Self { windows })
+    }
+
+    #[cfg(unix)]
+    fn of_path(path: &Path) -> Result<Option<Self>, String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(Self {
+                device: meta.dev(),
+                inode: meta.ino(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    #[cfg(windows)]
+    fn of_path(path: &Path) -> Result<Option<Self>, String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{}: it is a symbolic link, which the host never follows",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).share_mode(WINDOWS_SHARE_ALL);
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let windows = crate::fs_entry::windows_file_identity(&file)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Some(Self { windows }))
+    }
+}
+
 /// One segment opened to be read.
 struct Segment {
     file: File,
     path: PathBuf,
     /// Which file this is, to tell it from whatever the name points to later.
-    device: u64,
-    inode: u64,
+    id: FileId,
     /// Bytes of continuation line at its head, which the read leaves out.
     skip: u64,
     /// Bytes it contributes to the output.
@@ -1385,43 +1511,54 @@ struct Segment {
 
 impl Segment {
     fn open(path: &Path) -> Result<Option<Self>, String> {
-        // `O_NONBLOCK` keeps a named pipe planted here from holding the open
-        // for ever; it does nothing to a regular file, and the check below
-        // refuses anything that is not one.
+        #[cfg(not(unix))]
+        reject_symlink(path)?;
+        // On Unix, `O_NONBLOCK` keeps a named pipe planted here from holding
+        // the open for ever; it does nothing to a regular file, and the check
+        // below refuses anything that is not one.
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.share_mode(WINDOWS_SHARE_ALL);
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                // `O_NOFOLLOW` on a link is ELOOP; say what it means.
+                #[cfg(unix)]
                 let why = if error.raw_os_error() == Some(libc::ELOOP) {
                     "it is a symbolic link, which the host never follows".to_owned()
                 } else {
                     error.to_string()
                 };
+                #[cfg(not(unix))]
+                let why = error.to_string();
                 return Err(format!("{}: {why}", path.display()));
             }
         };
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
         // SAFETY: `getuid` reads this process's real user id and cannot fail.
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
             return Err(format!("{} is not a file this host wrote", path.display()));
         }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
+            return Err(format!("{} is not a file this host wrote", path.display()));
+        }
+        let id = FileId::of_file(&file, &meta).map_err(|e| format!("{}: {e}", path.display()))?;
         let len = meta.len();
         let mut head = vec![0u8; CONTINUED.len().min(len as usize)];
-        file.read_exact_at(&mut head, 0)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        read_exact_at(&file, &mut head, 0).map_err(|e| format!("{}: {e}", path.display()))?;
         let continued = head == CONTINUED;
         let skip = if continued { CONTINUED.len() as u64 } else { 0 };
         let mut ended = false;
         if len - skip >= ENDED.len() as u64 {
             let mut last = vec![0u8; ENDED.len()];
-            file.read_exact_at(&mut last, len - ENDED.len() as u64)
+            read_exact_at(&file, &mut last, len - ENDED.len() as u64)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             ended = last == ENDED;
         }
@@ -1429,8 +1566,7 @@ impl Segment {
         Ok(Some(Self {
             file,
             path: path.to_owned(),
-            device: meta.dev(),
-            inode: meta.ino(),
+            id,
             skip,
             effective: len - skip - marker,
             continued,
@@ -1442,14 +1578,72 @@ impl Segment {
     /// file, when none was opened). A file unlinked since it was opened is
     /// still a whole, consistent snapshot, so that counts.
     fn is_current(opened: &Option<Self>, path: &Path) -> Result<bool, String> {
-        match (std::fs::symlink_metadata(path), opened) {
-            (Ok(meta), Some(segment)) => {
-                Ok(meta.dev() == segment.device && meta.ino() == segment.inode)
-            }
-            (Ok(_), None) => Ok(false),
-            (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            (Err(error), _) => Err(format!("{}: {error}", path.display())),
+        match (FileId::of_path(path)?, opened) {
+            (Some(current), Some(segment)) => Ok(current == segment.id),
+            (Some(_), None) => Ok(false),
+            (None, _) => Ok(true),
         }
+    }
+}
+
+/// Share read, write, and delete access on Windows so concurrent transcript
+/// reads and segment rotations do not fail with `ERROR_SHARING_VIOLATION`.
+#[cfg(windows)]
+const WINDOWS_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+
+fn private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        crate::local_socket::private_dir(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        for ancestor in dir.ancestors() {
+            if ancestor.try_exists().map_err(|e| e.to_string())? {
+                crate::storage::hygiene::tree::no_symlinks(ancestor)?;
+                break;
+            }
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::storage::hygiene::tree::no_symlinks(dir)?;
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: it is a symbolic link, which the host never follows",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        let mut remaining = buf;
+        let mut at = offset;
+        while !remaining.is_empty() {
+            let n = file.seek_read(remaining, at)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            remaining = &mut remaining[n..];
+            at += n as u64;
+        }
+        Ok(())
     }
 }
 

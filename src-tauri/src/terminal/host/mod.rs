@@ -16,7 +16,6 @@ pub mod legacy;
 pub mod proto;
 mod receipts;
 pub mod server;
-mod transcripts;
 
 use std::path::PathBuf;
 

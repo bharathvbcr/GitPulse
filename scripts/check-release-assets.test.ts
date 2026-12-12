@@ -10,8 +10,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
   PLATFORM_INSTALLERS,
+  UNIX_ONLY_BINARIES,
   bundleArgs,
   bundleSpecs,
+  cargoArgs,
   checkSevenZipListing,
   createBudget,
   credentialFreeEnv,
@@ -264,18 +266,24 @@ describe("a beta ships no rpm", () => {
     expect(result.violations.sort()).toEqual(["missing: Waylode-0.2.0-1.aarch64.rpm", "missing: Waylode-0.2.0-1.x86_64.rpm"]);
   });
 
-  it("bundles a beta's Linux legs as deb and AppImage only, and leaves every other leg and every stable release to the config's targets", () => {
+  it("bundles a beta's Linux legs as deb and AppImage only, omits waylode-ptyd on Windows legs, and leaves macOS to the config's targets", () => {
     for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm"]) {
       expect(bundleArgs(platform, beta)).toEqual(["--bundles", "deb,appimage"]);
       expect(bundleArgs(platform, "0.2.0")).toEqual([]);
+      expect(cargoArgs(platform)).toEqual([]);
       // The formats selected are exactly the ones the manifest expects.
       const formats = PLATFORM_INSTALLERS[platform](beta).map((name) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()).sort();
       expect(formats).toEqual(bundleArgs(platform, beta)[1].split(",").sort());
     }
-    for (const platform of ["macos-latest", "windows-latest", "windows-11-arm"]) {
-      expect(bundleArgs(platform, beta)).toEqual([]);
+    expect(bundleArgs("macos-latest", beta)).toEqual([]);
+    expect(cargoArgs("macos-latest")).toEqual([]);
+    for (const platform of ["windows-latest", "windows-11-arm"]) {
+      expect(bundleArgs(platform, beta)).toEqual(["--features", "gui"]);
+      expect(bundleArgs(platform, "0.2.0")).toEqual(["--features", "gui"]);
+      expect(cargoArgs(platform)).toEqual(["--no-default-features"]);
     }
     expect(() => bundleArgs("solaris", beta)).toThrow(/unknown release platform/);
+    expect(() => cargoArgs("solaris")).toThrow(/unknown release platform/);
   });
 
   it("opens the same seven installers for a beta and says no rpm was expected", () => {
@@ -285,14 +293,19 @@ describe("a beta ships no rpm", () => {
     expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
   });
 
-  it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
+  it("prints a runner's bundle args and cargo args at tauri.conf.json's version from the CLI", async () => {
     const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as { version: string };
     for (const platform of ["ubuntu-22.04-arm", "windows-11-arm"]) {
       const printed = await execFileAsync(process.execPath, [scriptPath, "--bundle-args", platform]);
       expect(printed.stdout).toBe(`${bundleArgs(platform, config.version).join(" ")}\n`);
+      const printedCargo = await execFileAsync(process.execPath, [scriptPath, "--cargo-args", platform]);
+      expect(printedCargo.stdout).toBe(`${cargoArgs(platform).join(" ")}\n`);
     }
     await expect(execFileAsync(process.execPath, [scriptPath, "--bundle-args", "solaris"])).rejects.toMatchObject({ code: 2 });
+    await expect(execFileAsync(process.execPath, [scriptPath, "--cargo-args", "solaris"])).rejects.toMatchObject({ code: 2 });
     await expect(execFileAsync(process.execPath, [scriptPath, "--bundle-args", "ubuntu-22.04", "--tag", "v1.0.0"]))
+      .rejects.toMatchObject({ code: 2 });
+    await expect(execFileAsync(process.execPath, [scriptPath, "--cargo-args", "windows-latest", "--bundle-args", "windows-latest"]))
       .rejects.toMatchObject({ code: 2 });
   });
 });
@@ -415,6 +428,7 @@ describe("declared binaries", () => {
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
 const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const WINDOWS_BINS = BINS.filter((bin) => !UNIX_ONLY_BINARIES.has(bin));
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 
@@ -536,7 +550,8 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
       const machine = spec.arch === "arm64" ? 0xaa64 : 0x8664;
       const id = (bin: string) => (spec.format === "msi" ? (bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`) : `${bin}.exe`);
       const layout = override === undefined || Buffer.isBuffer(override) ? undefined : override;
-      windows.set(target, layout ?? Object.fromEntries(bins.map((bin) => [id(bin), pe(machine)])));
+      const winBins = bins.filter((bin) => !UNIX_ONLY_BINARIES.has(bin));
+      windows.set(target, layout ?? Object.fromEntries(winBins.map((bin) => [id(bin), pe(machine)])));
     }
   }
   const extract = (archive: string, outDir: string) => {
@@ -758,8 +773,8 @@ describe("bundle contents", () => {
     const made = await bundles({
       [MAC]: macTar(...allMacBins("waylode-hook")),
       [DEB]: debOf("data.tar.gz", gzipSync(tarball(...BINS.filter((bin) => bin !== "waylode-hook").map((bin) => tarEntry(`./usr/bin/${bin}`, elf(0x3e)))))),
-      [MSI]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
-      [NSIS_ARM]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [`${bin}.exe`, pe(0xaa64)])),
+      [MSI]: Object.fromEntries(WINDOWS_BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
+      [NSIS_ARM]: Object.fromEntries(WINDOWS_BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [`${bin}.exe`, pe(0xaa64)])),
     });
     const result = check(made);
     expect(result.ok).toBe(false);
@@ -813,7 +828,7 @@ describe("bundle contents", () => {
     });
 
     it("fails an x64 PE in an arm64 installer and an arm64 PE in an x64 one, in MSI and NSIS", async () => {
-      const layout = (machine: number, msi: boolean, bad: number) => Object.fromEntries(BINS.map((bin) =>
+      const layout = (machine: number, msi: boolean, bad: number) => Object.fromEntries(WINDOWS_BINS.map((bin) =>
         [msi ? (bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`) : `${bin}.exe`, pe(bin === "wayloded" ? bad : machine)]));
       const result = check(await bundles({
         [MSI_ARM]: layout(0xaa64, true, 0x8664), [NSIS_ARM]: layout(0xaa64, false, 0x8664),
@@ -945,7 +960,7 @@ describe("bundle contents", () => {
 
   describe("windows installers", () => {
     const msiLayout = (change: (layout: Extracted) => void) => {
-      const layout: Extracted = Object.fromEntries(BINS.map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)]));
+      const layout: Extracted = Object.fromEntries(WINDOWS_BINS.map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)]));
       change(layout);
       return layout;
     };
@@ -964,12 +979,14 @@ describe("bundle contents", () => {
       }
     });
 
-    it("finds NSIS binaries by their own file names and fails a duplicate there too", async () => {
-      const layout = (extra: Extracted = {}): Extracted => ({ ...Object.fromEntries(BINS.map((bin) => [`${bin}.exe`, pe(0x8664)])), ...extra });
+    it("finds NSIS binaries by their own file names, fails a duplicate, and rejects waylode-ptyd in Windows installers", async () => {
+      const layout = (extra: Extracted = {}): Extracted => ({ ...Object.fromEntries(WINDOWS_BINS.map((bin) => [`${bin}.exe`, pe(0x8664)])), ...extra });
       expect(check(await bundles({ [NSIS]: layout() })).violations).toEqual([]);
       expect(check(await bundles({ [NSIS]: layout({ "waylode-mcp_1.exe": pe(0x8664) }) })).violations).toEqual([`${NSIS}: duplicate: waylode-mcp`]);
-      const { "waylode-ptyd.exe": _gone, ...without } = layout();
-      expect(check(await bundles({ [NSIS]: without })).violations).toEqual([`${NSIS}: missing: waylode-ptyd`]);
+      const { "waylode-hook.exe": _gone, ...without } = layout();
+      expect(check(await bundles({ [NSIS]: without })).violations).toEqual([`${NSIS}: missing: waylode-hook`]);
+      expect(check(await bundles({ [NSIS]: layout({ "waylode-ptyd.exe": pe(0x8664) }) })).violations).toEqual([`${NSIS}: unexpected: waylode-ptyd`]);
+      expect(check(await bundles({ [MSI]: msiLayout((l) => { l.Bin_waylode_ptyd = pe(0x8664); }) })).violations).toEqual([`${MSI}: unexpected: waylode-ptyd`]);
     });
 
     it("exits through a thrown error, never a pass, when 7z is missing", async () => {
@@ -1018,12 +1035,12 @@ describe("bundle contents", () => {
           tarEntry("./usr/lib/waylode/leak.js.map", Buffer.from("{}"), { mode: 0o644 }),
         ))),
         [NSIS]: {
-          ...Object.fromEntries(BINS.map((bin) => [`${bin}.exe`, pe(0x8664)])),
+          ...Object.fromEntries(WINDOWS_BINS.map((bin) => [`${bin}.exe`, pe(0x8664)])),
           "plugin/leak.js.map": Buffer.from("{}"),
           "plugin/app.js": Buffer.from("export {};\n//# sourceMappingURL=app.js.map\n"),
         },
         [MSI]: {
-          ...Object.fromEntries(BINS.map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
+          ...Object.fromEntries(WINDOWS_BINS.map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
           "leak.js.map": Buffer.from("{}"),
           [wixMapId]: Buffer.from(JSON.stringify({ version: 3, sources: ["src/App.svelte"], mappings: "AAAA" })),
           [wixBenignId]: Buffer.from(JSON.stringify({ name: "waylode", version: "1.99.0" })),
@@ -1066,7 +1083,7 @@ describe("bundle contents: adversarial bundles", () => {
   const windowsExtract = (place: (bin: string, id: string) => string, extraFile?: (outDir: string) => void) => (archive: string, outDir: string) => {
     const msi = archive.endsWith(".msi");
     const machine = archive.includes("arm64") ? 0xaa64 : 0x8664;
-    for (const bin of BINS) {
+    for (const bin of WINDOWS_BINS) {
       const id = msi ? (bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`) : `${bin}.exe`;
       const dest = path.join(outDir, place(bin, id));
       mkdirSync(path.dirname(dest), { recursive: true });
@@ -1206,7 +1223,7 @@ describe("bundle contents: adversarial bundles", () => {
     it("HOLDS: a 7z that exits 0 and extracts nothing is a refusal for every binary", async () => {
       const result = await runWindows(() => undefined);
       expect(result.ok).toBe(false);
-      expect(result.violations.filter((violation) => violation.startsWith(NSIS))).toHaveLength(BINS.length);
+      expect(result.violations.filter((violation) => violation.startsWith(NSIS))).toHaveLength(WINDOWS_BINS.length);
     });
 
     it.skipIf(process.platform === "win32")("HOLDS: the scratch directory is removed whether the extractor succeeds, fails or throws", async () => {

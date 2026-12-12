@@ -2,16 +2,39 @@
 <!--
   Application manifest for this crate's Windows MSVC artifacts.
 
-  Without it, suites that reach muda's and wry's window code died at load
-  with STATUS_ENTRYPOINT_NOT_FOUND before main ran. Declaring the comctl32
-  version 6 dependency binds the side-by-side assembly instead of the 5.82
-  copy in System32. Catch-all rustc-link-arg embeds this on bins, tests,
+  Without Common Controls v6, suites that reach muda's and wry's window code
+  died at load with STATUS_ENTRYPOINT_NOT_FOUND before main ran. Declaring the
+  comctl32 version 6 dependency binds the side-by-side assembly instead of the
+  5.82 copy in System32. Catch-all rustc-link-arg embeds this on bins, tests,
   the cdylib, and the lib unit-test harness. tauri-winres keeps icon and
   version on named bins and must not also ship RT_MANIFEST.
+
+  Because tauri-winres's default manifest is omitted to avoid CVT1100 duplicate
+  resource errors, this shared manifest also supplies the standard Windows OS
+  metadata: asInvoker trustInfo, Windows 10 and 11 supportedOS compatibility,
+  and longPathAware support.
 
   See build.rs for what was and was not verified about the exact failing import.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
