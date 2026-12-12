@@ -228,7 +228,7 @@ describe("CommitRow branch creation contract", () => {
     // ordering (target before prompt, toast after an ok outcome) is driven
     // behaviourally in branches/commitActions.test.ts.
     expect(functionBody(source, "createBranchHere")).toContain("await createBranchAt(row.id)");
-    expect(functionBody(source, "resetHere")).toContain("await resetKeepTo(row.id)");
+    expect(functionBody(source, "resetHere")).toContain("await resetToCommit(row.id)");
     const actions = readFileSync(new URL("../branches/commitActions.ts", import.meta.url), "utf8");
     const create = functionBody(actions, "createBranchAt");
     expect(create.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);

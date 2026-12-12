@@ -216,6 +216,67 @@ impl PatchBuilder {
 
         patch_buffer
     }
+
+    /// Builds a unified diff patch whose new side matches the current working
+    /// tree and whose old side reverts ONLY the selected lines. Passing this
+    /// patch to `git apply --reverse --unidiff-zero --recount -` discards the
+    /// selected additions and restores the selected deletions while leaving
+    /// unselected changes in the same hunk untouched.
+    pub fn build_discard_patch(file_patch: &FilePatch) -> String {
+        let mut patch_buffer = String::new();
+
+        patch_buffer.push_str(&unified_path_header("---", "a", &file_patch.old_path));
+        patch_buffer.push_str(&unified_path_header("+++", "b", &file_patch.new_path));
+
+        for hunk in &file_patch.hunks {
+            let mut rows: Vec<(char, &UnifiedDiffLine)> = Vec::new();
+            let mut old_count = 0;
+            let mut new_count = 0;
+
+            for line in &hunk.lines {
+                match line.line_type {
+                    DiffLineType::Context => {
+                        rows.push((' ', line));
+                        old_count += 1;
+                        new_count += 1;
+                    }
+                    DiffLineType::Addition => {
+                        if line.is_selected {
+                            // Selected addition: `+` so `git apply --reverse` removes it from worktree.
+                            rows.push(('+', line));
+                            new_count += 1;
+                        } else {
+                            // Unselected addition: already present in worktree; keep as context.
+                            rows.push((' ', line));
+                            old_count += 1;
+                            new_count += 1;
+                        }
+                    }
+                    DiffLineType::Deletion => {
+                        if line.is_selected {
+                            // Selected deletion: `-` so `git apply --reverse` restores it to worktree.
+                            rows.push(('-', line));
+                            old_count += 1;
+                        } else {
+                            // Unselected deletion: absent from worktree; omit so it stays deleted.
+                        }
+                    }
+                }
+            }
+
+            if !rows.is_empty() {
+                let start_old = hunk.old_start;
+                let start_new = hunk.new_start;
+                patch_buffer.push_str(&format!(
+                    "@@ -{},{} +{},{} @@\n",
+                    start_old, old_count, start_new, new_count
+                ));
+                render_rows(&rows, &mut patch_buffer);
+            }
+        }
+
+        patch_buffer
+    }
 }
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
@@ -428,6 +489,34 @@ mod tests {
             staged_ctx.contains(&format!(" tail\n{MARKER}")),
             "context from a skipped flagged deletion keeps the marker:\n{staged_ctx}"
         );
+    }
+
+    #[test]
+    fn build_discard_patch_reverses_only_selected_lines() {
+        let fp = FilePatch {
+            old_path: "f.txt".to_string(),
+            new_path: "f.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 3,
+                new_start: 1,
+                new_lines: 4,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Context, "ctx", false),
+                    line(DiffLineType::Deletion, "del_selected", true),
+                    line(DiffLineType::Deletion, "del_unselected", false),
+                    line(DiffLineType::Addition, "add_selected", true),
+                    line(DiffLineType::Addition, "add_unselected", false),
+                ],
+            }],
+        };
+        let patch = PatchBuilder::build_discard_patch(&fp);
+        assert!(patch.contains(" ctx\n"));
+        assert!(patch.contains("-del_selected\n"));
+        assert!(!patch.contains("del_unselected"));
+        assert!(patch.contains("+add_selected\n"));
+        assert!(patch.contains(" add_unselected\n"));
     }
 
     /// Documents the hazard the validation closes: a newline inside one

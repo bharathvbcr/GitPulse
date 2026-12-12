@@ -17,6 +17,7 @@ const captureTarget = vi.fn(() => {
 });
 let textAnswer: string | null = "recovered/work";
 let confirmAnswer = true;
+let selectAnswer: string | null = "keep";
 const askText = vi.fn(async (_opts: unknown) => {
   order.push("askText");
   return textAnswer;
@@ -24,6 +25,10 @@ const askText = vi.fn(async (_opts: unknown) => {
 const askConfirm = vi.fn(async (_opts: unknown) => {
   order.push("askConfirm");
   return confirmAnswer;
+});
+const askSelect = vi.fn(async (_opts: unknown) => {
+  order.push("askSelect");
+  return selectAnswer;
 });
 let preview: ResetPreview;
 let previewError: Error | null = null;
@@ -48,6 +53,7 @@ vi.mock("../stores/repoStore", () => ({
 vi.mock("../stores/modalStore", () => ({
   askText: (opts: unknown) => askText(opts),
   askConfirm: (opts: unknown) => askConfirm(opts),
+  askSelect: (opts: unknown) => askSelect(opts),
 }));
 vi.mock("../ipc/invoke", () => ({ invoke: (cmd: string, args: unknown) => invoke(cmd, args) }));
 vi.mock("../stores/toastStore", () => ({
@@ -57,7 +63,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetKeepTo } = await import("./commitActions");
+const { createBranchAt, resetToCommit } = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -68,6 +74,7 @@ beforeEach(() => {
   toasts.length = 0;
   textAnswer = "recovered/work";
   confirmAnswer = true;
+  selectAnswer = "keep";
   previewError = null;
   preview = {
     head: "c".repeat(40),
@@ -78,7 +85,7 @@ beforeEach(() => {
     unreachable_total: 1,
     gaining_total: 0,
   } as unknown as ResetPreview;
-  for (const fn of [createBranch, resetTo, askText, askConfirm, invoke, captureTarget]) fn.mockClear();
+  for (const fn of [createBranch, resetTo, askText, askConfirm, askSelect, invoke, captureTarget]) fn.mockClear();
 });
 
 describe("createBranchAt", () => {
@@ -104,29 +111,69 @@ describe("createBranchAt", () => {
   });
 });
 
-describe("resetKeepTo", () => {
-  it("previews, then confirms, then resets with --keep to the oid it previewed", async () => {
-    expect(await resetKeepTo(OID, "HEAD@{2}")).toBe(true);
-    expect(order).toEqual(["capture", "cmd_reset_preview", "askConfirm"]);
+describe("resetToCommit", () => {
+  it("previews, asks for mode with keep default, then resets to the previewed oid", async () => {
+    expect(await resetToCommit(OID, "HEAD@{2}")).toBe(true);
+    expect(order).toEqual(["capture", "cmd_reset_preview", "askSelect"]);
     expect(invoke).toHaveBeenCalledWith("cmd_reset_preview", { repoPath: "/r/a", target: OID });
     // The previewed oid, not the one asked about: what was shown is what moves.
     expect(resetTo).toHaveBeenCalledWith("keep", TARGET, { tabId: "tab-a", path: "/r/a" });
-    const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
-    expect(confirm.destructive).toBe(true);
-    expect(confirm.message).toContain("(HEAD@{2})");
+    const select = askSelect.mock.calls[0]![0] as {
+      message: string;
+      destructive: boolean;
+      initialValue: string;
+      options: { value: string }[];
+    };
+    expect(select.destructive).toBe(true);
+    expect(select.initialValue).toBe("keep");
+    expect(select.options.map((o) => o.value)).toEqual(["soft", "mixed", "keep", "hard"]);
+    expect(select.message).toContain("(HEAD@{2})");
+    expect(askConfirm).not.toHaveBeenCalled();
+  });
+
+  it("supports soft and mixed modes without a second destructive confirmation", async () => {
+    selectAnswer = "soft";
+    expect(await resetToCommit(OID)).toBe(true);
+    expect(resetTo).toHaveBeenLastCalledWith("soft", TARGET, { tabId: "tab-a", path: "/r/a" });
+    expect(askConfirm).not.toHaveBeenCalled();
+
+    selectAnswer = "mixed";
+    expect(await resetToCommit(OID)).toBe(true);
+    expect(resetTo).toHaveBeenLastCalledWith("mixed", TARGET, { tabId: "tab-a", path: "/r/a" });
+    expect(askConfirm).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit destructive askConfirm before executing a hard reset", async () => {
+    selectAnswer = "hard";
+    confirmAnswer = false;
+    expect(await resetToCommit(OID, "HEAD@{2}")).toBe(false);
+    expect(order).toEqual(["capture", "cmd_reset_preview", "askSelect", "askConfirm"]);
+    expect(askConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        destructive: true,
+        confirmLabel: "Discard changes & reset",
+      }),
+    );
+    expect(resetTo).not.toHaveBeenCalled();
+
+    order.length = 0;
+    confirmAnswer = true;
+    expect(await resetToCommit(OID, "HEAD@{2}")).toBe(true);
+    expect(order).toEqual(["capture", "cmd_reset_preview", "askSelect", "askConfirm"]);
+    expect(resetTo).toHaveBeenCalledWith("hard", TARGET, { tabId: "tab-a", path: "/r/a" });
   });
 
   it("is not destructive when no commit leaves the branch", async () => {
     preview = { ...preview, leaving: [], leaving_total: 0, unreachable_total: 0 };
-    await resetKeepTo(OID);
-    const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
-    expect(confirm.destructive).toBe(false);
-    expect(confirm.message).not.toContain("()");
+    await resetToCommit(OID);
+    const select = askSelect.mock.calls[0]![0] as { message: string; destructive: boolean };
+    expect(select.destructive).toBe(false);
+    expect(select.message).not.toContain("()");
   });
 
-  it("does not reset when the confirmation is declined", async () => {
-    confirmAnswer = false;
-    expect(await resetKeepTo(OID)).toBe(false);
+  it("does not reset when the mode selection is cancelled", async () => {
+    selectAnswer = null;
+    expect(await resetToCommit(OID)).toBe(false);
     expect(resetTo).not.toHaveBeenCalled();
   });
 
@@ -136,21 +183,21 @@ describe("resetKeepTo", () => {
       state.currentPath = "/r/other";
       return preview;
     });
-    expect(await resetKeepTo(OID)).toBe(false);
-    expect(askConfirm).not.toHaveBeenCalled();
+    expect(await resetToCommit(OID)).toBe(false);
+    expect(askSelect).not.toHaveBeenCalled();
     expect(resetTo).not.toHaveBeenCalled();
   });
 
   it("says the preview failed rather than resetting blind", async () => {
     previewError = new Error("not a commit");
-    expect(await resetKeepTo(OID)).toBe(false);
-    expect(askConfirm).not.toHaveBeenCalled();
+    expect(await resetToCommit(OID)).toBe(false);
+    expect(askSelect).not.toHaveBeenCalled();
     expect(toasts.some((t) => t.includes("Couldn't preview the reset"))).toBe(true);
   });
 
   it("refuses without a repository", async () => {
     state.currentPath = null;
-    expect(await resetKeepTo(OID)).toBe(false);
+    expect(await resetToCommit(OID)).toBe(false);
     expect(invoke).not.toHaveBeenCalled();
   });
 
@@ -160,16 +207,11 @@ describe("resetKeepTo", () => {
     const { historySelectionLabel } = await import("../views/historyList");
     const { get } = await import("svelte/store");
     historySelectionLabel.set({ commitId: OID, label: "HEAD@{2}" });
-    confirmAnswer = false;
-    await resetKeepTo(OID, "HEAD@{2}");
+    selectAnswer = null;
+    await resetToCommit(OID, "HEAD@{2}");
     expect(get(historySelectionLabel)).not.toBeNull();
-    confirmAnswer = true;
-    await resetKeepTo(OID, "HEAD@{2}");
+    selectAnswer = "keep";
+    await resetToCommit(OID, "HEAD@{2}");
     expect(get(historySelectionLabel)).toBeNull();
-  });
-
-  it("never resets hard", async () => {
-    await resetKeepTo(OID);
-    expect(resetTo.mock.calls.every((call) => call[0] === "keep")).toBe(true);
   });
 });

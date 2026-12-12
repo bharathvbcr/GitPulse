@@ -72,6 +72,12 @@ describe("CommitComposer", () => {
     expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
   });
 
+  it("allows submitting an amend with an empty message and labels it 'Amend (keep message)'", () => {
+    expect(source).toContain("let amendKeepMessage = $derived(isAmending && !commitMessage.trim());");
+    expect(source).toContain("(!commitMessage.trim() && !isAmending)");
+    expect(source).toContain("Amend (keep message)");
+  });
+
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
     const branch = source.slice(
       source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),

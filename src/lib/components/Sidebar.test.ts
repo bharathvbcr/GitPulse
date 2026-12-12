@@ -254,7 +254,8 @@ describe("Sidebar quick actions", () => {
 
   it("shows fetch, pull, push, and stash as pills that become icons before they overflow", () => {
     const start = source.indexOf("<!-- Quick actions -->");
-    const row = source.slice(start, source.indexOf("</div>", start));
+    const stashBtnEnd = source.indexOf("</button>", source.indexOf(">Stash</span>", start));
+    const row = source.slice(start, stashBtnEnd + "</button>".length);
     expect(row).toContain("gp-btn");
     expect(row).toContain("flex-1");
     expect(row).toContain("min-w-0");
@@ -274,6 +275,26 @@ describe("Sidebar quick actions", () => {
     // The row's own width, not the collapsed rail, hides the words together.
     expect(row).toContain("@max-[279px]/actions:hidden");
     expect(row.match(/@max-\[279px\]\/actions:hidden/g)?.length).toBe(4);
+  });
+
+  it("offers Force push (with lease) from a split push menu behind destructive confirmation", () => {
+    expect(source).toContain("Force push (with lease)");
+    expect(source).toContain('data-testid="sidebar-push-menu-btn"');
+    expect(source).toContain('data-testid="sidebar-force-push-item"');
+    const fn = source.slice(source.indexOf("async function handleForcePush("), source.indexOf("async function handleDiscardFile("));
+    expect(fn).toContain("askConfirm(");
+    expect(fn).toContain("destructive: true");
+    expect(fn).toContain("repoStore.push(undefined, undefined, true, target)");
+  });
+
+  it("offers hover Discard file on unstaged rows behind destructive confirmation", () => {
+    expect(source).toContain('data-testid="sidebar-discard-file-btn"');
+    expect(source).toContain('title="Discard file"');
+    const fn = source.slice(source.indexOf("async function handleDiscardFile("), source.indexOf("function triggerRefresh("));
+    expect(fn).toContain("repoStore.captureTarget()");
+    expect(fn).toContain("askConfirm(");
+    expect(fn).toContain("destructive: true");
+    expect(fn).toContain("repoStore.discardChanges(filePath, target)");
   });
 });
 

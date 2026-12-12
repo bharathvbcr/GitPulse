@@ -1034,6 +1034,31 @@ pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     Ok(text_from_bytes(bytes))
 }
 
+/// Runs `git` in `repo` with additional environment variables applied after
+/// [`pin_git_environment`] (e.g. `GIT_SEQUENCE_EDITOR` / `GIT_EDITOR` for
+/// native `git rebase -i`).
+pub(crate) fn git_text_with_env(
+    repo: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Result<String, CommandError> {
+    let sub = subcommand(args);
+    let timeout = hooks::default_timeout_for(sub);
+    let (bytes, incomplete) = git_run_inner_with_env(
+        Some(repo),
+        args,
+        timeout,
+        None,
+        MAX_OUTPUT_BYTES,
+        false,
+        extra_env,
+    )?;
+    if let Some(reason) = incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    Ok(text_from_bytes(bytes))
+}
+
 /// Like [`git_text`], but an over-cap stream is data rather than an error:
 /// returns what arrived plus the truncation flag. For callers whose input
 /// tolerates a prefix (coverage family detection), where failing the whole
@@ -1882,6 +1907,18 @@ fn git_run_inner(
     stdout_cap: usize,
     shared: bool,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
+    git_run_inner_with_env(repo, args, timeout, stdin_bytes, stdout_cap, shared, &[])
+}
+
+fn git_run_inner_with_env(
+    repo: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+    stdout_cap: usize,
+    shared: bool,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
     if let Some(repo) = repo {
         crate::repository_trust::require_git_safe(repo)?;
     }
@@ -1914,7 +1951,10 @@ fn git_run_inner(
         {
             return Err(read_cancel::cancelled());
         }
-        let cmd = git_command(repo, args);
+        let mut cmd = git_command(repo, args);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(format!("{label}{TIMEOUT_MARKER}{}s", timeout.as_secs_f64()).into());

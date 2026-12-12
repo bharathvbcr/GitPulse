@@ -109,3 +109,89 @@ describe("view navigation refuses closed doors", () => {
     expect(applied).toHaveLength(1);
   });
 });
+
+describe("setAmending pre-fills HEAD commit message", () => {
+  it("fetches HEAD commit body via cmd_get_commit_bodies when turning amend on with an empty draft", async () => {
+    const headOid = "a".repeat(40);
+    let draft = "";
+    const invoke = vi.fn().mockResolvedValue([{ id: headOid, body: "Detailed commit body\n" }]);
+    const session = {
+      id: "s1",
+      generation: 1,
+      path: "/tmp/r",
+      isAmending: false,
+      branches: [{ name: "main", is_current: true, tip_commit_id: headOid, last_summary: "feat: headline" }],
+      viewSections: {},
+      activeTab: "work",
+    } as unknown as RepoSession;
+    const nav = createViewNavigation({
+      invoke: invoke as never,
+      options: { caseInsensitive: false },
+      activeSession: () => session,
+      applyToSession: (_id, _gen, patch) => {
+        Object.assign(session, typeof patch === "function" ? patch(session) : patch);
+        return true;
+      },
+      getOpenEpoch: () => 0,
+      bumpOpenEpoch: () => 1,
+      openRepo: vi.fn() as never,
+      flushPersist: vi.fn(),
+      commitDrafts: {
+        read: () => draft,
+        set: (value: string) => {
+          draft = value;
+        },
+      },
+    } satisfies ViewNavigationDeps);
+
+    nav.setAmending(true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(invoke).toHaveBeenCalledWith("cmd_get_commit_bodies", {
+      repoPath: "/tmp/r",
+      commitIds: [headOid],
+    });
+    expect(draft).toBe("feat: headline\n\nDetailed commit body");
+  });
+
+  it("does not overwrite a non-empty commit draft when turning amend on", async () => {
+    const headOid = "b".repeat(40);
+    let draft = "already typed message";
+    const invoke = vi.fn();
+    const session = {
+      id: "s1",
+      generation: 1,
+      path: "/tmp/r",
+      isAmending: false,
+      branches: [{ name: "main", is_current: true, tip_commit_id: headOid, last_summary: "old" }],
+      viewSections: {},
+      activeTab: "work",
+    } as unknown as RepoSession;
+    const nav = createViewNavigation({
+      invoke: invoke as never,
+      options: { caseInsensitive: false },
+      activeSession: () => session,
+      applyToSession: (_id, _gen, patch) => {
+        Object.assign(session, typeof patch === "function" ? patch(session) : patch);
+        return true;
+      },
+      getOpenEpoch: () => 0,
+      bumpOpenEpoch: () => 1,
+      openRepo: vi.fn() as never,
+      flushPersist: vi.fn(),
+      commitDrafts: {
+        read: () => draft,
+        set: (value: string) => {
+          draft = value;
+        },
+      },
+    } satisfies ViewNavigationDeps);
+
+    nav.setAmending(true);
+    await Promise.resolve();
+
+    expect(invoke).not.toHaveBeenCalled();
+    expect(draft).toBe("already typed message");
+  });
+});

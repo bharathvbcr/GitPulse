@@ -73,12 +73,31 @@ describe("DiffViewer source contracts", () => {
 
   it("turns hunk and line staging off in whitespace mode, from one derived flag", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
-    // Every staging control reads the one flag; none re-derives it from truncation alone.
+    // Every staging/discard control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(7); // 2 stage/unstage hunk, 2 discard hunk, 2 stage/unstage selection, 1 discard selection
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
+  });
+
+  it("exposes partial discard controls only on unstaged working-tree diffs behind destructive confirmation", () => {
+    expect(source).toContain("Discard hunk");
+    expect(source).toContain("Discard selected");
+    expect(source).toContain("async function discardHunk(");
+    expect(source).toContain("async function discardSelected(");
+    expect(source).toContain("repoStore.discardSelectivePatch(");
+    // Both discard flows require destructive askConfirm before mutating the working tree.
+    const discardHunkBody = source.slice(source.indexOf("async function discardHunk("), source.indexOf("async function toggleSelected("));
+    expect(discardHunkBody).toContain("askConfirm(");
+    expect(discardHunkBody).toContain("destructive: true");
+    const discardSelectedBody = source.slice(source.indexOf("async function discardSelected("), source.indexOf("function isLineSelected("));
+    expect(discardSelectedBody).toContain("askConfirm(");
+    expect(discardSelectedBody).toContain("destructive: true");
+    // Every Discard hunk and Discard selected button is gated to !isStaged working-tree diffs.
+    expect(source.match(/\{#if !isStaged\}\s*<button[^>]*Discard hunk/g)?.length ?? 0).toBe(0);
+    expect(source).toContain('data-testid="diff-discard-hunk-btn"');
+    expect(source).toContain('data-testid="diff-discard-selected-btn"');
   });
 
   it("words a failed read through describeFailure and offers Try again, not a spinner or a raw message", () => {

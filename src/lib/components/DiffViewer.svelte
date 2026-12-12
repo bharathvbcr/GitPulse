@@ -299,6 +299,7 @@
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { askConfirm } from "../stores/modalStore";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import {
@@ -2054,6 +2055,24 @@
     selectedLines = new Set();
   }
 
+  async function discardHunk(hunkIndex: number) {
+    if (stagingBlocked || isStaged || !isWorkingTreeFile || !$repoStore.selectedFilePath) return;
+    const filePath = $repoStore.selectedFilePath;
+    const patch = buildFilePatchForHunk(lines, filePath, hunkIndex);
+    if (!patch) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard hunk",
+      message: `Permanently discard this hunk in ${filePath}? This cannot be undone.`,
+      confirmLabel: "Discard hunk",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardSelectivePatch(patch, target);
+    if (!reportFailure(outcome, "Couldn't discard the hunk")) return;
+    selectedLines = new Set();
+  }
+
   /**
    * Copies the selected lines as plain source, without the +/- markers.
    *
@@ -2084,6 +2103,25 @@
     if (!patch) return;
     const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
     if (!outcome.ok) return;
+    selectedLines = new Set();
+  }
+
+  async function discardSelected() {
+    if (stagingBlocked || isStaged || !isWorkingTreeFile || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
+    const filePath = $repoStore.selectedFilePath;
+    const count = selectedLines.size;
+    const patch = buildFilePatchFromLines(lines, filePath, selectedLines);
+    if (!patch) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard selected lines",
+      message: `Permanently discard ${count} selected line${count === 1 ? "" : "s"} in ${filePath}? This cannot be undone.`,
+      confirmLabel: "Discard selected",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardSelectivePatch(patch, target);
+    if (!reportFailure(outcome, "Couldn't discard the selected lines")) return;
     selectedLines = new Set();
   }
 
@@ -3238,6 +3276,19 @@
               <span>Unstage selected ({selectedLines.size})</span>
             </button>
           {:else}
+            <button
+              type="button"
+              onclick={() => void discardSelected()}
+              class="gp-btn"
+              data-variant="danger"
+              data-size="sm"
+              disabled={stagingBlocked}
+              title={stagingBlockedReason ?? "Discard selected lines from working tree"}
+              data-testid="diff-discard-selected-btn"
+            >
+              <Trash2 size={12} />
+              <span>Discard selected ({selectedLines.size})</span>
+            </button>
             <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
               <Check size={12} />
               <span>Stage selected ({selectedLines.size})</span>
@@ -3410,15 +3461,31 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            {#if !isStaged}
+              <button
+                type="button"
+                onclick={() => void discardHunk(index)}
+                disabled={stagingBlocked}
+                title={stagingBlockedReason ?? "Discard this hunk from working tree"}
+                data-testid="diff-discard-hunk-btn"
+                class="gp-btn shrink-0 px-2! font-sans text-micro text-danger hover:bg-danger/10"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                Discard hunk
+              </button>
+            {/if}
+            <button
+              onclick={() => stageHunk(index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+          </span>
         {/if}
       </span>
     {:else if line.type === "meta" && line.content.startsWith("diff --git ")}
@@ -3621,15 +3688,31 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(row.index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            {#if !isStaged}
+              <button
+                type="button"
+                onclick={() => void discardHunk(row.index)}
+                disabled={stagingBlocked}
+                title={stagingBlockedReason ?? "Discard this hunk from working tree"}
+                data-testid="diff-discard-hunk-btn"
+                class="gp-btn shrink-0 px-2! font-sans text-micro text-danger hover:bg-danger/10"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                Discard hunk
+              </button>
+            {/if}
+            <button
+              onclick={() => stageHunk(row.index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+          </span>
         {/if}
       {:else if row.line.type === "binary"}
         <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>

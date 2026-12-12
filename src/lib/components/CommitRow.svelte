@@ -28,7 +28,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, resetToCommit } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -172,7 +172,7 @@
 
   async function resetHere() {
     closeMenu();
-    await resetKeepTo(row.id);
+    await resetToCommit(row.id);
   }
 
   async function checkoutHere() {

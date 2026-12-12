@@ -100,8 +100,11 @@
     Pin,
     PinOff,
     Plus,
+    RotateCcw,
     Search,
   } from "@lucide/svelte";
+  import { askConfirm } from "../stores/modalStore";
+  import { reportFailure } from "../stores/mutationOutcome";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";
@@ -110,13 +113,45 @@
   import { slideDocked } from "../sidebar/dockedSlide";
   import { panelModes } from "../ui/panelMode";
   import { floatingPanelDismiss } from "../ui/panelDismiss";
-  import { popover, type PopoverOptions } from "../ui/popover";
+  import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
+  import { portal } from "../dom/portal";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
 
   let overlay = $derived($panelModes.sidebar === "overlay");
   let collapsed = $derived($layoutStore.collapsed);
+  let pushMenuOpen = $state(false);
+  let pushMenuAnchor: HTMLElement | undefined = $state();
+  let pushMenuEl: HTMLElement | undefined = $state();
+
+  async function handleForcePush() {
+    pushMenuOpen = false;
+    const target = repoStore.captureTarget();
+    const branch = $repoStore.currentBranch ?? "current branch";
+    const confirmed = await askConfirm({
+      title: "Force push (with lease)",
+      message: `Force push "${branch}" to its upstream using --force-with-lease --force-if-includes? This overwrites remote history if no unseen commits arrived on the remote.`,
+      confirmLabel: "Force push",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.push(undefined, undefined, true, target);
+    reportFailure(outcome, "Couldn't force push");
+  }
+
+  async function handleDiscardFile(filePath: string) {
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard file changes",
+      message: `Permanently discard all unstaged changes in ${filePath}? Untracked files will be removed. This cannot be undone.`,
+      confirmLabel: "Discard file",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(filePath, target);
+    reportFailure(outcome, "Couldn't discard file changes");
+  }
   /**
    * What the docked column draws. It follows `collapsed` at once on an expand
    * (the column widens first, then the panel slides in) and a beat late on a
@@ -687,17 +722,67 @@
             <ArrowDownToLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Pull</span>
           </button>
-          <button
-            type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
-            onclick={() => void repoStore.push()}
-            disabled={$repoStore.isLoading}
-            title="Push to upstream"
-            aria-label="Push to upstream"
+          <div
+            bind:this={pushMenuAnchor}
+            data-push-menu
+            role="group"
+            aria-label="Push"
+            class="relative flex min-w-0 flex-1 items-stretch"
           >
-            <ArrowUpFromLine size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Push</span>
-          </button>
+            <button
+              type="button"
+              class="gp-btn min-w-0 flex-1 justify-center gap-1 rounded-r-none! px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+              onclick={() => void repoStore.push()}
+              disabled={$repoStore.isLoading}
+              title="Push to upstream"
+              aria-label="Push to upstream"
+            >
+              <ArrowUpFromLine size={13} class="shrink-0" />
+              <span class="@max-[279px]/actions:hidden">Push</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn shrink-0 rounded-l-none! border-l border-edge px-1! hover:text-accent disabled:cursor-not-allowed"
+              data-size="sm"
+              onclick={() => (pushMenuOpen = !pushMenuOpen)}
+              disabled={$repoStore.isLoading}
+              title="More push options"
+              aria-label="More push options"
+              aria-haspopup="menu"
+              aria-expanded={pushMenuOpen}
+              data-testid="sidebar-push-menu-btn"
+            >
+              <ChevronDown size={11} class="shrink-0" />
+            </button>
+            {#if pushMenuOpen}
+              <div
+                bind:this={pushMenuEl}
+                data-push-menu
+                role="menu"
+                aria-label="Push options"
+                use:portal={"body"}
+                use:popover={{
+                  anchor: { kind: "element", element: pushMenuAnchor, align: "end", gap: 4 },
+                  dismiss: { inside: "[data-push-menu]" },
+                  onDismiss: () => (pushMenuOpen = false),
+                }}
+                out:popoverExit
+                class="fixed gp-menu gp-pop min-w-44 rounded-xl p-1 text-xs"
+                style="z-index: {LAYERS.MENU}"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-danger hover:bg-danger/10"
+                  onclick={() => void handleForcePush()}
+                  data-testid="sidebar-force-push-item"
+                >
+                  <ArrowUpFromLine size={12} class="shrink-0" />
+                  <span>Force push (with lease)</span>
+                </button>
+              </div>
+            {/if}
+          </div>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
@@ -900,6 +985,19 @@
                             <span class="text-faint text-micro">{parts.dir}</span>
                           {/if}
                           <span class="text-textPrimary font-medium">{parts.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            void handleDiscardFile(f.path);
+                          }}
+                          title="Discard file"
+                          aria-label="Discard file"
+                          data-testid="sidebar-discard-file-btn"
+                          class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
+                        >
+                          <RotateCcw size={12} />
                         </button>
                         <button
                           type="button"

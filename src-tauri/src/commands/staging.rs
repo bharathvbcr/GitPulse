@@ -98,6 +98,36 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
+/// Reverts only the selected lines/hunk of an unstaged file in the working tree
+/// via `git apply --reverse`. Validated and gated through both the file-write
+/// gate (`guard_file`) and command gate (`guard`).
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        PatchBuilder::validate_file_patch(&file_patch)?;
+        let target_path = if file_patch.new_path != "/dev/null" {
+            file_patch.new_path.as_str()
+        } else {
+            file_patch.old_path.as_str()
+        };
+        let file_policy = guard_file(&repo_path, target_path, "modify")?;
+        let cmd_policy = guard(
+            &repo_path,
+            &GitWriter::apply_patch_to_worktree_reverse_argv(),
+        )?;
+        let patch = PatchBuilder::build_discard_patch(&file_patch);
+        GitWriter::apply_patch_to_worktree_reverse(&repo_path, &patch)?;
+        Ok(Guarded {
+            policy: strictest_verdict(file_policy, cmd_policy),
+            output: (),
+        })
+    })
+    .await
+}
+
 /// The secret gate's policy for a commit or push the webview asked for.
 /// `allow_secrets` is sent only by the commit view's "Commit anyway" button
 /// and the "Push anyway" / "Publish anyway" actions on a push refusal, which

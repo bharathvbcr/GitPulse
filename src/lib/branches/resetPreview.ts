@@ -1,5 +1,12 @@
-import type { ResetPreview } from "./types";
+import type { ResetMode, ResetPreview } from "./types";
 import { plural, shortHash } from "../format";
+
+const MODE_NOTES: Record<ResetMode, string> = {
+  soft: "Staged and working-tree changes are kept (git reset --soft).",
+  mixed: "Staged changes are unstaged; working-tree edits are kept (git reset --mixed).",
+  keep: "Uncommitted changes are kept (git reset --keep); git refuses the reset if one would be overwritten.",
+  hard: "All staged and working-tree changes are permanently discarded (git reset --hard).",
+};
 
 /**
  * The confirmation a reset to a commit shows, built from what the backend read.
@@ -13,6 +20,8 @@ export function describeResetPreview(
   preview: ResetPreview,
   /** What the commit is called where it was picked (a reflog selector); optional. */
   selector?: string,
+  /** When specified, appends the mode's working-tree/index behavior note. Pass `null` when the dialog renders a mode picker. */
+  mode: ResetMode | null = "keep",
 ): { title: string; message: string } {
   const subject = preview.branch ? `branch "${preview.branch}"` : "detached HEAD";
   const lines = [
@@ -40,10 +49,9 @@ export function describeResetPreview(
   if (!preview.branch) {
     lines.push("", "HEAD is detached, so no branch moves — only HEAD.");
   }
-  lines.push(
-    "",
-    "Uncommitted changes are kept (git reset --keep); git refuses the reset if one would be overwritten.",
-  );
+  if (mode !== null) {
+    lines.push("", MODE_NOTES[mode]);
+  }
   return {
     title: preview.branch ? "Reset Branch Here" : "Move Detached HEAD Here",
     message: lines.join("\n"),

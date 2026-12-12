@@ -1,7 +1,10 @@
+import { get } from "svelte/store";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import { sectionOff, viewDisabled } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import { graphStore, type InvokeFn } from "../stores/graphStore";
+import type { CommitBody } from "../diff/compareTypes";
+import type { CommitDraftStore } from "../stores/commitDraftStore";
 import { toastStore } from "../stores/toastStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { historySelectionLabel, sanitizeHistoryList, type HistoryList } from "../views/historyList";
@@ -36,6 +39,8 @@ export interface ViewNavigationDeps {
   disabledFeatures?: () => readonly string[];
   /** Tells the user a switch was refused. Defaults to one toast linking to Settings → Features. */
   refuseDoor?: (destination: string) => void;
+  /** Per-tab commit draft store; used to pre-fill HEAD's message when toggling Amend on. */
+  commitDrafts?: CommitDraftStore;
 }
 
 /** One notice, with a way to the switch that closed the door. */
@@ -372,6 +377,63 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       const session = deps.activeSession();
       if (!session) return;
       deps.applyToSession(session.id, session.generation, { isAmending });
+      if (!isAmending || !deps.commitDrafts) return;
+      if (deps.commitDrafts.read(session.id).trim() !== "") return;
+
+      const currentBranch = session.branches.find((b) => b.is_current);
+      let headOid = currentBranch?.tip_commit_id ?? "";
+      let headSummary = currentBranch?.last_summary ?? "";
+      if (!headOid) {
+        const graph = get(graphStore);
+        const headCommit =
+          (graph.headId ? graph.commits.find((c) => c.id === graph.headId) : undefined) ??
+          graph.commits[0];
+        if (headCommit) {
+          headOid = headCommit.id;
+          headSummary = headCommit.summary;
+        }
+      }
+      if (!headOid) return;
+
+      const { id: sessionId, generation, path: repoPath } = session;
+      const drafts = deps.commitDrafts;
+      void invokeFn<CommitBody[]>("cmd_get_commit_bodies", {
+        repoPath,
+        commitIds: [headOid],
+      })
+        .then((rows) => {
+          const latest = deps.activeSession();
+          if (
+            !latest ||
+            latest.id !== sessionId ||
+            latest.generation !== generation ||
+            !latest.isAmending ||
+            drafts.read(sessionId).trim() !== ""
+          ) {
+            return;
+          }
+          const body = rows[0]?.body.trimEnd() ?? "";
+          const fullMessage = body
+            ? headSummary
+              ? `${headSummary}\n\n${body}`
+              : body
+            : headSummary;
+          if (fullMessage) drafts.set(fullMessage);
+        })
+        .catch(() => {
+          // Best-effort prefill: if HEAD has no body or the read fails, leave the draft untouched.
+          const latest = deps.activeSession();
+          if (
+            headSummary &&
+            latest &&
+            latest.id === sessionId &&
+            latest.generation === generation &&
+            latest.isAmending &&
+            drafts.read(sessionId).trim() === ""
+          ) {
+            drafts.set(headSummary);
+          }
+        });
     },
   };
 }
