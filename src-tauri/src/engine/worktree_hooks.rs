@@ -1,10 +1,13 @@
-//! Declarative lifecycle hooks for GitPulse worktrees.
+//! Declarative lifecycle hooks for Waylode worktrees.
 //!
-//! Allows teams and workflows to configure lifecycle steps in `.gitpulse/hooks.toml`
-//! (or `.gitpulse/hooks.json`):
+//! Allows teams and workflows to configure lifecycle steps in `.waylode/hooks.json`,
+//! `.waylode/hooks.toml`, `.gitpulse/hooks.json`, `.gitpulse/hooks.toml`,
+//! `conductor.json`, or `.cursor/worktrees.json`:
 //! - `post_create`: Run setup commands (e.g. `npm ci`, database seeding) in newly created worktrees.
+//! - `run`: Long-running dev server or watcher commands started on demand per worktree.
+//! - `pre_remove`: Run teardown/cleanup commands before removing a worktree.
 //! - `pre_merge`: Run checks/tests prior to merging a worktree into main.
-//! - `post_merge`: Run teardown/cleanup actions.
+//! - `post_merge`: Run teardown/cleanup actions after merging.
 //!
 //! # Security
 //! The file lives in the working tree, so whoever can write the tree (a pulled
@@ -20,8 +23,9 @@
 //! 3. **Repository trust and a deadline.** Untrusted checkouts refuse, and a
 //!    hook that hangs is killed with its process tree.
 //!
-//! The only way to run a hook is [`run_repo_hooks`]; the loader and runner
-//! below it are private so no caller can skip the three steps.
+//! The only way to run a hook is [`run_repo_hooks`] (or [`load_approved_run_commands`]
+//! for managed `run` scripts); the loader and runner below it are private so no
+//! caller can skip the three steps.
 
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -33,15 +37,19 @@ use std::process::Command;
 /// as the approval, so it is bounded.
 const MAX_HOOKS_FILE_BYTES: u64 = 64 * 1024;
 
+/// Largest `.worktreeinclude` file read or written from the UI.
+const MAX_WORKTREE_INCLUDE_BYTES: u64 = 64 * 1024;
+
 /// Most commands one hook may list, and the longest one. A bound on what an
 /// approver is asked to read in one sitting, not on legitimate setup scripts.
 const MAX_HOOK_COMMANDS: usize = 32;
 const MAX_HOOK_COMMAND_CHARS: usize = 4096;
 
-/// Where approvals live, under the GitPulse configuration directory.
+/// Where approvals live, under the Waylode configuration directory.
 const APPROVAL_DIR: &str = "worktree-hook-approvals-v1";
 
-/// Configuration read from `.gitpulse/hooks.toml` or `.gitpulse/hooks.json`.
+/// Configuration read from `.waylode/hooks.*`, `.gitpulse/hooks.*`,
+/// `conductor.json`, or `.cursor/worktrees.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeHooksConfig {
     #[serde(default)]
@@ -50,6 +58,10 @@ pub struct WorktreeHooksConfig {
     pub pre_merge: Vec<String>,
     #[serde(default)]
     pub post_merge: Vec<String>,
+    #[serde(default)]
+    pub pre_remove: Vec<String>,
+    #[serde(default)]
+    pub run: Vec<String>,
 }
 
 impl WorktreeHooksConfig {
@@ -58,9 +70,54 @@ impl WorktreeHooksConfig {
             "post_create" => Ok(&self.post_create),
             "pre_merge" => Ok(&self.pre_merge),
             "post_merge" => Ok(&self.post_merge),
+            "pre_remove" => Ok(&self.pre_remove),
+            "run" => Ok(&self.run),
             other => Err(format!("Unknown worktree hook '{other}'").into()),
         }
     }
+
+    fn all_lists(&self) -> [&Vec<String>; 5] {
+        [
+            &self.post_create,
+            &self.pre_merge,
+            &self.post_merge,
+            &self.pre_remove,
+            &self.run,
+        ]
+    }
+
+    fn sanitized(&self) -> Self {
+        let clean = |items: &[String]| -> Vec<String> {
+            items
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        Self {
+            post_create: clean(&self.post_create),
+            pre_merge: clean(&self.pre_merge),
+            post_merge: clean(&self.post_merge),
+            pre_remove: clean(&self.pre_remove),
+            run: clean(&self.run),
+        }
+    }
+}
+
+fn validate_hooks_config(config: &WorktreeHooksConfig, file_label: &str) -> Result<(), CommandError> {
+    for list in config.all_lists() {
+        if list.len() > MAX_HOOK_COMMANDS
+            || list
+                .iter()
+                .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
+        {
+            return Err(format!(
+                "Invalid {file_label}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Result of executing a lifecycle hook.
@@ -106,60 +163,103 @@ pub struct WorktreeHooksPreview {
     pub approved: bool,
 }
 
-/// Reads `.gitpulse/hooks.json`, else `.gitpulse/hooks.toml`, from `repo_root`.
+#[derive(Clone, Copy)]
+enum HookFileFormat {
+    WaylodeJson,
+    WaylodeToml,
+    ConductorJson,
+    CursorWorktreesJson,
+}
+
+const HOOK_CANDIDATES: &[(&str, HookFileFormat)] = &[
+    (".waylode/hooks.json", HookFileFormat::WaylodeJson),
+    (".waylode/hooks.toml", HookFileFormat::WaylodeToml),
+    (".gitpulse/hooks.json", HookFileFormat::WaylodeJson),
+    (".gitpulse/hooks.toml", HookFileFormat::WaylodeToml),
+    ("conductor.json", HookFileFormat::ConductorJson),
+    (".cursor/worktrees.json", HookFileFormat::CursorWorktreesJson),
+];
+
+/// Reads the highest-priority worktree hooks file from `repo_root`.
+///
+/// Discovery order:
+/// 1. `.waylode/hooks.json`
+/// 2. `.waylode/hooks.toml`
+/// 3. `.gitpulse/hooks.json`
+/// 4. `.gitpulse/hooks.toml`
+/// 5. `conductor.json`
+/// 6. `.cursor/worktrees.json`
 ///
 /// `Ok(None)` is "no hooks file". A file that cannot be read, is too large or
-/// does not parse is an error: it used to fall through to the other format or
-/// to no hooks, so a typo turned a team's pre-merge checks off without a word.
+/// does not parse is an error: it never falls through to another format or to
+/// no hooks, so a typo cannot silently disable a team's checks.
 fn read_hooks_file(repo_root: &Path) -> Result<Option<LoadedHooks>, CommandError> {
-    let dir = repo_root.join(".gitpulse");
-    for (file, is_json) in [("hooks.json", true), ("hooks.toml", false)] {
-        let path = dir.join(file);
+    for &(rel_file, format) in HOOK_CANDIDATES {
+        let path = repo_root.join(rel_file);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Cannot read .gitpulse/{file}: {e}").into()),
+            Err(e) => return Err(format!("Cannot read {rel_file}: {e}").into()),
         };
         if !meta.is_file() {
-            return Err(format!("Refusing .gitpulse/{file}: it is not a regular file").into());
+            return Err(format!("Refusing {rel_file}: it is not a regular file").into());
         }
         if meta.len() > MAX_HOOKS_FILE_BYTES {
             return Err(format!(
-                "Refusing .gitpulse/{file}: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+                "Refusing {rel_file}: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
                 meta.len()
             )
             .into());
         }
         let content =
-            fs::read_to_string(&path).map_err(|e| format!("Cannot read .gitpulse/{file}: {e}"))?;
-        let config = if is_json {
-            parse_json_hooks(&content)
-        } else {
-            parse_simple_toml_hooks(&content)
+            fs::read_to_string(&path).map_err(|e| format!("Cannot read {rel_file}: {e}"))?;
+        let config = match format {
+            HookFileFormat::WaylodeJson => parse_json_hooks(&content),
+            HookFileFormat::WaylodeToml => parse_simple_toml_hooks(&content),
+            HookFileFormat::ConductorJson => parse_conductor_json_hooks(&content),
+            HookFileFormat::CursorWorktreesJson => parse_cursor_worktrees_hooks(&content),
         }
-        .map_err(|e| e.wrap(|e| format!("Invalid .gitpulse/{file}: {e}")))?;
-        for list in [&config.post_create, &config.pre_merge, &config.post_merge] {
-            if list.len() > MAX_HOOK_COMMANDS
-                || list
-                    .iter()
-                    .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
-            {
-                return Err(format!(
-                    "Invalid .gitpulse/{file}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
-                ).into());
-            }
-        }
+        .map_err(|e| e.wrap(|e| format!("Invalid {rel_file}: {e}")))?;
+        validate_hooks_config(&config, rel_file)?;
         return Ok(Some(LoadedHooks {
-            file: if is_json {
-                ".gitpulse/hooks.json"
-            } else {
-                ".gitpulse/hooks.toml"
-            },
+            file: rel_file,
             content,
             config,
         }));
     }
     Ok(None)
+}
+
+/// Parses a JSON value that may be a single command string or an array of command strings.
+fn parse_json_command_list(value: Option<&serde_json::Value>) -> Result<Vec<String>, CommandError> {
+    let Some(val) = value else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return Ok(if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        });
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or("expected every script entry to be a string")?;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        return Ok(out);
+    }
+    Err("expected a command string or array of strings".into())
 }
 
 /// Parses the JSON form: `{"worktree": {...}}` or the lists at the top level.
@@ -173,6 +273,56 @@ fn parse_json_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> 
     serde_json::from_value(body)
         .map_err(|e| e.to_string())
         .map_err(CommandError::from)
+}
+
+/// Parses Conductor's `conductor.json` format:
+/// `{"scripts": {"setup": "...", "run": "...", "archive": "..."}}`
+/// (each field may be a string or an array of strings).
+fn parse_conductor_json_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> {
+    let value: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let object = value.as_object().ok_or("expected a JSON object")?;
+    let scripts = match object.get("scripts") {
+        Some(inner) => inner
+            .as_object()
+            .ok_or("expected 'scripts' to be a JSON object")?,
+        None => object,
+    };
+    Ok(WorktreeHooksConfig {
+        post_create: parse_json_command_list(scripts.get("setup"))?,
+        run: parse_json_command_list(scripts.get("run"))?,
+        pre_remove: parse_json_command_list(
+            scripts.get("archive").or_else(|| scripts.get("pre_remove")),
+        )?,
+        pre_merge: parse_json_command_list(scripts.get("pre_merge"))?,
+        post_merge: parse_json_command_list(scripts.get("post_merge"))?,
+    })
+}
+
+/// Parses Cursor's `.cursor/worktrees.json` format:
+/// `{"setup-worktree": [...], "setup-worktree-unix": [...], "setup-worktree-win": [...]}`.
+fn parse_cursor_worktrees_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> {
+    let value: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let object = value.as_object().ok_or("expected a JSON object")?;
+    let os_setup_key = if cfg!(target_os = "windows") {
+        "setup-worktree-win"
+    } else {
+        "setup-worktree-unix"
+    };
+    let setup_val = object
+        .get(os_setup_key)
+        .or_else(|| object.get("setup-worktree"));
+    Ok(WorktreeHooksConfig {
+        post_create: parse_json_command_list(setup_val)?,
+        run: parse_json_command_list(object.get("run"))?,
+        pre_remove: parse_json_command_list(
+            object
+                .get("pre_remove")
+                .or_else(|| object.get("pre-remove"))
+                .or_else(|| object.get("archive")),
+        )?,
+        pre_merge: parse_json_command_list(object.get("pre_merge"))?,
+        post_merge: parse_json_command_list(object.get("post_merge"))?,
+    })
 }
 
 /// Lightweight parser for simple `[worktree]` TOML configs without needing external toml crate.
@@ -201,7 +351,10 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
             return Err(format!("line {}: expected key = value", index + 1).into());
         };
         let key = key.trim();
-        if !matches!(key, "post_create" | "pre_merge" | "post_merge") {
+        if !matches!(
+            key,
+            "post_create" | "pre_merge" | "post_merge" | "pre_remove" | "run"
+        ) {
             continue;
         }
         let items = parse_toml_strings(val.trim())
@@ -209,7 +362,10 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
         match key {
             "post_create" => cfg.post_create = items,
             "pre_merge" => cfg.pre_merge = items,
-            _ => cfg.post_merge = items,
+            "post_merge" => cfg.post_merge = items,
+            "pre_remove" => cfg.pre_remove = items,
+            "run" => cfg.run = items,
+            _ => {}
         }
     }
 
@@ -372,7 +528,7 @@ pub fn approve_worktree_hooks(repo_root: &Path, shown: &str) -> Result<(), Comma
 fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), CommandError> {
     crate::repository_trust::require(repo_root)?;
     let loaded = read_hooks_file(repo_root)?
-        .ok_or("This repository has no .gitpulse/hooks file to approve")?;
+        .ok_or("This repository has no worktree hooks file to approve")?;
     if loaded.content != shown {
         return Err(
             "The hooks file changed after it was shown; review the new content and approve again"
@@ -393,6 +549,162 @@ fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), Command
     fs::rename(&staged, &path)
         .map_err(|e| format!("Cannot record hook approval: {e}"))
         .map_err(CommandError::from)
+}
+
+/// Saves `.waylode/hooks.json` from an explicit human edit in the desktop UI
+/// and records byte-for-byte approval for the written content.
+pub fn save_worktree_hooks(
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    save_worktree_hooks_in(&approval_store()?, repo_root, config)
+}
+
+fn save_worktree_hooks_in(
+    store: &Path,
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let cleaned = config.sanitized();
+    validate_hooks_config(&cleaned, ".waylode/hooks.json")?;
+
+    let mut content = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
+    content.push('\n');
+    if (content.len() as u64) > MAX_HOOKS_FILE_BYTES {
+        return Err(format!(
+            "Refusing .waylode/hooks.json: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+            content.len()
+        )
+        .into());
+    }
+
+    let dir = repo_root.join(".waylode");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err("Refusing .waylode: path exists and is not a directory".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("Cannot create .waylode directory: {e}"))?;
+        }
+        Err(e) => return Err(format!("Cannot inspect .waylode directory: {e}").into()),
+    }
+
+    let target = dir.join("hooks.json");
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if !meta.is_file() {
+            return Err("Refusing .waylode/hooks.json: it is not a regular file".into());
+        }
+    }
+
+    let staged = dir.join("hooks.json.tmp");
+    fs::write(&staged, &content).map_err(|e| format!("Cannot write .waylode/hooks.json: {e}"))?;
+    fs::rename(&staged, &target).map_err(|e| format!("Cannot save .waylode/hooks.json: {e}"))?;
+
+    approve_in(store, repo_root, &content)?;
+    preview_in(store, repo_root)?.ok_or_else(|| {
+        CommandError::plain("Saved .waylode/hooks.json but could not read it back for preview")
+    })
+}
+
+/// Reads `.worktreeinclude` at `repo_root`. Returns an empty string when the
+/// file does not exist.
+pub fn read_worktree_include(repo_root: &Path) -> Result<String, CommandError> {
+    let path = repo_root.join(crate::engine::cow_clone::worktree_include::WORKTREE_INCLUDE_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("Cannot read .worktreeinclude: {e}").into()),
+    };
+    if !meta.is_file() {
+        return Err("Refusing .worktreeinclude: it is not a regular file".into());
+    }
+    if meta.len() > MAX_WORKTREE_INCLUDE_BYTES {
+        return Err(format!(
+            "Refusing .worktreeinclude: {} bytes is over the {MAX_WORKTREE_INCLUDE_BYTES} byte limit",
+            meta.len()
+        )
+        .into());
+    }
+    fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read .worktreeinclude: {e}").into())
+}
+
+/// Validates and writes `.worktreeinclude` at `repo_root` from an explicit
+/// human edit in the desktop UI.
+pub fn save_worktree_include(repo_root: &Path, content: &str) -> Result<String, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    if content.contains('\0') {
+        return Err("Refusing .worktreeinclude: NUL bytes are not allowed".into());
+    }
+    let normalized = content.replace("\r\n", "\n");
+    if (normalized.len() as u64) > MAX_WORKTREE_INCLUDE_BYTES {
+        return Err(format!(
+            "Refusing .worktreeinclude: {} bytes is over the {MAX_WORKTREE_INCLUDE_BYTES} byte limit",
+            normalized.len()
+        )
+        .into());
+    }
+    let path = repo_root.join(crate::engine::cow_clone::worktree_include::WORKTREE_INCLUDE_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.is_file() {
+            return Err("Refusing .worktreeinclude: it is not a regular file".into());
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot remove empty .worktreeinclude: {e}").into()),
+        }
+        return Ok(String::new());
+    }
+    let mut final_text = normalized;
+    if !final_text.ends_with('\n') {
+        final_text.push('\n');
+    }
+    let staged = repo_root.join(".worktreeinclude.tmp");
+    fs::write(&staged, &final_text)
+        .map_err(|e| format!("Cannot write .worktreeinclude: {e}"))?;
+    fs::rename(&staged, &path)
+        .map_err(|e| format!("Cannot save .worktreeinclude: {e}"))?;
+    Ok(final_text)
+}
+
+/// Loads approved `run` commands for `repo_root`, enforcing repository trust
+/// and byte-for-byte consent. Used by `engine::worktree_scripts`.
+pub fn load_approved_run_commands(repo_root: &Path) -> Result<Vec<String>, CommandError> {
+    load_approved_run_commands_in(&approval_store()?, repo_root)
+}
+
+pub(crate) fn load_approved_run_commands_in(
+    store: &Path,
+    repo_root: &Path,
+) -> Result<Vec<String>, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let loaded = read_hooks_file(repo_root)?
+        .ok_or("This repository has no worktree hooks file with a 'run' script")?;
+    let commands: Vec<String> = loaded
+        .config
+        .run
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if commands.is_empty() {
+        return Err(format!("{} does not define any 'run' commands", loaded.file).into());
+    }
+    if !is_approved(store, repo_root, &loaded)? {
+        return Err(format!(
+            "{} lists 'run' commands that have not been approved. Review and approve the scripts before running.",
+            loaded.file
+        )
+        .into());
+    }
+    Ok(commands)
 }
 
 /// The command gate as hooks are handed it: the repository and the argv
@@ -527,6 +839,7 @@ fn execute_worktree_hooks_within(
         child.args(["-c", trimmed]);
 
         child.current_dir(worktree_dir);
+        child.env("ROOT_WORKTREE_PATH", repo_root);
 
         for (k, v) in extra_env {
             child.env(k, v);
@@ -867,5 +1180,135 @@ post_merge = []
         assert_eq!(loaded.post_create, vec!["echo post_create_done"]);
         assert_eq!(loaded.pre_merge, vec!["echo pre_merge_done"]);
         assert!(loaded.post_merge.is_empty());
+    }
+
+    #[test]
+    fn loads_waylode_hooks_and_new_pre_remove_and_run_fields() {
+        let temp = tempdir().unwrap();
+        let dot_waylode = temp.path().join(".waylode");
+        fs::create_dir_all(&dot_waylode).unwrap();
+        fs::write(
+            dot_waylode.join("hooks.json"),
+            r#"{"post_create":["pnpm install"],"run":["pnpm dev"],"pre_remove":["pnpm db:drop"]}"#,
+        )
+        .unwrap();
+
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".waylode/hooks.json");
+        assert_eq!(loaded.config.post_create, vec!["pnpm install"]);
+        assert_eq!(loaded.config.run, vec!["pnpm dev"]);
+        assert_eq!(loaded.config.pre_remove, vec!["pnpm db:drop"]);
+        assert_eq!(loaded.config.commands("run").unwrap(), &["pnpm dev"]);
+        assert_eq!(
+            loaded.config.commands("pre_remove").unwrap(),
+            &["pnpm db:drop"]
+        );
+    }
+
+    #[test]
+    fn loads_conductor_json_scripts() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            temp.path().join("conductor.json"),
+            r#"{"scripts":{"setup":"pnpm install","run":["pnpm dev"],"archive":"pnpm clean"}}"#,
+        )
+        .unwrap();
+
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, "conductor.json");
+        assert_eq!(loaded.config.post_create, vec!["pnpm install"]);
+        assert_eq!(loaded.config.run, vec!["pnpm dev"]);
+        assert_eq!(loaded.config.pre_remove, vec!["pnpm clean"]);
+    }
+
+    #[test]
+    fn loads_cursor_worktrees_json() {
+        let temp = tempdir().unwrap();
+        let dot_cursor = temp.path().join(".cursor");
+        fs::create_dir_all(&dot_cursor).unwrap();
+        fs::write(
+            dot_cursor.join("worktrees.json"),
+            r#"{"setup-worktree":["npm ci","cp $ROOT_WORKTREE_PATH/.env .env"]}"#,
+        )
+        .unwrap();
+
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".cursor/worktrees.json");
+        assert_eq!(
+            loaded.config.post_create,
+            vec!["npm ci", "cp $ROOT_WORKTREE_PATH/.env .env"]
+        );
+    }
+
+    #[test]
+    fn discovery_prefers_waylode_over_gitpulse_and_conductor() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            temp.path().join("conductor.json"),
+            r#"{"scripts":{"setup":"echo conductor"}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_hooks_file(temp.path()).unwrap().unwrap().file, "conductor.json");
+
+        write_hooks(
+            temp.path(),
+            "hooks.toml",
+            "[worktree]\npost_create = [\"echo gitpulse\"]\npre_remove = [\"echo rm\"]\nrun = [\"echo run\"]\n",
+        );
+        let from_gp = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(from_gp.file, ".gitpulse/hooks.toml");
+        assert_eq!(from_gp.config.pre_remove, vec!["echo rm"]);
+        assert_eq!(from_gp.config.run, vec!["echo run"]);
+
+        fs::create_dir_all(temp.path().join(".waylode")).unwrap();
+        fs::write(
+            temp.path().join(".waylode").join("hooks.json"),
+            r#"{"post_create":["echo waylode"]}"#,
+        )
+        .unwrap();
+        let from_wl = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(from_wl.file, ".waylode/hooks.json");
+        assert_eq!(from_wl.config.post_create, vec!["echo waylode"]);
+    }
+
+    #[test]
+    fn save_worktree_hooks_writes_waylode_json_and_approves() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let config = WorktreeHooksConfig {
+            post_create: vec!["  pnpm install  ".into(), "".into()],
+            run: vec!["pnpm dev".into()],
+            pre_remove: vec!["pnpm db:drop".into()],
+            pre_merge: vec![],
+            post_merge: vec![],
+        };
+        let preview = save_worktree_hooks_in(store.path(), repo.path(), &config).unwrap();
+        assert_eq!(preview.file, ".waylode/hooks.json");
+        assert!(preview.approved);
+        assert_eq!(preview.config.post_create, vec!["pnpm install"]);
+        assert_eq!(preview.config.run, vec!["pnpm dev"]);
+        assert_eq!(preview.config.pre_remove, vec!["pnpm db:drop"]);
+
+        let run_cmds = load_approved_run_commands_in(store.path(), repo.path()).unwrap();
+        assert_eq!(run_cmds, vec!["pnpm dev"]);
+    }
+
+    #[test]
+    fn worktree_include_round_trip_and_validation() {
+        let repo = crate::test_support::git_repo();
+        assert_eq!(read_worktree_include(repo.path()).unwrap(), "");
+
+        let saved = save_worktree_include(repo.path(), ".env\r\n.env.local").unwrap();
+        assert_eq!(saved, ".env\n.env.local\n");
+        assert_eq!(
+            read_worktree_include(repo.path()).unwrap(),
+            ".env\n.env.local\n"
+        );
+
+        assert!(save_worktree_include(repo.path(), ".env\0bad").is_err());
+
+        let cleared = save_worktree_include(repo.path(), "   \n").unwrap();
+        assert_eq!(cleared, "");
+        assert!(!repo.path().join(".worktreeinclude").exists());
     }
 }

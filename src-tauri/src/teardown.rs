@@ -53,6 +53,7 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // leave a build frozen with nothing left to resume it.
     crate::desktop::awake::shutdown();
     crate::sysload::relief::shutdown();
+    crate::engine::worktree_scripts::stop_all();
     close_terminals_within(terminals, deadline);
     // Restore any agent child processes placed into OS background throttle and
     // remove `<config>/steward/active.json` before stopping Manvi workers.

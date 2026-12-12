@@ -7748,6 +7748,12 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// A `pre_remove` teardown hook failed when `force` proceeded anyway.
+    #[serde(default)]
+    pub hook_error: Option<String>,
+    /// `pre_remove` hooks listed by the repository were not approved, so none ran.
+    #[serde(default)]
+    pub hook_notice: Option<String>,
 }
 
 /// Removes a linked worktree. Git refuses the main worktree itself.
@@ -7787,9 +7793,45 @@ pub fn remove_worktree_with(
             .to_string()
             .into());
     }
+    let plain_target = plain_path_text(target_path);
+    // Stop any active managed `run` script in this worktree before running
+    // teardown hooks or moving the directory aside.
+    crate::engine::worktree_scripts::stop_for_worktree(&plain_target);
+
+    // Execute approved `pre_remove` teardown hooks while the worktree directory
+    // still exists and before acquiring the repository mutation lock.
+    let mut hook_error = None;
+    let mut hook_notice = None;
+    if Path::new(&plain_target).is_dir() {
+        let target_branch = read_worktree_entries(&repo)
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .find(|e| lane_identity(Path::new(&e.path)) == target_identity)
+                    .and_then(|e| e.branch)
+            })
+            .unwrap_or_default();
+        match run_repo_hooks(
+            &repo,
+            Path::new(&plain_target),
+            "pre_remove",
+            &[
+                ("WAYLODE_BRANCH", &target_branch),
+                ("WAYLODE_WORKTREE_PATH", &plain_target),
+                ("GITPULSE_BRANCH", &target_branch),
+                ("GITPULSE_WORKTREE_PATH", &plain_target),
+            ],
+        ) {
+            Ok(outcome) => hook_notice = outcome.skipped,
+            Err(e) if force => hook_error = Some(e.into_message()),
+            Err(e) => return Err(e),
+        }
+    }
+
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
-    let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
+    let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_target)?;
     let sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);
@@ -7803,12 +7845,14 @@ pub fn remove_worktree_with(
         if finish_vanished_worktree(&repo, target_path)? {
             let _ = crate::engine::agent_bus::release_lanes_matching(
                 repo_path,
-                Some(Path::new(&plain_path_text(target_path))),
+                Some(Path::new(&plain_target)),
                 None,
             );
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
+                hook_error,
+                hook_notice,
             });
         }
         let target = validate_repo(target_path)?;
@@ -7819,12 +7863,14 @@ pub fn remove_worktree_with(
     };
     let _ = crate::engine::agent_bus::release_lanes_matching(
         repo_path,
-        Some(Path::new(&plain_path_text(target_path))),
+        Some(Path::new(&plain_target)),
         None,
     );
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
+        hook_error,
+        hook_notice,
     })
 }
 

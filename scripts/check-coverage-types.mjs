@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 463 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -198,6 +198,8 @@ export const CONTRACTS = Object.freeze([
   // The hooks file as the approval dialog shows it: `approved` decides whether
   // the panel offers to approve, so a renamed field would read as unapproved.
   { label: "worktree-hooks", rustPath: rust("engine", "worktree_hooks.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeHooksPreview", "WorktreeHooksConfig"] },
+  // Managed per-worktree `run` script status and streamed output events.
+  { label: "worktree-scripts", rustPath: rust("engine", "worktree_scripts.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeScriptStatus", "WorktreeScriptOutputEvent", "WorktreeScriptStatusEvent"] },
   // A commit refused for want of an identity offers to set one from these;
   // a renamed field would prefill nothing and look like "no identity".
   { label: "git-identity", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "gitPreflight.ts"), structs: ["GitIdentity"] },

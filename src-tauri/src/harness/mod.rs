@@ -1369,9 +1369,24 @@ fn components_match_protected_target(
             }
         }
     }
-    // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
-    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
-        return Some(".mcp.json");
+    // `.mcp.json`, `conductor.json`, `.worktreeinclude` at repository root
+    // (avoid blocking e.g. `plugins/waylode/.mcp.json`).
+    if repo_relative && parts.len() == 1 {
+        if parts[0].eq_ignore_ascii_case(".mcp.json") {
+            return Some(".mcp.json");
+        }
+        if parts[0].eq_ignore_ascii_case("conductor.json") {
+            return Some("conductor.json");
+        }
+        if parts[0].eq_ignore_ascii_case(".worktreeinclude") {
+            return Some(".worktreeinclude");
+        }
+    }
+    // `.cursor/worktrees.json` (declarative Cursor worktree setup scripts).
+    for win in parts.windows(2) {
+        if win[0].eq_ignore_ascii_case(".cursor") && win[1].eq_ignore_ascii_case("worktrees.json") {
+            return Some(".cursor/worktrees.json");
+        }
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
@@ -3993,6 +4008,9 @@ mod security_hardening_tests {
             ".devcouncil/harness-grants.json",
             ".gitpulse/hooks.toml",
             ".gitpulse/hooks.json",
+            "conductor.json",
+            ".cursor/worktrees.json",
+            ".worktreeinclude",
         ] {
             match check_file_in_scope(root_str, target, "modify") {
                 FileScopeCheck::Judged(j) => {

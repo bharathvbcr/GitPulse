@@ -148,6 +148,15 @@ const ALLOWED: &[(&str, &str)] = &[
          1 MiB cap; it was `child.output()`, unbounded",
     ),
     (
+        "src/engine/worktree_scripts.rs",
+        "managed long-lived per-worktree `run` scripts (dev servers, watchers): \
+         holding a git gate permit or imposing a short timeout would kill the \
+         server it exists to run. Only builds the `Command` after trust, \
+         consent, and `harness::guard_command` checks, then spawns via \
+         `procguard::spawn(..., Ownership::Owned)` for process-group \
+         containment and clean shutdown teardown",
+    ),
+    (
         "src/secrets/run.rs",
         "the kingfisher secret scanner: `scrubbed_command` builds a `Command` \
          with `env_clear()` and a scrubbed environment, which the git seam's \
