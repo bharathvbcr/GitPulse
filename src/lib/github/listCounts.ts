@@ -28,11 +28,11 @@ function normalizedCount(value: number | null | undefined): number | null {
 export function formatCountBadge(
   loaded: number,
   total: number | null | undefined,
-  truncated: boolean,
+  truncated: boolean | null | undefined,
 ): string {
   const safeLoaded = normalizedCount(loaded) ?? 0;
   const safeTotal = normalizedCount(total);
-  if (truncated) {
+  if (truncated === true) {
     if (safeTotal !== null && safeTotal > safeLoaded) {
       return `${safeLoaded.toLocaleString()} of ${safeTotal.toLocaleString()}`;
     }
@@ -47,7 +47,7 @@ export function formatCountBadge(
 export function formatSectionCount(
   loaded: number,
   total: number | null | undefined,
-  truncated: boolean,
+  truncated: boolean | null | undefined,
   suffix: string,
 ): string {
   return `${formatCountBadge(loaded, total, truncated)} ${suffix}`;

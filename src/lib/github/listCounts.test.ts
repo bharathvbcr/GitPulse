@@ -13,6 +13,8 @@ describe("listCounts", () => {
   it("formats exact totals when not truncated and loaded-of-total when truncated", () => {
     expect(formatCountBadge(120, 120, false)).toBe("120");
     expect(formatCountBadge(75, undefined, false)).toBe("75");
+    expect(formatCountBadge(75, undefined, undefined)).toBe("75");
+    expect(formatCountBadge(75, 75, null)).toBe("75");
     expect(formatCountBadge(200, 640, true)).toBe("200 of 640");
     expect(formatCountBadge(200, undefined, true)).toBe("200+");
     expect(formatCountBadge(200, 200, true)).toBe("200+");
@@ -20,6 +22,7 @@ describe("listCounts", () => {
 
   it("formats section summary phrases", () => {
     expect(formatSectionCount(120, 120, false, "open")).toBe("120 open");
+    expect(formatSectionCount(120, undefined, undefined, "open")).toBe("120 open");
     expect(formatSectionCount(200, 640, true, "open")).toBe("200 of 640 open");
   });
 
