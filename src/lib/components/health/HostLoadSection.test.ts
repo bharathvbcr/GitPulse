@@ -357,9 +357,10 @@ describe("HostLoadSection refresh while a read is slow", () => {
         label: "Refactor auth",
         task_id: "task-42",
         enqueued_wall_ms: Date.now() - 42_000,
+        waiting_s: 42,
         status: "queued",
         position: 1,
-        queue_length: 1,
+        queue_len: 1,
       },
     ];
     vi.mocked(invoke).mockResolvedValueOnce(queued);

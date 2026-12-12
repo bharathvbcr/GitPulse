@@ -496,9 +496,10 @@ describe("FIFO launch queue wording", () => {
           label: "Fix auth",
           task_id: "task-1",
           enqueued_wall_ms: 1_760_000_000_000,
+          waiting_s: 10,
           status: "queued",
           position: 1,
-          queue_length: 2,
+          queue_len: 2,
         },
         {
           ticket_id: "lq-2",
@@ -507,9 +508,10 @@ describe("FIFO launch queue wording", () => {
           label: "Add tests",
           task_id: "task-2",
           enqueued_wall_ms: 1_760_000_010_000,
+          waiting_s: 0,
           status: "queued",
           position: 2,
-          queue_length: 2,
+          queue_len: 2,
         },
       ],
     };

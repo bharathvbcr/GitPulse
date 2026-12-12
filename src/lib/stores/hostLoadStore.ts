@@ -386,7 +386,7 @@ export interface ExecLatency {
 /** What the governor does with agent launches under severe pressure (`tool_config::LaunchPolicy`). */
 export type LaunchPolicy = "queue" | "refuse" | "off";
 /** Where a queued launch originated (`sysload::Site`). */
-export type LaunchSite = "checkout_probe" | "ensure_room" | "pty_spawn";
+export type Site = "checkout_probe" | "ensure_room" | "pty_spawn";
 /** Lifecycle state of a queued launch ticket (`sysload::TicketStatus`). */
 export type TicketStatus = "queued" | "admitted" | "cancelled" | "expired";
 
@@ -394,15 +394,16 @@ export type TicketStatus = "queued" | "admitted" | "cancelled" | "expired";
 export interface QueuedLaunchTicket {
   ticket_id: string;
   repo_path: string;
-  site: LaunchSite;
+  site: Site;
   label: string;
   task_id: string | null;
-  enqueued_wall_ms: number;
-  status: TicketStatus;
   /** 1-based FIFO position while queued, 0 once released/cancelled/expired. */
   position: number;
   /** Total pending tickets in the queue when this snapshot was built. */
-  queue_length: number;
+  queue_len: number;
+  enqueued_wall_ms: number;
+  waiting_s: number;
+  status: TicketStatus;
 }
 
 /** `sysload::GovernorReport`: the verdict, how long refusal has run, a live override. */
@@ -466,9 +467,9 @@ export const HOST_PRESSURE_REFUSAL = "host_pressure";
 /** The error code a queued agent launch carries (`sysload::QUEUED_CODE`). */
 export const HOST_PRESSURE_QUEUED = "host_pressure_queued";
 
-/** Parses a serialized `QueuedLaunchTicket` from a queued launch error message. */
-export function parseQueuedLaunchError(message: string): QueuedLaunchTicket | null {
-  const trimmed = message.trim();
+/** Parses a serialized `QueuedLaunchTicket` from a queued launch payload. */
+export function parseQueuedLaunchError(payload: string): QueuedLaunchTicket | null {
+  const trimmed = payload.trim();
   const prefix = `${HOST_PRESSURE_QUEUED}:`;
   const raw = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length).trim() : trimmed;
   if (!raw.startsWith("{")) return null;
@@ -480,18 +481,19 @@ export function parseQueuedLaunchError(message: string): QueuedLaunchTicket | nu
       typeof parsed.site === "string" &&
       typeof parsed.enqueued_wall_ms === "number" &&
       typeof parsed.position === "number" &&
-      typeof parsed.queue_length === "number"
+      typeof parsed.queue_len === "number"
     ) {
       return {
         ticket_id: parsed.ticket_id,
         repo_path: parsed.repo_path,
-        site: parsed.site as LaunchSite,
+        site: parsed.site as Site,
         label: typeof parsed.label === "string" && parsed.label ? parsed.label : "Task launch",
         task_id: typeof parsed.task_id === "string" ? parsed.task_id : null,
         enqueued_wall_ms: parsed.enqueued_wall_ms,
+        waiting_s: typeof parsed.waiting_s === "number" ? parsed.waiting_s : 0,
         status: (parsed.status ?? "queued") as TicketStatus,
         position: parsed.position,
-        queue_length: parsed.queue_length,
+        queue_len: parsed.queue_len,
       };
     }
   } catch {
@@ -1168,7 +1170,7 @@ export async function admitAnyway(): Promise<string> {
 
 /** Enqueues an agent launch into the governor's bounded FIFO launch queue. */
 export async function enqueueLaunch(input: {
-  site: LaunchSite;
+  site: Site;
   repoPath: string;
   label?: string;
   taskId?: string | null;

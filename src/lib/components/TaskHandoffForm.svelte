@@ -17,6 +17,7 @@
    */
   import { onDestroy, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { FolderOpen } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
@@ -319,10 +320,9 @@
   $effect(() => {
     if (!queuedTicket) return;
     queueNowMs = Date.now();
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       queueNowMs = Date.now();
     }, 1000);
-    return () => clearInterval(timer);
   });
 
   function formatWaitClock(elapsedMs: number): string {
@@ -685,7 +685,7 @@
     <div role="status" class="gp-notice handoff-queued" data-tone="warn" data-testid="handoff-queued-notice">
       <div class="handoff-queued-body">
         <p class="handoff-queued-headline" data-testid="handoff-queued-position">
-          Queued for admission · Position {queuedTicket.position} of {queuedTicket.queue_length} · Waiting {formatWaitClock(queueNowMs - queuedTicket.enqueued_wall_ms)}
+          Queued for admission · Position {queuedTicket.position} of {queuedTicket.queue_len} · Waiting {formatWaitClock(queueNowMs - queuedTicket.enqueued_wall_ms)}
         </p>
         <p class="handoff-queued-copy">
           Starts automatically when memory pressure clears. You can close this sheet.

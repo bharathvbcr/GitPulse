@@ -931,9 +931,10 @@ describe("hostLoadStore", () => {
         label: "Refactor auth",
         task_id: "task-7",
         enqueued_wall_ms: 1_760_000_000_000,
+        waiting_s: 12,
         status: "queued",
         position: 1,
-        queue_length: 3,
+        queue_len: 3,
       });
       expect(parseQueuedLaunchError(payload)?.ticket_id).toBe("lq-7");
       expect(parseQueuedLaunchError(`${HOST_PRESSURE_QUEUED}:${payload}`)?.position).toBe(1);
@@ -965,14 +966,15 @@ describe("hostLoadStore", () => {
         label: "Fix queue",
         task_id: "task-9",
         enqueued_wall_ms: 1_760_000_000_000,
+        waiting_s: 0,
         status: "queued" as const,
         position: 1,
-        queue_length: 1,
+        queue_len: 1,
       };
       vi.mocked(invoke).mockImplementation(async (cmd: string) => {
         if (cmd === "cmd_host_load_enqueue_launch") return ticket;
-        if (cmd === "cmd_host_load_cancel_queued_launch") return { ...ticket, status: "cancelled", position: 0, queue_length: 0 };
-        if (cmd === "cmd_host_load_admit_queued_launch") return { ...ticket, status: "admitted", position: 0, queue_length: 0 };
+        if (cmd === "cmd_host_load_cancel_queued_launch") return { ...ticket, status: "cancelled", position: 0, queue_len: 0 };
+        if (cmd === "cmd_host_load_admit_queued_launch") return { ...ticket, status: "admitted", position: 0, queue_len: 0 };
         return status();
       });
 
@@ -990,7 +992,7 @@ describe("hostLoadStore", () => {
       expect(queuedTicketForTask("task-9")?.ticket_id).toBe("lq-9");
       expect(get(queuedLaunches).map((t) => t.ticket_id)).toEqual(["lq-9"]);
 
-      handleLaunchAdmittedEvent({ ...ticket, status: "admitted", position: 0, queue_length: 0 });
+      handleLaunchAdmittedEvent({ ...ticket, status: "admitted", position: 0, queue_len: 0 });
       await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
       expect(queuedTicketForTask("task-9")).toBeNull();
 
