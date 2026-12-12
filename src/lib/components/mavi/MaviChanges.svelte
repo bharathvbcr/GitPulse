@@ -12,10 +12,11 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, GitCommitHorizontal, GitMerge, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
+  import type { MaviWorktreeState } from "../../mavi/worktreeActions";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
@@ -25,18 +26,26 @@
     thread,
     root,
     sessionId,
+    worktree = null,
+    landConfirm = false,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
+    onCommitChanges,
+    onLandBranch,
   }: {
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    worktree?: MaviWorktreeState | null;
+    landConfirm?: boolean;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
     onHide: () => void;
+    onCommitChanges?: () => void;
+    onLandBranch?: () => void;
   } = $props();
 
   let wholeThread = $state(false);
@@ -310,6 +319,43 @@
       {/each}
     </ul>
   </div>
+
+  {#if worktree && (onCommitChanges || onLandBranch)}
+    {@const isDirty = typeof worktree.dirtyFiles === "number" && worktree.dirtyFiles > 0}
+    {@const canLand = worktree.dirtyFiles === 0 && !worktree.isLocked}
+    <footer class="mavi-changes-foot flex items-center gap-2 shrink-0" data-testid="mavi-changes-footer">
+      {#if onCommitChanges}
+        <button
+          type="button"
+          class="gp-btn flex-1 justify-center"
+          data-variant="ghost"
+          data-size="sm"
+          data-testid="mavi-changes-commit-btn"
+          onclick={onCommitChanges}
+        >
+          <GitCommitHorizontal size={12} aria-hidden="true" />
+          <span>Commit changes</span>
+        </button>
+      {/if}
+      {#if canLand && onLandBranch}
+        <button
+          type="button"
+          class="gp-btn flex-1 justify-center"
+          data-variant={landConfirm ? "danger" : "primary"}
+          data-size="sm"
+          data-testid="mavi-changes-land-btn"
+          onclick={onLandBranch}
+        >
+          <GitMerge size={12} aria-hidden="true" />
+          <span>{landConfirm ? "Confirm land" : "Land branch"}</span>
+        </button>
+      {:else if isDirty}
+        <span class="text-micro text-warn shrink-0" data-testid="mavi-changes-dirty-prompt">
+          Commit to land
+        </span>
+      {/if}
+    </footer>
+  {/if}
 </aside>
 
 <style>
@@ -340,5 +386,10 @@
   }
   .mavi-file-body {
     padding: 4px 12px 12px 33px;
+  }
+  .mavi-changes-foot {
+    padding: 8px 10px;
+    border-top: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.7);
   }
 </style>

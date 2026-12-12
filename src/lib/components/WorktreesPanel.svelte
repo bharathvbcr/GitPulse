@@ -55,6 +55,10 @@
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
+  import { maviStore } from "../mavi/store.svelte";
+  import { STATUS_LABEL, statusTone } from "../mavi/threads";
+  import { showMaviThread } from "../mavi/navigate";
+  import { maviThreadForWorktree } from "../mavi/worktreeMatch";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
@@ -1383,6 +1387,20 @@
                   title="{isGitPulseLane(kind) ? 'Waylode task worktree' : `Agent worktree (${agentKindLabel(kind)})`}{isGitPulseLane(kind) ? ' — no agent is running in it' : ''}{slug ? `: ${slug}` : ''}"
                 >{agentKindLabel(kind)}</span>
               {/if}
+            {/if}
+            {#if maviThreadForWorktree(wt.path, maviStore.records)}
+              {@const maviThread = maviThreadForWorktree(wt.path, maviStore.records)!}
+              {@const maviStatus = maviStore.status(maviThread)}
+              {@const maviTone = statusTone(maviStatus)}
+              <button
+                type="button"
+                class="gp-chip shrink-0 min-w-0 max-w-[60%] cursor-pointer hover:bg-accent/20"
+                data-tone={maviTone === "muted" ? "neutral" : maviTone}
+                data-kind="count"
+                data-testid="worktree-mavi"
+                title="Open Mavi conversation: {maviThread.title} ({STATUS_LABEL[maviStatus]})"
+                onclick={() => void showMaviThread(maviThread.key)}
+              >Mavi · {STATUS_LABEL[maviStatus]}</button>
             {/if}
             {#if wt.is_bare}
               <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>

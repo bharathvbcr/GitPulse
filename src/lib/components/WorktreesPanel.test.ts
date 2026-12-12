@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { escapeRegExp } from "../text/lineSearch";
+import { maviThreadForWorktree } from "../mavi/worktreeMatch";
+import type { ThreadRecord } from "../mavi/threads";
 import WorktreesPanel from "./WorktreesPanel.svelte";
 
 const source = readFileSync(
@@ -454,5 +456,44 @@ describe("WorktreesPanel fork lane flow", () => {
       expect(block).toContain("forkConfirmPath = null;");
       expect(block).toContain("forkingPath = null;");
     }
+  });
+});
+
+describe("WorktreesPanel Mavi worktree chips", () => {
+  const makeRecord = (overrides: Partial<ThreadRecord>): ThreadRecord => ({
+    key: "k1",
+    sessionId: null,
+    title: "Fix retry backoff",
+    target: { kind: "local", root: "/repos/app.wt-fix-retry-ab12" },
+    mode: "ask",
+    model: null,
+    conversationId: null,
+    createdAt: 1,
+    lastActivityAt: 10,
+    seenAt: 10,
+    movedToTerminalAt: null,
+    ...overrides,
+  });
+
+  it("matches local Mavi thread roots and ignores SSH threads", () => {
+    const records: ThreadRecord[] = [
+      makeRecord({
+        key: "ssh-1",
+        sessionId: "mavi-ssh",
+        target: { kind: "ssh", host: "devbox", dir: "/repos/app.wt-fix-retry-ab12" },
+      }),
+      makeRecord({ key: "ended", sessionId: null, lastActivityAt: 20 }),
+      makeRecord({ key: "live", sessionId: "mavi-live", lastActivityAt: 15 }),
+    ];
+
+    expect(maviThreadForWorktree("/repos/app.wt-fix-retry-ab12/", records)?.key).toBe("live");
+    expect(maviThreadForWorktree("/repos/other", records)).toBeUndefined();
+  });
+
+  it("renders a clickable Mavi chip with thread status alongside agent worktree chips", () => {
+    expect(source).toContain("maviThreadForWorktree(wt.path, maviStore.records)");
+    expect(source).toContain('data-testid="worktree-mavi"');
+    expect(source).toContain("Mavi · {STATUS_LABEL[maviStatus]}");
+    expect(source).toContain("showMaviThread(maviThread.key)");
   });
 });

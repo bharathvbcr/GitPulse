@@ -34,6 +34,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import type { MaviWorktreeState } from "../../mavi/worktreeActions";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -187,6 +188,9 @@
   const paneRefs: Record<string, ReturnType<typeof MaviPane> | undefined> = {};
   /** Panes currently showing the new-thread form, so the changes column steps aside for it. */
   let composingPanes = $state<Record<string, boolean>>({});
+  /** Linked worktree state reported by each pane, so the changes footer mirrors the focused pane. */
+  let paneWorktrees = $state<Record<string, MaviWorktreeState | null>>({});
+  let paneLandConfirm = $state<Record<string, boolean>>({});
 
   // "New Mavi thread" from the palette, the dock, Explorer, or `&` handoff:
   // the new-thread form opens in the focused pane.
@@ -226,6 +230,8 @@
   function closePane(paneId: string) {
     maviStore.closePane(paneId);
     delete composingPanes[paneId];
+    delete paneWorktrees[paneId];
+    delete paneLandConfirm[paneId];
   }
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
@@ -233,6 +239,8 @@
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
+  let focusedWorktree = $derived(paneWorktrees[maviStore.focusedPaneId] ?? null);
+  let focusedLandConfirm = $derived(!!paneLandConfirm[maviStore.focusedPaneId]);
 
   let laneMax = $derived(MAVI_CHAT_WIDTH_CSS[maviPrefs.chatWidth]);
   let densityCss = $derived(MAVI_DENSITY_CSS[maviPrefs.density]);
@@ -374,6 +382,12 @@
           onComposing={(on) => {
             if (!!composingPanes[pane.id] !== on) composingPanes[pane.id] = on;
           }}
+          onWorktreeState={(wt) => {
+            paneWorktrees[pane.id] = wt;
+          }}
+          onLandConfirmChange={(armed) => {
+            if (!!paneLandConfirm[pane.id] !== armed) paneLandConfirm[pane.id] = armed;
+          }}
         />
       {/each}
     </div>
@@ -413,9 +427,13 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          worktree={focusedWorktree}
+          landConfirm={focusedLandConfirm}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}
+          onCommitChanges={() => paneRefs[maviStore.focusedPaneId]?.openWorktreeCommit()}
+          onLandBranch={() => paneRefs[maviStore.focusedPaneId]?.triggerWorktreeLand()}
         />
       {/key}
     </div>
