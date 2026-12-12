@@ -228,6 +228,39 @@ fn install_lease_links() {
     }
 }
 
+/// Installs `<config>/lease-bin/git.exe` on Windows pointing at the
+/// `waylode-hook.exe` beside this executable so Waylode-launched terminals
+/// enforce the `PATH` `git` secret gate on Windows as well.
+#[cfg(feature = "gui")]
+#[cfg(windows)]
+fn install_git_shim_link() {
+    let Some(config) = tool_config::default_config_dir() else {
+        log::warn!(target: "leases", "no per-user config directory; git shim not installed");
+        return;
+    };
+    let hook = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        let primary = dir.join("waylode-hook.exe");
+        if primary.exists() {
+            Some(primary)
+        } else {
+            let legacy = dir.join("gitpulse-hook.exe");
+            if legacy.exists() {
+                Some(legacy)
+            } else {
+                Some(primary)
+            }
+        }
+    });
+    let Some(hook) = hook else {
+        log::warn!(target: "leases", "cannot locate waylode-hook.exe; git shim not installed");
+        return;
+    };
+    if let Err(error) = sysload::lease::ensure_git_shim_link(&config, &hook) {
+        log::warn!(target: "leases", "git shim not installed: {error}");
+    }
+}
+
 #[cfg(feature = "gui")]
 fn prompt_blocked_profile_migration(reason: &str) -> bool {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -568,6 +601,12 @@ pub fn run() {
                 supervisor::spawn_once("lease-links", "build lease links", install_lease_links)
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
+            }
+            #[cfg(windows)]
+            if let Err(error) =
+                supervisor::spawn_once("git-shim-link", "git shim link", install_git_shim_link)
+            {
+                log::warn!(target: "leases", "git shim not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();

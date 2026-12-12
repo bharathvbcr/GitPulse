@@ -97,6 +97,8 @@ pub struct CommitOpts {
     pub include: bool,
     /// `--pathspec-from-file` was specified (cannot be safely expanded here).
     pub pathspec_from_file: bool,
+    /// A pathspec contained non-UTF-8 bytes (fail closed rather than scanning a lossy path).
+    pub has_non_utf8_selector: bool,
     /// Explicit file pathspecs passed on the command line.
     pub pathspecs: Vec<String>,
 }
@@ -110,6 +112,8 @@ pub struct PushOpts {
     pub push_tags: bool,
     pub push_mirror: bool,
     pub delete_only: bool,
+    /// A remote or refspec contained non-UTF-8 bytes (fail closed rather than scanning a lossy ref).
+    pub has_non_utf8_selector: bool,
 }
 
 /// Classification of a `git` CLI invocation.
@@ -378,9 +382,14 @@ fn parse_commit_args(args: &[OsString]) -> GitAction {
     let mut after_double_dash = false;
 
     while i < args.len() {
-        let s = args[i].to_string_lossy();
+        let raw = &args[i];
+        let s = raw.to_string_lossy();
         if after_double_dash {
-            opts.pathspecs.push(s.into_owned());
+            if let Some(valid) = raw.to_str() {
+                opts.pathspecs.push(valid.to_string());
+            } else {
+                opts.has_non_utf8_selector = true;
+            }
             i += 1;
             continue;
         }
@@ -439,7 +448,11 @@ fn parse_commit_args(args: &[OsString]) -> GitAction {
                 i += if consumes_next { 2 } else { 1 };
             }
             positional => {
-                opts.pathspecs.push(positional.to_string());
+                if raw.to_str().is_some() {
+                    opts.pathspecs.push(positional.to_string());
+                } else {
+                    opts.has_non_utf8_selector = true;
+                }
                 i += 1;
             }
         }
@@ -456,9 +469,14 @@ fn parse_push_args(args: &[OsString]) -> GitAction {
     let mut after_double_dash = false;
 
     while i < args.len() {
-        let s = args[i].to_string_lossy();
+        let raw = &args[i];
+        let s = raw.to_string_lossy();
         if after_double_dash {
-            positionals.push(s.into_owned());
+            if let Some(valid) = raw.to_str() {
+                positionals.push(valid.to_string());
+            } else {
+                opts.has_non_utf8_selector = true;
+            }
             i += 1;
             continue;
         }
@@ -486,14 +504,22 @@ fn parse_push_args(args: &[OsString]) -> GitAction {
             }
             "--repo" => {
                 if let Some(val) = args.get(i + 1) {
-                    repo_opt = Some(val.to_string_lossy().into_owned());
+                    if let Some(valid) = val.to_str() {
+                        repo_opt = Some(valid.to_string());
+                    } else {
+                        opts.has_non_utf8_selector = true;
+                    }
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
             other if other.starts_with("--repo=") => {
-                repo_opt = Some(other["--repo=".len()..].to_string());
+                if raw.to_str().is_some() {
+                    repo_opt = Some(other["--repo=".len()..].to_string());
+                } else {
+                    opts.has_non_utf8_selector = true;
+                }
                 i += 1;
             }
             "--receive-pack" | "--exec" | "-o" | "--push-option" => {
@@ -520,7 +546,11 @@ fn parse_push_args(args: &[OsString]) -> GitAction {
                 i += if consumes_next { 2 } else { 1 };
             }
             positional => {
-                positionals.push(positional.to_string());
+                if raw.to_str().is_some() {
+                    positionals.push(positional.to_string());
+                } else {
+                    opts.has_non_utf8_selector = true;
+                }
                 i += 1;
             }
         }
@@ -724,14 +754,14 @@ fn run_shim(args: &[OsString]) -> i32 {
         GitAction::Passthrough => exec_or_spawn_real_git(&real_git, args),
         GitAction::Commit(opts) => {
             let repo = effective_repo_dir(&parsed.global);
-            if let Err(err) = check_commit(&repo, &opts) {
+            if let Err(err) = check_commit(&repo, &parsed.global, &opts) {
                 return fail_closed_refusal(&repo, "commit", "git commit", &err);
             }
             exec_or_spawn_real_git(&real_git, args)
         }
         GitAction::Push(opts) => {
             let repo = effective_repo_dir(&parsed.global);
-            if let Err(err) = check_push(&repo, &opts) {
+            if let Err(err) = check_push(&repo, &parsed.global, &opts) {
                 return fail_closed_refusal(&repo, "push", "git push", &err);
             }
             exec_or_spawn_real_git(&real_git, args)
@@ -741,7 +771,7 @@ fn run_shim(args: &[OsString]) -> i32 {
             match resolve_alias(&real_git, &parsed.global, &subcommand, &rest) {
                 AliasDecision::Passthrough => exec_or_spawn_real_git(&real_git, args),
                 AliasDecision::Commit(opts) => {
-                    if let Err(err) = check_commit(&repo, &opts) {
+                    if let Err(err) = check_commit(&repo, &parsed.global, &opts) {
                         return fail_closed_refusal(
                             &repo,
                             "commit",
@@ -752,7 +782,7 @@ fn run_shim(args: &[OsString]) -> i32 {
                     exec_or_spawn_real_git(&real_git, args)
                 }
                 AliasDecision::Push(opts) => {
-                    if let Err(err) = check_push(&repo, &opts) {
+                    if let Err(err) = check_push(&repo, &parsed.global, &opts) {
                         return fail_closed_refusal(
                             &repo,
                             "push",
@@ -770,7 +800,80 @@ fn run_shim(args: &[OsString]) -> i32 {
     }
 }
 
-fn check_commit(repo: &Path, opts: &CommitOpts) -> Result<(), CommandError> {
+fn has_non_empty_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn check_git_context_mismatch(
+    gate: &str,
+    global: &GlobalGitOpts,
+    check_index_file: bool,
+) -> Result<(), CommandError> {
+    if check_index_file && has_non_empty_env("GIT_INDEX_FILE") {
+        return Err(CommandError::typed_with_detail(
+            IpcErrorKind::SecretScanBlocked,
+            "Commit blocked by the secret scan. Nothing was committed.\n\
+             `GIT_INDEX_FILE` override cannot be verified by the git shim; unset `GIT_INDEX_FILE` and retry.",
+            serde_json::json!({
+                "gate": gate,
+                "engine": crate::leak_scan::ENGINE,
+                "hits_total": 0,
+                "skipped_total": 0,
+                "failure": "unsupported GIT_INDEX_FILE override",
+            }),
+        ));
+    }
+    if global.git_dir.is_some()
+        || global.work_tree.is_some()
+        || has_non_empty_env("GIT_DIR")
+        || has_non_empty_env("GIT_WORK_TREE")
+        || has_non_empty_env("GIT_OBJECT_DIRECTORY")
+        || has_non_empty_env("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    {
+        let verb = if gate == "push" { "Push" } else { "Commit" };
+        let noun = if gate == "push" {
+            "pushed"
+        } else {
+            "committed"
+        };
+        return Err(CommandError::typed_with_detail(
+            IpcErrorKind::SecretScanBlocked,
+            format!(
+                "{verb} blocked by the secret scan. Nothing was {noun}.\n\
+                 Custom Git directory/work-tree overrides (`--git-dir`, `--work-tree`, `GIT_DIR`, `GIT_WORK_TREE`, or alternate object dirs) cannot be safely verified by the git shim; run inside the repository or use `-C <dir>` instead."
+            ),
+            serde_json::json!({
+                "gate": gate,
+                "engine": crate::leak_scan::ENGINE,
+                "hits_total": 0,
+                "skipped_total": 0,
+                "failure": "unsupported git directory/work-tree override",
+            }),
+        ));
+    }
+    Ok(())
+}
+
+fn check_commit(
+    repo: &Path,
+    global: &GlobalGitOpts,
+    opts: &CommitOpts,
+) -> Result<(), CommandError> {
+    check_git_context_mismatch("commit", global, true)?;
+    if opts.has_non_utf8_selector {
+        return Err(CommandError::typed_with_detail(
+            IpcErrorKind::SecretScanBlocked,
+            "Commit blocked by the secret scan. Nothing was committed.\n\
+             Non-UTF-8 pathspecs cannot be verified by the git shim; stage the files explicitly and commit without pathspecs.",
+            serde_json::json!({
+                "gate": "commit",
+                "engine": crate::leak_scan::ENGINE,
+                "hits_total": 0,
+                "skipped_total": 0,
+                "failure": "unsupported non-UTF-8 pathspec",
+            }),
+        ));
+    }
     if opts.pathspec_from_file {
         return Err(CommandError::typed_with_detail(
             IpcErrorKind::SecretScanBlocked,
@@ -799,7 +902,22 @@ fn check_commit(repo: &Path, opts: &CommitOpts) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn check_push(repo: &Path, opts: &PushOpts) -> Result<(), CommandError> {
+fn check_push(repo: &Path, global: &GlobalGitOpts, opts: &PushOpts) -> Result<(), CommandError> {
+    check_git_context_mismatch("push", global, false)?;
+    if opts.has_non_utf8_selector {
+        return Err(CommandError::typed_with_detail(
+            IpcErrorKind::SecretScanBlocked,
+            "Push blocked by the secret scan. Nothing was pushed.\n\
+             Non-UTF-8 remote or refspec arguments cannot be verified by the git shim.",
+            serde_json::json!({
+                "gate": "push",
+                "engine": crate::leak_scan::ENGINE,
+                "hits_total": 0,
+                "skipped_total": 0,
+                "failure": "unsupported non-UTF-8 push selector",
+            }),
+        ));
+    }
     if opts.delete_only && !opts.push_all && !opts.push_tags && !opts.push_mirror {
         return Ok(());
     }
@@ -835,7 +953,7 @@ fn resolve_alias(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
 
-    let output = match cmd.output() {
+    let output = match crate::procguard::LockedSpawn::output_locked(&mut cmd) {
         Ok(out) => out,
         Err(_) => {
             return AliasDecision::Refuse(alias_refusal(
@@ -1026,13 +1144,13 @@ fn exec_or_spawn_real_git(real_git: &Path, args: &[OsString]) -> i32 {
 fn exec_or_spawn_real_git(real_git: &Path, args: &[OsString]) -> i32 {
     use std::process::{Command, Stdio};
 
-    let status = Command::new(real_git)
-        .args(args)
+    let mut cmd = Command::new(real_git);
+    cmd.args(args)
         .env(GIT_SHIM_HELD_ENV, "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
+        .stderr(Stdio::inherit());
+    let status = crate::procguard::LockedSpawn::status_locked(&mut cmd);
 
     match status {
         Ok(s) => s.code().unwrap_or(1),
@@ -1125,6 +1243,7 @@ mod tests {
                 all: true,
                 include: false,
                 pathspec_from_file: false,
+                has_non_utf8_selector: false,
                 pathspecs: vec!["src/a.rs".into()],
             })
         );
@@ -1136,6 +1255,7 @@ mod tests {
                 all: true,
                 include: false,
                 pathspec_from_file: false,
+                has_non_utf8_selector: false,
                 pathspecs: vec!["file.txt".into()],
             })
         );
@@ -1147,6 +1267,7 @@ mod tests {
                 all: false,
                 include: false,
                 pathspec_from_file: true,
+                has_non_utf8_selector: false,
                 pathspecs: vec![],
             })
         );
@@ -1171,6 +1292,7 @@ mod tests {
                 push_tags: true,
                 push_mirror: false,
                 delete_only: false,
+                has_non_utf8_selector: false,
             })
         );
 
@@ -1184,6 +1306,7 @@ mod tests {
                 push_tags: false,
                 push_mirror: true,
                 delete_only: false,
+                has_non_utf8_selector: false,
             })
         );
 
@@ -1197,6 +1320,7 @@ mod tests {
                 push_tags: false,
                 push_mirror: false,
                 delete_only: true,
+                has_non_utf8_selector: false,
             })
         );
     }
@@ -1249,7 +1373,7 @@ mod tests {
         std::fs::set_permissions(&real_git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
-        let found = resolve_real_git(&path, &[shim_dir.clone()], Some(&own));
+        let found = resolve_real_git(&path, std::slice::from_ref(&shim_dir), Some(&own));
         assert_eq!(found, Some(real_git.clone()));
 
         // Even if shim_dir was not in skip_dirs, own_exe match still skips it.

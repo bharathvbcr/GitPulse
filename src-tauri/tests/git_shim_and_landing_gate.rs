@@ -8,6 +8,7 @@ use waylode_lib::hooks::git_shim::{
 use waylode_lib::hooks::lease_env::{GIT_SHIM_BIN_ENV, GIT_SHIM_HELD_ENV};
 use waylode_lib::leak_scan::range::{guard_land_range, guard_push_specs};
 use waylode_lib::leak_scan::staged::{guard_commit_worktree, Policy};
+use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::sysload::lease;
 
 const SYNTHETIC_SECRET: &str = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
@@ -21,7 +22,7 @@ fn run_real_git(cwd: &Path, args: &[&str]) -> String {
         .current_dir(cwd)
         .args(args)
         .env(GIT_SHIM_HELD_ENV, "1")
-        .output()
+        .output_locked()
         .expect("spawn real git");
     assert!(
         out.status.success(),
@@ -63,6 +64,7 @@ fn git_shim_invocation_and_argv_parsing() {
             all: true,
             include: false,
             pathspec_from_file: false,
+            has_non_utf8_selector: false,
             pathspecs: vec!["src/a.rs".into()],
         })
     );
@@ -83,6 +85,7 @@ fn git_shim_invocation_and_argv_parsing() {
             push_tags: true,
             push_mirror: false,
             delete_only: false,
+            has_non_utf8_selector: false,
         })
     );
 
@@ -261,7 +264,7 @@ fn end_to_end_shim_preserves_existing_hooks_on_trusted_repo() {
     let shim_path = lease::path_with_bin_first(&shim_dir, Some(&inherited_path));
 
     // Verify resolve_real_git skips our shim dir.
-    let real_git = resolve_real_git(&shim_path, &[shim_dir.clone()], Some(&hook_bin));
+    let real_git = resolve_real_git(&shim_path, std::slice::from_ref(&shim_dir), Some(&hook_bin));
     assert!(real_git.is_some());
     assert_ne!(real_git.as_deref(), Some(shim_dir.join("git").as_path()));
 
@@ -273,7 +276,7 @@ fn end_to_end_shim_preserves_existing_hooks_on_trusted_repo() {
         .env("PATH", &shim_path)
         .env(GIT_SHIM_BIN_ENV, &shim_dir)
         .env_remove(GIT_SHIM_HELD_ENV)
-        .status()
+        .status_locked()
         .unwrap();
     assert!(add_status.success());
 
@@ -283,7 +286,7 @@ fn end_to_end_shim_preserves_existing_hooks_on_trusted_repo() {
         .env("PATH", &shim_path)
         .env(GIT_SHIM_BIN_ENV, &shim_dir)
         .env_remove(GIT_SHIM_HELD_ENV)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         commit_out.status.success(),
@@ -301,7 +304,7 @@ fn end_to_end_shim_preserves_existing_hooks_on_trusted_repo() {
         .env("PATH", &shim_path)
         .env(GIT_SHIM_BIN_ENV, &shim_dir)
         .env_remove(GIT_SHIM_HELD_ENV)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         push_out.status.success(),
@@ -356,7 +359,7 @@ fn end_to_end_shim_blocks_no_verify_commit_all_push_and_aliases() {
             .env("PATH", &shim_path)
             .env(GIT_SHIM_BIN_ENV, &shim_dir)
             .env_remove(GIT_SHIM_HELD_ENV)
-            .output()
+            .output_locked()
             .unwrap()
     };
 
@@ -402,6 +405,10 @@ fn end_to_end_shim_blocks_no_verify_commit_all_push_and_aliases() {
         let out = run_shim(args);
         assert!(!out.status.success(), "{args:?} must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("secret scan"),
+            "{args:?} must fail via secret gate, stderr={stderr}"
+        );
         assert!(!stderr.contains(SYNTHETIC_SECRET));
         assert_eq!(run_real_git(&repo, &["rev-parse", "HEAD"]), head_before);
     }
@@ -435,8 +442,37 @@ fn end_to_end_shim_blocks_no_verify_commit_all_push_and_aliases() {
     )
     .unwrap();
     run_real_git(&repo, &["add", "alias.txt"]);
-    assert!(!run_shim(&["ci", "--no-verify", "-m", "via alias"])
-        .status
-        .success());
-    assert!(!run_shim(&["evil"]).status.success());
+    let ci_out = run_shim(&["ci", "--no-verify", "-m", "via alias"]);
+    assert!(!ci_out.status.success());
+    let ci_stderr = String::from_utf8_lossy(&ci_out.stderr);
+    assert!(
+        ci_stderr.contains("secret scan"),
+        "alias.ci must fail via secret gate, stderr={ci_stderr}"
+    );
+    assert!(!ci_stderr.contains(SYNTHETIC_SECRET));
+
+    let evil_out = run_shim(&["evil"]);
+    assert!(!evil_out.status.success());
+    let evil_stderr = String::from_utf8_lossy(&evil_out.stderr);
+    assert!(
+        evil_stderr.contains("secret scan"),
+        "alias.evil must fail via secret gate, stderr={evil_stderr}"
+    );
+
+    // 5. Alternate GIT_INDEX_FILE override -> fail closed rather than scanning a different index.
+    let alt_index_out = Command::new(shim_dir.join("git"))
+        .current_dir(&repo)
+        .args(["commit", "-m", "alt index"])
+        .env("PATH", &shim_path)
+        .env(GIT_SHIM_BIN_ENV, &shim_dir)
+        .env("GIT_INDEX_FILE", repo.join(".git/alt-index"))
+        .env_remove(GIT_SHIM_HELD_ENV)
+        .output_locked()
+        .unwrap();
+    assert!(!alt_index_out.status.success());
+    let alt_stderr = String::from_utf8_lossy(&alt_index_out.stderr);
+    assert!(
+        alt_stderr.contains("GIT_INDEX_FILE"),
+        "GIT_INDEX_FILE override must fail closed, stderr={alt_stderr}"
+    );
 }

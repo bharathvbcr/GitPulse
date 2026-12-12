@@ -254,8 +254,16 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     ensure_links(config, &hook).unwrap();
     assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
     assert_eq!(std::fs::read_link(&go).unwrap(), hook);
+    assert_eq!(
+        std::fs::read_link(bin_dir(config).join("git")).unwrap(),
+        hook
+    );
     let leftovers = std::fs::read_dir(bin_dir(config)).unwrap().count();
-    assert_eq!(leftovers, 2, "no temporary link is left behind");
+    assert_eq!(
+        leftovers,
+        LINKED_PROGRAMS.len(),
+        "no temporary link is left behind"
+    );
 }
 
 #[cfg(unix)]
