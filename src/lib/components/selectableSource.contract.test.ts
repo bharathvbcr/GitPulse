@@ -25,7 +25,7 @@ describe("diff and blame source text is selectable", () => {
   });
 
   it("marks every diff content span, unified and split", () => {
-    const text = source("DiffViewer.svelte");
+    const text = source("CoreDiffView.svelte");
     // This was five separate spans — add/del/context in unified plus left and
     // right in split — each needing the marker. Both layouts now render their
     // code through ONE `code` snippet, so the marker is asserted where it can
@@ -43,7 +43,7 @@ describe("diff and blame source text is selectable", () => {
   });
 
   it("keeps the gutters unselectable so a drag copies code, not line numbers", () => {
-    const text = source("DiffViewer.svelte");
+    const text = source("CoreDiffView.svelte");
     // `select-none` sits on the gutter CLUSTER rather than on each of the line
     // number, stage box and +/- marker. user-select inherits, so opting the
     // container out covers a gutter element nobody has added yet — the three
@@ -64,7 +64,7 @@ describe("the two pointer gestures on a diff row stay separate", () => {
     // Line-range selection calls preventDefault, which suppresses native text
     // selection. Bailing out first when the gesture starts on the code is what
     // keeps both gestures usable on the same row.
-    const text = source("DiffViewer.svelte");
+    const text = source("CoreDiffView.svelte");
     const handler = text.slice(
       text.indexOf("function onLinePointerDown"),
       text.indexOf("function onLinePointerEnter"),
@@ -78,15 +78,15 @@ describe("the two pointer gestures on a diff row stay separate", () => {
 
 describe("an explicit line selection can be copied", () => {
   it("offers a copy action beside the staging actions", () => {
-    const text = source("DiffViewer.svelte");
+    const text = source("CoreDiffView.svelte");
     expect(text).toContain("onclick={copySelectedLines}");
   });
 
   it("strips the diff markers so the snippet pastes as code", () => {
-    const text = source("DiffViewer.svelte");
+    const text = source("CoreDiffView.svelte");
     const fn = text.slice(
-      text.indexOf("async function copySelectedLines"),
-      text.indexOf("async function stageSelected"),
+      text.indexOf("export async function copySelectedLines"),
+      text.indexOf("async function stageHunk"),
     );
     expect(fn).toContain("line.content.slice(1)");
   });
