@@ -6328,10 +6328,93 @@ fn process_identity(pid: Option<u32>) -> Result<(u32, String), String> {
     Ok((pid, crate::workbench::process_birth::read(pid)?))
 }
 
-/// Records `session.spawn` on a thread of its own. `record` rather than
-/// `append`: a PTY that could not be logged is still a PTY the user asked for.
-/// The failure is counted and surfaced through `LedgerStatus` rather than
-/// refusing the session.
+const TERMINAL_LEDGER_QUEUE_CAP: usize = 256;
+
+static TERMINAL_LEDGER_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static TERMINAL_LEDGER_TX: std::sync::OnceLock<
+    Option<std::sync::mpsc::SyncSender<(&'static str, Box<dyn FnOnce() + Send + 'static>)>>,
+> = std::sync::OnceLock::new();
+
+fn terminal_ledger_sender(
+) -> Option<&'static std::sync::mpsc::SyncSender<(&'static str, Box<dyn FnOnce() + Send + 'static>)>>
+{
+    TERMINAL_LEDGER_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                &'static str,
+                Box<dyn FnOnce() + Send + 'static>,
+            )>(TERMINAL_LEDGER_QUEUE_CAP);
+            match crate::supervisor::spawn_once(
+                "terminal-ledger-worker",
+                "terminal ledger ordered worker",
+                move || {
+                    for (_label, job) in rx {
+                        job();
+                    }
+                },
+            ) {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    log::warn!(
+                        target: "terminal",
+                        "failed to start terminal ledger worker: {error}"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Enqueues a terminal ledger write onto the single bounded FIFO worker so
+/// `session.spawn` and `session.command` rows append strictly in dispatch order
+/// without spawning unbounded OS threads or blocking PTY I/O when SQLite is slow.
+pub(crate) fn enqueue_terminal_ledger_work(
+    label: &'static str,
+    work: Box<dyn FnOnce() + Send + 'static>,
+) {
+    let Some(tx) = terminal_ledger_sender() else {
+        TERMINAL_LEDGER_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log::warn!(target: "terminal", "{label} was not recorded: ledger worker unavailable");
+        return;
+    };
+    if let Err(error) = tx.try_send((label, work)) {
+        let dropped =
+            TERMINAL_LEDGER_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        log::warn!(
+            target: "terminal",
+            "{label} was dropped from bounded terminal ledger queue (total dropped={dropped}): {error}"
+        );
+    }
+}
+
+/// Waits up to `timeout` for all terminal ledger writes enqueued before this call
+/// to complete. Used by shutdown hooks and tests so pending audit rows are not lost.
+#[allow(dead_code)]
+pub(crate) fn flush_terminal_ledger(timeout: std::time::Duration) -> bool {
+    let Some(tx) = terminal_ledger_sender() else {
+        return false;
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if tx
+        .send((
+            "flush",
+            Box::new(move || {
+                let _ = done_tx.send(());
+            }),
+        ))
+        .is_err()
+    {
+        return false;
+    }
+    done_rx.recv_timeout(timeout).is_ok()
+}
+
+/// Records `session.spawn` on the ordered terminal ledger worker. `record`
+/// rather than `append`: a PTY that could not be logged is still a PTY the user
+/// asked for. The failure is counted and surfaced through `LedgerStatus` rather
+/// than refusing the session.
 fn record_session_spawn(
     repository: String,
     shell: String,
@@ -6386,11 +6469,7 @@ fn record_session_spawn(
             event_stamp: None,
         });
     };
-    if let Err(error) =
-        crate::supervisor::spawn_once("session-spawn-ledger", "terminal ledger record", work)
-    {
-        log::warn!(target: "terminal", "session.spawn was not recorded: {error}");
-    }
+    enqueue_terminal_ledger_work("session.spawn", Box::new(work));
 }
 
 /// Writes user input bytes into a PTY session.

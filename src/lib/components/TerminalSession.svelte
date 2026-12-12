@@ -3462,6 +3462,14 @@
     });
   });
 
+  /** Keep parent/alias lineage synchronized (e.g. after "Grant to") so pill counts/filters match the strip. */
+  $effect(() => {
+    lifecycle?.setLineage({
+      parentSessionId,
+      childAlias,
+    });
+  });
+
   /**
    * Scrollback follows its setting on live sessions too. Lowering it trims the
    * oldest rows at once, which is the point of lowering it. A released ended

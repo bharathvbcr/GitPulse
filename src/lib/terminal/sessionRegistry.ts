@@ -296,6 +296,30 @@ export function createSessionRegistry() {
         publish();
       },
       /**
+       * Synchronizes parent/alias lineage (e.g. after "Grant to" adopts a
+       * human-opened shell under a parent agent) so every surface reading the
+       * registry agrees with tab state.
+       */
+      setLineage(lineage: {
+        parentSessionId?: string | null;
+        childAlias?: string | null;
+      }) {
+        if (released) return;
+        const current = records.get(record.key) ?? record;
+        const nextParent = lineage.parentSessionId?.trim() || undefined;
+        const nextAlias = lineage.childAlias?.trim() || undefined;
+        if (current.parentSessionId === nextParent && current.childAlias === nextAlias) {
+          return;
+        }
+        const { parentSessionId: _prevParent, childAlias: _prevAlias, ...rest } = current;
+        records.set(record.key, {
+          ...rest,
+          ...(nextParent ? { parentSessionId: nextParent } : {}),
+          ...(nextAlias ? { childAlias: nextAlias } : {}),
+        });
+        publish();
+      },
+      /**
        * Records the isolation the spawn reported. A restart is a new process,
        * so null clears what the previous one ran under.
        */
