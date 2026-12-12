@@ -40,8 +40,9 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the runners list waits for `ssh -G` of one host. The list is
@@ -175,6 +176,13 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Per-session mutex serializing checkpoint / bring-back quarantine imports
+    /// with `brought_back_tree` registry updates so concurrent syncs cannot
+    /// interleave ref publishes and cleanup markers.
+    session_sync_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Monotonic counter incremented when a helper bootstrap records a new tool
+    /// path, so an overlapping `probe` started earlier cannot erase it.
+    bootstrap_epoch: AtomicU64,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -529,6 +537,8 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                session_sync_locks: Mutex::new(BTreeMap::new()),
+                bootstrap_epoch: AtomicU64::new(0),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -801,22 +811,62 @@ impl RunnerService {
             payload.push('\n');
         }
         let argv = ssh::batch_argv(env, alias, &plan.remote_receiver_script)?;
-        ssh::run(
+        let run = ssh::run(
             env,
             &argv,
             Some(payload.as_bytes()),
             TRANSFER_TIMEOUT,
             ssh::MAX_OUTPUT,
-        )?
-        .check("Uploading to the session folder")?;
+        )?;
+        if run.status == 0 {
+            return Ok(());
+        }
+        let stderr_lower = run.stderr.to_ascii_lowercase();
+        let missing_put_helper = (run.status == 3 && stderr_lower.contains("no sha256 tool"))
+            || (stderr_lower.contains("base64")
+                && (stderr_lower.contains("not found") || stderr_lower.contains("no such file")));
+        if missing_put_helper {
+            // Runner passed readiness probe without `sha256sum`/`shasum` or
+            // `base64`; fall back to a safe POSIX `0600` temp-file swap that
+            // still refuses non-regular targets.
+            let dir = wire::session_dir(sid);
+            let dir_shell = format!("$HOME/{dir}");
+            let target_shell = format!("$HOME/{dir}/{name}");
+            let fallback_cmd = format!(
+                "exec sh -c {}",
+                sh_quote(&format!(
+                    "set -eu; umask 077; \
+                     if [ -L \"{target_shell}\" ] || test -p \"{target_shell}\" || [ -S \"{target_shell}\" ] || [ -b \"{target_shell}\" ] || [ -c \"{target_shell}\" ] || [ -d \"{target_shell}\" ]; then \
+                       echo 'refusing non-regular target' >&2; exit 2; \
+                     fi; \
+                     mkdir -p \"{dir_shell}\"; chmod 700 \"{dir_shell}\"; \
+                     tmp=$(mktemp \"{dir_shell}/.{name}.XXXXXX\"); \
+                     trap 'rm -f \"$tmp\"' EXIT; \
+                     cat > \"$tmp\"; chmod 600 \"$tmp\"; mv -f \"$tmp\" \"{target_shell}\"; \
+                     trap - EXIT"
+                ))?
+            );
+            let fallback_argv = ssh::batch_argv(env, alias, &fallback_cmd)?;
+            ssh::run(
+                env,
+                &fallback_argv,
+                Some(data),
+                TRANSFER_TIMEOUT,
+                ssh::MAX_OUTPUT,
+            )?
+            .check("Uploading to the session folder")?;
+            return Ok(());
+        }
+        run.check("Uploading to the session folder")?;
         Ok(())
     }
 
     /// Streams a local bundle file up to `MAX_BUNDLE_BYTES` (256 MiB) to
     /// `~/.waylode-runner/sessions/<sid>/lane.bundle` in bounded memory chunks
-    /// (`BUNDLE_CHUNK_BYTES`), staging to a `0600` temp file, refusing
-    /// FIFOs/symlinks/sockets/devices/directories, verifying exact SHA-256 on
-    /// the remote host, and atomically swapping into place.
+    /// (`BUNDLE_CHUNK_BYTES`), staging to a unique `0600` temp file, refusing
+    /// FIFOs/symlinks/sockets/devices/directories, enforcing `bundle.size` and
+    /// a single `TRANSFER_TIMEOUT` deadline, verifying exact SHA-256 on the
+    /// remote host, and atomically swapping into place.
     fn put_session_bundle_streaming(
         &self,
         env: &SshEnv,
@@ -824,16 +874,23 @@ impl RunnerService {
         sid: &str,
         bundle: &PreparedBundle,
     ) -> Result<(), RunnerRefusal> {
+        static BUNDLE_UPLOAD_NONCE: AtomicU64 = AtomicU64::new(1);
+
         if !is_session_id(sid) {
             return Err(refuse(Code::UnknownSession, "That is not a session file."));
         }
+        let deadline = Instant::now() + TRANSFER_TIMEOUT;
+        let nonce = BUNDLE_UPLOAD_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
         let dir = wire::session_dir(sid);
         let short_sha = &bundle.sha256_hex[..12.min(bundle.sha256_hex.len())];
         let dir_shell = format!("$HOME/{dir}");
         let target_shell = format!("$HOME/{dir}/lane.bundle");
-        let temp_shell = format!("$HOME/{dir}/.lane.bundle.{short_sha}.tmp");
+        let temp_shell = format!("$HOME/{dir}/.lane.bundle.{short_sha}.{pid}.{nonce}.tmp");
 
-        // Stage 1: pre-open non-regular target guard and 0600 temp file creation.
+        // Stage 1: pre-open non-regular target guard and unique 0600 temp file creation
+        // with noclobber (`set -C`) so concurrent uploads never collide and pre-existing
+        // symlinks are never followed.
         let init_cmd = format!(
             "exec sh -c {}",
             sh_quote(&format!(
@@ -842,17 +899,25 @@ impl RunnerService {
                    echo 'refusing non-regular bundle target' >&2; exit 2; \
                  fi; \
                  mkdir -p \"{dir_shell}\"; chmod 700 \"{dir_shell}\"; \
-                 rm -f \"{temp_shell}\"; : > \"{temp_shell}\"; chmod 600 \"{temp_shell}\""
+                 (set -C; : > \"{temp_shell}\"); chmod 600 \"{temp_shell}\""
             ))?
         );
         let init_argv = ssh::batch_argv(env, alias, &init_cmd)?;
-        ssh::run(env, &init_argv, None, TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
-            .check("Staging the bundle on the runner")?;
+        ssh::run(
+            env,
+            &init_argv,
+            None,
+            remaining_transfer_budget(deadline)?,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Staging the bundle on the runner")?;
 
         // Stage 2: stream local file in bounded chunks without buffering the full bundle.
         let mut file = open_regular_file_checked(&bundle.path)?;
         let mut buf = vec![0u8; BUNDLE_CHUNK_BYTES];
         let mut hasher = Sha256::new();
+        let mut sent_bytes: u64 = 0;
+        let max_allowed = bundle.size.min(MAX_BUNDLE_BYTES);
         let append_cmd = format!(
             "exec sh -c {}",
             sh_quote(&format!(
@@ -891,13 +956,29 @@ impl RunnerService {
             if filled == 0 {
                 break;
             }
+            let next_total = sent_bytes.saturating_add(filled as u64);
+            if next_total > max_allowed {
+                cleanup_temp();
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    "The local bundle grew past its verified size limit while streaming; upload aborted.",
+                ));
+            }
+            sent_bytes = next_total;
             hasher.update(&buf[..filled]);
+            let budget = match remaining_transfer_budget(deadline) {
+                Ok(d) => d,
+                Err(err) => {
+                    cleanup_temp();
+                    return Err(err);
+                }
+            };
             let append_argv = ssh::batch_argv(env, alias, &append_cmd)?;
             if let Err(err) = ssh::run(
                 env,
                 &append_argv,
                 Some(&buf[..filled]),
-                TRANSFER_TIMEOUT,
+                budget,
                 ssh::MAX_OUTPUT,
             )
             .and_then(|run| run.check("Streaming bundle chunk to the runner"))
@@ -908,7 +989,7 @@ impl RunnerService {
         }
 
         let streamed_sha = hex_encode(&hasher.finalize());
-        if streamed_sha != bundle.sha256_hex {
+        if sent_bytes != bundle.size || streamed_sha != bundle.sha256_hex {
             cleanup_temp();
             return Err(refuse(
                 Code::SnapshotRefused,
@@ -926,6 +1007,8 @@ impl RunnerService {
                    got=$(sha256sum \"{temp_shell}\" | awk '{{print $1}}'); \
                  elif command -v shasum >/dev/null 2>&1; then \
                    got=$(shasum -a 256 \"{temp_shell}\" | awk '{{print $1}}'); \
+                 elif command -v openssl >/dev/null 2>&1; then \
+                   got=$(openssl dgst -sha256 \"{temp_shell}\" | awk '{{print $NF}}'); \
                  else \
                    rm -f \"{temp_shell}\"; echo 'no sha256 tool on remote' >&2; exit 3; \
                  fi; \
@@ -939,8 +1022,15 @@ impl RunnerService {
                  mv -f \"{temp_shell}\" \"{target_shell}\""
             ))?
         );
+        let budget = match remaining_transfer_budget(deadline) {
+            Ok(d) => d,
+            Err(err) => {
+                cleanup_temp();
+                return Err(err);
+            }
+        };
         let finalize_argv = ssh::batch_argv(env, alias, &finalize_cmd)?;
-        ssh::run(env, &finalize_argv, None, TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
+        ssh::run(env, &finalize_argv, None, budget, ssh::MAX_OUTPUT)?
             .check("Verifying uploaded bundle SHA-256 on the runner")?;
         Ok(())
     }
@@ -2238,6 +2328,7 @@ impl RunnerService {
                     }
                 }
             }
+            self.shared.bootstrap_epoch.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })?;
 
@@ -2255,6 +2346,7 @@ impl RunnerService {
         self.gate(false)?;
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
+        let epoch_before = self.shared.bootstrap_epoch.load(Ordering::SeqCst);
         let evaluated = self.probe_via(&self.env_for(&runner), &runner.alias)?;
         let mut stored = evaluated.probe.clone();
         // Only the answer carries the label: what is stored is what the host
@@ -2273,8 +2365,21 @@ impl RunnerService {
             // keeps the last paths that did resolve: a runner that fails a
             // re-probe must not drop its live sessions out of the kill switch.
             runner.last_probe = Some(evaluated.probe);
-            if evaluated.tools.is_some() {
-                runner.tools = evaluated.tools;
+            if let Some(mut new_tools) = evaluated.tools {
+                // If a helper bootstrap completed while this probe was in
+                // flight, preserve the newly recorded helper paths rather than
+                // clobbering them with an older probe snapshot.
+                if self.shared.bootstrap_epoch.load(Ordering::SeqCst) != epoch_before {
+                    if let Some(existing) = runner.tools.as_ref() {
+                        if new_tools.waylode_ptyd.is_none() {
+                            new_tools.waylode_ptyd = existing.waylode_ptyd.clone();
+                        }
+                        if new_tools.devmap.is_none() {
+                            new_tools.devmap = existing.devmap.clone();
+                        }
+                    }
+                }
+                runner.tools = Some(new_tools);
             }
             Ok(())
         })?;
@@ -4123,39 +4228,12 @@ impl RunnerService {
             )
             .into());
         }
-        let on_a_ref = git_out(
-            &repo,
-            &["cat-file", "-e", &format!("{}^{{commit}}", session.head)],
-        )
-        .is_ok()
-            && !git_out(
-                &repo,
-                &[
-                    "for-each-ref",
-                    "--contains",
-                    &session.head,
-                    "--count=1",
-                    "--format=%(refname)",
-                    "refs/heads",
-                    "refs/remotes",
-                    "refs/tags",
-                ],
-            )
-            .map(|out| out.trim().is_empty())
-            .unwrap_or(true);
-        if !on_a_ref {
-            return Err(refuse(
-                Code::SnapshotRefused,
-                format!(
-                    "The commit this session started from ({}) is no longer on any branch, remote \
-                     branch or tag here, so the work cannot be brought back onto it. Run git \
-                     branch <name> {} to keep it, then bring the work back again.",
-                    short(&session.head),
-                    session.head
-                ),
-            )
-            .into());
-        }
+        ensure_session_head_retained(&repo, &session.head)?;
+
+        // Serialize per-session quarantine publish + `brought_back_tree` update
+        // so concurrent bring-back / incremental-sync calls cannot interleave.
+        let sync_lock = self.session_sync_lock(&session.id);
+        let _sync_guard = sync_lock.lock().unwrap_or_else(PoisonError::into_inner);
 
         let env = self.env_for(&runner);
         let collected = self.run_script(
@@ -4374,6 +4452,14 @@ impl RunnerService {
             });
         }
 
+        ensure_session_head_retained(&repo, &session.head)?;
+
+        // Serialize per-session checkpoint import + `brought_back_tree` update
+        // so overlapping syncs cannot leave the cleanup marker pointing to a
+        // tree that the quarantine ref no longer retains.
+        let sync_lock = self.session_sync_lock(&session.id);
+        let _sync_guard = sync_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
         let collected = self.run_script(
             &env,
             &runner.alias,
@@ -4390,6 +4476,11 @@ impl RunnerService {
             )
             .into());
         };
+        let snap_head = snap
+            .get("head")
+            .filter(|h| is_hex_oid(h))
+            .cloned()
+            .unwrap_or_else(|| head.clone());
         if !is_hex_oid(tip) || !is_hex_oid(snap_tree) {
             return Err(refuse(
                 Code::RemoteFailed,
@@ -4458,12 +4549,24 @@ impl RunnerService {
 
         Ok(IncrementalSyncResult {
             session_id: session.id,
-            head: head.clone(),
+            head: snap_head,
             tree: snap_tree.clone(),
             changed: true,
             checkpoint_ref: Some(checkpoint_ref),
             review: Some(review),
         })
+    }
+
+    fn session_sync_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .shared
+            .session_sync_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Returns a page of changed files from a quarantine ref for paginated review
@@ -4663,9 +4766,61 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
     )
 }
 
+/// Returns the remaining time budget before `deadline`, failing closed with
+/// `Code::RemoteFailed` if the shared transfer budget is exhausted.
+fn remaining_transfer_budget(deadline: Instant) -> Result<Duration, RunnerRefusal> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(refuse(
+            Code::RemoteFailed,
+            "Bundle transfer timed out before completing.",
+        ));
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+/// Ensures the commit a session started from is still reachable from a local
+/// branch, remote-tracking ref, or tag before importing remote work onto it.
+fn ensure_session_head_retained(repo: &Path, session_head: &str) -> Result<(), RunnerRefusal> {
+    let on_a_ref = git_out(
+        repo,
+        &["cat-file", "-e", &format!("{session_head}^{{commit}}")],
+    )
+    .is_ok()
+        && !git_out(
+            repo,
+            &[
+                "for-each-ref",
+                "--contains",
+                session_head,
+                "--count=1",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ],
+        )
+        .map(|out| out.trim().is_empty())
+        .unwrap_or(true);
+    if !on_a_ref {
+        return Err(refuse(
+            Code::SnapshotRefused,
+            format!(
+                "The commit this session started from ({}) is no longer on any branch, remote \
+                 branch or tag here, so the work cannot be brought back onto it. Run git \
+                 branch <name> {} to keep it, then bring the work back again.",
+                short(session_head),
+                session_head
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Pre-open `lstat` check that refuses symlinks, FIFOs, sockets, devices, and
-/// directories before opening a local file, then verifies via `fstat` that the
-/// opened descriptor is the same regular file (TOCTOU guard).
+/// directories before opening a local file, opens with `O_NONBLOCK | O_NOFOLLOW`
+/// on Unix so a TOCTOU-replaced FIFO cannot block, and verifies via `fstat`
+/// that the opened descriptor is the same regular file.
 fn open_regular_file_checked(path: &Path) -> Result<std::fs::File, RunnerRefusal> {
     let meta = std::fs::symlink_metadata(path).map_err(|_| {
         refuse(
@@ -4680,6 +4835,21 @@ fn open_regular_file_checked(path: &Path) -> Result<std::fs::File, RunnerRefusal
             "Refusing to read a non-regular file (symlink, FIFO, device, socket, or directory).",
         ));
     }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| {
+                refuse(
+                    Code::InvalidConfig,
+                    "Could not open the local file for streaming upload.",
+                )
+            })?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path).map_err(|_| {
         refuse(
             Code::InvalidConfig,

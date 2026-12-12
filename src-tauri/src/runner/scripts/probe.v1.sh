@@ -113,19 +113,25 @@ main() {
     emit claude_plugins "$(printf '%s\n' "$plugin_text" | grep -o '[A-Za-z0-9._-]*@[A-Za-z0-9._-]*' | head -n 40 | tr '\n' ',' | sed 's/,$//')"
   fi
 
-  # Waylode's own tools on the runner's login PATH: what the plugin's hooks and
-  # MCP server run.
+  # Waylode's own tools on the runner's login PATH (plus ~/.waylode/bin for
+  # consent-bootstrapped helpers): what the plugin's hooks, MCP server, and
+  # optional remote helpers run. Optional helpers use a tighter timeout budget
+  # so they cannot exhaust the overall 60s probe deadline.
   waylode_tool() {
+    wt_secs=${4:-10}
     wt_path=$(absolute "$(command -v "$1" 2>/dev/null | one_line)")
+    if [ -z "$wt_path" ] && [ -x "$HOME/.waylode/bin/$1" ] && [ -f "$HOME/.waylode/bin/$1" ] && [ ! -L "$HOME/.waylode/bin/$1" ]; then
+      wt_path="$HOME/.waylode/bin/$1"
+    fi
     emit "$2" "$wt_path"
     if [ -n "$wt_path" ]; then
-      emit "$3" "$(bounded 10 "$wt_path" --version 2>/dev/null | one_line)"
+      emit "$3" "$(bounded "$wt_secs" "$wt_path" --version 2>/dev/null | one_line)"
     fi
   }
-  waylode_tool waylode-hook waylode_hook_path waylode_hook_version
-  waylode_tool waylode-mcp waylode_mcp_path waylode_mcp_version
-  waylode_tool waylode-ptyd waylode_ptyd_path waylode_ptyd_version
-  waylode_tool devmap devmap_path devmap_version
+  waylode_tool waylode-hook waylode_hook_path waylode_hook_version 10
+  waylode_tool waylode-mcp waylode_mcp_path waylode_mcp_version 10
+  waylode_tool waylode-ptyd waylode_ptyd_path waylode_ptyd_version 3
+  waylode_tool devmap devmap_path devmap_version 3
 
   # Free space under $HOME, in KiB (POSIX df).
   free_kib=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 { print $4 }' | one_line)

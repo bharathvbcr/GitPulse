@@ -33,19 +33,28 @@ main() {
   # Capture submodule gitlink (160000) pointers declared in .gitmodules without
   # mutating the checkout's real index or executing hooks.
   if [ -f .gitmodules ] && [ ! -L .gitmodules ]; then
-    "$git" -c core.hooksPath=/dev/null config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
-      | while IFS= read -r line; do
-          subpath=${line#* }
+    "$git" -c core.hooksPath=/dev/null config -f .gitmodules --name-only --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+      | while IFS= read -r key; do
+          subpath=$("$git" -c core.hooksPath=/dev/null config -f .gitmodules --get "$key" 2>/dev/null || true)
           case "$subpath" in
             ''|/*|..|../*|*/..|*/../*) continue ;;
           esac
+          # Only preserve gitlinks for existing non-symlink directories; do not
+          # overwrite deleted submodules or regular-file/symlink replacements
+          # already captured by `git add -A`.
+          if [ ! -d "$subpath" ] || [ -L "$subpath" ]; then
+            continue
+          fi
           sub_oid=''
-          if [ -e "$subpath/.git" ] && [ ! -L "$subpath" ]; then
+          if [ -e "$subpath/.git" ]; then
             sub_oid=$("$git" -C "$subpath" -c core.hooksPath=/dev/null rev-parse --verify HEAD 2>/dev/null || true)
           fi
           if [ -z "$sub_oid" ] && [ -n "$real_index" ] && [ -f "$real_index" ]; then
-            sub_oid=$(GIT_INDEX_FILE="$real_index" "$git" -c core.hooksPath=/dev/null ls-files --stage -- "$subpath" 2>/dev/null \
-              | awk '$1 == "160000" { print $2; exit }')
+            snap_mode=$("$git" -c core.hooksPath=/dev/null ls-files --stage -- "$subpath" 2>/dev/null | awk '{ print $1; exit }')
+            if [ -z "$snap_mode" ] || [ "$snap_mode" = "160000" ]; then
+              sub_oid=$(GIT_INDEX_FILE="$real_index" "$git" -c core.hooksPath=/dev/null ls-files --stage -- "$subpath" 2>/dev/null \
+                | awk '$1 == "160000" { print $2; exit }')
+            fi
           fi
           if [ -n "$sub_oid" ]; then
             "$git" -c core.hooksPath=/dev/null update-index --add --cacheinfo "160000,$sub_oid,$subpath"

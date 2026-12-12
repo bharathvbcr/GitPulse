@@ -790,7 +790,7 @@ pub fn list_quarantine_files(
         return Err(snapshot_refused("Invalid merge_base commit id."));
     }
     let effective_limit = limit.clamp(1, DEFAULT_REVIEW_PAGE_SIZE);
-    let raw = git_bytes_capped(
+    let (raw, truncated) = git_bytes_capped(
         &repo,
         &hardened(&[
             "diff-tree",
@@ -803,8 +803,12 @@ pub fn list_quarantine_files(
         ]),
         RAW_CAP,
     )
-    .map(|(bytes, _)| bytes)
     .map_err(git_failed)?;
+    if truncated.is_some() {
+        return Err(snapshot_refused(
+            "Changed file list exceeded the diff output cap and cannot be safely paginated.",
+        ));
+    }
 
     let all = parse_raw_diff_z(&raw);
     let files_total = all.len();
@@ -1082,14 +1086,15 @@ fn capture_submodule_gitlinks(repo: &Path, index: &Path) -> Result<(), LocalBund
             "config",
             "-f",
             ".gitmodules",
+            "--null",
             "--get-regexp",
             r"^submodule\..*\.path$",
         ],
     ) else {
         return Ok(());
     };
-    for line in out.lines() {
-        let Some((_, subpath)) = line.split_once(' ') else {
+    for record in out.split('\0') {
+        let Some((_, subpath)) = record.split_once('\n') else {
             continue;
         };
         let subpath = subpath.trim();
@@ -1100,12 +1105,15 @@ fn capture_submodule_gitlinks(repo: &Path, index: &Path) -> Result<(), LocalBund
             continue;
         }
         let sub_dir = repo.join(subpath);
+        // Only preserve gitlinks for existing non-symlink directories; do not
+        // restore a stale gitlink over a deleted submodule or a regular-file /
+        // symlink replacement already captured by `git add -A`.
+        match std::fs::symlink_metadata(&sub_dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => continue,
+        }
         let mut oid: Option<String> = None;
-        if sub_dir.join(".git").exists()
-            && !std::fs::symlink_metadata(&sub_dir)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-        {
+        if sub_dir.join(".git").exists() {
             if let Ok(head) = git_out(repo, &["-C", subpath, "rev-parse", "--verify", "HEAD"]) {
                 let trimmed = head.trim();
                 if is_hex_oid(trimmed) {
@@ -1114,13 +1122,28 @@ fn capture_submodule_gitlinks(repo: &Path, index: &Path) -> Result<(), LocalBund
             }
         }
         if oid.is_none() {
-            if let Ok(staged) = git_out(repo, &["ls-files", "--stage", "--", subpath]) {
-                for entry in staged.lines() {
-                    let mut parts = entry.split_whitespace();
-                    if let (Some("160000"), Some(staged_oid)) = (parts.next(), parts.next()) {
-                        if is_hex_oid(staged_oid) {
-                            oid = Some(staged_oid.to_string());
-                            break;
+            let snap_entry = git_with_index(
+                repo,
+                index,
+                &hardened(&["ls-files", "--stage", "--", subpath]),
+                b"",
+            )
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+            let snap_mode = snap_entry
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next());
+            if snap_mode.is_none() || snap_mode == Some("160000") {
+                if let Ok(staged) = git_out(repo, &["ls-files", "--stage", "--", subpath]) {
+                    for entry in staged.lines() {
+                        let mut parts = entry.split_whitespace();
+                        if let (Some("160000"), Some(staged_oid)) = (parts.next(), parts.next()) {
+                            if is_hex_oid(staged_oid) {
+                                oid = Some(staged_oid.to_string());
+                                break;
+                            }
                         }
                     }
                 }

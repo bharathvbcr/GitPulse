@@ -196,30 +196,39 @@ pub fn build_bootstrap_plan(req: &BootstrapPlanRequest) -> Result<BootstrapPlan,
     let remote_binary_path = format!("{dir_clean}/{bin}");
     let quoted_dir = quote_remote_path(dir_clean);
     let quoted_final = quote_remote_path(&remote_binary_path);
-    let quoted_tmp = quote_remote_path(&format!("{dir_clean}/.{bin}.{}.tmp", req.version));
+    let quoted_tmp_template =
+        quote_remote_path(&format!("{dir_clean}/.{bin}.{}.XXXXXX", req.version));
 
-    // Remote POSIX script receives the binary stream on stdin, writes it with
-    // umask 077, verifies exact SHA-256 before making it executable, and swaps
-    // atomically into place. On any verification failure it deletes the temp file.
+    // Remote POSIX script receives the binary stream on stdin, creates a unique
+    // 0600 temp file via mktemp (preventing symlink clobber and concurrent
+    // install collisions), verifies exact SHA-256 before making it executable,
+    // and swaps atomically into place. Only newly created install directories
+    // receive `chmod 700` so existing shared directories are not altered.
     let install_script = format!(
         "exec sh -c {}",
         sh_quote_posix(&format!(
             "set -eu; umask 077; \
-             mkdir -p {quoted_dir}; chmod 700 {quoted_dir}; \
-             if [ -L {quoted_final} ] || [ -p {quoted_final} ]; then echo 'refusing unsafe target' >&2; exit 2; fi; \
-             cat > {quoted_tmp}; \
+             if [ ! -d {quoted_dir} ]; then mkdir -p {quoted_dir}; chmod 700 {quoted_dir}; fi; \
+             if [ -L {quoted_final} ] || [ -p {quoted_final} ] || [ -S {quoted_final} ] || [ -b {quoted_final} ] || [ -c {quoted_final} ] || [ -d {quoted_final} ]; then echo 'refusing unsafe target' >&2; exit 2; fi; \
+             tmp=$(mktemp {quoted_tmp_template}) || {{ echo 'could not create temp file' >&2; exit 2; }}; \
+             trap 'rm -f \"$tmp\"' EXIT; \
+             if [ -L \"$tmp\" ] || [ ! -f \"$tmp\" ]; then echo 'refusing unsafe temp file' >&2; exit 2; fi; \
+             cat > \"$tmp\"; \
              if command -v sha256sum >/dev/null 2>&1; then \
-               got=$(sha256sum {quoted_tmp} | awk '{{print $1}}'); \
+               got=$(sha256sum \"$tmp\" | awk '{{print $1}}'); \
              elif command -v shasum >/dev/null 2>&1; then \
-               got=$(shasum -a 256 {quoted_tmp} | awk '{{print $1}}'); \
+               got=$(shasum -a 256 \"$tmp\" | awk '{{print $1}}'); \
+             elif command -v openssl >/dev/null 2>&1; then \
+               got=$(openssl dgst -sha256 \"$tmp\" | awk '{{print $NF}}'); \
              else \
-               rm -f {quoted_tmp}; echo 'no sha256 tool on remote' >&2; exit 3; \
+               echo 'no sha256 tool on remote' >&2; exit 3; \
              fi; \
              if [ \"$got\" != '{sha}' ]; then \
-               rm -f {quoted_tmp}; echo 'sha256 mismatch' >&2; exit 4; \
+               echo 'sha256 mismatch' >&2; exit 4; \
              fi; \
-             chmod 700 {quoted_tmp}; \
-             mv -f {quoted_tmp} {quoted_final}"
+             chmod 700 \"$tmp\"; \
+             mv -f \"$tmp\" {quoted_final}; \
+             trap - EXIT"
         ))
     );
 

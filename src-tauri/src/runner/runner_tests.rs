@@ -5225,6 +5225,7 @@ fn bootstrap_helper_requires_user_consent_and_refuses_background_reconnect_keepi
 
     // 1. BackgroundReconnect is ALWAYS refused with Code::Declined without prompting.
     let prompts_before = w.asked.lock().unwrap().len();
+    let ssh_before = w.log().len();
     let bg_err = w
         .service
         .bootstrap_helper(BootstrapRequest {
@@ -5243,6 +5244,11 @@ fn bootstrap_helper_requires_user_consent_and_refuses_background_reconnect_keepi
         prompts_before,
         "BackgroundReconnect must never show a prompt"
     );
+    assert_eq!(
+        w.log().len(),
+        ssh_before,
+        "BackgroundReconnect must never contact the runner"
+    );
 
     // 2. SHA-256 mismatch is refused before prompting or touching the runner.
     let bad_sha = "0".repeat(64);
@@ -5260,6 +5266,11 @@ fn bootstrap_helper_requires_user_consent_and_refuses_background_reconnect_keepi
         .expect_err("SHA-256 mismatch must be refused");
     assert_eq!(sha_err.code(), Some(Code::RemoteFailed));
     assert_eq!(w.asked.lock().unwrap().len(), prompts_before);
+    assert_eq!(
+        w.log().len(),
+        ssh_before,
+        "SHA-256 mismatch must never contact the runner"
+    );
 
     // 3. Explicit user decline returns Code::Declined and preserves tmux fallback.
     w.yes.store(false, Ordering::SeqCst);

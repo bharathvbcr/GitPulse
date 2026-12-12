@@ -45,9 +45,9 @@ main() {
     # Restore submodule gitlink (160000) entries from $tip declared in .gitmodules
     # without running hooks, since `git reset -q` resets the index back to $head.
     if [ -f .gitmodules ] && [ ! -L .gitmodules ]; then
-      "$git" -c core.hooksPath=/dev/null config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
-        | while IFS= read -r line; do
-            subpath=${line#* }
+      "$git" -c core.hooksPath=/dev/null config -f .gitmodules --name-only --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+        | while IFS= read -r key; do
+            subpath=$("$git" -c core.hooksPath=/dev/null config -f .gitmodules --get "$key" 2>/dev/null || true)
             case "$subpath" in
               ''|/*|..|../*|*/..|*/../*) continue ;;
             esac
