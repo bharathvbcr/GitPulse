@@ -372,7 +372,8 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(facetForChange({ kinds: ["documents", "ignore"], paths: [".gitignore"], paths_truncated: false })).toBe("status");
       expect(facetForChange({ kinds: ["refs"], paths: ["heads"], paths_truncated: false })).toBe("branches");
       expect(facetForChange({ kinds: ["git_state"], paths: ["MERGE_HEAD"], paths_truncated: false })).toBe("branches");
-      expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBe("branches");
+      expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBeNull();
+      expect(facetForChange({ kinds: ["worktree", "objects"], paths: ["a.ts"], paths_truncated: false })).toBe("status");
       expect(facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false })).toBe("metadata");
 
       // Mixed kinds classify as "all"

@@ -1,10 +1,11 @@
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
 use super::scope::{self, EntryKind, Plan, WatchScope};
-use super::{IgnoreRules, SCAN_COALESCE};
+use super::{selective_common_paths, FamilyEvent, IgnoreRules, SCAN_COALESCE};
 use crate::supervisor::lock_or_recover;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
@@ -21,6 +22,78 @@ pub(crate) const EVENT_QUEUE_CAPACITY: usize = 4096;
 /// path-less event (a full refresh) is announced instead.
 const MAX_ANNOUNCED_ENTRIES: usize = 32;
 
+/// Default per-worktree directory budget on Linux when
+/// `/proc/sys/fs/inotify/max_user_watches` cannot be read.
+const DEFAULT_LINUX_DIR_BUDGET: usize = 1024;
+const MIN_LINUX_DIR_BUDGET: usize = 64;
+const MAX_LINUX_DIR_BUDGET: usize = 2048;
+
+/// Computes a conservative per-worktree inotify directory budget on Linux so a
+/// single deep non-ignored source tree gracefully degrades before starving
+/// sibling worktrees in the same host.
+pub(crate) fn linux_watch_dir_budget() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches") {
+            if let Ok(max_watches) = raw.trim().parse::<usize>() {
+                let share = max_watches / (super::MAX_WATCHES * 2);
+                return share.clamp(MIN_LINUX_DIR_BUDGET, MAX_LINUX_DIR_BUDGET);
+            }
+        }
+        DEFAULT_LINUX_DIR_BUDGET
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            DEFAULT_LINUX_DIR_BUDGET,
+            MIN_LINUX_DIR_BUDGET,
+            MAX_LINUX_DIR_BUDGET,
+        );
+        usize::MAX
+    }
+}
+
+/// Counts the directories `paths` would register on inotify, stopping as soon
+/// as `budget` is exceeded. Returns `Some(count)` when over budget, `None` when
+/// within budget.
+pub(crate) fn exceeds_descriptor_budget(
+    paths: &[(PathBuf, RecursiveMode)],
+    budget: usize,
+) -> Option<usize> {
+    if budget == usize::MAX {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut queue = VecDeque::new();
+    for (path, mode) in paths {
+        count += 1;
+        if count > budget {
+            return Some(count);
+        }
+        if *mode == RecursiveMode::Recursive && path.is_dir() {
+            queue.push_back(path.clone());
+        }
+    }
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && !ft.is_symlink() {
+                count += 1;
+                if count > budget {
+                    return Some(count);
+                }
+                queue.push_back(entry.path());
+            }
+        }
+    }
+    None
+}
+
 pub struct RepoFileWatcher {
     registration: Arc<Registration>,
     retired: Receiver<()>,
@@ -36,11 +109,22 @@ pub struct RepoFileWatcher {
     filter: Arc<EventFilter>,
 }
 
+/// Destination for events admitted by [`Forwarder`].
+pub(crate) enum ForwarderSink {
+    /// Standalone per-watcher queue (used by unit tests and direct callers).
+    Standalone(SyncSender<Result<Event, notify::Error>>),
+    /// Repository-family consolidated event queue.
+    Family {
+        key: String,
+        tx: SyncSender<FamilyEvent>,
+    },
+}
+
 /// What the native callback does with an event, and what a re-registration
 /// does with the synthetic ones it injects: the SAME path, so the poll-skip
 /// epoch moves and the loop refreshes exactly as for a native event.
 pub(crate) struct Forwarder {
-    tx: SyncSender<Result<Event, notify::Error>>,
+    sink: ForwarderSink,
     overflow: Arc<AtomicBool>,
     filter: Arc<EventFilter>,
 }
@@ -48,8 +132,151 @@ pub(crate) struct Forwarder {
 impl Forwarder {
     fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
-            forward_event(&self.tx, &self.overflow, res);
+            match &self.sink {
+                ForwarderSink::Standalone(tx) => forward_event(tx, &self.overflow, res),
+                ForwarderSink::Family { key, tx } => {
+                    match tx.try_send(FamilyEvent::Worktree {
+                        key: key.clone(),
+                        event: res,
+                    }) {
+                        Err(TrySendError::Full(_)) => self.overflow.store(true, Ordering::Release),
+                        Err(TrySendError::Disconnected(_)) | Ok(()) => {}
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Shared selective watcher for a repository family's common Git directory.
+///
+/// Registers only:
+/// - `<common>` (`NonRecursive`)
+/// - `<common>/refs` (`Recursive`, when present)
+/// - `<common>/info` (`Recursive`, when present)
+/// - `<common>/worktrees` (`NonRecursive`, when present)
+///
+/// Never watches `<common>/objects/**`, `<common>/logs/**`, or sibling
+/// `worktrees/<name>/**`.
+pub(crate) struct CommonDirWatcher {
+    common_dir: PathBuf,
+    tx: SyncSender<FamilyEvent>,
+    overflow: Arc<AtomicBool>,
+    watcher: Option<RecommendedWatcher>,
+    registered: Vec<(PathBuf, RecursiveMode)>,
+    lifetime: Option<Sender<()>>,
+    retired: Receiver<()>,
+}
+
+impl CommonDirWatcher {
+    pub(crate) fn start(
+        common_dir: PathBuf,
+        tx: SyncSender<FamilyEvent>,
+        overflow: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let (lifetime, retired) = channel::<()>();
+        let paths = selective_common_paths(&common_dir);
+        let watcher = Self::build_watcher(&paths, &tx, &overflow, lifetime.clone())?;
+        Ok(Self {
+            common_dir,
+            tx,
+            overflow,
+            watcher: Some(watcher),
+            registered: paths,
+            lifetime: Some(lifetime),
+            retired,
+        })
+    }
+
+    fn build_watcher(
+        paths: &[(PathBuf, RecursiveMode)],
+        tx: &SyncSender<FamilyEvent>,
+        overflow: &Arc<AtomicBool>,
+        life: Sender<()>,
+    ) -> Result<RecommendedWatcher, String> {
+        let cb_tx = tx.clone();
+        let cb_overflow = Arc::clone(overflow);
+        let mut watcher = RecommendedWatcher::new(
+            move |res| {
+                std::hint::black_box(&life);
+                match cb_tx.try_send(FamilyEvent::Common(res)) {
+                    Err(TrySendError::Full(_)) => cb_overflow.store(true, Ordering::Release),
+                    Err(TrySendError::Disconnected(_)) | Ok(()) => {}
+                }
+            },
+            Config::default().with_poll_interval(Duration::from_millis(150)),
+        )
+        .map_err(|e| format!("Failed to create common-dir watcher: {e}"))?;
+        let mut registrar = watcher.paths_mut();
+        for (path, mode) in paths {
+            registrar
+                .add(path, *mode)
+                .map_err(|e| format!("Failed to watch common git path {}: {e}", path.display()))?;
+        }
+        registrar
+            .commit()
+            .map_err(|e| format!("Failed to commit common git watches: {e}"))?;
+        Ok(watcher)
+    }
+
+    /// Re-syncs selective common paths when `<common>/refs`, `<common>/info`,
+    /// or `<common>/worktrees` appears after startup.
+    pub(crate) fn refresh_paths(&mut self) {
+        let Some(life) = self.lifetime.clone() else {
+            return;
+        };
+        let desired = selective_common_paths(&self.common_dir);
+        if desired == self.registered {
+            return;
+        }
+        match Self::build_watcher(&desired, &self.tx, &self.overflow, life) {
+            Ok(next) => {
+                let old = self.watcher.replace(next);
+                drop(old);
+                self.registered = desired;
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "watcher",
+                    "common-dir watch refresh failed for {}: {err}",
+                    self.common_dir.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn registered_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
+        self.registered.clone()
+    }
+
+    pub(crate) fn backend_alive(&self) -> bool {
+        !matches!(
+            self.retired.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        )
+    }
+
+    pub(crate) fn shutdown(&mut self) -> Result<(), String> {
+        drop(self.lifetime.take());
+        let Some(watcher) = self.watcher.take() else {
+            return Ok(());
+        };
+        drop(watcher);
+        match self.retired.recv_timeout(Duration::from_secs(2)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+            _ => Err(
+                "Common-dir filesystem watcher did not release its native resources within 2 seconds"
+                    .into(),
+            ),
+        }
+    }
+}
+
+impl Drop for CommonDirWatcher {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -97,11 +324,17 @@ pub(crate) fn degrade_paths_non_recursive(
 struct Target {
     git_dir: PathBuf,
     common: Option<PathBuf>,
+    /// Whether this registration itself should watch `git_dir`. False for the
+    /// main checkout inside a repository family where `git_dir == common_dir`
+    /// is already watched selectively by [`CommonDirWatcher`].
+    watch_git_dir: bool,
     /// The worktree root, when there is one separate from the git directory.
     root: Option<PathBuf>,
     root_mode: RecursiveMode,
-    /// A narrowed registration is possible at all: macOS, a recursive root.
+    /// A narrowed registration is possible at all: a recursive root.
     narrowable: bool,
+    /// Optional directory descriptor budget (set on Linux; configurable in tests).
+    dir_budget: Option<usize>,
 }
 
 struct State {
@@ -126,7 +359,6 @@ struct State {
     logged_reason: Option<String>,
     degradation: Option<WatchDegradation>,
     shut: bool,
-    #[cfg(target_os = "macos")]
     ancestors: Option<super::ancestors::AncestorWatch>,
 }
 
@@ -149,8 +381,7 @@ enum Mode {
 /// Lock order: `refresh_lock`, then `state`. The native callback never takes
 /// either.
 pub(crate) struct Registration {
-    /// What the kqueue thread holds, so it never keeps a watch alive.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// What the ancestor-watch thread holds, so it never keeps a watch alive.
     me: Weak<Registration>,
     target: Target,
     forwarder: Arc<Forwarder>,
@@ -166,7 +397,7 @@ pub(crate) struct Registration {
 }
 
 struct BuiltWatcher {
-    watcher: RecommendedWatcher,
+    watcher: Option<RecommendedWatcher>,
     paths: Vec<(PathBuf, RecursiveMode)>,
     degradation: Option<WatchDegradation>,
 }
@@ -174,10 +405,13 @@ struct BuiltWatcher {
 impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
-        let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
+        let mut paths = Vec::new();
+        if target.watch_git_dir {
+            paths.push((target.git_dir.clone(), RecursiveMode::Recursive));
+        }
         if let Some(common) = &target.common {
             if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
+                paths.extend(selective_common_paths(common));
             }
         }
         if let Some(root) = &target.root {
@@ -186,28 +420,73 @@ impl Registration {
         paths
     }
 
+    /// Minimal non-recursive fallback path set when recursive registration hits
+    /// Linux's inotify watch limit or exceeds the per-worktree descriptor
+    /// budget.
+    fn degraded_non_recursive_paths(
+        &self,
+        fallback_from: &[(PathBuf, RecursiveMode)],
+    ) -> Vec<(PathBuf, RecursiveMode)> {
+        let whole = self.whole_paths();
+        if whole.is_empty() {
+            degrade_paths_non_recursive(fallback_from)
+        } else {
+            degrade_paths_non_recursive(&whole)
+        }
+    }
+
     /// Builds a new native watcher over `paths` and starts it. If recursive
-    /// registration hits Linux's `inotify` watch limit (`MaxFilesWatch` /
-    /// `ENOSPC`), it degrades to non-recursive watches with explicit diagnostic
-    /// state rather than failing silently.
+    /// registration exceeds the Linux per-worktree descriptor budget or hits
+    /// Linux's `inotify` watch limit (`MaxFilesWatch` / `ENOSPC`), it degrades
+    /// to non-recursive watches with explicit diagnostic state rather than
+    /// starving sibling worktrees or failing silently.
     fn build_with_fallback(
         &self,
         paths: &[(PathBuf, RecursiveMode)],
     ) -> Result<BuiltWatcher, String> {
+        if paths.is_empty() {
+            return Ok(BuiltWatcher {
+                watcher: None,
+                paths: Vec::new(),
+                degradation: None,
+            });
+        }
         let mut effective = paths.to_vec();
+        let has_recursive = effective
+            .iter()
+            .any(|(_, mode)| *mode == RecursiveMode::Recursive);
+
+        if has_recursive {
+            if let Some(budget) = self.target.dir_budget {
+                if let Some(seen) = exceeds_descriptor_budget(&effective, budget) {
+                    effective = self.degraded_non_recursive_paths(&effective);
+                    let diag = WatchDegradation {
+                        kind: WatchDegradationKind::InotifyWatchLimit,
+                        fallback_non_recursive: true,
+                        message: format!(
+                            "inotify descriptor budget ({budget} dirs) exceeded ({seen}+ dirs); degraded to non-recursive watch with poll fallback (raise fs.inotify.max_user_watches)"
+                        ),
+                    };
+                    log::warn!(target: "watcher", "{}: {}", self.describe(), diag.message);
+                    let watcher = self.try_build_exact(&effective).map_err(|(_, msg)| msg)?;
+                    return Ok(BuiltWatcher {
+                        watcher: Some(watcher),
+                        paths: effective,
+                        degradation: Some(diag),
+                    });
+                }
+            }
+        }
 
         match self.try_build_exact(&effective) {
             Ok(watcher) => Ok(BuiltWatcher {
-                watcher,
+                watcher: Some(watcher),
                 paths: effective,
                 degradation: None,
             }),
             Err((err, detail)) => {
-                let has_recursive = effective
-                    .iter()
-                    .any(|(_, mode)| *mode == RecursiveMode::Recursive);
                 if has_recursive && is_inotify_watch_limit_error(&err) {
-                    effective = degrade_paths_non_recursive(&effective);
+                    effective = self.degraded_non_recursive_paths(&effective);
                     let diag = WatchDegradation {
                         kind: WatchDegradationKind::InotifyWatchLimit,
                         fallback_non_recursive: true,
@@ -218,7 +497,7 @@ impl Registration {
                     log::warn!(target: "watcher", "{}: {}", self.describe(), diag.message);
                     match self.try_build_exact(&effective) {
                         Ok(watcher) => Ok(BuiltWatcher {
-                            watcher,
+                            watcher: Some(watcher),
                             paths: effective,
                             degradation: Some(diag),
                         }),
@@ -257,7 +536,7 @@ impl Registration {
                 // The sender's lifetime follows every native callback owner.
                 // It is never sent to: disconnect is the shutdown receipt.
                 std::hint::black_box(&life);
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(test)]
                 forwarder.filter.count_callback();
                 forwarder.deliver(res);
             },
@@ -311,7 +590,13 @@ impl Registration {
             if let Some(root) = &target.root {
                 let loaded = Arc::new(IgnoreRules::load(root));
                 filter.publish_rules(Arc::clone(&loaded));
-                plan = scope::plan(root, &target.git_dir, target.common.as_deref(), &loaded);
+                plan = scope::plan_for_target(
+                    root,
+                    &target.git_dir,
+                    target.common.as_deref(),
+                    target.watch_git_dir,
+                    &loaded,
+                );
                 initial_rules = Some(Arc::clone(&loaded));
                 rules = loaded;
             }
@@ -337,7 +622,6 @@ impl Registration {
                 logged_reason: None,
                 degradation: None,
                 shut: false,
-                #[cfg(target_os = "macos")]
                 ancestors: None,
             }),
             reregistrations: AtomicU64::new(0),
@@ -382,20 +666,36 @@ impl Registration {
             Plan::Whole(_) => self.whole_paths(),
             Plan::Narrow(layout) => layout.paths.clone(),
         };
-        #[cfg(target_os = "macos")]
-        self.sync_ancestors(state, &plan)?;
         let BuiltWatcher {
             watcher,
             paths: effective_paths,
             degradation,
         } = self.build_with_fallback(&paths)?;
+        let degraded_non_recursive = degradation
+            .as_ref()
+            .is_some_and(|diag| diag.fallback_non_recursive);
+        let final_plan = if degraded_non_recursive {
+            let reason = degradation.as_ref().map(|diag| diag.message.clone());
+            Plan::Whole(reason)
+        } else {
+            plan
+        };
+        self.sync_ancestors(state, &final_plan)?;
         // The new stream is running; only now does the old one stop.
-        let old = state.watcher.replace(watcher);
+        let old = match watcher {
+            Some(watcher) => state.watcher.replace(watcher),
+            None => state.watcher.take(),
+        };
         drop(old);
+        if degraded_non_recursive {
+            // Disables PollSkip immediately so the 6 s poll stays authoritative.
+            self.forwarder.filter.mark_non_recursive();
+            state.permanent = true;
+        }
         // A wider registration now covers directories whose earlier writes no
         // event announced, so no read kept before the swap may vouch past it.
         self.forwarder.filter.skip().event();
-        let previous = std::mem::replace(&mut state.plan, plan);
+        let previous = std::mem::replace(&mut state.plan, final_plan);
         state.registered = effective_paths;
         if degradation.is_some() {
             state.degradation = degradation;
@@ -413,7 +713,6 @@ impl Registration {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn sync_ancestors(&self, state: &mut State, plan: &Plan) -> Result<(), String> {
         match (plan, &self.target.root) {
             (Plan::Narrow(layout), Some(root)) => {
@@ -512,8 +811,20 @@ impl Registration {
         };
         let common = self.target.common.as_deref();
         let desired = match mode {
-            Mode::Recompute => scope::plan(root, &self.target.git_dir, common, &rules),
-            Mode::Revalidate => scope::replan(root, &self.target.git_dir, common, &current),
+            Mode::Recompute => scope::plan_for_target(
+                root,
+                &self.target.git_dir,
+                common,
+                self.target.watch_git_dir,
+                &rules,
+            ),
+            Mode::Revalidate => scope::replan_for_target(
+                root,
+                &self.target.git_dir,
+                common,
+                self.target.watch_git_dir,
+                &current,
+            ),
         };
         let mut state = lock_or_recover(&self.state);
         if state.shut || state.requested == WatchScope::Whole || state.permanent {
@@ -636,10 +947,9 @@ impl Registration {
         self.refresh(Mode::Recompute, false);
     }
 
-    /// The kqueue says a split ancestor changed: if its entry names are not
-    /// what was registered, plan again. An atomic save (a temporary name that
-    /// came and went) leaves the names as they were and costs nothing.
-    #[cfg(target_os = "macos")]
+    /// The ancestor monitor says a split ancestor changed: if its entry names
+    /// are not what was registered, plan again. An atomic save (a temporary
+    /// name that came and went) leaves the names as they were and costs nothing.
     pub(crate) fn ancestors_changed(&self) {
         let Some(root) = &self.target.root else {
             return;
@@ -724,19 +1034,12 @@ impl Registration {
                 drop(watcher);
                 released = true;
             }
-            #[cfg(target_os = "macos")]
-            let ancestors = state.ancestors.take();
-            #[cfg(not(target_os = "macos"))]
-            let ancestors = None::<()>;
-            ancestors
+            state.ancestors.take()
         };
-        #[cfg(target_os = "macos")]
         if let Some(mut ancestors) = ancestors {
             ancestors.stop();
             ancestors.join(Duration::from_millis(500));
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = ancestors;
         released
     }
 
@@ -749,7 +1052,6 @@ impl Registration {
     }
 
     /// The scope last asked for.
-    #[cfg(target_os = "macos")]
     #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn scope(&self) -> WatchScope {
         lock_or_recover(&self.state).requested
@@ -762,7 +1064,6 @@ impl Registration {
     }
 
     /// The directories left out, worktree-relative.
-    #[cfg(target_os = "macos")]
     #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn excluded(&self) -> Vec<String> {
         lock_or_recover(&self.state).plan.excluded().to_vec()
@@ -778,13 +1079,21 @@ impl Registration {
             .collect()
     }
 
+    /// Every (path, mode) pair the native stream was given.
+    #[cfg(test)]
+    pub(crate) fn registered_entries(&self) -> Vec<(PathBuf, RecursiveMode)> {
+        lock_or_recover(&self.state).registered.clone()
+    }
+
     /// Current degradation diagnostic state, if the watch hit an OS ceiling.
     pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
         lock_or_recover(&self.state).degradation.clone()
     }
 
     /// Records explicit diagnostic state when an `inotify` watch-limit error
-    /// (`MaxFilesWatch` / `ENOSPC`) is observed on the live event stream.
+    /// (`MaxFilesWatch` / `ENOSPC`) is observed on the live event stream, and
+    /// degrades this worktree's registration to non-recursive mode while
+    /// disabling poll skipping.
     pub(crate) fn note_inotify_limit(&self, fallback_non_recursive: bool, detail: &str) {
         let mut state = lock_or_recover(&self.state);
         if state.degradation.is_none() {
@@ -797,6 +1106,23 @@ impl Registration {
                 fallback_non_recursive,
                 message,
             });
+        }
+        if fallback_non_recursive {
+            self.forwarder.filter.mark_non_recursive();
+            state.permanent = true;
+            if let Some(ancestors) = state.ancestors.take() {
+                ancestors.stop();
+            }
+            if !state.shut {
+                let degraded = self.degraded_non_recursive_paths(&state.registered);
+                if let Ok(watcher) = self.try_build_exact(&degraded) {
+                    let old = state.watcher.replace(watcher);
+                    drop(old);
+                    state.registered = degraded;
+                    state.plan = Plan::Whole(Some(format!("degraded: {detail}")));
+                    self.forwarder.filter.set_excluded(Vec::new());
+                }
+            }
         }
     }
 }
@@ -933,7 +1259,17 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         scope: WatchScope,
     ) -> Result<Self, String> {
-        Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            #[cfg(target_os = "linux")]
+            Some(linux_watch_dir_budget()),
+            #[cfg(not(target_os = "linux"))]
+            None,
+        )
     }
 
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
@@ -951,7 +1287,102 @@ impl RepoFileWatcher {
             common_dir,
             root_mode,
             WatchScope::default(),
+            #[cfg(target_os = "linux")]
+            Some(linux_watch_dir_budget()),
+            #[cfg(not(target_os = "linux"))]
+            None,
         )
+    }
+
+    /// [`Self::watch_repo`] with an explicit Linux descriptor budget, for tests
+    /// that exercise graceful non-recursive fallback without exhausting host
+    /// kernel limits.
+    #[cfg(test)]
+    pub(crate) fn watch_repo_with_budget(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        dir_budget: usize,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            Some(dir_budget),
+        )
+    }
+
+    /// Watches one worktree attached to a repository family: forwards admitted
+    /// events directly into the family's consolidated event channel, and omits
+    /// `common_dir` (and `git_dir` when `git_dir == common_dir`) because the
+    /// family's shared [`CommonDirWatcher`] covers it selectively.
+    pub(crate) fn watch_worktree_into(
+        key: String,
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        family_tx: SyncSender<FamilyEvent>,
+    ) -> Result<Self, String> {
+        if !git_dir.exists() {
+            return Err(format!(
+                "Git directory does not exist: {}",
+                git_dir.display()
+            ));
+        }
+        if let Some(root) = worktree_root {
+            if !root.exists() {
+                return Err(format!(
+                    "Repository work tree does not exist: {}",
+                    root.display()
+                ));
+            }
+        }
+        let (dummy_tx, rx) = sync_channel(1);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let (lifetime, retired) = channel::<()>();
+
+        let mut internal_roots = vec![git_dir.to_path_buf()];
+        if let Some(common) = common_dir {
+            if !internal_roots.iter().any(|root| root == common) {
+                internal_roots.push(common.to_path_buf());
+            }
+        }
+        let root = worktree_root.filter(|root| *root != git_dir);
+        let root_mode = ROOT_WATCH_MODE;
+        let filter = EventFilter::new(root, internal_roots, root_mode);
+        let forwarder = Arc::new(Forwarder {
+            sink: ForwarderSink::Family { key, tx: family_tx },
+            overflow: Arc::clone(&overflow),
+            filter: Arc::clone(&filter),
+        });
+        let watch_git_dir = common_dir.is_none_or(|common| common != git_dir);
+        let target = Target {
+            git_dir: git_dir.to_path_buf(),
+            // Common dir is owned by the family's shared CommonDirWatcher.
+            common: None,
+            watch_git_dir,
+            root: root.map(Path::to_path_buf),
+            root_mode,
+            narrowable: root_mode == RecursiveMode::Recursive && root.is_some(),
+            dir_budget: if cfg!(target_os = "linux") {
+                Some(linux_watch_dir_budget())
+            } else {
+                None
+            },
+        };
+        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        Ok(Self {
+            registration,
+            retired,
+            receiver: rx,
+            overflow,
+            wake: dummy_tx,
+            filter,
+        })
     }
 
     fn watch_repo_inner(
@@ -960,6 +1391,7 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         root_mode: RecursiveMode,
         scope: WatchScope,
+        dir_budget: Option<usize>,
     ) -> Result<Self, String> {
         if !git_dir.exists() {
             return Err(format!(
@@ -994,18 +1426,18 @@ impl RepoFileWatcher {
         let root = worktree_root.filter(|root| *root != git_dir);
         let filter = EventFilter::new(root, internal_roots, root_mode);
         let forwarder = Arc::new(Forwarder {
-            tx,
+            sink: ForwarderSink::Standalone(tx),
             overflow: Arc::clone(&overflow),
             filter: Arc::clone(&filter),
         });
         let target = Target {
             git_dir: git_dir.to_path_buf(),
             common: common_dir.map(Path::to_path_buf),
+            watch_git_dir: true,
             root: root.map(Path::to_path_buf),
             root_mode,
-            narrowable: cfg!(target_os = "macos")
-                && root_mode == RecursiveMode::Recursive
-                && root.is_some(),
+            narrowable: root_mode == RecursiveMode::Recursive && root.is_some(),
+            dir_budget,
         };
         let registration = Registration::start(target, forwarder, lifetime, scope)?;
 

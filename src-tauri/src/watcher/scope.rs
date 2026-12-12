@@ -143,31 +143,63 @@ pub(crate) fn plan(
     common: Option<&Path>,
     rules: &IgnoreRules,
 ) -> Plan {
-    finish(root, git_dir, common, excluded_set(root, rules))
+    plan_for_target(root, git_dir, common, true, rules)
+}
+
+/// [`plan`] with `watch_git_dir` explicit: when a repository family already
+/// watches `common` selectively and `git_dir == common` (main checkout),
+/// `watch_git_dir` is `false` so `.git` is not registered recursively.
+pub(crate) fn plan_for_target(
+    root: &Path,
+    git_dir: &Path,
+    common: Option<&Path>,
+    watch_git_dir: bool,
+    rules: &IgnoreRules,
+) -> Plan {
+    finish(
+        root,
+        git_dir,
+        common,
+        watch_git_dir,
+        excluded_set(root, rules),
+    )
 }
 
 /// The plan for the exclusions `current` once (a) and (b) are asked again: what
 /// a write to the index (`git add -f target/x`) may have changed.
+#[allow(dead_code)]
 pub(crate) fn replan(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
     current: &[String],
 ) -> Plan {
+    replan_for_target(root, git_dir, common, true, current)
+}
+
+/// [`replan`] with `watch_git_dir` explicit.
+pub(crate) fn replan_for_target(
+    root: &Path,
+    git_dir: &Path,
+    common: Option<&Path>,
+    watch_git_dir: bool,
+    current: &[String],
+) -> Plan {
     let survivors = confirm(root, current).map(drop_nested);
-    finish(root, git_dir, common, survivors)
+    finish(root, git_dir, common, watch_git_dir, survivors)
 }
 
 fn finish(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
+    watch_git_dir: bool,
     excluded: Result<Vec<String>, String>,
 ) -> Plan {
     match excluded {
         Err(reason) => Plan::Whole(Some(reason)),
         Ok(excluded) if excluded.is_empty() => Plan::Whole(None),
-        Ok(excluded) => match layout(root, git_dir, common, excluded) {
+        Ok(excluded) => match layout(root, git_dir, common, watch_git_dir, excluded) {
             Ok(layout) => Plan::Narrow(layout),
             Err(reason) => Plan::Whole(Some(reason)),
         },
@@ -361,6 +393,7 @@ fn layout(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
+    watch_git_dir: bool,
     excluded: Vec<String>,
 ) -> Result<Layout, String> {
     let mut ancestors = BTreeSet::new();
@@ -374,10 +407,13 @@ fn layout(
             }
         }
     }
-    let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
+    let mut paths = Vec::new();
+    if watch_git_dir {
+        paths.push((git_dir.to_path_buf(), RecursiveMode::Recursive));
+    }
     if let Some(common) = common {
         if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
+            paths.extend(super::selective_common_paths(common));
         }
     }
     let mut entries = BTreeMap::new();
@@ -388,6 +424,14 @@ fn layout(
             root.join(ancestor)
         };
         let names = read_entries(&base)?;
+        // On Linux (inotify) and Windows (ReadDirectoryChangesW), a NonRecursive
+        // watch on the split ancestor directory is genuinely non-recursive in
+        // the kernel: it delivers direct file writes, creations, deletions, and
+        // atomic renames (inode replacements) in 1 watch without waking on
+        // writes inside excluded child directories.
+        if !cfg!(target_os = "macos") {
+            paths.push((base.clone(), RecursiveMode::NonRecursive));
+        }
         for (name, kind) in &names {
             let relative = if ancestor.is_empty() {
                 name.to_string_lossy().into_owned()
@@ -402,7 +446,11 @@ fn layout(
                 continue;
             }
             match kind {
-                EntryKind::File => paths.push((path, RecursiveMode::NonRecursive)),
+                EntryKind::File => {
+                    if cfg!(target_os = "macos") {
+                        paths.push((path, RecursiveMode::NonRecursive));
+                    }
+                }
                 EntryKind::Dir => paths.push((path, RecursiveMode::Recursive)),
                 EntryKind::Symlink(_) | EntryKind::Other => {}
             }
@@ -425,7 +473,6 @@ fn layout(
 
 /// True when any split ancestor's entries are not what `layout` recorded. A
 /// directory that cannot be read counts as changed.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn entries_changed(root: &Path, layout: &Layout) -> bool {
     layout.entries.iter().any(|(ancestor, recorded)| {
         let base = if ancestor.is_empty() {
@@ -437,8 +484,7 @@ pub(crate) fn entries_changed(root: &Path, layout: &Layout) -> bool {
     })
 }
 
-/// Absolute paths of the split ancestors, for the kqueue.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Absolute paths of the split ancestors, for the per-OS ancestor watch.
 pub(crate) fn ancestor_dirs(root: &Path, layout: &Layout) -> Vec<PathBuf> {
     layout
         .ancestors
@@ -557,9 +603,7 @@ mod tests {
             })
             .collect();
         assert!(registered.contains(&".git".to_string()));
-        assert!(registered.contains(&"README.md".to_string()));
         assert!(registered.contains(&"src".to_string()));
-        assert!(registered.contains(&".gitignore".to_string()));
         assert!(!registered.contains(&"target".to_string()));
         let kind = |name: &str| {
             layout
@@ -568,7 +612,23 @@ mod tests {
                 .find(|(p, _)| p.ends_with(name))
                 .map(|(_, mode)| *mode)
         };
-        assert_eq!(kind("README.md"), Some(RecursiveMode::NonRecursive));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(registered.contains(&"README.md".to_string()));
+            assert!(registered.contains(&".gitignore".to_string()));
+            assert_eq!(kind("README.md"), Some(RecursiveMode::NonRecursive));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(
+                layout
+                    .paths
+                    .iter()
+                    .any(|(p, m)| p == &root && *m == RecursiveMode::NonRecursive),
+                "split ancestor root must be NonRecursive on Linux/Windows: {:?}",
+                layout.paths
+            );
+        }
         assert_eq!(kind("src"), Some(RecursiveMode::Recursive));
     }
 
@@ -667,11 +727,25 @@ mod tests {
                     .replace('\\', "/")
             })
             .collect();
-        assert!(registered.contains(&".claude/settings.json".to_string()));
-        assert!(
-            !registered.contains(&".claude".to_string()),
-            "{registered:?}"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(registered.contains(&".claude/settings.json".to_string()));
+            assert!(
+                !registered.contains(&".claude".to_string()),
+                "{registered:?}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(
+                layout
+                    .paths
+                    .iter()
+                    .any(|(p, m)| p == &root.join(".claude") && *m == RecursiveMode::NonRecursive),
+                "split ancestor .claude must be watched NonRecursive on Linux/Windows: {:?}",
+                layout.paths
+            );
+        }
         assert!(!registered
             .iter()
             .any(|p| p.starts_with(".claude/worktrees")));
@@ -728,7 +802,7 @@ mod tests {
         write(&root, ".gitignore", "target/\n");
         write(&root, "target/a.o", "x");
         for i in 0..MAX_REGISTERED_PATHS + 20 {
-            write(&root, &format!("f{i}.txt"), "x");
+            std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
         }
         let Plan::Whole(Some(reason)) = plan_of(&root) else {
             panic!("expected a refusal")

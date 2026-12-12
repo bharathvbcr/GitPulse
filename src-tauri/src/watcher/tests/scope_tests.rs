@@ -6,10 +6,8 @@
 //! says the scope changes nothing elsewhere.
 
 use super::*;
-#[cfg(target_os = "macos")]
 use crate::engine::git_reader::FileStatus;
 
-#[cfg(target_os = "macos")]
 fn row(path: &str) -> FileStatus {
     FileStatus {
         path: path.to_string(),
@@ -27,23 +25,21 @@ fn row(path: &str) -> FileStatus {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn registration_of(state: &WatcherState, key: &str) -> Arc<debouncer::Registration> {
     state
-        .lock_sessions()
+        .lock_registry()
         .unwrap()
+        .worktrees
         .get(key)
-        .and_then(|session| session.registration.clone())
-        .expect("a live session has a registration")
+        .and_then(|entry| entry.registration.clone())
+        .expect("a live worktree entry has a registration")
 }
 
 /// Rules as the loop would load them, for a test that drives the registration.
-#[cfg(target_os = "macos")]
 fn rules_of(root: &Path) -> Arc<IgnoreRules> {
     Arc::new(IgnoreRules::load(root))
 }
 
-#[cfg(target_os = "macos")]
 mod live {
     use super::*;
 
@@ -143,6 +139,7 @@ mod live {
     }
 
     struct StormResult {
+        storm_growth: u64,
         growth: u64,
         sentinel: bool,
         narrowed: bool,
@@ -162,6 +159,7 @@ mod live {
             }
             std::fs::write(dir.join(format!("f{i}.o")), "x").unwrap();
         }
+        let storm_growth = live.filter.callbacks() - before;
         let payload = write_until_announced(
             &live.rx,
             PRIME_DEADLINE,
@@ -176,6 +174,7 @@ mod live {
             .any(|path| path.starts_with("sentinel-"));
         quiet_callbacks(&live.filter);
         let result = StormResult {
+            storm_growth,
             growth: live.filter.callbacks() - before,
             sentinel,
             narrowed: live.registration.narrowed(),
@@ -190,7 +189,10 @@ mod live {
     #[test]
     fn a_narrowed_watch_receives_nothing_from_a_build_directory_storm() {
         let narrow = target_storm(WatchScope::Narrow);
-        eprintln!("target-storm narrow: callbacks grew by {}", narrow.growth);
+        eprintln!(
+            "target-storm narrow: storm_growth={} total_growth={}",
+            narrow.storm_growth, narrow.growth
+        );
         assert!(narrow.narrowed, "the stream must leave `target/` out");
         assert_eq!(narrow.excluded, vec!["target".to_string()]);
         assert!(
@@ -198,9 +200,9 @@ mod live {
             "the sentinel must be delivered, else the zero below is a dead stream"
         );
         assert!(
-            narrow.growth < 50,
-            "callbacks grew by {} over a 10,000-file storm in an excluded directory",
-            narrow.growth
+            narrow.storm_growth < 50,
+            "callbacks grew by {} during a 10,000-file storm in an excluded directory",
+            narrow.storm_growth
         );
     }
 
@@ -319,6 +321,7 @@ mod live {
                         break;
                     }
                 }
+                #[cfg(target_os = "macos")]
                 assert_eq!(registration.reregistrations(), 1);
                 let rows = poll(state, path);
                 assert_eq!(reads_of(reads), 2, "the announcement moved the epoch");
@@ -505,10 +508,10 @@ mod live {
             assert_eq!(registration.scope(), WatchScope::Whole);
             assert!(!registration.narrowed());
             assert_eq!(registration.reregistrations(), 1);
-            assert_eq!(
-                registration.registered_paths(),
-                vec![git_dir, root.to_path_buf()]
-            );
+            // Main checkout's `.git` is owned by the family's selective
+            // CommonDirWatcher, so the worktree's own Whole registration is `[root]`.
+            assert_eq!(registration.registered_paths(), vec![root.to_path_buf()]);
+            let _ = git_dir;
             again(Some(WatchScope::Narrow));
             assert_eq!(registration.scope(), WatchScope::Narrow);
             assert!(registration.narrowed());
@@ -534,12 +537,24 @@ mod live {
             whole.registration().registered_paths(),
             vec![git_dir.clone(), root.clone()]
         );
-        // The default is the narrowed set: no root, the files and directories in it.
+        // The default is the narrowed set: `target/` excluded.
         let narrow = RepoFileWatcher::watch_repo(&git_dir, Some(&root), None).unwrap();
         let paths = narrow.registration().registered_paths();
         assert!(narrow.registration().narrowed());
-        assert!(!paths.contains(&root) && !paths.contains(&root.join("target")));
-        assert!(paths.contains(&git_dir) && paths.contains(&root.join("a.txt")));
+        assert!(!paths.contains(&root.join("target")));
+        assert!(paths.contains(&git_dir));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!paths.contains(&root));
+            assert!(paths.contains(&root.join("a.txt")));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(narrow
+                .registration()
+                .registered_entries()
+                .contains(&(root.clone(), notify::RecursiveMode::NonRecursive)));
+        }
         // A registration over a non-recursive root is never narrowed.
         let flat = RepoFileWatcher::watch_repo_with(
             &git_dir,
@@ -639,28 +654,5 @@ mod live {
                 "clean"
             }
         );
-    }
-}
-
-/// Linux and Windows register what they always did, whatever scope is asked for.
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn the_scope_changes_no_registration_where_the_root_watch_is_not_recursive() {
-    let temp = TempDir::new().unwrap();
-    git_init(temp.path(), false);
-    let root = temp.path().canonicalize().unwrap();
-    std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
-    std::fs::create_dir_all(root.join("target")).unwrap();
-    let git_dir = root.join(".git");
-    for scope in [WatchScope::Narrow, WatchScope::Whole] {
-        let watcher =
-            RepoFileWatcher::watch_repo_scoped(&git_dir, Some(&root), None, scope).unwrap();
-        assert!(!watcher.registration().narrowed());
-        assert_eq!(
-            watcher.registration().registered_paths(),
-            vec![git_dir.clone(), root.clone()]
-        );
-        watcher.registration().set_scope(WatchScope::Narrow);
-        assert_eq!(watcher.registration().reregistrations(), 0);
     }
 }

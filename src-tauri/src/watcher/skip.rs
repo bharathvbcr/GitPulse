@@ -287,9 +287,10 @@ pub(crate) struct Begin {
 }
 
 pub(crate) struct PollSkip {
-    /// The root watch is recursive. Where it is not, nothing can show a
-    /// worktree unchanged and the poll always reads.
-    recursive: bool,
+    /// The root watch is recursive. Where it is not (or after a Linux/Windows
+    /// watch degrades to non-recursive mode), nothing can show a worktree
+    /// unchanged and the poll always reads.
+    recursive: AtomicBool,
     has_root: bool,
     epoch: AtomicU64,
     ended: AtomicBool,
@@ -306,7 +307,7 @@ pub(crate) struct PollSkip {
 impl PollSkip {
     pub(crate) fn new(root: Option<&Path>, recursive: bool) -> Self {
         Self {
-            recursive,
+            recursive: AtomicBool::new(recursive),
             has_root: root.is_some(),
             epoch: AtomicU64::new(0),
             ended: AtomicBool::new(false),
@@ -329,6 +330,15 @@ impl PollSkip {
     /// The watch is over; nothing it said before may be relied on after.
     pub(crate) fn end(&self) {
         self.ended.store(true, Ordering::Release);
+    }
+
+    /// The root watch degraded to non-recursive mode: disable poll skipping
+    /// immediately and discard any kept read so the 6 s poll stays authoritative.
+    pub(crate) fn mark_non_recursive(&self) {
+        self.recursive.store(false, Ordering::Release);
+        let mut trust = self.lock();
+        trust.kept = None;
+        trust.suspect = None;
     }
 
     pub(crate) fn epoch_now(&self) -> u64 {
@@ -362,7 +372,7 @@ impl PollSkip {
     fn unavailable(&self) -> Option<Why> {
         if !self.has_root {
             Some(Why::NoRoot)
-        } else if !self.recursive {
+        } else if !self.recursive.load(Ordering::Acquire) {
             Some(Why::NotRecursive)
         } else if self.ended.load(Ordering::Acquire) {
             Some(Why::Ended)

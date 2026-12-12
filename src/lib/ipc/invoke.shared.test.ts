@@ -187,6 +187,43 @@ describe("a read is joined only within one generation", () => {
     void b.invoke("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(2);
   });
+
+  it("invalidateSharedReads(repoPath) only invalidates reads for that repository", async () => {
+    const b = backend();
+    const repoAFirst = b.invoke<string>("cmd_get_status", { repoPath: "/repo-a" });
+    const repoBFirst = b.invoke<string>("cmd_get_status", { repoPath: "/repo-b" });
+
+    invalidateSharedReads("/repo-a");
+
+    const repoASecond = b.invoke<string>("cmd_get_status", { repoPath: "/repo-a" });
+    const repoBSecond = b.invoke<string>("cmd_get_status", { repoPath: "/repo-b" });
+
+    expect(b.raw).toHaveBeenCalledTimes(3);
+    expect(repoBSecond).toBe(repoBFirst);
+    expect(repoASecond).not.toBe(repoAFirst);
+
+    b.pending[0].answer("a-old");
+    b.pending[1].answer("b-shared");
+    b.pending[2].answer("a-new");
+    await expect(repoAFirst).resolves.toBe("a-old");
+    await expect(repoASecond).resolves.toBe("a-new");
+    await expect(repoBSecond).resolves.toBe("b-shared");
+  });
+
+  it("a write scoped to one repoPath does not invalidate in-flight reads for another repoPath", async () => {
+    const b = backend();
+    const repoBRead = b.invoke<string>("cmd_get_status", { repoPath: "/repo-b" });
+    const writeA = b.invoke<string>("cmd_stage_file", { repoPath: "/repo-a", path: "a.ts" });
+    const repoBJoined = b.invoke<string>("cmd_get_status", { repoPath: "/repo-b" });
+
+    expect(b.raw).toHaveBeenCalledTimes(2);
+    expect(repoBJoined).toBe(repoBRead);
+
+    b.pending[0].answer("b-status");
+    b.pending[1].answer("staged");
+    await expect(repoBJoined).resolves.toBe("b-status");
+    await expect(writeA).resolves.toBe("staged");
+  });
 });
 
 describe("the shared-read allowlist", () => {

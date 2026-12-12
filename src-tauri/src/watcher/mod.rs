@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
@@ -26,7 +25,7 @@ use crate::engine::git_reader::FileStatus;
 use crate::ipc_error::CommandError;
 use notify::{Event, EventKind};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +40,43 @@ use tauri::{AppHandle, Emitter};
 /// finished retiring, and one leaked slot cannot refuse the repository a person
 /// just opened. Open tabs are no longer bounded by it.
 pub const MAX_WATCHES: usize = 32;
+
+/// Capacity of each repository family's consolidated native event queue.
+const FAMILY_EVENT_QUEUE_CAPACITY: usize = 4096;
+
+/// Selective paths registered on a repository family's shared common Git
+/// directory watcher. Never watches `objects/**`, `logs/**`, or sibling
+/// `worktrees/<name>/**` so sibling `git add` churn produces zero native events
+/// and consumes zero `inotify` descriptors on `objects/00..ff`.
+pub(crate) fn selective_common_paths(common: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> {
+    let mut paths = vec![(common.to_path_buf(), notify::RecursiveMode::NonRecursive)];
+    let refs = common.join("refs");
+    if refs.exists() {
+        paths.push((refs, notify::RecursiveMode::Recursive));
+    }
+    let info = common.join("info");
+    if info.exists() {
+        paths.push((info, notify::RecursiveMode::Recursive));
+    }
+    let worktrees = common.join("worktrees");
+    if worktrees.exists() {
+        paths.push((worktrees, notify::RecursiveMode::NonRecursive));
+    }
+    paths
+}
+
+/// Event delivered to a repository family's single consolidated debounce loop.
+pub(crate) enum FamilyEvent {
+    /// Event from the family's shared selective common-dir watcher.
+    Common(Result<Event, notify::Error>),
+    /// Event from one attached worktree's own watcher (private git dir + worktree root).
+    Worktree {
+        key: String,
+        event: Result<Event, notify::Error>,
+    },
+    /// Control wakeup (attach, detach, or stop).
+    Wake,
+}
 
 /// What a watch loop is woken with: a path-less event.
 type WakeSender = std::sync::mpsc::SyncSender<Result<Event, notify::Error>>;
@@ -94,6 +130,7 @@ impl StopSignal {
     }
 }
 
+#[cfg(test)]
 pub struct WatchSession {
     stop: Arc<StopSignal>,
     retired: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
@@ -112,18 +149,111 @@ pub struct WatchSession {
     registration: Option<Arc<debouncer::Registration>>,
 }
 
+#[cfg(test)]
 impl Drop for WatchSession {
     fn drop(&mut self) {
         self.stop.stop();
     }
 }
 
+struct FamilyStopSignal {
+    stopped: AtomicBool,
+    wake: Mutex<Option<std::sync::mpsc::SyncSender<FamilyEvent>>>,
+}
+
+impl FamilyStopSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            wake: Mutex::new(None),
+        })
+    }
+
+    fn arm(&self, wake: std::sync::mpsc::SyncSender<FamilyEvent>) {
+        let mut slot = crate::supervisor::lock_or_recover(&self.wake);
+        *slot = Some(wake);
+        if self.stopped.load(Ordering::SeqCst) {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.try_send(FamilyEvent::Wake);
+            }
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(tx) = crate::supervisor::lock_or_recover(&self.wake).as_ref() {
+            let _ = tx.try_send(FamilyEvent::Wake);
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+struct NewWorktree {
+    id: u64,
+    key: String,
+    git_dir: PathBuf,
+    internal_roots: Vec<PathBuf>,
+    watcher: RepoFileWatcher,
+    on_change: Box<dyn Fn(RepoChangedPayload) + Send + 'static>,
+    on_gone: Option<Box<dyn FnOnce(RepoGonePayload) + Send + 'static>>,
+}
+
+enum FamilyCommand {
+    Attach(Box<NewWorktree>),
+    Detach {
+        key: String,
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+}
+
+struct FamilyHandle {
+    id: u64,
+    stop: Arc<FamilyStopSignal>,
+    commands: Arc<Mutex<VecDeque<FamilyCommand>>>,
+    wake: std::sync::mpsc::SyncSender<FamilyEvent>,
+    retired: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    members: HashSet<String>,
+}
+
+impl Drop for FamilyHandle {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
+
+struct WorktreeEntry {
+    id: u64,
+    /// Key into `WatcherRegistry::families`. `None` only for test slots
+    /// reserved via `begin_watch_slot` without a backend.
+    family_key: Option<String>,
+    /// Path spellings that identified this worktree when it was watched.
+    aliases: Vec<String>,
+    filter: Option<Arc<filter::EventFilter>>,
+    registration: Option<Arc<debouncer::Registration>>,
+}
+
+#[derive(Default)]
+struct WatcherRegistry {
+    next_id: u64,
+    worktrees: HashMap<String, WorktreeEntry>,
+    families: HashMap<String, FamilyHandle>,
+}
+
+impl WatcherRegistry {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct WatcherState {
-    /// Shared with each watch thread so it can reap its own session when the
-    /// repository vanishes under it (audit D1). An Arc keeps that handoff
-    /// cheap while every other caller keeps using `&WatcherState`.
-    sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Two-level repository-family registry keyed by canonical `common_dir`
+    /// (with a per-worktree index for O(1) lookup, `PollSkip`, and `unwatch`).
+    registry: Arc<Mutex<WatcherRegistry>>,
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -134,15 +264,21 @@ pub struct RepoWatchDiagnostic {
 }
 
 impl WatcherState {
+    /// True when both handles refer to the same underlying registry.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.registry, &other.registry)
+    }
+
     /// Reports explicit diagnostic state (including Linux `inotify` `ENOSPC`
     /// watch-limit degradations) for all active watch sessions.
     pub fn diagnostics(&self) -> Vec<RepoWatchDiagnostic> {
-        let guard = crate::supervisor::lock_or_recover(&self.sessions);
+        let guard = crate::supervisor::lock_or_recover(&self.registry);
         let mut out: Vec<RepoWatchDiagnostic> = guard
+            .worktrees
             .iter()
-            .map(|(path, session)| RepoWatchDiagnostic {
+            .map(|(path, entry)| RepoWatchDiagnostic {
                 path: path.clone(),
-                degraded: session
+                degraded: entry
                     .registration
                     .as_ref()
                     .and_then(|reg| reg.degradation()),
@@ -305,8 +441,8 @@ fn git_path_kind(path: &Path, internal_roots: &[PathBuf]) -> ChangeKind {
 }
 
 impl WatcherState {
-    fn lock_sessions(&self) -> Result<MutexGuard<'_, HashMap<String, WatchSession>>, String> {
-        Ok(crate::supervisor::lock_or_recover(&self.sessions))
+    fn lock_registry(&self) -> Result<MutexGuard<'_, WatcherRegistry>, String> {
+        Ok(crate::supervisor::lock_or_recover(&self.registry))
     }
 
     /// The filter of the watch on `key` (a canonical repository path). A path
@@ -314,64 +450,50 @@ impl WatcherState {
     /// unwatched, or reaped by its own loop) has none, which is the same answer
     /// as a watch that cannot vouch: the caller reads.
     fn filter_for(&self, key: &str) -> Option<Arc<filter::EventFilter>> {
-        let guard = self.lock_sessions().ok()?;
-        guard.get(key)?.filter.clone()
+        let guard = self.lock_registry().ok()?;
+        guard.worktrees.get(key)?.filter.clone()
     }
 
     /// Canonical paths of repositories currently watched in this app instance.
     pub(crate) fn watched_roots(&self) -> Vec<String> {
-        let Ok(guard) = self.lock_sessions() else {
+        let Ok(guard) = self.lock_registry() else {
             return Vec::new();
         };
-        let mut keys: Vec<String> = guard.keys().cloned().collect();
+        let mut keys: Vec<String> = guard.worktrees.keys().cloned().collect();
         keys.sort();
         keys
     }
 
-    /// Drops a reserved slot only if it is still the session we inserted.
-    /// Used when thread spawn fails after the sessions lock has been released.
-    fn abandon_watch_slot(&self, key: &str, stop: &Arc<StopSignal>) -> Result<(), String> {
-        let mut guard = self.lock_sessions()?;
-        let same = guard
-            .get(key)
-            .is_some_and(|session| Arc::ptr_eq(&session.stop, stop));
-        if same {
-            guard.remove(key);
+    /// Drops a reserved family and its initial worktree slot if thread spawn
+    /// fails after releasing the registry lock.
+    fn abandon_family_slot(&self, family_key: &str, family_id: u64, key: &str, wt_id: u64) {
+        if let Ok(mut guard) = self.lock_registry() {
+            if guard
+                .worktrees
+                .get(key)
+                .is_some_and(|entry| entry.id == wt_id)
+            {
+                guard.worktrees.remove(key);
+            }
+            if guard
+                .families
+                .get(family_key)
+                .is_some_and(|fam| fam.id == family_id)
+            {
+                guard.families.remove(family_key);
+            }
         }
-        Ok(())
     }
 }
 
-fn insert_watch_session(
-    sessions: &mut HashMap<String, WatchSession>,
-    key: &str,
-    caller_paths: &[String],
-    retired: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
-) -> Result<Option<Arc<StopSignal>>, String> {
-    if sessions.contains_key(key) {
-        return Ok(None);
-    }
-    if sessions.len() >= MAX_WATCHES {
-        return Err(format!("Too many watched repositories (max {MAX_WATCHES})"));
-    }
+fn build_aliases(key: &str, caller_paths: &[String]) -> Vec<String> {
     let mut aliases = vec![key.to_string()];
     for path in caller_paths {
         if !aliases.contains(path) {
             aliases.push(path.clone());
         }
     }
-    let stop = StopSignal::new();
-    sessions.insert(
-        key.to_string(),
-        WatchSession {
-            stop: stop.clone(),
-            retired,
-            aliases,
-            filter: None,
-            registration: None,
-        },
-    );
-    Ok(Some(stop))
+    aliases
 }
 
 /// Keys that may identify the same watch slot as `repo_path`.
@@ -965,7 +1087,26 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
     if is_turn_checkpoint_ref(path, internal_roots) {
         return true;
     }
+    if is_objects_path(path, internal_roots) {
+        return true;
+    }
     is_noise_leaf_name(path)
+}
+
+/// Loose object and pack writes under `<git>/objects/**`. Staging or committing
+/// in a sibling worktree writes new objects into the shared object database;
+/// real branch/ref moves emit `refs/` events and a checkout's own staging emits
+/// its own `index` event, so raw `objects/**` churn is noise and must not
+/// refresh sibling worktrees.
+fn is_objects_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+    internal_roots.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "objects")
+        })
+    })
 }
 
 /// A write under `refs/gitpulse/turns/` (or its reflog): a turn checkpoint
@@ -1272,6 +1413,7 @@ impl LoopEnv for RealLoopEnv {
     }
 }
 
+#[cfg(test)]
 fn run_watch_loop<F>(
     watcher: &RepoFileWatcher,
     ctx: WatchLoopContext,
@@ -1294,6 +1436,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn run_watch_loop_with<E, F>(
     env: &E,
     watcher: &RepoFileWatcher,
@@ -1639,6 +1782,492 @@ where
     start_watch_scoped(state, repo_path, None, on_change, on_gone)
 }
 
+/// Per-worktree debounce, rule, and liveness state owned by a repository
+/// family's single consolidated watch thread.
+struct ActiveWorktree {
+    id: u64,
+    key: String,
+    git_dir: PathBuf,
+    internal_roots: Vec<PathBuf>,
+    watcher: RepoFileWatcher,
+    filter: Arc<filter::EventFilter>,
+    registration: Arc<debouncer::Registration>,
+    on_change: Box<dyn Fn(RepoChangedPayload) + Send + 'static>,
+    on_gone: Option<Box<dyn FnOnce(RepoGonePayload) + Send + 'static>>,
+    rules: Arc<IgnoreRules>,
+    last_rules_load: Instant,
+    reload_wanted: bool,
+    revalidate_wanted: bool,
+    last_revalidate: Option<Instant>,
+    pending: bool,
+    last_event: Instant,
+    first_pending: Option<Instant>,
+    last_scan: Option<Instant>,
+    change: ChangeAccumulator,
+    dead_misses: u32,
+}
+
+impl ActiveWorktree {
+    fn new(wt: NewWorktree, now: Instant) -> Self {
+        let filter = wt.watcher.filter();
+        let registration = wt.watcher.registration();
+        let rules = match registration.take_initial_rules() {
+            Some(rules) => rules,
+            None => {
+                let loaded = Arc::new(IgnoreRules::load(Path::new(&wt.key)));
+                filter.publish_rules(Arc::clone(&loaded));
+                loaded
+            }
+        };
+        registration.apply_rules(&rules);
+        Self {
+            id: wt.id,
+            key: wt.key,
+            git_dir: wt.git_dir,
+            internal_roots: wt.internal_roots,
+            watcher: wt.watcher,
+            filter,
+            registration,
+            on_change: wt.on_change,
+            on_gone: wt.on_gone,
+            rules,
+            last_rules_load: now,
+            reload_wanted: false,
+            revalidate_wanted: false,
+            last_revalidate: None,
+            pending: false,
+            last_event: now,
+            first_pending: None,
+            last_scan: None,
+            change: ChangeAccumulator::default(),
+            dead_misses: 0,
+        }
+    }
+
+    fn reload_rules(&mut self, now: Instant) {
+        let loaded = Arc::new(IgnoreRules::load(Path::new(&self.key)));
+        self.filter.publish_rules(Arc::clone(&loaded));
+        self.rules = loaded;
+        self.registration.apply_rules(&self.rules);
+        self.last_rules_load = now;
+        self.reload_wanted = false;
+    }
+
+    fn note_unknown(&mut self, now: Instant) {
+        self.change.kind(ChangeKind::Unknown);
+        if !self.pending {
+            self.first_pending = Some(now);
+        }
+        self.pending = true;
+        self.last_event = now;
+    }
+
+    fn handle_event(&mut self, event: &Event, now: Instant) {
+        let worktree = Path::new(&self.key);
+        let worktree_canonical = worktree.canonicalize().ok();
+        self.reload_wanted |=
+            event_may_change_ignore_rules(event, &self.internal_roots, self.filter.recursive());
+        self.revalidate_wanted |= event_writes_own_index(event, &self.internal_roots)
+            && self.registration.has_exclusions();
+        let significant = record_event_signal(
+            event,
+            &self.internal_roots,
+            worktree,
+            worktree_canonical.as_deref(),
+            &self.rules,
+            &mut self.change,
+        );
+        if significant {
+            if !self.pending {
+                self.first_pending = Some(now);
+            }
+            self.pending = true;
+            self.last_event = now;
+        }
+    }
+
+    fn handle_result(&mut self, res: Result<Event, notify::Error>, now: Instant) {
+        match res {
+            Ok(event) => self.handle_event(&event, now),
+            Err(err) => {
+                if debouncer::is_inotify_watch_limit_error(&err) {
+                    self.registration
+                        .note_inotify_limit(false, &err.to_string());
+                }
+                self.note_unknown(now);
+            }
+        }
+    }
+
+    fn next_wait(&self, now: Instant) -> Duration {
+        next_wait(&WaitPlan {
+            now,
+            pending: self.pending,
+            last_event: self.last_event,
+            first_pending: self.first_pending,
+            last_scan: self.last_scan,
+            dead_misses: self.dead_misses,
+            rules_retry_at: [
+                rules_retry_at(&self.rules, self.last_rules_load),
+                self.reload_wanted
+                    .then(|| self.last_rules_load + SCAN_COALESCE),
+                self.revalidate_wanted
+                    .then(|| self.last_revalidate.map_or(now, |at| at + SCAN_COALESCE)),
+                self.registration.pending_at(),
+            ]
+            .into_iter()
+            .flatten()
+            .min(),
+        })
+    }
+
+    /// Checks whether a rules reload or a settled `repo-changed` emission is
+    /// due. Returns `true` when the worktree's git dir disappeared at emission
+    /// time so the family loop can reap only this worktree.
+    fn service_due(&mut self, now: Instant) -> bool {
+        if rules_due(&self.rules, self.last_rules_load, now, self.reload_wanted) {
+            self.reload_rules(now);
+        }
+        if scan_is_due(
+            self.pending,
+            self.last_event,
+            self.first_pending,
+            self.last_scan,
+            now,
+        ) {
+            if !self.git_dir.exists() {
+                return true;
+            }
+            (self.on_change)(RepoChangedPayload {
+                path: self.key.clone(),
+                change: self.change.take(),
+            });
+            self.pending = false;
+            self.first_pending = None;
+            self.last_scan = Some(now);
+        }
+        false
+    }
+}
+
+/// True when an event on the shared common Git directory touches one of the
+/// selective subtrees (`refs`, `info`, `worktrees`) that may have been created
+/// after the family's [`debouncer::CommonDirWatcher`] was initially registered.
+fn common_event_may_add_subtree(event: &Event, common_dir: &Path) -> bool {
+    event.paths.iter().any(|path| {
+        path.strip_prefix(common_dir).is_ok_and(|rel| {
+            rel.components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .is_some_and(|name| matches!(name, "refs" | "info" | "worktrees"))
+        })
+    })
+}
+
+/// Single consolidated debounce and routing loop for one repository family.
+///
+/// Owns the family's one [`debouncer::CommonDirWatcher`] and every attached
+/// worktree's [`RepoFileWatcher`]. Sibling worktrees share this thread and the
+/// selective common-dir watcher; one worktree's `DeadRepo` exit or `Detach`
+/// never disrupts its siblings.
+#[allow(clippy::too_many_arguments)]
+fn run_family_watch_loop(
+    family_key: String,
+    family_id: u64,
+    common_dir: PathBuf,
+    mut common_watcher: debouncer::CommonDirWatcher,
+    common_overflow: Arc<AtomicBool>,
+    initial: NewWorktree,
+    family_rx: std::sync::mpsc::Receiver<FamilyEvent>,
+    commands: Arc<Mutex<VecDeque<FamilyCommand>>>,
+    stop: Arc<FamilyStopSignal>,
+    registry: Arc<Mutex<WatcherRegistry>>,
+) -> Result<(), String> {
+    const DEAD_MISSES: u32 = 3;
+    let mut active: HashMap<String, ActiveWorktree> = HashMap::new();
+    let now = Instant::now();
+    active.insert(initial.key.clone(), ActiveWorktree::new(initial, now));
+
+    let drain_commands = |active: &mut HashMap<String, ActiveWorktree>,
+                          commands: &Mutex<VecDeque<FamilyCommand>>,
+                          now: Instant| {
+        let pending_cmds: Vec<FamilyCommand> = {
+            let mut q = crate::supervisor::lock_or_recover(commands);
+            q.drain(..).collect()
+        };
+        for cmd in pending_cmds {
+            match cmd {
+                FamilyCommand::Attach(wt) => {
+                    let key = wt.key.clone();
+                    if let Some(mut old) = active.insert(key, ActiveWorktree::new(*wt, now)) {
+                        let _ = old.watcher.shutdown();
+                    }
+                }
+                FamilyCommand::Detach { key, reply } => {
+                    let res = if let Some(mut wt) = active.remove(&key) {
+                        wt.watcher.shutdown()
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
+                }
+            }
+        }
+    };
+
+    let reap_worktree = |wt: &mut ActiveWorktree,
+                         reason: WatchLoopExit,
+                         registry: &Mutex<WatcherRegistry>,
+                         family_key: &str,
+                         family_id: u64| {
+        {
+            let mut guard = crate::supervisor::lock_or_recover(registry);
+            if guard
+                .worktrees
+                .get(&wt.key)
+                .is_some_and(|entry| entry.id == wt.id)
+            {
+                guard.worktrees.remove(&wt.key);
+            }
+            if let Some(fam) = guard.families.get_mut(family_key) {
+                if fam.id == family_id {
+                    fam.members.remove(&wt.key);
+                }
+            }
+        }
+        if let Err(err) = wt.watcher.shutdown() {
+            log::warn!(target: "watcher", "{}: {err}", wt.key);
+        }
+        match reason {
+            WatchLoopExit::DeadRepo => {
+                log::info!(target: "watcher", "watch on {} ended: repository disappeared", wt.key);
+                if let Some(on_gone) = wt.on_gone.take() {
+                    on_gone(RepoGonePayload {
+                        path: wt.key.clone(),
+                    });
+                }
+            }
+            WatchLoopExit::EventStreamClosed => {
+                log::warn!(
+                    target: "watcher",
+                    "watch event stream closed unexpectedly for {}; \
+                     UI refresh for this repo is dead until it is re-watched",
+                    wt.key
+                );
+            }
+            WatchLoopExit::Stopped => {}
+        }
+    };
+
+    let process_family_event = |evt: FamilyEvent,
+                                active: &mut HashMap<String, ActiveWorktree>,
+                                common_watcher: &mut debouncer::CommonDirWatcher,
+                                now: Instant| {
+        match evt {
+            FamilyEvent::Wake => {}
+            FamilyEvent::Common(res) => match res {
+                Ok(event) => {
+                    if common_event_may_add_subtree(&event, &common_dir) {
+                        common_watcher.refresh_paths();
+                    }
+                    for wt in active.values_mut() {
+                        let res_for_wt = Ok(event.clone());
+                        if wt.filter.admit(&res_for_wt) {
+                            wt.handle_event(&event, now);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let is_limit = debouncer::is_inotify_watch_limit_error(&err);
+                    let err_msg = err.to_string();
+                    for wt in active.values_mut() {
+                        wt.filter.skip().event();
+                        if is_limit {
+                            wt.registration.note_inotify_limit(false, &err_msg);
+                        }
+                        wt.note_unknown(now);
+                    }
+                }
+            },
+            FamilyEvent::Worktree { key, event } => {
+                if let Some(wt) = active.get_mut(&key) {
+                    wt.handle_result(event, now);
+                }
+            }
+        }
+    };
+
+    while !stop.is_stopped() {
+        let now = Instant::now();
+        drain_commands(&mut active, &commands, now);
+
+        if active.is_empty() {
+            let should_exit = {
+                let mut guard = crate::supervisor::lock_or_recover(&registry);
+                let cmds_empty = crate::supervisor::lock_or_recover(&commands).is_empty();
+                if cmds_empty
+                    && guard
+                        .families
+                        .get(&family_key)
+                        .is_none_or(|f| f.id != family_id || f.members.is_empty())
+                {
+                    if guard
+                        .families
+                        .get(&family_key)
+                        .is_some_and(|f| f.id == family_id)
+                    {
+                        guard.families.remove(&family_key);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_exit {
+                break;
+            }
+            continue;
+        }
+
+        // Common-dir queue overflow forces a full refresh on every attached
+        // worktree in the family and invalidates their PollSkip epochs.
+        if common_overflow.swap(false, Ordering::AcqRel) {
+            for wt in active.values_mut() {
+                wt.filter.skip().event();
+                wt.note_unknown(now);
+            }
+        }
+
+        let mut to_reap: Vec<(String, WatchLoopExit)> = Vec::new();
+        for (key, wt) in active.iter_mut() {
+            if !wt.git_dir.exists() {
+                wt.dead_misses += 1;
+                if wt.dead_misses >= DEAD_MISSES {
+                    to_reap.push((key.clone(), WatchLoopExit::DeadRepo));
+                    continue;
+                }
+            } else {
+                wt.dead_misses = 0;
+            }
+            if wt.watcher.take_overflow() {
+                wt.note_unknown(now);
+            }
+            if wt.revalidate_wanted
+                && wt
+                    .last_revalidate
+                    .is_none_or(|at| now.saturating_duration_since(at) >= SCAN_COALESCE)
+            {
+                wt.revalidate_wanted = false;
+                wt.last_revalidate = Some(now);
+                wt.registration.revalidate();
+            }
+            wt.registration.run_pending();
+        }
+        for (key, reason) in to_reap {
+            if let Some(mut wt) = active.remove(&key) {
+                reap_worktree(&mut wt, reason, &registry, &family_key, family_id);
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+
+        let wait = active
+            .values()
+            .map(|wt| wt.next_wait(now))
+            .min()
+            .unwrap_or(IDLE_HEARTBEAT);
+
+        match family_rx.recv_timeout(wait) {
+            Ok(_) if stop.is_stopped() => break,
+            Ok(first) => {
+                let batch_now = Instant::now();
+                drain_commands(&mut active, &commands, batch_now);
+                process_family_event(first, &mut active, &mut common_watcher, batch_now);
+                while let Ok(leftover) = family_rx.try_recv() {
+                    if stop.is_stopped() {
+                        break;
+                    }
+                    process_family_event(leftover, &mut active, &mut common_watcher, batch_now);
+                }
+                if stop.is_stopped() {
+                    break;
+                }
+                let mut dead = Vec::new();
+                for (key, wt) in active.iter_mut() {
+                    if wt.service_due(batch_now) {
+                        dead.push((key.clone(), WatchLoopExit::DeadRepo));
+                    }
+                }
+                for (key, reason) in dead {
+                    if let Some(mut wt) = active.remove(&key) {
+                        reap_worktree(&mut wt, reason, &registry, &family_key, family_id);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let tick_now = Instant::now();
+                if !common_watcher.backend_alive() {
+                    log::warn!(
+                        target: "watcher",
+                        "common-dir watch stream closed unexpectedly for family {family_key}"
+                    );
+                    let keys: Vec<String> = active.keys().cloned().collect();
+                    for key in keys {
+                        if let Some(mut wt) = active.remove(&key) {
+                            reap_worktree(
+                                &mut wt,
+                                WatchLoopExit::EventStreamClosed,
+                                &registry,
+                                &family_key,
+                                family_id,
+                            );
+                        }
+                    }
+                    break;
+                }
+                let mut to_reap = Vec::new();
+                for (key, wt) in active.iter_mut() {
+                    if !wt.watcher.backend_alive() {
+                        to_reap.push((key.clone(), WatchLoopExit::EventStreamClosed));
+                        continue;
+                    }
+                    if wt.service_due(tick_now) {
+                        to_reap.push((key.clone(), WatchLoopExit::DeadRepo));
+                    }
+                }
+                for (key, reason) in to_reap {
+                    if let Some(mut wt) = active.remove(&key) {
+                        reap_worktree(&mut wt, reason, &registry, &family_key, family_id);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Drain any pending detach commands so callers waiting on replies do not hang.
+    drain_commands(&mut active, &commands, Instant::now());
+
+    // Shut down every remaining worktree watcher and the shared common-dir watcher.
+    let mut errors = Vec::new();
+    for (key, mut wt) in active.drain() {
+        if let Err(err) = wt.watcher.shutdown() {
+            log::warn!(target: "watcher", "{key}: {err}");
+            errors.push(err);
+        }
+    }
+    if let Err(err) = common_watcher.shutdown() {
+        log::warn!(target: "watcher", "common-dir {family_key}: {err}");
+        errors.push(err);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// [`start_watch_observed`] with the scope the caller asked for. `None` is "no
 /// preference": a new watch is [`WatchScope::Narrow`] and a live one is left as
 /// it is. A scope that differs from the one a live watch was last asked for is
@@ -1656,49 +2285,16 @@ where
 {
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
-    // A watch only reads: it registers OS watches on the work tree and the Git
-    // directory and runs `ls-files` through the bounded git runner. So it takes
-    // the same admission as a Git read, which an inert repository (its Git files
-    // name no program to run) passes without an approval. Staging, stashing and
-    // everything that runs the repository's own code stay on `validate_repo`.
     let canonical = validate_repo_git_safe(&repo_path)?;
     let key = canonical.to_string_lossy().into_owned();
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: resolve git directory");
     let git_dir = resolve_git_dir(&canonical)?;
-    // Bare repos have no separate worktree root (git dir == repo); a normal
-    // checkout and a linked worktree both do. The worktree watch is what makes
-    // unstaged edits fire `repo-changed` (recursive on macOS, top-level
-    // entries elsewhere; see `RepoFileWatcher::watch_repo`).
     let worktree_root = if git_dir == canonical {
         None
     } else {
         Some(canonical.clone())
     };
-
-    let existing = {
-        let guard = state.lock_sessions()?;
-        match guard.get(&key) {
-            Some(session) => Some(session.registration.clone()),
-            None => {
-                if guard.len() >= MAX_WATCHES {
-                    return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
-                }
-                None
-            }
-        }
-    };
-    if let Some(registration) = existing {
-        // A live watch: apply the scope now asked for, outside the sessions
-        // lock (it re-registers, which is an RPC to the file-event daemon).
-        if let (Some(registration), Some(scope)) = (registration, scope) {
-            registration.set_scope(scope);
-        }
-        return Ok(key);
-    }
-
-    // Linked worktrees keep refs/heads in the COMMON dir; watch it too so
-    // checkouts made in any worktree refresh every view of the repo.
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: resolve common directory");
     let common_dir = match resolve_git_common_dir(&canonical) {
@@ -1706,131 +2302,280 @@ where
         Err(e) => {
             log::debug!(
                 target: "watcher",
-                "linked-worktree ref watching degraded for {key}: {e}", e = e.message()
+                "linked-worktree ref watching degraded for {key}: {e}",
+                e = e.message()
             );
             None
         }
     };
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
-        &git_dir,
-        worktree_root.as_deref(),
-        common_dir.as_deref(),
-        scope.unwrap_or_default(),
-    )?;
+    let family_dir = common_dir.clone().unwrap_or_else(|| git_dir.clone());
+    let family_dir_canon = family_dir
+        .canonicalize()
+        .unwrap_or_else(|_| family_dir.clone());
+    let family_key = family_dir_canon.to_string_lossy().into_owned();
+    let effective_common = common_dir.as_deref().or(Some(family_dir_canon.as_path()));
 
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: reserve and launch session");
-    let (retired_tx, retired_rx) = std::sync::mpsc::channel();
-    let stop = {
-        let mut guard = state.lock_sessions()?;
-        match insert_watch_session(
-            &mut guard,
-            &key,
-            std::slice::from_ref(&repo_path),
-            Some(retired_rx),
-        )? {
-            None => return Ok(key),
-            Some(stop) => {
-                if let Some(session) = guard.get_mut(&key) {
-                    session.filter = Some(watcher.filter());
-                    session.registration = Some(watcher.registration());
-                }
-                stop
-            }
-        }
-    };
-    // Before the loop exists: a stop that lands in between is replayed here.
-    stop.arm(watcher.waker());
-
-    // Release the sessions mutex before spawn. Holding it across spawn can
-    // deadlock if the watch thread (or `on_change`) needs the same lock.
-    // The noise filter needs every watched git-internal root (private git dir
-    // plus the shared common dir) to scope its rules; the worktree root is
-    // deliberately NOT in this set — worktree-top-level files are content.
     let mut internal_roots = vec![git_dir.clone()];
     if let Some(common) = &common_dir {
         if common != &git_dir && !internal_roots.contains(common) {
             internal_roots.push(common.clone());
         }
     }
-    let emit_path = key.clone();
-    let thread_stop = stop.clone();
-    let session_stop = stop.clone();
-    let loop_sessions = state.sessions.clone();
-    if let Err(e) = crate::supervisor::spawn_one_of_many(
-        "gitpulse-fs-watch",
-        "file watcher",
-        move || {
-            // The loop runs under catch_unwind so a panic inside it can
-            // neither kill its thread silently nor leak the session slot:
-            // the supervisor logs the outcome and, on panic, performs the
-            // same ptr_eq-guarded reap the DeadRepo path uses.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_watch_loop(
-                    &watcher,
-                    WatchLoopContext {
-                        git_dir,
-                        internal_roots,
-                        emit_path: emit_path.clone(),
-                        timer_wakes: Default::default(),
+
+    let mut on_change_opt: Option<Box<dyn Fn(RepoChangedPayload) + Send + 'static>> =
+        Some(Box::new(on_change));
+    let mut on_gone_opt: Option<Box<dyn FnOnce(RepoGonePayload) + Send + 'static>> =
+        Some(Box::new(on_gone));
+    let requested_scope = scope.unwrap_or_default();
+
+    loop {
+        let existing_family = {
+            let guard = state.lock_registry()?;
+            if let Some(entry) = guard.worktrees.get(&key) {
+                let registration = entry.registration.clone();
+                drop(guard);
+                if let (Some(registration), Some(scope)) = (registration, scope) {
+                    registration.set_scope(scope);
+                }
+                return Ok(key);
+            }
+            if guard.worktrees.len() >= MAX_WATCHES {
+                return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
+            }
+            guard
+                .families
+                .get(&family_key)
+                .map(|fam| (fam.id, fam.wake.clone()))
+        };
+
+        if let Some((expected_family_id, family_wake)) = existing_family {
+            #[cfg(test)]
+            eprintln!("watch setup {repo_path}: attach to existing family {family_key}");
+            let mut watcher = RepoFileWatcher::watch_worktree_into(
+                key.clone(),
+                &git_dir,
+                worktree_root.as_deref(),
+                effective_common,
+                requested_scope,
+                family_wake,
+            )?;
+            let mut guard = state.lock_registry()?;
+            if let Some(entry) = guard.worktrees.get(&key) {
+                let registration = entry.registration.clone();
+                drop(guard);
+                let _ = watcher.shutdown();
+                if let (Some(registration), Some(scope)) = (registration, scope) {
+                    registration.set_scope(scope);
+                }
+                return Ok(key);
+            }
+            if guard.worktrees.len() >= MAX_WATCHES {
+                drop(guard);
+                let _ = watcher.shutdown();
+                return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
+            }
+            let family_matches = guard
+                .families
+                .get(&family_key)
+                .is_some_and(|fam| fam.id == expected_family_id);
+            if family_matches {
+                let wt_id = guard.alloc_id();
+                let filter = watcher.filter();
+                let registration = watcher.registration();
+                let new_wt = NewWorktree {
+                    id: wt_id,
+                    key: key.clone(),
+                    git_dir: git_dir.clone(),
+                    internal_roots: internal_roots.clone(),
+                    watcher,
+                    on_change: on_change_opt
+                        .take()
+                        .expect("on_change consumed once on attach"),
+                    on_gone: on_gone_opt.take(),
+                };
+                let (fam_commands, fam_wake) = {
+                    let fam = guard
+                        .families
+                        .get_mut(&family_key)
+                        .expect("family verified present above");
+                    fam.members.insert(key.clone());
+                    (Arc::clone(&fam.commands), fam.wake.clone())
+                };
+                guard.worktrees.insert(
+                    key.clone(),
+                    WorktreeEntry {
+                        id: wt_id,
+                        family_key: Some(family_key.clone()),
+                        aliases: build_aliases(&key, std::slice::from_ref(&repo_path)),
+                        filter: Some(filter),
+                        registration: Some(registration),
                     },
-                    thread_stop,
-                    Some(loop_sessions.clone()),
-                    session_stop.clone(),
-                    on_change,
-                )
-            }));
-            match result {
-                Ok(WatchLoopExit::Stopped) => {
-                    log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
+                );
+                crate::supervisor::lock_or_recover(&fam_commands)
+                    .push_back(FamilyCommand::Attach(Box::new(new_wt)));
+                let _ = fam_wake.try_send(FamilyEvent::Wake);
+                return Ok(key);
+            }
+            // Family exited between our two locks; shut down and retry.
+            drop(guard);
+            let _ = watcher.shutdown();
+            continue;
+        }
+
+        // No family exists yet for `family_key`: create the shared CommonDirWatcher
+        // and the initial worktree watcher outside the registry lock.
+        #[cfg(test)]
+        eprintln!("watch setup {repo_path}: create new family {family_key}");
+        let (family_tx, family_rx) =
+            std::sync::mpsc::sync_channel::<FamilyEvent>(FAMILY_EVENT_QUEUE_CAPACITY);
+        let common_overflow = Arc::new(AtomicBool::new(false));
+        let mut common_watcher = debouncer::CommonDirWatcher::start(
+            family_dir_canon.clone(),
+            family_tx.clone(),
+            Arc::clone(&common_overflow),
+        )?;
+        let mut watcher = match RepoFileWatcher::watch_worktree_into(
+            key.clone(),
+            &git_dir,
+            worktree_root.as_deref(),
+            effective_common,
+            requested_scope,
+            family_tx.clone(),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = common_watcher.shutdown();
+                return Err(e.into());
+            }
+        };
+
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
+        let commands = Arc::new(Mutex::new(VecDeque::new()));
+        let stop = FamilyStopSignal::new();
+        stop.arm(family_tx.clone());
+
+        let (family_id, wt_id) = {
+            let mut guard = state.lock_registry()?;
+            if let Some(entry) = guard.worktrees.get(&key) {
+                let registration = entry.registration.clone();
+                drop(guard);
+                let _ = watcher.shutdown();
+                let _ = common_watcher.shutdown();
+                if let (Some(registration), Some(scope)) = (registration, scope) {
+                    registration.set_scope(scope);
                 }
-                Ok(WatchLoopExit::DeadRepo) => {
-                    log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
-                    // One announcement, not a change: nothing may refresh a
-                    // path that no longer exists.
-                    on_gone(RepoGonePayload {
-                        path: emit_path.clone(),
-                    });
-                }
-                Ok(WatchLoopExit::EventStreamClosed) => {
-                    log::warn!(
-                        target: "watcher",
-                        "watch event stream closed unexpectedly for {emit_path}; \
-                         UI refresh for this repo is dead until it is re-watched"
-                    );
-                }
-                Err(panic) => {
-                    crate::supervisor::note_stopped("file watcher", &*panic);
-                    log::error!(
-                        target: "watcher",
-                        "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
-                        panic_payload_text(&*panic)
-                    );
-                    if let Ok(mut guard) = loop_sessions.lock() {
-                        if guard
-                            .get(&emit_path)
-                            .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
-                        {
-                            guard.remove(&emit_path);
+                return Ok(key);
+            }
+            if guard.worktrees.len() >= MAX_WATCHES {
+                drop(guard);
+                let _ = watcher.shutdown();
+                let _ = common_watcher.shutdown();
+                return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
+            }
+            if guard.families.contains_key(&family_key) {
+                // Another thread created this family while we were registering;
+                // drop our duplicate handles and attach to the winning family.
+                drop(guard);
+                let _ = watcher.shutdown();
+                let _ = common_watcher.shutdown();
+                continue;
+            }
+            let family_id = guard.alloc_id();
+            let wt_id = guard.alloc_id();
+            let filter = watcher.filter();
+            let registration = watcher.registration();
+            let mut members = HashSet::new();
+            members.insert(key.clone());
+            guard.families.insert(
+                family_key.clone(),
+                FamilyHandle {
+                    id: family_id,
+                    stop: Arc::clone(&stop),
+                    commands: Arc::clone(&commands),
+                    wake: family_tx.clone(),
+                    retired: Some(retired_rx),
+                    members,
+                },
+            );
+            guard.worktrees.insert(
+                key.clone(),
+                WorktreeEntry {
+                    id: wt_id,
+                    family_key: Some(family_key.clone()),
+                    aliases: build_aliases(&key, std::slice::from_ref(&repo_path)),
+                    filter: Some(filter),
+                    registration: Some(registration),
+                },
+            );
+            (family_id, wt_id)
+        };
+
+        let initial = NewWorktree {
+            id: wt_id,
+            key: key.clone(),
+            git_dir: git_dir.clone(),
+            internal_roots: internal_roots.clone(),
+            watcher,
+            on_change: on_change_opt
+                .take()
+                .expect("on_change consumed once on family create"),
+            on_gone: on_gone_opt.take(),
+        };
+        let thread_registry = Arc::clone(&state.registry);
+        let thread_family_key = family_key.clone();
+        let thread_common_dir = family_dir_canon.clone();
+        if let Err(e) = crate::supervisor::spawn_one_of_many(
+            "gitpulse-fs-watch",
+            "file watcher",
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_family_watch_loop(
+                        thread_family_key.clone(),
+                        family_id,
+                        thread_common_dir,
+                        common_watcher,
+                        common_overflow,
+                        initial,
+                        family_rx,
+                        commands,
+                        stop,
+                        Arc::clone(&thread_registry),
+                    )
+                }));
+                let retired = match result {
+                    Ok(res) => res,
+                    Err(panic) => {
+                        crate::supervisor::note_stopped("file watcher", &*panic);
+                        let msg = panic_payload_text(&*panic);
+                        log::error!(
+                            target: "watcher",
+                            "fs-watch family thread PANICKED for {thread_family_key}: {msg}; reaping family"
+                        );
+                        let mut guard = crate::supervisor::lock_or_recover(&thread_registry);
+                        if let Some(fam) = guard.families.get(&thread_family_key) {
+                            if fam.id == family_id {
+                                let members: Vec<String> = fam.members.iter().cloned().collect();
+                                guard.families.remove(&thread_family_key);
+                                for member in members {
+                                    if guard.worktrees.get(&member).is_some_and(|w| {
+                                        w.family_key.as_deref() == Some(&thread_family_key)
+                                    }) {
+                                        guard.worktrees.remove(&member);
+                                    }
+                                }
+                            }
                         }
+                        Err(format!("fs-watch family thread panicked: {msg}"))
                     }
-                }
-            }
-            // Release the callback and native handles before acknowledging
-            // retirement. No sessions mutex is held while waiting here.
-            let retired = watcher.shutdown();
-            if let Err(error) = &retired {
-                log::warn!(target: "watcher", "{emit_path}: {error}");
-            }
-            let _ = retired_tx.send(retired);
-        },
-    ) {
-        let _ = state.abandon_watch_slot(&key, &stop);
-        return Err(format!("Failed to start watcher: {}", e).into());
+                };
+                let _ = retired_tx.send(retired);
+            },
+        ) {
+            state.abandon_family_slot(&family_key, family_id, &key, wt_id);
+            return Err(format!("Failed to start watcher: {}", e).into());
+        }
+        return Ok(key);
     }
-    Ok(key)
 }
 
 /// Purely lexical normalizations of `repo_path` that stay valid even when
@@ -1859,36 +2604,58 @@ fn lexical_normalizations(repo_path: &str) -> Vec<String> {
 
 pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
     let keys = watch_lookup_keys(&repo_path);
-    let mut guard = state.lock_sessions()?;
-    let mut retired = Vec::new();
-    // Pass 1: exact matches against map keys. Covers the healthy case where
-    // canonicalization still works.
+    let mut guard = state.lock_registry()?;
+    let mut matched_keys = Vec::new();
+    // Pass 1: exact matches against worktree keys.
     for key in keys {
-        if let Some(session) = guard.remove(&key) {
-            retired.push(session);
+        if guard.worktrees.contains_key(&key) && !matched_keys.contains(&key) {
+            matched_keys.push(key);
         }
     }
-    // Pass 2: post-deletion recovery. The directory is gone, so the
-    // canonicalize()/validate_repo() lookups above failed; fall back to
-    // lexical variants matched against both the map keys and every spelling
-    // recorded when each session was created.
+    // Pass 2: post-deletion recovery via lexical normalizations against keys and aliases.
     let lexical = lexical_normalizations(&repo_path);
-    let stale: Vec<String> = guard
-        .iter()
-        .filter(|(key, session)| {
-            lexical.iter().any(|candidate| {
-                key == &candidate || session.aliases.iter().any(|alias| alias == candidate)
+    for (key, entry) in &guard.worktrees {
+        if !matched_keys.contains(key)
+            && lexical.iter().any(|candidate| {
+                key == candidate || entry.aliases.iter().any(|alias| alias == candidate)
             })
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in stale {
-        if let Some(session) = guard.remove(&key) {
-            retired.push(session);
+        {
+            matched_keys.push(key.clone());
+        }
+    }
+
+    let mut retired_families = Vec::new();
+    let mut detach_replies = Vec::new();
+    for key in matched_keys {
+        if let Some(entry) = guard.worktrees.remove(&key) {
+            if let Some(family_key) = entry.family_key {
+                let mut remove_family = false;
+                if let Some(fam) = guard.families.get_mut(&family_key) {
+                    fam.members.remove(&key);
+                    if fam.members.is_empty() {
+                        remove_family = true;
+                    } else {
+                        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                        crate::supervisor::lock_or_recover(&fam.commands).push_back(
+                            FamilyCommand::Detach {
+                                key: key.clone(),
+                                reply: reply_tx,
+                            },
+                        );
+                        let _ = fam.wake.try_send(FamilyEvent::Wake);
+                        detach_replies.push(reply_rx);
+                    }
+                }
+                if remove_family {
+                    if let Some(fam) = guard.families.remove(&family_key) {
+                        retired_families.push(fam);
+                    }
+                }
+            }
         }
     }
     drop(guard);
-    retire_sessions(retired)
+    retire_families(retired_families, detach_replies)
 }
 
 /// The status of `repo_path`: `read`'s answer, or, when `may_reuse` and the
@@ -1939,25 +2706,29 @@ where
 }
 
 pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
-    let retired = state
-        .lock_sessions()?
-        .drain()
-        .map(|(_, session)| session)
-        .collect();
-    retire_sessions(retired)
+    let retired_families = {
+        let mut guard = state.lock_registry()?;
+        guard.worktrees.clear();
+        guard.families.drain().map(|(_, fam)| fam).collect()
+    };
+    retire_families(retired_families, Vec::new())
 }
 
-/// Signal every session first, then share one deadline across all receipts.
-/// Reaping and callbacks may use the sessions mutex, so callers release it
+/// Signal every retiring family first, then share one deadline across all
+/// family retirement receipts and single-worktree detach receipts.
+/// Reaping and callbacks may use the registry mutex, so callers release it
 /// before entering this function. A timeout is a failed shutdown, never success.
-fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
+fn retire_families(
+    mut families: Vec<FamilyHandle>,
+    detach_replies: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
+) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    for session in &sessions {
-        session.stop.stop();
+    for fam in &families {
+        fam.stop.stop();
     }
     let mut errors = Vec::new();
-    for session in &mut sessions {
-        if let Some(retired) = session.retired.take() {
+    for fam in &mut families {
+        if let Some(retired) = fam.retired.take() {
             match retired.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => errors.push(error),
@@ -1965,6 +2736,13 @@ fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
                     errors.push(format!("Watcher retirement was not acknowledged: {error}"))
                 }
             }
+        }
+    }
+    for reply in detach_replies {
+        match reply.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(error),
+            Err(error) => errors.push(format!("Watcher detach was not acknowledged: {error}")),
         }
     }
     if errors.is_empty() {
@@ -2088,16 +2866,37 @@ mod tests {
 
     impl WatcherState {
         fn begin_watch_slot(&self, key: &str) -> Result<bool, String> {
-            let mut guard = self.lock_sessions()?;
-            Ok(insert_watch_session(&mut guard, key, &[], None)?.is_some())
+            let mut guard = self.lock_registry()?;
+            if guard.worktrees.contains_key(key) {
+                return Ok(false);
+            }
+            if guard.worktrees.len() >= MAX_WATCHES {
+                return Err(format!("Too many watched repositories (max {MAX_WATCHES})"));
+            }
+            let id = guard.alloc_id();
+            guard.worktrees.insert(
+                key.to_string(),
+                WorktreeEntry {
+                    id,
+                    family_key: None,
+                    aliases: build_aliases(key, &[]),
+                    filter: None,
+                    registration: None,
+                },
+            );
+            Ok(true)
         }
 
         fn watch_count(&self) -> Result<usize, String> {
-            Ok(self.lock_sessions()?.len())
+            Ok(self.lock_registry()?.worktrees.len())
+        }
+
+        fn family_count(&self) -> Result<usize, String> {
+            Ok(self.lock_registry()?.families.len())
         }
 
         fn is_watching(&self, key: &str) -> Result<bool, String> {
-            Ok(self.lock_sessions()?.contains_key(key))
+            Ok(self.lock_registry()?.worktrees.contains_key(key))
         }
     }
 
@@ -2598,10 +3397,19 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let git_dir = root.join(".git");
         let key = root.to_string_lossy().into_owned();
-        let state = WatcherState::default();
-        let stop = insert_watch_session(&mut state.lock_sessions().unwrap(), &key, &[], None)
-            .unwrap()
-            .unwrap();
+        let sessions: Arc<Mutex<HashMap<String, WatchSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stop = StopSignal::new();
+        sessions.lock().unwrap().insert(
+            key.clone(),
+            WatchSession {
+                stop: stop.clone(),
+                retired: None,
+                aliases: vec![key.clone()],
+                filter: None,
+                registration: None,
+            },
+        );
         let mut watcher = RepoFileWatcher::watch(&git_dir).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         drop(sender);
@@ -2615,16 +3423,17 @@ mod tests {
                 timer_wakes: Default::default(),
             },
             stop.clone(),
-            Some(state.sessions.clone()),
+            Some(sessions.clone()),
             stop,
             |_| panic!("a closed backend must not invent a change"),
         );
         assert_eq!(exit, WatchLoopExit::EventStreamClosed);
         assert_eq!(
-            state.watch_count().unwrap(),
+            sessions.lock().unwrap().len(),
             0,
             "a dead backend must release its slot so rewatch actually starts a backend"
         );
+        let state = WatcherState::default();
         assert_eq!(start_watch_inner(&state, key.clone(), |_| {}).unwrap(), key);
         assert_eq!(state.watch_count().unwrap(), 1);
         unwatch_all(&state).unwrap();
@@ -2637,16 +3446,27 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let git_dir = root.join(".git");
         let key = root.to_string_lossy().into_owned();
-        let state = WatcherState::default();
-        let stop = insert_watch_session(&mut state.lock_sessions().unwrap(), &key, &[], None)
-            .unwrap()
-            .unwrap();
-        // Keep the old generation alive while its replacement owns the slot.
-        let old_session = state.lock_sessions().unwrap().remove(&key).unwrap();
-        let replacement =
-            insert_watch_session(&mut state.lock_sessions().unwrap(), &key, &[], None)
-                .unwrap()
-                .unwrap();
+        let sessions: Arc<Mutex<HashMap<String, WatchSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stop = StopSignal::new();
+        let old_session = WatchSession {
+            stop: stop.clone(),
+            retired: None,
+            aliases: vec![key.clone()],
+            filter: None,
+            registration: None,
+        };
+        let replacement = StopSignal::new();
+        sessions.lock().unwrap().insert(
+            key.clone(),
+            WatchSession {
+                stop: replacement.clone(),
+                retired: None,
+                aliases: vec![key.clone()],
+                filter: None,
+                registration: None,
+            },
+        );
         let mut watcher = RepoFileWatcher::watch(&git_dir).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         drop(sender);
@@ -2660,19 +3480,18 @@ mod tests {
                 timer_wakes: Default::default(),
             },
             stop.clone(),
-            Some(state.sessions.clone()),
+            Some(sessions.clone()),
             stop,
             |_| panic!("a closed backend must not invent a change"),
         );
         assert_eq!(exit, WatchLoopExit::EventStreamClosed);
-        assert_eq!(state.watch_count().unwrap(), 1);
+        assert_eq!(sessions.lock().unwrap().len(), 1);
         assert!(Arc::ptr_eq(
-            &state.lock_sessions().unwrap().get(&key).unwrap().stop,
+            &sessions.lock().unwrap().get(&key).unwrap().stop,
             &replacement
         ));
         assert!(!replacement.is_stopped());
         drop(old_session);
-        unwatch_all(&state).unwrap();
     }
 
     #[test]
@@ -2704,12 +3523,42 @@ mod tests {
         let state = WatcherState::default();
         let (tx1, rx1) = std::sync::mpsc::channel();
         let (tx2, rx2) = std::sync::mpsc::channel();
-        let one = insert_watch_session(&mut state.lock_sessions().unwrap(), "one", &[], Some(rx1))
-            .unwrap()
-            .unwrap();
-        let two = insert_watch_session(&mut state.lock_sessions().unwrap(), "two", &[], Some(rx2))
-            .unwrap()
-            .unwrap();
+        let insert_dummy_family = |name: &str,
+                                   rx: std::sync::mpsc::Receiver<Result<(), String>>|
+         -> Arc<FamilyStopSignal> {
+            let mut guard = state.lock_registry().unwrap();
+            let (wake, _rx) = std::sync::mpsc::sync_channel(1);
+            let stop = FamilyStopSignal::new();
+            stop.arm(wake.clone());
+            let fam_id = guard.alloc_id();
+            let wt_id = guard.alloc_id();
+            let mut members = HashSet::new();
+            members.insert(name.to_string());
+            guard.families.insert(
+                name.to_string(),
+                FamilyHandle {
+                    id: fam_id,
+                    stop: Arc::clone(&stop),
+                    commands: Arc::new(Mutex::new(VecDeque::new())),
+                    wake,
+                    retired: Some(rx),
+                    members,
+                },
+            );
+            guard.worktrees.insert(
+                name.to_string(),
+                WorktreeEntry {
+                    id: wt_id,
+                    family_key: Some(name.to_string()),
+                    aliases: vec![name.to_string()],
+                    filter: None,
+                    registration: None,
+                },
+            );
+            stop
+        };
+        let one = insert_dummy_family("one", rx1);
+        let two = insert_dummy_family("two", rx2);
         let state_for_worker = state.clone();
         let worker = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -2723,7 +3572,7 @@ mod tests {
             assert_eq!(
                 state_for_worker.watch_count().unwrap(),
                 0,
-                "retirement cannot hold the sessions mutex"
+                "retirement cannot hold the registry mutex"
             );
             tx1.send(Ok(())).unwrap();
             tx2.send(Ok(())).unwrap();
@@ -2731,13 +3580,7 @@ mod tests {
         unwatch_all(&state).unwrap();
         worker.join().unwrap();
         let (lost, receipt) = std::sync::mpsc::channel();
-        insert_watch_session(
-            &mut state.lock_sessions().unwrap(),
-            "lost",
-            &[],
-            Some(receipt),
-        )
-        .unwrap();
+        let _ = insert_dummy_family("lost", receipt);
         drop(lost);
         assert!(unwatch_all(&state)
             .unwrap_err()
@@ -6163,7 +7006,6 @@ mod tests {
 
     // ---- The recursive worktree-root watch (macOS) ---------------------------
 
-    #[cfg(target_os = "macos")]
     fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + PRIME_DEADLINE;
         while !condition() {
@@ -6172,20 +7014,16 @@ mod tests {
         }
     }
 
-    /// The rule per platform, with its reason: FSEvents is recursive in the
-    /// kernel and the backend's `NonRecursive` mode only discards nested paths
-    /// in user space; inotify and ReadDirectoryChangesW pay for recursion.
+    /// Narrowed recursive root watching is enabled cross-platform (with
+    /// per-OS split-ancestor monitoring and Linux descriptor-budget fallback).
     #[test]
-    fn the_root_is_watched_recursively_only_where_the_kernel_already_is() {
-        assert_eq!(
-            filter::ROOT_WATCH_MODE == notify::RecursiveMode::Recursive,
-            cfg!(target_os = "macos")
-        );
+    fn the_root_is_watched_recursively_on_all_platforms() {
+        assert_eq!(filter::ROOT_WATCH_MODE, notify::RecursiveMode::Recursive);
     }
 
     /// Before this change the root watch dropped every path below the top
-    /// level, so the 6 s poll was the only thing that saw `src/deep/er/x.rs`.
-    #[cfg(target_os = "macos")]
+    /// level on Linux/Windows, so the 6 s poll was the only thing that saw
+    /// `src/deep/er/x.rs`.
     #[test]
     fn a_nested_edit_is_announced_where_the_root_watch_is_recursive() {
         let temp = TempDir::new().unwrap();
@@ -6563,7 +7401,6 @@ mod tests {
     /// Waits until the epoch has not moved for `still`: the setup's own events
     /// (git init, directory creations) have been delivered, so a later change
     /// is the test's.
-    #[cfg(target_os = "macos")]
     fn wait_for_a_still_epoch(skip: &skip::PollSkip) {
         let still = DEBOUNCE_MAX_WAIT + Duration::from_millis(500);
         let mut seen = skip.epoch_now();
@@ -6609,7 +7446,6 @@ mod tests {
         .expect("status")
     }
 
-    #[cfg(target_os = "macos")]
     fn skip_of(state: &WatcherState, path: &str) -> Arc<filter::EventFilter> {
         state.filter_for(path).expect("a live session has a filter")
     }
@@ -6896,9 +7732,9 @@ mod tests {
                 notify::RecursiveMode::Recursive,
             );
             {
-                let mut guard = state.lock_sessions().unwrap();
-                insert_watch_session(&mut guard, path, &[], None).unwrap();
-                guard.get_mut(path).unwrap().filter = Some(Arc::clone(&filter));
+                state.begin_watch_slot(path).unwrap();
+                let mut guard = state.lock_registry().unwrap();
+                guard.worktrees.get_mut(path).unwrap().filter = Some(Arc::clone(&filter));
             }
             filter
                 .skip()
@@ -7122,17 +7958,248 @@ mod tests {
         );
     }
 
-    /// Linux and Windows: the root watch is not recursive, so nothing can show
-    /// a worktree unchanged and every poll reads.
-    #[cfg(not(target_os = "macos"))]
+    /// Any watch that degrades to non-recursive mode must disable PollSkip
+    /// immediately so every poll reads instead of serving stale cached status.
     #[test]
-    fn without_a_recursive_root_watch_every_poll_reads() {
+    fn degraded_non_recursive_watch_reads_on_every_poll() {
         watched_repo_counting_status_reads(|state, path, _, reads| {
-            start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            let key = start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            let filter = state.filter_for(&key).expect("live filter");
+            filter.mark_non_recursive();
+            assert!(!filter.recursive());
             for _ in 0..4 {
                 poll(state, path);
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    #[test]
+    fn twelve_linked_worktrees_share_one_family_and_isolate_sibling_churn() {
+        let main = TempDir::new().unwrap();
+        git_init(main.path(), false);
+        std::fs::write(main.path().join("README.md"), "init\n").unwrap();
+        git_in(main.path(), &["add", "README.md"]);
+        git_in(main.path(), &["commit", "-m", "init"]);
+
+        let wt_parent = TempDir::new().unwrap();
+        let mut wt_paths = vec![main.path().canonicalize().unwrap()];
+        for i in 1..12 {
+            let wt = wt_parent.path().join(format!("wt-{i}"));
+            let branch = format!("branch-{i}");
+            git_in(
+                main.path(),
+                &["worktree", "add", "-b", &branch, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+            wt_paths.push(wt.canonicalize().unwrap());
+        }
+
+        // Verify selective_common_paths never includes objects or logs.
+        let common = resolve_git_common_dir(&wt_paths[0]).unwrap();
+        let selective = selective_common_paths(&common);
+        assert!(
+            selective
+                .iter()
+                .all(|(p, _)| !p.ends_with("objects") && !p.ends_with("logs")),
+            "selective common paths must never watch objects or logs: {selective:?}"
+        );
+
+        let state = WatcherState::default();
+        let mut rxs = Vec::new();
+        let mut keys = Vec::new();
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel();
+        for (idx, wt) in wt_paths.iter().enumerate() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let gtx = gone_tx.clone();
+            let key = start_watch_observed(
+                &state,
+                wt.to_string_lossy().into_owned(),
+                move |payload| {
+                    let _ = tx.send(payload);
+                },
+                move |gone| {
+                    let _ = gtx.send((idx, gone));
+                },
+            )
+            .expect("watch worktree");
+            keys.push(key);
+            rxs.push(rx);
+        }
+
+        assert_eq!(state.watch_count().unwrap(), 12);
+        assert_eq!(
+            state.family_count().unwrap(),
+            1,
+            "all 12 linked worktrees must share a single repository family"
+        );
+
+        // Drain any initial setup noise, then run `git add` in wt-1 and verify
+        // sibling wt-2 receives zero cross-worktree refreshes.
+        thread::sleep(Duration::from_millis(250));
+        for rx in &rxs {
+            while rx.try_recv().is_ok() {}
+        }
+        std::fs::write(wt_paths[1].join("staged-in-wt1.txt"), "hello\n").unwrap();
+        git_in(&wt_paths[1], &["add", "staged-in-wt1.txt"]);
+
+        let wt1_event = rxs[1]
+            .recv_timeout(Duration::from_secs(3))
+            .expect("wt-1 must see its own git add");
+        assert_eq!(wt1_event.path, keys[1]);
+        assert!(
+            rxs[2].recv_timeout(Duration::from_millis(700)).is_err(),
+            "sibling wt-2 must not refresh on wt-1 git add"
+        );
+
+        // Unwatching wt-1 must leave the family and sibling wt-2 intact.
+        unwatch(&state, keys[1].clone()).unwrap();
+        assert_eq!(state.watch_count().unwrap(), 11);
+        assert_eq!(state.family_count().unwrap(), 1);
+        std::fs::write(wt_paths[2].join("after-unwatch.txt"), "alive\n").unwrap();
+        let wt2_event = rxs[2]
+            .recv_timeout(Duration::from_secs(3))
+            .expect("sibling wt-2 must keep firing after wt-1 unwatch");
+        assert_eq!(wt2_event.path, keys[2]);
+
+        // Removing wt-3 on disk triggers DeadRepo only for wt-3, not siblings.
+        let wt3_git = resolve_git_dir(&wt_paths[3]).unwrap();
+        std::fs::remove_dir_all(&wt3_git).unwrap();
+        std::fs::remove_dir_all(&wt_paths[3]).unwrap();
+        // Wake the family loop with an edit in wt-2 so dead-miss checks run promptly.
+        for n in 0..4 {
+            std::fs::write(wt_paths[2].join(format!("ping-{n}.txt")), "p").unwrap();
+            if let Ok((idx, gone)) = gone_rx.recv_timeout(Duration::from_millis(600)) {
+                assert_eq!(idx, 3);
+                assert_eq!(gone.path, keys[3]);
+                break;
+            }
+        }
+        assert!(!state.is_watching(&keys[3]).unwrap());
+        assert!(state.is_watching(&keys[2]).unwrap());
+        assert_eq!(state.family_count().unwrap(), 1);
+
+        unwatch_all(&state).unwrap();
+        assert_eq!(state.watch_count().unwrap(), 0);
+        assert_eq!(state.family_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn nested_tracked_edit_fires_within_1s_while_ignored_dirs_emit_zero_native_events() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+        std::fs::create_dir_all(root.join("src/a/b")).unwrap();
+        std::fs::write(root.join("src/a/b/c.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        git_in(&root, &["add", ".gitignore", "src/a/b/c.rs"]);
+        git_in(&root, &["commit", "-m", "init"]);
+
+        let state = WatcherState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = start_watch_inner(&state, root.to_string_lossy().into_owned(), move |p| {
+            let _ = tx.send(p);
+        })
+        .unwrap();
+
+        // Wait for initial rules to apply and narrowing to take effect.
+        let (filter, reg) = {
+            let guard = state.lock_registry().unwrap();
+            let entry = guard.worktrees.get(&key).unwrap();
+            (
+                entry.filter.clone().unwrap(),
+                entry.registration.clone().unwrap(),
+            )
+        };
+        wait_for("narrowed registration", || reg.narrowed());
+        let excluded = reg.excluded();
+        assert!(excluded.iter().any(|d| d == "target"), "{excluded:?}");
+        assert!(excluded.iter().any(|d| d == "node_modules"), "{excluded:?}");
+
+        // Drain any startup events.
+        thread::sleep(Duration::from_millis(200));
+        while rx.try_recv().is_ok() {}
+        let before_callbacks = filter.callbacks();
+
+        // Writes under ignored target/ and node_modules/ must produce zero native events.
+        for i in 0..10 {
+            std::fs::write(root.join(format!("target/debug/out-{i}.o")), "obj").unwrap();
+            std::fs::write(root.join(format!("node_modules/pkg/f-{i}.js")), "js").unwrap();
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            filter.callbacks(),
+            before_callbacks,
+            "writes inside excluded target/ and node_modules/ must produce zero native callbacks"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "writes inside ignored dirs must not emit repo-changed"
+        );
+
+        // Editing nested tracked file src/a/b/c.rs must emit ChangeKind::Worktree within 1s.
+        let started = Instant::now();
+        std::fs::write(root.join("src/a/b/c.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let payload = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("nested tracked edit must emit within 1s");
+        assert!(
+            started.elapsed() <= Duration::from_secs(1),
+            "nested edit took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            payload.change.kinds.contains(&ChangeKind::Worktree),
+            "expected Worktree kind, got {:?}",
+            payload.change
+        );
+
+        unwatch_all(&state).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descriptor_budget_guard_degrades_only_affected_worktree_and_disables_poll_skip() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        for i in 0..5 {
+            std::fs::create_dir_all(root.join(format!("src/mod_{i}/sub"))).unwrap();
+            std::fs::write(
+                root.join(format!("src/mod_{i}/sub/lib.rs")),
+                "pub fn f() {}\n",
+            )
+            .unwrap();
+        }
+        let git_dir = resolve_git_dir(&root).unwrap();
+
+        // Budget of 2 directories forces graceful NonRecursive fallback on Linux.
+        let mut watcher = RepoFileWatcher::watch_repo_with_budget(
+            &git_dir,
+            Some(&root),
+            None,
+            WatchScope::Narrow,
+            2,
+        )
+        .expect("budget-guarded watcher must still start cleanly");
+
+        let diag = watcher
+            .registration()
+            .degradation()
+            .expect("exceeding descriptor budget must record InotifyWatchLimit degradation");
+        assert_eq!(diag.kind, WatchDegradationKind::InotifyWatchLimit);
+        assert!(diag.fallback_non_recursive);
+        assert!(
+            !watcher.filter().recursive(),
+            "degraded worktree watch must mark filter non-recursive and disable PollSkip"
+        );
+        let begun = watcher.filter().skip().begin(Instant::now(), true);
+        assert!(
+            begun.served.is_none() && begun.keep_under.is_none(),
+            "PollSkip must be disabled when degraded to non-recursive mode"
+        );
+        watcher.shutdown().unwrap();
     }
 }

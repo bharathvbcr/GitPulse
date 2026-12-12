@@ -57,17 +57,17 @@ export interface MetadataFacetPayload {
 
 export type HydrationFacet = "status" | "branches" | "metadata" | "all";
 
-export function facetForChange(change?: RepoChange | null): HydrationFacet {
+export function facetForChange(change?: RepoChange | null): HydrationFacet | null {
   if (!change || !change.kinds || change.kinds.length === 0) return "all";
   const kinds = change.kinds;
+  if (kinds.includes("unknown")) return "all";
   const hasStatus = kinds.some(
     (k) => k === "worktree" || k === "index" || k === "documents" || k === "ignore",
   );
-  const hasBranches = kinds.some(
-    (k) => k === "refs" || k === "git_state" || k === "objects",
-  );
+  const hasBranches = kinds.some((k) => k === "refs" || k === "git_state");
   const hasMeta = kinds.some((k) => k === "config");
 
+  if (!hasStatus && !hasBranches && !hasMeta) return null;
   if (hasStatus && !hasBranches && !hasMeta) return "status";
   if (hasBranches && !hasStatus && !hasMeta) return "branches";
   if (hasMeta && !hasStatus && !hasBranches) return "metadata";

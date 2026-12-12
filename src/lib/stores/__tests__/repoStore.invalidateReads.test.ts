@@ -47,9 +47,14 @@ describe("watcher events end the join generation", () => {
 
     await store.handleRepoChanged("/r/open");
     expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenLastCalledWith("/r/open");
     await store.handleRepoChanged("/r/not-open");
     expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenLastCalledWith("/r/not-open");
     await store.handleRepoChanged(null);
+    expect(invalidate).toHaveBeenCalledTimes(3);
+    expect(invalidate).toHaveBeenLastCalledWith(null);
+    await store.handleRepoChanged("/r/open", { kinds: ["objects"], paths: [], paths_truncated: false });
     expect(invalidate).toHaveBeenCalledTimes(3);
   });
 });

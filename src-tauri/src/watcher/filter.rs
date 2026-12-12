@@ -58,18 +58,18 @@ use super::{event_has_signal, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
 use notify::{Event, RecursiveMode};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
-/// How the worktree root is registered. Recursive only where the backend's
-/// recursion is a user-space filter over a kernel-recursive stream (FSEvents).
-pub(crate) const ROOT_WATCH_MODE: RecursiveMode = if cfg!(target_os = "macos") {
-    RecursiveMode::Recursive
-} else {
-    RecursiveMode::NonRecursive
-};
+/// How the worktree root is registered by default. Cross-platform recursive
+/// mode is paired with narrowed exclusion ([`super::scope`]) and per-OS
+/// split-ancestor monitoring ([`super::ancestors`]), with graceful degradation
+/// to `NonRecursive` (and poll-skip disabling) when Linux inotify limits are
+/// approached or hit.
+pub(crate) const ROOT_WATCH_MODE: RecursiveMode = RecursiveMode::Recursive;
 
 pub(crate) struct EventFilter {
-    recursive: bool,
+    recursive: AtomicBool,
     root: PathBuf,
     root_canonical: Option<PathBuf>,
     internal_roots: Vec<PathBuf>,
@@ -91,10 +91,10 @@ pub(crate) struct EventFilter {
     #[cfg(test)]
     examined: std::sync::atomic::AtomicU64,
     /// Rule sets published, i.e. `git ls-files` reloads the loop made.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     loads: std::sync::atomic::AtomicU64,
     /// Native callback invocations, whether or not they were forwarded.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     callbacks: std::sync::atomic::AtomicU64,
 }
 
@@ -106,7 +106,7 @@ impl EventFilter {
     ) -> Arc<Self> {
         let recursive = root.is_some() && root_mode == RecursiveMode::Recursive;
         Arc::new(Self {
-            recursive,
+            recursive: AtomicBool::new(recursive),
             skip: PollSkip::new(root, recursive),
             root: root.map(Path::to_path_buf).unwrap_or_default(),
             root_canonical: root.and_then(|root| root.canonicalize().ok()),
@@ -118,9 +118,9 @@ impl EventFilter {
             rules: RwLock::new(Arc::new(IgnoreRules::builtin())),
             #[cfg(test)]
             examined: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             loads: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             callbacks: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -203,7 +203,7 @@ impl EventFilter {
 
     pub(crate) fn publish_rules(&self, rules: Arc<IgnoreRules>) {
         *self.rules.write().unwrap_or_else(PoisonError::into_inner) = rules;
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         self.loads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -213,27 +213,35 @@ impl EventFilter {
         self.examined.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn loads(&self) -> u64 {
         self.loads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Called by the native callback before [`Self::admit`], so a measurement
     /// can count what the backend delivered to us.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn count_callback(&self) {
         self.callbacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn callbacks(&self) -> u64 {
         self.callbacks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// True when the root watch is recursive, i.e. on macOS.
+    /// True when the root watch is currently recursive (not degraded).
     pub(crate) fn recursive(&self) -> bool {
-        self.recursive
+        self.recursive.load(Ordering::Acquire)
+    }
+
+    /// Called when a recursive watch degrades to `NonRecursive` (e.g. Linux
+    /// `inotify` `ENOSPC` or descriptor budget guard) so poll skipping is
+    /// disabled immediately and the 6 s poll stays authoritative.
+    pub(crate) fn mark_non_recursive(&self) {
+        self.recursive.store(false, Ordering::Release);
+        self.skip.mark_non_recursive();
     }
 
     /// Whether every path of `event` is an ignored file the listing printed
@@ -265,8 +273,23 @@ impl EventFilter {
     /// Whether `res` is handed to the debounce loop. Runs on the backend's
     /// thread: it spawns nothing and takes only the rule set's read lock.
     pub(crate) fn admit(&self, res: &Result<Event, notify::Error>) -> bool {
-        if !self.recursive {
+        if !self.recursive.load(Ordering::Acquire) {
             return true;
+        }
+        // Linux inotify delivers read-only open/close events when `git status`
+        // inspects files. Pure read accesses never mutate repository state and
+        // must not invalidate PollSkip or wake the debounce loop.
+        if let Ok(event) = res {
+            if matches!(
+                event.kind,
+                notify::EventKind::Access(
+                    notify::event::AccessKind::Open(_)
+                        | notify::event::AccessKind::Read
+                        | notify::event::AccessKind::Close(notify::event::AccessMode::Read)
+                )
+            ) {
+                return false;
+            }
         }
         // Whatever this is, the poll may not skip on the strength of a read
         // that began before it. Nothing below may influence that.
