@@ -642,7 +642,9 @@ mod live {
     }
 }
 
-/// Linux and Windows register what they always did, whatever scope is asked for.
+/// Linux and Windows now support scoped recursive watching: `WatchScope::Narrow`
+/// excludes ignored build directories (`target/`) while `WatchScope::Whole`
+/// watches the full root recursively.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn the_scope_changes_no_registration_where_the_root_watch_is_not_recursive() {
@@ -651,16 +653,23 @@ fn the_scope_changes_no_registration_where_the_root_watch_is_not_recursive() {
     let root = temp.path().canonicalize().unwrap();
     std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
     std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
     let git_dir = root.join(".git");
-    for scope in [WatchScope::Narrow, WatchScope::Whole] {
-        let watcher =
-            RepoFileWatcher::watch_repo_scoped(&git_dir, Some(&root), None, scope).unwrap();
-        assert!(!watcher.registration().narrowed());
-        assert_eq!(
-            watcher.registration().registered_paths(),
-            vec![git_dir.clone(), root.clone()]
-        );
-        watcher.registration().set_scope(WatchScope::Narrow);
-        assert_eq!(watcher.registration().reregistrations(), 0);
-    }
+
+    let narrow =
+        RepoFileWatcher::watch_repo_scoped(&git_dir, Some(&root), None, WatchScope::Narrow)
+            .unwrap();
+    assert!(narrow.registration().narrowed());
+    let paths = narrow.registration().registered_paths();
+    assert!(
+        !paths.iter().any(|p| p == &root.join("target")),
+        "narrow watch must exclude target/: {paths:?}"
+    );
+    narrow.registration().set_scope(WatchScope::Whole);
+    assert!(!narrow.registration().narrowed());
+    assert_eq!(narrow.registration().reregistrations(), 1);
+    assert_eq!(
+        narrow.registration().registered_paths(),
+        vec![git_dir.clone(), root.clone()]
+    );
 }

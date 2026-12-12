@@ -38,4 +38,22 @@ describe("statusPollRestMs", () => {
       expect(statusPollRestMs({ lastDurationMs: bad })).toBe(STATUS_POLL_INTERVAL_MS);
     }
   });
+
+  it("backs off exponentially on consecutive unchanged polls only when degraded", () => {
+    expect(statusPollRestMs({ lastDurationMs: 20, degraded: false, unchangedPolls: 3 })).toBe(
+      STATUS_POLL_INTERVAL_MS,
+    );
+    expect(statusPollRestMs({ lastDurationMs: 20, degraded: true, unchangedPolls: 0 })).toBe(
+      STATUS_POLL_INTERVAL_MS,
+    );
+    expect(statusPollRestMs({ lastDurationMs: 20, degraded: true, unchangedPolls: 1 })).toBe(
+      STATUS_POLL_INTERVAL_MS * 2,
+    );
+    expect(statusPollRestMs({ lastDurationMs: 20, degraded: true, unchangedPolls: 2 })).toBe(
+      STATUS_POLL_INTERVAL_MS * 4,
+    );
+    expect(statusPollRestMs({ lastDurationMs: 20, degraded: true, unchangedPolls: 10 })).toBe(
+      Math.min(STATUS_POLL_MAX_INTERVAL_MS, STATUS_POLL_INTERVAL_MS * 16),
+    );
+  });
 });

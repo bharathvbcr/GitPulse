@@ -43,3 +43,25 @@ export interface RepoChangedPayload {
 export interface RepoGonePayload {
   path: string;
 }
+
+/**
+ * Emitted when a live repository watch ends unexpectedly (backend stream
+ * closed or session panic), allowing the frontend to self-heal without
+ * periodic `cmd_watch_repo` re-assert polling. `WatchEndedPayload` in
+ * `watcher/mod.rs`.
+ */
+export interface WatchEndedPayload {
+  path: string;
+  reason: string;
+}
+
+/**
+ * Emitted when a repository watch degrades to a non-recursive fallback (e.g.
+ * Linux `inotify` watch limit) so status polling can apply idle backoff.
+ * `WatchDegradedPayload` in `watcher/mod.rs`.
+ */
+export interface WatchDegradedPayload {
+  path: string;
+  reason: string;
+  fallback_non_recursive: boolean;
+}

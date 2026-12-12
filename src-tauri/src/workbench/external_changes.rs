@@ -142,6 +142,7 @@ static BEACON: Beacon = Beacon::new(true);
 /// loop if it is waiting out a hidden window.
 pub(crate) fn note_main_window_on_screen(on_screen: bool) {
     BEACON.set_on_screen(on_screen);
+    crate::watcher::note_main_window_on_screen(on_screen);
 }
 
 /// Wakes the loop so it sees that the host closed.

@@ -425,7 +425,6 @@ fn layout(
 
 /// True when any split ancestor's entries are not what `layout` recorded. A
 /// directory that cannot be read counts as changed.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn entries_changed(root: &Path, layout: &Layout) -> bool {
     layout.entries.iter().any(|(ancestor, recorded)| {
         let base = if ancestor.is_empty() {
@@ -437,8 +436,7 @@ pub(crate) fn entries_changed(root: &Path, layout: &Layout) -> bool {
     })
 }
 
-/// Absolute paths of the split ancestors, for the kqueue.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Absolute paths of the split ancestors.
 pub(crate) fn ancestor_dirs(root: &Path, layout: &Layout) -> Vec<PathBuf> {
     layout
         .ancestors

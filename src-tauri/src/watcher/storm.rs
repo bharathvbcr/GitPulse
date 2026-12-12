@@ -96,6 +96,7 @@ fn watch(root: &Path) -> Watched {
     let git_dir = resolve_git_dir(root).expect("git dir");
     let watcher = RepoFileWatcher::watch_repo(&git_dir, Some(root), None).expect("watcher");
     let stop = StopSignal::new();
+    stop.arm(watcher.waker());
     let emits = Arc::new(AtomicU32::new(0));
     let stamps = Arc::new(Mutex::new(Vec::new()));
     let (t_stop, t_emits, t_stamps) = (stop.clone(), emits.clone(), stamps.clone());

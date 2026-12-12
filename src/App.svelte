@@ -1,5 +1,11 @@
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type {
+    RepoChange,
+    RepoChangedPayload,
+    RepoGonePayload,
+    WatchDegradedPayload,
+    WatchEndedPayload,
+  } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -1437,6 +1443,22 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    const watchEndedListenReady = listen<WatchEndedPayload>("watch-ended", (event) => {
+      const path = event.payload?.path;
+      if (path) void repoStore.handleWatchEnded(path, event.payload?.reason);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:watch-ended", err),
+    );
+
+    const watchDegradedListenReady = listen<WatchDegradedPayload>("watch-degraded", (event) => {
+      const path = event.payload?.path;
+      if (path) repoStore.handleWatchDegraded(path, Boolean(event.payload?.fallback_non_recursive));
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:watch-degraded", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; the store pages
     // from where it left off, so a missed notification costs nothing.
@@ -1471,6 +1493,8 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        watchEndedListenReady,
+        watchDegradedListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
