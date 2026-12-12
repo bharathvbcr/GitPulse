@@ -112,7 +112,8 @@ const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
  * @typedef {{ kind: "cargo-llvm-cov", manifest: string }} Scratch
  * @typedef {{
  *   id: string, name: string, program: string, args: string[],
- *   covers?: string[], onlyOn?: NodeJS.Platform, local?: boolean, why?: string,
+ *   covers?: string[], onlyOn?: NodeJS.Platform | NodeJS.Platform[], requiresCommand?: string,
+ *   local?: boolean, why?: string,
  *   produces?: string[], reads?: string[], scratch?: Scratch[],
  * }} Gate
  * @type {Gate[]}
@@ -156,6 +157,13 @@ export const GATES = [
     program: "bun",
     args: ["run", "check:ipc"],
     covers: ["bun run check:ipc"],
+  },
+  {
+    id: "window-capabilities",
+    name: "Window capabilities parity",
+    program: "bun",
+    args: ["run", "check:capabilities"],
+    covers: ["bun run check:capabilities"],
   },
   {
     id: "coverage-types",
@@ -229,6 +237,16 @@ export const GATES = [
     covers: ["bun run test:webkit:all"],
     onlyOn: "darwin",
     why: "WKWebView is reachable only on macOS; CI runs this on its macos-latest leg",
+  },
+  {
+    id: "e2e-popout",
+    name: "Multi-window popout E2E (tauri-driver)",
+    program: "bun",
+    args: ["run", "test:e2e:popout"],
+    covers: ["bun run test:e2e:popout"],
+    onlyOn: ["linux", "win32"],
+    requiresCommand: "tauri-driver",
+    why: "tauri-driver runs on Linux (WebKitGTK) and Windows (WebView2) only; macOS relies on check:capabilities and PopoutShell Vitest tests",
   },
   {
     id: "build",
@@ -496,16 +514,32 @@ export function commandLine(gate) {
   return [gate.program, ...gate.args].join(" ");
 }
 
+/** @param {string} program */
+function defaultHasCommand(program) {
+  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [program], { stdio: "ignore" });
+  return probe.status === 0;
+}
+
 /**
  * Why this gate cannot run here, or null when it can.
  *
  * @param {Gate} gate
  * @param {NodeJS.Platform} platform
+ * @param {{ hasCommand?: (program: string) => boolean }} [options]
  * @returns {string | null}
  */
-export function skipReason(gate, platform) {
-  if (gate.onlyOn && gate.onlyOn !== platform) {
-    return `needs ${gate.onlyOn}, this host is ${platform}`;
+export function skipReason(gate, platform, options = {}) {
+  if (gate.onlyOn) {
+    const allowed = Array.isArray(gate.onlyOn) ? gate.onlyOn : [gate.onlyOn];
+    if (!allowed.includes(platform)) {
+      return `needs ${allowed.join(" or ")}, this host is ${platform}`;
+    }
+  }
+  if (gate.requiresCommand) {
+    const hasCommand = options.hasCommand ?? defaultHasCommand;
+    if (!hasCommand(gate.requiresCommand)) {
+      return `${gate.requiresCommand} is unavailable on this host`;
+    }
   }
   return null;
 }
@@ -1283,11 +1317,12 @@ export function cleanupPoints(gates) {
  * @typedef {{ ok: boolean, detail: string, ms: number, exitCode?: number | null }} GateResult
  * @param {Gate[]} gates
  * @param {{ run?: (gate: Gate) => GateResult,
- *           platform?: NodeJS.Platform, log?: (line: string) => void,
+ *           platform?: NodeJS.Platform, hasCommand?: (program: string) => boolean,
+ *           log?: (line: string) => void,
  *           root?: string, scratch?: ScratchContext }} [options]
  */
 export function runGates(gates, options = {}) {
-  const { run = runGate, platform = process.platform, log = console.log, root, scratch } = options;
+  const { run = runGate, platform = process.platform, hasCommand, log = console.log, root, scratch } = options;
   /** @type {Array<{ gate: Gate, status: string, detail: string, ms: number, cleanups?: CleanupResult[] }>} */
   const outcomes = [];
   /** @type {Map<number, number>} */
@@ -1311,7 +1346,7 @@ export function runGates(gates, options = {}) {
 
   try {
     gates.forEach((gate, index) => {
-      const skipped = skipReason(gate, platform);
+      const skipped = skipReason(gate, platform, { hasCommand });
       if (skipped) {
         log(`\n— SKIP ${gate.name} (${skipped})`);
         outcomes.push({ gate, status: "skipped", detail: skipped, ms: 0 });
@@ -1435,7 +1470,8 @@ export function testedTreeLine(outcomes, tree) {
  *
  * @param {{ strictTree?: boolean, gates?: Gate[], readTree?: () => TreeReading,
  *           run?: (gate: Gate) => GateResult, scratch?: ScratchContext,
- *           platform?: NodeJS.Platform, log?: (line: string) => void, root?: string }} [options]
+ *           platform?: NodeJS.Platform, hasCommand?: (program: string) => boolean,
+ *           log?: (line: string) => void, root?: string }} [options]
  * @returns {number}
  */
 export function execute(options = {}) {
@@ -1445,12 +1481,13 @@ export function execute(options = {}) {
     run,
     scratch,
     platform,
+    hasCommand,
     log = console.log,
     root,
     readTree = () => workingTreeId(root ?? REPO_ROOT),
   } = options;
   const before = readTree();
-  const outcomes = runGates(gates, { run, platform, log, root, scratch });
+  const outcomes = runGates(gates, { run, platform, hasCommand, log, root, scratch });
   const after = readTree();
   const tree = compareTrees(before, after);
   log(summarize(outcomes, tree));

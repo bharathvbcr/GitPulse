@@ -68,10 +68,12 @@ fn read_json(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("{} must be valid JSON: {e}", path.display()))
 }
 
-/// Permission identifiers granted by the app's capability files.
-fn granted_permissions() -> Vec<String> {
+fn policy_manifest_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("window-policies.json")
+}
+
+fn capability_files() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
-    let mut out = Vec::new();
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
         .expect("capabilities dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -83,21 +85,25 @@ fn granted_permissions() -> Vec<String> {
         "no capability files found in {} — this gate would pass vacuously",
         dir.display()
     );
-    for file in files {
-        let json = read_json(&file);
-        let perms = json["permissions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{} needs a permissions array", file.display()));
-        for perm in perms {
-            // Object-form entries (`{"identifier": ..., "allow": [...]}`) carry
-            // their id in a field; string entries are the id.
-            let id = perm
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| perm["identifier"].as_str().map(str::to_string))
-                .unwrap_or_else(|| panic!("{} has an unreadable permission entry", file.display()));
-            out.push(id);
-        }
+    files
+}
+
+/// Permission identifiers granted by one capability file.
+fn granted_permissions_for_file(file: &Path) -> Vec<String> {
+    let json = read_json(file);
+    let perms = json["permissions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{} needs a permissions array", file.display()));
+    let mut out = Vec::with_capacity(perms.len());
+    for perm in perms {
+        // Object-form entries (`{"identifier": ..., "allow": [...]}`) carry
+        // their id in a field; string entries are the id.
+        let id = perm
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| perm["identifier"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("{} has an unreadable permission entry", file.display()));
+        out.push(id);
     }
     out
 }
@@ -118,22 +124,75 @@ fn split_identifier(id: &str) -> (String, String) {
     }
 }
 
-/// Every command each granted permission actually allows, grouped by namespace.
+/// Every command a list of permission identifiers actually allows, grouped by namespace.
 ///
 /// Permission *sets* expand to their members; this is what makes
 /// `opener:default` and the three individual grants equivalent, and what makes
 /// a scope-only permission contribute nothing.
-fn granted_commands(manifest: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
+fn resolve_commands(
+    manifest: &serde_json::Value,
+    permission_ids: &[String],
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for id in granted_permissions() {
-        let (ns, perm) = split_identifier(&id);
+    for id in permission_ids {
+        let (ns, perm) = split_identifier(id);
         let namespace = manifest.get(&ns).unwrap_or_else(|| {
             panic!("granted permission {id:?} names namespace {ns:?}, which no compiled plugin provides")
         });
         let entry = out.entry(ns.clone()).or_default();
-        collect_commands(namespace, &perm, &id, entry, 0);
+        collect_commands(namespace, &perm, id, entry, 0);
     }
     out
+}
+
+/// Every command one capability file actually allows, grouped by namespace.
+fn granted_commands_for_file(
+    manifest: &serde_json::Value,
+    file: &Path,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let ids = granted_permissions_for_file(file);
+    resolve_commands(manifest, &ids)
+}
+
+/// Rejects unscoped window wildcards (`*`, `**`, `*-foo`, etc.) while allowing
+/// exact labels (`main`, `status-popover`) and hyphen-scoped prefixes (`waylode-popout-*`).
+fn validate_window_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err("window pattern must be non-empty".to_string());
+    }
+    if pattern != pattern.trim() {
+        return Err(format!(
+            "window pattern {pattern:?} must not have leading/trailing whitespace"
+        ));
+    }
+    if let Some(star) = pattern.find('*') {
+        let prefix = &pattern[..star];
+        let valid_prefix = prefix.len() >= 3
+            && prefix.ends_with('-')
+            && prefix.as_bytes()[0].is_ascii_alphanumeric()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_prefix {
+            return Err(format!(
+                "window wildcard {pattern:?} must use a scoped hyphen-terminated prefix"
+            ));
+        }
+        if &pattern[star..] != "*" {
+            return Err(format!(
+                "window wildcard {pattern:?} may only end with a single trailing '*'"
+            ));
+        }
+        return Ok(());
+    }
+    let valid_literal = pattern.as_bytes()[0].is_ascii_alphanumeric()
+        && pattern
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid_literal {
+        return Err(format!("window label {pattern:?} has invalid characters"));
+    }
+    Ok(())
 }
 
 /// Resolves one permission (or permission set) to the commands it allows.
@@ -320,14 +379,16 @@ fn parse_plugin_imports(source: &str) -> Vec<(Vec<String>, String)> {
     found
 }
 
-/// The contract that would have caught the shipped outage.
+/// The contract that would have caught the shipped outage, verified per capability file.
 ///
 /// Both directions matter. Missing grants are dead features; surplus grants
-/// widen what a compromised webview can reach for nothing in return.
+/// widen what a compromised webview can reach for nothing in return. Checking
+/// each capability file independently prevents `default.json` from masking
+/// missing plugin grants in `popout.json` or other detached windows.
 #[test]
 fn every_plugin_command_the_frontend_calls_is_granted_and_nothing_more() {
     let manifest = read_json(&manifest_path());
-    let granted = granted_commands(&manifest);
+    let policies = read_json(&policy_manifest_path());
     let used = used_plugin_commands();
 
     assert!(
@@ -335,8 +396,13 @@ fn every_plugin_command_the_frontend_calls_is_granted_and_nothing_more() {
         "no plugin imports found in the frontend — the scan is broken, not the app"
     );
 
+    let default_file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("capabilities")
+        .join("default.json");
+    let default_granted = granted_commands_for_file(&manifest, &default_file);
+
     for (plugin, commands) in &used {
-        let granted_here = granted.get(plugin).cloned().unwrap_or_default();
+        let granted_here = default_granted.get(plugin).cloned().unwrap_or_default();
         let known: BTreeSet<String> = manifest.get(plugin).unwrap_or_else(|| {
             panic!("frontend imports {plugin:?}, which is not a compiled plugin")
         })["permissions"]
@@ -362,7 +428,7 @@ fn every_plugin_command_the_frontend_calls_is_granted_and_nothing_more() {
             );
             assert!(
                 granted_here.contains(command),
-                "{where_} can invoke {plugin}'s {command:?}, but no granted permission allows it, \
+                "{where_} can invoke {plugin}'s {command:?}, but default.json grants no permission allowing it, \
                  so every call fails at runtime with \"Command plugin:{plugin}|{command} not \
                  allowed by ACL\".\n\
                  Granted commands for {plugin}: {granted_here:?}\n\
@@ -376,58 +442,95 @@ fn every_plugin_command_the_frontend_calls_is_granted_and_nothing_more() {
         let surplus: Vec<&String> = granted_here.difference(&used_here).collect();
         assert!(
             surplus.is_empty(),
-            "capability grants {plugin} commands nothing in the frontend invokes: {surplus:?}. \
+            "default.json grants {plugin} commands nothing in the frontend invokes: {surplus:?}. \
              Every grant widens what a compromised webview can reach, so remove it or route a \
              caller through it. open_path and reveal_item_in_dir are deliberately absent: \
              desktop::shell owns those, so containment is proven in Rust."
         );
     }
+
+    // Verify every capability file's plugin namespaces match its declared window policy.
+    let window_policies = policies["windows"]
+        .as_array()
+        .expect("window-policies.json needs a windows array");
+    for policy in window_policies {
+        let file_name = policy["file"].as_str().expect("policy file");
+        let file_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join(file_name);
+        let granted = granted_commands_for_file(&manifest, &file_path);
+        let declared_plugins = policy["plugins"]
+            .as_object()
+            .unwrap_or_else(|| panic!("policy for {file_name} needs plugins object"));
+
+        let granted_plugin_namespaces: BTreeSet<String> = granted
+            .keys()
+            .filter(|ns| !ns.starts_with("core:") && ns.as_str() != "__app-acl__")
+            .cloned()
+            .collect();
+        let declared_namespaces: BTreeSet<String> = declared_plugins.keys().cloned().collect();
+        assert_eq!(
+            granted_plugin_namespaces, declared_namespaces,
+            "{file_name} granted plugin namespaces do not match window-policies.json"
+        );
+
+        for (ns, perms_val) in declared_plugins {
+            let expected_ids: Vec<String> = perms_val
+                .as_array()
+                .expect("plugin permission array")
+                .iter()
+                .map(|v| v.as_str().expect("permission string").to_string())
+                .collect();
+            let expected_cmds = resolve_commands(&manifest, &expected_ids)
+                .remove(ns)
+                .unwrap_or_default();
+            let actual_cmds = granted.get(ns).cloned().unwrap_or_default();
+            assert_eq!(
+                actual_cmds, expected_cmds,
+                "{file_name} plugin {ns:?} commands drifted from window-policies.json"
+            );
+            assert!(
+                !actual_cmds.is_empty(),
+                "{file_name} declares plugin {ns:?} but resolves to zero commands"
+            );
+        }
+    }
 }
 
-/// Guards the *resolution machinery*, not the identifiers.
-///
-/// Stated precisely, because it would be easy to read this as more than it
-/// is: `tauri_build` already rejects an unknown permission id at build time
-/// (verified — a bogus entry fails `cargo build` with "Permission … not
-/// found"), so this adds nothing there. What it does add is proof that
-/// `granted_commands` actually resolves the ids it is given. That matters
-/// because the contract above compares against whatever this returns: if the
-/// permission-set expansion silently produced an empty set, every "is this
-/// command granted?" assertion would still run and still pass, having checked
-/// nothing. A gate that cannot distinguish "granted" from "unparsed" is the
-/// same failure as the one that let the outage ship.
+/// Guards the *resolution machinery*, not the identifiers, across every capability file.
 #[test]
 fn permission_resolution_produces_real_command_sets_rather_than_empty_ones() {
     let manifest = read_json(&manifest_path());
-    let granted = granted_permissions();
-    assert!(
-        !granted.is_empty(),
-        "no granted permissions parsed — the gate would pass vacuously"
-    );
-    let resolved = granted_commands(&manifest);
-    assert!(
-        !resolved.is_empty(),
-        "no namespace resolved from {granted:?}"
-    );
-    // Every namespace the capability grants must yield at least one command,
-    // or the grant is inert and the comparison above is meaningless for it.
-    // `opener` is the case that matters: it resolves to exactly open_url, and
-    // would have resolved to {} before the fix.
-    for (namespace, commands) in &resolved {
+    for file in capability_files() {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let granted = granted_permissions_for_file(&file);
         assert!(
-            !commands.is_empty(),
-            "{namespace} resolved to no commands at all — the capability grants only scope-only \
-             permissions there, which is what made every opener call fail at runtime"
+            !granted.is_empty(),
+            "no granted permissions parsed from {name} — the gate would pass vacuously"
         );
+        let resolved = granted_commands_for_file(&manifest, &file);
+        assert!(
+            !resolved.is_empty(),
+            "no namespace resolved from {name}: {granted:?}"
+        );
+        for (namespace, commands) in &resolved {
+            assert!(
+                !commands.is_empty(),
+                "{name}: {namespace} resolved to no commands at all — the capability grants only \
+                 scope-only permissions there, which is what made every opener call fail at runtime"
+            );
+        }
+        if name == "default.json" || name == "popout.json" {
+            assert_eq!(
+                resolved
+                    .get("opener")
+                    .map(|c| c.iter().cloned().collect::<Vec<_>>()),
+                Some(vec!["open_url".to_string()]),
+                "{name}: the opener grant must be exactly open_url: open_path and reveal_item_in_dir \
+                 belong to desktop::shell, which proves containment in Rust instead of trusting the webview's path"
+            );
+        }
     }
-    assert_eq!(
-        resolved
-            .get("opener")
-            .map(|c| c.iter().cloned().collect::<Vec<_>>()),
-        Some(vec!["open_url".to_string()]),
-        "the opener grant must be exactly open_url: open_path and reveal_item_in_dir belong to \
-         desktop::shell, which proves containment in Rust instead of trusting the webview's path"
-    );
 }
 
 /// The specific trap, pinned so it cannot silently return: a permission whose
@@ -656,19 +759,153 @@ fn the_status_popover_is_granted_only_the_commands_it_calls() {
     );
 }
 
-/// Neither window is granted a command the other window's job needs, and no
-/// command is reachable from a window with no capability at all.
+/// Every generated capability file matches its policy entry in `window-policies.json`
+/// for app command grants, and no unmanaged capability file exists in `capabilities/`.
+#[test]
+fn every_capability_file_matches_window_policy_app_commands() {
+    let policies = read_json(&policy_manifest_path());
+    let window_policies = policies["windows"]
+        .as_array()
+        .expect("window-policies.json needs a windows array");
+
+    let disk_files: BTreeSet<String> = capability_files()
+        .into_iter()
+        .map(|p| {
+            p.file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    let policy_files: BTreeSet<String> = window_policies
+        .iter()
+        .map(|p| p["file"].as_str().expect("policy file").to_string())
+        .collect();
+    assert_eq!(
+        disk_files, policy_files,
+        "src-tauri/capabilities/*.json must match window-policies.json 1-to-1"
+    );
+
+    let registered: BTreeSet<String> = registered_commands().into_iter().collect();
+    let all_called: BTreeSet<String> = command_literals(&frontend_sources())
+        .intersection(&registered)
+        .cloned()
+        .collect();
+
+    for policy in window_policies {
+        let file = policy["file"].as_str().expect("policy file");
+        let granted = app_commands_granted_by(file);
+        let mode = policy["appCommands"]["mode"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{file}: missing appCommands.mode"));
+        let expected: BTreeSet<String> = match mode {
+            "all-invoked" => {
+                let excluded: BTreeSet<String> = policy["appCommands"]["exclude"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_str().expect("exclude string").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                all_called.difference(&excluded).cloned().collect()
+            }
+            "entry-closure" => {
+                let entry = policy["appCommands"]["entry"]
+                    .as_str()
+                    .expect("entry-closure requires entry");
+                assert_eq!(
+                    entry, "src/status.ts",
+                    "unexpected entry-closure root {entry:?}; add closure support for it"
+                );
+                command_literals(&status_popover_sources())
+                    .intersection(&registered)
+                    .cloned()
+                    .collect()
+            }
+            "explicit" => policy["appCommands"]["allow"]
+                .as_array()
+                .expect("explicit mode requires allow array")
+                .iter()
+                .map(|v| v.as_str().expect("allow string").to_string())
+                .collect(),
+            other => panic!("{file}: unsupported appCommands.mode {other:?}"),
+        };
+
+        let missing: Vec<_> = expected.difference(&granted).collect();
+        let surplus: Vec<_> = granted.difference(&expected).collect();
+        assert!(
+            missing.is_empty() && surplus.is_empty(),
+            "{file} app command grants drifted from window-policies.json: missing={missing:?}, surplus={surplus:?}"
+        );
+    }
+}
+
+/// Every capability file in `src-tauri/capabilities/` declares valid, scoped
+/// window patterns matching `window-policies.json`, and unscoped wildcards are rejected.
 #[test]
 fn no_capability_grants_a_command_that_is_not_registered_twice_or_unscoped() {
-    for file in ["default.json", "status-popover.json"] {
-        let json = read_json(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("capabilities")
-                .join(file),
-        );
+    // Pin the validator itself so unscoped wildcards can never sneak in.
+    for bad in ["*", "**", "", " ", "*-popout", "a-*", "waylode-popout-**"] {
         assert!(
-            json["windows"].as_array().is_some_and(|w| w.len() == 1),
-            "{file} must name exactly one window, never a wildcard"
+            validate_window_pattern(bad).is_err(),
+            "expected unscoped window pattern {bad:?} to be rejected"
+        );
+    }
+    for good in ["main", "status-popover", "waylode-popout-*"] {
+        assert!(
+            validate_window_pattern(good).is_ok(),
+            "expected valid window pattern {good:?} to be accepted"
+        );
+    }
+
+    let policies = read_json(&policy_manifest_path());
+    let policy_by_file: BTreeMap<String, Vec<String>> = policies["windows"]
+        .as_array()
+        .expect("windows array")
+        .iter()
+        .map(|entry| {
+            let file = entry["file"].as_str().expect("file").to_string();
+            let wins = entry["windows"]
+                .as_array()
+                .expect("windows")
+                .iter()
+                .map(|w| w.as_str().expect("window pattern").to_string())
+                .collect();
+            (file, wins)
+        })
+        .collect();
+
+    for file_path in capability_files() {
+        let file = file_path
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .to_string();
+        let json = read_json(&file_path);
+        let windows: Vec<String> = json["windows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{file} must declare a windows array"))
+            .iter()
+            .map(|w| {
+                w.as_str()
+                    .unwrap_or_else(|| panic!("{file} has non-string window entry"))
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            !windows.is_empty(),
+            "{file} must declare at least one window scope"
+        );
+        for pattern in &windows {
+            if let Err(reason) = validate_window_pattern(pattern) {
+                panic!("{file}: {reason}");
+            }
+        }
+        assert_eq!(
+            policy_by_file.get(&file),
+            Some(&windows),
+            "{file} windows array must match window-policies.json"
         );
     }
 }

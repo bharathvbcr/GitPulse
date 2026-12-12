@@ -304,6 +304,19 @@ jobs:
           xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
             node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-linux-x11
 
+      - name: Real-Binary Multi-Window Popout E2E (X11)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY
+          export NO_AT_BRIDGE=1
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export GDK_BACKEND=x11
+          xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
+            bun run test:e2e:popout -- --artifacts .gitpulse/scratch/e2e-popout-linux-x11
+
       - name: Real-Binary tauri-driver E2E Smoke (Headless Wayland)
         if: ${{ !cancelled() }}
         shell: bash
@@ -396,6 +409,7 @@ jobs:
           path: |
             .gitpulse/scratch/e2e-linux-x11
             .gitpulse/scratch/e2e-linux-wayland
+            .gitpulse/scratch/e2e-popout-linux-x11
           retention-days: 14
           if-no-files-found: warn
 
@@ -646,6 +660,22 @@ jobs:
           }
           Write-Output "Windows smoke passed: $(@($summary.scenarios).Count) scenarios (gsudo returned $wrapperCode)"
 
+      - name: Real-Binary Multi-Window Popout E2E (Windows)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $summaryFile = '.gitpulse/scratch/e2e-popout-windows/summary.json'
+          Remove-Item $summaryFile -ErrorAction SilentlyContinue
+          gsudo --integrity Medium bun run test:e2e:popout -- --artifacts .gitpulse/scratch/e2e-popout-windows
+          $wrapperCode = $LASTEXITCODE
+          $summary = $null
+          if (Test-Path $summaryFile) { $summary = Get-Content $summaryFile -Raw | ConvertFrom-Json }
+          if ($null -eq $summary -or $summary.ok -ne $true) {
+            Write-Output "Windows popout E2E failed: summary ok=$($summary.ok) exitCode=$($summary.exitCode) (gsudo returned $wrapperCode)"
+            exit 1
+          }
+          Write-Output "Windows popout E2E passed: $(@($summary.scenarios).Count) scenarios (gsudo returned $wrapperCode)"
+
       - name: Publish Windows E2E Summary
         if: always()
         shell: bash
@@ -681,6 +711,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: e2e-desktop-windows
-          path: .gitpulse/scratch/e2e-windows
+          path: |
+            .gitpulse/scratch/e2e-windows
+            .gitpulse/scratch/e2e-popout-windows
           retention-days: 14
           if-no-files-found: warn

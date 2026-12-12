@@ -17,6 +17,7 @@ import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads } from "./lib/ipc/invoke";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
+import { openPopoutWindow } from "./lib/windowing/popout";
 
 applyPlatformClass();
 
@@ -40,6 +41,7 @@ void loadHostPlatform();
 // stored value is sent after the host profile arrives, and any refusal is
 // written to Diagnostics with its reason.
 if (isTauri()) {
+  window.__waylodeOpenPopout = openPopoutWindow;
   const stopNativeRendering = installNativeRendering();
   import.meta.hot?.dispose(stopNativeRendering);
 }

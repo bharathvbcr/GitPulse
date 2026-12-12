@@ -1,0 +1,92 @@
+{
+  "schema": "../gen/schemas/desktop-schema.json",
+  "windows": [
+    {
+      "identifier": "default",
+      "file": "default.json",
+      "description": "GitPulse default capabilities",
+      "windows": [
+        "main"
+      ],
+      "corePermissions": [
+        "core:event:default",
+        "core:webview:allow-create-webview-window",
+        "core:webview:allow-set-webview-zoom",
+        "core:window:allow-available-monitors",
+        "core:window:allow-create",
+        "core:window:allow-internal-toggle-maximize",
+        "core:window:allow-is-maximized",
+        "core:window:allow-maximize",
+        "core:window:allow-outer-position",
+        "core:window:allow-outer-size",
+        "core:window:allow-set-badge-count",
+        "core:window:allow-set-position",
+        "core:window:allow-set-size",
+        "core:window:allow-set-title",
+        "core:window:allow-start-dragging"
+      ],
+      "plugins": {
+        "autostart": [
+          "autostart:default"
+        ],
+        "opener": [
+          "opener:allow-default-urls",
+          "opener:allow-open-url"
+        ]
+      },
+      "appCommands": {
+        "mode": "all-invoked"
+      }
+    },
+    {
+      "identifier": "status-popover",
+      "file": "status-popover.json",
+      "description": "Local status view: receive workspace presentation updates, call the three status commands, and read the system's Reduce Transparency setting.",
+      "windows": [
+        "status-popover"
+      ],
+      "corePermissions": [
+        "core:event:allow-listen",
+        "core:event:allow-unlisten"
+      ],
+      "plugins": {},
+      "appCommands": {
+        "mode": "entry-closure",
+        "entry": "src/status.ts"
+      }
+    },
+    {
+      "identifier": "popout",
+      "file": "popout.json",
+      "description": "Detached DiffViewer and TerminalDock popout windows",
+      "windows": [
+        "waylode-popout-*"
+      ],
+      "corePermissions": [
+        "core:event:default",
+        "core:webview:allow-set-webview-zoom",
+        "core:window:allow-available-monitors",
+        "core:window:allow-internal-toggle-maximize",
+        "core:window:allow-is-maximized",
+        "core:window:allow-maximize",
+        "core:window:allow-outer-position",
+        "core:window:allow-outer-size",
+        "core:window:allow-set-badge-count",
+        "core:window:allow-set-position",
+        "core:window:allow-set-size",
+        "core:window:allow-set-title",
+        "core:window:allow-start-dragging"
+      ],
+      "plugins": {
+        "opener": [
+          "opener:allow-default-urls",
+          "opener:allow-open-url"
+        ]
+      },
+      "appCommands": {
+        "mode": "all-invoked",
+        "exclude": []
+      }
+    }
+  ]
+}

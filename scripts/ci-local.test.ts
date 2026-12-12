@@ -223,6 +223,7 @@ describe("a failing gate does not hide the ones after it", () => {
 
   it("runs every later gate after one fails", () => {
     const ran: string[] = [];
+    const expectedToRun = GATES.filter((gate) => skipReason(gate, "darwin") === null).map((gate) => gate.id);
     const outcomes = runGates(GATES, {
       platform: "darwin",
       log: () => {},
@@ -231,11 +232,11 @@ describe("a failing gate does not hide the ones after it", () => {
         return stub(["ipc-contract"])(gate);
       },
     });
-    expect(ran).toEqual(GATES.map((gate) => gate.id));
+    expect(ran).toEqual(expectedToRun);
     expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual([
       "ipc-contract",
     ]);
-    expect(outcomes.filter((o) => o.status === "passed")).toHaveLength(GATES.length - 1);
+    expect(outcomes.filter((o) => o.status === "passed")).toHaveLength(expectedToRun.length - 1);
   });
 
   it("reports every failure in one run, not one per push", () => {
@@ -258,6 +259,7 @@ describe("a gate that could not run never reads like one that passed", () => {
   it("marks the WKWebView sweep skipped off macOS and names it in the summary", () => {
     const outcomes = runGates(GATES, {
       platform: "linux",
+      hasCommand: () => true,
       log: () => {},
       run: () => ({ ok: true, detail: "exit 0", ms: 1 }),
     });
@@ -275,12 +277,38 @@ describe("a gate that could not run never reads like one that passed", () => {
   it("counts a skip apart from a pass in the totals", () => {
     const outcomes = runGates(GATES, {
       platform: "linux",
+      hasCommand: () => true,
       log: () => {},
       run: () => ({ ok: true, detail: "exit 0", ms: 1 }),
     });
     const report = summarize(outcomes);
     expect(report).toContain(`${GATES.length - 1} passed`);
     expect(report).not.toContain(`${GATES.length} passed`);
+  });
+
+  it("runs window-capabilities on all platforms and explicitly skips e2e-popout when tauri-driver is unavailable", () => {
+    const caps = GATES.find((gate) => gate.id === "window-capabilities");
+    expect(caps).toBeDefined();
+    expect(skipReason(caps!, "darwin")).toBeNull();
+    expect(skipReason(caps!, "linux")).toBeNull();
+    expect(skipReason(caps!, "win32")).toBeNull();
+
+    const popout = GATES.find((gate) => gate.id === "e2e-popout");
+    expect(popout).toBeDefined();
+    expect(skipReason(popout!, "darwin", { hasCommand: () => true })).toMatch(/needs linux or win32/);
+    expect(skipReason(popout!, "linux", { hasCommand: () => false })).toMatch(/tauri-driver is unavailable/);
+    expect(skipReason(popout!, "linux", { hasCommand: () => true })).toBeNull();
+    expect(skipReason(popout!, "win32", { hasCommand: () => true })).toBeNull();
+
+    const macOutcomes = runGates(GATES, {
+      platform: "darwin",
+      hasCommand: () => true,
+      log: () => {},
+      run: () => ({ ok: true, detail: "exit 0", ms: 1 }),
+    });
+    expect(macOutcomes.find((o) => o.gate.id === "window-capabilities")?.status).toBe("passed");
+    expect(macOutcomes.find((o) => o.gate.id === "e2e-popout")?.status).toBe("skipped");
+    expect(summarize(macOutcomes)).toContain("not run here: Multi-window popout E2E (tauri-driver)");
   });
 });
 
@@ -1444,8 +1472,10 @@ describe("exit code precedence: a failed gate, then --strict-tree, then a stuck 
 
   it("Tested-tree stays the last line, and the exit code is 4, when only a cleanup is stuck", () => {
     const lines: string[] = [];
+    const allRunnableGates = GATES.map((g) => ({ ...g, onlyOn: undefined, requiresCommand: undefined }));
     const code = execute({
       platform: "darwin",
+      gates: allRunnableGates,
       root,
       scratch: scratchOptions({}),
       readTree: stable,
@@ -1909,7 +1939,8 @@ describe("Tested-tree: appears only for a complete, passing, stable run", () => 
   const evidence = /^Tested-tree: /m;
 
   it("is the last line, with the tree id, when every gate ran and passed on a stable tree", () => {
-    const text = capture({ readTree: stable });
+    const allRunnableGates = GATES.map((g) => ({ ...g, onlyOn: undefined, requiresCommand: undefined }));
+    const text = capture({ readTree: stable, gates: allRunnableGates });
     expect(text).toMatch(evidence);
     expect(text.trimEnd().split("\n").at(-1)).toBe(`Tested-tree: ${A}`);
   });

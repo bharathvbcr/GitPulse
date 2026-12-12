@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import * as checkIpcContract from "./check-ipc-contract.mjs";
+import * as checkWindowCapabilities from "./check-window-capabilities.mjs";
 import * as checkCoverageTypes from "./check-coverage-types.mjs";
 import * as checkReleaseVersion from "./check-release-version.mjs";
 import * as checkReleaseAssets from "./check-release-assets.mjs";
 import * as checkCoverageFloor from "./check-coverage-floor.mjs";
 import * as checkMcpInstall from "./check-mcp-install.mjs";
+import * as e2ePopoutSuite from "./e2e-popout-suite.mjs";
 import * as releaseState from "./release-state.mjs";
 import * as releaseNotes from "./release-notes.mjs";
 import * as testTimezones from "./test-timezones.mjs";
@@ -17,11 +19,13 @@ import * as vendorCrates from "./vendor-crates.mjs";
  */
 const ENTRY_POINTS: Array<[string, { main: (argv: string[]) => number | Promise<number> }]> = [
   ["check-ipc-contract", checkIpcContract],
+  ["check-window-capabilities", checkWindowCapabilities],
   ["check-coverage-types", checkCoverageTypes],
   ["check-release-version", checkReleaseVersion],
   ["check-release-assets", checkReleaseAssets],
   ["check-coverage-floor", checkCoverageFloor],
   ["check-mcp-install", checkMcpInstall],
+  ["e2e-popout-suite", e2ePopoutSuite],
   ["release-notes", releaseNotes],
   ["release-state", releaseState],
   ["test-timezones", testTimezones],

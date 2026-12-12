@@ -8,3 +8,7 @@
  */
 declare const __APP_VERSION__: string;
 declare const __APP_BUILD_ID__: string;
+
+interface Window {
+  __waylodeOpenPopout?: typeof import("./lib/windowing/popout").openPopoutWindow;
+}

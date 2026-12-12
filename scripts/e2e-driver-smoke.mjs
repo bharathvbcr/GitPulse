@@ -332,6 +332,67 @@ export class WebDriverClient {
     return { path: destPath, bytes: png.length };
   }
 
+  /** @returns {Promise<string>} */
+  async getWindowHandle() {
+    if (!this.sessionId) throw new Error("No active WebDriver session");
+    const handle = await this.request("GET", `/session/${this.sessionId}/window`, undefined, 15_000);
+    if (typeof handle !== "string" || !handle) {
+      throw new Error(`WebDriver /window returned invalid handle: ${JSON.stringify(handle)}`);
+    }
+    return handle;
+  }
+
+  /** @returns {Promise<string[]>} */
+  async getWindowHandles() {
+    if (!this.sessionId) throw new Error("No active WebDriver session");
+    const handles = await this.request("GET", `/session/${this.sessionId}/window/handles`, undefined, 15_000);
+    if (!Array.isArray(handles)) {
+      throw new Error(`WebDriver /window/handles returned non-array: ${JSON.stringify(handles)}`);
+    }
+    return handles.map(String);
+  }
+
+  /** @param {string} handle */
+  async switchToWindow(handle) {
+    if (!this.sessionId) throw new Error("No active WebDriver session");
+    await this.request("POST", `/session/${this.sessionId}/window`, { handle }, 15_000);
+  }
+
+  /** @returns {Promise<string[]>} */
+  async closeWindow() {
+    if (!this.sessionId) throw new Error("No active WebDriver session");
+    const remaining = await this.request("DELETE", `/session/${this.sessionId}/window`, undefined, 15_000);
+    return Array.isArray(remaining) ? remaining.map(String) : [];
+  }
+
+  /**
+   * Polls `getWindowHandles()` until a handle absent from `knownHandles` appears.
+   *
+   * @param {Iterable<string>} knownHandles
+   * @param {number} [timeoutMs]
+   * @param {(ms: number) => Promise<void>} [pause]
+   * @returns {Promise<string>}
+   */
+  async waitForNewWindowHandle(
+    knownHandles,
+    timeoutMs = 20_000,
+    pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {
+    const known = new Set(knownHandles);
+    const deadline = Date.now() + timeoutMs;
+    /** @type {string[]} */
+    let lastHandles = [];
+    while (Date.now() < deadline) {
+      lastHandles = await this.getWindowHandles();
+      const added = lastHandles.find((handle) => !known.has(handle));
+      if (added) return added;
+      await pause(150);
+    }
+    throw new Error(
+      `Timed out after ${timeoutMs} ms waiting for a new WebDriver window handle (known=${JSON.stringify([...known])}, seen=${JSON.stringify(lastHandles)})`,
+    );
+  }
+
   async deleteSession() {
     if (!this.sessionId) return;
     const id = this.sessionId;
@@ -411,7 +472,7 @@ export function usage() {
 }
 
 /** Allocates an ephemeral free loopback TCP port. */
-async function freePort() {
+export async function freePort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.unref();
@@ -429,7 +490,7 @@ async function freePort() {
 }
 
 /** @param {string} command @param {string[]} args @param {import("node:child_process").SpawnSyncOptions} [options] */
-function mustExec(command, args, options = {}) {
+export function mustExec(command, args, options = {}) {
   const result = spawnSync(command, args, {
     encoding: "utf8",
     timeout: 30_000,
@@ -443,7 +504,7 @@ function mustExec(command, args, options = {}) {
 }
 
 /** @param {string} program */
-function commandAvailable(program) {
+export function commandAvailable(program) {
   if (path.isAbsolute(program) || program.includes("/") || program.includes("\\")) return existsSync(program);
   const probe = spawnSync(process.platform === "win32" ? "where" : "which", [program], { stdio: "ignore" });
   return probe.status === 0;
@@ -498,7 +559,7 @@ export function ptyProbeForShell(prefix, suffix, platform, shell) {
  * @param {string} content
  * @param {Record<string, string | undefined>} env
  */
-function initFixtureRepo(dir, fileName, content, env) {
+export function initFixtureRepo(dir, fileName, content, env) {
   mkdirSync(dir, { recursive: true });
   const gitArgs = ["-c", "user.name=GitPulse E2E", "-c", "user.email=e2e@gitpulse.local", "-c", "commit.gpgsign=false"];
   mustExec("git", [...gitArgs, "init", "-b", "main"], { cwd: dir, env });
@@ -517,7 +578,7 @@ function initFixtureRepo(dir, fileName, content, env) {
  * @param {import("node:child_process").ChildProcess} child
  * @param {"SIGTERM" | "SIGKILL"} signal
  */
-function killProcessTree(child, signal) {
+export function killProcessTree(child, signal) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   if (typeof child.pid === "number" && child.pid > 1) {
     if (process.platform === "win32") {
@@ -538,7 +599,7 @@ function killProcessTree(child, signal) {
  * @param {import("node:child_process").ChildProcess} [driverProc]
  * @param {() => string} [getDriverOutput]
  */
-async function waitForPortReady(url, deadlineMs, driverProc, getDriverOutput) {
+export async function waitForPortReady(url, deadlineMs, driverProc, getDriverOutput) {
   const start = Date.now();
   while (Date.now() - start < deadlineMs) {
     if (driverProc && (driverProc.exitCode !== null || driverProc.signalCode !== null)) {
@@ -557,7 +618,7 @@ async function waitForPortReady(url, deadlineMs, driverProc, getDriverOutput) {
 }
 
 /** @param {number} ms */
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Lists live processes referencing `marker` across Unix (`ps`) and Windows
@@ -565,10 +626,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {string} marker
  * @returns {string[]}
  */
-function findOrphanProcesses(marker) {
+export function findOrphanProcesses(marker) {
   if (process.platform === "win32") {
     const escaped = marker.replace(/'/g, "''");
-    const ps = `$m = '${escaped}'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($m) -and -not $_.CommandLine.Contains('e2e-driver-smoke') -and -not $_.CommandLine.Contains('Win32_Process') } | ForEach-Object { "$($_.ProcessId) $($_.Name) $($_.CommandLine)" }`;
+    const ps = `$m = '${escaped}'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($m) -and -not $_.CommandLine.Contains('e2e-driver-smoke') -and -not $_.CommandLine.Contains('e2e-popout-suite') -and -not $_.CommandLine.Contains('Win32_Process') } | ForEach-Object { "$($_.ProcessId) $($_.Name) $($_.CommandLine)" }`;
     const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
       encoding: "utf8",
       timeout: 10_000,
@@ -583,7 +644,7 @@ function findOrphanProcesses(marker) {
   if (res.status !== 0) return [];
   return String(res.stdout ?? "")
     .split("\n")
-    .filter((line) => line.includes(marker) && !line.includes("e2e-driver-smoke"))
+    .filter((line) => line.includes(marker) && !line.includes("e2e-driver-smoke") && !line.includes("e2e-popout-suite"))
     .map((line) => line.trim());
 }
 
