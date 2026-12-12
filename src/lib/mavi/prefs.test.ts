@@ -31,7 +31,7 @@ class MemoryStorage implements StorageLike {
 }
 
 describe("mavi prefs clamping and parsing", () => {
-  it("clamps railWidth to 180–380 and changesWidth to 280–640", () => {
+  it("clamps railWidth to 180–380 and changesWidth to 280–920", () => {
     expect(clampRailWidth(50)).toBe(MAVI_RAIL_WIDTH_BOUNDS.min);
     expect(clampRailWidth(999)).toBe(MAVI_RAIL_WIDTH_BOUNDS.max);
     expect(clampRailWidth(260.6)).toBe(261);
@@ -39,7 +39,8 @@ describe("mavi prefs clamping and parsing", () => {
     expect(clampRailWidth(Number.POSITIVE_INFINITY)).toBe(MAVI_RAIL_WIDTH_BOUNDS.default);
 
     expect(clampChangesWidth(100)).toBe(MAVI_CHANGES_WIDTH_BOUNDS.min);
-    expect(clampChangesWidth(900)).toBe(MAVI_CHANGES_WIDTH_BOUNDS.max);
+    expect(clampChangesWidth(900)).toBe(900);
+    expect(clampChangesWidth(1200)).toBe(MAVI_CHANGES_WIDTH_BOUNDS.max);
     expect(clampChangesWidth(412.4)).toBe(412);
     expect(clampChangesWidth(Number.NaN)).toBe(MAVI_CHANGES_WIDTH_BOUNDS.default);
     expect(clampChangesWidth(Number.NEGATIVE_INFINITY)).toBe(MAVI_CHANGES_WIDTH_BOUNDS.default);

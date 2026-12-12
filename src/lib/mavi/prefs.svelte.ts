@@ -16,7 +16,7 @@ export const MAVI_RAIL_WIDTH_BOUNDS = {
 
 export const MAVI_CHANGES_WIDTH_BOUNDS = {
   min: 280,
-  max: 640,
+  max: 920,
   default: 380,
 } as const;
 
