@@ -97,39 +97,57 @@ impl PeerWakeQueue {
     /// Uses a two-phase snapshot-probe-prune lock scope so `still_pending`
     /// (which scans mailbox directories on disk) never holds `self.held` and
     /// concurrent `push` calls never contend on disk I/O. Pruning matches by
-    /// monotonic `seq` so a concurrent re-push for the same `msg_id` survives.
+    /// monotonic `seq` so a concurrent re-push for the same `msg_id` survives,
+    /// rechecks [`WAKE_TTL`] after probing, and returns only wakes that were
+    /// actually probed by `still_pending` (leaving concurrent pushes queued for
+    /// the next poll).
     pub fn pending_for(
         &self,
         session_id: &str,
         provider_session_id: Option<&str>,
         still_pending: impl Fn(&PeerWake) -> bool,
     ) -> Vec<PeerWake> {
+        self.pending_for_with_ttl(session_id, provider_session_id, WAKE_TTL, still_pending)
+    }
+
+    fn pending_for_with_ttl(
+        &self,
+        session_id: &str,
+        provider_session_id: Option<&str>,
+        ttl: Duration,
+        still_pending: impl Fn(&PeerWake) -> bool,
+    ) -> Vec<PeerWake> {
         let candidates: Vec<(u64, PeerWake)> = {
             let Ok(mut state) = self.held.lock() else {
                 return Vec::new();
             };
-            state.held.retain(|h| h.queued_at.elapsed() < WAKE_TTL);
+            state.held.retain(|h| h.queued_at.elapsed() < ttl);
             state.held.iter().map(|h| (h.seq, h.wake.clone())).collect()
         };
         if candidates.is_empty() {
             return Vec::new();
         }
+        let mut live_seqs = Vec::new();
         let mut dead_seqs = Vec::new();
         for (seq, wake) in &candidates {
-            if !still_pending(wake) {
+            if still_pending(wake) {
+                live_seqs.push(*seq);
+            } else {
                 dead_seqs.push(*seq);
             }
         }
         let Ok(mut state) = self.held.lock() else {
             return Vec::new();
         };
-        if !dead_seqs.is_empty() {
-            state.held.retain(|h| !dead_seqs.contains(&h.seq));
-        }
+        state
+            .held
+            .retain(|h| h.queued_at.elapsed() < ttl && !dead_seqs.contains(&h.seq));
         state
             .held
             .iter()
-            .filter(|h| h.wake.targets(session_id, provider_session_id))
+            .filter(|h| {
+                live_seqs.contains(&h.seq) && h.wake.targets(session_id, provider_session_id)
+            })
             .map(|h| h.wake.clone())
             .collect()
     }
@@ -204,15 +222,20 @@ pub struct PeerInboxPending {
     pub auto_wake: Option<bool>,
 }
 
+/// Matches an `agy` peer record bound to `session_id`, canonicalizing legacy
+/// provider aliases (e.g. `"antigravity"` -> `"agy"`) so the stored fast path
+/// selects the exact same first stored record as `list_reconciled_peers`.
 fn matches_agy_tab(record: &crate::engine::agent_bus::PeerRecord, session_id: &str) -> bool {
-    record.provider == "agy" && record.terminal_session_id.as_deref() == Some(session_id)
+    crate::engine::agent_bus::canonical_provider(&record.provider) == "agy"
+        && record.terminal_session_id.as_deref() == Some(session_id)
 }
 
 fn peer_for_tab(repo: &str, session_id: &str) -> Option<crate::engine::agent_bus::PeerRecord> {
     if let Ok(stored) = crate::engine::agent_bus::list_stored_peers(repo) {
         if let Some(record) = stored
             .into_iter()
-            .find(|record| matches_agy_tab(record, session_id))
+            .filter(|record| matches_agy_tab(record, session_id))
+            .min_by(|a, b| a.peer_id.cmp(&b.peer_id))
         {
             return Some(record);
         }
@@ -502,14 +525,24 @@ mod tests {
 
         pushed_tx.send(()).unwrap();
         let pending = handle.join().unwrap();
+        // Concurrent push was not part of the probed snapshot, so it stays queued
+        // rather than being returned unchecked.
         assert_eq!(
             pending
                 .iter()
                 .map(|w| w.msg_id.as_str())
                 .collect::<Vec<_>>(),
-            ["initial", "concurrent"]
+            ["initial"]
         );
         assert_eq!(queue.len(), 2);
+        let follow_up = queue.pending_for("t1", None, |_| true);
+        assert_eq!(
+            follow_up
+                .iter()
+                .map(|w| w.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            ["initial", "concurrent"]
+        );
     }
 
     #[test]
@@ -549,14 +582,32 @@ mod tests {
 
         pushed_tx.send(()).unwrap();
         let pending = handle.join().unwrap();
-        assert_eq!(
-            pending.len(),
-            1,
-            "the newer push must survive stale pruning"
+        assert!(
+            pending.is_empty(),
+            "in-flight call must not return the unprobed replacement"
         );
-        assert_eq!(pending[0].msg_id, "m-aba");
-        assert_eq!(pending[0].from_peer.as_deref(), Some("new-sender"));
-        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.len(), 1, "the newer push must survive stale pruning");
+
+        let follow_up = queue.pending_for("t1", None, |_| true);
+        assert_eq!(follow_up.len(), 1);
+        assert_eq!(follow_up[0].msg_id, "m-aba");
+        assert_eq!(follow_up[0].from_peer.as_deref(), Some("new-sender"));
+    }
+
+    #[test]
+    fn wake_expiring_during_probe_is_pruned_and_not_returned() {
+        let queue = PeerWakeQueue::default();
+        queue.push(wake("m-ttl", "t1"));
+
+        let pending = queue.pending_for_with_ttl("t1", None, Duration::from_millis(15), |_| {
+            std::thread::sleep(Duration::from_millis(25));
+            true
+        });
+        assert!(
+            pending.is_empty(),
+            "wake that expired during still_pending must not be returned"
+        );
+        assert_eq!(queue.len(), 0, "expired wake must be pruned from the queue");
     }
 
     #[test]
@@ -579,6 +630,76 @@ mod tests {
         assert_eq!(
             after, before,
             "stored agy peer must resolve via list_stored_peers without spawning git worktree list"
+        );
+    }
+
+    #[test]
+    fn legacy_antigravity_peer_canonicalizes_and_matches_reconciled_order() {
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(repo_dir.path());
+
+        // Seed two stored rows, then rewrite `peers.json` on disk to simulate
+        // a legacy `"antigravity"` row alongside a later `"agy"` row bound to
+        // the same `terminal_session_id`.
+        crate::engine::agent_bus::upsert_peer(
+            repo,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some("agy:a-legacy-first".into()),
+                provider: "agy".into(),
+                surface: "terminal".into(),
+                terminal_session_id: Some("term-dup".into()),
+                worktree_path: repo.into(),
+                auto_wake: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::engine::agent_bus::upsert_peer(
+            repo,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some("agy:b-later-second".into()),
+                provider: "agy".into(),
+                surface: "terminal".into(),
+                terminal_session_id: Some("term-other".into()),
+                worktree_path: repo.into(),
+                auto_wake: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let peers_path = repo_dir.path().join(".git/gitpulse/lanes/peers.json");
+        let raw = std::fs::read_to_string(&peers_path).unwrap();
+        let patched = raw
+            .replacen("\"provider\": \"agy\"", "\"provider\": \"antigravity\"", 1)
+            .replacen(
+                "\"terminal_session_id\": \"term-other\"",
+                "\"terminal_session_id\": \"term-dup\"",
+                1,
+            );
+        assert_ne!(raw, patched, "expected peers.json fixture to be rewritten");
+        std::fs::write(&peers_path, patched).unwrap();
+
+        let reconciled_match = crate::engine::agent_bus::list_reconciled_peers(repo)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.record)
+            .find(|r| r.provider == "agy" && r.terminal_session_id.as_deref() == Some("term-dup"))
+            .expect("reconciled lookup should find legacy antigravity row");
+        let fast_match = peer_for_tab(repo, "term-dup").expect("stored fast path should match");
+        assert_eq!(fast_match.peer_id, "agy:a-legacy-first");
+        assert_eq!(fast_match.peer_id, reconciled_match.peer_id);
+
+        assert_eq!(set_auto_wake(repo, "term-dup", true), Ok(true));
+        let stored_after = crate::engine::agent_bus::list_stored_peers(repo).unwrap();
+        let legacy_after = stored_after
+            .iter()
+            .find(|r| r.peer_id == "agy:a-legacy-first")
+            .unwrap();
+        assert!(
+            legacy_after.auto_wake,
+            "set_auto_wake must update the same first peer record"
         );
     }
 }

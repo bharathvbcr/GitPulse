@@ -1519,6 +1519,15 @@ impl TerminalSessions {
                 );
             }));
     }
+
+    /// Creates a registry whose control pool has custom concurrency and queue
+    /// capacity so tests can deterministically verify control-pool dispatch.
+    #[cfg(test)]
+    pub(crate) fn with_control_executor_for_test(max_threads: usize, capacity: usize) -> Self {
+        let mut sessions = Self::default();
+        sessions.control = Executor::new("control", max_threads, capacity, CONTROL_IDLE);
+        sessions
+    }
 }
 
 #[cfg(unix)]

@@ -912,7 +912,7 @@ pub async fn cmd_terminal_grant_to_parent(
 mod peer_inbox_control_pool_tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tauri::Manager;
 
     #[test]
@@ -934,8 +934,11 @@ mod peer_inbox_control_pool_tests {
         )
         .unwrap();
 
+        // Use a 1-thread, 1-slot control pool so we can deterministically prove
+        // both commands submit to `state.control` (not synchronously on the
+        // Tokio worker and not on `tokio::task::spawn_blocking`).
         let app = tauri::test::mock_builder()
-            .manage(crate::terminal::TerminalSessions::default())
+            .manage(crate::terminal::TerminalSessions::with_control_executor_for_test(1, 1))
             .manage(crate::desktop::DesktopState::default())
             .build(crate::context())
             .unwrap();
@@ -947,8 +950,72 @@ mod peer_inbox_control_pool_tests {
             .unwrap();
 
         rt.block_on(async {
-            // Saturate the single Tokio blocking thread so any command routed through
-            // `tokio::task::spawn_blocking` / `off_thread` would deadlock here.
+            // 1. Deterministically saturate the 1-thread, 1-slot control pool.
+            let (ctrl_started_tx, ctrl_started_rx) = mpsc::channel::<()>();
+            let (ctrl_release_tx, ctrl_release_rx) = mpsc::channel::<()>();
+            let sessions_for_worker = app.state::<crate::terminal::TerminalSessions>().inner().clone();
+            let ctrl_worker = tokio::spawn(async move {
+                crate::terminal::control_async(&sessions_for_worker, "test_hold_worker", move |_| {
+                    let _ = ctrl_started_tx.send(());
+                    let _ = ctrl_release_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(())
+                })
+                .await
+            });
+            // Yield so the spawned task polls and submits to the control pool.
+            let mut ctrl_started = false;
+            for _ in 0..100 {
+                if ctrl_started_rx.try_recv().is_ok() {
+                    ctrl_started = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(ctrl_started, "control pool worker occupier should start");
+
+            // Fill the sole queued slot on the control pool.
+            let sessions_for_queue = app.state::<crate::terminal::TerminalSessions>().inner().clone();
+            let ctrl_queued = tokio::spawn(async move {
+                crate::terminal::control_async(&sessions_for_queue, "test_fill_queue", |_| Ok(()))
+                    .await
+            });
+            tokio::task::yield_now().await;
+
+            // Both peer-inbox commands MUST be rejected while the control pool is full.
+            // A synchronous Tokio-worker implementation or `spawn_blocking` dispatch
+            // would succeed here and fail these assertions.
+            let pending_when_full = cmd_peer_inbox_pending(
+                app.state::<crate::terminal::TerminalSessions>(),
+                app.state::<crate::desktop::DesktopState>(),
+                "term-pool".into(),
+                None,
+                Some(repo.clone()),
+            )
+            .await;
+            assert!(
+                pending_when_full.is_err(),
+                "cmd_peer_inbox_pending must dispatch via terminal control pool (got {pending_when_full:?})"
+            );
+
+            let wake_when_full = cmd_peer_set_auto_wake(
+                app.state::<crate::terminal::TerminalSessions>(),
+                repo.clone(),
+                "term-pool".into(),
+                true,
+            )
+            .await;
+            assert!(
+                wake_when_full.is_err(),
+                "cmd_peer_set_auto_wake must dispatch via terminal control pool (got {wake_when_full:?})"
+            );
+
+            // Release the control pool blockers and wait for the pool to drain.
+            let _ = ctrl_release_tx.send(());
+            ctrl_worker.await.unwrap().unwrap();
+            ctrl_queued.await.unwrap().unwrap();
+
+            // 2. Now saturate the single Tokio blocking thread so any command routed
+            // through `tokio::task::spawn_blocking` / `off_thread` would deadlock.
             let (started_tx, started_rx) = mpsc::channel::<()>();
             let (release_tx, release_rx) = mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -958,21 +1025,6 @@ mod peer_inbox_control_pool_tests {
             started_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("blocking pool occupier should start");
-
-            // Track async heartbeat ticks on the single-threaded Tokio worker to prove
-            // peer-inbox commands do not starve the worker thread.
-            let heartbeat = tokio::spawn(async {
-                let mut max_lag = Duration::ZERO;
-                for _ in 0..5 {
-                    let tick = Instant::now();
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    let lag = tick.elapsed().saturating_sub(Duration::from_millis(5));
-                    if lag > max_lag {
-                        max_lag = lag;
-                    }
-                }
-                max_lag
-            });
 
             let pending = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1017,12 +1069,6 @@ mod peer_inbox_control_pool_tests {
             .expect("second cmd_peer_inbox_pending must not wait behind saturated spawn_blocking")
             .expect("second cmd_peer_inbox_pending should succeed");
             assert_eq!(pending_after.auto_wake, Some(true));
-
-            let max_lag = heartbeat.await.unwrap();
-            assert!(
-                max_lag < Duration::from_secs(1),
-                "single-threaded Tokio worker should stay responsive (max_lag={max_lag:?})"
-            );
 
             let _ = release_tx.send(());
             blocker.await.unwrap();
