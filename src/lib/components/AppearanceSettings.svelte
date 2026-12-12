@@ -69,6 +69,7 @@
 
   const THEME_OPTIONS: readonly { value: ThemePreference; label: string; title: string }[] = [
     { value: "system", label: "System", title: "Follow the operating system appearance" },
+    { value: "schedule", label: "Schedule", title: "Switch between light and dark themes on a daily schedule" },
     { value: "light", label: "Light", title: "Always use the light theme" },
     { value: "dark", label: "Dark", title: "Always use the dark theme" },
   ];

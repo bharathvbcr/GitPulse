@@ -11,6 +11,7 @@ import {
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
   appearanceNotes,
+  effectiveBackdrop,
   installAppearance,
   nearestPreset,
   planAppearance,
@@ -607,5 +608,43 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const gildedDark = planAppearance(prefs({ logoPalette: "gilded" }), mac);
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
+  });
+});
+
+describe("day/night backdrop pairing (backdropByAppearance)", () => {
+  it("sanitizes per-appearance backdrop slots and drops unknown IDs back to null", () => {
+    const clean = sanitizeAppearance({
+      backdrop: "aurora",
+      backdropByAppearance: {
+        light: "spring-botanical",
+        dark: "not-a-real-backdrop",
+      },
+    });
+    expect(clean.backdropByAppearance).toEqual({
+      light: "spring-botanical",
+      dark: null,
+    });
+  });
+
+  it("falls back to prefs.backdrop when the active appearance slot is null", () => {
+    const base = prefs({
+      backdrop: "neural",
+      backdropByAppearance: { light: "linen-grid", dark: null },
+    });
+    expect(effectiveBackdrop(base, "light")).toBe("linen-grid");
+    expect(effectiveBackdrop(base, "dark")).toBe("neural");
+  });
+
+  it("switches the rendered --gp-backdrop SVG between light and dark plans", () => {
+    const paired = prefs({
+      backdrop: "none",
+      backdropByAppearance: { light: "spring-botanical", dark: "winter-frost" },
+    });
+    const lightPlan = planAppearance(paired, macLight);
+    const darkPlan = planAppearance(paired, mac);
+
+    expect(lightPlan.vars["--gp-backdrop"]).toContain("data:image/svg+xml");
+    expect(darkPlan.vars["--gp-backdrop"]).toContain("data:image/svg+xml");
+    expect(lightPlan.vars["--gp-backdrop"]).not.toBe(darkPlan.vars["--gp-backdrop"]);
   });
 });

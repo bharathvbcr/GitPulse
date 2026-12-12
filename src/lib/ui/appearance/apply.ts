@@ -104,6 +104,12 @@ export interface AppearancePrefs {
    */
   readonly backdrop: BackdropId;
   /**
+   * Per-appearance wallpaper slots so Day (light) and Night (dark) modes each
+   * keep their own paired backdrop alongside `customThemeByAppearance`. A `null`
+   * slot falls back to `backdrop`.
+   */
+  readonly backdropByAppearance?: Readonly<Record<Appearance, BackdropId | null>>;
+  /**
    * How strongly the wallpaper shows, 0.1..1 (`WALLPAPER_INTENSITY_RANGE`). Below 1 the picture
    * (still or moving) is faded toward the theme's ground colour; 1 writes nothing.
    */
@@ -142,6 +148,7 @@ export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   fieldHue: 0,
   reduceTransparency: false,
   backdrop: "none",
+  backdropByAppearance: { dark: null, light: null },
   wallpaperIntensity: 1,
   wallpaperMotion: false,
   savedThemes: [],
@@ -229,6 +236,14 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     dark: darkTheme?.appearance === "dark" ? darkTheme : singleTheme?.appearance === "dark" ? singleTheme : null,
     light: lightTheme?.appearance === "light" ? lightTheme : singleTheme?.appearance === "light" ? singleTheme : null,
   };
+  const rawBackdropByApp =
+    typeof raw.backdropByAppearance === "object" && raw.backdropByAppearance !== null
+      ? (raw.backdropByAppearance as Readonly<Record<string, unknown>>)
+      : {};
+  const backdropByAppearance: Record<Appearance, BackdropId | null> = {
+    dark: isBackdropId(rawBackdropByApp.dark) ? rawBackdropByApp.dark : null,
+    light: isBackdropId(rawBackdropByApp.light) ? rawBackdropByApp.light : null,
+  };
   return {
     accent: isAccentId(raw.accent) ? raw.accent : APPEARANCE_DEFAULTS.accent,
     customAccent: custom ? formatHex(custom) : "",
@@ -248,6 +263,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     fieldHue: normalizeHue(finite(raw.fieldHue, 0)),
     reduceTransparency: raw.reduceTransparency === true,
     backdrop: isBackdropId(raw.backdrop) ? raw.backdrop : APPEARANCE_DEFAULTS.backdrop,
+    backdropByAppearance,
     wallpaperIntensity: clamp(
       finite(raw.wallpaperIntensity, APPEARANCE_DEFAULTS.wallpaperIntensity),
       WALLPAPER_INTENSITY_RANGE.min,
@@ -610,11 +626,12 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
 
     // Wallpaper. Painted beneath the shell veil (app.css), where the material
     // model's white/black-desktop proof already covers any picture.
-    const url = backdropUrl(prefs.backdrop, context.customBackdrop);
+    const activeBackdrop = effectiveBackdrop(prefs, theme);
+    const url = backdropUrl(activeBackdrop, context.customBackdrop);
     const css = url === null ? null : backdropCssValue(url);
     if (css !== null) {
       vars["--gp-backdrop"] = css;
-      attributes["data-backdrop"] = prefs.backdrop;
+      attributes["data-backdrop"] = activeBackdrop;
       // Fades the picture, still or moving, toward the ground colour by the
       // same amount, so a gate flip between the two never changes brightness.
       const dim = backdropDim(prefs.wallpaperIntensity);
@@ -635,7 +652,7 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           text: `Material intensity is ${Math.round(intensity * 100)}%, which covers the wallpaper. Lower it to let the picture through.`,
         });
       }
-    } else if (prefs.backdrop === "custom") {
+    } else if (activeBackdrop === "custom") {
       const status = context.customBackdrop?.status ?? "loading";
       if (status !== "loading") {
         notes.push({
@@ -648,7 +665,7 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         });
       }
     }
-  } else if (prefs.backdrop !== "none") {
+  } else if (effectiveBackdrop(prefs, theme) !== "none") {
     notes.push({
       id: "backdrop-host",
       tone: "info",
@@ -670,6 +687,14 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
 export function backdropDim(intensity: number): number {
   const held = clamp(finite(intensity, 1), WALLPAPER_INTENSITY_RANGE.min, WALLPAPER_INTENSITY_RANGE.max);
   return Number((1 - held).toFixed(3));
+}
+
+/** Resolves the wallpaper in force for `appearance`: its own slot first, falling back to `backdrop`. */
+export function effectiveBackdrop(
+  prefs: Pick<AppearancePrefs, "backdrop" | "backdropByAppearance">,
+  appearance: Appearance,
+): BackdropId {
+  return prefs.backdropByAppearance?.[appearance] ?? prefs.backdrop;
 }
 
 /** The URL a wallpaper choice draws, or null when there is nothing to draw (yet). */

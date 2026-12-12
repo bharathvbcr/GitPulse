@@ -30,6 +30,8 @@ import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
+import { effectiveBackdrop } from "./apply";
+import type { Appearance } from "../color/derive";
 import type { WallpaperState } from "./wallpaperStore";
 
 /** Load per logical core at or under which the host counts as quiet. */
@@ -316,10 +318,12 @@ export function renderMotion(
 export interface MotionSources {
   readonly prefs: Readable<{
     readonly backdrop: BackdropId;
+    readonly backdropByAppearance?: Readonly<Record<Appearance, BackdropId | null>>;
     readonly wallpaperMotion: boolean;
     /** The app's own Reduce Motion, read here so the gate needs no component to stamp it. */
     readonly reduceMotion: boolean;
   }>;
+  readonly theme?: Readable<Appearance>;
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
@@ -371,8 +375,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const evaluate = () => {
     const prefs = get(sources.prefs);
     const custom = get(sources.custom);
-    const plan = motionPlan(prefs.backdrop, custom);
-    const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
+    const activeBackdrop = sources.theme ? effectiveBackdrop(prefs, get(sources.theme)) : prefs.backdrop;
+    const plan = motionPlan(activeBackdrop, custom);
+    const wanted = prefs.wallpaperMotion && activeBackdrop !== "none";
     // Only a window that draws the wallpaper moves it: the main window carries
     // `html.macos` (main.ts); the menu-bar popover loads these stores but never
     // draws a wallpaper, and must not decode a video nobody can see.
@@ -408,6 +413,7 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
 
   const stops: (() => void)[] = [];
   stops.push(sources.prefs.subscribe(() => evaluate()));
+  if (sources.theme) stops.push(sources.theme.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
   stops.push(sources.custom.subscribe(() => evaluate()));
   stops.push(

@@ -61,9 +61,16 @@ describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("built-in wallpap
 });
 
 describe("wallpaper ids and URLs", () => {
-  it("lists every built-in once, with a label", () => {
+  it("lists every built-in once, with a label, tone, and first-party provenance", () => {
     expect(BUILTIN_BACKDROPS.map((entry) => entry.id)).toEqual([...BUILTIN_BACKDROP_IDS]);
-    for (const entry of BUILTIN_BACKDROPS) expect(entry.label.trim()).not.toBe("");
+    for (const entry of BUILTIN_BACKDROPS) {
+      expect(entry.label.trim()).not.toBe("");
+      expect(["dark", "light"]).toContain(entry.tone);
+      expect(entry.provenance.author.trim()).not.toBe("");
+      expect(entry.provenance.license.trim()).not.toBe("");
+    }
+    expect(BUILTIN_BACKDROPS.some((entry) => entry.tone === "light")).toBe(true);
+    expect(BUILTIN_BACKDROPS.some((entry) => entry.tone === "dark")).toBe(true);
   });
 
   it("recognises only the known ids", () => {

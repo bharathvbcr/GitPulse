@@ -49,6 +49,27 @@ const DB_VERSION = 1;
 const STORE = "images";
 const KEY = "custom";
 
+/** License and attribution provenance recorded for a user-imported wallpaper. */
+export interface WallpaperProvenance {
+  readonly author: string;
+  readonly license: string;
+  readonly sourceUrl?: string;
+}
+
+const SAFE_SOURCE_URL = /^https?:\/\/[^\s]+$/i;
+
+/** Sanitizes user-supplied or stored provenance metadata; returns undefined when empty. */
+export function sanitizeProvenance(value: unknown): WallpaperProvenance | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const author = typeof raw.author === "string" ? raw.author.trim().slice(0, 120) : "";
+  const license = typeof raw.license === "string" ? raw.license.trim().slice(0, 64) : "";
+  const rawUrl = typeof raw.sourceUrl === "string" ? raw.sourceUrl.trim().slice(0, 300) : "";
+  const sourceUrl = rawUrl !== "" && SAFE_SOURCE_URL.test(rawUrl) ? rawUrl : undefined;
+  if (author === "" && license === "" && sourceUrl === undefined) return undefined;
+  return sourceUrl === undefined ? { author, license } : { author, license, sourceUrl };
+}
+
 export interface StoredWallpaper {
   /**
    * The still: the re-encoded image, or a video's first frame. Saved as bytes
@@ -72,6 +93,8 @@ export interface StoredWallpaper {
   readonly video?: ArrayBuffer;
   /** The video's media type, so the bytes play back as what they are. */
   readonly videoType?: string;
+  /** Optional author, SPDX license, and source URL provenance for attribution. */
+  readonly provenance?: WallpaperProvenance;
 }
 
 export type WallpaperState =
@@ -87,6 +110,8 @@ export type WallpaperState =
       readonly height: number;
       /** The video's object URL, or null for an image. `url` is the still either way. */
       readonly videoUrl: string | null;
+      /** Optional author, license, and source URL recorded for this wallpaper. */
+      readonly provenance?: WallpaperProvenance;
     };
 
 export type WallpaperRefusal = { readonly ok: false; readonly reason: string };
@@ -267,6 +292,17 @@ async function withStore<T>(
 export function isStored(value: unknown): value is StoredWallpaper {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Record<string, unknown>;
+  const validProvenance =
+    record.provenance === undefined ||
+    (typeof record.provenance === "object" &&
+      record.provenance !== null &&
+      !Array.isArray(record.provenance) &&
+      ((record.provenance as Record<string, unknown>).author === undefined ||
+        typeof (record.provenance as Record<string, unknown>).author === "string") &&
+      ((record.provenance as Record<string, unknown>).license === undefined ||
+        typeof (record.provenance as Record<string, unknown>).license === "string") &&
+      ((record.provenance as Record<string, unknown>).sourceUrl === undefined ||
+        typeof (record.provenance as Record<string, unknown>).sourceUrl === "string"));
   return (
     (record.blob instanceof Blob ||
       (record.blob instanceof ArrayBuffer && typeof record.blobType === "string" && record.blobType.startsWith("image/"))) &&
@@ -274,7 +310,8 @@ export function isStored(value: unknown): value is StoredWallpaper {
     typeof record.width === "number" &&
     typeof record.height === "number" &&
     (record.video === undefined ||
-      (record.video instanceof ArrayBuffer && typeof record.videoType === "string" && record.videoType.startsWith("video/")))
+      (record.video instanceof ArrayBuffer && typeof record.videoType === "string" && record.videoType.startsWith("video/"))) &&
+    validProvenance
   );
 }
 
@@ -297,6 +334,7 @@ function publish(stored: StoredWallpaper | null): void {
     stored.blob instanceof Blob ? stored.blob : new Blob([stored.blob], { type: stored.blobType }),
   );
   currentVideoUrl = stored.video ? URL.createObjectURL(new Blob([stored.video], { type: stored.videoType })) : null;
+  const provenance = sanitizeProvenance(stored.provenance);
   state.set({
     status: "ready",
     url: currentUrl,
@@ -304,6 +342,7 @@ function publish(stored: StoredWallpaper | null): void {
     width: stored.width,
     height: stored.height,
     videoUrl: currentVideoUrl,
+    ...(provenance === undefined ? {} : { provenance }),
   });
 }
 
@@ -338,7 +377,10 @@ export const customWallpaper: Readable<WallpaperState> = readable<WallpaperState
  * Re-encodes and stores `file`, then publishes it. Resolves with a refusal the
  * settings row can show; it only throws for a defect, never for a bad file.
  */
-export async function saveWallpaper(file: File): Promise<{ readonly ok: true } | WallpaperRefusal> {
+export async function saveWallpaper(
+  file: File,
+  provenance?: WallpaperProvenance,
+): Promise<{ readonly ok: true } | WallpaperRefusal> {
   const allowed = checkWallpaperFile(file);
   if (!allowed.ok) return allowed;
   let encoded: { blob: Blob; width: number; height: number };
@@ -359,6 +401,7 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
   } catch (error) {
     return { ok: false, reason: `Couldn't read the encoded picture: ${message(error)}` };
   }
+  const cleanProvenance = sanitizeProvenance(provenance);
   let stored: StoredWallpaper = {
     blob: still,
     blobType: encoded.blob.type || "image/jpeg",
@@ -366,6 +409,7 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
     width: encoded.width,
     height: encoded.height,
     savedAt: Date.now(),
+    ...(cleanProvenance === undefined ? {} : { provenance: cleanProvenance }),
   };
   if (allowed.kind === "video") {
     try {
@@ -380,6 +424,31 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
     return { ok: false, reason: `Couldn't save the wallpaper: ${message(error)}` };
   }
   publish(stored);
+  return { ok: true };
+}
+
+/** Updates only the provenance metadata on the currently stored custom wallpaper. */
+export async function updateWallpaperProvenance(
+  provenance: WallpaperProvenance | null,
+): Promise<{ readonly ok: true } | WallpaperRefusal> {
+  let existing: unknown;
+  try {
+    existing = await withStore<unknown>("readonly", (store) => store.get(KEY));
+  } catch (error) {
+    return { ok: false, reason: `Couldn't read the stored wallpaper: ${message(error)}` };
+  }
+  if (!isStored(existing)) {
+    return { ok: false, reason: "No custom wallpaper is currently stored." };
+  }
+  const clean = provenance === null ? undefined : sanitizeProvenance(provenance);
+  const { provenance: _dropped, ...base } = existing;
+  const updated: StoredWallpaper = clean === undefined ? base : { ...base, provenance: clean };
+  try {
+    await withStore("readwrite", (store) => store.put(updated, KEY));
+  } catch (error) {
+    return { ok: false, reason: `Couldn't save the attribution: ${message(error)}` };
+  }
+  publish(updated);
   return { ok: true };
 }
 

@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -1182,7 +1182,18 @@ function createInterfaceStore() {
         nativeGlass: false,
         highRefresh: false,
       })),
-    setBackdrop: (backdrop: BackdropId) => patch({ backdrop }),
+    setBackdrop: (backdrop: BackdropId, appearance?: Appearance) =>
+      patch((prefs) => {
+        const slot = appearance ?? get(themeStore);
+        return {
+          backdrop,
+          backdropByAppearance: {
+            dark: prefs.backdropByAppearance?.dark ?? null,
+            light: prefs.backdropByAppearance?.light ?? null,
+            [slot]: backdrop,
+          },
+        };
+      }),
     /** 0.1..1; held to the range, so a stray value can only fade, never brighten. */
     setWallpaperIntensity: (intensity: number) =>
       patch({
@@ -1196,11 +1207,14 @@ function createInterfaceStore() {
     setLogoPalette: (logoPalette: BrandLogoPalette) => patch({ logoPalette }),
     /**
      * Applies a built-in preset: its theme, wallpaper and material, and switches
-     * the window to the preset's appearance, because a theme only draws in its own.
+     * the window to the preset's appearance unless Day/Night Schedule is active
+     * (in which case it updates the matching day or night slot in place).
      */
     applyPreset: (preset: ThemePreset) => {
       patch((prefs) => presetPatch(preset, prefs));
-      themeStore.setTheme(preset.theme.appearance);
+      if (themeStore.preference() !== "schedule") {
+        themeStore.setTheme(preset.theme.appearance);
+      }
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
     applyTheme: (theme: GitPulseTheme) => {
@@ -1520,6 +1534,7 @@ installAppearance({
 // host's power and load among them) and owns the one layer that moves.
 installWallpaperMotion({
   prefs: interfaceStore,
+  theme: themeStore,
   platform: hostPlatform,
   custom: customWallpaper,
   pulse: hostLoadPulse,

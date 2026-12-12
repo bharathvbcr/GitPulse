@@ -33,8 +33,30 @@ export const BUILTIN_BACKDROP_IDS = [
   "orbit",
   "skyline",
   "warp",
+  "linen-grid",
+  "spring-botanical",
+  "summer-horizon",
+  "autumn-canopy",
+  "winter-frost",
+  "festive-lantern",
 ] as const;
 export type BuiltinBackdropId = (typeof BUILTIN_BACKDROP_IDS)[number];
+
+/** Visual luminance family of a built-in backdrop, used for Light/Dark filtering. */
+export type BackdropTone = "dark" | "light";
+
+/** Explicit authorship and SPDX license provenance for a wallpaper asset. */
+export interface BackdropProvenance {
+  readonly author: string;
+  readonly license: string;
+  readonly sourceUrl?: string;
+}
+
+/** First-party provenance shared by all procedural SVGs generated in this module. */
+export const FIRST_PARTY_BACKDROP_PROVENANCE: BackdropProvenance = {
+  author: "Waylode Original SVG",
+  license: "MIT OR Apache-2.0",
+};
 
 /** `none`, one of the built-ins, or the reader's own image (kept in IndexedDB). */
 export type BackdropId = "none" | BuiltinBackdropId | "custom";
@@ -51,20 +73,28 @@ export interface BuiltinBackdrop {
   readonly id: BuiltinBackdropId;
   readonly label: string;
   readonly description: string;
+  readonly tone: BackdropTone;
+  readonly provenance: BackdropProvenance;
 }
 
 export const BUILTIN_BACKDROPS: readonly BuiltinBackdrop[] = [
-  { id: "neural", label: "Neural HUD", description: "A node graph under heads-up display rings, in cyan." },
-  { id: "reactor", label: "Reactor", description: "A glowing ringed core on red and gold plating." },
-  { id: "hex", label: "Hex plate", description: "Hexagonal armour plating, lit in red." },
-  { id: "circuit", label: "Circuit", description: "Phosphor-green circuit traces." },
-  { id: "horizon", label: "Horizon", description: "A retro sun over a perspective grid." },
-  { id: "scanlines", label: "CRT", description: "Amber phosphor scanlines with a curved-glass glow." },
-  { id: "blueprint", label: "Blueprint", description: "A drafting grid with dimension lines and a part outline." },
-  { id: "nebula", label: "Nebula", description: "A starfield with violet and teal gas clouds." },
-  { id: "orbit", label: "Orbit", description: "A ringed planet with orbit tracks and a small moon." },
-  { id: "skyline", label: "Skyline", description: "A neon city skyline at night." },
-  { id: "warp", label: "Warp", description: "Star streaks rushing toward a bright centre." },
+  { id: "neural", label: "Neural HUD", description: "A node graph under heads-up display rings, in cyan.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "reactor", label: "Reactor", description: "A glowing ringed core on red and gold plating.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "hex", label: "Hex plate", description: "Hexagonal armour plating, lit in red.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "circuit", label: "Circuit", description: "Phosphor-green circuit traces.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "horizon", label: "Horizon", description: "A retro sun over a perspective grid.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "scanlines", label: "CRT", description: "Amber phosphor scanlines with a curved-glass glow.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "blueprint", label: "Blueprint", description: "A drafting grid with dimension lines and a part outline.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "nebula", label: "Nebula", description: "A starfield with violet and teal gas clouds.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "orbit", label: "Orbit", description: "A ringed planet with orbit tracks and a small moon.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "skyline", label: "Skyline", description: "A neon city skyline at night.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "warp", label: "Warp", description: "Star streaks rushing toward a bright centre.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "linen-grid", label: "Linen Grid", description: "Warm woven paper-linen geometry with soft sky rings for daylight.", tone: "light", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "spring-botanical", label: "Botanical Wash", description: "Soft spring botanical foliage and petal washes on pale ivory.", tone: "light", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "summer-horizon", label: "Sunlit Horizon", description: "A warm summer sun wash over gentle coastal horizon bands.", tone: "light", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "autumn-canopy", label: "Autumn Canopy", description: "Layered amber and russet foliage canopy under twilight.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "winter-frost", label: "Frost Lattice", description: "Crisp crystalline frost facets and ice-blue geometry.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
+  { id: "festive-lantern", label: "Lantern Glow", description: "Warm golden festive lanterns and soft bokeh against evening slate.", tone: "dark", provenance: FIRST_PARTY_BACKDROP_PROVENANCE },
 ];
 
 // --- drawing helpers ---------------------------------------------------------
@@ -445,6 +475,153 @@ function warp(): string {
   );
 }
 
+function linenGrid(): string {
+  const step = 48;
+  return svg(
+    `<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f8f5ef"/><stop offset=".55" stop-color="#efeae0"/><stop offset="1" stop-color="#e5edf2"/></linearGradient>` +
+      `<pattern id="weave" width="${step}" height="${step}" patternUnits="userSpaceOnUse"><path d="M${step} 0H0V${step}" fill="none" stroke="#8aa8bf" stroke-opacity=".22" stroke-width="1"/><path d="M0 ${step / 2}H${step}M${step / 2} 0V${step}" fill="none" stroke="#b8aa94" stroke-opacity=".14" stroke-width="1"/></pattern>` +
+      `<radialGradient id="halo" cx="62%" cy="42%" r="48%"><stop offset="0" stop-color="#7dd3fc" stop-opacity=".28"/><stop offset=".6" stop-color="#bae6fd" stop-opacity=".12"/><stop offset="1" stop-color="#bae6fd" stop-opacity="0"/></radialGradient>`,
+    `<rect width="${W}" height="${H}" fill="url(#bg)"/>` +
+      `<rect width="${W}" height="${H}" fill="url(#weave)"/>` +
+      `<rect width="${W}" height="${H}" fill="url(#halo)"/>` +
+      `<g fill="none" stroke="#6ea8c7" stroke-opacity=".24" stroke-width="1.5">` +
+      `<circle cx="1020" cy="440" r="220"/><circle cx="1020" cy="440" r="320" stroke-dasharray="6 12"/>` +
+      `</g>`,
+  );
+}
+
+function springBotanical(): string {
+  const random = rng(0x5b07);
+  let petals = "";
+  for (let i = 0; i < 28; i += 1) {
+    const cx = random() * W;
+    const cy = random() * H;
+    const rx = 45 + random() * 95;
+    const ry = 18 + random() * 34;
+    const angle = Math.round(-60 + random() * 120);
+    const color = i % 3 === 0 ? "#86c8a0" : i % 3 === 1 ? "#a7d7c5" : "#f2c6c2";
+    petals += `<ellipse cx="${n(cx)}" cy="${n(cy)}" rx="${n(rx)}" ry="${n(ry)}" fill="${color}" fill-opacity="${n(0.14 + random() * 0.14)}" transform="rotate(${angle} ${n(cx)} ${n(cy)})"/>`;
+  }
+  const stems =
+    `<path d="M180 1000 Q 320 680 540 420 T 880 120" fill="none" stroke="#5b9a72" stroke-opacity=".22" stroke-width="3"/>` +
+    `<path d="M1320 1000 Q 1160 660 1020 400 T 760 80" fill="none" stroke="#6aa68c" stroke-opacity=".2" stroke-width="2.5"/>`;
+  return svg(
+    `<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f4f8f3"/><stop offset=".55" stop-color="#eaf3ec"/><stop offset="1" stop-color="#f6efe8"/></linearGradient>` +
+      `<radialGradient id="sun" cx="25%" cy="22%" r="55%"><stop offset="0" stop-color="#fff8d6" stop-opacity=".65"/><stop offset="1" stop-color="#fff8d6" stop-opacity="0"/></radialGradient>`,
+    `<rect width="${W}" height="${H}" fill="url(#bg)"/>` +
+      `<rect width="${W}" height="${H}" fill="url(#sun)"/>` +
+      petals +
+      stems,
+  );
+}
+
+function summerHorizon(): string {
+  const horizonY = 620;
+  let ripples = "";
+  for (let i = 1; i <= 9; i += 1) {
+    const y = horizonY + i * 36;
+    const span = 260 + i * 75;
+    ripples += `<path d="M${n(W / 2 - span)} ${y}H${n(W / 2 + span)}" stroke="#d98a3c" stroke-opacity="${n(0.32 - i * 0.025)}" stroke-width="2"/>`;
+  }
+  return svg(
+    `<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e8f3fb"/><stop offset=".48" stop-color="#faeed7"/><stop offset=".62" stop-color="#f8d7a8"/><stop offset=".62" stop-color="#f2e6d3"/><stop offset="1" stop-color="#e7d6be"/></linearGradient>` +
+      `<radialGradient id="sun" cx="50%" cy="60%" r="36%"><stop offset="0" stop-color="#ffbe6b" stop-opacity=".8"/><stop offset=".5" stop-color="#f59e42" stop-opacity=".35"/><stop offset="1" stop-color="#f59e42" stop-opacity="0"/></radialGradient>`,
+    `<rect width="${W}" height="${H}" fill="url(#sky)"/>` +
+      `<rect width="${W}" height="${H}" fill="url(#sun)"/>` +
+      `<circle cx="${W / 2}" cy="${horizonY}" r="185" fill="#f7b25c" fill-opacity=".5"/>` +
+      `<rect y="${horizonY}" width="${W}" height="${H - horizonY}" fill="#f1e4cf" fill-opacity=".86"/>` +
+      `<path d="M0 ${horizonY}H${W}" stroke="#d98a3c" stroke-opacity=".55" stroke-width="2"/>` +
+      ripples,
+  );
+}
+
+function autumnCanopy(): string {
+  const random = rng(0xa070);
+  let leaves = "";
+  const colors = ["#d97706", "#b45309", "#ea580c", "#f59e0b", "#92400e"];
+  for (let i = 0; i < 42; i += 1) {
+    const cx = random() * W;
+    const cy = random() * H * 0.82;
+    const r = 34 + random() * 96;
+    const color = colors[Math.floor(random() * colors.length)] ?? colors[0];
+    leaves += `<circle cx="${n(cx)}" cy="${n(cy)}" r="${n(r)}" fill="${color}" fill-opacity="${n(0.1 + random() * 0.16)}"/>`;
+  }
+  return svg(
+    `<radialGradient id="bg" cx="45%" cy="32%" r="82%"><stop offset="0" stop-color="#2c1608"/><stop offset=".58" stop-color="#170b06"/><stop offset="1" stop-color="#0b0503"/></radialGradient>` +
+      `<linearGradient id="hill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a150b"/><stop offset="1" stop-color="#110805"/></linearGradient>`,
+    `<rect width="${W}" height="${H}" fill="url(#bg)"/>` +
+      leaves +
+      `<path d="M0 760 Q 380 650 820 750 T 1600 690 L 1600 1000 L 0 1000 Z" fill="url(#hill)" fill-opacity=".85"/>` +
+      `<path d="M0 840 Q 480 760 980 840 T 1600 800 L 1600 1000 L 0 1000 Z" fill="#120905" fill-opacity=".9"/>`,
+  );
+}
+
+function winterFrost(): string {
+  const random = rng(0xf205);
+  let facets = "";
+  for (let i = 0; i < 24; i += 1) {
+    const x = random() * W;
+    const y = random() * H;
+    const s = 90 + random() * 210;
+    const x2 = x + (random() - 0.5) * s * 1.4;
+    const y2 = y - s * (0.6 + random() * 0.5);
+    const x3 = x + s * (0.4 + random() * 0.6);
+    const y3 = y + (random() - 0.5) * s * 0.5;
+    facets += `<polygon points="${n(x)},${n(y)} ${n(x2)},${n(y2)} ${n(x3)},${n(y3)}" fill="#93c5fd" fill-opacity="${n(0.05 + random() * 0.08)}" stroke="#bae6fd" stroke-opacity="${n(0.16 + random() * 0.16)}" stroke-width="1.2"/>`;
+  }
+  const cx = 1040;
+  const cy = 460;
+  const crystal =
+    `<g fill="none" stroke="#bae6fd" stroke-opacity=".28" stroke-width="1.5">` +
+    `<circle cx="${cx}" cy="${cy}" r="180" stroke-dasharray="4 10"/>` +
+    `<path d="M${cx - 240} ${cy}H${cx + 240}M${cx} ${cy - 240}V${cy + 240}M${cx - 170} ${cy - 170}L${cx + 170} ${cy + 170}M${cx + 170} ${cy - 170}L${cx - 170} ${cy + 170}"/>` +
+    `</g>`;
+  return svg(
+    `<radialGradient id="bg" cx="65%" cy="38%" r="85%"><stop offset="0" stop-color="#0f253d"/><stop offset=".55" stop-color="#081322"/><stop offset="1" stop-color="#040912"/></radialGradient>`,
+    `<rect width="${W}" height="${H}" fill="url(#bg)"/>` +
+      facets +
+      crystal +
+      stars(0xf206, 90),
+  );
+}
+
+function festiveLantern(): string {
+  const random = rng(0xfe57);
+  const lanterns: [number, number, number][] = [
+    [320, 290, 68],
+    [640, 220, 52],
+    [980, 310, 76],
+    [1290, 240, 58],
+  ];
+  let bokeh = "";
+  for (let i = 0; i < 36; i += 1) {
+    const cx = random() * W;
+    const cy = random() * H;
+    const r = 10 + random() * 44;
+    const color = i % 2 === 0 ? "#fbbf24" : "#fb7185";
+    bokeh += `<circle cx="${n(cx)}" cy="${n(cy)}" r="${n(r)}" fill="${color}" fill-opacity="${n(0.06 + random() * 0.12)}"/>`;
+  }
+  const bodies = lanterns
+    .map(
+      ([x, y, r]) =>
+        `<line x1="${x}" y1="0" x2="${x}" y2="${y - r}" stroke="#f59e0b" stroke-opacity=".35" stroke-width="2"/>` +
+        `<circle cx="${x}" cy="${y}" r="${n(r * 2.4)}" fill="url(#glow)" opacity=".55"/>` +
+        `<ellipse cx="${x}" cy="${y}" rx="${n(r * 0.78)}" ry="${r}" fill="url(#lantern)" stroke="#fde68a" stroke-opacity=".55" stroke-width="2"/>` +
+        `<rect x="${n(x - r * 0.34)}" y="${n(y - r - 8)}" width="${n(r * 0.68)}" height="10" rx="3" fill="#b45309"/>` +
+        `<rect x="${n(x - r * 0.28)}" y="${n(y + r - 2)}" width="${n(r * 0.56)}" height="9" rx="3" fill="#b45309"/>`,
+    )
+    .join("");
+  return svg(
+    `<radialGradient id="bg" cx="50%" cy="35%" r="85%"><stop offset="0" stop-color="#2b1420"/><stop offset=".55" stop-color="#150b12"/><stop offset="1" stop-color="#09050a"/></radialGradient>` +
+      `<radialGradient id="glow"><stop offset="0" stop-color="#fde68a" stop-opacity=".75"/><stop offset=".45" stop-color="#f59e0b" stop-opacity=".28"/><stop offset="1" stop-color="#f59e0b" stop-opacity="0"/></radialGradient>` +
+      `<radialGradient id="lantern" cx="45%" cy="40%" r="65%"><stop offset="0" stop-color="#fff7d6"/><stop offset=".45" stop-color="#fbbf24"/><stop offset="1" stop-color="#c2410c"/></radialGradient>`,
+    `<rect width="${W}" height="${H}" fill="url(#bg)"/>` +
+      bokeh +
+      bodies +
+      `<path d="M0 150 Q 400 220 800 160 T 1600 180" fill="none" stroke="#fde68a" stroke-opacity=".22" stroke-width="1.5"/>`,
+  );
+}
+
 const DRAW: Readonly<Record<BuiltinBackdropId, () => string>> = {
   neural,
   reactor,
@@ -457,6 +634,12 @@ const DRAW: Readonly<Record<BuiltinBackdropId, () => string>> = {
   orbit,
   skyline,
   warp,
+  "linen-grid": linenGrid,
+  "spring-botanical": springBotanical,
+  "summer-horizon": summerHorizon,
+  "autumn-canopy": autumnCanopy,
+  "winter-frost": winterFrost,
+  "festive-lantern": festiveLantern,
 };
 
 // --- motion ------------------------------------------------------------------
@@ -549,6 +732,12 @@ const MOTION_TEXTURES = {
   "warp-stars": () => glintField(0x3a71, ["#ffffff", "#bcd8ff"], 70),
   "warp-stars-b": () => glintField(0x3a72, ["#ffffff", "#bcd8ff"], 70),
   "warp-core": () => glow(W / 2, H / 2, 260, "#e8f4ff"),
+  "linen-sheen": () => band("#7dd3fc"),
+  "spring-petals": () => glintField(0x5b71, ["#86c8a0", "#f2c6c2"], 24),
+  "summer-sun": () => glow(W / 2, 620, 320, "#ffbe6b"),
+  "autumn-embers": () => glintField(0xa071, ["#f59e0b", "#ea580c"], 28),
+  "winter-sparkles": () => glintField(0xf271, ["#e0f2fe", "#7dd3fc"], 34),
+  "lantern-glow": () => glintField(0xfe71, ["#fde68a", "#fbbf24", "#fb7185"], 28),
 } as const satisfies Record<string, () => string>;
 
 export type MotionTextureId = keyof typeof MOTION_TEXTURES;
@@ -617,6 +806,30 @@ export const BACKDROP_MOTION: Readonly<Record<BuiltinBackdropId, readonly Motion
     { kind: "rush", texture: "warp-stars", seconds: 4 },
     { kind: "rush", texture: "warp-stars-b", seconds: 4, delay: 2 },
     { kind: "fade", texture: "warp-core", seconds: 3 },
+  ],
+  "linen-grid": [
+    { kind: "drift", texture: "base", seconds: 120 },
+    { kind: "sweep", texture: "linen-sheen", seconds: 16, delay: 1 },
+  ],
+  "spring-botanical": [
+    { kind: "drift", texture: "base", seconds: 110 },
+    { kind: "fade", texture: "spring-petals", seconds: 8 },
+  ],
+  "summer-horizon": [
+    { kind: "drift", texture: "base", seconds: 120 },
+    { kind: "fade", texture: "summer-sun", seconds: 9 },
+  ],
+  "autumn-canopy": [
+    { kind: "drift", texture: "base", seconds: 110 },
+    { kind: "fade", texture: "autumn-embers", seconds: 7 },
+  ],
+  "winter-frost": [
+    { kind: "drift", texture: "base", seconds: 120 },
+    { kind: "fade", texture: "winter-sparkles", seconds: 6 },
+  ],
+  "festive-lantern": [
+    { kind: "drift", texture: "base", seconds: 100 },
+    { kind: "fade", texture: "lantern-glow", seconds: 5 },
   ],
 };
 

@@ -9,6 +9,7 @@ import {
   checkWallpaperFile,
   fitWithin,
   isStored,
+  sanitizeProvenance,
 } from "./wallpaperStore";
 
 const file = (type: string, size = 1024, name = "photo.png") => ({ type, size, name });
@@ -154,3 +155,85 @@ describe("IndexedDB downgrade safety", () => {
     }
   });
 });
+
+describe("wallpaper provenance", () => {
+  const still = new Blob(["jpeg"], { type: "image/jpeg" });
+
+  it("sanitizes trimmed author, license, and safe http/https source URLs", () => {
+    expect(
+      sanitizeProvenance({
+        author: "  Jane Doe  ",
+        license: " CC0-1.0 ",
+        sourceUrl: "https://example.com/photo",
+      }),
+    ).toEqual({
+      author: "Jane Doe",
+      license: "CC0-1.0",
+      sourceUrl: "https://example.com/photo",
+    });
+  });
+
+  it("drops unsafe or invalid source URLs while keeping valid text fields", () => {
+    expect(
+      sanitizeProvenance({
+        author: "Author",
+        license: "MIT",
+        sourceUrl: "javascript:alert(1)",
+      }),
+    ).toEqual({
+      author: "Author",
+      license: "MIT",
+    });
+
+    expect(
+      sanitizeProvenance({
+        author: "Author",
+        sourceUrl: "not-a-url",
+      }),
+    ).toEqual({
+      author: "Author",
+      license: "",
+    });
+  });
+
+  it("returns undefined when all provenance fields are empty or invalid", () => {
+    expect(sanitizeProvenance(undefined)).toBeUndefined();
+    expect(sanitizeProvenance({ author: "   ", license: "", sourceUrl: "data:text/plain,hi" })).toBeUndefined();
+  });
+
+  it("accepts stored records with valid provenance and rejects malformed provenance", () => {
+    expect(
+      isStored({
+        blob: still,
+        name: "garden.jpg",
+        width: 100,
+        height: 100,
+        savedAt: 1,
+        provenance: { author: "Studio", license: "CC-BY-4.0", sourceUrl: "https://example.org/work" },
+      }),
+    ).toBe(true);
+
+    expect(
+      isStored({
+        blob: still,
+        name: "garden.jpg",
+        width: 100,
+        height: 100,
+        savedAt: 1,
+        provenance: "invalid" as unknown as Record<string, unknown>,
+      }),
+    ).toBe(false);
+
+    expect(
+      isStored({
+        blob: still,
+        name: "garden.jpg",
+        width: 100,
+        height: 100,
+        savedAt: 1,
+        provenance: { author: 42 as unknown as string },
+      }),
+    ).toBe(false);
+  });
+});
+

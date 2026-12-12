@@ -29,8 +29,13 @@ describe("the preset list", () => {
     for (const id of ["cobalt", "lodestar", "oxblood", "gilded", "neural-hud", "reactor", "pure-black", "crimson"]) {
       expect(presetById(id)).toBeDefined();
     }
-    // At least one light preset, so the gallery is not dark-only.
+    // Seasonal, festive, and light presets are all represented.
     expect(THEME_PRESETS.some((preset) => preset.theme.appearance === "light")).toBe(true);
+    expect(THEME_PRESETS.some((preset) => preset.category === "seasonal")).toBe(true);
+    expect(THEME_PRESETS.some((preset) => preset.category === "festive")).toBe(true);
+    for (const id of ["spring-linen", "botanical-wash", "summer-horizon", "autumn-canopy", "winter-frost", "solstice-glow"]) {
+      expect(presetById(id)).toBeDefined();
+    }
   });
 
   it("Pure Black is black and draws no wallpaper or glow; Crimson is black with a red accent", () => {

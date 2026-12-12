@@ -18,10 +18,22 @@ import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchem
 import { APPEARANCE_DEFAULTS, type AppearancePrefs } from "./apply";
 import { themeToPatch } from "./themeFile";
 
+export type PresetCategory = "seasonal" | "festive" | "developer" | "sci-fi" | "brand";
+
+export const PRESET_CATEGORIES: readonly { readonly id: "all" | PresetCategory; readonly label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "seasonal", label: "Seasonal" },
+  { id: "festive", label: "Festive" },
+  { id: "developer", label: "Developer" },
+  { id: "sci-fi", label: "Sci-Fi" },
+  { id: "brand", label: "Brand" },
+];
+
 export interface ThemePreset {
   readonly id: string;
   readonly label: string;
   readonly description: string;
+  readonly category: PresetCategory;
   /** Validated at module load; the validator's output, never the literal. */
   readonly theme: GitPulseTheme;
   readonly backdrop: BackdropId;
@@ -40,6 +52,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "cobalt",
     label: "Waylode Cobalt",
     description: "Deep midnight slate with a sky-cobalt accent.",
+    category: "brand",
     backdrop: "none",
     material: 0,
     theme: {
@@ -53,6 +66,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "lodestar",
     label: "Waylode Lodestar",
     description: "Midnight navy with a lodestar teal accent and warm amber field.",
+    category: "brand",
     backdrop: "none",
     material: 0,
     theme: {
@@ -66,6 +80,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "oxblood",
     label: "VBCR Oxblood",
     description: "Deep oxblood obsidian with a crimson accent.",
+    category: "brand",
     backdrop: "none",
     material: 0,
     theme: {
@@ -79,6 +94,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "gilded",
     label: "Waylode Gilded",
     description: "Dark bronze surfaces with a gilded gold accent.",
+    category: "brand",
     backdrop: "none",
     material: 0,
     theme: {
@@ -88,10 +104,97 @@ const SOURCES: readonly PresetSource[] = [
       field: { hues: ["#78350f", "#92400e", "#451a03", "#b45309"], gain: 0.6 },
     },
   },
+  // Seasonal & light-mode looks.
+  {
+    id: "spring-linen",
+    label: "Spring Linen",
+    description: "Warm paper-linen light surfaces with a clear sky-teal accent and woven linen geometry.",
+    category: "seasonal",
+    backdrop: "linen-grid",
+    material: 0,
+    theme: {
+      name: "Spring Linen",
+      appearance: "light",
+      colors: { base: "#f6f3ec", accent: "#0b6e8a", contrast: 0.5 },
+      field: { hues: ["#cbe4f2", "#dcebe6", "#e6dfd1", "#d4e7f5"], gain: 0.45 },
+    },
+  },
+  {
+    id: "botanical-wash",
+    label: "Botanical Wash",
+    description: "Soft spring ivory with a botanical sage-green accent and gentle foliage wash.",
+    category: "seasonal",
+    backdrop: "spring-botanical",
+    material: 0,
+    theme: {
+      name: "Botanical Wash",
+      appearance: "light",
+      colors: { base: "#f3f7f2", accent: "#1b6e42", contrast: 0.5 },
+      field: { hues: ["#cfe8d6", "#dcefe5", "#f0e1dc", "#d7ebd2"], gain: 0.45 },
+    },
+  },
+  {
+    id: "summer-horizon",
+    label: "Summer Horizon",
+    description: "Sunlit coastal sand with a warm amber-terracotta accent over a horizon wash.",
+    category: "seasonal",
+    backdrop: "summer-horizon",
+    material: 0,
+    theme: {
+      name: "Summer Horizon",
+      appearance: "light",
+      colors: { base: "#faf5eb", accent: "#a84c08", contrast: 0.5 },
+      field: { hues: ["#f5d7a8", "#e8eef5", "#f0cc9c", "#f3e2c4"], gain: 0.45 },
+    },
+  },
+  {
+    id: "autumn-canopy",
+    label: "Autumn Canopy",
+    description: "Roasted twilight umber with an ember-amber accent and layered autumn foliage.",
+    category: "seasonal",
+    backdrop: "autumn-canopy",
+    material: 0,
+    theme: {
+      name: "Autumn Canopy",
+      appearance: "dark",
+      colors: { base: "#120b07", accent: "#f59e0b", contrast: 0.55 },
+      field: { hues: ["#92400e", "#7c2d12", "#b45309", "#5c1f0a"], gain: 0.65 },
+    },
+  },
+  {
+    id: "winter-frost",
+    label: "Winter Frost",
+    description: "Crisp glacial navy with an ice-sky accent and faceted frost lattice.",
+    category: "seasonal",
+    backdrop: "winter-frost",
+    material: 0,
+    theme: {
+      name: "Winter Frost",
+      appearance: "dark",
+      colors: { base: "#070e17", accent: "#7dd3fc", contrast: 0.55 },
+      field: { hues: ["#0c4a6e", "#1e3a5f", "#0e3a54", "#1d4ed8"], gain: 0.6 },
+    },
+  },
+  // Festive looks.
+  {
+    id: "solstice-glow",
+    label: "Solstice Glow",
+    description: "Evening plum-slate with a golden lantern accent and warm festive bokeh.",
+    category: "festive",
+    backdrop: "festive-lantern",
+    material: 0,
+    theme: {
+      name: "Solstice Glow",
+      appearance: "dark",
+      colors: { base: "#120910", accent: "#fbbf24", contrast: 0.55 },
+      field: { hues: ["#9a3412", "#881337", "#b45309", "#581c45"], gain: 0.65 },
+    },
+  },
   {
     id: "neural-hud",
     label: "Neural HUD",
     description: "Deep navy with a cyan heads-up display and a node-graph wallpaper.",
+    category: "sci-fi",
     backdrop: "neural",
     material: 0,
     theme: {
@@ -105,6 +208,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "reactor",
     label: "Reactor",
     description: "A glowing ringed core on dark red and gold, with a cyan accent.",
+    category: "sci-fi",
     backdrop: "reactor",
     material: 0,
     theme: {
@@ -118,6 +222,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "pure-black",
     label: "Pure Black",
     description: "True black surfaces and a neutral accent. No glow, no wallpaper.",
+    category: "developer",
     backdrop: "none",
     material: 1,
     theme: {
@@ -131,6 +236,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "crimson",
     label: "Crimson",
     description: "Black with a red accent and red hex plating.",
+    category: "sci-fi",
     backdrop: "hex",
     material: 0,
     theme: {
@@ -144,6 +250,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "phosphor",
     label: "Phosphor",
     description: "A green-on-black terminal look with circuit traces.",
+    category: "developer",
     backdrop: "circuit",
     material: 0,
     theme: {
@@ -157,6 +264,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "synthwave",
     label: "Synthwave",
     description: "Purple dusk with a magenta accent and a retro horizon.",
+    category: "sci-fi",
     backdrop: "horizon",
     material: 0,
     theme: {
@@ -171,6 +279,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "amber-crt",
     label: "Amber CRT",
     description: "An amber phosphor terminal with scanlines and a git log on the glass.",
+    category: "developer",
     backdrop: "scanlines",
     material: 0,
     theme: {
@@ -184,6 +293,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "blueprint",
     label: "Blueprint",
     description: "Drafting blue with a pale cyan accent over a technical drawing.",
+    category: "developer",
     backdrop: "blueprint",
     material: 0,
     theme: {
@@ -197,6 +307,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "midnight-ide",
     label: "Midnight IDE",
     description: "A soft charcoal editor with a lavender accent and pink highlights.",
+    category: "developer",
     backdrop: "none",
     material: 0,
     theme: {
@@ -210,6 +321,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "arctic",
     label: "Arctic",
     description: "Cool slate greys with a frost-blue accent.",
+    category: "developer",
     backdrop: "none",
     material: 0,
     theme: {
@@ -223,6 +335,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "solar-dark",
     label: "Solar Dark",
     description: "Deep teal surfaces with a warm yellow accent, easy on long sessions.",
+    category: "developer",
     backdrop: "none",
     material: 0,
     theme: {
@@ -236,6 +349,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "daylight",
     label: "Daylight",
     description: "A crisp white editor look with a clear blue accent.",
+    category: "developer",
     backdrop: "none",
     material: 0,
     theme: {
@@ -250,6 +364,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "nebula",
     label: "Nebula",
     description: "Violet and teal gas clouds in a starfield, with a lilac accent.",
+    category: "sci-fi",
     backdrop: "nebula",
     material: 0,
     theme: {
@@ -263,6 +378,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "orbital",
     label: "Orbital",
     description: "A ringed planet and orbit tracks on black, with an apricot accent.",
+    category: "sci-fi",
     backdrop: "orbit",
     material: 0,
     theme: {
@@ -276,6 +392,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "neon-city",
     label: "Neon City",
     description: "A night skyline in magenta and cyan, with a cyan accent.",
+    category: "sci-fi",
     backdrop: "skyline",
     material: 0,
     theme: {
@@ -289,6 +406,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "hyperspace",
     label: "Hyperspace",
     description: "Star streaks rushing toward a bright core, with an ice-blue accent.",
+    category: "sci-fi",
     backdrop: "warp",
     material: 0,
     theme: {
@@ -302,6 +420,7 @@ const SOURCES: readonly PresetSource[] = [
     id: "paper",
     label: "Paper",
     description: "A warm light theme with a rust accent.",
+    category: "developer",
     backdrop: "none",
     material: 0,
     theme: {
@@ -355,17 +474,30 @@ export function themeSelectionPatch(
 /** Everything applying `preset` changes. The caller also switches the window to `preset.theme.appearance`. */
 export function presetPatch(
   preset: ThemePreset,
-  current: Pick<AppearancePrefs, "materialIntensity" | "customThemeByAppearance">,
+  current: Pick<AppearancePrefs, "materialIntensity" | "customThemeByAppearance" | "backdropByAppearance">,
 ): Partial<AppearancePrefs> {
   const appearance: Appearance = preset.theme.appearance;
   return {
     ...themeSelectionPatch(preset.theme, current),
     backdrop: preset.backdrop,
+    backdropByAppearance: {
+      dark: current.backdropByAppearance?.dark ?? null,
+      light: current.backdropByAppearance?.light ?? null,
+      [appearance]: preset.backdrop,
+    },
     materialIntensity: { ...current.materialIntensity, [appearance]: preset.material },
   };
 }
 
-type ClearableFields = "customTheme" | "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
+type ClearableFields =
+  | "customTheme"
+  | "customThemeByAppearance"
+  | "backdrop"
+  | "backdropByAppearance"
+  | "materialIntensity"
+  | "radiusScale"
+  | "fontUi"
+  | "fontMono";
 
 export function clearThemePatch(
   current: Pick<AppearancePrefs, ClearableFields>,
@@ -386,6 +518,8 @@ export function clearThemePatch(
     light: current.customThemeByAppearance?.light ?? null,
     [theme.appearance]: null,
   };
+  const slotBackdrop = appearance ? (current.backdropByAppearance?.[appearance] ?? null) : null;
+  const clearBackdropSlot = preset && appearance && slotBackdrop === preset.backdrop;
   return {
     customTheme: current.customTheme && sameTheme(current.customTheme, theme) ? null : current.customTheme,
     customThemeByAppearance: nextByApp,
@@ -393,6 +527,15 @@ export function clearThemePatch(
     ...keptUnless("fontUi"),
     ...keptUnless("fontMono"),
     ...(preset && current.backdrop === preset.backdrop ? { backdrop: APPEARANCE_DEFAULTS.backdrop } : {}),
+    ...(clearBackdropSlot
+      ? {
+          backdropByAppearance: {
+            dark: current.backdropByAppearance?.dark ?? null,
+            light: current.backdropByAppearance?.light ?? null,
+            [appearance]: null,
+          },
+        }
+      : {}),
     ...(preset && appearance && current.materialIntensity[appearance] === preset.material
       ? {
           materialIntensity: {

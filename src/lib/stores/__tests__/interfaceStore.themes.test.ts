@@ -132,4 +132,17 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     expect(prefs.backdrop).toBe("none");
     expect(prefs.customTheme).toBeNull();
   });
+
+  it("pairs light and dark presets and backdrops without leaving schedule mode", () => {
+    themeStore.setPreference("schedule");
+    interfaceStore.applyPreset(presetById("spring-linen")!);
+    interfaceStore.applyPreset(presetById("autumn-canopy")!);
+
+    expect(themeStore.preference()).toBe("schedule");
+    const prefs = get(interfaceStore);
+    expect(prefs.customThemeByAppearance?.light?.name).toBe("Spring Linen");
+    expect(prefs.customThemeByAppearance?.dark?.name).toBe("Autumn Canopy");
+    expect(prefs.backdropByAppearance?.light).toBe("linen-grid");
+    expect(prefs.backdropByAppearance?.dark).toBe("autumn-canopy");
+  });
 });

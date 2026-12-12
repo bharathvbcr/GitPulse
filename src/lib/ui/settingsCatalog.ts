@@ -813,6 +813,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "reduceMotion",
     "reduceTransparency",
     "backdrop",
+    "backdropByAppearance",
     "wallpaperIntensity",
     "wallpaperMotion",
     "logoStyle",
