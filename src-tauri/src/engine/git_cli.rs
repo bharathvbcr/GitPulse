@@ -1497,6 +1497,47 @@ pub(crate) fn git_captured_quarantined(
     run_bounded(command, &label, timeout, None)
 }
 
+/// Like [`git_text`], with `GIT_ALTERNATE_OBJECT_DIRECTORIES` set to
+/// `extra_object_dir` after the environment scrub so git can read unmigrated
+/// objects (for example, an active object quarantine) while keeping writes in
+/// the repository's own object database.
+pub(crate) fn git_text_with_alternates(
+    repo: &Path,
+    args: &[&str],
+    extra_object_dir: &Path,
+) -> Result<String, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let sub = subcommand(args);
+    let label = format!("git {sub}");
+    let mut command = git_command(Some(repo), args);
+    #[cfg(windows)]
+    let plain_alt = extra_object_dir.to_str().and_then(simplified_windows_path);
+    #[cfg(windows)]
+    let extra_object_dir = plain_alt
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(extra_object_dir);
+    let alternates = std::env::join_paths([extra_object_dir])
+        .map_err(|e| CommandError::plain(format!("invalid alternate object directory: {e}")))?;
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
+    let output = run_bounded(command, &label, hooks::default_timeout_for(sub), None)?;
+    if let Some(reason) = output.incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    if !output.success {
+        let stderr = String::from_utf8_lossy(
+            &output.stderr[..output.stderr.len().min(MAX_FAILURE_MESSAGE_BYTES)],
+        );
+        let detail = stderr.trim();
+        return Err(CommandError::plain(if detail.is_empty() {
+            format!("git {sub} failed with exit code {}", output.status_code)
+        } else {
+            format!("git {sub} failed: {detail}")
+        }));
+    }
+    Ok(text_from_bytes(output.stdout))
+}
+
 /// Spawns a quarantined git child process for lockstep stdin/stdout streaming
 /// under one held spawn-gate permit.
 pub(crate) fn git_spawn_quarantined_streaming(

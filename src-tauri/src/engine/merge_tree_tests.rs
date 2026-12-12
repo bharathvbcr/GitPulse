@@ -630,6 +630,7 @@ fn verify_in_scratch_falls_back_to_temp_dir_when_pool_busy_or_low_disk() {
         }),
         &mut allow_all,
         |_| crate::sysload::Reading::Value(crate::sysload::LOW_DISK_FLOOR - 1),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -784,6 +785,7 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
         }),
         &mut allow_all,
         crate::sysload::free_bytes,
+        None,
     )
     .unwrap();
     assert_eq!(report.fallback, Some(ScratchFallback::PoolBusy));
@@ -803,6 +805,7 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
         Some(&mut |_: &std::path::Path, _: &str| Ok(())),
         &mut allow_all,
         crate::sysload::free_bytes,
+        None,
     )
     .unwrap();
     assert_eq!(pooled.fallback, None);
@@ -814,7 +817,96 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
         None,
         &mut allow_all,
         crate::sysload::free_bytes,
+        None,
     )
     .unwrap();
     assert!(!checkout_only.verified);
+}
+
+#[test]
+fn verify_in_scratch_resolves_unmigrated_quarantine_and_resets_pool_on_failure() {
+    let (dir, _lane) = lane_fixture();
+    let repo = dir.path();
+    let main_sha = git(repo, &["rev-parse", "refs/heads/main"]);
+    let feat_sha = git(repo, &["rev-parse", "refs/heads/feature-x"]);
+
+    let quarantine = crate::engine::object_quarantine::ObjectQuarantine::new(repo).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let outcome = quarantine
+        .merge_tree(repo, &main_sha, &feat_sha, deadline)
+        .unwrap();
+    let tree = match outcome {
+        crate::engine::object_quarantine::MergeOutcome::Clean { tree } => tree,
+        other => panic!("expected clean merge, got {other:?}"),
+    };
+    let commit_run = quarantine
+        .run(
+            repo,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &main_sha,
+                "-p",
+                &feat_sha,
+                "-m",
+                "quarantined candidate",
+            ],
+            deadline,
+        )
+        .unwrap();
+    assert!(commit_run.success);
+    let candidate = String::from_utf8_lossy(&commit_run.stdout)
+        .trim()
+        .to_string();
+
+    let mut saw_lane_edit = false;
+    let err = crate::engine::merge_tree::verify_in_scratch_with_free_space(
+        repo,
+        &candidate,
+        Some(&mut |scratch: &std::path::Path, cand: &str| {
+            assert_eq!(cand, candidate);
+            saw_lane_edit = std::fs::read_to_string(scratch.join("README.md"))
+                .map(|s| s.contains("lane line"))
+                .unwrap_or(false);
+            Err("intentional check failure".into())
+        }),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        Some(quarantine.path()),
+    )
+    .expect_err("failing verifier must return CandidateFailed");
+    assert!(
+        matches!(
+            err,
+            crate::engine::merge_tree::IntegrateFailure::CandidateFailed { .. }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        saw_lane_edit,
+        "scratch checkout must resolve unmigrated quarantine commit via alternates"
+    );
+
+    // Drop the quarantine without migrating objects.
+    drop(quarantine);
+
+    let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
+    let pool_wt = common
+        .join("gitpulse")
+        .join("verify-scratch")
+        .join("worktree");
+    if pool_wt.exists() {
+        let pool_head = git(&pool_wt, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            pool_head, main_sha,
+            "pooled scratch worktree must be reset back to main HEAD before quarantine drop"
+        );
+    }
+    let fsck = crate::engine::git_cli::git_captured(repo, &["fsck", "--full"]).unwrap();
+    assert!(
+        fsck.success,
+        "git fsck must succeed after quarantine drop: {}",
+        String::from_utf8_lossy(&fsck.stderr)
+    );
 }

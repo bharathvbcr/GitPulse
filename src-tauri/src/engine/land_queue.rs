@@ -34,8 +34,8 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
-    ScratchReport,
+    reset_pooled_scratch_worktree, verify_in_scratch_with_free_space, CandidateVerifier,
+    HeldReason, IntegrateFailure, ScratchReport,
 };
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
@@ -756,20 +756,14 @@ impl LandQueueRegistry {
                 break;
             }
 
-            // Pack quarantined objects once (unless pure fast-forward left 0 loose objects).
-            if let Err(err) = attempt.quarantine.pack_and_migrate() {
-                drop(ticket_guard);
-                for idx in remaining.drain(..) {
-                    if !finalized_set.contains(&idx) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
-                    }
-                }
-                break;
-            }
-            drop(attempt.quarantine);
+            // Close the merge-tree stream before verification/packing so no
+            // streaming child lingers while verification runs and all loose
+            // objects are flushed to the quarantine directory.
+            attempt.quarantine.close_stream();
 
             // verify_in_scratch runs the scratch verifier (CI:local by default)
-            // against the candidate and fails closed; only a candidate the
+            // against the quarantined candidate and fails closed before any
+            // objects are migrated into the main ODB. Only a candidate the
             // verifier passed is a verified tip. Any cold fallback is reported.
             let mut verified_tip: Option<String> = None;
             let mut scratch_note: Option<String> = None;
@@ -781,8 +775,13 @@ impl LandQueueRegistry {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
-                {
+                match verify_candidate_in_scratch(
+                    &repo,
+                    &attempt.cur_tip,
+                    Some(attempt.quarantine.object_dir()),
+                    &mut verifier,
+                    &mut gate,
+                ) {
                     Ok(report) => {
                         if report.verified {
                             verified_tip = Some(attempt.cur_tip.clone());
@@ -790,7 +789,29 @@ impl LandQueueRegistry {
                         scratch_note = scratch_report_note(report);
                     }
                     Err(failure) => {
+                        drop(attempt.quarantine);
                         drop(ticket_guard);
+                        if attempt.members.len() > 1 {
+                            // Isolate failing verified lanes from clean lanes
+                            // by falling back to sequential solo execution,
+                            // matching PublishOutcome::Rejected.
+                            remaining.retain(|idx| !finalized_set.contains(idx));
+                            for idx in remaining.drain(..) {
+                                if batch[idx].is_canceled() {
+                                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                    continue;
+                                }
+                                let solo_res = self.execute_solo_fallback(
+                                    key,
+                                    &batch[idx].req,
+                                    &mut quarantine_runs,
+                                    &mut cas_attempts,
+                                    batch_size,
+                                );
+                                final_outcomes[idx] = Some(solo_res);
+                            }
+                            break;
+                        }
                         let err = map_integrate_failure(failure);
                         let next = split_dependents_on_failure(
                             &remaining,
@@ -810,6 +831,24 @@ impl LandQueueRegistry {
                     }
                 }
             }
+
+            // Pack quarantined objects once (unless pure fast-forward left 0 loose objects)
+            // after scratch verification has passed.
+            if let Err(err) = attempt.quarantine.pack_and_migrate() {
+                if any_verify {
+                    let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                    reset_pooled_scratch_worktree(&repo, &mut gate);
+                }
+                drop(attempt.quarantine);
+                drop(ticket_guard);
+                for idx in remaining.drain(..) {
+                    if !finalized_set.contains(&idx) {
+                        final_outcomes[idx] = Some(Err(err.clone()));
+                    }
+                }
+                break;
+            }
+            drop(attempt.quarantine);
 
             cas_attempts += 1;
             let publish = self.publish_attempt(
@@ -1033,8 +1072,7 @@ impl LandQueueRegistry {
                 );
             }
 
-            attempt.quarantine.pack_and_migrate()?;
-            drop(attempt.quarantine);
+            attempt.quarantine.close_stream();
 
             let mut verified_tip = None;
             let mut scratch_note = None;
@@ -1045,6 +1083,7 @@ impl LandQueueRegistry {
                 let report = verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
+                    Some(attempt.quarantine.object_dir()),
                     &mut verifier,
                     &mut gate,
                 )
@@ -1054,6 +1093,15 @@ impl LandQueueRegistry {
                 }
                 scratch_note = scratch_report_note(report);
             }
+
+            if let Err(err) = attempt.quarantine.pack_and_migrate() {
+                if req.verify_in_scratch {
+                    let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+                    reset_pooled_scratch_worktree(&req.repo, &mut gate);
+                }
+                return Err(err);
+            }
+            drop(attempt.quarantine);
 
             *cas_attempts += 1;
             let publish = self.publish_attempt(
@@ -1618,6 +1666,7 @@ fn split_dependents_on_failure(
 fn verify_candidate_in_scratch(
     repo: &Path,
     candidate: &str,
+    extra_object_dir: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
@@ -1627,6 +1676,7 @@ fn verify_candidate_in_scratch(
         Some(verifier),
         gate,
         crate::sysload::free_bytes,
+        extra_object_dir,
     )
 }
 
@@ -1987,6 +2037,14 @@ impl QuarantineSession {
             respawns: 0,
             single_shot: false,
         })
+    }
+
+    fn object_dir(&self) -> &Path {
+        self.quarantine.path()
+    }
+
+    fn close_stream(&mut self) {
+        self.stream.take();
     }
 
     fn commit_exists(&self, oid: &str) -> Result<bool, LandError> {
@@ -4435,6 +4493,246 @@ mod tests {
         assert!(
             !repo.join("bad_marker.txt").exists(),
             "failing lane must not be landed into target"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_batch_failure_isolates_clean_verified_lane_via_solo_fallback() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_fail = make_branch_commit(repo, "batch-fail", "bad_marker.txt", "bad\n", &base);
+        let oid_pass = make_branch_commit(repo, "batch-pass", "good_marker.txt", "good\n", &base);
+
+        // No RejectHook gate: combined scratch verification failure alone must
+        // route the multi-member batch through execute_solo_fallback.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            if scratch.join("bad_marker.txt").exists() {
+                Err(format!("unit test check failed on {candidate}"))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let mut req1 = LandRequest::new(repo, "batch-fail", "main", &oid_fail);
+        req1.verify_in_scratch = true;
+        let mut req2 = LandRequest::new(repo, "batch-pass", "main", &oid_pass);
+        req2.verify_in_scratch = true;
+
+        let outcomes = registry.submit_batch(vec![req1, req2]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            matches!(outcomes[0], Err(LandError::Failed { .. })),
+            "failing verified lane must be rejected: {:?}",
+            outcomes[0]
+        );
+        let ok2 = outcomes[1]
+            .as_ref()
+            .expect("clean verified lane must land via solo fallback");
+        assert!(
+            ok2.telemetry.solo_fallback,
+            "recovered lane must record solo_fallback = true"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), ok2.landed_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            ok2.landed_oid,
+            "green ref must advance to the verified passing lane"
+        );
+        assert!(
+            !repo.join("bad_marker.txt").exists(),
+            "failing lane must not be landed into target"
+        );
+        assert!(
+            repo.join("good_marker.txt").exists(),
+            "clean lane must be landed into target"
+        );
+        let fsck = git_captured(repo, &["fsck", "--full"]).unwrap();
+        assert!(
+            fsck.success,
+            "repo fsck must pass after quarantine drop: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_mixed_batch_failure_lands_unverified_lane_and_rejects_failing_verified_lane(
+    ) {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_fail = make_branch_commit(repo, "mix-fail", "bad_marker.txt", "bad\n", &base);
+        let oid_unverified = make_branch_commit(
+            repo,
+            "mix-unverified",
+            "unverified_marker.txt",
+            "ok\n",
+            &base,
+        );
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            if scratch.join("bad_marker.txt").exists() {
+                Err(format!("verified lane failed on {candidate}"))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let mut req_fail = LandRequest::new(repo, "mix-fail", "main", &oid_fail);
+        req_fail.verify_in_scratch = true;
+        let mut req_unverified = LandRequest::new(repo, "mix-unverified", "main", &oid_unverified);
+        req_unverified.verify_in_scratch = false;
+
+        let outcomes = registry.submit_batch(vec![req_fail, req_unverified]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            matches!(outcomes[0], Err(LandError::Failed { .. })),
+            "failing verified lane must be rejected: {:?}",
+            outcomes[0]
+        );
+        let ok_unverified = outcomes[1]
+            .as_ref()
+            .expect("clean unverified lane must land via solo fallback");
+        assert!(ok_unverified.telemetry.solo_fallback);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            ok_unverified.landed_oid
+        );
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(
+            !green.success,
+            "refs/gitpulse/green/main must NOT advance for an unverified lane"
+        );
+        assert!(
+            !repo.join("bad_marker.txt").exists(),
+            "failing verified lane must not land"
+        );
+        assert!(
+            repo.join("unverified_marker.txt").exists(),
+            "clean unverified lane must land"
+        );
+        // Combined batch check + solo check for req_fail; req_unverified is not verified.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "solo fallback must verify only lanes with verify_in_scratch = true"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_failure_defers_migration_and_writes_zero_packs() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        // Create a non-fast-forward merge scenario so quarantine writes new tree + commit objects.
+        let oid_fail = make_branch_commit(repo, "non-ff-fail", "fv.txt", "broken\n", &base);
+        std::fs::write(repo.join("main_ahead.txt"), "ahead\n").unwrap();
+        git(repo, &["add", "main_ahead.txt"]);
+        git(repo, &["commit", "-q", "-m", "advance main"]);
+        let main_head = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let common = resolve_git_common_dir(repo).unwrap();
+        let pack_dir = common.join("objects").join("pack");
+        let list_pack_entries = || -> BTreeSet<String> {
+            std::fs::read_dir(&pack_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if name.ends_with(".pack") || name.ends_with(".idx") {
+                                Some(name)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let packs_before = list_pack_entries();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let rejected_candidate = Arc::new(Mutex::new(None::<String>));
+        let rejected_ref = Arc::clone(&rejected_candidate);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |scratch, candidate| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                *rejected_ref.lock().unwrap() = Some(candidate.to_string());
+                assert!(scratch.join("fv.txt").is_file());
+                assert!(scratch.join("main_ahead.txt").is_file());
+                Err(format!("failing check on {candidate}"))
+            }),
+        ));
+
+        let mut req = LandRequest::new(repo, "non-ff-fail", "main", &oid_fail);
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("failing scratch check must reject merge");
+        assert!(matches!(err, LandError::Failed { .. }), "{err:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "single-lane failure must invoke verifier exactly once"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), main_head);
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(!green.success);
+
+        let packs_after = list_pack_entries();
+        assert_eq!(
+            packs_after, packs_before,
+            "failing scratch verification must write zero new .pack or .idx files"
+        );
+
+        let candidate = rejected_candidate
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("verifier should have captured candidate OID");
+        let pool_wt = common
+            .join("gitpulse")
+            .join("verify-scratch")
+            .join("worktree");
+        if pool_wt.exists() {
+            let pool_head = git(&pool_wt, &["rev-parse", "HEAD"]);
+            assert_ne!(
+                pool_head, candidate,
+                "pooled scratch worktree must be reset away from unmigrated candidate"
+            );
+        }
+        let fsck = git_captured(repo, &["fsck", "--full"]).unwrap();
+        assert!(
+            fsck.success,
+            "git fsck must succeed after dropping quarantine: {}",
+            String::from_utf8_lossy(&fsck.stderr)
         );
     }
 
