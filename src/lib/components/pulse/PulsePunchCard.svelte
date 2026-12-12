@@ -23,7 +23,8 @@
   } = $props();
 
   const punch = $derived(computePunchCard(commits));
-  let hoveredCell = $state<PunchCardCell | null>(null);
+  let hoveredCoord = $state<GridCoord | null>(null);
+  let focusedCoord = $state<GridCoord | null>(null);
   let gridEl = $state<HTMLDivElement | null>(null);
   let activeCell = $state<GridCoord>({ row: 0, col: 0 });
 
@@ -31,6 +32,30 @@
   const hourLabels = [0, 3, 6, 9, 12, 15, 18, 21];
 
   const resolvedActive = $derived(clampGridCell(activeCell, dayNames.length, 24));
+
+  function lookupCell(dayIdx: number, hour: number): PunchCardCell | undefined {
+    const indexed = punch.cells[dayIdx * 24 + hour];
+    if (indexed && indexed.dayOfWeek === dayIdx && indexed.hour === hour) {
+      return indexed;
+    }
+    return punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === hour);
+  }
+
+  // Derive the footer cell from current `punch` metrics so refreshes/filter
+  // changes update counts immediately, and keep pointer hover separate from
+  // keyboard focus so leaving a hovered cell restores the focused cell.
+  const displayedCell = $derived.by<PunchCardCell | null>(() => {
+    const coord = hoveredCoord ?? focusedCoord;
+    if (!coord) return null;
+    return (
+      lookupCell(coord.row, coord.col) ?? {
+        dayOfWeek: coord.row,
+        hour: coord.col,
+        count: 0,
+        churn: 0,
+      }
+    );
+  });
 
   function formatHour(h: number): string {
     if (h === 0) return "12am";
@@ -125,9 +150,7 @@
             {dayName}
           </div>
           {#each Array(24) as _, h (h)}
-            {@const cell =
-              punch.cells[dayIdx * 24 + h] ??
-              punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
+            {@const cell = lookupCell(dayIdx, h)}
             {@const count = cell?.count ?? 0}
             {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
             {@const isStandard = dayIdx >= 1 && dayIdx <= 5 && h >= 9 && h < 18}
@@ -139,15 +162,19 @@
               onkeydown={(e) => handleCellKey(dayIdx, h, e)}
               onfocus={() => {
                 activeCell = { row: dayIdx, col: h };
-                hoveredCell = cell ?? null;
+                focusedCoord = { row: dayIdx, col: h };
               }}
               onblur={() => {
-                if (hoveredCell?.dayOfWeek === dayIdx && hoveredCell?.hour === h) {
-                  hoveredCell = null;
+                if (focusedCoord?.row === dayIdx && focusedCoord?.col === h) {
+                  focusedCoord = null;
                 }
               }}
-              onmouseenter={() => (hoveredCell = cell ?? null)}
-              onmouseleave={() => (hoveredCell = null)}
+              onmouseenter={() => (hoveredCoord = { row: dayIdx, col: h })}
+              onmouseleave={() => {
+                if (hoveredCoord?.row === dayIdx && hoveredCoord?.col === h) {
+                  hoveredCoord = null;
+                }
+              }}
               class="flex items-center justify-center h-5 w-full rounded-xs cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
             >
               {#if count > 0}
@@ -173,11 +200,11 @@
   <div class="gp-separator" aria-hidden="true"></div>
   <div class="flex items-center justify-between text-meta text-textMuted">
     <div>
-      {#if hoveredCell}
-        <span class="font-medium text-textPrimary">{dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}</span>:
-        <span class="text-accent font-medium">{hoveredCell.count} commit{hoveredCell.count === 1 ? '' : 's'}</span>
-        {#if hoveredCell.churn > 0}
-          <span class="text-micro text-textMuted ml-1">({hoveredCell.churn.toLocaleString()} lines churned)</span>
+      {#if displayedCell}
+        <span class="font-medium text-textPrimary">{dayNames[displayedCell.dayOfWeek]} at {formatHour(displayedCell.hour)}</span>:
+        <span class="text-accent font-medium">{displayedCell.count} commit{displayedCell.count === 1 ? '' : 's'}</span>
+        {#if displayedCell.churn > 0}
+          <span class="text-micro text-textMuted ml-1">({displayedCell.churn.toLocaleString()} lines churned)</span>
         {/if}
       {:else}
         <span>Dot size corresponds to commit frequency for each hour slot</span>

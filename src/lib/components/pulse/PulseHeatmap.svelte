@@ -29,7 +29,8 @@
   const visibleDayRows = new Set([0, 2, 4, 6]);
 
   let mode = $state<"count" | "churn">("count");
-  let hoveredDay = $state<HeatmapDay | null>(null);
+  let hoveredCoord = $state<GridCoord | null>(null);
+  let focusedCoord = $state<GridCoord | null>(null);
   let gridEl = $state<HTMLDivElement | null>(null);
   let activeCell = $state<GridCoord>({ row: 0, col: 0 });
 
@@ -62,6 +63,15 @@
   const resolvedActive = $derived(
     clampGridCell(activeCell, dayNames.length, weeks.length, isDayAvailable),
   );
+
+  // Derive the footer day from current `weeks` so refreshes/filter changes
+  // update counts immediately, and keep pointer hover separate from keyboard
+  // focus so leaving a hovered cell restores the focused cell's details.
+  const displayedDay = $derived.by<HeatmapDay | null>(() => {
+    const coord = hoveredCoord ?? focusedCoord;
+    if (!coord) return null;
+    return weeks[coord.col]?.days[coord.row] ?? null;
+  });
 
   function weekHeaderLabel(week: HeatmapWeek): string {
     const firstDay = week.days.find((d) => d !== null);
@@ -208,13 +218,19 @@
                 onkeydown={(e) => handleDayKey(day, dayIdx, wIdx, e)}
                 onfocus={() => {
                   activeCell = { row: dayIdx, col: wIdx };
-                  hoveredDay = day;
+                  focusedCoord = { row: dayIdx, col: wIdx };
                 }}
                 onblur={() => {
-                  if (hoveredDay?.date === day.date) hoveredDay = null;
+                  if (focusedCoord?.row === dayIdx && focusedCoord?.col === wIdx) {
+                    focusedCoord = null;
+                  }
                 }}
-                onmouseenter={() => (hoveredDay = day)}
-                onmouseleave={() => (hoveredDay = null)}
+                onmouseenter={() => (hoveredCoord = { row: dayIdx, col: wIdx })}
+                onmouseleave={() => {
+                  if (hoveredCoord?.row === dayIdx && hoveredCoord?.col === wIdx) {
+                    hoveredCoord = null;
+                  }
+                }}
                 class="w-[10.5px] h-[10.5px] shrink-0 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent {cellColor(day.level)}"
                 title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
               ></div>
@@ -230,16 +246,16 @@
   <!-- Footer Info & Legend -->
   <div class="flex items-center justify-between gap-3 text-meta text-textMuted pt-1">
     <div class="min-h-4 text-textPrimary">
-      {#if hoveredDay}
-        <span class="font-medium text-textPrimary">{hoveredDay.date}</span>:
-        <span class="text-accent font-medium">{hoveredDay.count} commit{hoveredDay.count === 1 ? '' : 's'}</span>
-        {#if hoveredDay.churn > 0}
+      {#if displayedDay}
+        <span class="font-medium text-textPrimary">{displayedDay.date}</span>:
+        <span class="text-accent font-medium">{displayedDay.count} commit{displayedDay.count === 1 ? '' : 's'}</span>
+        {#if displayedDay.churn > 0}
           <span class="text-micro text-textMuted ml-1">
-            (<span class="text-ok font-mono">+{hoveredDay.additions}</span> /
-            <span class="text-danger font-mono">-{hoveredDay.deletions}</span>)
+            (<span class="text-ok font-mono">+{displayedDay.additions}</span> /
+            <span class="text-danger font-mono">-{displayedDay.deletions}</span>)
           </span>
         {/if}
-        {#if hoveredDay.count > 0}
+        {#if displayedDay.count > 0}
           <span class="text-micro text-accent ml-2">Click to view in the graph</span>
         {/if}
       {:else}
