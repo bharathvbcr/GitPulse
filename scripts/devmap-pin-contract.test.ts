@@ -29,7 +29,11 @@ export function devmapPinProblems(ci: string): string[] {
   else if (!/^[0-9a-f]{40}$/.test(pins[0])) problems.push(`DEVMAP_REV ${pins[0]} is not a full 40-character commit SHA`);
 
   for (const line of ci.split("\n").filter((l) => l.includes("cargo install --git"))) {
-    if (!line.includes('--rev "$DEVMAP_REV"')) problems.push(`an install does not use --rev "$DEVMAP_REV": ${line.trim()}`);
+    if (line.includes("dc-grep")) {
+      if (!line.includes('--rev "$DCGREP_REV"')) problems.push(`an install does not use --rev "$DCGREP_REV": ${line.trim()}`);
+    } else if (!line.includes('--rev "$DEVMAP_REV"')) {
+      problems.push(`an install does not use --rev "$DEVMAP_REV": ${line.trim()}`);
+    }
     if (!line.includes("--locked")) problems.push(`an install is not --locked: ${line.trim()}`);
   }
 

@@ -29,7 +29,7 @@ describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
 
   it("records a checksum for every tracked contract file", () => {
-    expect(recorded.length).toBe(5);
+    expect(recorded.length).toBe(6);
   });
 
   for (const line of recorded) {

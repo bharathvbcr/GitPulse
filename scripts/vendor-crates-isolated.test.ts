@@ -70,7 +70,7 @@ function fixture() {
   const vendorDir = path.join(root, "src-tauri", "vendored");
   mkdirSync(scripts, { recursive: true });
   mkdirSync(vendorDir, { recursive: true });
-  for (const file of ["vendor-crates.mjs", "usage.mjs", "columns.mjs"]) {
+  for (const file of ["vendor-crates.mjs", "generate-dcgrep-wire.mjs", "usage.mjs", "columns.mjs"]) {
     cpSync(new URL(file, import.meta.url), path.join(scripts, file));
   }
 

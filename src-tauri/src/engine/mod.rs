@@ -7,6 +7,7 @@ pub mod commit_signature;
 pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
+pub(crate) mod dcgrep_wire;
 pub mod deadbranch;
 pub mod folder_browse;
 pub mod git_cli;

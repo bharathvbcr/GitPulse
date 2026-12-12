@@ -179,6 +179,13 @@ export const GATES = [
     covers: ["bun run check:brand-assets"],
   },
   {
+    id: "dcgrep-wire",
+    name: "dcgrep wire types freshness",
+    program: "bun",
+    args: ["run", "check:dcgrep-wire"],
+    covers: ["bun run check:dcgrep-wire"],
+  },
+  {
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are

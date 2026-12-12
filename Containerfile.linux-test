@@ -19,6 +19,7 @@ ARG NEXTEST_VERSION=0.9.150
 ARG TAURI_DRIVER_VERSION=2.0.5
 ARG GO_VERSION=1.27.4
 ARG DEVMAP_REV=50c59247868fa3ffa0a9958ffefe97ce8e29e918
+ARG DCGREP_REV=50c59247868fa3ffa0a9958ffefe97ce8e29e918
 ARG MANVI_REV=1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -149,6 +150,14 @@ RUN set -eux; \
     rm -rf /opt/rust/cargo/registry/cache /opt/rust/cargo/registry/src /opt/rust/cargo/git; \
     command -v devmap; \
     devmap --version
+
+# Build pinned `dcgrep` CLI into /usr/local/bin matching ci.yml/coverage.yml's
+# DCGREP_REV so live File Explorer content-search tests execute inside Podman.
+RUN set -eux; \
+    cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "${DCGREP_REV}" dc-grep --bin dcgrep --locked -j 4 --root /usr/local; \
+    rm -rf /opt/rust/cargo/registry/cache /opt/rust/cargo/registry/src /opt/rust/cargo/git; \
+    command -v dcgrep; \
+    dcgrep health
 
 # Build pinned `manvi` CLI into /usr/local/bin matching ci.yml/release.yml's
 # MANVI_REV (CGO_ENABLED=0) so MANVI gate tests run against the real binary.

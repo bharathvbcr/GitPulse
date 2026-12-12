@@ -72,6 +72,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { generateDcgrepWire } from "./generate-dcgrep-wire.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 /** How long one `git` call may take. These calls are `rev-parse` and `status`
@@ -795,6 +796,9 @@ function installContracts(from, contracts) {
   }
   for (const name of Object.keys(vendoredContractFiles(CONTRACTS_DIR) ?? {})) {
     if (!(name in contracts.files)) rmSync(path.join(CONTRACTS_DIR, name));
+  }
+  if ("dcgrep.schema.json" in contracts.files) {
+    generateDcgrepWire({ schemaPath: path.join(CONTRACTS_DIR, "dcgrep.schema.json") });
   }
 }
 
