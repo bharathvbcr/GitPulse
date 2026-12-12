@@ -1,0 +1,525 @@
+# Builds and stages the installers of one commit: a four-runner matrix for
+# Linux and Windows, and three jobs for macOS (one frontend build, the two
+# architectures compiled side by side, one bundle). Called by release.yml (a v*
+# tag) and nightly.yml (a dated nightly), so the two ship the same bundles
+# built the same way.
+#
+# Nothing here can write to GitHub or read a secret: every job holds a read-only
+# token, tauri-action gets no release inputs, and the installers leave as
+# workflow artifacts (release-assets-<platform>) for the caller's publish job.
+# Which bundle targets and installer names apply follows the version in the
+# checked-out src-tauri/tauri.conf.json (scripts/check-release-assets.mjs).
+name: Build Installers
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: 'Full SHA of the commit to build'
+        required: true
+        type: string
+      retention-days:
+        description: 'Days the workflow artifacts are kept. A release asks for 7, so a failed tests job can be re-run without rebuilding.'
+        required: false
+        type: number
+        default: 1
+
+# Least privilege: the caller's job grants contents: read, no more.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS is not a leg here: see the macos-* jobs below.
+          # Pinned to 22.04 deliberately, NOT ubuntu-latest: the glibc and
+          # webkit2gtk of the build host become the floor for the .deb and
+          # AppImage. Building on 24.04 would silently drop older distros.
+          # The aarch64 leg keeps the same floor on GitHub's native ARM image.
+          - platform: 'ubuntu-22.04'
+            args: ''
+            limit: 90
+          - platform: 'ubuntu-22.04-arm'
+            args: ''
+            limit: 90
+          - platform: 'windows-latest'
+            args: ''
+            limit: 90
+          # Native arm64 runner, not a cross build: libsqlite3-sys's bundled
+          # C build does not cross-compile to MSVC from another host. The
+          # ci.yml arm-bundle job proves both ARM legs on demand.
+          - platform: 'windows-11-arm'
+            args: ''
+            limit: 90
+
+    runs-on: ${{ matrix.platform }}
+    # Each leg has its own limit (matrix.limit). Release builds run cold: a tag
+    # push saves its Rust cache under the tag's own ref, which a later tag cannot
+    # read, and no default-branch job saves under this job's cache key. In the
+    # first release run to finish every leg, 47635513607 in the core repository
+    # (2026-12-06), these four took 28 to 58 minutes (Linux 28m00s and 34m30s,
+    # Windows 57m30s and 48m06s).
+    timeout-minutes: ${{ matrix.limit }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install System Dependencies (Linux)
+        if: startsWith(matrix.platform, 'ubuntu-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      # tauri-action finds bun.lock and runs `bun tauri`, i.e. the package.json
+      # tauri script; that script and the tauri CLI it starts run on Node.
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      # A beta (X.Y.Z-beta.N) ships no .rpm: RPM forbids `-` in a version, and
+      # Tauri has no rpm-only version setting, so its bundler fails on one. The
+      # Linux legs then bundle the deb and AppImage only. The rule lives in
+      # scripts/check-release-assets.mjs, beside the manifest finalize checks.
+      - name: Bundle Targets For This Version
+        id: bundle_args
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          args="$(node scripts/check-release-assets.mjs --bundle-args "$PLATFORM")"
+          echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
+      # Compile/bundle matrix runs read-only with no GitHub release token or
+      # releaseId; installers are staged as workflow artifacts and uploaded
+      # solely by the downstream publish job.
+      - name: Build Tauri Desktop Application
+        id: tauri
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        with:
+          # tauri-action must not publish an updater manifest. Its latest.json
+          # would carry the bare {os}-{arch} keys and no channel, and this job
+          # holds no signing key (see release-workflow.test.ts: the matrix is
+          # secret-free) so it could not sign one anyway. The updater's
+          # installer-suffixed, per-channel manifests are written by
+          # scripts/publish-channel-manifests.mjs from the signed release, and
+          # the signatures come from the sign job, the only one with the key.
+          # v1 renamed the v0 updater-json input; the old key is ignored and the
+          # default (true) would upload a manifest nobody decided to publish.
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: false
+          # `--` hands the rest to cargo: the shipping build resolves exactly
+          # the committed Cargo.lock, not whatever it would resolve today.
+          args: ${{ matrix.args }} ${{ steps.bundle_args.outputs.args }} -- --locked
+
+      - name: Installer Names Match The Release Manifest
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: node scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
+
+      # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
+      # into the release terminal daemon binary on the Linux legs.
+      - name: Verify waylode-ptyd Release Symbols
+        if: ${{ startsWith(matrix.platform, 'ubuntu-') }}
+        shell: bash
+        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
+
+      - name: Stage Release Installers
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          node --input-type=commonjs - <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const platform = process.env.MATRIX_PLATFORM;
+          const outDir = path.join(process.env.RUNNER_TEMP, "release-assets");
+          fs.mkdirSync(outDir, { recursive: true });
+          const paths = JSON.parse(process.env.ARTIFACT_PATHS || "[]");
+          const installerRe = /\.(?:rpm|deb|AppImage|msi|exe)$/;
+          const installers = paths.filter((p) => typeof p === "string" && installerRe.test(p));
+          if (installers.length === 0) throw new Error(`No installers found in ARTIFACT_PATHS for ${platform}`);
+          for (const src of installers) {
+            fs.copyFileSync(src, path.join(outDir, path.basename(src)));
+          }
+          console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
+          NODE
+
+      - name: Upload Built Installers Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-${{ matrix.platform }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  # macOS is built as three jobs, not as a leg of the matrix above. One job
+  # building `--target universal-apple-darwin` compiles the two architectures
+  # one after the other: 189m05s in release run 47635513607 of the core
+  # repository, where these jobs were first written and measured. Compiled side
+  # by side they cost the slower of the two instead of the sum. Two probe runs
+  # on 2026-12-06 (macos-latest, Apple M1 (Virtual), 3 CPUs, cold): in
+  # 47675613703 the two compile jobs took 116.6 and 98.2 minutes, and in
+  # 47702893706, which ran these three jobs as the core release.yml has them,
+  # 88.9 and 94.8 minutes, with 0.8 for the frontend job before them and 1.7 for
+  # the bundle job after. Runner speed varies that much between runs, so read it
+  # as "the slower architecture, not both", not as a number of minutes. Three
+  # jobs also wait for a macOS runner three times: in the second probe the
+  # compile jobs started 12 and 19 minutes after the frontend job ended, while
+  # other macOS jobs of that repository ran.
+  #
+  # The frontend is built once and handed to both compiles. Every `vite build`
+  # stamps its output with a fresh random build id (scripts/app-version.mjs), so
+  # two builds give two sets of file names, and each architecture would embed
+  # its own frontend: the first probe did exactly that, and 254 of the 303
+  # embedded asset names differed between the two halves of one app.
+  macos-frontend:
+    name: Build Frontend (macOS)
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    timeout-minutes: 20
+    outputs:
+      dist_sha256: ${{ steps.stage.outputs.sha256 }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Build The Frontend Once
+        run: bun run build
+
+      # One tar, not a directory upload: both compiles then check the same
+      # bytes against one digest, and an artifact upload skips dotfiles.
+      - name: Stage The Frontend
+        id: stage
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          mkdir -p "$RUNNER_TEMP/frontend"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/frontend/dist.tar" dist
+          sha=$(shasum -a 256 "$RUNNER_TEMP/frontend/dist.tar" | cut -d" " -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "dist.tar: sha256 $sha, $(find dist -type f | wc -l | tr -d " ") files"
+
+      - name: Upload The Frontend
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-frontend-dist
+          path: ${{ runner.temp }}/frontend/dist.tar
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  macos-arch:
+    name: Compile macOS (${{ matrix.triple }})
+    permissions:
+      contents: read
+    needs: [macos-frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        triple: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    # Cold, with the release profile's single codegen unit. The slowest of the
+    # four compile jobs in the two probe runs took 116.6 minutes; 150 is 29% above
+    # it. A ceiling, not a target.
+    timeout-minutes: 150
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.triple }}
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          key: ${{ matrix.triple }}
+          # See the build matrix: only a tag push may save.
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Download The Frontend
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-frontend-dist
+          path: ${{ runner.temp }}/frontend
+
+      - name: Unpack The Frontend
+        env:
+          DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(shasum -a 256 "$RUNNER_TEMP/frontend/dist.tar" | cut -d" " -f1)
+          echo "Frontend job : $DIST_SHA256"
+          echo "Downloaded   : $got"
+          if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then
+            echo "::error::The frontend this job downloaded is not the one the frontend job built."
+            exit 1
+          fi
+          if [ -e dist ]; then
+            echo "::error::dist/ already exists in a fresh checkout."
+            exit 1
+          fi
+          tar -xf "$RUNNER_TEMP/frontend/dist.tar"
+          find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$RUNNER_TEMP/dist.before"
+          echo "dist: $(wc -l < "$RUNNER_TEMP/dist.before" | tr -d " ") files"
+
+      # `bun tauri` is the package.json tauri script (scripts/tauri.mjs), as in
+      # the build matrix. `--no-bundle` stops after the binaries. The --config
+      # patch turns off beforeBuildCommand (`bun run build`), so the frontend
+      # unpacked above is the one embedded; without a dist/ the CLI refuses to
+      # build at all. `--` hands `--locked` to cargo.
+      - name: Compile Every Binary For This Architecture
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+
+      - name: Confirm The Build Did Not Rebuild The Frontend
+        run: |
+          set -euo pipefail
+          find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$RUNNER_TEMP/dist.after"
+          if ! cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"; then
+            echo "::error::dist/ changed during the compile: this architecture embeds a frontend of its own."
+            diff "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after" | head -20 || true
+            exit 1
+          fi
+
+      # Every [[bin]] in Cargo.toml, each checked to be this architecture alone.
+      # A tar keeps the executable bit, which an artifact upload drops.
+      - name: Stage The Binaries
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          node --input-type=module - <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+          import path from "node:path";
+          import { declaredBinaryNames } from "./scripts/check-release-assets.mjs";
+
+          const triple = process.env.TRIPLE;
+          const expected = { "aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64" }[triple];
+          if (!expected) throw new Error(`Unknown macOS target: ${triple}`);
+          const dir = path.join("src-tauri", "target", triple, "release");
+          const names = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
+          if (names.length === 0) throw new Error("Cargo.toml declares no binaries");
+          for (const name of names) {
+            const file = path.join(dir, name);
+            if (!existsSync(file)) throw new Error(`${file} was not built`);
+            const archs = execFileSync("lipo", ["-archs", file], { encoding: "utf8" }).trim();
+            if (archs !== expected) throw new Error(`${file} is ${archs}, expected ${expected}`);
+            console.log(`${name}: ${statSync(file).size} bytes, ${archs}`);
+          }
+          const outDir = path.join(process.env.RUNNER_TEMP, "bins");
+          mkdirSync(outDir, { recursive: true });
+          execFileSync("tar", ["-cf", path.join(outDir, "bins.tar"), "-C", dir, ...names], {
+            stdio: "inherit",
+            env: { ...process.env, COPYFILE_DISABLE: "1" },
+          });
+          NODE
+
+      - name: Upload The Binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-bins-${{ matrix.triple }}
+          path: ${{ runner.temp }}/bins/bins.tar
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  macos-bundle:
+    name: Build (macos-latest)
+    permissions:
+      contents: read
+    needs: [macos-arch]
+    runs-on: macos-latest
+    # 1.6 and 1.7 minutes in the two probe runs: nothing is compiled here.
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Download The Binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-bins-*
+          path: ${{ runner.temp }}/bins
+
+      # The call Tauri makes for the main binary in a universal build, made
+      # through the repository's lipo wrapper (scripts/bin/lipo), which stitches
+      # every other [[bin]] from it and fails when one was not built.
+      - name: Stitch The Universal Binaries
+        run: |
+          set -euo pipefail
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "src-tauri/target/$triple/release"
+            tar -xf "$RUNNER_TEMP/bins/macos-bins-$triple/bins.tar" -C "src-tauri/target/$triple/release"
+          done
+          main=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).mainBinaryName')
+          out=src-tauri/target/universal-apple-darwin/release
+          mkdir -p "$out"
+          scripts/bin/lipo -create -output "$out/$main" "src-tauri/target/aarch64-apple-darwin/release/$main" "src-tauri/target/x86_64-apple-darwin/release/$main"
+          for file in "$out"/*; do
+            [ -f "$file" ] || continue
+            archs=$(lipo -archs "$file")
+            echo "$(basename "$file"): $archs"
+            case "$archs" in
+              "x86_64 arm64"|"arm64 x86_64") ;;
+              *) echo "::error::$file is not universal ($archs)."; exit 1 ;;
+            esac
+          done
+
+      # `tauri bundle` packages what is already in the target directory: it
+      # compiles nothing and needs no dist/. The extra arguments are the bundle
+      # targets for this version (see "Bundle Targets For This Version").
+      - name: Bundle Without Compiling
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
+          echo "Extra tauri bundle args: ${extra[*]:-(none)}"
+          bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}
+
+      - name: Inspect macOS Universal App Bundle
+        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+
+      # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
+      # into the release terminal daemon binary.
+      - name: Verify waylode-ptyd Release Symbols
+        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd
+
+      - name: Stage Release Installers
+        run: |
+          node --input-type=commonjs - <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { execFileSync } = require("node:child_process");
+          const outDir = path.join(process.env.RUNNER_TEMP, "release-assets");
+          fs.mkdirSync(outDir, { recursive: true });
+          const version = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+          const dmg = path.join("src-tauri/target/universal-apple-darwin/release/bundle/dmg", `Waylode_${version}_universal.dmg`);
+          if (!fs.existsSync(dmg)) throw new Error(`Missing macOS DMG: ${dmg}`);
+          fs.copyFileSync(dmg, path.join(outDir, path.basename(dmg)));
+          const macosBundleDir = "src-tauri/target/universal-apple-darwin/release/bundle/macos";
+          const appTar = path.join(outDir, `Waylode_${version}_universal.app.tar.gz`);
+          execFileSync("tar", ["-czf", appTar, "-C", macosBundleDir, "Waylode.app"], {
+            stdio: "inherit",
+            env: { ...process.env, COPYFILE_DISABLE: "1" },
+          });
+          console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
+          NODE
+
+      # Named like a matrix leg's artifact: the download-release-assets action
+      # fetches each installer artifact by its exact name, this one included.
+      - name: Upload Built Installers Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-macos-latest
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

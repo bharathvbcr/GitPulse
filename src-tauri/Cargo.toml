@@ -99,6 +99,9 @@ tauri = { path = "framework/tauri", features = ["macos-private-api", "tray-icon"
 tauri-plugin-opener = { version = "2.7.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Unified MDM managed policy reader (macOS XML and binary plists). Already
+# resolved in Cargo.lock at 1.10.1, so this adds a direct edge only.
+plist = "1.10.1"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
@@ -262,6 +265,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
 

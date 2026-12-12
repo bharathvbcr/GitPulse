@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { SOURCE_MAP_SCANNED_EXTENSIONS, hasSourceMapComment, isSourceMapDocument, isSourceMapPath } from "./build-evidence.mjs";
-import { isPrerelease, parseTag } from "./check-release-version.mjs";
+import { channelOf, isPrerelease, parseTag } from "./check-release-version.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,6 +42,18 @@ function rpmFor(version, rpm) {
 }
 
 /**
+ * The installers a nightly leaves out: it ships what the updater applies (the
+ * macOS app archive, NSIS, AppImage) plus the dmg, and no deb or MSI.
+ *
+ * @param {string} version
+ * @param {string} name
+ * @returns {string[]}
+ */
+function unlessNightly(version, name) {
+  return channelOf(version) === "nightly" ? [] : [name];
+}
+
+/**
  * These are the installers emitted by the current five-runner matrix: twelve
  * for a stable release, ten for a beta (no rpm, see {@link rpmFor}). macOS
  * universal DMG and app archive; Linux RPM/AppImage/deb on x86_64 and
@@ -62,15 +74,19 @@ function rpmFor(version, rpm) {
  * @type {Readonly<Record<string, (version: string) => string[]>>}
  */
 export const PLATFORM_INSTALLERS = Object.freeze({
-  "macos-latest": (version) => [`Waylode_${version}_universal.dmg`, `Waylode_${version}_universal.app.tar.gz`],
+  "macos-latest": (version) => [
+    `Waylode_${version}_universal.dmg`,
+    `Waylode_${version}_universal.app.tar.gz`,
+    ...unlessNightly(version, `Waylode_${version}_universal.pkg`),
+  ],
   "ubuntu-22.04": (version) => [
-    ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, `Waylode_${version}_amd64.deb`,
+    ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, ...unlessNightly(version, `Waylode_${version}_amd64.deb`),
   ],
   "ubuntu-22.04-arm": (version) => [
-    ...rpmFor(version, `Waylode-${version}-1.aarch64.rpm`), `Waylode_${version}_aarch64.AppImage`, `Waylode_${version}_arm64.deb`,
+    ...rpmFor(version, `Waylode-${version}-1.aarch64.rpm`), `Waylode_${version}_aarch64.AppImage`, ...unlessNightly(version, `Waylode_${version}_arm64.deb`),
   ],
-  "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, `Waylode_${version}_x64_en-US.msi`],
-  "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, `Waylode_${version}_arm64_en-US.msi`],
+  "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, ...unlessNightly(version, `Waylode_${version}_x64_en-US.msi`)],
+  "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, ...unlessNightly(version, `Waylode_${version}_arm64_en-US.msi`)],
 });
 
 /**
@@ -87,6 +103,13 @@ export const PLATFORM_INSTALLERS = Object.freeze({
  */
 export function bundleArgs(platform, version) {
   if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
+  const channel = channelOf(version);
+  if (channel === "nightly") {
+    // Only what the updater applies; the version has no rpm, deb or MSI form.
+    if (platform.startsWith("ubuntu-")) return ["--bundles", "appimage"];
+    if (platform.startsWith("windows-")) return ["--bundles", "nsis"];
+    return [];
+  }
   return platform.startsWith("ubuntu-") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
 }
 
@@ -147,7 +170,123 @@ export function supplementNames(version) {
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedUploadNames(version), ...Object.values(supplementNames(version))].sort();
+}
+
+/**
+ * The installers the updater applies, which release.yml signs: the macOS app
+ * archive, the NSIS installers, the AppImages, and the MSIs of a stable
+ * release (a beta or nightly MSI is never offered as an update; the manifest's
+ * msi key is stable-only). Each gets a detached `.sig` from `tauri signer
+ * sign` in the publish job, the only job that holds the signing key.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function signedInstallerNames(version) {
+  const stable = channelOf(version) === "stable";
+  return expectedInstallerNames(version)
+    .filter((name) => /\.(?:app\.tar\.gz|AppImage|exe)$/.test(name) || (stable && name.endsWith(".msi")))
+    .sort();
+}
+
+/**
+ * The detached signature asset of each signed installer.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSignatureNames(version) {
+  return signedAssetNames(version).map((name) => `${name}.sig`).sort();
+}
+
+/**
+ * The signed update metadata of a release: its eligible channels, the platform
+ * payload hashes, the notes hash and the optional min_supported / critical
+ * flags (scripts/sign-updater-assets.mjs writes and signs it).
+ *
+ * @param {string} version
+ */
+export function updateMetaName(version) {
+  return `Waylode_${version}_update-meta.json`;
+}
+
+/**
+ * Everything the sign job signs: the updater payloads and the update metadata.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function signedAssetNames(version) {
+  return [...signedInstallerNames(version), updateMetaName(version)].sort();
+}
+
+/**
+ * The workflow artifacts the build matrix uploads, one per runner, by exact
+ * name. Every consumer (sign, publish) downloads exactly these, never a glob.
+ *
+ * @returns {string[]}
+ */
+export function releaseArtifactNames() {
+  return Object.keys(PLATFORM_INSTALLERS).map((platform) => `release-assets-${platform}`).sort();
+}
+
+/**
+ * Platform key to installer asset name, per version, in the plugin's
+ * `{os}-{arch}-{installer}` form. The macOS archive is universal, so both Mac
+ * architectures name it. Every signed installer has a key: the plugin answers
+ * TargetsNotFound on a machine whose installer has none. The MSI keys exist
+ * only for a stable release: an MSI install is only auto-updated stable to
+ * stable.
+ *
+ * @param {string} version
+ * @returns {Record<string, string>}
+ */
+export function platformAssets(version) {
+  /** @type {Record<string, string>} */
+  const keys = {
+    "darwin-aarch64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "darwin-x86_64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "windows-x86_64-nsis": `Waylode_${version}_x64-setup.exe`,
+    "windows-aarch64-nsis": `Waylode_${version}_arm64-setup.exe`,
+    "linux-x86_64-appimage": `Waylode_${version}_amd64.AppImage`,
+    "linux-aarch64-appimage": `Waylode_${version}_aarch64.AppImage`,
+  };
+  if (channelOf(version) === "stable") {
+    keys["windows-x86_64-msi"] = `Waylode_${version}_x64_en-US.msi`;
+    keys["windows-aarch64-msi"] = `Waylode_${version}_arm64_en-US.msi`;
+  }
+  return keys;
+}
+
+/**
+ * Detached GPG `.asc` signature assets for every Linux package (`.deb`, `.rpm`, `.AppImage`).
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedGpgSignatureNames(version) {
+  return expectedInstallerNames(version)
+    .filter((name) => /\.(?:deb|rpm|AppImage)$/.test(name))
+    .map((name) => `${name}.asc`)
+    .sort();
+}
+
+/**
+ * What the publish job uploads: every installer, the Tauri updater metadata and
+ * `.sig` files, and the detached Linux GPG `.asc` signatures. The attest stage
+ * then adds the supplements.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedUploadNames(version) {
+  return [
+    ...expectedInstallerNames(version),
+    updateMetaName(version),
+    ...expectedSignatureNames(version),
+    ...expectedGpgSignatureNames(version),
+  ].sort();
 }
 
 /** @param {unknown} error */
@@ -1312,10 +1451,108 @@ export function inspectAppBundle({
   }
 }
 
+/**
+ * Verifies OS-level and detached release signatures in `dir` before publishing:
+ * - Every expected installer, `.sig`, and `.asc` file exists and is non-empty
+ * - Detached `.sig` files are valid base64 minisign envelopes
+ * - Linux `.deb`/`.rpm`/`.AppImage` packages verify with `gpg --batch --verify`
+ * - On macOS (or with injected `runner`), `.dmg`/`.pkg` verify with `codesign --verify` and `spctl --assess`
+ * - On Windows (or with injected `runner`), `.exe`/`.msi` verify with Authenticode (`signtool verify /pa`)
+ *
+ * @param {{
+ *   dir: string,
+ *   version: string,
+ *   platform?: string,
+ *   runner?: (cmd: string, args: string[]) => { status: number | null, stdout?: string, stderr?: string, error?: Error },
+ * }} input
+ * @returns {{ ok: boolean, checked: string[], violations: string[] }}
+ */
+export function verifyArtifactSignatures({ dir, version, platform = process.platform, runner }) {
+  const exec = runner ?? ((cmd, args) => spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000 }));
+  /** @type {string[]} */
+  const checked = [];
+  /** @type {string[]} */
+  const violations = [];
+
+  for (const name of expectedUploadNames(version)) {
+    const filePath = path.join(dir, name);
+    if (!existsSync(filePath) || statSync(filePath).size === 0) {
+      violations.push(`missing or empty release asset: ${name}`);
+    }
+  }
+
+  for (const sigName of expectedSignatureNames(version)) {
+    const sigPath = path.join(dir, sigName);
+    if (!existsSync(sigPath)) continue;
+    try {
+      const decoded = Buffer.from(readFileSync(sigPath, "utf8").trim(), "base64").toString("utf8");
+      if (!decoded.includes("untrusted comment:") || !decoded.includes("trusted comment:")) {
+        violations.push(`invalid minisign envelope: ${sigName}`);
+      } else {
+        checked.push(`minisign:${sigName}`);
+      }
+    } catch (error) {
+      violations.push(`unreadable minisign signature ${sigName}: ${errorMessage(error)}`);
+    }
+  }
+
+  for (const ascName of expectedGpgSignatureNames(version)) {
+    const payloadName = ascName.slice(0, -4);
+    const ascPath = path.join(dir, ascName);
+    const payloadPath = path.join(dir, payloadName);
+    if (!existsSync(ascPath) || !existsSync(payloadPath)) continue;
+    const res = exec("gpg", ["--batch", "--verify", ascPath, payloadPath]);
+    if (res.error || res.status !== 0) {
+      violations.push(`gpg verify failed for ${payloadName}: ${res.error ? errorMessage(res.error) : (res.stderr || "").trim() || `exit ${res.status}`}`);
+    } else {
+      checked.push(`gpg:${payloadName}`);
+    }
+  }
+
+  if (platform === "darwin" || runner) {
+    for (const name of expectedInstallerNames(version)) {
+      const filePath = path.join(dir, name);
+      if (!existsSync(filePath)) continue;
+      if (name.endsWith(".dmg")) {
+        const cs = exec("codesign", ["--verify", "--strict", "--verbose=2", filePath]);
+        if (cs.error || cs.status !== 0) {
+          violations.push(`codesign verify failed for ${name}: ${cs.error ? errorMessage(cs.error) : (cs.stderr || "").trim() || `exit ${cs.status}`}`);
+        } else {
+          checked.push(`codesign:${name}`);
+        }
+      } else if (name.endsWith(".pkg")) {
+        const sp = exec("spctl", ["--assess", "--type", "install", "--verbose=2", filePath]);
+        if (sp.error || sp.status !== 0) {
+          violations.push(`spctl assess failed for ${name}: ${sp.error ? errorMessage(sp.error) : (sp.stderr || "").trim() || `exit ${sp.status}`}`);
+        } else {
+          checked.push(`spctl:${name}`);
+        }
+      }
+    }
+  }
+
+  if (platform === "win32" || runner) {
+    for (const name of expectedInstallerNames(version)) {
+      const filePath = path.join(dir, name);
+      if (!existsSync(filePath)) continue;
+      if (name.endsWith(".exe") || name.endsWith(".msi")) {
+        const st = exec("signtool", ["verify", "/pa", "/v", filePath]);
+        if (st.error || st.status !== 0) {
+          violations.push(`Authenticode verify failed for ${name}: ${st.error ? errorMessage(st.error) : (st.stderr || "").trim() || `exit ${st.status}`}`);
+        } else {
+          checked.push(`authenticode:${name}`);
+        }
+      }
+    }
+  }
+
+  return { ok: violations.length === 0, checked, violations };
+}
+
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null }} */
+  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
@@ -1331,12 +1568,20 @@ function parseArgs(argv) {
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
     else if (flag === "--bundle-args") options.bundleArgs = value;
+    else if (flag === "--verify-signatures") options.verifySignatures = path.resolve(value);
     else throw new Error(`unknown option ${flag}`);
     index += 1;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal || options.verifySignatures) {
       throw new Error("--bundle-args cannot be combined with another option");
+    }
+    return options;
+  }
+  if (options.verifySignatures !== null) {
+    if (!options.tag) throw new Error("--verify-signatures needs --tag");
+    if (options.jsonPath || options.bundles || options.platform || options.contents || options.app) {
+      throw new Error("--verify-signatures cannot be combined with --json, --bundles, --platform, --contents or --app");
     }
     return options;
   }
@@ -1386,6 +1631,7 @@ export function usage() {
       { flag: "--json <path>".replace(/^"|"$/g, ""), description: "path to the release JSON from the GitHub API" },
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
+      { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify minisign .sig, GPG .asc, macOS codesign/spctl, and Windows Authenticode signatures in <dir>" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
@@ -1403,6 +1649,15 @@ export function main(argv = process.argv.slice(2)) {
     const options = parseArgs(argv);
     if (options.bundleArgs !== null) {
       console.log(bundleArgs(options.bundleArgs, tauriConfVersion()).join(" "));
+      return 0;
+    }
+    if (options.verifySignatures !== null) {
+      const parsedTag = parseTag(options.tag ?? "");
+      if (!parsedTag.ok) throw new Error(parsedTag.reason);
+      const result = verifyArtifactSignatures({ dir: options.verifySignatures, version: parsedTag.version });
+      for (const violation of result.violations) console.error(`FAIL: signature check ${violation}`);
+      if (!result.ok) return 1;
+      console.log(`OK: verified ${result.checked.length} release signature(s) for ${options.tag}`);
       return 0;
     }
     if (options.app) {

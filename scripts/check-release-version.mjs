@@ -37,7 +37,8 @@
  *
  * Flags (all optional; path flags exist so the tests can simulate drift on
  * scratch copies without touching the tree):
- *   --tag <vX.Y.Z>       also require the tag to match (leading `v` required)
+ *   --tag <tag>          also require the tag to match: `vX.Y.Z[-beta.N]`, or
+ *                        `nightly-YYYYMMDD` for a nightly version
  *   --root <dir>         resolve every default manifest under <dir>
  *   --package <path>     alternate package.json
  *   --tauri-conf <path>  alternate tauri.conf.json
@@ -74,16 +75,40 @@ export function defaultSources(root) {
 }
 
 /**
- * The two release channels' version shapes: stable `X.Y.Z`, and the beta of a
- * coming stable, `X.Y.Z-beta.N`. SemVer orders `X.Y.Z-beta.N` below `X.Y.Z`,
- * which is what carries a beta user onto the stable that follows it.
+ * The three release channels' version shapes: stable `X.Y.Z`, the beta of a
+ * coming stable, `X.Y.Z-beta.N`, and the nightly `X.Y.Z-nightly.YYYYMMDD`.
+ * SemVer orders them `beta.N` < `nightly.D` < `X.Y.Z` for one `X.Y.Z` (the
+ * identifiers compare alphabetically, then the numeric one numerically), which
+ * is what carries a beta or nightly user onto the stable that follows.
  *
- * Exactly one pre-release spelling is accepted. Cargo, npm and every plugin
- * host read `-beta.N` the same way, while `rc`, `alpha` or bare `-N` suffixes
- * would each need their own MSI mapping (see {@link msiVersion}). N is 1 to
- * 65535, the range of the MSI version field it becomes.
+ * Exactly these pre-release spellings are accepted. Cargo, npm and every plugin
+ * host read them the same way, while `rc`, `alpha` or bare `-N` suffixes
+ * would each need their own MSI mapping (see {@link msiVersion}). Beta N is 1
+ * to 65535, the range of the MSI version field it becomes; a nightly ships no
+ * MSI, so its date needs no such mapping, only to be a real calendar day.
+ * The same grammar is pinned for every language by
+ * scripts/fixtures/release-versions.json.
  */
-const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d{0,4}))?$/;
+const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d{0,4})|-nightly\.(\d{8}))?$/;
+
+/** The three release channels, from least to most conservative. */
+export const CHANNELS = Object.freeze(["nightly", "beta", "stable"]);
+
+/**
+ * Whether `digits` (YYYYMMDD) names a real calendar day. A nightly date that
+ * is not one (`20261340`) would sort and tag like a date and be none.
+ *
+ * @param {string} digits
+ */
+export function isCalendarDate(digits) {
+  if (!/^\d{8}$/.test(digits)) return false;
+  const year = Number(digits.slice(0, 4));
+  const month = Number(digits.slice(4, 6));
+  const day = Number(digits.slice(6, 8));
+  if (year < 2000 || year > 9999) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day;
+}
 
 /** The largest MSI major and minor (one byte each) and build field. */
 const MSI_MAJOR_MINOR_MAX = 255;
@@ -93,21 +118,114 @@ const MSI_FIELD_MAX = 65535;
  * Parses a release version into its parts, or null when it is neither shape.
  *
  * @param {string} version
- * @returns {{ major: number, minor: number, patch: number, beta: number | null } | null}
+ * @returns {{ major: number, minor: number, patch: number, beta: number | null, nightly: string | null, channel: "stable" | "beta" | "nightly" } | null}
  */
 export function parseReleaseVersion(version) {
   const match = RELEASE_VERSION.exec(version);
   if (!match) return null;
   const [major, minor, patch] = [match[1], match[2], match[3]].map(Number);
   const beta = match[4] === undefined ? null : Number(match[4]);
+  const nightly = match[5] === undefined ? null : match[5];
   if (![major, minor, patch].every(Number.isSafeInteger)) return null;
   if (beta !== null && beta > MSI_FIELD_MAX) return null;
-  return { major, minor, patch, beta };
+  if (nightly !== null && !isCalendarDate(nightly)) return null;
+  const channel = beta !== null ? "beta" : nightly !== null ? "nightly" : "stable";
+  return { major, minor, patch, beta, nightly, channel };
 }
 
 /** @param {string} version */
 export function isPrerelease(version) {
-  return parseReleaseVersion(version)?.beta != null;
+  const parsed = parseReleaseVersion(version);
+  return parsed !== null && parsed.channel !== "stable";
+}
+
+/** Channels a release of each kind is eligible for (and so writes), most conservative first. */
+export const CHANNELS_WRITTEN = Object.freeze({
+  stable: Object.freeze(["stable", "beta", "nightly"]),
+  beta: Object.freeze(["beta", "nightly"]),
+  nightly: Object.freeze(["nightly"]),
+});
+
+/**
+ * The channel a version belongs to, or null when it is not a release version.
+ *
+ * @param {string} version
+ * @returns {"stable" | "beta" | "nightly" | null}
+ */
+export function channelOf(version) {
+  return parseReleaseVersion(version)?.channel ?? null;
+}
+
+/**
+ * SemVer precedence of two release versions: negative when `a` is older.
+ * Both must parse; anything else throws rather than sorting arbitrarily.
+ *
+ * @param {string} a
+ * @param {string} b
+ */
+export function compareReleaseVersions(a, b) {
+  const rank = (/** @type {string} */ v) => {
+    const p = parseReleaseVersion(v);
+    if (!p) throw new Error(`not a release version: ${JSON.stringify(v)}`);
+    // beta < nightly < stable for one X.Y.Z: "beta" < "nightly" as identifiers,
+    // and a version with no pre-release outranks every one that has one.
+    const pre = p.channel === "stable" ? [2, 0] : p.channel === "nightly" ? [1, Number(p.nightly)] : [0, p.beta ?? 0];
+    return [p.major, p.minor, p.patch, ...pre];
+  };
+  const left = rank(a);
+  const right = rank(b);
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The nightly version for `date` (YYYYMMDD) built on `base`, the app version
+ * the checkout carries. A pre-release base `X.Y.Z-pre` becomes
+ * `X.Y.Z-nightly.D` (the stable it leads to); a stable `X.Y.Z` becomes
+ * `X.Y.(Z+1)-nightly.D`, so a nightly always sorts above the stable it was
+ * cut after and below the next one.
+ *
+ * @param {string} base
+ * @param {string} date
+ * @returns {string}
+ */
+export function nightlyVersionFor(base, date) {
+  const parsed = parseReleaseVersion(base);
+  if (!parsed) throw new Error(`base version ${JSON.stringify(base)} is not a release version`);
+  if (!isCalendarDate(date)) throw new Error(`nightly date ${JSON.stringify(date)} is not a calendar day (YYYYMMDD)`);
+  const patch = parsed.channel === "stable" ? parsed.patch + 1 : parsed.patch;
+  return `${parsed.major}.${parsed.minor}.${patch}-nightly.${date}`;
+}
+
+/**
+ * Parses the tag of a nightly release, `nightly-YYYYMMDD`. It is not a `v*`
+ * tag (so release.yml never fires on it) and names no X.Y.Z; the version comes
+ * from the manifests, which {@link tagMatchesVersion} ties back to it.
+ *
+ * @param {string} tag
+ * @returns {{ ok: true, date: string } | { ok: false, reason: string }}
+ */
+export function parseNightlyTag(tag) {
+  const match = /^nightly-(\d{8})$/.exec(tag);
+  if (!match || !isCalendarDate(match[1])) {
+    return { ok: false, reason: `tag ${JSON.stringify(tag)} must be nightly-<YYYYMMDD> naming a real calendar day` };
+  }
+  return { ok: true, date: match[1] };
+}
+
+/**
+ * The tag a release version is published under: `vX.Y.Z[-beta.N]`, or
+ * `nightly-YYYYMMDD` for a nightly. Null when it is not a release version.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function tagForVersion(version) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return null;
+  return parsed.channel === "nightly" ? `nightly-${parsed.nightly}` : `v${version}`;
 }
 
 /**
@@ -144,7 +262,9 @@ export function parseTag(tag) {
   }
   const version = tag.slice(1);
   const parsed = parseReleaseVersion(version);
-  if (!parsed) {
+  // A nightly is tagged nightly-YYYYMMDD (see parseNightlyTag), never v*: the
+  // v* workflow drafts a changelog-backed release and has no nightly path.
+  if (!parsed || parsed.channel === "nightly") {
     return {
       ok: false,
       reason: `tag ${JSON.stringify(tag)} must be v<major>.<minor>.<patch> or v<major>.<minor>.<patch>-beta.<n>, got version part ${JSON.stringify(version)}`,
@@ -163,6 +283,28 @@ export function parseTag(tag) {
  * `.AppImage` on Linux; stable `X.Y.Z` restores `"all"`.
  */
 export const BETA_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "nsis", "msi"]);
+
+/**
+ * The bundle targets a nightly carries: no `msi` (WiX takes only numeric
+ * versions, and the updater's MSI key is stable-only), and no `deb`/`rpm`
+ * (the updater never installs them, and a nightly's date-stamped prerelease
+ * has no package-manager story). What is left is what the updater applies:
+ * the macOS app archive, the NSIS installer and the AppImage, plus the dmg.
+ */
+export const NIGHTLY_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "appimage", "nsis"]);
+
+/**
+ * The `bundle.targets` a version must carry in tauri.conf.json: the array of
+ * its channel, or `"all"` for stable.
+ *
+ * @param {string} version
+ * @returns {readonly string[] | "all" | null} null when not a release version
+ */
+export function bundleTargetsFor(version) {
+  const channel = channelOf(version);
+  if (channel === null) return null;
+  return channel === "nightly" ? NIGHTLY_BUNDLE_TARGETS : channel === "beta" ? BETA_BUNDLE_TARGETS : "all";
+}
 
 /**
  * The bundle target rules the app version and `bundle.targets` must meet
@@ -185,8 +327,9 @@ export function checkBundleTargets(version, tauriConfPath) {
   } catch {
     return [];
   }
-  if (parsed.beta !== null) {
-    const expected = [...BETA_BUNDLE_TARGETS].sort();
+  if (parsed.channel !== "stable") {
+    const wanted = /** @type {readonly string[]} */ (bundleTargetsFor(version));
+    const expected = [...wanted].sort();
     const valid =
       Array.isArray(targets)
       && targets.every((t) => typeof t === "string")
@@ -194,7 +337,7 @@ export function checkBundleTargets(version, tauriConfPath) {
       && JSON.stringify([...targets].sort()) === JSON.stringify(expected);
     if (!valid) {
       return [
-        `beta ${version} needs bundle.targets = ${JSON.stringify([...BETA_BUNDLE_TARGETS])} in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in -beta.N versions`,
+        `${parsed.channel} ${version} needs bundle.targets = ${JSON.stringify([...wanted])} in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in a pre-release version${parsed.channel === "nightly" ? ", and a nightly ships no MSI" : ""}`,
       ];
     }
     return [];
@@ -219,11 +362,12 @@ export function checkBundleTargets(version, tauriConfPath) {
 export function checkMsiVersion(version, tauriConfPath) {
   const parsed = parseReleaseVersion(version);
   if (!parsed) {
-    return [`version ${JSON.stringify(version)} is neither <major>.<minor>.<patch> nor <major>.<minor>.<patch>-beta.<n>`];
+    return [`version ${JSON.stringify(version)} is neither <major>.<minor>.<patch>, <major>.<minor>.<patch>-beta.<n> nor <major>.<minor>.<patch>-nightly.<YYYYMMDD>`];
   }
   /** @type {string[]} */
   const violations = [];
-  if (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX) {
+  // A nightly ships no MSI, so the MSI field limits do not apply to it.
+  if (parsed.channel !== "nightly" && (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX)) {
     violations.push(`version ${version} cannot be an MSI version (major and minor at most ${MSI_MAJOR_MINOR_MAX}, patch at most ${MSI_FIELD_MAX})`);
   }
   let wix;
@@ -236,7 +380,7 @@ export function checkMsiVersion(version, tauriConfPath) {
   }
   const expected = msiVersion(version);
   if (expected === null && wix !== null) {
-    violations.push(`stable ${version} must not set bundle.windows.wix.version (found ${JSON.stringify(wix)}); the MSI takes the app version`);
+    violations.push(`${parsed.channel} ${version} must not set bundle.windows.wix.version (found ${JSON.stringify(wix)}); the MSI takes the app version`);
   } else if (expected !== null && wix !== expected) {
     violations.push(`beta ${version} needs bundle.windows.wix.version = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(wix)}): the MSI bundler refuses a -beta.N version`);
   }
@@ -691,11 +835,25 @@ export function runVersionCheck({ sources, tag }) {
   /** @type {string | null} */
   let tagVersion = null;
   if (tag !== undefined) {
-    const parsed = parseTag(tag);
+    const nightlyTag = tag.startsWith("nightly-") ? parseNightlyTag(tag) : null;
+    const parsed = nightlyTag ?? parseTag(tag);
     if (!parsed.ok) {
       violations.push(parsed.reason);
+    } else if (nightlyTag?.ok) {
+      // A nightly tag names a date, not a version: every source must be a
+      // nightly of exactly that date, so the tag cannot ship another day's tree.
+      for (const entry of readable) {
+        const entryParsed = parseReleaseVersion(/** @type {string} */ (entry.version));
+        if (entryParsed?.nightly !== nightlyTag.date) {
+          violations.push(
+            `tag ${tag} declares nightly date ${nightlyTag.date} but ${entry.label} = ${JSON.stringify(entry.version)}`,
+          );
+        }
+      }
+      tagVersion = distinct.length === 1 && typeof distinct[0] === "string" ? distinct[0] : null;
     } else {
-      tagVersion = parsed.version;
+      // Not a nightly tag, so parsed came from parseTag and carries the version.
+      tagVersion = "version" in parsed ? parsed.version : null;
       for (const entry of readable) {
         if (entry.version !== tagVersion) {
           violations.push(

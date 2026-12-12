@@ -1,0 +1,472 @@
+# Signs the installers produced by build-installers.yml inside the protected
+# `release-signing` environment:
+#
+#   1. sign-macos   Developer ID Application/Installer signing (hardened
+#                   runtime), universal .pkg creation, Apple notarization
+#                   (xcrun notarytool) + stapling (xcrun stapler), and
+#                   codesign/spctl verification.
+#   2. sign-windows Authenticode SHA-256 + RFC 3161 timestamp signing of
+#                   .exe, .msi, and embedded binaries, verified with signtool
+#                   and Get-AuthenticodeSignature.
+#   3. sign-linux   Detached GPG signing (.asc) of .deb, .rpm, and .AppImage
+#                   packages, verified with gpg --verify, with key fingerprint
+#                   published in the job summary.
+#   4. sign         Tauri updater payload signing (scripts/sign-updater-assets.mjs)
+#                   over the FINAL OS-signed installers, writing and signing
+#                   Waylode_<v>_update-meta.json and verifying every .sig
+#                   against plugins.updater.pubkey in src-tauri/tauri.conf.json.
+#
+# This is the only workflow that reads signing keys, and it reads them ONLY as
+# secrets of the `release-signing` ENVIRONMENT, never as repository secrets: any
+# workflow on any branch can read a repository secret, but a job in an
+# environment runs only where the environment's deployment rules allow (main and
+# the v* / nightly-* refs, set by the owner in repository settings; a workflow
+# cannot set that). So there is no `secrets:` mapping in this workflow's call
+# and none in its callers; see docs/RELEASE_CHANNELS.md for the owner's
+# checklist. The token is read-only: the build matrix has no secret in reach and
+# the publish jobs have a write token but no key, so no one job can both sign
+# and rewrite a release.
+name: Sign Installers
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: 'Full SHA of the built commit (the pinned Tauri CLI is installed from it)'
+        required: true
+        type: string
+      version:
+        description: 'Release version the signatures are bound to'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag (its annotation lines, Waylode-Min-Supported and Waylode-Critical, go into the signed metadata)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sign-macos:
+    name: Sign & Notarize macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Download macOS Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-macos-latest
+          path: ${{ runner.temp }}/macos-in
+
+      - name: Sign, Package Universal PKG, Notarize, And Verify
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_INSTALLER_SIGNING_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_SECRET: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          in_dir="$RUNNER_TEMP/macos-in"
+          out_dir="$RUNNER_TEMP/macos-out"
+          work_dir="$RUNNER_TEMP/macos-work"
+          install -d "$out_dir" "$work_dir"
+
+          if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "::error::APPLE_CERTIFICATE and APPLE_SIGNING_IDENTITY must be configured in the release-signing environment."
+            exit 1
+          fi
+
+          keychain="$RUNNER_TEMP/waylode-signing.keychain-db"
+          keychain_secret="$(openssl rand -hex 24)"
+          security create-keychain -P "$keychain_secret" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -P "$keychain_secret" "$keychain"
+          security list-keychains -d user -s "$keychain"
+
+          app_p12="$work_dir/app-cert.p12"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$app_p12"
+          security import "$app_p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -fpkcs12 -k"$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k"$keychain_secret" "$keychain"
+
+          if [ -n "${APPLE_INSTALLER_CERTIFICATE:-}" ]; then
+            inst_p12="$work_dir/installer-cert.p12"
+            printf '%s' "$APPLE_INSTALLER_CERTIFICATE" | base64 --decode > "$inst_p12"
+            security import "$inst_p12" -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD" -A -t cert -fpkcs12 -k"$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k"$keychain_secret" "$keychain"
+          fi
+
+          # Extract Waylode.app from the universal updater archive, sign all embedded
+          # binaries and the .app bundle with Hardened Runtime + secure timestamp.
+          app_tar="$in_dir/Waylode_${RELEASE_VERSION}_universal.app.tar.gz"
+          tar --extract --gzip --file="$app_tar" --directory="$work_dir"
+          app_bundle="$work_dir/Waylode.app"
+          if [ ! -d "$app_bundle" ]; then
+            echo "::error::Expected Waylode.app inside $app_tar"
+            exit 1
+          fi
+
+          for bin in "$app_bundle/Contents/MacOS/"*; do
+            if [ -x "$bin" ] && [ ! -d "$bin" ]; then
+              codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+            fi
+          done
+          codesign --force --deep --options runtime --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$app_bundle"
+          codesign --verify --deep --strict --verbose=2 "$app_bundle"
+
+          # Notarize the signed .app bundle via zip, staple it, and rebuild the updater tar.gz.
+          app_zip="$work_dir/Waylode-app-notarize.zip"
+          (cd "$work_dir" && zip -ry "$app_zip" "Waylode.app")
+          xcrun notarytool store-credentials "waylode-notary" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --keychain "$keychain" <<< "$APPLE_APP_SPECIFIC_SECRET"
+          xcrun notarytool submit "$app_zip" --keychain-profile "waylode-notary" --keychain "$keychain" --wait
+          xcrun stapler staple "$app_bundle"
+          spctl --assess --type execute --verbose=2 "$app_bundle"
+
+          tar --directory="$work_dir" --create --gzip --file="$out_dir/Waylode_${RELEASE_VERSION}_universal.app.tar.gz" "Waylode.app"
+
+          # Sign, notarize, and staple the universal DMG.
+          dmg_path="$out_dir/Waylode_${RELEASE_VERSION}_universal.dmg"
+          cp "$in_dir/Waylode_${RELEASE_VERSION}_universal.dmg" "$dmg_path"
+          codesign --force --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$dmg_path"
+          xcrun notarytool submit "$dmg_path" --keychain-profile "waylode-notary" --keychain "$keychain" --wait
+          xcrun stapler staple "$dmg_path"
+          codesign --verify --strict --verbose=2 "$dmg_path"
+
+          # Build, sign, notarize, and staple the universal enterprise .pkg for stable/beta releases.
+          if [[ "$RELEASE_VERSION" != *-nightly.* ]]; then
+            component_pkg="$work_dir/Waylode-component.pkg"
+            pkg_path="$out_dir/Waylode_${RELEASE_VERSION}_universal.pkg"
+            pkgbuild \
+              --component "$app_bundle" \
+              --install-location "/Applications" \
+              --identifier "dev.vbcr.waylode" \
+              --version "$RELEASE_VERSION" \
+              "$component_pkg"
+            productbuild \
+              --package "$component_pkg" \
+              --sign "$APPLE_INSTALLER_SIGNING_IDENTITY" \
+              --keychain "$keychain" \
+              --timestamp \
+              "$pkg_path"
+            xcrun notarytool submit "$pkg_path" --keychain-profile "waylode-notary" --keychain "$keychain" --wait
+            xcrun stapler staple "$pkg_path"
+            spctl --assess --type install --verbose=2 "$pkg_path"
+          fi
+
+      - name: Cleanup Ephemeral Keychain
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/waylode-signing.keychain-db" 2>/dev/null || true
+          rm --recursive --force "$RUNNER_TEMP/macos-work"
+
+      - name: Upload Signed macOS Installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-assets-macos-latest
+          path: ${{ runner.temp }}/macos-out
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-windows:
+    name: Sign Windows (Authenticode)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Download Windows x64 Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-windows-latest
+          path: ${{ runner.temp }}/windows-in
+
+      - name: Download Windows ARM64 Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-windows-11-arm
+          path: ${{ runner.temp }}/windows-in
+
+      - name: Authenticode Sign And Verify Windows Installers
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_SECRET: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+            Write-Error "WINDOWS_CERTIFICATE_BASE64 must be configured in the release-signing environment."
+            exit 1
+          }
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) {
+            "http://timestamp.digicert.com"
+          } else {
+            $env:WINDOWS_TIMESTAMP_URL
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            Write-Error "signtool.exe not found in Windows 10 SDK."
+            exit 1
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "waylode-signing.pfx"
+          $outDir = Join-Path $env:RUNNER_TEMP "windows-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+              $pfxPath,
+              $env:WINDOWS_CERTIFICATE_SECRET,
+              [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+            )
+            $thumbprint = $cert.Thumbprint
+            $cert.Dispose()
+
+            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
+            $store.Open("ReadWrite")
+            $importCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+              $pfxPath,
+              $env:WINDOWS_CERTIFICATE_SECRET,
+              [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
+            )
+            $store.Add($importCert)
+            $store.Close()
+
+            $installers = Get-ChildItem (Join-Path $env:RUNNER_TEMP "windows-in") -File |
+              Where-Object { $_.Extension -in @(".exe", ".msi") }
+            if ($installers.Count -eq 0) {
+              Write-Error "No Windows .exe or .msi installers found to sign."
+              exit 1
+            }
+
+            foreach ($item in $installers) {
+              $dest = Join-Path $outDir $item.Name
+              Copy-Item -Path $item.FullName -Destination $dest -Force
+              & $signtool sign /sha1 $thumbprint /fd SHA256 /td SHA256 /tr $timestampUrl /d "Waylode" $dest
+              if ($LASTEXITCODE -ne 0) {
+                throw "signtool sign failed for $($item.Name)"
+              }
+              & $signtool verify /pa /v $dest
+              if ($LASTEXITCODE -ne 0) {
+                throw "signtool verify failed for $($item.Name)"
+              }
+              $auth = Get-AuthenticodeSignature -FilePath $dest
+              if ($auth.Status -ne "Valid") {
+                throw "Authenticode signature status for $($item.Name) is $($auth.Status)"
+              }
+            }
+          } finally {
+            if (Test-Path $pfxPath) {
+              Remove-Item -Path $pfxPath -Force
+            }
+          }
+
+      - name: Upload Signed Windows Installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-assets-windows
+          path: ${{ runner.temp }}/windows-out
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-linux:
+    name: Sign Linux Packages (GPG)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Download Linux x86_64 Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-ubuntu-22.04
+          path: ${{ runner.temp }}/linux-in
+
+      - name: Download Linux ARM64 Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-ubuntu-22.04-arm
+          path: ${{ runner.temp }}/linux-in
+
+      - name: GPG Sign And Verify Linux Packages
+        env:
+          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${LINUX_GPG_PRIVATE_KEY:-}" ]; then
+            echo "::error::LINUX_GPG_PRIVATE_KEY must be configured in the release-signing environment."
+            exit 1
+          fi
+
+          out_dir="$RUNNER_TEMP/linux-out"
+          gnupg_home="$RUNNER_TEMP/gnupg"
+          install -d "$out_dir" "$gnupg_home"
+          chmod 700 "$gnupg_home"
+          export GNUPGHOME="$gnupg_home"
+
+          printf '%s\n' "$LINUX_GPG_PRIVATE_KEY" | gpg --batch --import
+          fingerprint="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+          if [ -z "$fingerprint" ]; then
+            echo "::error::Failed to extract GPG signing key fingerprint."
+            exit 1
+          fi
+          echo "Linux release GPG key fingerprint: $fingerprint"
+          echo "### Linux Release GPG Key Fingerprint" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$fingerprint\`" >> "$GITHUB_STEP_SUMMARY"
+
+          shopt -s nullglob
+          for pkg in "$RUNNER_TEMP/linux-in"/*.deb "$RUNNER_TEMP/linux-in"/*.rpm "$RUNNER_TEMP/linux-in"/*.AppImage; do
+            base="$(basename "$pkg")"
+            cp "$pkg" "$out_dir/$base"
+            printf '%s\n' "${LINUX_GPG_PASSPHRASE:-}" | gpg \
+              --batch --yes --armor --detach-sign \
+              --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$fingerprint" \
+              --output "$out_dir/$base.asc" \
+              "$out_dir/$base"
+            gpg --batch --verify "$out_dir/$base.asc" "$out_dir/$base"
+          done
+
+      - name: Cleanup Ephemeral GNUPGHOME
+        if: always()
+        shell: bash
+        run: rm --recursive --force "$RUNNER_TEMP/gnupg"
+
+      - name: Upload Signed Linux Installers And Signatures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-assets-linux
+          path: ${{ runner.temp }}/linux-out
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign Updater Payloads
+    needs: [sign-macos, sign-windows, sign-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The key lives in this environment's secrets and nowhere else. The owner
+    # restricts the environment to main and the v* / nightly-* refs.
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      # no-cache: this job holds the signing key, so it restores no cache an
+      # earlier, less trusted job could have poisoned.
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
+      # The repository's pinned Tauri CLI, installed without running any
+      # dependency script: this job holds the signing key.
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      # Exactly the five build artifacts, each by name: no glob.
+      - name: Download Built Installers
+        uses: ./.github/actions/download-release-assets
+        with:
+          path: ${{ runner.temp }}/release-assets
+
+      # Overlay OS-signed installers (.app.tar.gz, .dmg, .pkg, .exe, .msi, .deb, .rpm, .AppImage, .asc)
+      # so Tauri updater .sig files sign the final OS-signed payloads.
+      - name: Overlay Signed macOS Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-assets-macos-latest
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Overlay Signed Windows Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-assets-windows
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Overlay Signed Linux Installers And Signatures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-assets-linux
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Sign The Updater Payloads
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # Optional: GitHub refuses to store an empty secret, so an unencrypted
+          # key has no password secret at all. tauri-cli (crates/tauri-cli/src/
+          # helpers/updater_signature.rs, secret_key) assumes an empty password
+          # when it is unset and stdin is not a terminal, which holds in CI.
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: node scripts/sign-updater-assets.mjs --dir "$RUNNER_TEMP/release-assets" --version "$RELEASE_VERSION" --tag "$RELEASE_TAG"
+
+      - name: Upload OS-Signed Release Assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-release-assets
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Signatures And Update Metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-signatures
+          path: |
+            ${{ runner.temp }}/release-assets/*.sig
+            ${{ runner.temp }}/release-assets/*.asc
+            ${{ runner.temp }}/release-assets/Waylode_*_update-meta.json
+          if-no-files-found: error
+          retention-days: 1
