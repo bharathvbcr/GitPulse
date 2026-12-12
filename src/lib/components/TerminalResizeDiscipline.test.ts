@@ -50,7 +50,11 @@ describe("TerminalPanel: unzoom and sash drags", () => {
     const beforeCoalescer = body.slice(0, body.indexOf("createMoveCoalescer"));
     const coalescerAndMove = body.slice(body.indexOf("createMoveCoalescer"), body.indexOf("const finish"));
     expect(beforeCoalescer).toContain("panesContainerEl.getBoundingClientRect()");
+    expect(beforeCoalescer).toContain("startScrollTop");
+    expect(beforeCoalescer).toContain("startScrollLeft");
     expect(coalescerAndMove).not.toContain("getBoundingClientRect");
+    expect(coalescerAndMove).toContain("scrollDeltaY");
+    expect(coalescerAndMove).toContain("scrollDeltaX");
     expect(body).toContain("verticalSplitRatioBounds(");
   });
 

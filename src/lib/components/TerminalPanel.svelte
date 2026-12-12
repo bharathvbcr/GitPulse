@@ -4926,6 +4926,9 @@
     if (event.button !== 0 || !panesContainerEl || !splitRoot) return;
     const startRect = panesContainerEl.getBoundingClientRect();
     if (startRect.width <= 0 || startRect.height <= 0) return;
+    const scrollContainer = panesContainerEl.parentElement;
+    const startScrollLeft = scrollContainer?.scrollLeft ?? 0;
+    const startScrollTop = scrollContainer?.scrollTop ?? 0;
     event.preventDefault();
     event.stopPropagation();
     const handle = event.currentTarget as HTMLElement | null;
@@ -4946,15 +4949,19 @@
     // One re-normalisation per frame from the newest pointer position against
     // the geometry snapshotted on pointerdown: freezing the canvas rect avoids
     // feedback loops with `minimumSplitHeight` and avoids forcing layout every
-    // frame. Release applies the last position before it ends.
+    // frame, while adjusting the origin by the pane area's scroll delta keeps
+    // the divider under the pointer if the user wheel-scrolls mid-drag.
+    // Release applies the last position before it ends.
     const moves = createMoveCoalescer<{ clientX: number; clientY: number }>((moveEvent) => {
       if (!splitRoot) return;
       if (sash.direction === "row") {
-        const relX = (moveEvent.clientX - startRect.left) / startRect.width;
+        const scrollDeltaX = (scrollContainer?.scrollLeft ?? startScrollLeft) - startScrollLeft;
+        const relX = (moveEvent.clientX - startRect.left + scrollDeltaX) / startRect.width;
         const localRatio = sash.parentBox.width > 0 ? (relX - sash.parentBox.left) / sash.parentBox.width : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       } else {
-        const relY = (moveEvent.clientY - startRect.top) / startRect.height;
+        const scrollDeltaY = (scrollContainer?.scrollTop ?? startScrollTop) - startScrollTop;
+        const relY = (moveEvent.clientY - startRect.top + scrollDeltaY) / startRect.height;
         const localRatio = sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
         const clampedRatio = verticalBounds
           ? Math.min(verticalBounds.max, Math.max(verticalBounds.min, localRatio))
