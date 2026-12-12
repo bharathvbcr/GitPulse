@@ -1,7 +1,7 @@
 import "./app.css";
 import App from "./App.svelte";
 import { mount } from "svelte";
-import { applyPlatformClass, isTauri } from "./lib/platform";
+import { applyMainWindowAttribute, applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
 import { installChildSpawnListener } from "./lib/terminal/agentEvents";
@@ -19,6 +19,7 @@ import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./l
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
 
 applyPlatformClass();
+applyMainWindowAttribute();
 
 // Identical in-flight snapshot reads are joined in this window only; the
 // status popover's bundle never carries the list (see `configureSharedReads`).

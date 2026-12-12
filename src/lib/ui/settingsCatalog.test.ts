@@ -148,14 +148,14 @@ describe("host-gated settings", () => {
     expect(unsupported.has("apple-intelligence")).toBe(true);
   });
 
-  it("gates the glass material settings by capability, not by OS name", () => {
-    expect(REQUIREMENTS).toContain("nativeMaterial");
+  it("keeps pure CSS material and wallpaper settings available when nativeMaterial is false", () => {
     const unsupported = unsupportedSettingIds({ ...capabilities(true), nativeMaterial: false });
-    for (const id of ["material-intensity", "float-blur", "background-field", "wallpaper", "transparency"]) {
-      expect(unsupported.has(id)).toBe(true);
-    }
-    // Everything else in Appearance is portable CSS and stays.
     for (const id of [
+      "material-intensity",
+      "float-blur",
+      "background-field",
+      "wallpaper",
+      "transparency",
       "theme",
       "appearance.logoStyle",
       "appearance.logoPalette",
@@ -166,7 +166,7 @@ describe("host-gated settings", () => {
       "font-mono",
       "theme-file",
     ]) {
-      expect(unsupported.has(id)).toBe(false);
+      expect(unsupported.has(id), id).toBe(false);
     }
   });
 

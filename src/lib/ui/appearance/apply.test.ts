@@ -132,15 +132,17 @@ describe("material intensity is stored per appearance", () => {
   });
 });
 
-describe("planAppearance: capability gating", () => {
-  it("writes no glass token where the host has no native material", () => {
+describe("planAppearance: cross-platform material and wallpaper tokens", () => {
+  it("writes material, float blur, hue field, and transparency tokens even without native material", () => {
     const plan = planAppearance(
       prefs({ materialIntensity: both(0.8), floatBlur: 0, fieldLevel: "off", fieldHue: 90, reduceTransparency: true }),
       elsewhere,
     );
-    expect(plan.vars).toEqual({});
-    expect(plan.attributes["data-float-blur"]).toBeNull();
-    expect(plan.transparencyReduced).toBe(false);
+    expect(plan.vars["--gp-material"]).toBe("0.8");
+    expect(plan.attributes["data-float-blur"]).toBe("off");
+    expect(plan.vars["--mac-hue-gain"]).toBe("0");
+    expect(plan.vars["--mac-hue-a"]).toBeDefined();
+    expect(plan.transparencyReduced).toBe(true);
   });
 
   it("still applies density, corner style and fonts everywhere", () => {
@@ -175,8 +177,8 @@ describe("planAppearance: background field", () => {
   });
 
   it("transcribes the hues and gain app.css ships", () => {
-    const dark = css.slice(css.indexOf("html.macos {\n  /* The hue field"));
-    const light = css.slice(css.indexOf("html.macos.light {\n  /* Light surfaces invert"));
+    const dark = css.slice(css.indexOf('html[data-window="main"] {\n  /* The hue field'));
+    const light = css.slice(css.indexOf('html[data-window="main"].light {\n  /* Light surfaces invert'));
     for (const [text, appearance] of [
       [dark, "dark"],
       [light, "light"],
@@ -354,12 +356,12 @@ describe("reduced transparency still wins", () => {
     // The outputs are computed from inputs in the normal blocks...
     expect(css).toContain("--mac-fill-surface: rgb(var(--c-surface) / calc(0.5 + 0.5 * var(--gp-material, 0)))");
     // ...and the reduced blocks redeclare them as opaque colours, which an input cannot override.
-    const reduced = css.slice(css.indexOf('html.macos[data-transparency="reduced"],\nhtml.macos.light[data-transparency="reduced"] {'));
+    const reduced = css.slice(css.indexOf('html[data-window="main"][data-transparency="reduced"],\nhtml[data-window="main"].light[data-transparency="reduced"] {'));
     expect(reduced).toMatch(/--mac-fill-surface: rgb\(var\(--c-surface\)\);/);
     expect(reduced).not.toMatch(/--gp-material/);
     // Float blur 0 only ever adds a `none`.
     expect(css).toMatch(
-      /html\.macos\[data-float-blur="off"\] :is\(\.gp-menu, \[class~="shadow-float"\], \[class~="shadow-pop"\]\) \{\s*-webkit-backdrop-filter: none;\s*backdrop-filter: none;/,
+      /html\[data-window="main"\]\[data-float-blur="off"\] :is\(\.gp-menu, \[class~="shadow-float"\], \[class~="shadow-pop"\]\) \{\s*-webkit-backdrop-filter: none;\s*backdrop-filter: none;/,
     );
     expect(css).toContain("--mac-glass-blur-float: var(--gp-float-blur, 34px);");
   });
@@ -428,14 +430,14 @@ describe("installAppearance", () => {
 });
 
 describe("the wallpaper", () => {
-  it("writes the input variable and attribute only where the window material exists", () => {
+  it("writes the input variable and attribute on every host, with or without native material", () => {
     const plan = planAppearance(prefs({ backdrop: "neural" }), mac);
     expect(plan.vars["--gp-backdrop"]).toMatch(/^url\("data:image\/svg\+xml,/);
     expect(plan.attributes["data-backdrop"]).toBe("neural");
     const other = planAppearance(prefs({ backdrop: "neural" }), elsewhere);
-    expect(other.vars["--gp-backdrop"]).toBeUndefined();
-    expect(other.attributes["data-backdrop"]).toBeNull();
-    expect(other.notes.map((note) => note.id)).toContain("backdrop-host");
+    expect(other.vars["--gp-backdrop"]).toMatch(/^url\("data:image\/svg\+xml,/);
+    expect(other.attributes["data-backdrop"]).toBe("neural");
+    expect(other.notes.map((note) => note.id)).not.toContain("backdrop-host");
   });
 
   it("at full intensity writes no fade, so the still is drawn exactly as before", () => {
@@ -525,7 +527,7 @@ describe("the wallpaper", () => {
   it("is painted on body beneath the shell veil, and solid surfaces remove it", () => {
     // Beneath the veil is the contrast argument: the material model's
     // white/black-desktop proof covers a picture only from below the veil.
-    const selector = "html.macos[data-backdrop] body {";
+    const selector = 'html[data-window="main"][data-backdrop] body {';
     const draw = css.indexOf(`${selector}\n  background-image: var(--gp-backdrop);`);
     expect(draw).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-shell[^{]*\{[^}]*--gp-backdrop/);
@@ -535,16 +537,16 @@ describe("the wallpaper", () => {
     expect(media).toBeGreaterThan(draw);
     expect(hide).toBeGreaterThan(media);
     // And the in-app choice, keyed on the attribute (more specific, so it wins anywhere).
-    expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop] body {\n  background-image: none;');
+    expect(css).toContain('html[data-window="main"][data-transparency="reduced"][data-backdrop] body {\n  background-image: none;');
   });
 
   it("removes the faded and the moving forms under the same preferences", () => {
     // The fade's selector is more specific than the plain hide, so it needs its own.
     const media = css.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {");
-    expect(css.indexOf("  html.macos[data-backdrop][data-backdrop-dim] body {\n    background-image: none;", media)).toBeGreaterThan(media);
-    expect(css.indexOf("  html.macos .gp-wallpaper-motion {\n    display: none;", media)).toBeGreaterThan(media);
-    expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;');
-    expect(css).toContain('html.macos[data-transparency="reduced"] .gp-wallpaper-motion {\n  display: none;');
+    expect(css.indexOf('  html[data-window="main"][data-backdrop][data-backdrop-dim] body {\n    background-image: none;', media)).toBeGreaterThan(media);
+    expect(css.indexOf('  html[data-window="main"] .gp-wallpaper-motion {\n    display: none;', media)).toBeGreaterThan(media);
+    expect(css).toContain('html[data-window="main"][data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;');
+    expect(css).toContain('html[data-window="main"][data-transparency="reduced"] .gp-wallpaper-motion {\n  display: none;');
     // The moving layer sits under body, below every in-flow box, and moves only transform and opacity.
     const layer = /\.gp-wallpaper-motion \{([^}]*)\}/.exec(css)?.[1] ?? "";
     expect(layer).toMatch(/position: fixed;/);

@@ -24,9 +24,27 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export const MAIN_WINDOW_ATTRIBUTE = "data-window";
+export const MAIN_WINDOW_VALUE = "main";
+
 export function applyPlatformClass(): void {
   if (typeof document === "undefined") return;
   document.documentElement.classList.toggle("macos", isMacOS());
+}
+
+/**
+ * Marks the main application window so cross-platform atmospheric CSS
+ * (wallpapers, hue fields, translucent surfaces, float blur) and wallpaper
+ * motion apply on macOS, Windows, and Linux without affecting secondary
+ * windows such as the menu-bar status popover.
+ */
+export function applyMainWindowAttribute(): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.setAttribute(MAIN_WINDOW_ATTRIBUTE, MAIN_WINDOW_VALUE);
+}
+
+export function isMainWindow(root: { getAttribute(name: string): string | null }): boolean {
+  return root.getAttribute(MAIN_WINDOW_ATTRIBUTE) === MAIN_WINDOW_VALUE;
 }
 
 /**

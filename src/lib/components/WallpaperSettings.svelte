@@ -18,10 +18,9 @@
    * Settings -> Appearance -> Theme and wallpaper -> Wallpaper, right under the
    * presets, since a preset sets one too.
    *
-   * The picture is drawn under the window material, in place of the desktop, so
-   * it is only offered where that material exists (the catalog entry requires
-   * `nativeMaterial`). "None" is the way to take any wallpaper away, a preset's
-   * included. The reader's own image or video is kept in IndexedDB by
+   * The picture is drawn under the shell veil on every main window (macOS,
+   * Windows, and Linux). "None" is the way to take any wallpaper away, a
+   * preset's included. The reader's own image or video is kept in IndexedDB by
    * wallpaperStore.ts; nothing about it enters the preferences except the
    * choice `custom`.
    *
@@ -209,7 +208,7 @@
   <div class="flex flex-col gap-1.5" data-wallpaper-motion-setting>
     <SettingToggle
       label="Animate"
-      description="Built-in wallpapers drift and glint, and a video plays, only while the Mac is plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
+      description="Built-in wallpapers drift and glint, and a video plays, only while plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
       ariaLabel="Animate the wallpaper when plugged in and the system is quiet"
       checked={prefs.wallpaperMotion}
       onchange={(next) => interfaceStore.setWallpaperMotion(next)}

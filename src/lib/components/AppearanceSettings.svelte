@@ -39,13 +39,11 @@
    *
    * The Theme group holds everything that sets the look in one place: the
    * light/dark mode, what is in force with its Remove, the presets, the
-   * wallpaper and the reader's own themes and theme files. The wallpaper row is
-   * still gated on `nativeMaterial` through `shown`, as the catalog requires.
+   * wallpaper and the reader's own themes and theme files.
    *
    * Every control applies live through `interfaceStore`; the document follows
-   * from `ui/appearance/apply.ts`. The Material rows are gated by the host's
-   * `native_material` capability, and the group says why when they are absent
-   * rather than showing sliders that would do nothing.
+   * from `ui/appearance/apply.ts`. Only native macOS window switches
+   * (`native-glass`, `high-refresh`) remain capability-gated.
    */
   let {
     shown,
@@ -136,7 +134,6 @@
 
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const nativeMaterial = $derived($hostPlatform.native_material);
 
   // The two native switches. What the reader asked for is `prefs`; what is in
   // effect is the backend's last answer, and an answer to an older request does
@@ -566,20 +563,10 @@
   <!-- Material -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
-    hidden={nativeMaterial
-      ? !any(["material-intensity", "float-blur", "background-field", "transparency", "native-glass"])
-      : filtering}
+    hidden={!any(["material-intensity", "float-blur", "background-field", "transparency", "native-glass"])}
     data-group="material"
   >
     <h3 class="gp-label">Material</h3>
-    {#if !nativeMaterial}
-      <div class="gp-notice" data-tone="info" role="status" data-material-unavailable>
-        <div class="min-w-0 flex-1">
-          Glass material settings aren't available on this computer. Material intensity, float blur, the background
-          field and transparency tune a translucent window material, which this computer's window doesn't use.
-        </div>
-      </div>
-    {/if}
 
     <div data-setting="material-intensity" hidden={!shown("material-intensity")} class="flex flex-col gap-1.5">
       <Slider

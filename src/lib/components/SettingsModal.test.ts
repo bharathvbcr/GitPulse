@@ -763,6 +763,41 @@ describe("SettingsModal native rendering switches", () => {
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(rows.indexOf("{:else if restartNote !== null}"));
     expect(rows).toContain("{#if answer === null}");
   });
+  it("shows material, blur, background field, wallpaper, and transparency on Windows and Linux without an unavailable notice", () => {
+    for (const os of ["windows", "linux"] as const) {
+      resetHostPlatformForTests({
+        os,
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+      });
+      try {
+        const appearance = panel(open(), "appearance");
+        expect(appearance, os).not.toContain("data-material-unavailable");
+        for (const id of [
+          "material-intensity",
+          "float-blur",
+          "background-field",
+          "wallpaper",
+          "transparency",
+        ]) {
+          const row = appearance.slice(appearance.indexOf(`data-setting="${id}"`));
+          const tag = row.slice(0, row.indexOf(">"));
+          expect(tag, `${os} ${id}`).not.toMatch(/\shidden(\s|=|$)/);
+        }
+        // macOS-only private API switches remain hidden.
+        for (const id of ["native-glass", "high-refresh"]) {
+          const row = appearance.slice(appearance.indexOf(`data-setting="${id}"`));
+          const tag = row.slice(0, row.indexOf(">"));
+          expect(tag, `${os} ${id}`).toMatch(/\shidden(\s|=|$)/);
+        }
+      } finally {
+        resetHostPlatformForTests();
+      }
+    }
+  });
 });
 
 describe("SettingsModal Privacy & Permissions panel", () => {

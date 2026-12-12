@@ -252,7 +252,7 @@ dark appearance, and the veil finishes the job.
 
 **Settings → Appearance** includes a theme gallery (`ThemeGallery.svelte`,
 `src/lib/ui/appearance/presets.ts`), a **My themes** shelf (`savedThemes.ts`),
-and a macOS **Window wallpaper** picker (`WallpaperSettings.svelte`,
+and a cross-platform **Window wallpaper** picker (`WallpaperSettings.svelte`,
 `backdrops.ts`, `wallpaperStore.ts`):
 
 - **Theme presets (21 built-in).** Waylode Brand (*Waylode Cobalt*, *Waylode
@@ -270,14 +270,19 @@ and a macOS **Window wallpaper** picker (`WallpaperSettings.svelte`,
 - **My themes shelf.** Saves the current look or retains imported
   `waylode-theme/1` / `gitpulse-theme/1` files (bounded to 24 entries, re-validated on read, and
   preserved across **Reset appearance**).
-- **Window wallpapers (macOS only).** Eleven seeded, static SVG backdrops (*Neural HUD*,
-  *Reactor*, *Hex plate*, *Circuit*, *Horizon*, *CRT*, *Blueprint*,
-  *Nebula*, *Orbit*, *Skyline*, *Warp*) or a user-supplied raster image
-  re-encoded through an offscreen canvas to a JPEG of at most `2560px` and
-  stored in IndexedDB rather than the preference blob (SVG uploads are refused).
-  The backdrop paints on `body` beneath `--mac-shell-veil`, and is removed
-  automatically under Reduce Transparency, increased contrast, forced colors, or
-  the in-app **Reduced** material mode.
+- **Window wallpapers, hue fields, float blur, and motion (cross-platform).**
+  Eleven seeded, static SVG backdrops (*Neural HUD*, *Reactor*, *Hex plate*,
+  *Circuit*, *Horizon*, *CRT*, *Blueprint*, *Nebula*, *Orbit*, *Skyline*, *Warp*),
+  or a user-supplied raster image (re-encoded through an offscreen canvas to a
+  JPEG of at most `2560px`) or muted looping video (MP4, WebM, or MOV), stored
+  in IndexedDB rather than the preference blob (SVG uploads are refused).
+  Wallpapers, background hue fields, float blur, material veil intensity, and
+  compositor wallpaper motion apply on macOS, Windows, and Linux main windows
+  via `html[data-window="main"]`, while true desktop-behind-window translucency
+  (`NSVisualEffectView` under `html.macos`) remains macOS-only. The backdrop
+  paints on `body` beneath `--mac-shell-veil`, and is removed automatically under
+  Reduce Transparency, increased contrast, forced colors, or the in-app
+  **Reduced** material mode.
 
 ## Motion and rendering
 

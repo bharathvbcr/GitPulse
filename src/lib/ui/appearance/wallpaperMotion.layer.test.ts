@@ -271,11 +271,12 @@ describe("installWallpaperMotion", () => {
   const pulse = (over: Partial<HostLoadPulse> = {}) =>
     ({ enabled: true, state: "fresh", power: "ac", thermal: "nominal", pressure: "normal", compressor_thrash: false, load_per_core: 0.1, ...over }) as unknown as HostLoadPulse;
 
-  function setup(over: { backdrop?: string; custom?: WallpaperState } = {}) {
+  function setup(over: { backdrop?: string; custom?: WallpaperState; os?: "macos" | "windows" | "linux"; nativeMaterial?: boolean; macosClass?: boolean } = {}) {
     const doc = new FakeDocument();
-    doc.documentElement.classes.add("macos");
+    doc.documentElement.setAttribute("data-window", "main");
+    if (over.macosClass ?? (over.os ?? "macos") === "macos") doc.documentElement.classes.add("macos");
     const prefs = writable({ backdrop: over.backdrop ?? "neural", wallpaperMotion: true, reduceMotion: false });
-    const platform = writable({ native_material: true });
+    const platform = writable({ native_material: over.nativeMaterial ?? (over.os ?? "macos") === "macos", os: over.os ?? "macos" });
     const custom = writable<WallpaperState>(over.custom ?? NONE);
     const pulses = writable<HostLoadPulse | null>(null);
     let time = 1_000;
@@ -376,12 +377,30 @@ describe("installWallpaperMotion", () => {
     t.stop();
   });
 
-  it("does not start the sampler in a window that draws no wallpaper", () => {
+  it("animates in a Windows or Linux main window without .macos or native_material", () => {
+    const win = setup({ os: "windows", nativeMaterial: false, macosClass: false });
+    expect(win.startPulse).toHaveBeenCalled();
+    win.pulses.set(pulse({ role: "unsupported", enabled: false, state: "dead", power: null, thermal: null, pressure: "unavailable", load_per_core: null }));
+    expect(get(wallpaperMotionState)).toMatchObject({ play: true, reason: "playing" });
+    expect(win.doc.layer()?.dataset.wallpaperMotion).toBe("neural");
+    win.stop();
+
+    const linux = setup({ os: "linux", nativeMaterial: false, macosClass: false });
+    for (let i = 0; i < QUIET_PULSES; i += 1) {
+      linux.pulses.set(pulse({ power: null, thermal: null, pressure: "unavailable", load_per_core: 0.1 }));
+    }
+    expect(get(wallpaperMotionState)).toMatchObject({ play: true, reason: "playing" });
+    expect(linux.doc.layer()?.dataset.wallpaperMotion).toBe("neural");
+    linux.stop();
+  });
+
+  it("does not start the sampler in a window that draws no wallpaper (e.g. status popover)", () => {
     const doc = new FakeDocument();
+    doc.documentElement.classes.add("macos");
     const startPulse = vi.fn();
     const stop = installWallpaperMotion({
       prefs: writable({ backdrop: "neural", wallpaperMotion: true, reduceMotion: false }),
-      platform: writable({ native_material: true }),
+      platform: writable({ native_material: true, os: "macos" }),
       custom: writable<WallpaperState>(NONE),
       pulse: writable<HostLoadPulse | null>(null),
       startPulse,

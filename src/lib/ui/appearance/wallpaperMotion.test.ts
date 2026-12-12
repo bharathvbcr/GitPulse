@@ -184,10 +184,70 @@ describe("motionReasonText", () => {
     expect(motionReasonText(feed(MOTION_IDLE, 1, { wanted: false }))).toBeNull();
   });
 
-  it("has a line for every reason a reader can see", () => {
+  it("has a line for every reason a reader can see, without macOS-only phrasing", () => {
     for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
-      expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
+      const text = motionReasonText({ ...MOTION_IDLE, reason });
+      expect(text?.length ?? 0, reason).toBeGreaterThan(0);
+      expect(text, reason).not.toMatch(/\bMac\b/);
     }
+  });
+});
+
+describe("decideMotion: cross-platform host sensors (Windows & Linux)", () => {
+  const unsupportedPulse: HostLoadPulse = {
+    ...quietPulse,
+    state: "dead",
+    enabled: false,
+    role: "unsupported",
+    pressure: "unavailable",
+    power: null,
+    thermal: null,
+    load_per_core: null,
+  };
+
+  const linuxPulse: HostLoadPulse = {
+    ...quietPulse,
+    power: null,
+    thermal: null,
+    pressure: "unavailable",
+    load_per_core: 0.2,
+  };
+
+  it("plays on Windows where the host-load sampler is unsupported", () => {
+    const state = decideMotion(
+      MOTION_IDLE,
+      inputs({ hostOs: "windows", pulse: unsupportedPulse, pulseAgeMs: 0 }),
+    );
+    expect(state.play).toBe(true);
+    expect(state.reason).toBe("playing");
+  });
+
+  it("still respects accessibility and visibility gates on Windows", () => {
+    expect(
+      decideMotion(MOTION_IDLE, inputs({ hostOs: "windows", pulse: unsupportedPulse, reduceMotion: true })).reason,
+    ).toBe("reduce-motion");
+    expect(
+      decideMotion(MOTION_IDLE, inputs({ hostOs: "windows", pulse: unsupportedPulse, reduceTransparency: true })).reason,
+    ).toBe("reduce-transparency");
+    expect(
+      decideMotion(MOTION_IDLE, inputs({ hostOs: "windows", pulse: unsupportedPulse, visible: false })).reason,
+    ).toBe("hidden");
+  });
+
+  it("plays on Linux when power, thermal, and PSI pressure are unsupported but load is quiet", () => {
+    const state = feed(MOTION_IDLE, QUIET_PULSES, { hostOs: "linux", pulse: linuxPulse });
+    expect(state.play).toBe(true);
+    expect(state.reason).toBe("playing");
+  });
+
+  it("stops immediately on Linux when load is busy, sensing is off, or an active warning arrives", () => {
+    const linuxPlaying = feed(MOTION_IDLE, QUIET_PULSES, { hostOs: "linux", pulse: linuxPulse });
+    expect(feed(linuxPlaying, 1, { hostOs: "linux", pulse: { ...linuxPulse, load_per_core: BUSY_LOAD + 0.1 } }).reason).toBe("busy");
+    expect(feed(linuxPlaying, 1, { hostOs: "linux", pulse: { ...linuxPulse, enabled: false } }).reason).toBe("sensing-off");
+    expect(feed(linuxPlaying, 1, { hostOs: "linux", pulse: { ...linuxPulse, power: "battery" } }).reason).toBe("battery");
+    expect(feed(linuxPlaying, 1, { hostOs: "linux", pulse: { ...linuxPulse, thermal: "serious" } }).reason).toBe("thermal");
+    expect(feed(linuxPlaying, 1, { hostOs: "linux", pulse: { ...linuxPulse, pressure: "warn" } }).reason).toBe("pressure");
+    expect(feed(linuxPlaying, 1, { hostOs: "linux", pulse: { ...linuxPulse, load_per_core: null } }).reason).toBe("unknown");
   });
 });
 

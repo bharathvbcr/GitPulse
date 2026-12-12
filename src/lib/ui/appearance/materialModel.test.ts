@@ -15,19 +15,19 @@ import { TEXT_MIN } from "../color/guard";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
 
-/** The text of one theme's `html.macos` material block. */
-function block(selector: "html.macos" | "html.macos.light"): string {
+/** The text of one theme's main-window material block. */
+function block(selector: 'html[data-window="main"]' | 'html[data-window="main"].light'): string {
   const start = css.indexOf(`\n${selector} {\n  /* The hue field`);
   const lightStart = css.indexOf(`\n${selector} {\n  /* Light surfaces invert`);
-  const at = selector === "html.macos" ? start : lightStart;
+  const at = selector === 'html[data-window="main"]' ? start : lightStart;
   expect(at, `${selector} material block missing`).toBeGreaterThan(-1);
   return css.slice(at, css.indexOf("\n}", at));
 }
 
 describe("the model is the stylesheet", () => {
   it("transcribes the shipped veil and the shipped alphas of every layer", () => {
-    const dark = block("html.macos");
-    const light = block("html.macos.light");
+    const dark = block('html[data-window="main"]');
+    const light = block('html[data-window="main"].light');
     expect(dark).toMatch(/--mac-shell-veil:\s*0\.55/);
     expect(light).toMatch(/--mac-shell-veil:\s*0\.62/);
     // The slider thickens `a` to `a + (1 - a) * t`; the stylesheet spells that as calc(a + (1 - a) * var(--gp-material)).

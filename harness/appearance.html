@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="macos dark">
+<html lang="en" class="macos dark" data-window="main">
 <head>
   <meta charset="utf-8" />
   <title>Appearance settings</title>
@@ -547,13 +547,15 @@
     check("Reset appearance restores every default", () => { const p = get(interfaceStore); return p.density === "comfortable" && p.radiusScale === 1 && p.floatBlur === 34 && p.fieldLevel === "vivid" && p.customAccent === "" && !p.reduceTransparency && p.customTheme === null; });
     check("and leaves the document clean", () => root.style.getPropertyValue("--gp-material") === "" && !root.hasAttribute("data-float-blur") && !root.hasAttribute("data-radius-scale"));
     resetHostPlatformForTests({ os: "windows", dock_hiding: false, browser_sessions: false, native_material: false, liquid_glass: false, high_refresh: false });
-    interfaceStore.setFloatBlur(0); interfaceStore.setMaterialIntensity("dark", 1); await settle();
-    check("without the capability the Material group explains itself instead of showing dead sliders", () => $("[data-material-unavailable]") && !$("[data-group='material']").hidden);
-    check("and writes no glass token even when a stored value exists", () => !root.hasAttribute("data-float-blur") && !root.style.getPropertyValue("--gp-material"));
+    root.classList.remove("macos");
+    interfaceStore.setFloatBlur(0); interfaceStore.setMaterialIntensity("dark", 0.7); interfaceStore.setBackdrop("neural"); await settle();
+    check("on Windows without native material the Material group stays active with no unavailable notice", () => !$("[data-material-unavailable]") && !$("[data-group='material']").hidden && !$('[data-setting="material-intensity"]').hidden && !$('[data-setting="wallpaper"]').hidden);
+    check("and writes material, float blur, and wallpaper tokens on Windows", () => root.getAttribute("data-float-blur") === "off" && root.style.getPropertyValue("--gp-material") === "0.7" && root.getAttribute("data-backdrop") === "neural");
     check("density and corner style still work off macOS", () => !$('[data-setting="density"]').hidden && !$('[data-setting="corner-style"]').hidden);
+    root.classList.add("macos");
     // The modal hides unsupported ids through `shown`; the host stands in for it here.
     globalThis.__gpHide(["wallpaper"]); await settle();
-    check("without the capability the wallpaper row leaves the Theme card, and the rest of the card stays", () =>
+    check("hiding a single row leaves the rest of the Theme card visible", () =>
       $('[data-setting="wallpaper"]').hidden && $('[data-setting="wallpaper"]').closest('[data-group="theme"]') && !$("[data-group='theme']").hidden && !$('[data-setting="theme-gallery"]').hidden);
     globalThis.__gpHide([]);
     interfaceStore.reset();
@@ -561,13 +563,19 @@
     document.getElementById("result").textContent = `${results.length}/${results.length} passed`;
   }
 
-  // `?shot=dark|light[&desktop=white|black]`: mount the panel over a stand-in desktop and
+  // `?shot=dark|light[&desktop=white|black][&os=macos|windows|linux][&backdrop=neural]`: mount the panel over a stand-in desktop and
   // stop, for screenshots. Not a check.
   async function shot() {
+    const os = params.get("os") ?? "macos";
+    if (os !== "macos") root.classList.remove("macos");
     const desktop = params.get("desktop") ?? "grey";
-    document.body.style.background = { white: "#fff", black: "#000", grey: "linear-gradient(135deg,#6b7a99,#c9b79c 55%,#8aa0a8)" }[desktop] ?? "#888";
+    if (os === "macos") {
+      document.body.style.background = { white: "#fff", black: "#000", grey: "linear-gradient(135deg,#6b7a99,#c9b79c 55%,#8aa0a8)" }[desktop] ?? "#888";
+    }
     themeStore.setTheme(params.get("shot") === "light" ? "light" : "dark");
-    resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: false, native_material: true, liquid_glass: true, high_refresh: true });
+    const isMac = os === "macos";
+    resetHostPlatformForTests({ os, dock_hiding: isMac, browser_sessions: false, native_material: isMac, liquid_glass: isMac, high_refresh: isMac });
+    if (params.has("backdrop")) interfaceStore.setBackdrop(params.get("backdrop"));
     mount(AppearanceHost, { target: document.getElementById("app") });
     await settle();
     document.getElementById("result").textContent = "";
