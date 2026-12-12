@@ -50,6 +50,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import RunFailureDetail from "./github/RunFailureDetail.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -237,6 +238,15 @@
    */
   let workflowsExpanded = $state(false);
   let runsExpanded = $state(false);
+  let expandedRunIds = new SvelteSet<number>();
+
+  function toggleRunExpanded(runId: number) {
+    if (expandedRunIds.has(runId)) {
+      expandedRunIds.delete(runId);
+    } else {
+      expandedRunIds.add(runId);
+    }
+  }
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
@@ -1616,57 +1626,87 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
-                      <Play size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{run.title || run.name}</span>
-                    </div>
-                    <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
-                      {run.name}
-                      {#if run.head_branch}
-                        · {run.head_branch}
-                      {/if}
-                      {#if relativeAge(run.created_at, clockTick)}
-                        · {relativeAge(run.created_at, clockTick)}
-                      {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
-                      >
-                        <Square size={13} />
-                      </button>
-                    {:else if canRerunRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
-                      >
-                        <RotateCcw size={13} />
-                      </button>
-                    {/if}
+                {@const isRunExpanded = expandedRunIds.has(run.id)}
+                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card space-y-2 transition-colors hover:border-accent/35" data-testid="actions-run-row">
+                  <div class="flex items-start justify-between gap-3">
                     <button
                       type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
+                      class="min-w-0 flex-1 text-left cursor-pointer group"
+                      aria-expanded={isRunExpanded}
+                      aria-label="{isRunExpanded ? 'Collapse' : 'Expand'} workflow run {run.title || run.name}"
+                      onclick={() => toggleRunExpanded(run.id)}
                     >
-                      <ExternalLink size={14} />
+                      <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''} group-hover:text-accent transition-colors">
+                        {#if isRunExpanded}
+                          <ChevronDown size={14} class="text-textMuted shrink-0" />
+                        {:else}
+                          <ChevronRight size={14} class="text-textMuted shrink-0" />
+                        {/if}
+                        <Play size={14} class="text-accent shrink-0" />
+                        <span class="truncate">{run.title || run.name}</span>
+                      </div>
+                      <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} pl-5 text-meta text-textMuted font-mono">
+                        {run.name}
+                        {#if run.head_branch}
+                          · {run.head_branch}
+                        {/if}
+                        {#if relativeAge(run.created_at, clockTick)}
+                          · {relativeAge(run.created_at, clockTick)}
+                        {/if}
+                        <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      </div>
                     </button>
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if canCancelRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void cancelRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn" data-tone="danger"
+                          title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                          aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        >
+                          <Square size={13} />
+                        </button>
+                      {:else if canRerunRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void rerunRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                          aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        >
+                          <RotateCcw size={13} />
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        onclick={() => openExternal(run.url)}
+                        class="gp-icon-btn"
+                        title="Open workflow run"
+                        aria-label={`Open workflow run ${run.title || run.name}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
+                    </div>
                   </div>
+                  {#if isRunExpanded && $repoStore.currentPath}
+                    <RunFailureDetail
+                      repoPath={$repoStore.currentPath}
+                      runId={run.id}
+                      workflowName={run.name}
+                      branch={run.head_branch}
+                      headSha={run.head_sha}
+                      url={run.url}
+                      expectFailure={run.outcome === "failed"}
+                      compact={true}
+                      agentButtonLabel="Fix with agent"
+                      canRerun={canRerunRun(run)}
+                      rerunning={busyRunAction === `rerun:${run.id}`}
+                      onRerun={() => void rerunRun(run)}
+                    />
+                  {/if}
                 </div>
               {/each}
             </div>

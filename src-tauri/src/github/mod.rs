@@ -2795,6 +2795,120 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One individual check entry preserved from a pull request's
+/// `statusCheckRollup` (`CheckRun` or `StatusContext`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub workflow_name: String,
+    pub details_url: String,
+    /// Parsed GitHub Actions workflow run ID extracted from `details_url` when
+    /// this check points at an Actions run (`/actions/runs/<id>`).
+    pub run_id: Option<u64>,
+}
+
+/// Extracts the positive GitHub Actions run ID from a check's `detailsUrl`
+/// (for example `https://github.com/owner/repo/actions/runs/123456/job/789`).
+pub(crate) fn parse_actions_run_id(url: &str) -> Option<u64> {
+    let (_, rest) = url.split_once("/actions/runs/")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+/// Preserves individual check entries from `gh pr view --json statusCheckRollup`.
+///
+/// GitHub returns a mixed array of `CheckRun` objects (`name`, `workflowName`,
+/// `status`, `conclusion`, `detailsUrl`) and legacy `StatusContext` objects
+/// (`context`, `state`, `targetUrl`). Both shapes are normalized into
+/// [`PullRequestCheck`] with control and bidi-override characters stripped.
+pub(crate) fn parse_pr_checks(value: &Option<Value>) -> Vec<PullRequestCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        other => vec![other],
+    };
+    let mut checks = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_name = obj
+            .get("name")
+            .or_else(|| obj.get("context"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = sanitize_gh_title(raw_name.trim());
+        let workflow_name = obj
+            .get("workflowName")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_gh_title(s.trim()))
+            .unwrap_or_default();
+        let details_url = obj
+            .get("detailsUrl")
+            .or_else(|| obj.get("targetUrl"))
+            .and_then(Value::as_str)
+            .map(|s| sanitize_gh_title(s.trim()))
+            .unwrap_or_default();
+        let run_id = parse_actions_run_id(&details_url);
+
+        let raw_status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_gh_title(s.trim()))
+            .unwrap_or_default();
+        let raw_conclusion = obj
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_gh_title(s.trim()))
+            .unwrap_or_default();
+        let raw_state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_gh_title(s.trim()))
+            .unwrap_or_default();
+
+        // StatusContext entries carry only `state` (e.g. SUCCESS, FAILURE,
+        // PENDING, ERROR). Map terminal states into `conclusion` and mark
+        // `status` COMPLETED so the UI can treat both shapes uniformly.
+        let (status, conclusion) = if !raw_status.is_empty() || !raw_conclusion.is_empty() {
+            (raw_status, raw_conclusion)
+        } else if !raw_state.is_empty() {
+            let upper = raw_state.to_ascii_uppercase();
+            if check_state_is_pending(&upper) {
+                (upper, String::new())
+            } else {
+                ("COMPLETED".to_string(), upper)
+            }
+        } else {
+            (String::new(), String::new())
+        };
+
+        if name.is_empty() && status.is_empty() && conclusion.is_empty() && details_url.is_empty() {
+            continue;
+        }
+        checks.push(PullRequestCheck {
+            name: if name.is_empty() {
+                "Unnamed check".to_string()
+            } else {
+                name
+            },
+            status,
+            conclusion,
+            workflow_name,
+            details_url,
+            run_id,
+        });
+    }
+    checks
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,6 +2937,9 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Individual checks preserved from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheck>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2907,6 +3024,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks: parse_pr_checks(&pr.status_check_rollup),
     })
 }
 
@@ -4343,7 +4461,83 @@ mod tests {
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+        assert_eq!(detail.checks.len(), 1);
+        assert_eq!(detail.checks[0].status, "COMPLETED");
+        assert_eq!(detail.checks[0].conclusion, "SUCCESS");
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_pr_view_preserves_individual_checks_and_actions_run_ids() {
+        let json = serde_json::json!({
+            "number": 418,
+            "title": "Add worktree hook preview",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/418",
+            "isDraft": false,
+            "author": {"login": "bharathvbcr"},
+            "headRefName": "feat/ci-log-viewer",
+            "baseRefName": "main",
+            "headRefOid": "a".repeat(40),
+            "body": "Body",
+            "additions": 184,
+            "deletions": 42,
+            "changedFiles": 7,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "reviewDecision": null,
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "rust-tests (ubuntu-latest)",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/987654321/job/112233"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "codecov/patch\u{202E}",
+                    "state": "PENDING",
+                    "targetUrl": "https://codecov.io/gh/acme/gitpulse/pull/418"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 2);
+
+        assert_eq!(detail.checks[0].name, "rust-tests (ubuntu-latest)");
+        assert_eq!(detail.checks[0].workflow_name, "CI");
+        assert_eq!(detail.checks[0].status, "COMPLETED");
+        assert_eq!(detail.checks[0].conclusion, "FAILURE");
+        assert_eq!(detail.checks[0].run_id, Some(987_654_321));
+
+        assert_eq!(detail.checks[1].name, "codecov/patch");
+        assert_eq!(detail.checks[1].workflow_name, "");
+        assert_eq!(detail.checks[1].status, "PENDING");
+        assert_eq!(detail.checks[1].conclusion, "");
+        assert_eq!(detail.checks[1].run_id, None);
+    }
+
+    #[test]
+    fn parse_actions_run_id_extracts_positive_numeric_ids_only() {
+        assert_eq!(
+            parse_actions_run_id("https://github.com/a/b/actions/runs/42/job/99"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_actions_run_id("https://github.com/a/b/actions/runs/12345"),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_actions_run_id("https://github.com/a/b/actions/runs/0/job/1"),
+            None
+        );
+        assert_eq!(
+            parse_actions_run_id("https://codecov.io/gh/a/b/pull/1"),
+            None
+        );
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.
