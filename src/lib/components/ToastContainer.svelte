@@ -1,5 +1,6 @@
 <script lang="ts">
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
+  import { promptState } from "../stores/modalStore";
   import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
   import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
@@ -7,6 +8,13 @@
   import { motionExitMs, motionMs } from "../motion/tokens";
   import { focusStayedInside, notificationPile } from "../ui/notificationPile";
   import Logo from "./Logo.svelte";
+
+  interface Props {
+    /** Hide the agent Focus / Do Not Disturb toggle in compact detached windows. */
+    showDndToggle?: boolean;
+  }
+
+  let { showDndToggle = true }: Props = $props();
 
   const KIND_CONFIG: Record<
     ToastKind,
@@ -74,6 +82,7 @@
   let expanded = $state(false);
   let pile = $state<HTMLDivElement | undefined>();
   const toasts = $derived($toastStore);
+  const promptOpen = $derived($promptState !== null);
   const stack = $derived(notificationPile(toasts.length, expanded));
   // slice(-0) is slice(0) and would return every toast. An empty store stays empty.
   const shown = $derived(toasts.length === 0 ? [] : toasts.slice(-stack.shown));
@@ -108,7 +117,7 @@
 -->
 <div
   class="fixed bottom-4 right-4 flex flex-col gap-2 max-w-sm w-full pointer-events-none select-none"
-  style="z-index: {LAYERS.MODAL};"
+  style="z-index: {LAYERS.TOAST};"
   role="region"
   aria-label="Notifications"
 >
@@ -124,20 +133,25 @@
   </div>
 
   {#if toasts.length > 0}
-    <div class="pointer-events-auto flex items-center justify-end">
-      <button
-        type="button"
-        class={dndButtonClass($notificationRoutingStore.focusDnd)}
-        data-size="sm"
-        aria-pressed={$notificationRoutingStore.focusDnd}
-        data-testid="toast-dnd-toggle"
-        title="Toggle Focus / Do Not Disturb mode for agent notifications"
-        onclick={() => notificationRoutingStore.toggleFocusDnd()}
+    {#if showDndToggle}
+      <div
+        class="{promptOpen ? 'pointer-events-none' : 'pointer-events-auto'} flex items-center justify-end"
+        inert={promptOpen}
       >
-        <BellOff size={11} />
-        <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
-      </button>
-    </div>
+        <button
+          type="button"
+          class={dndButtonClass($notificationRoutingStore.focusDnd)}
+          data-size="sm"
+          aria-pressed={$notificationRoutingStore.focusDnd}
+          data-testid="toast-dnd-toggle"
+          title="Toggle Focus / Do Not Disturb mode for agent notifications"
+          onclick={() => notificationRoutingStore.toggleFocusDnd()}
+        >
+          <BellOff size={11} />
+          <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
+        </button>
+      </div>
+    {/if}
     <!-- Newest toast in front. Lips above it are only edges. Hover or focus
          opens every toast so dismiss and actions stay reachable, and freezes
          the countdown while the pointer or focus is here. The container is
@@ -147,11 +161,12 @@
          message text and icon are hidden, because the live regions above
          already announced them. -->
     <div
-      class="pile pointer-events-auto"
+      class="pile {promptOpen ? 'pointer-events-none' : 'pointer-events-auto'}"
       class:open={stack.peeks === 0}
       role="group"
       aria-label="Notification actions"
       data-testid="toast-pile"
+      inert={promptOpen}
       bind:this={pile}
       onmouseenter={engage}
       onmouseleave={release}
@@ -168,7 +183,7 @@
           role="presentation"
           in:fly={{ y: 12, duration: motionMs("fast") }}
           out:fade={{ duration: motionExitMs("fast") }}
-          class="toast pointer-events-auto gp-pop gp-card rounded-2xl p-3 border shadow-float flex items-start gap-2.5 bg-surface {config.border}"
+          class="toast {promptOpen ? 'pointer-events-none' : 'pointer-events-auto'} gp-pop gp-card rounded-2xl p-3 border shadow-float flex items-start gap-2.5 bg-surface {config.border}"
         >
           <div class="shrink-0 mt-0.5 flex items-center gap-1.5" aria-hidden="true">
             <Logo size={18} variant="badge" />

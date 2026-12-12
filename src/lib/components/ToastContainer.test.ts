@@ -1,18 +1,26 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { render } from "svelte/server";
 import ToastContainer from "./ToastContainer.svelte";
+import { askConfirm, cancelPrompt } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 
 describe("ToastContainer", () => {
   beforeEach(() => {
     toastStore.clear();
+    cancelPrompt();
   });
 
-  it("renders toast container with region and aria attributes", () => {
+  afterEach(() => {
+    toastStore.clear();
+    cancelPrompt();
+  });
+
+  it("renders toast container with region, aria attributes, and LAYERS.TOAST z-index", () => {
     const { body } = render(ToastContainer);
     expect(body).toContain('role="region"');
     expect(body).toContain('aria-label="Notifications"');
+    expect(body).toContain("z-index: 65;");
   });
 
   it("renders active toasts with proper roles and content", () => {
@@ -63,6 +71,48 @@ describe("ToastContainer", () => {
     expect(pile).toMatch(/<circle[^>]*cx="23\.8"[^>]*cy="9(?:\.0)?"[^>]*r="2\.8"/);
     expect(pile).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(pile).toMatch(/<div[^>]*aria-hidden="true"[^>]*>[\s\S]*?<svg[^>]*aria-label="Waylode"/);
+  });
+
+  it("shows the Focus / DND toggle by default when toasts are active", () => {
+    toastStore.info("Layout saved");
+    const { body } = render(ToastContainer);
+    expect(body).toContain('data-testid="toast-dnd-toggle"');
+    expect(body).toContain("Focus / DND");
+  });
+
+  it("hides the Focus / DND toggle when showDndToggle is false while keeping toasts and actions", () => {
+    toastStore.success("Copied patch to clipboard", { label: "Undo", onClick: () => {} });
+    const { body } = render(ToastContainer, { props: { showDndToggle: false } });
+    expect(body).not.toContain('data-testid="toast-dnd-toggle"');
+    expect(body).not.toContain("Focus / DND");
+    expect(body).toContain('role="region"');
+    expect(body).toContain("Copied patch to clipboard");
+    expect(body).toContain("Undo");
+    expect(body).toContain('aria-label="Dismiss: Copied patch to clipboard"');
+  });
+
+  it("keeps toast text readable above prompts while disabling pointer interaction on controls", async () => {
+    toastStore.success("Saved split layout", { label: "Undo", onClick: () => {} });
+
+    const beforePrompt = render(ToastContainer).body;
+    expect(beforePrompt).toContain("z-index: 65;");
+    expect(beforePrompt).toContain("pile pointer-events-auto");
+    expect(beforePrompt).not.toContain("inert");
+
+    const promptPromise = askConfirm({ title: "Paste 5 lines?", confirmLabel: "Paste" });
+    const duringPrompt = render(ToastContainer).body;
+    expect(duringPrompt).toContain("z-index: 65;");
+    expect(duringPrompt).toContain("Saved split layout");
+    expect(duringPrompt).toContain("pile pointer-events-none");
+    expect(duringPrompt).toContain("inert");
+    expect(duringPrompt).not.toContain("pointer-events-auto");
+
+    cancelPrompt();
+    await expect(promptPromise).resolves.toBe(false);
+
+    const afterPrompt = render(ToastContainer).body;
+    expect(afterPrompt).toContain("pile pointer-events-auto");
+    expect(afterPrompt).not.toContain("inert");
   });
 });
 
