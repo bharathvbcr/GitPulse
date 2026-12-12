@@ -1850,6 +1850,497 @@ pub fn extract_conflict_keys(
     Ok(inspection.conflicts.into_iter().map(|c| c.key).collect())
 }
 
+// ── End-to-End Proposal Landing ──────────────────────────────────────────────
+
+fn default_verify_in_scratch() -> bool {
+    true
+}
+
+/// Request to verify and land a resolved conflict proposal onto `target_branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandProposalRequest {
+    /// Exact proposal ref (`refs/gitpulse/proposals/<hash16>/<source_oid>`).
+    pub proposal_ref: String,
+    /// Target branch name (e.g. `"main"` or `"refs/heads/main"`).
+    pub target_branch: String,
+    /// Optional pre-built resolved ODB tree OID (from `build_resolved_proposal_tree`).
+    /// When `None`, the handler builds the resolved tree by accepting the proposal's files.
+    #[serde(default)]
+    pub candidate_tree_oid: Option<String>,
+    /// Optional pre-verified tree OID. For model-originated proposals, landing
+    /// remains fail-closed unless either scratch verification passes or this
+    /// matches `candidate_tree_oid` exactly.
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
+    /// Resolution origin: `"human"`, `"cache"`, or `"model"` (defaults to `"model"`).
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// When `true`, `decide_land` always blocks landing even if verified.
+    #[serde(default)]
+    pub held: bool,
+    /// When `true` (default), verify the candidate commit in pooled scratch
+    /// before updating `refs/heads/<target_branch>`.
+    #[serde(default = "default_verify_in_scratch")]
+    pub verify_in_scratch: bool,
+    /// Optional commit message override.
+    #[serde(default)]
+    pub commit_message: Option<String>,
+    /// Optional CAS guard on the proposal commit OID.
+    #[serde(default)]
+    pub expected_proposal_commit_oid: Option<String>,
+    /// Optional CAS guard on the target branch tip OID.
+    #[serde(default)]
+    pub expected_tip_oid: Option<String>,
+}
+
+/// Outcome of landing a resolved conflict proposal onto its target branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandProposalOutcome {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub source_commit_oid: String,
+    pub tree_oid: String,
+    pub landed_oid: String,
+    pub verified: bool,
+    pub proposal_dropped: bool,
+    pub checkout_advanced: bool,
+    pub checkout_note: Option<String>,
+    pub green_ref_note: Option<String>,
+}
+
+static PROPOSAL_LAND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn proposal_policy_gate(repo: &Path, git_args: &[&str]) -> Result<(), CommandError> {
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
+    let mut full_argv = Vec::with_capacity(git_args.len() + 1);
+    full_argv.push("git");
+    full_argv.extend_from_slice(git_args);
+    crate::harness::guard_command(repo_str, &full_argv)
+        .map(|_| ())
+        .map_err(CommandError::plain)
+}
+
+/// Validates `decide_land`, commits the resolved tree, runs scratch verification
+/// (when enabled), updates `refs/heads/<target_branch>` via
+/// `merge_tree::land_verified`, records `land_identities`, and drops the proposal ref.
+pub fn land_proposal(
+    repo: &Path,
+    request: &LandProposalRequest,
+) -> Result<LandProposalOutcome, CommandError> {
+    land_proposal_with_verifier(
+        repo,
+        request,
+        &mut crate::engine::land_queue::run_ci_local_verifier,
+    )
+}
+
+/// Like [`land_proposal`], with an injectable scratch verifier for deterministic testing.
+pub(crate) fn land_proposal_with_verifier(
+    repo: &Path,
+    request: &LandProposalRequest,
+    verifier: &mut crate::engine::merge_tree::CandidateVerifier<'_>,
+) -> Result<LandProposalOutcome, CommandError> {
+    use crate::engine::git_writer::{repo_mutation_lock, GitWriter};
+    use crate::engine::merge_tree::{
+        checkout_holders_for_target, land_verified, verify_in_scratch_with_free_space,
+    };
+    use crate::ledger::land_identity::{
+        abort_land_intent, confirm_land_intent, record_land_intent,
+    };
+
+    let target_branch = normalize_branch_name(&request.target_branch)?.to_string();
+    validate_proposal_ref(&request.proposal_ref)?;
+
+    let pkg = read_proposal_by_ref(repo, &request.proposal_ref)?.ok_or_else(|| {
+        CommandError::plain(format!(
+            "Conflict proposal ref {:?} does not exist",
+            request.proposal_ref
+        ))
+    })?;
+
+    let expected_branch_hash = branch_proposal_hash(&target_branch)?;
+    if pkg.summary.branch_hash != expected_branch_hash {
+        return Err(CommandError::plain(format!(
+            "Proposal {} targets branch hash {}, which does not match branch {:?} ({})",
+            request.proposal_ref, pkg.summary.branch_hash, target_branch, expected_branch_hash
+        )));
+    }
+
+    if let Some(expected_commit) = request
+        .expected_proposal_commit_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if pkg.summary.proposal_commit_oid != expected_commit {
+            return Err(CommandError::plain(format!(
+                "Proposal {} moved from {} to {} before landing",
+                request.proposal_ref, expected_commit, pkg.summary.proposal_commit_oid
+            )));
+        }
+    }
+
+    // Policy check before any Git mutation.
+    let mut gate = |args: &[&str]| proposal_policy_gate(repo, args);
+    gate(&["merge", "--no-edit", &pkg.summary.source_commit_oid])?;
+
+    let target_ref = format!("refs/heads/{target_branch}");
+    let target_tip = git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
+    )?
+    .trim()
+    .to_string();
+    if !is_full_lowercase_oid(&target_tip) {
+        return Err(CommandError::plain(format!(
+            "Target branch {target_branch:?} resolved to invalid OID {target_tip:?}"
+        )));
+    }
+    if let Some(expected_tip) = request
+        .expected_tip_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if target_tip != expected_tip {
+            return Err(CommandError::plain(format!(
+                "Target branch {target_branch:?} moved from {expected_tip} to {target_tip} before landing"
+            )));
+        }
+    }
+
+    // Resolve or build the candidate tree OID.
+    let candidate_tree_oid = match request
+        .candidate_tree_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(oid) => {
+            if !is_full_lowercase_oid(oid) {
+                return Err(CommandError::plain(format!(
+                    "Invalid candidate_tree_oid {oid:?}: expected full lowercase hex OID"
+                )));
+            }
+            let obj_type = git_text(repo, &["cat-file", "-t", oid])?;
+            if obj_type.trim() != "tree" {
+                return Err(CommandError::plain(format!(
+                    "candidate_tree_oid {oid} is a {:?}, expected a Git tree",
+                    obj_type.trim()
+                )));
+            }
+            oid.to_string()
+        }
+        None => {
+            let repo_str = repo
+                .to_str()
+                .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
+            let snapshot = crate::diff::conflict_session::load_proposal_for_session(
+                repo_str,
+                &request.proposal_ref,
+            )?;
+            let resolutions = snapshot
+                .files
+                .iter()
+                .map(|f| crate::diff::conflict_session::ProposalFileResolution {
+                    file_path: f.file_path.clone(),
+                    revision: Some(f.snapshot.revision.clone()),
+                    choice: crate::diff::conflict_session::ProposalResolutionChoice::AcceptProposal,
+                })
+                .collect();
+            let built = crate::diff::conflict_session::build_resolved_proposal_tree(
+                repo_str,
+                &crate::diff::conflict_session::BuildProposalTreeRequest {
+                    proposal_ref: request.proposal_ref.clone(),
+                    expected_proposal_commit_oid: Some(pkg.summary.proposal_commit_oid.clone()),
+                    target_tip_oid: Some(target_tip.clone()),
+                    resolutions,
+                },
+            )?;
+            built.tree_oid
+        }
+    };
+
+    // Build the LandAnswer reflecting origin and hold state.
+    let origin = request
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("model");
+    let files_for_answer: Vec<FileResolutionVerdict> = if pkg.files.is_empty() {
+        let key = ConflictFileKey::new(
+            "proposal",
+            "0".repeat(40),
+            "0".repeat(40),
+            "0".repeat(40),
+            "100644",
+            "100644",
+            "100644",
+        );
+        vec![build_proposal_verdict(key, origin, request.held)]
+    } else {
+        pkg.files
+            .iter()
+            .map(|f| {
+                let key = ConflictFileKey::new(
+                    f.path.clone(),
+                    "0".repeat(40),
+                    "0".repeat(40),
+                    f.blob_oid.clone(),
+                    f.mode.clone(),
+                    f.mode.clone(),
+                    f.mode.clone(),
+                );
+                build_proposal_verdict(key, origin, request.held)
+            })
+            .collect()
+    };
+    let answer = LandAnswer {
+        files: files_for_answer,
+    };
+
+    // Fast-fail on holds or invalid pre-checks before committing/verifying.
+    if request.held {
+        let decision = decide_land(&LandDecisionInput {
+            answer: Some(&answer),
+            candidate_tree_oid: &candidate_tree_oid,
+            verified_tree_oid: request.verified_tree_oid.as_deref(),
+            verify_required: request.verify_in_scratch,
+        });
+        return Err(CommandError::plain(
+            decision
+                .reason_message()
+                .unwrap_or_else(|| "proposal landing blocked by decide_land".to_string()),
+        ));
+    }
+
+    // If scratch verification is NOT requested, enforce decide_land now (fail-closed for models).
+    if !request.verify_in_scratch {
+        let decision = decide_land(&LandDecisionInput {
+            answer: Some(&answer),
+            candidate_tree_oid: &candidate_tree_oid,
+            verified_tree_oid: request.verified_tree_oid.as_deref(),
+            verify_required: false,
+        });
+        if !decision.allowed {
+            return Err(CommandError::plain(
+                decision
+                    .reason_message()
+                    .unwrap_or_else(|| "proposal landing blocked by decide_land".to_string()),
+            ));
+        }
+    }
+
+    // Commit the resolved tree as a 2-parent merge commit [target_tip, source_commit_oid].
+    GitWriter::require_commit_identity(repo)?;
+    let resolver_trailer = sanitize_proposal_trailer_value(if pkg.summary.resolver.is_empty() {
+        origin
+    } else {
+        &pkg.summary.resolver
+    })?;
+    let requested_by_trailer =
+        sanitize_proposal_trailer_value(if pkg.summary.requested_by.is_empty() {
+            "waylode"
+        } else {
+            &pkg.summary.requested_by
+        })?;
+    let base_msg = request
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "Merge conflict proposal {} into {}",
+                &pkg.summary.source_commit_oid[..pkg.summary.source_commit_oid.len().min(12)],
+                target_branch
+            )
+        });
+    let commit_msg = format!(
+        "{base_msg}\n\nProposal-Ref: {}\nResolver: {resolver_trailer}\nRequested-By: {requested_by_trailer}\n",
+        request.proposal_ref
+    );
+
+    let mut commit_args = vec![
+        "commit-tree",
+        candidate_tree_oid.as_str(),
+        "-p",
+        target_tip.as_str(),
+    ];
+    if pkg.summary.source_commit_oid != target_tip {
+        commit_args.extend(["-p", pkg.summary.source_commit_oid.as_str()]);
+    }
+    commit_args.extend(["-F", "-"]);
+    gate(&commit_args)?;
+    let commit_run = git_captured_with_stdin(repo, &commit_args, commit_msg.as_bytes())?
+        .require_complete("git commit-tree")?;
+    if !commit_run.success {
+        return Err(CommandError::plain(format!(
+            "git commit-tree failed for proposal {}: {}",
+            request.proposal_ref,
+            String::from_utf8_lossy(&commit_run.stderr).trim()
+        )));
+    }
+    let candidate_commit_oid = String::from_utf8_lossy(&commit_run.stdout)
+        .trim()
+        .to_string();
+    if !is_full_lowercase_oid(&candidate_commit_oid) {
+        return Err(CommandError::plain(format!(
+            "commit-tree returned invalid commit OID {candidate_commit_oid:?}"
+        )));
+    }
+
+    // Run scratch verification if enabled.
+    let mut scratch_verified = false;
+    let mut scratch_fallback_note: Option<String> = None;
+    let mut effective_verified_tree_oid = request
+        .verified_tree_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if request.verify_in_scratch {
+        let report = verify_in_scratch_with_free_space(
+            repo,
+            &candidate_commit_oid,
+            Some(verifier),
+            &mut gate,
+            crate::sysload::free_bytes,
+        )
+        .map_err(|failure| CommandError::plain(format!("{failure:?}")))?;
+        if !report.verified {
+            return Err(CommandError::plain(
+                "scratch verification did not produce a passing verdict",
+            ));
+        }
+        scratch_verified = true;
+        scratch_fallback_note = report.fallback.map(|fb| fb.note());
+        effective_verified_tree_oid = Some(candidate_tree_oid.clone());
+    }
+
+    // Final authoritative `decide_land` safety gate before moving any branch ref.
+    let decision = decide_land(&LandDecisionInput {
+        answer: Some(&answer),
+        candidate_tree_oid: &candidate_tree_oid,
+        verified_tree_oid: effective_verified_tree_oid.as_deref(),
+        verify_required: request.verify_in_scratch,
+    });
+    if !decision.allowed {
+        return Err(CommandError::plain(
+            decision
+                .reason_message()
+                .unwrap_or_else(|| "proposal landing blocked by decide_land".to_string()),
+        ));
+    }
+
+    let is_verified = scratch_verified
+        || effective_verified_tree_oid.as_deref() == Some(candidate_tree_oid.as_str());
+
+    // Record land intent, acquire repo mutation lock, and CAS-update target branch via land_verified.
+    let invocation_id = format!(
+        "prop-{}-{}",
+        std::process::id(),
+        PROPOSAL_LAND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    if let Err(err) = record_land_intent(
+        repo,
+        &target_ref,
+        &pkg.summary.source_commit_oid,
+        &candidate_commit_oid,
+        &invocation_id,
+    ) {
+        return Err(CommandError::plain(format!(
+            "failed to record proposal land intent in ledger: {err}"
+        )));
+    }
+
+    let landed = {
+        let lock = repo_mutation_lock(repo);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let touch = checkout_holders_for_target(repo, &target_branch)
+            .map_err(|f| CommandError::plain(format!("{f:?}")))?;
+        match land_verified(
+            repo,
+            &pkg.summary.source_commit_oid,
+            &target_branch,
+            &target_tip,
+            &candidate_commit_oid,
+            &touch,
+            is_verified,
+            &mut gate,
+        ) {
+            Ok(ok) => {
+                if let Err(err) = confirm_land_intent(repo, &invocation_id) {
+                    log::warn!(
+                        "Proposal land confirmed CAS but failed to update intent row: {err}"
+                    );
+                }
+                ok
+            }
+            Err(failure) => {
+                let _ = abort_land_intent(repo, &invocation_id);
+                return Err(CommandError::plain(format!("{failure:?}")));
+            }
+        }
+    };
+
+    // Idempotently drop the proposal ref via CAS now that the branch has landed.
+    let proposal_dropped = match gate(&["update-ref", "-d", &request.proposal_ref])
+        .and_then(|()| drop_proposal_by_ref(repo, &request.proposal_ref))
+    {
+        Ok(dropped) => dropped,
+        Err(err) => {
+            log::warn!(
+                "Landed proposal {} onto {} as {}, but failed to drop proposal ref: {}",
+                request.proposal_ref,
+                target_branch,
+                landed.candidate_oid,
+                err.message()
+            );
+            false
+        }
+    };
+
+    let green_ref_note = match (landed.green_ref_note, scratch_fallback_note) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    Ok(LandProposalOutcome {
+        proposal_ref: request.proposal_ref.clone(),
+        target_branch,
+        source_commit_oid: pkg.summary.source_commit_oid,
+        tree_oid: candidate_tree_oid,
+        landed_oid: landed.candidate_oid,
+        verified: is_verified,
+        proposal_dropped,
+        checkout_advanced: landed.checkout_advanced,
+        checkout_note: landed.checkout_note,
+        green_ref_note,
+    })
+}
+
+fn build_proposal_verdict(key: ConflictFileKey, origin: &str, held: bool) -> FileResolutionVerdict {
+    if held {
+        let mut v = FileResolutionVerdict::proposed_by_model(key, None, None);
+        v.hold_reason = Some("held for manual review".to_string());
+        v
+    } else if matches!(origin, "human" | "cache") {
+        FileResolutionVerdict::resolved_by_rule(key, None, None)
+    } else {
+        FileResolutionVerdict::proposed_by_model(key, None, None)
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2292,5 +2783,165 @@ mod tests {
             verify_required: true,
         });
         assert!(!d.allowed);
+    }
+
+    #[test]
+    fn land_proposal_enforces_decide_land_scratch_verify_identities_and_ref_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-b", "feat/prop"]);
+        std::fs::write(repo.join("shared.txt"), "theirs\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "feat"]);
+        let feat_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "main"]);
+        std::fs::write(repo.join("shared.txt"), "ours\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "main"]);
+        let main_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::trust_repo(repo);
+
+        let summary = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "model".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "shared.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"resolved-both\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+
+        // 1. Model-originated proposal without verification MUST fail closed.
+        let mut ok_verifier = |_wt: &Path, _oid: &str| -> Result<(), String> { Ok(()) };
+        let unverified_model = land_proposal_with_verifier(
+            repo,
+            &LandProposalRequest {
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                candidate_tree_oid: None,
+                verified_tree_oid: None,
+                origin: Some("model".to_string()),
+                held: false,
+                verify_in_scratch: false,
+                commit_message: None,
+                expected_proposal_commit_oid: None,
+                expected_tip_oid: None,
+            },
+            &mut ok_verifier,
+        );
+        assert!(
+            unverified_model.is_err(),
+            "unverified model must fail closed"
+        );
+
+        // 2. Held proposal MUST fail even with a passing verifier.
+        let held_err = land_proposal_with_verifier(
+            repo,
+            &LandProposalRequest {
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                candidate_tree_oid: None,
+                verified_tree_oid: None,
+                origin: Some("model".to_string()),
+                held: true,
+                verify_in_scratch: true,
+                commit_message: None,
+                expected_proposal_commit_oid: None,
+                expected_tip_oid: None,
+            },
+            &mut ok_verifier,
+        );
+        assert!(held_err.is_err(), "held proposal must be refused");
+
+        // 3. Failing scratch verifier MUST refuse landing and keep the proposal ref.
+        let mut fail_verifier =
+            |_wt: &Path, _oid: &str| -> Result<(), String> { Err("synthetic test failure".into()) };
+        let failing_verify = land_proposal_with_verifier(
+            repo,
+            &LandProposalRequest {
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                candidate_tree_oid: None,
+                verified_tree_oid: None,
+                origin: Some("model".to_string()),
+                held: false,
+                verify_in_scratch: true,
+                commit_message: None,
+                expected_proposal_commit_oid: None,
+                expected_tip_oid: None,
+            },
+            &mut fail_verifier,
+        );
+        assert!(failing_verify.is_err());
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            main_oid,
+            "main must not move on failed scratch verify"
+        );
+        assert_eq!(list_proposals(repo, Some("main")).unwrap().len(), 1);
+
+        // 4. Passing scratch verifier lands the proposal, records land_identities, and drops the ref.
+        let outcome = land_proposal_with_verifier(
+            repo,
+            &LandProposalRequest {
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                candidate_tree_oid: None,
+                verified_tree_oid: None,
+                origin: Some("model".to_string()),
+                held: false,
+                verify_in_scratch: true,
+                commit_message: Some("land verified proposal".to_string()),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_tip_oid: Some(main_oid),
+            },
+            &mut ok_verifier,
+        )
+        .expect("passing verifier should land proposal");
+        assert!(outcome.verified);
+        assert!(outcome.proposal_dropped);
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["show", "main:shared.txt"])
+                .unwrap()
+                .trim(),
+            "resolved-both"
+        );
+        assert!(
+            list_proposals(repo, Some("main")).unwrap().is_empty(),
+            "proposal ref must be dropped after landing"
+        );
+        let identity = crate::ledger::land_identity::check_already_landed(
+            repo,
+            "refs/heads/main",
+            &feat_oid,
+            &outcome.landed_oid,
+        )
+        .expect("check_already_landed")
+        .expect("land identity must be recorded");
+        assert_eq!(identity.landed_oid, outcome.landed_oid);
     }
 }

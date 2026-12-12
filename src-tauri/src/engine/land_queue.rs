@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
@@ -143,7 +144,7 @@ impl LandRequest {
 }
 
 /// Per-submission telemetry describing how a landing was processed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandTelemetry {
     pub quarantine_runs: usize,
     pub cas_attempts: usize,
@@ -154,7 +155,7 @@ pub struct LandTelemetry {
 }
 
 /// Successful outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandOutcome {
     pub branch: String,
     pub target_branch: String,
@@ -174,7 +175,7 @@ pub struct LandOutcome {
 }
 
 /// Failure outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandError {
     Conflict {
         message: String,
@@ -519,6 +520,24 @@ impl LandQueueRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             lane.cv.notify_all();
         }
+    }
+
+    /// Number of active lane workers currently serving queued work.
+    pub fn active_lane_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lanes
+            .len()
+    }
+
+    /// Number of retained AIMD `key_states` entries across warm lanes.
+    pub fn key_state_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .key_states
+            .len()
     }
 
     fn is_closed(&self) -> bool {

@@ -1440,8 +1440,52 @@ fn run_one_shot(args: &[String]) -> i32 {
     waylode_lib::devmap::live::run_process_short_lived();
     match args.split_first() {
         Some((command, rest)) if command == "trust" => run_trust(rest),
+        Some((command, rest)) if command == "land-daemon" => run_land_daemon(rest),
         _ => run_command(args),
     }
+}
+
+fn run_land_daemon(args: &[String]) -> i32 {
+    let mut repo: Option<std::path::PathBuf> = None;
+    let mut idle_exit = waylode_lib::engine::land_daemon::DEFAULT_IDLE_EXIT;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                if let Some(raw) = args.get(i + 1) {
+                    repo = Some(std::path::PathBuf::from(raw));
+                    i += 1;
+                } else {
+                    eprintln!("waylode-mcp land-daemon: --repo requires a path");
+                    return waylode_lib::engine::land_daemon::exit_code::USAGE;
+                }
+            }
+            "--idle-exit-ms" => {
+                if let Some(ms) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
+                    idle_exit = Duration::from_millis(ms).clamp(
+                        waylode_lib::engine::land_daemon::MIN_IDLE_EXIT,
+                        waylode_lib::engine::land_daemon::MAX_IDLE_EXIT,
+                    );
+                    i += 1;
+                } else {
+                    eprintln!("waylode-mcp land-daemon: --idle-exit-ms requires a number");
+                    return waylode_lib::engine::land_daemon::exit_code::USAGE;
+                }
+            }
+            other => {
+                eprintln!("waylode-mcp land-daemon: unknown option {other:?}");
+                return waylode_lib::engine::land_daemon::exit_code::USAGE;
+            }
+        }
+        i += 1;
+    }
+    let Some(repo) = repo else {
+        eprintln!("waylode-mcp land-daemon: --repo <PATH> is required");
+        return waylode_lib::engine::land_daemon::exit_code::USAGE;
+    };
+    let mut cfg = waylode_lib::engine::land_daemon::ServeConfig::for_repo(repo);
+    cfg.idle_exit = idle_exit;
+    waylode_lib::engine::land_daemon::serve_repo(cfg)
 }
 
 /// What `trust` says in the desktop build. Trust there is granted in the app,

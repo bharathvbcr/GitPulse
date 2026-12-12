@@ -125,6 +125,46 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandConflictProposalInput {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub candidate_tree_oid: Option<String>,
+    pub verified_tree_oid: Option<String>,
+    pub origin: Option<String>,
+    pub held: Option<bool>,
+    pub verify_in_scratch: Option<bool>,
+    pub commit_message: Option<String>,
+    pub expected_proposal_commit_oid: Option<String>,
+    pub expected_tip_oid: Option<String>,
+}
+
+#[tauri::command(async)]
+pub async fn cmd_land_conflict_proposal(
+    repo_path: String,
+    request: LandConflictProposalInput,
+) -> Result<crate::engine::land_proposals::LandProposalOutcome, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let engine_req = crate::engine::land_proposals::LandProposalRequest {
+            proposal_ref: request.proposal_ref,
+            target_branch: request.target_branch,
+            candidate_tree_oid: request.candidate_tree_oid,
+            verified_tree_oid: request.verified_tree_oid,
+            origin: request.origin,
+            held: request.held.unwrap_or(false),
+            verify_in_scratch: request.verify_in_scratch.unwrap_or(true),
+            commit_message: request.commit_message,
+            expected_proposal_commit_oid: request.expected_proposal_commit_oid,
+            expected_tip_oid: request.expected_tip_oid,
+        };
+        crate::engine::land_daemon::land_proposal_via_daemon(&repo, "desktop", &engine_req)
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

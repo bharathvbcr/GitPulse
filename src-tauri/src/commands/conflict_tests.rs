@@ -77,4 +77,29 @@ fn proposal_commands_load_and_build_resolved_tree() {
     .expect("cmd_build_resolved_proposal_tree");
     assert_eq!(built.resolved_files, vec!["shared.txt".to_string()]);
     assert!(!built.tree_oid.is_empty());
+
+    let landed = tauri::async_runtime::block_on(cmd_land_conflict_proposal(
+        repo.to_str().unwrap().to_string(),
+        LandConflictProposalInput {
+            proposal_ref: built.proposal_ref.clone(),
+            target_branch: "main".to_string(),
+            candidate_tree_oid: Some(built.tree_oid.clone()),
+            verified_tree_oid: None,
+            origin: Some("human".to_string()),
+            held: Some(false),
+            verify_in_scratch: Some(false),
+            commit_message: Some("land human resolved proposal".to_string()),
+            expected_proposal_commit_oid: Some(built.proposal_commit_oid.clone()),
+            expected_tip_oid: Some(built.target_tip_oid.clone()),
+        },
+    ))
+    .expect("cmd_land_conflict_proposal");
+    assert!(landed.proposal_dropped);
+    assert_eq!(landed.target_branch, "main");
+    assert_eq!(
+        crate::engine::git_cli::git_text(repo, &["show", "main:shared.txt"])
+            .unwrap()
+            .trim(),
+        "line1\nmerged-by-proposal\nline3"
+    );
 }

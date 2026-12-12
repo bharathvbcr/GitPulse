@@ -754,7 +754,7 @@ pub(crate) fn worktree_merge_batch_guarded(
 
     if !requests.is_empty() {
         let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
+            crate::engine::land_daemon::submit_batch_via_daemon(&repo, "desktop", requests);
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &lanes[idx];
             outcomes[idx] = Some(match res {

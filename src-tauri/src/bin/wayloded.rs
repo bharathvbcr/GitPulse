@@ -164,11 +164,18 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct LandDaemonCliConfig {
+    repo: std::path::PathBuf,
+    idle_exit: Duration,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    LandDaemon(LandDaemonCliConfig),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -183,6 +190,9 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval_set = false;
     let mut once = false;
     let mut relay = false;
+    let mut land_daemon = false;
+    let mut land_repo: Option<std::path::PathBuf> = None;
+    let mut idle_exit: Option<Duration> = None;
     let mut config_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
 
@@ -192,6 +202,41 @@ fn parse(argv: &[String]) -> Parsed {
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
             "--relay" => relay = true,
+            "--land-daemon" => land_daemon = true,
+            "--repo" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--repo needs an absolute repository path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--repo {raw:?} must be an absolute path"));
+                }
+                land_repo = Some(path);
+                i += 1;
+            }
+            "--idle-exit-ms" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--idle-exit-ms needs a number of milliseconds".into());
+                };
+                let Ok(ms) = raw.parse::<u64>() else {
+                    return Parsed::Error(format!(
+                        "--idle-exit-ms: {raw:?} is not a number of milliseconds"
+                    ));
+                };
+                let d = Duration::from_millis(ms);
+                if !(waylode_lib::engine::land_daemon::MIN_IDLE_EXIT
+                    ..=waylode_lib::engine::land_daemon::MAX_IDLE_EXIT)
+                    .contains(&d)
+                {
+                    return Parsed::Error(format!(
+                        "--idle-exit-ms {ms} is out of range ({}..={})",
+                        waylode_lib::engine::land_daemon::MIN_IDLE_EXIT.as_millis(),
+                        waylode_lib::engine::land_daemon::MAX_IDLE_EXIT.as_millis()
+                    ));
+                }
+                idle_exit = Some(d);
+                i += 1;
+            }
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
                     return Parsed::Error("--config-dir needs an absolute directory path".into());
@@ -236,6 +281,23 @@ fn parse(argv: &[String]) -> Parsed {
             path => repos.push(path.to_string()),
         }
         i += 1;
+    }
+
+    if land_daemon {
+        if relay {
+            return Parsed::Error("--land-daemon cannot be combined with --relay".into());
+        }
+        let Some(repo) = land_repo else {
+            return Parsed::Error("--land-daemon requires --repo <PATH>".into());
+        };
+        return Parsed::LandDaemon(LandDaemonCliConfig {
+            repo,
+            idle_exit: idle_exit.unwrap_or(waylode_lib::engine::land_daemon::DEFAULT_IDLE_EXIT),
+        });
+    }
+
+    if land_repo.is_some() || idle_exit.is_some() {
+        return Parsed::Error("--repo and --idle-exit-ms are only valid with --land-daemon".into());
     }
 
     if relay {
@@ -489,6 +551,12 @@ fn main() {
         Parsed::Error(reason) => {
             log::error!(target: "wayloded", "{reason}; run wayloded --help for usage");
             waylode_lib::procguard::exit(2);
+        }
+        Parsed::LandDaemon(cfg) => {
+            let mut serve_cfg = waylode_lib::engine::land_daemon::ServeConfig::for_repo(cfg.repo);
+            serve_cfg.idle_exit = cfg.idle_exit;
+            let code = waylode_lib::engine::land_daemon::serve_repo(serve_cfg);
+            waylode_lib::procguard::exit(code);
         }
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
