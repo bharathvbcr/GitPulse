@@ -1807,6 +1807,10 @@ fn claude_credential_with(
         })
 }
 
+/// Environment variable carrying the signed capability budget envelope into
+/// `manvi serve` when local solo spend circuit breakers are armed.
+pub const BUDGET_ENVELOPE_ENV: &str = "WAYLODE_BUDGET_ENVELOPE";
+
 /// Ambient variables the harness child may inherit.
 ///
 /// Manvi runs a model-driven tool loop in a repository the user may not trust,
@@ -1815,10 +1819,18 @@ fn claude_credential_with(
 /// setup. Credentials (`GITHUB_TOKEN`, `AWS_*`, provider API keys) and
 /// repository-redirecting `GIT_*` variables are absent by construction rather
 /// than by a denylist that has to know every name. `MANVI_*` settings pass
-/// unless they look like a secret. Names compare case-insensitively because
+/// unless they look like a secret. `WAYLODE_BUDGET_ENVELOPE` passes only when
+/// local spend breakers are armed. Names compare case-insensitively because
 /// Windows environment names are.
 fn sidecar_ambient_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    sidecar_ambient_env_with_budget(vars, crate::insights::spend::spend_breakers_armed())
+}
+
+fn sidecar_ambient_env_with_budget(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    spend_breakers_armed: bool,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     const EXACT: &[&str] = &[
         "PATH",
@@ -1877,6 +1889,7 @@ fn sidecar_ambient_env(
         };
         let upper = name.to_ascii_uppercase();
         EXACT.contains(&upper.as_str())
+            || (spend_breakers_armed && upper == BUDGET_ENVELOPE_ENV)
             || upper.starts_with("LC_")
             || upper.starts_with("XDG_")
             || (upper.starts_with("MANVI_")
@@ -3696,6 +3709,53 @@ pub fn serves(hello: &HelloResult, op: &str) -> bool {
     hello.ops.iter().any(|o| o == op)
 }
 
+/// Outcome of querying `governance.status` from `manvi serve`.
+///
+/// Older `manvi` binaries that predate `governance.status` degrade cleanly to
+/// [`GovernanceStatusProbe::Unsupported`] with a clear diagnostic message
+/// rather than failing the probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceStatusProbe {
+    /// The sidecar answered `governance.status` with an authoritative summary.
+    Supported(GovernanceSummary),
+    /// The sidecar did not advertise `governance.status` in `HelloResult.ops`.
+    Unsupported { diagnostic: String },
+    /// The sidecar could not be reached or returned an error.
+    Unavailable { diagnostic: String },
+}
+
+/// Queries `governance.status` on the shared sidecar, degrading cleanly when
+/// an older `manvi` binary does not advertise the operation in `HelloResult.ops`.
+pub fn governance_status(root: Option<&str>) -> GovernanceStatusProbe {
+    let hello = match handshake() {
+        Ok((_, hello)) => hello,
+        Err(err) => {
+            return GovernanceStatusProbe::Unavailable {
+                diagnostic: err.message(),
+            };
+        }
+    };
+    if !serves(&hello, OP_GOVERNANCE_STATUS) {
+        return GovernanceStatusProbe::Unsupported {
+            diagnostic: format!(
+                "This Manvi build does not advertise `{OP_GOVERNANCE_STATUS}`; upgrade manvi to inspect posture tier, strictness, and degraded checks."
+            ),
+        };
+    }
+    let params = GovernanceStatusParams {
+        root: root
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned),
+    };
+    match call_policy::<GovernanceSummary>(OP_GOVERNANCE_STATUS, params, Duration::from_secs(5)) {
+        Ok(summary) => GovernanceStatusProbe::Supported(summary),
+        Err(err) => GovernanceStatusProbe::Unavailable {
+            diagnostic: format!("`{OP_GOVERNANCE_STATUS}` failed: {}", err.message()),
+        },
+    }
+}
+
 /// Kills any live sidecar child, for application exit, and for a hook process
 /// before it exits: a process that ends through `process::exit` runs no
 /// destructor, so this is what removes its sidecars' state directories.
@@ -4663,6 +4723,32 @@ done
                 "MANVI_LOG"
             ]
         );
+    }
+
+    #[test]
+    fn sidecar_ambient_env_preserves_budget_envelope_only_when_breakers_armed() {
+        let ambient = [
+            ("HOME", "/home/u"),
+            ("WAYLODE_BUDGET_ENVELOPE", "gpbe_test.0123456789abcdef"),
+            ("GITHUB_TOKEN", "secret"),
+        ];
+        let to_iter = || {
+            ambient
+                .iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        };
+
+        let armed: Vec<String> = sidecar_ambient_env_with_budget(to_iter(), true)
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(armed, ["HOME", "WAYLODE_BUDGET_ENVELOPE"]);
+
+        let disarmed: Vec<String> = sidecar_ambient_env_with_budget(to_iter(), false)
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(disarmed, ["HOME"]);
     }
 
     #[test]
@@ -7325,6 +7411,84 @@ done
         sidecar.terminate();
         drop(sidecar);
         assert!(live.is_dir());
+    }
+
+    #[test]
+    fn governance_status_returns_summary_when_advertised_and_degrades_on_older_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let modern = dir.path().join("fake-manvi-modern.sh");
+        let modern_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","governance.status"],"posture":"host"}}\n' "$id"
+      ;;
+    *'"op":"governance.status"'*)
+      printf '{"id":"%s","ok":true,"result":{"posture_tier":"dev","serve_posture":"host","strict_run":false,"non_strict_reasons":["host posture"],"weakened_flags":["policy.scope.allow_neighbors=true"],"degraded_checks":["repomap"],"active_grant_count":1}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&modern, modern_script).unwrap();
+        std::fs::set_permissions(&modern, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let older = dir.path().join("fake-manvi-older.sh");
+        let older_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","policy.check.command"],"posture":"host"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&older, older_script).unwrap();
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let serial = test_serial();
+        {
+            let _bin = bind_test_binary(&serial, modern.to_str().unwrap());
+            let probe = governance_status(Some("/repo"));
+            match probe {
+                GovernanceStatusProbe::Supported(summary) => {
+                    assert_eq!(summary.posture_tier, "dev");
+                    assert_eq!(summary.serve_posture, "host");
+                    assert!(!summary.strict_run);
+                    assert_eq!(
+                        summary.weakened_flags,
+                        vec!["policy.scope.allow_neighbors=true"]
+                    );
+                    assert_eq!(summary.degraded_checks, vec!["repomap"]);
+                    assert_eq!(summary.active_grant_count, 1);
+                }
+                other => panic!("expected Supported governance summary, got {other:?}"),
+            }
+            let status = crate::harness::HarnessStatus::probe();
+            assert!(status.available);
+            assert!(status.governance.is_some());
+            assert!(status.governance_diagnostic.is_none());
+        }
+        {
+            let _bin = bind_test_binary(&serial, older.to_str().unwrap());
+            let probe = governance_status(None);
+            match probe {
+                GovernanceStatusProbe::Unsupported { diagnostic } => {
+                    assert!(diagnostic.contains("governance.status"), "{diagnostic}");
+                }
+                other => panic!("expected Unsupported degradation, got {other:?}"),
+            }
+            let status = crate::harness::HarnessStatus::probe();
+            assert!(status.available);
+            assert!(status.governance.is_none());
+            assert!(status
+                .governance_diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("governance.status")));
+        }
     }
 }
 

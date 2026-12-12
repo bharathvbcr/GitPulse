@@ -14,6 +14,8 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
 pub const OP_POLICY_CHECK_COMMAND: &str = "policy.check.command";
+pub const OP_GOVERNANCE_STATUS: &str = "governance.status";
+pub const OP_POLICY_BUNDLE_VERIFY_AND_APPLY: &str = "policy.bundle.verify_and_apply";
 pub const OP_CAPABILITY_PROBE: &str = "capability.probe";
 pub const OP_LOCAL_SCAN: &str = "local.scan";
 pub const OP_CHAT_PREPARE: &str = "chat.prepare";
@@ -24,6 +26,10 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+
+/// Wire error code returned by `policy.bundle.verify_and_apply` when Ed25519
+/// signature or SHA-256 digest verification fails. Enforcement must fail closed.
+pub const ERR_SIGNATURE_INVALID: &str = "E_SIGNATURE_INVALID";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -490,4 +496,144 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+/// Request params for the read-only `governance.status` operation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// Authoritative cross-surface governance summary returned by `manvi serve`
+/// (`governance.status` and `hello.governance`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceSummary {
+    #[serde(default)]
+    pub posture_tier: String,
+    #[serde(default)]
+    pub serve_posture: String,
+    #[serde(default)]
+    pub strict_run: bool,
+    #[serde(default)]
+    pub non_strict_reasons: Vec<String>,
+    #[serde(default)]
+    pub weakened_flags: Vec<String>,
+    #[serde(default)]
+    pub degraded_checks: Vec<String>,
+    #[serde(default)]
+    pub active_grant_count: i64,
+}
+
+/// Request params for `policy.bundle.verify_and_apply`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyBundleVerifyAndApplyParams {
+    pub space_id: String,
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_device_id: Option<String>,
+    pub pinned_public_key_b64: String,
+    pub signature_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub bundle_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_payload: Option<String>,
+}
+
+/// Response returned by `policy.bundle.verify_and_apply` when a signed bundle
+/// has been verified and activated in memory for the current `manvi serve`
+/// session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyBundleApplyResult {
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub space_id: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub bundle_name: String,
+    #[serde(default)]
+    pub bundle_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_device_id: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub allowed_commands_count: i64,
+    #[serde(default)]
+    pub forbidden_changes_count: i64,
+}
+
+#[cfg(test)]
+mod governance_wire_tests {
+    use super::*;
+
+    #[test]
+    fn governance_summary_round_trips_and_ignores_unknown_fields() {
+        let raw = r#"{
+            "posture_tier": "dev",
+            "serve_posture": "host",
+            "strict_run": false,
+            "non_strict_reasons": ["host posture demotes soft rules"],
+            "weakened_flags": ["policy.scope.allow_neighbors=true"],
+            "degraded_checks": ["repomap"],
+            "active_grant_count": 2,
+            "future_field": true
+        }"#;
+        let parsed: GovernanceSummary = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.posture_tier, "dev");
+        assert_eq!(parsed.serve_posture, "host");
+        assert!(!parsed.strict_run);
+        assert_eq!(
+            parsed.non_strict_reasons,
+            vec!["host posture demotes soft rules"]
+        );
+        assert_eq!(
+            parsed.weakened_flags,
+            vec!["policy.scope.allow_neighbors=true"]
+        );
+        assert_eq!(parsed.degraded_checks, vec!["repomap"]);
+        assert_eq!(parsed.active_grant_count, 2);
+    }
+
+    #[test]
+    fn policy_bundle_verify_and_apply_wire_round_trip() {
+        let params = PolicyBundleVerifyAndApplyParams {
+            space_id: "sp_org".into(),
+            version: 3,
+            signer_device_id: Some("dev_admin".into()),
+            pinned_public_key_b64: "AAAA".into(),
+            signature_b64: "BBBB".into(),
+            sha256: Some("deadbeef".into()),
+            bundle_json: r#"{"id":"org-default","name":"Org","version":"1.0"}"#.into(),
+            signed_payload: Some(r#"{"v":1,"ciphertext":"..."}"#.into()),
+        };
+        let encoded = serde_json::to_value(&params).unwrap();
+        assert_eq!(encoded["space_id"], "sp_org");
+        assert_eq!(encoded["version"], 3);
+        assert_eq!(encoded["signed_payload"], r#"{"v":1,"ciphertext":"..."}"#);
+
+        let result: PolicyBundleApplyResult = serde_json::from_str(
+            r#"{
+                "applied": true,
+                "space_id": "sp_org",
+                "version": 3,
+                "bundle_id": "org-default",
+                "bundle_name": "Org",
+                "bundle_version": "1.0",
+                "signer_device_id": "dev_admin",
+                "sha256": "deadbeef",
+                "allowed_commands_count": 2,
+                "forbidden_changes_count": 1
+            }"#,
+        )
+        .unwrap();
+        assert!(result.applied);
+        assert_eq!(result.allowed_commands_count, 2);
+        assert_eq!(result.forbidden_changes_count, 1);
+    }
 }

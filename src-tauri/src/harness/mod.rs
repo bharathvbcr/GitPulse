@@ -32,14 +32,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use policy::{
-    check_command, check_command_allowing, check_file, render_command, HostScope, PolicyStatus,
-    PolicyVerdict,
+    check_command, check_command_allowing, check_command_enforcing, check_file, render_command,
+    HostScope, PolicyStatus, PolicyVerdict,
 };
 pub use protocol::{
-    HelloResult, PrepareResult, ProbeResult, ScanModel, ScanResult, ScanServer, SettleResult,
+    GovernanceStatusParams, GovernanceSummary, HelloResult, PolicyBundleApplyResult,
+    PolicyBundleVerifyAndApplyParams, PrepareResult, ProbeResult, ScanModel, ScanResult,
+    ScanServer, SettleResult,
 };
 pub(crate) use sidecar::Lane;
-pub use sidecar::{HarnessError, DEFAULT_CALL_TIMEOUT};
+pub use sidecar::{GovernanceStatusProbe, HarnessError, DEFAULT_CALL_TIMEOUT};
 
 /// What the UI shows about the harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,20 +55,37 @@ pub struct HarnessStatus {
     /// Empty when available; otherwise why not.
     pub error: String,
     pub error_code: String,
+    /// Authoritative governance summary from `governance.status`, when
+    /// advertised by the running `manvi` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<GovernanceSummary>,
+    /// Diagnostic message when `governance.status` is unavailable or not
+    /// advertised by an older `manvi` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance_diagnostic: Option<String>,
 }
 
 impl HarnessStatus {
     pub fn probe() -> Self {
         match sidecar::handshake() {
-            Ok((binary, hello)) => HarnessStatus {
-                available: true,
-                binary,
-                protocol: hello.protocol,
-                posture: hello.posture,
-                ops: hello.ops,
-                error: String::new(),
-                error_code: String::new(),
-            },
+            Ok((binary, hello)) => {
+                let (governance, governance_diagnostic) = match sidecar::governance_status(None) {
+                    GovernanceStatusProbe::Supported(summary) => (Some(summary), None),
+                    GovernanceStatusProbe::Unsupported { diagnostic }
+                    | GovernanceStatusProbe::Unavailable { diagnostic } => (None, Some(diagnostic)),
+                };
+                HarnessStatus {
+                    available: true,
+                    binary,
+                    protocol: hello.protocol,
+                    posture: hello.posture,
+                    ops: hello.ops,
+                    error: String::new(),
+                    error_code: String::new(),
+                    governance,
+                    governance_diagnostic,
+                }
+            }
             Err(e) => HarnessStatus {
                 available: false,
                 binary: sidecar::resolve_binary().unwrap_or_default(),
@@ -75,6 +94,8 @@ impl HarnessStatus {
                 ops: Vec::new(),
                 error: e.message(),
                 error_code: e.code().to_string(),
+                governance: None,
+                governance_diagnostic: None,
             },
         }
     }
@@ -220,8 +241,10 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             verdict: protected_agent_write_verdict(command, &protected),
         };
     }
-    let ask =
-        |scope: Option<&HostScope>| policy::check_command_on(lane, repo_path, command, scope, &[]);
+    let ask = |scope: Option<&HostScope>| {
+        let enforce = policy::should_enforce_allowlist(scope, &[]);
+        policy::check_command_on(lane, repo_path, command, scope, &[], enforce)
+    };
     let caller = match hook_scope(repo_path) {
         HookScope::Declared(scope) => ScopedVerdict {
             bound: true,
@@ -264,8 +287,15 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
         };
         match hook_scope(sib_str) {
             HookScope::Declared(sib_scope) => {
-                let sib_verdict =
-                    policy::check_command_on(lane, sib_str, &rewritten_cmd, Some(&sib_scope), &[]);
+                let sib_enforce = policy::should_enforce_allowlist(Some(&sib_scope), &[]);
+                let sib_verdict = policy::check_command_on(
+                    lane,
+                    sib_str,
+                    &rewritten_cmd,
+                    Some(&sib_scope),
+                    &[],
+                    sib_enforce,
+                );
                 let real_sibling_block = sib_verdict.blocks()
                     && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
                 if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {

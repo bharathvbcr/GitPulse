@@ -192,6 +192,7 @@ mod tests {
             pending,
             turns: 1,
             cost_usd: 0.0,
+            settled_cost_nano_usd: None,
             touched: Vec::new(),
             background_tasks,
             started_at_ms: 0,

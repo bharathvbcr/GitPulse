@@ -185,6 +185,33 @@ pub struct PromptResult {
     pub total_cost_usd: Option<f64>,
 }
 
+impl PromptResult {
+    /// Extracts optional `usage.settled_cost_nano_usd` (in integer nano-USD,
+    /// where `1_000_000_000 == $1.00`) when returned by a Manvi or custom ACP
+    /// turn. Negative or non-integer values are ignored.
+    pub fn settled_cost_nano_usd(&self) -> Option<u64> {
+        let usage = self.usage.as_ref()?;
+        usage
+            .get("settled_cost_nano_usd")
+            .or_else(|| usage.get("settledCostNanoUsd"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+            })
+    }
+
+    /// Returns the turn's effective USD cost, preferring explicit
+    /// `total_cost_usd` and falling back to `usage.settled_cost_nano_usd`.
+    pub fn effective_cost_usd(&self) -> Option<f64> {
+        self.total_cost_usd
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .or_else(|| {
+                self.settled_cost_nano_usd()
+                    .map(|nano| nano as f64 / 1_000_000_000.0)
+            })
+    }
+}
+
 /// Streaming `session/update` notification payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -478,4 +505,44 @@ pub fn env_vars_from_map(map: &BTreeMap<String, String>) -> Vec<AcpEnvVar> {
             value: v.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod settled_cost_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_result_parses_settled_cost_nano_usd_from_usage() {
+        let res: PromptResult = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "settled_cost_nano_usd": 42_500_000
+            }
+        }))
+        .unwrap();
+        assert_eq!(res.settled_cost_nano_usd(), Some(42_500_000));
+        assert!((res.effective_cost_usd().unwrap() - 0.0425).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prompt_result_ignores_negative_settled_cost_and_prefers_explicit_total() {
+        let negative: PromptResult = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "usage": { "settled_cost_nano_usd": -100 }
+        }))
+        .unwrap();
+        assert_eq!(negative.settled_cost_nano_usd(), None);
+        assert_eq!(negative.effective_cost_usd(), None);
+
+        let both: PromptResult = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "totalCostUsd": 0.12,
+            "usage": { "settled_cost_nano_usd": 42_500_000 }
+        }))
+        .unwrap();
+        assert_eq!(both.settled_cost_nano_usd(), Some(42_500_000));
+        assert_eq!(both.effective_cost_usd(), Some(0.12));
+    }
 }

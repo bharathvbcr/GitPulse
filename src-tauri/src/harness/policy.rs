@@ -341,6 +341,14 @@ pub fn check_command(root: &str, command: &str, scope: Option<&HostScope>) -> Po
     check_command_allowing(root, command, scope, &[])
 }
 
+/// Returns `true` when `scope` represents an enforced policy bundle with a
+/// declared command allowlist, and `false` for unbound repositories.
+pub(crate) fn should_enforce_allowlist(scope: Option<&HostScope>, allowed: &[String]) -> bool {
+    scope.is_some_and(|s| {
+        s.task_id.starts_with("bundle:") && (!s.allowed_commands.is_empty() || !allowed.is_empty())
+    })
+}
+
 /// Evaluates a command while declaring an allowlist for it.
 ///
 /// The allowlist is how a caller says "these are the commands I intend to run",
@@ -349,16 +357,27 @@ pub fn check_command(root: &str, command: &str, scope: Option<&HostScope>) -> Po
 /// refuse: a declared command that force-pushes is still refused, because those
 /// rungs run before the allowlist and carry Severity Hard.
 ///
-/// `enforce_allowlist` is deliberately left false. Turning it on would make
-/// "not in the list" a refusal, and this host's list is a statement of intent
-/// rather than a complete inventory of what a repository may legitimately run.
+/// `enforce_allowlist` defaults to `false` for unbound repositories and flips
+/// to `true` when an enforced policy bundle scope is active.
 pub fn check_command_allowing(
     root: &str,
     command: &str,
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
-    check_command_on(Lane::Shared, root, command, scope, allowed)
+    let enforce = should_enforce_allowlist(scope, allowed);
+    check_command_on(Lane::Shared, root, command, scope, allowed, enforce)
+}
+
+/// Evaluates a command with `enforce_allowlist: true` so unlisted commands are
+/// denied rather than demoted under `PostureHost`.
+pub fn check_command_enforcing(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+) -> PolicyVerdict {
+    check_command_on(Lane::Shared, root, command, scope, allowed, true)
 }
 
 /// [`check_command_allowing`] asked of `lane`'s sidecar. The hook lane has a
@@ -370,6 +389,7 @@ pub(crate) fn check_command_on(
     command: &str,
     scope: Option<&HostScope>,
     allowed: &[String],
+    enforce_allowlist: bool,
 ) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
@@ -382,6 +402,9 @@ pub(crate) fn check_command_on(
     if !allowed.is_empty() {
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
+    }
+    if enforce_allowlist {
+        params["enforce_allowlist"] = serde_json::Value::Bool(true);
     }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
@@ -1172,5 +1195,94 @@ mod contract_tests {
             PolicyVerdict::from_decision("t", denied).status,
             PolicyStatus::Blocked
         );
+    }
+
+    #[test]
+    fn should_enforce_allowlist_defaults_false_for_unbound_and_true_for_bundle_scope() {
+        assert!(!should_enforce_allowlist(None, &[]));
+        assert!(!should_enforce_allowlist(None, &["git status".into()]));
+
+        let task_scope = HostScope {
+            task_id: "TASK-1".into(),
+            planned_files: vec![],
+            forbidden_changes: vec![],
+            worktree: "/repo".into(),
+            allowed_commands: vec!["git status".into()],
+        };
+        assert!(!should_enforce_allowlist(Some(&task_scope), &[]));
+
+        let bundle_empty = HostScope {
+            task_id: "bundle:org-default".into(),
+            planned_files: vec!["**".into()],
+            forbidden_changes: vec!["secrets/**".into()],
+            worktree: "/repo".into(),
+            allowed_commands: vec![],
+        };
+        assert!(!should_enforce_allowlist(Some(&bundle_empty), &[]));
+        assert!(should_enforce_allowlist(
+            Some(&bundle_empty),
+            &["git status".into()]
+        ));
+
+        let bundle_with_allowlist = HostScope {
+            task_id: "bundle:org-default".into(),
+            planned_files: vec!["**".into()],
+            forbidden_changes: vec![],
+            worktree: "/repo".into(),
+            allowed_commands: vec!["git status".into()],
+        };
+        assert!(should_enforce_allowlist(Some(&bundle_with_allowlist), &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_command_on_sends_enforce_allowlist_only_when_enabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-manvi.sh");
+        // Emulates PostureHost: when enforce_allowlist=true, unlisted commands
+        // return Deny; when false/omitted, they are demoted to Allow.
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","policy.check.command"],"posture":"host"}}\n' "$id"
+      ;;
+    *'"op":"policy.check.command"'*)
+      case "$line" in
+        *'"enforce_allowlist":true'*)
+          printf '{"id":"%s","ok":true,"result":{"action":"deny","rule":"command.not_allowed","severity":"soft","reason":"command not in enforced allowlist","target":"rm -rf tmp"}}\n' "$id"
+          ;;
+        *)
+          printf '{"id":"%s","ok":true,"result":{"action":"allow","rule":"command.not_allowed","severity":"soft","reason":"demoted","demoted":"serve.posture=host: allowlist not enforced","target":"rm -rf tmp"}}\n' "$id"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let serial = sidecar::test_serial();
+        let _bin = sidecar::bind_test_binary(&serial, fake.to_str().unwrap());
+
+        let unbound = check_command("/repo", "rm -rf tmp", None);
+        assert_eq!(unbound.status, PolicyStatus::Demoted);
+        assert!(!unbound.blocks());
+
+        let bundle_scope = HostScope {
+            task_id: "bundle:strict-org".into(),
+            planned_files: vec!["**".into()],
+            forbidden_changes: vec![],
+            worktree: "/repo".into(),
+            allowed_commands: vec!["git status".into()],
+        };
+        let enforced = check_command("/repo", "rm -rf tmp", Some(&bundle_scope));
+        assert_eq!(enforced.status, PolicyStatus::Blocked);
+        assert!(enforced.blocks());
+        assert_eq!(enforced.rule, "command.not_allowed");
     }
 }

@@ -803,7 +803,10 @@ pub(crate) fn spawn_acp_driver(
                                         "is_error": is_error,
                                         "backend": "acp",
                                     });
-                                    if let Some(cost) = res.total_cost_usd {
+                                    if let Some(nano) = res.settled_cost_nano_usd() {
+                                        obj["settled_cost_nano_usd"] = json!(nano);
+                                    }
+                                    if let Some(cost) = res.effective_cost_usd() {
                                         obj["total_cost_usd"] = json!(cost);
                                     }
                                     obj.to_string()
@@ -940,6 +943,17 @@ fn extract_cost_usd(value: &Value) -> Option<f64> {
         .or_else(|| value.pointer("/tokenUsage/totalCostUsd"))
         .or_else(|| value.pointer("/usage/total_cost_usd"))
         .and_then(Value::as_f64)
+        .or_else(|| {
+            value
+                .get("settled_cost_nano_usd")
+                .or_else(|| value.pointer("/usage/settled_cost_nano_usd"))
+                .or_else(|| value.pointer("/usage/settledCostNanoUsd"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                })
+                .map(|nano| nano as f64 / 1_000_000_000.0)
+        })
 }
 
 #[cfg(test)]

@@ -109,6 +109,10 @@ pub struct MaviSummary {
     pub turns: u32,
     /// Cumulative, as the agent reports it in each `result`.
     pub cost_usd: f64,
+    /// Cumulative settled nano-USD spend when reported by an ACP turn via
+    /// `usage.settled_cost_nano_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_cost_nano_usd: Option<u64>,
     /// Files the agent edited with its own tools, relative to the worktree
     /// root when local, in first-touched order.
     pub touched: Vec<String>,
@@ -161,6 +165,7 @@ struct Core {
     conversation_id: Option<String>,
     turns: u32,
     cost_usd: f64,
+    settled_cost_nano_usd: Option<u64>,
     touched: Vec<String>,
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
@@ -339,6 +344,7 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                settled_cost_nano_usd: None,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -480,6 +486,7 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                settled_cost_nano_usd: None,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -722,6 +729,7 @@ impl Session {
             pending: core.pending.len(),
             turns: core.turns,
             cost_usd: core.cost_usd,
+            settled_cost_nano_usd: core.settled_cost_nano_usd,
             touched: core.touched.clone(),
             background_tasks: core.background.len(),
             started_at_ms: self.started_at_ms,
@@ -1461,6 +1469,30 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
+                if let Some(nano) = prepared
+                    .value
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("settled_cost_nano_usd")
+                            .or_else(|| v.pointer("/usage/settled_cost_nano_usd"))
+                    })
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    })
+                {
+                    let total_nano = core.settled_cost_nano_usd.unwrap_or(0).saturating_add(nano);
+                    core.settled_cost_nano_usd = Some(total_nano);
+                    if prepared
+                        .value
+                        .as_ref()
+                        .and_then(|v| v.get("total_cost_usd"))
+                        .and_then(Value::as_f64)
+                        .is_none()
+                    {
+                        core.cost_usd = total_nano as f64 / 1_000_000_000.0;
+                    }
+                }
                 if let Some(cost) = prepared
                     .value
                     .as_ref()

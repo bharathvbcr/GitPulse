@@ -163,6 +163,8 @@ pub(super) fn harness_join_failure(error: String) -> crate::harness::HarnessStat
         ops: Vec::new(),
         error,
         error_code: "unavailable".into(),
+        governance: None,
+        governance_diagnostic: None,
     }
 }
 

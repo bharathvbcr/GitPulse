@@ -26,6 +26,7 @@ export interface MaviSummary {
   readonly pending: number;
   readonly turns: number;
   readonly cost_usd: number;
+  readonly settled_cost_nano_usd?: number;
   readonly touched: string[];
   readonly background_tasks: number;
   readonly started_at_ms: number;

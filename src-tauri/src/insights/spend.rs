@@ -479,6 +479,19 @@ pub fn save_breaker_config_in_dir(
     Ok(cfg.clone())
 }
 
+/// Returns `true` when local solo spend circuit breakers are enabled and at
+/// least one USD cap is configured in `config_dir`.
+pub fn spend_breakers_armed_in_dir(config_dir: Option<&Path>) -> bool {
+    let cfg = load_breaker_config_in_dir(config_dir);
+    cfg.enabled && (cfg.daily_cap_usd.is_some() || cfg.session_cap_usd.is_some())
+}
+
+/// Returns `true` when local solo spend circuit breakers are armed in the
+/// active Waylode configuration directory.
+pub fn spend_breakers_armed() -> bool {
+    spend_breakers_armed_in_dir(effective_config_dir().as_deref())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSpendRow {
     pub session_id: String,
@@ -1168,5 +1181,45 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn spend_breakers_armed_reflects_enabled_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        // Default config has enabled=true and caps configured.
+        assert!(spend_breakers_armed_in_dir(Some(dir.path())));
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: false,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+        assert!(!spend_breakers_armed_in_dir(Some(dir.path())));
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: None,
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+        assert!(!spend_breakers_armed_in_dir(Some(dir.path())));
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(10.0),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+        assert!(spend_breakers_armed_in_dir(Some(dir.path())));
     }
 }
