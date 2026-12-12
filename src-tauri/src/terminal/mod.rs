@@ -4217,6 +4217,7 @@ enum TakeoverMode {
     Forced,
     /// An existing view reattaching after a host socket disconnect: emits
     /// `screen_reset` strictly ahead of RIS (`\x1bc`) + replay bytes.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Reattach,
 }
 
@@ -4460,6 +4461,7 @@ pub(in crate::terminal) fn engine_attach_session(
 /// `screen_reset` strictly ahead of RIS + replay bytes, and reading + repainting
 /// the PTY's current size under a single `master` lock acquisition so concurrent
 /// resizes cannot be reverted.
+#[cfg(unix)]
 pub(in crate::terminal) fn engine_reattach_session(
     engine: &Engine,
     session_id: &str,
@@ -7348,8 +7350,7 @@ pub(in crate::terminal) mod engine {
         engine_detach_session as detach_session, engine_hold_master as hold_master,
         engine_kill_session as kill_session, engine_list_sessions as list_sessions,
         engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
-        engine_reattach_session as reattach_session, engine_resize_session as resize_session,
-        engine_session_context as session_context,
+        engine_resize_session as resize_session, engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
         engine_set_background_sessions as set_background_sessions,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
@@ -7357,8 +7358,8 @@ pub(in crate::terminal) mod engine {
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
-        engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+        engine_reattach_session as reattach_session, engine_session_telemetry as session_telemetry,
+        engine_start_unobserved as start_unobserved, engine_write_pty_bytes as write_pty_bytes,
     };
 }
 

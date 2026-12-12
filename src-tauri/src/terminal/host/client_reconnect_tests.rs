@@ -400,19 +400,14 @@ fn detached_reconnect_uses_atomic_reattach_with_screen_reset_before_ris_and_noti
         writers,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if client.is_attached("term-reattach")
+    crate::test_support::wait_until(Duration::from_secs(5), || {
+        client.is_attached("term-reattach")
             && events
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|e| matches!(e, ClientEvent::Loss(p) if p.message == REATTACH_NOTICE))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    });
 
     let ops = reconnect_ops.lock().unwrap().clone();
     let recorded = events.lock().unwrap().clone();
@@ -481,19 +476,14 @@ fn reattach_retries_with_bounded_backoff_and_recovers_without_premature_notice()
         writers,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if client.is_attached("term-retry")
+    crate::test_support::wait_until(Duration::from_secs(5), || {
+        client.is_attached("term-retry")
             && events
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|e| matches!(e, ClientEvent::Loss(p) if p.message == REATTACH_NOTICE))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    });
 
     let recorded = events.lock().unwrap().clone();
     gen2_stop.store(true, Ordering::Release);
@@ -545,18 +535,13 @@ fn reattach_exhausted_retries_emits_actionable_failure_notice_and_retains_intent
         writers,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if events
+    crate::test_support::wait_until(Duration::from_secs(5), || {
+        events
             .lock()
             .unwrap()
             .iter()
             .any(|e| matches!(e, ClientEvent::Loss(p) if p.message == REATTACH_FAILED_NOTICE))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    });
 
     let recorded = events.lock().unwrap().clone();
     let intent_retained = lock(&client.inner.proxies)

@@ -351,6 +351,7 @@ site | src/terminal/host/client_adversarial_tests.rs | serve | 3 | fixture-delay
 site | src/terminal/host/client_adversarial_tests.rs | until | 0 | bounded-poll
 
 # src/terminal/host/client_reconnect_tests.rs
+site | src/terminal/host/client_reconnect_tests.rs | spawn_reattach_mock_host | 0 | unbounded-poll   # the fake host accept loop polls a non-blocking listener until the stop flag
 site | src/terminal/host/client_reconnect_tests.rs | temporary_outage_past_old_2s_window_reconnects_and_revouches | 0 | unbounded-poll   # the fake host accept loop polls a non-blocking listener until the stop flag
 site | src/terminal/host/client_reconnect_tests.rs | temporary_outage_past_old_2s_window_reconnects_and_revouches | 2 | bounded-poll   # waits for the client to re-adopt the session, with a 12 s deadline
 

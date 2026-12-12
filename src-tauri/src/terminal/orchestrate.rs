@@ -1368,6 +1368,7 @@ impl OrchestrationRegistry {
 
     /// Resets the headless `vt100` parser at its current recorded size when a
     /// `screen_reset` marker arrives ahead of reattach replay bytes.
+    #[cfg(unix)]
     pub(crate) fn reset_parser_at_current_size(&self, session_id: &str) {
         let mut inner = self.lock();
         if let Some(record) = inner.sessions.get_mut(session_id) {
