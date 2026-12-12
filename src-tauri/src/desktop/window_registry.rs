@@ -69,8 +69,7 @@ impl PopoutKind {
 }
 
 /// Kind of a registered workspace window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceWindowKind {
     Main,
     Popout(PopoutKind),

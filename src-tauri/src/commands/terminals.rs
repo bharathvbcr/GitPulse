@@ -446,7 +446,6 @@ pub async fn cmd_terminal_set_split_child_grid(
 #[tauri::command(async)]
 pub async fn cmd_terminal_detach(
     app: AppHandle,
-    _window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
 ) -> Result<bool, String> {
