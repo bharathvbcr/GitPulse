@@ -56,7 +56,7 @@ pub use worktree_hooks::{
 pub use commit_signature::{CommitSignature, CommitSignatureCheck, SignatureStatus};
 pub use deadbranch::{
     DeadbranchBackupInfo, DeadbranchCleanResult, DeadbranchConfig, DeadbranchRestoreResult,
-    DeadbranchScanResult, StaleBranchInfo,
+    DeadbranchScanPageResult, DeadbranchScanResult, StaleBranchInfo,
 };
 pub use git_cli::{
     find_git_root, resolve_git_dir, resolve_repo, resolve_repo_git_safe, sandbox_join,

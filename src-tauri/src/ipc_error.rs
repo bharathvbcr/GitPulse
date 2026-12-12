@@ -90,12 +90,15 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// A paginated deadbranch scan session expired or was invalidated; the
+    /// frontend offers a one-click rescan.
+    ScanSessionExpired,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +110,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::ScanSessionExpired,
     ];
 }
 

@@ -90,6 +90,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["DeadbranchBackupInfo", { reason: "deadbranch backup list; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchCleanResult", { reason: "deadbranch prune outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchRestoreResult", { reason: "deadbranch restore outcome; mirrored in src/lib/branches/types.ts" }],
+  ["DeadbranchScanPageResult", { reason: "deadbranch paginated scan slice; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchScanResult", { reason: "deadbranch scan result; mirrored in src/lib/branches/types.ts" }],
   ["Graph", { reason: "MarkDev vault graph JSON; pending CONTRACTS row" }],
   ["InstallOutcome", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],

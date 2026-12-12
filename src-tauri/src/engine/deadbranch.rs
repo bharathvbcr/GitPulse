@@ -9,11 +9,13 @@
 //!    GitPulse's durable WAL ledger after it runs, with its outcome.
 //! 4. Restoration from those backups only, verified against the backed-up commits.
 
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
@@ -237,9 +239,9 @@ pub struct StaleBranchInfo {
 pub struct DeadbranchScanResult {
     /// Default branch name (e.g. "main") against which staleness and merges were evaluated
     pub default_branch: String,
-    /// Candidate branches matching the requested filter
+    /// Candidate branches matching the requested filter (sliced to the first page for paginated scans)
     pub branches: Vec<StaleBranchInfo>,
-    /// Total branches examined in the repository
+    /// Total branches evaluated in the requested scan scope (excluding remote HEAD pointers and skipped remotes)
     pub total_scanned: usize,
     /// Total branches older than `days_threshold`
     pub stale_count: usize,
@@ -247,12 +249,50 @@ pub struct DeadbranchScanResult {
     pub merged_count: usize,
     /// Branches detected specifically as squash-merged or rebase-merged via tree comparison
     pub squash_merged_count: usize,
+    /// Remote tracking branches skipped because `include_remote` was false
+    #[serde(default)]
+    pub remote_skipped_count: usize,
+    /// Unmerged candidate branches whose squash-merge tree comparison did not run or failed
+    #[serde(default)]
+    pub unchecked_squash_count: usize,
+    /// Opaque identifier for fetching subsequent pages or server-side search results
+    #[serde(default)]
+    pub scan_id: String,
+    /// Total branches matching the scan filter across all pages
+    #[serde(default)]
+    pub total_matching: usize,
+    /// 0-based start offset of `branches` within the matching list
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum page size applied to this slice
+    #[serde(default)]
+    pub limit: usize,
+    /// Whether additional matching branches exist past `offset + branches.len()`
+    #[serde(default)]
+    pub has_more: bool,
     /// Non-fatal diagnostics or warnings encountered during tree comparison
     pub warnings: Vec<String>,
     /// Read-only inventory of non-standard ref namespaces (`refs/backup/*`, `refs/gitpulse/*`, etc.),
     /// populated best-effort during scans without deleting any refs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_standard_refs: Option<crate::ops::NonStandardRefInventory>,
+}
+
+/// One paginated slice of branches from a cached scan session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeadbranchScanPageResult {
+    /// Scan session identifier this page was read from
+    pub scan_id: String,
+    /// Branch rows for the requested slice (at most `limit`)
+    pub branches: Vec<StaleBranchInfo>,
+    /// Total matching branches after applying `query`
+    pub total_matching: usize,
+    /// 0-based start offset applied to the filtered list
+    pub offset: usize,
+    /// Clamped page size limit applied to this call
+    pub limit: usize,
+    /// Whether additional matching branches exist past `offset + branches.len()`
+    pub has_more: bool,
 }
 
 /// Result of executing branch cleanup.
@@ -720,6 +760,210 @@ pub fn is_branch_merged_by_tree(
     )
 }
 
+/// Default page size for paginated deadbranch scans.
+pub(crate) const DEFAULT_SCAN_PAGE_SIZE: usize = 100;
+
+/// Upper bound on rows returned per paginated IPC call.
+pub(crate) const MAX_SCAN_PAGE_SIZE: usize = 500;
+
+/// Idle lifetime of a cached deadbranch scan session before eviction.
+const SCAN_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum number of concurrent cached deadbranch scan sessions kept in memory.
+const MAX_CACHED_SCAN_SESSIONS: usize = 16;
+
+const EXPIRED_SESSION_MESSAGE: &str =
+    "This branch scan session has expired. Run a fresh scan to continue browsing.";
+
+static SCAN_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct CachedScanSession {
+    repo_key: String,
+    branches: Vec<StaleBranchInfo>,
+    last_accessed: Instant,
+}
+
+struct ScanSessionStore {
+    sessions: HashMap<String, CachedScanSession>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl ScanSessionStore {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.sessions
+            .retain(|_, session| now.saturating_duration_since(session.last_accessed) < ttl);
+    }
+
+    fn insert(&mut self, repo_key: String, branches: Vec<StaleBranchInfo>, now: Instant) -> String {
+        self.evict_expired(now);
+        while self.sessions.len() >= self.max_entries {
+            if let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, session)| session.last_accessed)
+                .map(|(key, _)| key.clone())
+            {
+                self.sessions.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let seq = SCAN_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let scan_id = format!("dbscan-{seq}-{nanos:x}");
+        self.sessions.insert(
+            scan_id.clone(),
+            CachedScanSession {
+                repo_key,
+                branches,
+                last_accessed: now,
+            },
+        );
+        scan_id
+    }
+
+    fn get_page(
+        &mut self,
+        scan_id: &str,
+        offset: usize,
+        limit: usize,
+        query: Option<&str>,
+        now: Instant,
+    ) -> Result<DeadbranchScanPageResult, CommandError> {
+        self.evict_expired(now);
+        let Some(session) = self.sessions.get_mut(scan_id) else {
+            return Err(CommandError::typed(
+                IpcErrorKind::ScanSessionExpired,
+                EXPIRED_SESSION_MESSAGE,
+            ));
+        };
+        session.last_accessed = now;
+
+        let clamped_limit = limit.clamp(1, MAX_SCAN_PAGE_SIZE);
+        let needle = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| q.to_ascii_lowercase());
+
+        let matching: Vec<&StaleBranchInfo> = match needle.as_deref() {
+            Some(q) => session
+                .branches
+                .iter()
+                .filter(|b| {
+                    b.name.to_ascii_lowercase().contains(q)
+                        || b.short_name.to_ascii_lowercase().contains(q)
+                        || b.last_author.to_ascii_lowercase().contains(q)
+                })
+                .collect(),
+            None => session.branches.iter().collect(),
+        };
+
+        let total_matching = matching.len();
+        let start = offset.min(total_matching);
+        let end = start.saturating_add(clamped_limit).min(total_matching);
+        let branches: Vec<StaleBranchInfo> =
+            matching[start..end].iter().copied().cloned().collect();
+        let has_more = end < total_matching;
+
+        Ok(DeadbranchScanPageResult {
+            scan_id: scan_id.to_string(),
+            branches,
+            total_matching,
+            offset: start,
+            limit: clamped_limit,
+            has_more,
+        })
+    }
+
+    fn invalidate_repo(&mut self, repo_key: &str) {
+        self.sessions
+            .retain(|_, session| session.repo_key != repo_key);
+    }
+}
+
+fn scan_session_store() -> &'static Mutex<ScanSessionStore> {
+    static STORE: OnceLock<Mutex<ScanSessionStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(ScanSessionStore::new(
+            SCAN_SESSION_TTL,
+            MAX_CACHED_SCAN_SESSIONS,
+        ))
+    })
+}
+
+fn repo_session_key(repo_path: &str) -> String {
+    canonicalize_plain(Path::new(repo_path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| repo_path.to_string())
+}
+
+/// Invalidates all cached deadbranch scan sessions for `repo_path`.
+pub fn invalidate_scan_sessions_for_repo(repo_path: &str) {
+    let key = repo_session_key(repo_path);
+    let mut store = scan_session_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.invalidate_repo(&key);
+}
+
+/// Scans the repository, caches the matching branches in a bounded session store,
+/// and returns summary counts along with the first paginated slice.
+pub fn scan_stale_branches_paginated(
+    repo_path: &str,
+    config: &DeadbranchConfig,
+    page_size: Option<usize>,
+) -> Result<DeadbranchScanResult, CommandError> {
+    let mut result = scan_stale_branches(repo_path, config)?;
+    let limit = page_size
+        .unwrap_or(DEFAULT_SCAN_PAGE_SIZE)
+        .clamp(1, MAX_SCAN_PAGE_SIZE);
+    let total_matching = result.branches.len();
+    let first_page: Vec<StaleBranchInfo> = result.branches.iter().take(limit).cloned().collect();
+    let has_more = first_page.len() < total_matching;
+
+    let all_matching = std::mem::replace(&mut result.branches, first_page);
+    let repo_key = repo_session_key(repo_path);
+    let scan_id = {
+        let mut store = scan_session_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.insert(repo_key, all_matching, Instant::now())
+    };
+
+    result.scan_id = scan_id;
+    result.total_matching = total_matching;
+    result.offset = 0;
+    result.limit = limit;
+    result.has_more = has_more;
+    Ok(result)
+}
+
+/// Fetches a page (and optional server-side search filter) from a cached scan session.
+pub fn get_scan_page(
+    scan_id: &str,
+    offset: usize,
+    limit: usize,
+    query: Option<&str>,
+) -> Result<DeadbranchScanPageResult, CommandError> {
+    let mut store = scan_session_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.get_page(scan_id, offset, limit, query, Instant::now())
+}
+
 /// Scans the repository for branches, evaluates staleness and merge status (including squash merges),
 /// and applies safety protections.
 pub fn scan_stale_branches(
@@ -804,7 +1048,6 @@ fn scan_branches(
         locked,
     } = holds;
     let all_branches = GitReader::list_branches(repo_path)?;
-    let total_scanned = all_branches.len();
 
     // A display scan takes the resolution `list_branches` just used, so it
     // cannot disagree with the branches' `is_default`; it costs no process
@@ -825,12 +1068,9 @@ fn scan_branches(
     let mut candidates: Vec<StaleBranchInfo> = Vec::new();
     // Per candidate: whether a tree comparison could find anything.
     let mut needs_tree: Vec<bool> = Vec::new();
+    let mut remote_skipped_count: usize = 0;
 
     for branch in all_branches {
-        if branch.is_remote && !config.include_remote {
-            continue;
-        }
-
         let (full_ref, short_name) = match (branch.is_remote, branch.remote_name.as_deref()) {
             (true, Some(remote)) => (
                 format!("refs/remotes/{}", branch.name),
@@ -845,8 +1085,13 @@ fn scan_branches(
             (false, _) => (format!("refs/heads/{}", branch.name), branch.name.clone()),
         };
 
-        // Don't treat remote HEAD pointers as candidate branches
+        // Don't treat remote HEAD pointers as candidate branches or skipped remotes
         if short_name == "HEAD" || branch.name.ends_with("/HEAD") {
+            continue;
+        }
+
+        if branch.is_remote && !config.include_remote {
+            remote_skipped_count += 1;
             continue;
         }
 
@@ -903,6 +1148,7 @@ fn scan_branches(
     }
 
     // Second pass: deep tree-based squash/rebase merge detection for unmerged non-protected branches
+    let mut unchecked_squash_count: usize = 0;
     if let (Some((_, base_oid)), true) = (&base, config.check_squash) {
         let pending: Vec<usize> = candidates
             .iter()
@@ -930,6 +1176,7 @@ fn scan_branches(
             candidates[at].is_merged = class.merged;
             candidates[at].merged_by_tree = class.by_tree;
         }
+        unchecked_squash_count = checks.unchecked;
         if checks.unchecked > 0 {
             warnings.push(format!(
                 "Squash-merge tree comparison did not run for {} branch(es); left as unmerged: {}",
@@ -938,13 +1185,24 @@ fn scan_branches(
             ));
         }
     } else if config.check_squash {
+        unchecked_squash_count = candidates
+            .iter()
+            .enumerate()
+            .filter(|(at, branch)| {
+                needs_tree[*at]
+                    && !branch.is_merged
+                    && !branch.is_protected
+                    && !branch.is_current_or_worktree
+            })
+            .count();
         warnings.push(format!(
             "Could not resolve tree for default branch '{}'; squash-merge detection skipped",
             default_branch.as_deref().unwrap_or("(none)")
         ));
     }
 
-    // Compute summary metrics before final filter
+    // Compute summary metrics over the exact evaluated candidate scope
+    let total_scanned = candidates.len();
     let stale_count = candidates
         .iter()
         .filter(|b| b.age_days >= config.days_threshold as i64)
@@ -965,6 +1223,7 @@ fn scan_branches(
             true
         })
         .collect();
+    let total_matching = filtered.len();
 
     let non_standard_refs = if only.is_none() {
         crate::ops::non_standard_ref_inventory(repo_path).ok()
@@ -980,6 +1239,13 @@ fn scan_branches(
             stale_count,
             merged_count,
             squash_merged_count,
+            remote_skipped_count,
+            unchecked_squash_count,
+            scan_id: String::new(),
+            total_matching,
+            offset: 0,
+            limit: total_matching,
+            has_more: false,
             warnings,
             non_standard_refs,
         },
@@ -1321,6 +1587,10 @@ where
         }
     }
 
+    if !deleted.is_empty() {
+        invalidate_scan_sessions_for_repo(repo_path);
+    }
+
     let message = format!(
         "Successfully cleaned {} branch(es){}",
         deleted.len(),
@@ -1568,6 +1838,10 @@ where
             )),
             (Err(err), _) => failed.push((plan.name, err.into_message())),
         }
+    }
+
+    if !restored.is_empty() {
+        invalidate_scan_sessions_for_repo(repo_path);
     }
 
     let message = format!(
@@ -2642,5 +2916,280 @@ mod tests {
                 "non-standard ref {r} must remain untouched after scan"
             );
         }
+    }
+
+    fn fake_stale_branch(name: &str, author: &str, is_remote: bool) -> StaleBranchInfo {
+        let short_name = if is_remote {
+            name.strip_prefix("origin/").unwrap_or(name).to_string()
+        } else {
+            name.to_string()
+        };
+        let full_ref = if is_remote {
+            format!("refs/remotes/{name}")
+        } else {
+            format!("refs/heads/{name}")
+        };
+        StaleBranchInfo {
+            name: name.to_string(),
+            full_ref,
+            short_name,
+            remote_name: is_remote.then(|| "origin".to_string()),
+            age_days: 45,
+            severity: "moderate".to_string(),
+            is_merged: true,
+            merged_by_tree: false,
+            upstream_gone: false,
+            is_remote,
+            is_protected: false,
+            is_wip: false,
+            is_current_or_worktree: false,
+            last_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            last_commit_timestamp: 1_700_000_000,
+            last_author: author.to_string(),
+            last_summary: format!("Commit on {name}"),
+        }
+    }
+
+    #[test]
+    fn scan_counts_exclude_remote_head_and_track_remote_skipped_count() {
+        let (_dir, repo) = seeded_repo();
+        let head = rev(&repo, "HEAD").unwrap();
+        // Seed two local branches and two remote branches plus a remote HEAD symref.
+        git_in(&repo, &["branch", "feat/local-a"]);
+        git_in(&repo, &["branch", "feat/local-b"]);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/main", &head]);
+        git_in(
+            &repo,
+            &["update-ref", "refs/remotes/origin/feat/remote-a", &head],
+        );
+        git_in(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let local_scan = scan_stale_branches(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: false,
+                merged_only: false,
+                days_threshold: 0,
+                check_squash: false,
+                ..Default::default()
+            },
+        )
+        .expect("local scan");
+        // Local branches: main, feat/local-a, feat/local-b (3 total).
+        assert_eq!(local_scan.total_scanned, 3);
+        assert_eq!(local_scan.remote_skipped_count, 2);
+        assert!(local_scan.stale_count <= local_scan.total_scanned);
+        assert!(local_scan.merged_count <= local_scan.total_scanned);
+        assert!(local_scan.squash_merged_count <= local_scan.total_scanned);
+
+        let all_scan = scan_stale_branches(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: true,
+                merged_only: false,
+                days_threshold: 0,
+                check_squash: false,
+                ..Default::default()
+            },
+        )
+        .expect("local+remote scan");
+        // 3 local + 2 remote (origin/HEAD is excluded).
+        assert_eq!(all_scan.total_scanned, 5);
+        assert_eq!(all_scan.remote_skipped_count, 0);
+        assert!(all_scan.stale_count <= all_scan.total_scanned);
+        assert!(all_scan.merged_count <= all_scan.total_scanned);
+    }
+
+    #[test]
+    fn scan_records_unchecked_squash_count_when_tree_check_cap_is_hit() {
+        let (_dir, repo) = seeded_repo();
+        // Create MAX_TREE_CHECKS + 3 unmerged non-protected branches with distinct commits.
+        let extra = 3usize;
+        let total_unmerged = MAX_TREE_CHECKS + extra;
+        let base_head = rev(&repo, "HEAD").unwrap();
+        for i in 0..total_unmerged {
+            let name = format!("feat/cap-{i:03}");
+            git_in(&repo, &["checkout", "-b", &name, &base_head]);
+            std::fs::write(repo.join(format!("file-{i}.txt")), format!("content {i}")).unwrap();
+            git_in(&repo, &["add", "."]);
+            git_in(&repo, &["commit", "-m", &format!("commit {i}")]);
+        }
+        git_in(&repo, &["checkout", "main"]);
+
+        let scan = scan_stale_branches(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: false,
+                merged_only: false,
+                days_threshold: 0,
+                check_squash: true,
+                ..Default::default()
+            },
+        )
+        .expect("scan with cap");
+
+        assert_eq!(scan.unchecked_squash_count, extra);
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|w| w.contains(&format!("{extra} branch(es)"))),
+            "expected truncation warning, got {:?}",
+            scan.warnings
+        );
+    }
+
+    #[test]
+    fn session_store_handles_ttl_eviction_capacity_cap_search_and_slicing() {
+        let mut store = ScanSessionStore::new(Duration::from_secs(60), 2);
+        let t0 = Instant::now();
+
+        let branches = vec![
+            fake_stale_branch("feature/alpha", "Elena Rostova", false),
+            fake_stale_branch("origin/fix/beta", "Marcus Vance", true),
+            fake_stale_branch("chore/gamma", "Elena Rostova", false),
+            fake_stale_branch("feature/delta", "Priya Nair", false),
+            fake_stale_branch("fix/epsilon", "Sarah Jenkins", false),
+        ];
+
+        let id1 = store.insert("/repo/a".to_string(), branches.clone(), t0);
+        // Slicing boundaries: page 0 (size 2), page 1 (size 2), page 2 (size 2), past end.
+        let p0 = store
+            .get_page(&id1, 0, 2, None, t0 + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(p0.total_matching, 5);
+        assert_eq!(p0.offset, 0);
+        assert_eq!(p0.limit, 2);
+        assert!(p0.has_more);
+        assert_eq!(p0.branches.len(), 2);
+
+        let p1 = store
+            .get_page(&id1, 2, 2, None, t0 + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(p1.offset, 2);
+        assert!(p1.has_more);
+        assert_eq!(p1.branches.len(), 2);
+
+        let p2 = store
+            .get_page(&id1, 4, 2, None, t0 + Duration::from_secs(15))
+            .unwrap();
+        assert_eq!(p2.offset, 4);
+        assert!(!p2.has_more);
+        assert_eq!(p2.branches.len(), 1);
+
+        let past_end = store
+            .get_page(&id1, 99, 2, None, t0 + Duration::from_secs(16))
+            .unwrap();
+        assert_eq!(past_end.offset, 5);
+        assert!(!past_end.has_more);
+        assert!(past_end.branches.is_empty());
+
+        // Server-side search filtering (case-insensitive on branch name and author).
+        let by_author = store
+            .get_page(&id1, 0, 10, Some("  elena "), t0 + Duration::from_secs(17))
+            .unwrap();
+        assert_eq!(by_author.total_matching, 2);
+        assert_eq!(by_author.branches.len(), 2);
+
+        let by_name = store
+            .get_page(&id1, 0, 10, Some("BETA"), t0 + Duration::from_secs(18))
+            .unwrap();
+        assert_eq!(by_name.total_matching, 1);
+        assert_eq!(by_name.branches[0].name, "origin/fix/beta");
+
+        // Limit clamping (0 -> 1, huge -> MAX_SCAN_PAGE_SIZE).
+        let clamped_low = store
+            .get_page(&id1, 0, 0, None, t0 + Duration::from_secs(19))
+            .unwrap();
+        assert_eq!(clamped_low.limit, 1);
+        assert_eq!(clamped_low.branches.len(), 1);
+
+        let clamped_high = store
+            .get_page(
+                &id1,
+                0,
+                MAX_SCAN_PAGE_SIZE + 50,
+                None,
+                t0 + Duration::from_secs(20),
+            )
+            .unwrap();
+        assert_eq!(clamped_high.limit, MAX_SCAN_PAGE_SIZE);
+
+        // Capacity cap eviction (max_entries = 2): insert id2 at t0+25, id3 at t0+30 -> id1 (last accessed t0+20) is evicted.
+        let id2 = store.insert(
+            "/repo/b".to_string(),
+            branches.clone(),
+            t0 + Duration::from_secs(25),
+        );
+        let id3 = store.insert(
+            "/repo/c".to_string(),
+            branches,
+            t0 + Duration::from_secs(30),
+        );
+
+        let evicted = store
+            .get_page(&id1, 0, 10, None, t0 + Duration::from_secs(31))
+            .expect_err("oldest session evicted at capacity cap");
+        assert_eq!(evicted.kind(), IpcErrorKind::ScanSessionExpired);
+
+        // id2 and id3 still exist at t0+31.
+        assert!(store
+            .get_page(&id2, 0, 10, None, t0 + Duration::from_secs(31))
+            .is_ok());
+        assert!(store
+            .get_page(&id3, 0, 10, None, t0 + Duration::from_secs(31))
+            .is_ok());
+
+        // TTL eviction: past 60s idle from t0+31 -> both expire.
+        let expired = store
+            .get_page(&id2, 0, 10, None, t0 + Duration::from_secs(95))
+            .expect_err("session expired after TTL");
+        assert_eq!(expired.kind(), IpcErrorKind::ScanSessionExpired);
+    }
+
+    #[test]
+    fn paginated_scan_returns_bounded_slice_and_serves_subsequent_pages() {
+        let (_dir, repo) = seeded_repo();
+        for i in 0..5 {
+            git_in(&repo, &["branch", &format!("feat/page-{i}")]);
+        }
+
+        let scan = scan_stale_branches_paginated(
+            repo.to_str().unwrap(),
+            &DeadbranchConfig {
+                include_remote: false,
+                merged_only: false,
+                days_threshold: 0,
+                check_squash: false,
+                ..Default::default()
+            },
+            Some(2),
+        )
+        .expect("paginated scan");
+
+        assert!(!scan.scan_id.is_empty());
+        assert_eq!(scan.total_scanned, 6);
+        assert_eq!(scan.total_matching, 6);
+        assert_eq!(scan.offset, 0);
+        assert_eq!(scan.limit, 2);
+        assert_eq!(scan.branches.len(), 2);
+        assert!(scan.has_more);
+
+        let next = get_scan_page(&scan.scan_id, 2, 2, None).expect("second page");
+        assert_eq!(next.branches.len(), 2);
+        assert_eq!(next.offset, 2);
+        assert!(next.has_more);
+
+        // Invalidation clears the session.
+        invalidate_scan_sessions_for_repo(repo.to_str().unwrap());
+        let after_invalidation =
+            get_scan_page(&scan.scan_id, 0, 2, None).expect_err("invalidated session should error");
+        assert_eq!(after_invalidation.kind(), IpcErrorKind::ScanSessionExpired);
     }
 }

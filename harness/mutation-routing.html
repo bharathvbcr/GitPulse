@@ -34,7 +34,7 @@ const failNext = {};
 const locked = new Set();
 const parkIfHeld = async cmd => { if (held[cmd]) await new Promise(resolve => held[cmd].push(resolve)); };
 const branchOf = name => ({ name, full_ref: `refs/heads/${name}`, short_name: name, remote_name: null, age_days: 90, severity: "stale", is_merged: true, merged_by_tree: false, is_remote: false, is_protected: false, is_wip: false, is_current_or_worktree: false, last_commit_sha: "a".repeat(40), last_commit_timestamp: 0, last_author: "Ada", last_summary: "old work" });
-const scanFor = repo => ({ default_branch: "main", branches: [branchOf(repo === A ? "stale/from-a" : "stale/from-b")], total_scanned: 1, stale_count: 1, merged_count: 1, squash_merged_count: 0, warnings: [] });
+const scanFor = repo => ({ default_branch: "main", branches: [branchOf(repo === A ? "stale/from-a" : "stale/from-b")], total_scanned: 1, stale_count: 1, merged_count: 1, squash_merged_count: 0, remote_skipped_count: 0, unchecked_squash_count: 0, scan_id: `scan-${repo === A ? "a" : "b"}`, total_matching: 1, offset: 0, limit: 100, has_more: false, warnings: [] });
 const backupsFor = repo => [{ filename: `${repo === A ? "a" : "b"}.json`, path: `${repo}/.backup/1.json`, timestamp: 1700000000, branch_count: 1, repo_name: repo }];
 const guarded = output => ({ policy: null, output });
 /** The attempt review fixture: a two-file range from `a…` to the attempt worktree's head `c…`. */
@@ -81,6 +81,7 @@ mockIPC(async (cmd, args) => {
     case "cmd_provenance_freshness": return { commit_sha: args.commitSha, landed_on_base: ancestry, on_base: ancestry, base_oid: args.baseBranch, merge_base: null, ahead: null, behind: null, base_relation_reason: "", verified: false };
     case "cmd_get_range_diff": rangeCalls.push({ repoPath: args.repoPath, from: args.from, to: args.to }); return { text: "diff --git a/f.txt b/f.txt\n+new\n", truncated: rangeTruncated, truncation_reason: rangeTruncated ? "larger than the fixture reads" : null };
     case "cmd_deadbranch_scan": await parkIfHeld(`scan:${args.repoPath}`); return scanFor(args.repoPath);
+    case "cmd_deadbranch_scan_page": return { scan_id: args.scanId, branches: [], total_matching: 0, offset: args.offset ?? 0, limit: args.limit ?? 100, has_more: false };
     case "cmd_deadbranch_list_backups": await parkIfHeld(`backups:${args.repoPath}`); return backupsFor(args.repoPath);
     default: unexpected.push(cmd); throw new Error(`Unimplemented fixture: ${cmd}`);
   }

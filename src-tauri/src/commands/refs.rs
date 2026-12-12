@@ -98,10 +98,24 @@ pub async fn cmd_rename_branch(
 pub async fn cmd_deadbranch_scan(
     repo_path: String,
     config: Option<crate::engine::deadbranch::DeadbranchConfig>,
+    page_size: Option<usize>,
 ) -> Result<crate::engine::deadbranch::DeadbranchScanResult, IpcError> {
     off_thread(move || {
         let conf = config.unwrap_or_default();
-        crate::engine::deadbranch::scan_stale_branches(&repo_path, &conf)
+        crate::engine::deadbranch::scan_stale_branches_paginated(&repo_path, &conf, page_size)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_deadbranch_scan_page(
+    scan_id: String,
+    offset: usize,
+    limit: usize,
+    query: Option<String>,
+) -> Result<crate::engine::deadbranch::DeadbranchScanPageResult, IpcError> {
+    off_thread(move || {
+        crate::engine::deadbranch::get_scan_page(&scan_id, offset, limit, query.as_deref())
     })
     .await
 }

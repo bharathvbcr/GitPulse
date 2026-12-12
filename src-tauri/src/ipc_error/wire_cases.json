@@ -54,5 +54,9 @@
     "kind": "editor_not_found",
     "message": "Cursor is not installed: no `cursor` command was found. Install it, or choose another editor in Settings.",
     "detail": { "editor": "cursor" }
+  },
+  {
+    "kind": "scan_session_expired",
+    "message": "This branch scan session has expired. Run a fresh scan to continue browsing."
   }
 ]
