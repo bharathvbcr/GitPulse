@@ -895,6 +895,7 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
 }
 
 fn git_cmd(dir: &std::path::Path, args: &[&str], unix_secs: Option<i64>) -> String {
+    use crate::procguard::LockedSpawn;
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(dir).args(args);
     if let Some(secs) = unix_secs {
@@ -902,7 +903,7 @@ fn git_cmd(dir: &std::path::Path, args: &[&str], unix_secs: Option<i64>) -> Stri
         cmd.env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date);
     }
-    let out = cmd.output().unwrap();
+    let out = cmd.output_locked().unwrap();
     assert!(
         out.status.success(),
         "git {args:?} failed: {}",
