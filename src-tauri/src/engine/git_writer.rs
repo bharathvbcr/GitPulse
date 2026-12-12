@@ -1876,15 +1876,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// silently marked resolved. Ignored untracked files stay untracked —
     /// `git add --all` does not force them.
     pub fn quick_commit(repo_path: &str, message: &str) -> Result<String, CommandError> {
-        Self::quick_commit_with_policy(repo_path, message, SecretPolicy::Enforce)
+        Self::quick_commit_with_policy(repo_path, message, false, SecretPolicy::Enforce)
     }
 
-    /// [`Self::quick_commit`] with the secret gate's policy named. The scan
-    /// runs after `add --all`, so it reads what the commit will record. A
-    /// refusal leaves those files staged and nothing committed.
+    /// [`Self::quick_commit`] with `amend` and the secret gate's policy named.
+    /// The scan runs after `add --all`, so it reads what the commit will record.
+    /// A refusal leaves those files staged and nothing committed.
     pub fn quick_commit_with_policy(
         repo_path: &str,
         message: &str,
+        amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -1895,14 +1896,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        Self::quick_commit_inner(&repo, message, amend, secrets)
     }
 
     fn quick_commit_inner(
         repo: &Path,
         message: &str,
+        amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::refuse_if_parked(repo, "quick commit")?;
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
         if !unmerged.trim().is_empty() {
@@ -1910,7 +1913,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, amend)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -1927,6 +1930,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         files: &[String],
     ) -> Result<String, CommandError> {
+        Self::commit_files_with_options(repo_path, message, files, false)
+    }
+
+    /// [`Self::commit_files`] with optional `amend`. Refuses parked operations
+    /// and unmerged index entries under one `repo_mutation_lock`, scans only
+    /// the target pathspecs for secrets, and commits atomically with
+    /// `git commit --only` (plus `--amend` when requested).
+    pub fn commit_files_with_options(
+        repo_path: &str,
+        message: &str,
+        files: &[String],
+        amend: bool,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
@@ -1938,6 +1954,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::refuse_if_parked(&repo, "commit selected files")?;
+        let unmerged = git_text(&repo, &["ls-files", "--unmerged"])?;
+        if !unmerged.trim().is_empty() {
+            return Err("Resolve merge conflicts before committing.".into());
+        }
         let mut input = Vec::new();
         for path in &paths {
             input.extend_from_slice(path.as_bytes());
@@ -1953,19 +1973,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // is handed, so the two cannot match different files. Programmatic
         // callers have no person to override a refusal.
         guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
-        git_with_stdin(
-            &repo,
-            &[
-                "commit",
-                "--only",
-                "-m",
-                message,
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &input,
-        )
-        .map(crate::engine::process::text_from_bytes)
+        let mut commit_args = vec!["commit", "--only"];
+        if amend {
+            commit_args.push("--amend");
+        }
+        commit_args.extend([
+            "-m",
+            message,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]);
+        git_with_stdin(&repo, &commit_args, &input).map(crate::engine::process::text_from_bytes)
     }
 
     /// The one argv [`Self::checkout_branch`] runs for `branch_name`, with the

@@ -3242,3 +3242,53 @@ fn w9w_a_plain_commit_in_a_windows_worktree_is_proved_to_run_there() {
         Target::Unknown
     );
 }
+
+#[test]
+fn mcp_worktree_commit_resolves_directly_without_reflog_or_transcript() {
+    let (_d, repo) = repo_dir();
+    let commit = sha(42);
+    crate::ledger::append(crate::ledger::Draft {
+        repo_path: repo.clone(),
+        worktree_path: Some(repo.clone()),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("agent-alpha".into()),
+        session_id: Some("sess-mcp-1".into()),
+        action: "mcp.worktree_commit".into(),
+        object: Some("git commit --only".into()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        after_ref: Some(commit.clone()),
+        ..crate::ledger::Draft::default()
+    })
+    .expect("append mcp.worktree_commit");
+
+    let got = link(&repo, &commit);
+    assert_eq!(got.session_id.as_deref(), Some("sess-mcp-1"));
+    assert_eq!(got.basis, basis::MCP_COMMIT);
+    assert!(!got.ambiguous);
+    assert!(basis::ALL.contains(&got.basis));
+}
+
+#[test]
+fn mcp_worktree_commit_with_two_distinct_sessions_is_ambiguous() {
+    let (_d, repo) = repo_dir();
+    let commit = sha(43);
+    for sid in ["sess-one", "sess-two"] {
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo.clone(),
+            worktree_path: Some(repo.clone()),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            session_id: Some(sid.into()),
+            action: "mcp.worktree_commit".into(),
+            object: Some("git commit --only".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            after_ref: Some(commit.clone()),
+            ..crate::ledger::Draft::default()
+        })
+        .expect("append mcp.worktree_commit");
+    }
+
+    let got = link(&repo, &commit);
+    assert_eq!(got.session_id, None);
+    assert_eq!(got.basis, basis::AMBIGUOUS);
+    assert!(got.ambiguous);
+}

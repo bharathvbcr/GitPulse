@@ -142,8 +142,13 @@ fn quick_commit_scans_what_add_all_staged() {
     let err = GitWriter::quick_commit(&path_of(&dir), "chore: everything").expect_err("blocked");
     assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
     assert_eq!(head(&dir), before);
-    GitWriter::quick_commit_with_policy(&path_of(&dir), "chore: everything", Policy::HumanOverride)
-        .expect("override commits");
+    GitWriter::quick_commit_with_policy(
+        &path_of(&dir),
+        "chore: everything",
+        false,
+        Policy::HumanOverride,
+    )
+    .expect("override commits");
 }
 
 #[test]

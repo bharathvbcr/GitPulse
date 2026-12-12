@@ -173,6 +173,7 @@ pub async fn cmd_quick_commit(
         let output = GitWriter::quick_commit_with_policy(
             &repo_path,
             &message,
+            false,
             secret_policy(allow_secrets),
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);

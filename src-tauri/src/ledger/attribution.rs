@@ -123,6 +123,8 @@ pub const HIDDEN_ROW_SKEW_MS: u64 = 600_000;
 pub mod basis {
     /// A command in the window, from one session.
     pub const INFERRED: &str = "inferred_from_command";
+    /// A direct `mcp.worktree_commit` ledger row recorded the commit's session.
+    pub const MCP_COMMIT: &str = "recorded_mcp_commit";
     /// No transcript GitPulse *ingested* shows a git command for this commit.
     /// That is not "no agent was involved": a session under another Claude
     /// config directory, or a tool whose transcripts GitPulse does not read,
@@ -177,8 +179,9 @@ pub mod basis {
     pub const NOT_EXAMINED: &str = "not_examined_batch_cap";
 
     /// Every value `session_basis` can take, for the schema test.
-    pub const ALL: [&str; 17] = [
+    pub const ALL: [&str; 18] = [
         INFERRED,
+        MCP_COMMIT,
         NO_INGESTED_SESSION_COMMAND,
         AMBIGUOUS,
         COMMAND_OUTSIDE_WINDOW,
@@ -317,8 +320,18 @@ pub fn link_commits(repo_path: &str, commits: &[String]) -> HashMap<String, Comm
     let read = with_access(repo_path, Access::ReadOnly, |conn| {
         let (rows, floor) = read_rows(conn)?;
         let hidden = floor.map(|floor| read_hidden(conn, floor, &examined));
-        let (reflogs, commands): (Vec<Row>, Vec<Row>) =
-            rows.into_iter().partition(|row| !row.is_command);
+        let mut reflogs = Vec::new();
+        let mut commands = Vec::new();
+        let mut mcp_commits = Vec::new();
+        for row in rows {
+            if row.action == "mcp.worktree_commit" {
+                mcp_commits.push(row);
+            } else if row.is_command {
+                commands.push(row);
+            } else {
+                reflogs.push(row);
+            }
+        }
         let anchor = canonical(repo_path);
         let mut seen = HashMap::new();
         let reflogs: Vec<Placed> = reflogs
@@ -330,7 +343,7 @@ pub fn link_commits(repo_path: &str, commits: &[String]) -> HashMap<String, Comm
         for sha in &examined {
             linked.push((
                 (*sha).to_string(),
-                link_one(sha, &reflogs, &commands, hidden.as_ref()),
+                link_one(sha, &reflogs, &commands, &mcp_commits, hidden.as_ref()),
             ));
         }
         Ok(linked)
@@ -393,7 +406,8 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, Option<i64>), LedgerError> 
              FROM events
              WHERE id > ?1
                AND ((action = 'session.command' AND object LIKE '%git%')
-                    OR action LIKE 'reflog.%')",
+                    OR action LIKE 'reflog.%'
+                    OR action = 'mcp.worktree_commit')",
         )
         .map_err(failed)?;
     let rows = stmt
@@ -516,7 +530,7 @@ fn read_hidden(conn: &Connection, floor: i64, commits: &[&str]) -> Hidden {
     let named_sql = format!(
         "SELECT DISTINCT after_ref
          FROM (SELECT action, after_ref FROM events WHERE id <= ?1 ORDER BY id DESC LIMIT ?2)
-         WHERE action LIKE 'reflog.%' AND after_ref IN ({marks})"
+         WHERE (action LIKE 'reflog.%' OR action = 'mcp.worktree_commit') AND after_ref IN ({marks})"
     );
     let mut values = vec![Value::Integer(floor), Value::Integer(HIDDEN_PROBE_ROWS)];
     values.extend(commits.iter().map(|sha| Value::Text((*sha).to_string())));
@@ -963,8 +977,53 @@ fn link_one(
     sha: &str,
     reflogs: &[Placed],
     commands: &[Command],
+    mcp_commits: &[Row],
     hidden: Option<&Hidden>,
 ) -> CommitLink {
+    let direct_mcp: Vec<&Row> = mcp_commits
+        .iter()
+        .filter(|row| {
+            row.after_ref.as_deref() == Some(sha)
+                && row.outcome == "ok"
+                && row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    if !direct_mcp.is_empty() {
+        let mcp_sessions: BTreeSet<&str> = direct_mcp
+            .iter()
+            .filter_map(|row| row.session_id.as_deref().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if mcp_sessions.len() > 1 {
+            return CommitLink {
+                ambiguous: true,
+                ..CommitLink::none(basis::AMBIGUOUS)
+            };
+        }
+        if hidden.is_some_and(|h| h.unprovable || h.named.contains(sha)) {
+            return CommitLink::none(basis::SCAN_CAPPED);
+        }
+        if let Some(matched) = direct_mcp.iter().max_by_key(|row| row.id) {
+            return CommitLink {
+                session_id: matched
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_string),
+                basis: basis::MCP_COMMIT,
+                ambiguous: false,
+                command_at_ms: matched
+                    .at_ms
+                    .or_else(|| ids::parse_event_time(&matched.ts_utc)),
+                command: matched.object.clone(),
+                window_ms: 0,
+            };
+        }
+    }
+
     let mine: Vec<&Placed> = reflogs
         .iter()
         .filter(|placed| placed.row.after_ref.as_deref() == Some(sha))

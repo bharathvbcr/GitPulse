@@ -2538,8 +2538,18 @@ fn attach_sessions(repo: &Path, mut rows: Vec<ProvenanceFreshness>) -> Vec<Prove
                     .command
                     .as_deref()
                     .map(|command| command.chars().take(SUMMARY_COMMAND_CHARS).collect()),
-                attribution: Some("inferred".into()),
-                window_ms: Some(link.window_ms),
+                attribution: Some(
+                    if link.basis == crate::ledger::attribution::basis::MCP_COMMIT {
+                        "recorded".into()
+                    } else {
+                        "inferred".into()
+                    },
+                ),
+                window_ms: if link.basis == crate::ledger::attribution::basis::MCP_COMMIT {
+                    None
+                } else {
+                    Some(link.window_ms)
+                },
             });
     }
     rows

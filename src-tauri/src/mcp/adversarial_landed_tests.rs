@@ -547,6 +547,24 @@ fn every_session_basis_validates_against_the_output_schema() {
             }),
         ),
         (
+            basis::MCP_COMMIT,
+            Box::new(move |r, c| {
+                crate::ledger::append(crate::ledger::Draft {
+                    repo_path: r.into(),
+                    worktree_path: Some(r.into()),
+                    actor_kind: Some(crate::ledger::ActorKind::Agent),
+                    actor_id: Some("agent-1".into()),
+                    session_id: Some("S1".into()),
+                    action: "mcp.worktree_commit".into(),
+                    object: Some("git commit --only".into()),
+                    outcome: Some(crate::ledger::Outcome::Ok),
+                    after_ref: Some(c.into()),
+                    ..crate::ledger::Draft::default()
+                })
+                .expect("mcp.worktree_commit row");
+            }),
+        ),
+        (
             basis::AMBIGUOUS,
             Box::new(move |r, c| {
                 put_row(r, "command", cmd, c, Some((now - 3_000, "transcript")), ok);
@@ -746,7 +764,7 @@ fn every_session_basis_validates_against_the_output_schema() {
         );
         assert_eq!(
             !got["session"].is_null(),
-            *expected == basis::INFERRED,
+            *expected == basis::INFERRED || *expected == basis::MCP_COMMIT,
             "{expected}"
         );
         produced.insert(*expected);
