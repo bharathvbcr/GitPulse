@@ -4399,6 +4399,12 @@ fn same_event_payload(left: &LedgerEvent, right: &LedgerEvent) -> bool {
     let mut right = right.clone();
     left.id = 0;
     right.id = 0;
+    left.chain_seq = None;
+    right.chain_seq = None;
+    left.prev_sha256 = None;
+    right.prev_sha256 = None;
+    left.row_sha256 = None;
+    right.row_sha256 = None;
     left == right
 }
 

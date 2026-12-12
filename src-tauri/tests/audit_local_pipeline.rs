@@ -4,6 +4,8 @@
 //! - Offline local audit export in JSON, CSV, NDJSON, OCSF, and CEF with redaction
 //! - `waylode audit export` and `waylode audit verify` CLI subcommands
 
+mod common;
+
 use std::ffi::OsString;
 
 #[path = "../src/cli/audit.rs"]
@@ -18,6 +20,7 @@ use waylode_lib::ledger::{
 };
 
 fn init_trusted_repo() -> (tempfile::TempDir, String) {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().expect("tempdir");
     let status = std::process::Command::new("git")
         .args(["init", "-q"])
