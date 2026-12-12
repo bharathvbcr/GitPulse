@@ -15,6 +15,7 @@
 use crate::isolation::policy::{
     expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
     EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    VmConfinementAttestation, LINUX_LABS_CONFINEMENT_REFUSAL,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -439,6 +440,27 @@ pub fn resolve_contained_strategy(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Result<ContainedStrategy, String> {
+    let vm_confinement = crate::isolation::policy::detect_verified_vm_confinement();
+    resolve_contained_strategy_with_vm_confinement(
+        provider,
+        permission_mode,
+        repo_root,
+        git_common_dir,
+        policy,
+        home_dir,
+        vm_confinement.as_ref(),
+    )
+}
+
+pub fn resolve_contained_strategy_with_vm_confinement(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+    vm_confinement: Option<&VmConfinementAttestation>,
+) -> Result<ContainedStrategy, String> {
     let norm = normalize_provider_name(provider);
     let mode = permission_mode.map(str::trim).unwrap_or_default();
 
@@ -495,6 +517,8 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
+                    require_enforced_allowlist: policy.require_enforced_allowlist,
+                    vm_confined: vm_confinement.is_some(),
                 },
             })
         }
@@ -536,6 +560,8 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
+                    require_enforced_allowlist: policy.require_enforced_allowlist,
+                    vm_confined: vm_confinement.is_some(),
                 },
             })
         }
@@ -577,15 +603,49 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: None,
+                    require_enforced_allowlist: policy.require_enforced_allowlist,
+                    vm_confined: vm_confinement.is_some(),
                 },
             })
         }
-        // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
+        // `grok`, `manvi`, and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
             let deny_read = collect_deny_read(policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
+            let vm_confined = vm_confinement.is_some();
+            let sidecar_addr = vm_confinement.map(|att| att.sidecar_addr.clone());
+            if os_owner == SandboxOwner::WaylodeBwrap
+                && policy.require_enforced_allowlist
+                && policy.egress.mode == EgressMode::Allowlist
+                && !vm_confined
+            {
+                return Err(LINUX_LABS_CONFINEMENT_REFUSAL.to_owned());
+            }
+            let spawn_spec = IsolationSpawnSpec {
+                posture: IsolationPosture::Contained,
+                owner: os_owner,
+                runtime: policy.runtime,
+                egress: policy.egress.clone(),
+                limits: policy.limits.clone(),
+                repo_root: Some(repo_str),
+                git_common_dir: common_str,
+                deny_read,
+                deny_write,
+                allow_write,
+                claude_settings_json: None,
+                devcontainer_path: None,
+                lane_id: None,
+                provider: Some(norm),
+                egress_proxy_addr: sidecar_addr,
+                degraded_reason: None,
+                require_enforced_allowlist: policy.require_enforced_allowlist,
+                vm_confined,
+            };
+            if os_owner == SandboxOwner::WaylodeBwrap {
+                spawn_spec.validate_enforced_allowlist()?;
+            }
             Ok(ContainedStrategy {
                 owner: os_owner,
                 extra_args: Vec::new(),
@@ -594,24 +654,7 @@ pub fn resolve_contained_strategy(
                 claude_permissions_value: None,
                 needs_os_sandbox: true,
                 degraded_reason: None,
-                spawn_spec: IsolationSpawnSpec {
-                    posture: IsolationPosture::Contained,
-                    owner: os_owner,
-                    runtime: policy.runtime,
-                    egress: policy.egress.clone(),
-                    limits: policy.limits.clone(),
-                    repo_root: Some(repo_str),
-                    git_common_dir: common_str,
-                    deny_read,
-                    deny_write,
-                    allow_write,
-                    claude_settings_json: None,
-                    devcontainer_path: None,
-                    lane_id: None,
-                    provider: Some(norm),
-                    egress_proxy_addr: None,
-                    degraded_reason: None,
-                },
+                spawn_spec,
             })
         }
     }
@@ -1246,5 +1289,55 @@ mod tests {
             );
         }
         assert!(reject_bypass_args(&["--permission-mode".into(), "acceptEdits".into()]).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manvi_on_linux_fails_closed_for_labs_allowlist_without_vm_confinement() {
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy::default_agent_allowlist(),
+            require_enforced_allowlist: true,
+            ..Default::default()
+        };
+        let err = resolve_contained_strategy_with_vm_confinement(
+            Some("manvi"),
+            None,
+            Path::new("/tmp/repo"),
+            None,
+            &policy,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+
+        let att = VmConfinementAttestation {
+            labs_confined: true,
+            sidecar_addr: "127.0.0.1:18443".into(),
+            nftables_table: "waylode_labs_egress".into(),
+            vpc_endpoint_service: "com.amazonaws.us-east-1.bedrock-runtime".into(),
+            agent_user: Some("agent".into()),
+            proxy_user: Some("waylode-proxy".into()),
+        };
+        let strategy = resolve_contained_strategy_with_vm_confinement(
+            Some("manvi"),
+            None,
+            Path::new("/tmp/repo"),
+            None,
+            &policy,
+            None,
+            Some(&att),
+        )
+        .unwrap();
+        assert!(strategy.spawn_spec.vm_confined);
+        assert_eq!(
+            strategy.spawn_spec.egress_proxy_addr.as_deref(),
+            Some("127.0.0.1:18443")
+        );
+        assert_eq!(
+            strategy.spawn_spec.effective().egress_mode,
+            EgressMode::Allowlist
+        );
     }
 }

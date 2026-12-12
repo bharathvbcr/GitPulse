@@ -373,6 +373,10 @@ pub fn build_linux_bwrap_args(
         }
     }
 
+    if spec.egress.mode == EgressMode::Allowlist && spec.require_enforced_allowlist {
+        spec.validate_enforced_allowlist()?;
+    }
+
     if spec.egress.mode == EgressMode::DenyAll {
         bwrap.push("--unshare-net".to_owned());
     }
@@ -513,6 +517,8 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: None,
             degraded_reason: None,
+            require_enforced_allowlist: false,
+            vm_confined: false,
         }
     }
 
@@ -564,6 +570,8 @@ mod tests {
                 provider: Some("claude".into()),
                 egress_proxy_addr: None,
                 degraded_reason: None,
+                require_enforced_allowlist: false,
+                vm_confined: false,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
             assert!(err.contains("never nest"));
@@ -958,5 +966,24 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn linux_bwrap_fails_closed_when_labs_allowlist_lacks_vm_confinement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(tmp.path(), &tmp.path().join(".git"), &tmp.path().join(".ssh"));
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some("127.0.0.1:18443".into());
+        spec.require_enforced_allowlist = true;
+        spec.vm_confined = false;
+
+        let err = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+
+        // Verified VM-confined host succeeds so loopback reaches the host sidecar.
+        spec.vm_confined = true;
+        let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        assert!(!args.contains(&"--unshare-net".to_owned()));
     }
 }
