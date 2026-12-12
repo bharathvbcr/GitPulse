@@ -215,6 +215,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   };
   /** Insertion-ordered tab ids from least to most recently used. */
   const sessionRecency = new Set<string>();
+  /**
+   * Tab ids whose loaded (or in-flight) `selectedDiff` was cleared by LRU
+   * trimming or deep idle shedding. Only these tabs refetch their diff on
+   * re-activation or resume, avoiding spurious `cmd_get_file_diff` IPC calls
+   * for tabs that only selected a file path (e.g. in Code/Blame views) without
+   * ever opening a diff.
+   */
+  const shedDiffSessions = new Set<string>();
   let sessionCacheLimit = Math.max(
     1,
     Math.floor(deps.sessionCacheLimit ?? COMPACT_BUDGETS.session_cache_repositories),
@@ -403,6 +411,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   function clearSessionPayload(session: RepoSession): RepoSession {
+    if (session.selectedDiff !== null || session.selectedDiffPending) {
+      shedDiffSessions.add(session.id);
+    }
+    const lastKnownDirty = session.hasHydrated
+      ? session.statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted)
+      : session.lastKnownDirty;
+    const currentBranchInfo = session.branches.find(
+      (item) => item.is_current || item.name === session.currentBranch,
+    );
+    const lastKnownSync = session.hasHydrated
+      ? currentBranchInfo
+        ? { ahead: currentBranchInfo.ahead_count ?? 0, behind: currentBranchInfo.behind_count ?? 0 }
+        : null
+      : session.lastKnownSync;
     return {
       ...session,
       selectedDiff: null,
@@ -415,10 +437,21 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       tags: [],
       stashEntries: [],
       hasHydrated: false,
+      lastKnownDirty,
+      lastKnownSync,
       isLoading: false,
       statsPending: false,
       generation: session.generation + 1,
     };
+  }
+
+  function reloadShedSelectedDiff(): Promise<void> {
+    const activeId = internal.workspace.activeId;
+    if (!activeId || !shedDiffSessions.has(activeId)) {
+      return Promise.resolve();
+    }
+    shedDiffSessions.delete(activeId);
+    return viewNav.reloadSelectedDiff();
   }
 
   function touchSession(id: string): void {
@@ -722,6 +755,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       for (const id of [...sessionRecency]) {
         if (!sessions[id]) sessionRecency.delete(id);
       }
+      for (const id of [...shedDiffSessions]) {
+        if (!sessions[id]) shedDiffSessions.delete(id);
+      }
       for (const id of Object.keys(sessions)) {
         if (!sessionRecency.has(id)) sessionRecency.add(id);
       }
@@ -759,7 +795,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     trimSessions: () => {
       trimSessions();
     },
-    reloadSelectedDiff: () => viewNav.reloadSelectedDiff(),
+    reloadSelectedDiff: () => reloadShedSelectedDiff(),
   });
 
   const viewNav = createViewNavigation({
@@ -955,7 +991,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         !live.trustRequired &&
         live.selectedDiff === null
       ) {
-        await viewNav.reloadSelectedDiff();
+        await reloadShedSelectedDiff();
       }
     },
     ...tabActions,

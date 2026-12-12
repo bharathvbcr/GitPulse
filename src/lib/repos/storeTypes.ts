@@ -309,6 +309,19 @@ export interface RepoSession {
   generation: number;
   /** True once this session's first snapshot has landed and rendered. */
   hasHydrated: boolean;
+  /**
+   * Last known dirty indicator retained when `statuses` is cleared by LRU
+   * session trimming or idle shedding so folded worktree stacks and background
+   * tab badges still reflect uncommitted work while `countsKnown` reports false
+   * until the tab rehydrates.
+   */
+  lastKnownDirty?: boolean;
+  /**
+   * Last known ahead/behind sync summary retained when `branches` is cleared
+   * by LRU session trimming or idle shedding so background tab hover cards can
+   * still show branch sync and last-fetch metadata.
+   */
+  lastKnownSync?: { ahead: number; behind: number } | null;
   /** True while this session's progressive branch-stats fetch is in flight. */
   statsPending: boolean;
   /**

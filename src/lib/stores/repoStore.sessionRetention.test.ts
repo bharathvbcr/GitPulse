@@ -349,4 +349,52 @@ describe("repoStore LRU session retention and idle shedding", () => {
     store.setSessionCacheLimit(3.9);
     expect(store.sessionCacheLimit()).toBe(3);
   });
+
+  it("does not invoke cmd_get_file_diff when reactivating a tab that only selected a file path without loading a diff", async () => {
+    const { invoke, calls } = makeInvoke();
+    const store = createRepoStore(makeDeps(invoke, 2));
+
+    await store.openRepo("/work/repo-a");
+    const tabAId = get(store).activeTabId!;
+    store.selectFilePath("A.md");
+    expect(get(store).selectedFilePath).toBe("A.md");
+    expect(get(store).selectedDiff).toBeNull();
+
+    await store.openRepo("/work/repo-b");
+    calls.length = 0;
+
+    // Switching back while still warm must not fetch a diff.
+    await store.activateTab(tabAId);
+    expect(calls.some((c) => c.cmd === "cmd_get_file_diff")).toBe(false);
+
+    // Even after trimming or deep shedding, returning to a tab that never loaded
+    // a diff must not spuriously invoke cmd_get_file_diff.
+    store.shedAllPayloads();
+    calls.length = 0;
+    await store.rehydrateActive();
+    expect(calls.some((c) => c.cmd === "cmd_get_file_diff")).toBe(false);
+    expect(get(store).selectedFilePath).toBe("A.md");
+    expect(get(store).selectedDiff).toBeNull();
+  });
+
+  it("retains lightweight dirty, sync, and fetchedAt tab metadata when background payloads are trimmed", async () => {
+    const { invoke } = makeInvoke();
+    const store = createRepoStore(makeDeps(invoke, 1));
+
+    await store.openRepo("/work/repo-a");
+    const beforeTrim = get(store).openTabs.find((t) => t.path === "/work/repo-a")!;
+    expect(beforeTrim.countsKnown).toBe(true);
+    expect(beforeTrim.isDirty).toBe(true);
+    expect(beforeTrim.sync).toEqual({ ahead: 2, behind: 1 });
+    expect(beforeTrim.fetchedAt).toBe(1_700_000_000_000);
+
+    // Opening repo-b with limit 1 trims repo-a's heavy payloads.
+    await store.openRepo("/work/repo-b");
+    const afterTrim = get(store).openTabs.find((t) => t.path === "/work/repo-a")!;
+    expect(afterTrim.countsKnown).toBe(false);
+    expect(afterTrim.changedCount).toBe(0);
+    expect(afterTrim.isDirty).toBe(true);
+    expect(afterTrim.sync).toEqual({ ahead: 2, behind: 1 });
+    expect(afterTrim.fetchedAt).toBe(1_700_000_000_000);
+  });
 });
