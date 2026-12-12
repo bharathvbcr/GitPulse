@@ -374,7 +374,7 @@ fn translate_codex_rate_limit(method: &str, params: &Value) -> Option<String> {
         .or_else(|| params.get("retry_after"))
         .or_else(|| params.pointer("/error/retry_after"))
         .and_then(Value::as_u64)
-        .or_else(|| text_hint.and_then(|d| (!d.is_zero()).then(|| d.as_secs())));
+        .or_else(|| text_hint.and_then(|d| (!d.is_zero()).then_some(d.as_secs())));
 
     let reset_at = params
         .get("resetsAt")

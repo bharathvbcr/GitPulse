@@ -244,7 +244,7 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                             crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
                                 msg,
                             )
-                            .and_then(|d| (!d.is_zero()).then(|| d.as_secs()))
+                            .and_then(|d| (!d.is_zero()).then_some(d.as_secs()))
                         })
                     });
                 let raw_reset = info

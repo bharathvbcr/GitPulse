@@ -4,7 +4,7 @@ use super::{
     CooldownEnqueueRequest, CooldownEntry, CooldownEntryStatus, CooldownPolicy, CooldownQueue,
     CooldownQueueSnapshot, CooldownResumeDispatch,
 };
-use crate::ipc_error::IpcError;
+use crate::ipc_error::{IpcError, IpcErrorKind};
 
 #[tauri::command]
 pub async fn cmd_cooldown_list() -> Result<CooldownQueueSnapshot, IpcError> {
@@ -22,7 +22,7 @@ pub async fn cmd_cooldown_enqueue(
 pub async fn cmd_cooldown_cancel(entry_id: String) -> Result<CooldownQueueSnapshot, IpcError> {
     CooldownQueue::shared()
         .cancel(&entry_id)
-        .map_err(|msg| IpcError::new("not_found", msg))
+        .map_err(|msg| IpcError::new(IpcErrorKind::Unclassified, msg))
 }
 
 #[tauri::command]
@@ -32,7 +32,7 @@ pub async fn cmd_cooldown_resume_now(
 ) -> Result<CooldownResumeDispatch, IpcError> {
     CooldownQueue::shared()
         .resume_now(&entry_id, use_fallback.unwrap_or(false))
-        .map_err(|msg| IpcError::new("invalid_state", msg))
+        .map_err(|msg| IpcError::new(IpcErrorKind::Unclassified, msg))
 }
 
 #[tauri::command]
@@ -50,5 +50,5 @@ pub async fn cmd_cooldown_mark_outcome(
 ) -> Result<CooldownQueueSnapshot, IpcError> {
     CooldownQueue::shared()
         .mark_outcome(&entry_id, status, error)
-        .map_err(|msg| IpcError::new("not_found", msg))
+        .map_err(|msg| IpcError::new(IpcErrorKind::Unclassified, msg))
 }

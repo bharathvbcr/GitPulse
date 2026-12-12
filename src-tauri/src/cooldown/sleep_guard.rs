@@ -102,6 +102,13 @@ pub struct PlatformSleepBackend {
 }
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
+impl PlatformSleepBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
 impl SleepAssertionBackend for PlatformSleepBackend {
     fn supported(&self) -> bool {
         true
@@ -126,6 +133,13 @@ impl SleepAssertionBackend for PlatformSleepBackend {
 #[cfg(not(all(target_os = "macos", feature = "gui")))]
 #[derive(Debug, Default)]
 pub struct PlatformSleepBackend;
+
+#[cfg(not(all(target_os = "macos", feature = "gui")))]
+impl PlatformSleepBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
 
 #[cfg(not(all(target_os = "macos", feature = "gui")))]
 impl SleepAssertionBackend for PlatformSleepBackend {
@@ -157,7 +171,7 @@ pub struct CooldownSleepGuard<
 
 impl CooldownSleepGuard<PlatformSleepBackend, SystemBatteryProbe> {
     pub fn live() -> Self {
-        Self::new(PlatformSleepBackend::default(), SystemBatteryProbe)
+        Self::new(PlatformSleepBackend::new(), SystemBatteryProbe)
     }
 }
 

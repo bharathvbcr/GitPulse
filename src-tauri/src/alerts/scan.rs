@@ -441,7 +441,7 @@ impl Scanner {
                     crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(trimmed)
                 {
                     let detail: String = trimmed.chars().take(240).collect();
-                    let retry_after_secs = (!hint.is_zero()).then(|| hint.as_secs());
+                    let retry_after_secs = (!hint.is_zero()).then_some(hint.as_secs());
                     self.record_telemetry(TelemetryEvent::RateLimit {
                         retry_after_secs,
                         detail,
