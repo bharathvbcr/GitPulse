@@ -2,8 +2,8 @@
  * Canonical Waylode internal event names shared across Tauri IPC listeners
  * and ephemeral frontend DOM `CustomEvent` producers/consumers.
  *
- * Keep double-quoted string literals so `scripts/event-contract.test.ts`
- * matches every Tauri event directly against frontend sources.
+ * `scripts/event-contract.test.ts` validates that every `TAURI_EVENTS` entry
+ * is both emitted by Rust and subscribed to by a production `listen(...)` call.
  */
 
 export const TAURI_EVENTS = {

@@ -28,17 +28,24 @@ const rustSource = filesUnder(path.join(ROOT, "src-tauri", "src"), [".rs"])
   .join("\n");
 
 // The whole frontend, not just src/lib: the watcher listener lives in App.svelte.
+const EVENTS_MODULE_PATH = path.join(ROOT, "src", "lib", "events.ts");
 const frontendFiles = filesUnder(path.join(ROOT, "src"), [".ts", ".svelte"]);
-const frontendSource = frontendFiles.map((f) => readFileSync(f, "utf8")).join("\n");
-const frontendProdSource = frontendFiles
-  .filter((f) => !f.endsWith(".test.ts"))
+const frontendProdFiles = frontendFiles.filter((f) => !f.endsWith(".test.ts"));
+const frontendProdSource = frontendProdFiles.map((f) => readFileSync(f, "utf8")).join("\n");
+// Exclude src/lib/events.ts so declarations in the shared constants module
+// cannot satisfy production listener checks on their own.
+const frontendProdListenerSource = frontendProdFiles
+  .filter((f) => f !== EVENTS_MODULE_PATH)
   .map((f) => readFileSync(f, "utf8"))
   .join("\n");
 
-/** Event names Rust emits, from `.emit("name"` and from EVENT constants. */
+/** Event names Rust emits, from `.emit("name"`, `.emit_to(target, "name"`, and EVENT constants. */
 function emittedEvents(): string[] {
   const names = new Set<string>();
-  for (const m of rustSource.matchAll(/\.emit(?:_to)?\(\s*"([a-z][a-z0-9:-]*)"/g)) {
+  for (const m of rustSource.matchAll(/\.emit\(\s*"([a-z][a-z0-9:-]*)"/g)) {
+    names.add(m[1]);
+  }
+  for (const m of rustSource.matchAll(/\.emit_to\(\s*[^,]+,\s*"([a-z][a-z0-9:-]*)"/g)) {
     names.add(m[1]);
   }
   for (const m of rustSource.matchAll(
@@ -49,11 +56,39 @@ function emittedEvents(): string[] {
   return [...names].sort();
 }
 
+/**
+ * Tauri event names subscribed to by production frontend `listen(...)` calls.
+ * Resolves direct string literals, `TAURI_EVENTS.*` members, and constant aliases
+ * (e.g. `export const ATTENTION_EVENT = TAURI_EVENTS.SESSION_ATTENTION`), while
+ * excluding `src/lib/events.ts` so unused declarations cannot satisfy the check.
+ */
+function listenedEvents(): Set<string> {
+  const tauriEventsByKey = TAURI_EVENTS as Record<string, string>;
+  const aliases = new Map<string, string>();
+  for (const m of frontendProdListenerSource.matchAll(
+    /\bconst\s+([A-Z][A-Z0-9_]*)\s*(?::[^=]+)?=\s*(?:"([a-z][a-z0-9:-]*)"|'([a-z][a-z0-9:-]*)'|TAURI_EVENTS\.([A-Z0-9_]+))\s*;/g,
+  )) {
+    const [, name, dbl, sgl, key] = m;
+    const resolved = dbl ?? sgl ?? (key ? tauriEventsByKey[key] : undefined);
+    if (resolved) aliases.set(name, resolved);
+  }
+
+  const names = new Set<string>();
+  for (const m of frontendProdListenerSource.matchAll(
+    /\b(?:deps\.)?(?:listen|listenFn|boundedListen)(?:<[^>]+>)?\(\s*(?:"([a-z][a-z0-9:-]*)"|'([a-z][a-z0-9:-]*)'|TAURI_EVENTS\.([A-Z0-9_]+)|([A-Z][A-Z0-9_]*))\s*,/g,
+  )) {
+    const [, dbl, sgl, key, alias] = m;
+    const resolved = dbl ?? sgl ?? (key ? tauriEventsByKey[key] : alias ? aliases.get(alias) : undefined);
+    if (resolved) names.add(resolved);
+  }
+  return names;
+}
+
 /** Internal DOM CustomEvent names referenced in frontend production code. */
 function domCustomEvents(): string[] {
   const names = new Set<string>(Object.values(DOM_EVENTS));
   for (const m of frontendProdSource.matchAll(
-    /(?:new CustomEvent|(?:add|remove)EventListener|dispatchWindowEvent)\(\s*"([a-z][a-z0-9:-]*)"/g,
+    /(?:new CustomEvent|(?:add|remove)EventListener|dispatchWindowEvent|\bdispatch)\(\s*["']([a-z][a-z0-9:-]*)["']/g,
   )) {
     names.add(m[1]);
   }
@@ -73,11 +108,18 @@ const PROCESS_LOCAL: Record<string, string> = {
 
 describe("cross-language event contract", () => {
   const emitted = emittedEvents();
+  const listened = listenedEvents();
 
   for (const [event, owner] of Object.entries(PROCESS_LOCAL)) {
     it(`"${event}" is emitted only by ${owner}`, () => {
       const emitters = filesUnder(path.join(ROOT, "src-tauri", "src"), [".rs"])
-        .filter((f) => new RegExp(`\\.emit(?:_to)?\\(\\s*"${event}"`).test(readFileSync(f, "utf8")))
+        .filter((f) => {
+          const src = readFileSync(f, "utf8");
+          return (
+            new RegExp(`\\.emit\\(\\s*"${event}"`).test(src) ||
+            new RegExp(`\\.emit_to\\(\\s*[^,]+,\\s*"${event}"`).test(src)
+          );
+        })
         .map((f) => path.relative(ROOT, f).split(path.sep).join("/"));
       expect(emitters).toEqual([owner]);
     });
@@ -90,6 +132,7 @@ describe("cross-language event contract", () => {
     expect(emitted).toContain("waylode:mods-changed");
     for (const event of Object.values(TAURI_EVENTS)) {
       expect(emitted).toContain(event);
+      expect(listened.has(event)).toBe(true);
     }
   });
 
@@ -109,8 +152,8 @@ describe("cross-language event contract", () => {
   for (const event of emitted.filter((name) => !(name in PROCESS_LOCAL))) {
     it(`"${event}" is listened for somewhere in the frontend`, () => {
       expect(
-        frontendSource.includes(`"${event}"`),
-        `Rust emits "${event}" and nothing in the frontend names it`,
+        listened.has(event),
+        `Rust emits "${event}" and no production frontend listen(...) registration subscribes to it`,
       ).toBe(true);
     });
   }
