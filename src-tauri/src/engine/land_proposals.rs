@@ -66,8 +66,44 @@ const PROPOSAL_BATCH_BYTE_BUDGET: usize = 48 * 1024 * 1024;
 const BATCH_OBJECT_HEADER_OVERHEAD: usize = 128;
 /// Maximum pathspecs per `ls-tree` invocation to stay safely under OS argv limits.
 const LS_TREE_PATHSPEC_CHUNK: usize = 256;
+/// Maximum serialized pathspec command-line byte budget for `ls-tree` and
+/// `diff --cached --check`, keeping the full argv safely below Windows'
+/// 32,767-character `CreateProcessW` limit even after base flags and quoting.
+pub(crate) const PATHSPEC_CMDLINE_BYTE_BUDGET: usize = 16 * 1024;
+/// Per-pathspec overhead (`:(literal)` prefix + quotes + separator space).
+pub(crate) const PATHSPEC_LITERAL_OVERHEAD: usize = 16;
 /// Maximum commit OIDs per `cat-file --batch` call in `list_proposals_report`.
 const PROPOSAL_COMMIT_BATCH_COUNT: usize = 4096;
+
+/// Partitions `items` into contiguous slices bounded by both `max_count` and
+/// serialized command-line length (`max_bytes`), using `path_of` to measure
+/// each item's path length plus `per_item_overhead`. Always yields at least
+/// one item per chunk so single long paths still make progress.
+pub(crate) fn chunk_by_pathspec_budget<'a, T>(
+    items: &'a [T],
+    max_count: usize,
+    max_bytes: usize,
+    per_item_overhead: usize,
+    path_of: impl Fn(&T) -> &str,
+) -> Vec<&'a [T]> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < items.len() {
+        let mut end = start;
+        let mut used_bytes = 0usize;
+        while end < items.len() && (end - start) < max_count {
+            let item_bytes = path_of(&items[end]).len().saturating_add(per_item_overhead);
+            if end > start && used_bytes.saturating_add(item_bytes) > max_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            end += 1;
+        }
+        chunks.push(&items[start..end]);
+        start = end;
+    }
+    chunks
+}
 
 // ── Ref Naming & Validation ──────────────────────────────────────────────────
 
@@ -1311,7 +1347,7 @@ pub fn read_proposal_by_ref(
 
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
     for chunk in chunks {
-        let answers = read_objects_batch(
+        let mut answers = read_objects_batch(
             repo,
             &chunk,
             BatchObject {
@@ -1323,19 +1359,33 @@ pub fn read_proposal_by_ref(
         );
         for oid in chunk {
             let bytes = answers
-                .get(&oid)
-                .ok_or_else(|| format!("Missing batch answer for proposal blob {oid}"))?
-                .clone()?;
+                .remove(&oid)
+                .ok_or_else(|| format!("Missing batch answer for proposal blob {oid}"))??;
             blobs.insert(oid, bytes);
         }
     }
 
+    let mut remaining_uses: HashMap<String, usize> = HashMap::with_capacity(blobs.len());
+    for entry in &entries {
+        *remaining_uses.entry(entry.blob_oid.clone()).or_insert(0) += 1;
+    }
+
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let bytes = blobs
-            .get(&entry.blob_oid)
-            .ok_or_else(|| format!("Missing proposal blob {}", entry.blob_oid))?
-            .clone();
+        let remaining = remaining_uses
+            .get_mut(&entry.blob_oid)
+            .ok_or_else(|| format!("Missing proposal blob {}", entry.blob_oid))?;
+        *remaining -= 1;
+        let bytes = if *remaining == 0 {
+            blobs
+                .remove(&entry.blob_oid)
+                .ok_or_else(|| format!("Missing proposal blob {}", entry.blob_oid))?
+        } else {
+            blobs
+                .get(&entry.blob_oid)
+                .ok_or_else(|| format!("Missing proposal blob {}", entry.blob_oid))?
+                .clone()
+        };
         files.push(ProposedFileEntry {
             path: entry.path,
             mode: entry.mode,
@@ -1403,47 +1453,7 @@ pub fn list_proposals_report(
         }
     }
 
-    let mut commit_bytes: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_oids.len());
-    for chunk in unique_oids.chunks(PROPOSAL_COMMIT_BATCH_COUNT) {
-        let mut remaining: Vec<String> = chunk.to_vec();
-        while !remaining.is_empty() {
-            let answers = read_objects_batch(
-                repo,
-                &remaining,
-                BatchObject {
-                    kind: "commit",
-                    noun: "proposal commit",
-                },
-                MAX_OUTPUT_BYTES,
-                &|bytes| bytes.to_vec(),
-            );
-            let mut next_remaining: Vec<String> = Vec::new();
-            let mut progressed = false;
-            for oid in remaining {
-                match answers.get(&oid) {
-                    Some(Ok(bytes)) => {
-                        commit_bytes.insert(oid, bytes.clone());
-                        progressed = true;
-                    }
-                    Some(Err(err))
-                        if err
-                            .message()
-                            .contains("before this proposal commit was read")
-                            || err.message().contains("inside the proposal commit") =>
-                    {
-                        next_remaining.push(oid);
-                    }
-                    _ => {
-                        progressed = true;
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
-            remaining = next_remaining;
-        }
-    }
+    let commit_bytes = read_proposal_commits_batch(repo, &unique_oids, MAX_OUTPUT_BYTES);
 
     let mut proposals = Vec::with_capacity(candidates.len());
     for (ref_name, oid, committer_unix) in candidates {
@@ -1471,6 +1481,62 @@ pub fn list_proposals(
     branch: Option<&str>,
 ) -> Result<Vec<ProposalSummary>, CommandError> {
     Ok(list_proposals_report(repo, branch)?.proposals)
+}
+
+fn read_proposal_commits_batch(
+    repo: &Path,
+    unique_oids: &[String],
+    budget: usize,
+) -> HashMap<String, Vec<u8>> {
+    let mut commit_bytes: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_oids.len());
+    for chunk in unique_oids.chunks(PROPOSAL_COMMIT_BATCH_COUNT) {
+        let mut remaining: Vec<String> = chunk.to_vec();
+        while !remaining.is_empty() {
+            let mut answers = read_objects_batch(
+                repo,
+                &remaining,
+                BatchObject {
+                    kind: "commit",
+                    noun: "proposal commit",
+                },
+                budget,
+                &|bytes| bytes.to_vec(),
+            );
+            let mut next_remaining: Vec<String> = Vec::new();
+            let mut progressed = false;
+            for oid in remaining {
+                match answers.remove(&oid) {
+                    Some(Ok(bytes)) => {
+                        commit_bytes.insert(oid, bytes);
+                        progressed = true;
+                    }
+                    Some(Err(err))
+                        if err
+                            .message()
+                            .contains("before this proposal commit was read")
+                            || err.message().contains("inside the proposal commit") =>
+                    {
+                        next_remaining.push(oid);
+                    }
+                    _ => {
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                // When a retry pass makes no progress, the first unread commit
+                // alone exceeded the output cap (or hit a cut before completing).
+                // Drop only that first commit so later valid proposals in the
+                // chunk are still retried and listed.
+                if next_remaining.len() <= 1 {
+                    break;
+                }
+                next_remaining.remove(0);
+            }
+            remaining = next_remaining;
+        }
+    }
+    commit_bytes
 }
 
 /// Idempotently drops a proposal ref on successful land via CAS (`OldOID = observed,
@@ -1979,7 +2045,13 @@ fn read_blobs_from_quarantined_tree_batch(
     let mut tree_entries: HashMap<String, QuarantinedTreeEntry> =
         HashMap::with_capacity(rel_paths.len());
 
-    for path_chunk in rel_paths.chunks(LS_TREE_PATHSPEC_CHUNK) {
+    for path_chunk in chunk_by_pathspec_budget(
+        rel_paths,
+        LS_TREE_PATHSPEC_CHUNK,
+        PATHSPEC_CMDLINE_BYTE_BUDGET,
+        PATHSPEC_LITERAL_OVERHEAD,
+        |path| path,
+    ) {
         let deadline = Instant::now() + DEFAULT_TIMEOUT;
         let literals: Vec<String> = path_chunk
             .iter()
@@ -2094,17 +2166,39 @@ fn read_blobs_from_quarantined_tree_batch(
         }
     }
 
+    let mut remaining_uses: HashMap<String, usize> = HashMap::with_capacity(blobs.len());
+    for path in rel_paths {
+        if let Some(entry) = tree_entries.get(*path) {
+            if let Some((oid, _)) = &entry.blob_oid {
+                *remaining_uses.entry(oid.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
     let mut results: HashMap<String, (Option<String>, Option<Vec<u8>>)> =
         HashMap::with_capacity(rel_paths.len());
     for path in rel_paths {
         if let Some(entry) = tree_entries.remove(*path) {
             let bytes = match entry.blob_oid {
-                Some((oid, _)) => Some(
-                    blobs
-                        .get(&oid)
-                        .ok_or_else(|| format!("Missing merged conflict blob {oid} for {path}"))?
-                        .clone(),
-                ),
+                Some((oid, _)) => {
+                    let remaining = remaining_uses
+                        .get_mut(&oid)
+                        .ok_or_else(|| format!("Missing merged conflict blob {oid} for {path}"))?;
+                    *remaining -= 1;
+                    let blob_bytes = if *remaining == 0 {
+                        blobs.remove(&oid).ok_or_else(|| {
+                            format!("Missing merged conflict blob {oid} for {path}")
+                        })?
+                    } else {
+                        blobs
+                            .get(&oid)
+                            .ok_or_else(|| {
+                                format!("Missing merged conflict blob {oid} for {path}")
+                            })?
+                            .clone()
+                    };
+                    Some(blob_bytes)
+                }
                 None => None,
             };
             results.insert((*path).to_string(), (Some(entry.mode), bytes));
@@ -2782,5 +2876,112 @@ mod tests {
             spawns, 5,
             "52 MiB proposal should chunk into 2 cat-file --batch calls (5 total spawns), got {spawns}"
         );
+    }
+
+    #[test]
+    fn pathspec_chunking_caps_long_paths_for_windows_cmdline_and_preserves_short_path_count() {
+        let short_paths: Vec<String> = (0..256).map(|i| format!("src/f_{i:03}.rs")).collect();
+        let short_refs: Vec<&str> = short_paths.iter().map(String::as_str).collect();
+        let short_chunks = chunk_by_pathspec_budget(
+            &short_refs,
+            LS_TREE_PATHSPEC_CHUNK,
+            PATHSPEC_CMDLINE_BYTE_BUDGET,
+            PATHSPEC_LITERAL_OVERHEAD,
+            |p| p,
+        );
+        assert_eq!(short_chunks.len(), 1);
+        assert_eq!(short_chunks[0].len(), 256);
+
+        let long_paths: Vec<String> = (0..256)
+            .map(|i| format!("{}/file_{i:03}.txt", "a".repeat(190)))
+            .collect();
+        let long_refs: Vec<&str> = long_paths.iter().map(String::as_str).collect();
+        let long_chunks = chunk_by_pathspec_budget(
+            &long_refs,
+            LS_TREE_PATHSPEC_CHUNK,
+            PATHSPEC_CMDLINE_BYTE_BUDGET,
+            PATHSPEC_LITERAL_OVERHEAD,
+            |p| p,
+        );
+        assert!(
+            long_chunks.len() >= 4,
+            "256 x 200-char paths should be split into multiple chunks, got {}",
+            long_chunks.len()
+        );
+        let mut total = 0usize;
+        for chunk in &long_chunks {
+            total += chunk.len();
+            let serialized: usize = chunk
+                .iter()
+                .map(|p| p.len() + PATHSPEC_LITERAL_OVERHEAD)
+                .sum();
+            assert!(
+                serialized <= PATHSPEC_CMDLINE_BYTE_BUDGET,
+                "chunk serialized size {serialized} exceeded budget {PATHSPEC_CMDLINE_BYTE_BUDGET}"
+            );
+        }
+        assert_eq!(total, 256);
+    }
+
+    #[test]
+    fn oversized_proposal_commit_does_not_hide_following_valid_proposals() {
+        let (_dir, repo) = init_test_repo();
+        let (_base, tip, feat) = setup_conflict_pair(&repo);
+
+        // Create one commit whose message exceeds a small test budget, followed
+        // by a normal valid proposal commit.
+        let tree_oid = git_text(&repo, &["rev-parse", "HEAD^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let huge_msg = format!("oversized commit\n\n{}", "x".repeat(8192));
+        let oversized_oid = String::from_utf8(
+            crate::engine::git_cli::git_with_stdin(
+                &repo,
+                &["commit-tree", &tree_oid],
+                huge_msg.as_bytes(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let normal = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip,
+                source_commit_oid: feat,
+                resolver: "batch-retry-test".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "a.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"resolved\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let oids = vec![oversized_oid.clone(), normal.proposal_commit_oid.clone()];
+        let fetched = read_proposal_commits_batch(&repo, &oids, 2048);
+
+        assert!(
+            !fetched.contains_key(&oversized_oid),
+            "oversized commit should be dropped when it exceeds the output budget"
+        );
+        let normal_bytes = fetched
+            .get(&normal.proposal_commit_oid)
+            .expect("normal proposal commit after oversized commit must still be read");
+        let parsed = parse_proposal_commit_bytes(
+            &normal.ref_name,
+            &normal.proposal_commit_oid,
+            normal.committer_unix,
+            normal_bytes,
+        )
+        .unwrap();
+        assert_eq!(parsed.resolver, "batch-retry-test");
     }
 }

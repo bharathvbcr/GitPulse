@@ -1219,11 +1219,22 @@ fn batch_check_attrs(
 struct RepoEolConfig {
     autocrlf: String,
     eol: String,
+    /// True if a clean/process/required filter driver is literally named `"unset"`.
+    filter_driver_named_unset: bool,
+    /// True if a clean/process/required filter driver is literally named `"unspecified"`.
+    filter_driver_named_unspecified: bool,
 }
 
 fn read_repo_eol_config(repo: &Path) -> Result<RepoEolConfig, CommandError> {
-    let run = git_captured(repo, &["config", "--get-regexp", r"^core\.(autocrlf|eol)$"])?
-        .require_complete("git config")?;
+    let run = git_captured(
+        repo,
+        &[
+            "config",
+            "--get-regexp",
+            r"^(core\.(autocrlf|eol)|filter\.(unset|unspecified)\.(clean|process|required))$",
+        ],
+    )?
+    .require_complete("git config")?;
     if run.status_code == 1 {
         return Ok(RepoEolConfig::default());
     }
@@ -1241,10 +1252,29 @@ fn read_repo_eol_config(repo: &Path) -> Result<RepoEolConfig, CommandError> {
             continue;
         }
         let (key, val) = line.split_once(' ').unwrap_or((line, "true"));
+        let val = val.trim();
         if key.eq_ignore_ascii_case("core.autocrlf") {
-            cfg.autocrlf = val.trim().to_string();
+            cfg.autocrlf = val.to_string();
         } else if key.eq_ignore_ascii_case("core.eol") {
-            cfg.eol = val.trim().to_string();
+            cfg.eol = val.to_string();
+        } else if let Some(rest) = key.strip_prefix("filter.unset.") {
+            let active = if rest.eq_ignore_ascii_case("required") {
+                !val.eq_ignore_ascii_case("false")
+            } else {
+                !val.is_empty()
+            };
+            if active {
+                cfg.filter_driver_named_unset = true;
+            }
+        } else if let Some(rest) = key.strip_prefix("filter.unspecified.") {
+            let active = if rest.eq_ignore_ascii_case("required") {
+                !val.eq_ignore_ascii_case("false")
+            } else {
+                !val.is_empty()
+            };
+            if active {
+                cfg.filter_driver_named_unspecified = true;
+            }
         }
     }
     Ok(cfg)
@@ -1262,7 +1292,17 @@ fn path_has_clean_or_eol_transform(
     };
     let is_active = |val: &str| !matches!(val, "unspecified" | "unset");
 
-    if is_active(attr("filter"))
+    // Git reports `filter=unset` and `-filter` identically as `"unset"`, and
+    // `filter=unspecified` identically to an unset attribute as `"unspecified"`.
+    // When a driver with that literal name is configured, stay conservative and
+    // let `git hash-object --path=...` resolve it.
+    let filter_active = match attr("filter") {
+        "unset" => eol_config.filter_driver_named_unset,
+        "unspecified" => eol_config.filter_driver_named_unspecified,
+        _ => true,
+    };
+
+    if filter_active
         || is_active(attr("ident"))
         || is_active(attr("working-tree-encoding"))
         || is_active(attr("eol"))
@@ -1280,6 +1320,20 @@ fn path_has_clean_or_eol_transform(
         !eol_config.autocrlf.is_empty() && !eol_config.autocrlf.eq_ignore_ascii_case("false");
     let eol_active = !eol_config.eol.is_empty();
     autocrlf_active || eol_active
+}
+
+/// Verifies in-process that `expected_oid` is the genuine Git blob hash of
+/// `bytes` (for both SHA-1 and SHA-256 repositories). Prevents reusing a
+/// proposal OID when a Git replacement ref (`refs/replace/<oid>`) caused
+/// `cat-file --batch` to return replacement bytes under the original OID.
+fn blob_oid_matches_bytes(expected_oid: &str, bytes: &[u8]) -> bool {
+    let kind = match expected_oid.len() {
+        40 => gix::hash::Kind::Sha1,
+        64 => gix::hash::Kind::Sha256,
+        _ => return false,
+    };
+    gix::objs::compute_hash(kind, gix::objs::Kind::Blob, bytes)
+        .is_ok_and(|oid| oid.to_string() == expected_oid)
 }
 
 fn batch_hydrate_conflict_stages(
@@ -1774,8 +1828,9 @@ pub fn build_resolved_proposal_tree(
                         ConflictResolver::validate_marker_free(text, marker_size)?;
                     }
                 }
-                let oid_or_bytes = if entry.mode == "120000"
-                    || !path_has_clean_or_eol_transform(path_attrs, &eol_config)
+                let oid_or_bytes = if blob_oid_matches_bytes(&entry.blob_oid, &entry.bytes)
+                    && (entry.mode == "120000"
+                        || !path_has_clean_or_eol_transform(path_attrs, &eol_config))
                 {
                     Some(Ok(entry.blob_oid.clone()))
                 } else {
@@ -1950,7 +2005,7 @@ pub fn build_resolved_proposal_tree(
 
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
-                scope.spawn(|| loop {
+                scope.spawn(crate::engine::process::carry_admission(|| loop {
                     let pos = next_task.fetch_add(1, Ordering::Relaxed);
                     if pos >= hash_indices.len() {
                         break;
@@ -1960,7 +2015,7 @@ pub fn build_resolved_proposal_tree(
                     *results[pos]
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
-                });
+                }));
             }
         });
 
@@ -2018,7 +2073,13 @@ pub fn build_resolved_proposal_tree(
         "--no-color",
         "--",
     ];
-    for chunk in prepared.chunks(DIFF_CHECK_PATHSPEC_CHUNK) {
+    for chunk in land_proposals::chunk_by_pathspec_budget(
+        &prepared,
+        DIFF_CHECK_PATHSPEC_CHUNK,
+        land_proposals::PATHSPEC_CMDLINE_BYTE_BUDGET,
+        land_proposals::PATHSPEC_LITERAL_OVERHEAD,
+        |item| item.path.as_str(),
+    ) {
         let literals: Vec<String> = chunk
             .iter()
             .map(|item| format!(":(literal){}", item.path))
@@ -3559,6 +3620,192 @@ mod tests {
             "unexpected error message: {}",
             err.message()
         );
+    }
+
+    #[test]
+    fn accept_proposal_applies_filter_driver_named_unset() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        fs::write(repo.join(".gitattributes"), "a.txt filter=unset\n").unwrap();
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        fs::write(repo.join("a.txt"), "theirs\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "a.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("a.txt"), "ours\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "a.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["config", "filter.unset.clean", "tr a-z A-Z"]);
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "unset-filter-test".to_string(),
+                requested_by: "alice".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "a.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"hello\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let repo_str = repo.to_str().unwrap();
+        let resolved = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name,
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid),
+                target_tip_oid: None,
+                resolutions: vec![ProposalFileResolution {
+                    file_path: "a.txt".to_string(),
+                    revision: None,
+                    choice: ProposalResolutionChoice::AcceptProposal,
+                }],
+            },
+        )
+        .unwrap();
+
+        let stored = git_text(
+            &repo,
+            &["cat-file", "blob", &format!("{}:a.txt", resolved.tree_oid)],
+        )
+        .unwrap();
+        assert_eq!(stored, "HELLO\n");
+    }
+
+    #[test]
+    fn accept_proposal_rehashes_when_replace_ref_overrides_blob_bytes() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "a.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        fs::write(repo.join("a.txt"), "theirs\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "a.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("a.txt"), "ours\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "a.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "replace-ref-test".to_string(),
+                requested_by: "alice".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "a.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"old\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let orig_oid = String::from_utf8(
+            crate::engine::git_cli::git_with_stdin(&repo, &["hash-object", "--stdin"], b"old\n")
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let replacement_oid = String::from_utf8(
+            crate::engine::git_cli::git_with_stdin(
+                &repo,
+                &["hash-object", "-w", "--stdin"],
+                b"new\n",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        crate::test_support::git_in(&repo, &["replace", &orig_oid, &replacement_oid]);
+
+        let repo_str = repo.to_str().unwrap();
+        let resolved = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name,
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid),
+                target_tip_oid: None,
+                resolutions: vec![ProposalFileResolution {
+                    file_path: "a.txt".to_string(),
+                    revision: None,
+                    choice: ProposalResolutionChoice::AcceptProposal,
+                }],
+            },
+        )
+        .unwrap();
+
+        // With replacements disabled, the resolved tree must point directly to
+        // the validated replacement bytes ("new\n"), not the original OID ("old\n").
+        let stored_without_replace = git_text(
+            &repo,
+            &[
+                "--no-replace-objects",
+                "cat-file",
+                "blob",
+                &format!("{}:a.txt", resolved.tree_oid),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stored_without_replace, "new\n");
     }
 }
 
