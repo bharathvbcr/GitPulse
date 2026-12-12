@@ -681,6 +681,7 @@ pub fn run() {
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
+            mavi::cmd_mavi_exec_graph,
             mavi::cmd_mavi_file_diff,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,

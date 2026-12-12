@@ -10,6 +10,8 @@ import type {
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
+  MaviExecGraph,
+  MaviExecStreamPayload,
   MaviFileDiff,
   MaviProbe,
   MaviReplay,
@@ -20,6 +22,7 @@ import type {
 
 export const MAVI_EVENT = "mavi-event";
 export const MAVI_STATUS_EVENT = "mavi-status";
+export const MAVI_EXEC_STREAM_EVENT = "mavi-exec-stream";
 
 /** Least authority first, as the shared policy table orders them. */
 export const MAVI_MODES = [
@@ -79,6 +82,7 @@ export const maviClient = {
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
+  execGraph: (id: string) => invoke<MaviExecGraph>("cmd_mavi_exec_graph", { id }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
@@ -93,4 +97,8 @@ export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void
 
 export function onMaviStatus(handler: (summary: MaviSummary) => void): Promise<UnlistenFn> {
   return listen<MaviSummary>(MAVI_STATUS_EVENT, (event) => handler(event.payload));
+}
+
+export function onMaviExecStream(handler: (payload: MaviExecStreamPayload) => void): Promise<UnlistenFn> {
+  return listen<MaviExecStreamPayload>(MAVI_EXEC_STREAM_EVENT, (event) => handler(event.payload));
 }

@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub mod exec_store;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -830,6 +831,21 @@ pub async fn cmd_mavi_events(
             next_seq,
             summary: session.summary(),
         })
+    })
+    .await
+}
+
+/// Snapshot of the per-session execution graph, context telemetry, and bounded
+/// redacted tool output buffers for the Execution Inspector dock.
+#[tauri::command(async)]
+pub async fn cmd_mavi_exec_graph(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<exec_store::MaviExecGraph, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        Ok(session.exec_graph())
     })
     .await
 }

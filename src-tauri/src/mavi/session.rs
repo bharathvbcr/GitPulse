@@ -13,6 +13,7 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::exec_store::{ExecStreamUpdate, ExecutionStore, MaviExecGraph};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
 pub(crate) const STATUS_EVENT: &str = "mavi-status";
+pub(crate) const EXEC_STREAM_EVENT: &str = "mavi-exec-stream";
 
 /// How long the processor gathers lines before it emits one batch. Streaming
 /// deltas arrive many per second; one IPC event per line would make the page
@@ -144,8 +146,10 @@ struct PendingModeSwitch {
 }
 
 struct LineOutcome {
-    entry: MaviEntry,
+    entry: Option<MaviEntry>,
     mode_entry: Option<MaviEntry>,
+    exec_updates: Vec<ExecStreamUpdate>,
+    exec_seq: u64,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
@@ -189,6 +193,8 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Per-session memory-only execution store backing the Execution Inspector.
+    exec_store: ExecutionStore,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -315,6 +321,7 @@ impl Session {
         let now = now_ms();
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
         let reg_arc = Arc::new(registration);
+        let exec_store = ExecutionStore::new(id.clone(), model.clone());
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
@@ -356,6 +363,7 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                exec_store,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -367,7 +375,12 @@ impl Session {
             let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
             core.turns = history.turns;
             for line in history.lines {
-                Self::push(&mut core, line, true);
+                let entry = Self::push(&mut core, line, true);
+                if let Ok(value) = serde_json::from_str::<Value>(&entry.line) {
+                    let turn = core.turns;
+                    core.exec_store
+                        .ingest(&value, &[], entry.seq, entry.at_ms, turn);
+                }
             }
         }
 
@@ -456,6 +469,7 @@ impl Session {
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let exec_store = ExecutionStore::new(id.clone(), model.clone());
         let session = Arc::new(Session {
             id,
             backend,
@@ -497,6 +511,7 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                exec_store,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -748,6 +763,12 @@ impl Session {
         (entries, core.next_seq)
     }
 
+    /// Snapshot of the session's execution graph, telemetry, and bounded output buffers.
+    pub(crate) fn exec_graph(&self) -> MaviExecGraph {
+        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.exec_store.snapshot()
+    }
+
     fn push(core: &mut Core, line: String, keep: bool) -> MaviEntry {
         let entry = MaviEntry {
             seq: core.next_seq,
@@ -771,6 +792,15 @@ impl Session {
     fn emit_entries(&self, entries: Vec<MaviEntry>) {
         if !entries.is_empty() {
             (self.emit)(EVENT, json!({"id": self.id, "entries": entries}));
+        }
+    }
+
+    fn emit_exec_updates(&self, updates: Vec<ExecStreamUpdate>, seq: u64) {
+        if !updates.is_empty() {
+            (self.emit)(
+                EXEC_STREAM_EVENT,
+                json!({"id": self.id, "seq": seq, "updates": updates}),
+            );
         }
     }
 
@@ -1181,6 +1211,8 @@ impl Session {
 
     fn process(self: Arc<Self>, rx: mpsc::Receiver<Msg>) {
         let mut batch: Vec<MaviEntry> = Vec::new();
+        let mut exec_batch: Vec<ExecStreamUpdate> = Vec::new();
+        let mut exec_seq: u64 = 0;
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
         loop {
@@ -1194,17 +1226,33 @@ impl Session {
             match msg {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
-                    batch.push(outcome.entry);
+                    if let Some(entry) = outcome.entry {
+                        batch.push(entry);
+                    }
+                    if !outcome.exec_updates.is_empty() {
+                        exec_batch.extend(outcome.exec_updates);
+                        exec_seq = exec_seq.max(outcome.exec_seq);
+                    }
                     let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
-                        self.flush(&mut batch, &mut status_dirty);
+                        self.flush(
+                            &mut batch,
+                            &mut exec_batch,
+                            &mut exec_seq,
+                            &mut status_dirty,
+                        );
                         self.finish_turn(baseline, turn);
                     } else if flush_now {
-                        self.flush(&mut batch, &mut status_dirty);
+                        self.flush(
+                            &mut batch,
+                            &mut exec_batch,
+                            &mut exec_seq,
+                            &mut status_dirty,
+                        );
                         window_opened = None;
                     }
                     if let Some((tx, reply)) = outcome.mode_reply {
@@ -1218,7 +1266,12 @@ impl Session {
                     };
                     batch.push(entry);
                     // A note answers something the person did: shown at once.
-                    self.flush(&mut batch, &mut status_dirty);
+                    self.flush(
+                        &mut batch,
+                        &mut exec_batch,
+                        &mut exec_seq,
+                        &mut status_dirty,
+                    );
                     window_opened = None;
                     continue;
                 }
@@ -1256,7 +1309,12 @@ impl Session {
                             None
                         }
                     };
-                    self.flush(&mut batch, &mut status_dirty);
+                    self.flush(
+                        &mut batch,
+                        &mut exec_batch,
+                        &mut exec_seq,
+                        &mut status_dirty,
+                    );
                     if let Some((baseline, turn)) = unfinished {
                         self.finish_turn(baseline, turn);
                     }
@@ -1273,7 +1331,12 @@ impl Session {
                     };
                     batch.push(entry);
                     status_dirty = true;
-                    self.flush(&mut batch, &mut status_dirty);
+                    self.flush(
+                        &mut batch,
+                        &mut exec_batch,
+                        &mut exec_seq,
+                        &mut status_dirty,
+                    );
                     window_opened = None;
                     continue;
                 }
@@ -1289,7 +1352,12 @@ impl Session {
                     };
                     batch.push(entry);
                     status_dirty = true;
-                    self.flush(&mut batch, &mut status_dirty);
+                    self.flush(
+                        &mut batch,
+                        &mut exec_batch,
+                        &mut exec_seq,
+                        &mut status_dirty,
+                    );
                     window_opened = None;
                     continue;
                 }
@@ -1305,7 +1373,12 @@ impl Session {
                             None
                         }
                     };
-                    self.flush(&mut batch, &mut status_dirty);
+                    self.flush(
+                        &mut batch,
+                        &mut exec_batch,
+                        &mut exec_seq,
+                        &mut status_dirty,
+                    );
                     // A turn the process did not finish still changed files.
                     if let Some((baseline, turn)) = unfinished {
                         self.finish_turn(baseline, turn);
@@ -1351,7 +1424,12 @@ impl Session {
                     // Nothing follows an exit: later notes (the unfinished
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    self.flush(&mut batch, &mut status_dirty);
+                    self.flush(
+                        &mut batch,
+                        &mut exec_batch,
+                        &mut exec_seq,
+                        &mut status_dirty,
+                    );
                     break;
                 }
                 Some(Msg::Drained(taken)) => {
@@ -1359,15 +1437,20 @@ impl Session {
                 }
                 None => {}
             }
-            if window_opened.is_none() && !batch.is_empty() {
+            if window_opened.is_none() && (!batch.is_empty() || !exec_batch.is_empty()) {
                 window_opened = Some(std::time::Instant::now());
             }
             // A window closes COALESCE after its first line (a steady stream
             // of deltas never lets the receive time out), when the receive
             // times out, or when the batch is full.
             let due = window_opened.is_some_and(|at| at.elapsed() >= COALESCE);
-            if window_closed || due || batch.len() >= MAX_BATCH {
-                self.flush(&mut batch, &mut status_dirty);
+            if window_closed || due || batch.len() >= MAX_BATCH || exec_batch.len() >= MAX_BATCH {
+                self.flush(
+                    &mut batch,
+                    &mut exec_batch,
+                    &mut exec_seq,
+                    &mut status_dirty,
+                );
                 window_opened = None;
             }
         }
@@ -1379,11 +1462,25 @@ impl Session {
                 ));
             }
         }
-        self.flush(&mut batch, &mut status_dirty);
+        self.flush(
+            &mut batch,
+            &mut exec_batch,
+            &mut exec_seq,
+            &mut status_dirty,
+        );
     }
 
-    fn flush(&self, batch: &mut Vec<MaviEntry>, status_dirty: &mut bool) {
+    fn flush(
+        &self,
+        batch: &mut Vec<MaviEntry>,
+        exec_batch: &mut Vec<ExecStreamUpdate>,
+        exec_seq: &mut u64,
+        status_dirty: &mut bool,
+    ) {
         self.emit_entries(std::mem::take(batch));
+        let updates = std::mem::take(exec_batch);
+        let seq = std::mem::take(exec_seq);
+        self.emit_exec_updates(updates, seq);
         if std::mem::take(status_dirty) {
             self.emit_status();
         }
@@ -1550,7 +1647,24 @@ impl Session {
         if let Some(value) = &prepared.value {
             dirty |= self.track(&mut core, value);
         }
-        let entry = Self::push(&mut core, prepared.text, prepared.keep);
+        let emit_timeline = !prepared.text.is_empty();
+        let (entry_opt, exec_seq, at_ms) = if emit_timeline {
+            let entry = Self::push(&mut core, prepared.text, prepared.keep);
+            let seq = entry.seq;
+            let at = entry.at_ms;
+            (Some(entry), seq, at)
+        } else {
+            let seq = core.next_seq;
+            core.next_seq += 1;
+            (None, seq, now_ms())
+        };
+        let exec_updates = if let Some(value) = &prepared.value {
+            let turn = core.turns;
+            core.exec_store
+                .ingest(value, &prepared.raw_tool_outputs, exec_seq, at_ms, turn)
+        } else {
+            Vec::new()
+        };
         let mode_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
@@ -1562,8 +1676,10 @@ impl Session {
             mode_reply = Some((tx, reply));
         }
         LineOutcome {
-            entry,
+            entry: entry_opt,
             mode_entry,
+            exec_updates,
+            exec_seq,
             dirty,
             turn_ended,
             mode_reply,
@@ -3326,5 +3442,76 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_stream_correlates_sequences_with_mavi_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (emit, seen) = collector();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(
+            r#"
+printf '{"type":"autocompact_state","value":{"enabled":true,"effective_window":980000,"threshold":901600}}\n'
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bash_1","name":"Bash","input":{"command":"cargo test --lib"}}]}}\n'
+printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash_1","content":"test result: ok. 6 passed"}]},"tool_use_result":{"stdout":"test result: ok. 6 passed","exitCode":0}}\n'
+printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.23,"usage":{"input_tokens":10,"cache_read_input_tokens":50000,"cache_creation_input_tokens":4000,"output_tokens":200}}\n'
+"#,
+        );
+        let session = Session::spawn(
+            "mavi-exec-corr".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("claude-opus-5-5".into()),
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+
+        let graph = session.exec_graph();
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "toolu_bash_1")
+            .expect("tool node indexed");
+        assert_eq!(node.name, "Bash");
+        assert_eq!(node.output, "test result: ok. 6 passed");
+        assert_eq!(node.exit_code, Some(0));
+
+        // Find the correlated `mavi-event` entry for `toolu_bash_1` and verify seq matches.
+        let events = seen.lock().unwrap();
+        let tool_use_seq = events
+            .iter()
+            .filter(|(n, _)| *n == EVENT)
+            .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+            .find(|e| {
+                e["line"]
+                    .as_str()
+                    .is_some_and(|l| l.contains("\"tool_use\"") && l.contains("toolu_bash_1"))
+            })
+            .and_then(|e| e["seq"].as_u64())
+            .expect("tool_use entry emitted on mavi-event");
+        assert_eq!(node.seq, tool_use_seq);
+
+        // Verify `mavi-exec-stream` emitted matching node upsert with the exact same seq.
+        let has_matching_exec_event = events
+            .iter()
+            .filter(|(n, _)| *n == EXEC_STREAM_EVENT)
+            .flat_map(|(_, v)| v["updates"].as_array().cloned().unwrap_or_default())
+            .any(|u| {
+                u["kind"] == "node_upsert"
+                    && u["node"]["id"] == "toolu_bash_1"
+                    && u["node"]["seq"].as_u64() == Some(tool_use_seq)
+            });
+        assert!(has_matching_exec_event);
     }
 }

@@ -280,6 +280,7 @@
     "allow-cmd-mavi-close-thread-children",
     "allow-cmd-mavi-conversation-check",
     "allow-cmd-mavi-events",
+    "allow-cmd-mavi-exec-graph",
     "allow-cmd-mavi-file-diff",
     "allow-cmd-mavi-inspect-attachments",
     "allow-cmd-mavi-interrupt",

@@ -147,6 +147,7 @@ export const CONTRACTS = Object.freeze([
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
   { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
+  { label: "mavi-exec", rustPath: rust("mavi", "exec_store.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviExecGraph", "ExecContextTelemetry", "ExecTurnSnapshot", "ExecNode", "ExecProseEntry"] },
   { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff"] },
   { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
   // What forgetting a thread closed (`cmd_mavi_close_thread_children`): the

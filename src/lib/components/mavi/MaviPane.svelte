@@ -21,6 +21,7 @@
    */
   import { onMount, tick, type Snippet } from "svelte";
   import {
+    Activity,
     ArrowRightLeft,
     Columns2,
     Laptop,
@@ -52,7 +53,8 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, ToolItem } from "../../mavi/types";
+  import { contextFillPct } from "../../mavi/execGraph";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
@@ -76,6 +78,7 @@
     showRailToggle = false,
     railOpen = true,
     changesOpen = false,
+    inspectorOpen = false,
     headerExtra,
     onFocus,
     onToggleRail,
@@ -83,6 +86,9 @@
     onClose,
     onShowChanges,
     onToggleChanges,
+    onToggleInspector,
+    onInspectContext,
+    onInspectTool,
     onShowFile,
     onShowTurn,
     onOpenCustomize,
@@ -96,6 +102,7 @@
     showRailToggle?: boolean;
     railOpen?: boolean;
     changesOpen?: boolean;
+    inspectorOpen?: boolean;
     /** Header controls the page renders once, in the rightmost pane (the customize popover). */
     headerExtra?: Snippet;
     onFocus: () => void;
@@ -104,6 +111,9 @@
     onClose: () => void;
     onShowChanges: () => void;
     onToggleChanges: () => void;
+    onToggleInspector?: () => void;
+    onInspectContext?: () => void;
+    onInspectTool?: (tool: ToolItem) => void;
     onShowFile: (path: string) => void;
     onShowTurn: (turn: number) => void;
     onOpenCustomize: () => void;
@@ -446,6 +456,8 @@
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
+  let execGraph = $derived(record ? maviStore.execGraphOf(record.key) : null);
+  let contextPct = $derived(contextFillPct(execGraph?.context ?? null));
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
@@ -613,6 +625,21 @@
                 {STATUS_LABEL[status]}
               </span>
             {/if}
+            {#if contextPct !== null}
+              <button
+                type="button"
+                class="gp-chip shrink-0 font-mono"
+                data-tone={contextPct >= 90 ? "danger" : contextPct >= 75 ? "warn" : "neutral"}
+                data-testid="mavi-context-chip"
+                title="Open Context & Usage in Execution Inspector"
+                onclick={() => {
+                  onFocus();
+                  onInspectContext?.();
+                }}
+              >
+                Context {contextPct}%
+              </button>
+            {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
@@ -657,6 +684,22 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        {#if record && !showNew && onToggleInspector}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label={inspectorOpen ? "Hide Execution Inspector" : "Show Execution Inspector"}
+            aria-pressed={inspectorOpen}
+            title={inspectorOpen ? "Hide Execution Inspector" : "Show Execution Inspector"}
+            data-testid="mavi-inspector-toggle"
+            onclick={() => {
+              onFocus();
+              onToggleInspector();
+            }}
+          >
+            <Activity size={14} class={inspectorOpen ? "text-accent" : ""} aria-hidden="true" />
+          </button>
+        {/if}
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button
@@ -763,6 +806,12 @@
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
           onShowTurn={showTurn}
           onOpenFile={showFile}
+          onInspectTool={onInspectTool
+            ? (tool) => {
+                onFocus();
+                onInspectTool(tool);
+              }
+            : undefined}
           onOpenAttachment={openAttachmentFile}
         />
       {/key}

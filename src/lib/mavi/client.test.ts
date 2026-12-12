@@ -16,7 +16,16 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import { MAVI_EVENT, MAVI_MODES, MAVI_STATUS_EVENT, maviClient, onMaviEvents, onMaviStatus } from "./client";
+import {
+  MAVI_EVENT,
+  MAVI_EXEC_STREAM_EVENT,
+  MAVI_MODES,
+  MAVI_STATUS_EVENT,
+  maviClient,
+  onMaviEvents,
+  onMaviExecStream,
+  onMaviStatus,
+} from "./client";
 
 beforeEach(() => {
   calls.invoke.length = 0;
@@ -41,6 +50,7 @@ describe("maviClient", () => {
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
+    await maviClient.execGraph("s");
     await maviClient.fileDiff("s", "a.ts");
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
@@ -61,6 +71,7 @@ describe("maviClient", () => {
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
+      ["cmd_mavi_exec_graph", { id: "s" }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
@@ -75,13 +86,19 @@ describe("maviClient", () => {
   it("unpacks the host's event payloads for the store", async () => {
     const batches: [string, unknown][] = [];
     const statuses: unknown[] = [];
+    const execBatches: unknown[] = [];
     const offEvents = await onMaviEvents((id, entries) => batches.push([id, entries]));
+    const offExec = await onMaviExecStream((payload) => execBatches.push(payload));
     await onMaviStatus((summary) => statuses.push(summary));
     calls.listeners.get(MAVI_EVENT)!({ payload: { id: "s", entries: [{ seq: 1, line: "{}" }] } });
+    calls.listeners.get(MAVI_EXEC_STREAM_EVENT)!({ payload: { id: "s", updates: [] } });
     calls.listeners.get(MAVI_STATUS_EVENT)!({ payload: { id: "s", phase: "idle" } });
     expect(batches).toEqual([["s", [{ seq: 1, line: "{}" }]]]);
+    expect(execBatches).toEqual([{ id: "s", updates: [] }]);
     expect(statuses).toEqual([{ id: "s", phase: "idle" }]);
     offEvents();
+    offExec();
     expect(calls.listeners.has(MAVI_EVENT)).toBe(false);
+    expect(calls.listeners.has(MAVI_EXEC_STREAM_EVENT)).toBe(false);
   });
 });

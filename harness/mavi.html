@@ -79,6 +79,11 @@
   const scenario = params.get("scenario") ?? "approval";
   const isLong = params.get("long") === "1" || scenario === "long";
   const noRepo = params.get("norepo") === "1";
+  const dockParam = params.get("dock");
+  if (dockParam === "inspector" || dockParam === "changes") {
+    localStorage.setItem("gitpulse.mavi.dockMode", dockParam);
+    localStorage.setItem("gitpulse.mavi.changes", "1");
+  }
 
   function longMainLines() {
     const base = mainLines().map(s => JSON.parse(s));
@@ -224,6 +229,145 @@
         const rawMain = isLong ? longMainLines() : mainLines();
         if (args.id === MAIN_SESSION) return { entries: entries(scenario === "moved" ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })] : rawMain), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
         return { entries: entries(doneLines()), next_seq: 99, summary: sessionSummary(DONE_SESSION) };
+      }
+      case "cmd_mavi_exec_graph": {
+        const now = Date.now();
+        if (args.id === MAIN_SESSION) {
+          return {
+            session_id: MAIN_SESSION,
+            last_seq: 42,
+            total_output_bytes: 2140,
+            evicted_output_bytes: 0,
+            context: {
+              model: "claude-sonnet-4-5",
+              effective_window: 200000,
+              autocompact_threshold: 160000,
+              autocompact_enabled: true,
+              context_used_tokens: 124200,
+              input_tokens: 14200,
+              output_tokens: 4820,
+              cache_read_tokens: 96400,
+              cache_creation_tokens: 13600,
+              thinking_tokens: 1940,
+              cache_hit_ratio: 0.776,
+              cost_usd: 0.41,
+            },
+            turns: [
+              { turn: 1, seq: 14, input_tokens: 6100, output_tokens: 2150, cache_read_tokens: 42800, cache_creation_tokens: 8200, thinking_tokens: 840, context_used_tokens: 57100, cost_usd: 0.19 },
+              { turn: 2, seq: 36, input_tokens: 8100, output_tokens: 2670, cache_read_tokens: 53600, cache_creation_tokens: 5400, thinking_tokens: 1100, context_used_tokens: 124200, cost_usd: 0.22 },
+            ],
+            nodes: [
+              {
+                id: "t-bash-1",
+                parent_id: null,
+                kind: "tool",
+                name: "Bash",
+                label: "npm test -- charge",
+                status: "ok",
+                turn: 1,
+                seq: 8,
+                started_at_ms: now - 18000,
+                ended_at_ms: now - 14200,
+                exit_code: 0,
+                output: [
+                  "> payments@1.4.0 test",
+                  "> vitest run charge",
+                  "",
+                  " RUN  v2.1.8 /repo/payments",
+                  "",
+                  " ✓ src/charge.test.ts (4 tests) 214ms",
+                  "   ✓ retries on GatewayTimeoutError with exponential backoff 118ms",
+                  "   ✓ stops retrying after 4 failed attempts 62ms",
+                  "   ✓ fails fast on 402 card_declined without retry 18ms",
+                  "   ✓ preserves idempotency key across retry attempts 16ms",
+                  "",
+                  " Test Files  1 passed (1)",
+                  "      Tests  4 passed (4)",
+                  "   Duration  3.80s",
+                ].join("\n"),
+                output_bytes: 512,
+                output_evicted: false,
+                prose: [],
+              },
+              {
+                id: "t-task-1",
+                parent_id: null,
+                kind: "subagent",
+                name: "Task",
+                label: "Audit timeout predicates across refund and webhook handlers",
+                status: "ok",
+                turn: 2,
+                seq: 18,
+                started_at_ms: now - 11000,
+                ended_at_ms: now - 4200,
+                exit_code: 0,
+                output: "Audited src/refund.ts and src/webhook.ts. Both call gateway directly; refund.ts supports idempotent retries.",
+                output_bytes: 108,
+                output_evicted: false,
+                prose: [
+                  { seq: 21, kind: "thinking", text: "Checking whether webhook.ts handles duplicate ack calls idempotently before recommending retries.", at_ms: now - 9500 },
+                  { seq: 29, kind: "text", text: "Found two direct gateway call sites: refund.ts:28 (safe to retry) and webhook.ts:64 (server deduplicates ack).", at_ms: now - 5800 },
+                ],
+              },
+              {
+                id: "t-sub-grep-1",
+                parent_id: "t-task-1",
+                kind: "tool",
+                name: "Grep",
+                label: "gateway\\.",
+                status: "ok",
+                turn: 2,
+                seq: 22,
+                started_at_ms: now - 9100,
+                ended_at_ms: now - 8800,
+                exit_code: 0,
+                output: "src/refund.ts:28:  return gateway.refund(req);\nsrc/webhook.ts:64:  await gateway.ack(event.id);",
+                output_bytes: 95,
+                output_evicted: false,
+                prose: [],
+              },
+              {
+                id: "t-sub-read-1",
+                parent_id: "t-task-1",
+                kind: "tool",
+                name: "Read",
+                label: "src/refund.ts",
+                status: "ok",
+                turn: 2,
+                seq: 25,
+                started_at_ms: now - 8400,
+                ended_at_ms: now - 8100,
+                exit_code: 0,
+                output: "24\texport async function refund(req: RefundRequest) {\n28\t  return gateway.refund(req);\n29\t}",
+                output_bytes: 90,
+                output_evicted: false,
+                prose: [],
+              },
+            ],
+          };
+        }
+        return {
+          session_id: args.id ?? "",
+          last_seq: 12,
+          total_output_bytes: 0,
+          evicted_output_bytes: 0,
+          context: {
+            model: "claude-sonnet-4-5",
+            effective_window: 200000,
+            autocompact_threshold: 160000,
+            autocompact_enabled: true,
+            context_used_tokens: 28400,
+            input_tokens: 4100,
+            output_tokens: 1120,
+            cache_read_tokens: 22300,
+            cache_creation_tokens: 2000,
+            thinking_tokens: 0,
+            cache_hit_ratio: 0.785,
+            cost_usd: 0.08,
+          },
+          turns: [],
+          nodes: [],
+        };
       }
       case "cmd_mavi_stop": {
         const id = args?.id;
