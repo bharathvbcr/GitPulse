@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Trophy, Workflow } from "@lucide/svelte";
+  import Skeleton from "../Skeleton.svelte";
+  import { beginGeneration } from "../../async/guard";
+  import { repoScope } from "../../repos/repoScope.svelte";
   import {
     computeCampaignDagLayers,
     createCampaign,
@@ -25,31 +28,64 @@
   let tab = $state<"campaigns" | "races">("campaigns");
   let campaigns = $state<CampaignDagView[]>([]);
   let races = $state<BestOfNRaceView[]>([]);
-  let loading = $state(false);
+  let loadedRepo = $state<string | null>(null);
+  let loading = $state(untrack(() => active && $currentRepoPath !== null));
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let replayExport = $state<ReplayBundleExport | null>(null);
 
+  function defaultDraftNodes(): CampaignNodeSpec[] {
+    return [
+      { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
+      { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
+    ];
+  }
+
+  function defaultRaceCandidates(): BestOfNCandidateSpec[] {
+    return [
+      { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
+      { label: "Codex", provider: "codex", model: null },
+    ];
+  }
+
   // Campaign creator state
   let campTitle = $state("");
   let campMaxParallel = $state(2);
-  let draftNodes = $state<CampaignNodeSpec[]>([
-    { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
-    { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
-  ]);
+  let draftNodes = $state<CampaignNodeSpec[]>(defaultDraftNodes());
 
   // Best-of-N race creator state
   let raceTitle = $state("");
   let racePrompt = $state("");
-  let raceCandidates = $state<BestOfNCandidateSpec[]>([
-    { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
-    { label: "Codex", provider: "codex", model: null },
-  ]);
+  let raceCandidates = $state<BestOfNCandidateSpec[]>(defaultRaceCandidates());
+
+  const refreshGen = beginGeneration();
+  const tabScope = repoScope(
+    () => $currentRepoPath,
+    (path) => {
+      refreshGen.next();
+      campaigns = [];
+      races = [];
+      loadedRepo = null;
+      replayExport = null;
+      error = null;
+      notice = null;
+      busy = false;
+      campTitle = "";
+      campMaxParallel = 2;
+      draftNodes = defaultDraftNodes();
+      raceTitle = "";
+      racePrompt = "";
+      raceCandidates = defaultRaceCandidates();
+      loading = path !== null && active;
+    },
+  );
 
   async function refresh() {
     const repo = $currentRepoPath;
     if (!repo) return;
+    const token = refreshGen.next();
+    const epoch = tabScope.epoch;
     loading = true;
     error = null;
     try {
@@ -57,21 +93,28 @@
         listCampaigns(repo),
         listBestOfNRaces(repo),
       ]);
+      if (!refreshGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
       campaigns = nextCampaigns;
       races = nextRaces;
+      loadedRepo = repo;
     } catch (err) {
+      if (!refreshGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      loading = false;
+      if (refreshGen.isCurrent(token) && tabScope.isCurrent(epoch)) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
-    if (active && $currentRepoPath) void refresh();
-  });
-
-  onMount(() => {
-    if (active && $currentRepoPath) void refresh();
+    const isActive = active;
+    const repo = $currentRepoPath;
+    if (isActive && repo) {
+      untrack(() => {
+        void refresh();
+      });
+    }
   });
 
   function addDraftNode() {
@@ -94,33 +137,43 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || !campTitle.trim()) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     notice = null;
     try {
       const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
+      if (!tabScope.isCurrent(epoch)) return;
+      refreshGen.next();
+      loading = false;
       campaigns = [created, ...campaigns];
+      loadedRepo = repo;
       campTitle = "";
       notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
   async function handleExportReplay(campaignId: string, nodeId: string) {
     const repo = $currentRepoPath;
-    if (!repo) return;
+    if (!repo || loadedRepo !== repo) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     try {
-      replayExport = await exportCampaignReplayBundle(repo, campaignId, nodeId);
-      notice = `Exported redacted replay bundle ${replayExport.bundle_id} (${replayExport.redacted_secrets_count} secret(s) scrubbed).`;
+      const exported = await exportCampaignReplayBundle(repo, campaignId, nodeId);
+      if (!tabScope.isCurrent(epoch)) return;
+      replayExport = exported;
+      notice = `Exported redacted replay bundle ${exported.bundle_id} (${exported.redacted_secrets_count} secret(s) scrubbed).`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
@@ -133,35 +186,46 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || !raceTitle.trim() || !racePrompt.trim()) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     notice = null;
     try {
       const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
+      if (!tabScope.isCurrent(epoch)) return;
+      refreshGen.next();
+      loading = false;
       races = [created, ...races];
+      loadedRepo = repo;
       raceTitle = "";
       racePrompt = "";
       notice = `Started Best-of-${created.candidates.length} race "${created.title}".`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
   async function handlePromoteWinner(raceId: string, candidateId: string) {
     const repo = $currentRepoPath;
-    if (!repo) return;
+    if (!repo || loadedRepo !== repo) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     try {
       const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
+      if (!tabScope.isCurrent(epoch)) return;
+      refreshGen.next();
+      loading = false;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
@@ -253,7 +317,9 @@
       </div>
     </form>
 
-    {#if campaigns.length === 0}
+    {#if loading && campaigns.length === 0}
+      <Skeleton variant="card" count={2} />
+    {:else if campaigns.length === 0}
       <p class="text-meta text-textMuted">No Campaign DAGs recorded for this repository yet.</p>
     {:else}
       <div class="flex flex-col gap-3">
@@ -350,7 +416,9 @@
       </div>
     </form>
 
-    {#if races.length === 0}
+    {#if loading && races.length === 0}
+      <Skeleton variant="card" count={2} />
+    {:else if races.length === 0}
       <p class="text-meta text-textMuted">No Best-of-N worktree races started yet.</p>
     {:else}
       <div class="flex flex-col gap-3">

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import {
     Cloud,
     Cpu,
@@ -15,10 +15,13 @@
     Trash2,
     Wrench,
   } from "@lucide/svelte";
+  import Skeleton from "../Skeleton.svelte";
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
   import UngatedChip from "./UngatedChip.svelte";
+  import { beginGeneration } from "../../async/guard";
+  import { repoScope } from "../../repos/repoScope.svelte";
   import {
     VM_SIZES,
     RUNNER_LAUNCHERS,
@@ -80,7 +83,8 @@
   // True until the first approvals read settles, so "couldn't be read" is never shown for "not read yet".
   let approvalsPending = $state(true);
   let cloudConfig = $state<CloudVmsConfigView | null>(null);
-  let loading = $state(false);
+  let loading = $state(untrack(() => active));
+  let sessionsLoading = $state(untrack(() => active));
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let busyId = $state<string | null>(null);
@@ -102,12 +106,58 @@
   let lastBringBack = $state<SnapshotReview | null>(null);
 
   // Cloud VMs config & budget form
+  type CloudFormField = "region" | "profile" | "ownerTag" | "instanceType" | "budgetCap" | "idleSeconds";
   let budgetCapDollars = $state("50");
   let cfgRegion = $state("us-east-1");
   let cfgProfile = $state("");
   let cfgOwnerTag = $state("solo");
   let cfgInstanceType = $state("t3.large");
   let cfgIdleSeconds = $state("3600");
+  let cloudFormHydrated = $state(false);
+  let cloudDirtyFields = $state<Set<CloudFormField>>(new Set());
+  let cloudFormRevision = 0;
+  const cloudFormDirty = $derived(cloudDirtyFields.size > 0);
+
+  function hydrateCloudForm(
+    cfg: CloudVmsConfigView | null,
+    nextBudget: ProvisionBudgetView | null,
+    preserveDirty = false,
+  ) {
+    const nextRegion = cfg?.region || "us-east-1";
+    const nextProfile = cfg?.profile || "";
+    const nextOwnerTag = cfg?.owner_tag || "solo";
+    const nextInstanceType = cfg?.instance_type ?? "t3.large";
+    const nextIdleSeconds = String(cfg?.idle_destroy_after_s ?? 3600);
+    const nextBudgetCapDollars = String(
+      Math.round((cfg?.monthly_budget_cap_cents || nextBudget?.monthly_cap_cents || 5000) / 100),
+    );
+    if (!preserveDirty || !cloudDirtyFields.has("region")) cfgRegion = nextRegion;
+    if (!preserveDirty || !cloudDirtyFields.has("profile")) cfgProfile = nextProfile;
+    if (!preserveDirty || !cloudDirtyFields.has("ownerTag")) cfgOwnerTag = nextOwnerTag;
+    if (!preserveDirty || !cloudDirtyFields.has("instanceType")) cfgInstanceType = nextInstanceType;
+    if (!preserveDirty || !cloudDirtyFields.has("idleSeconds")) cfgIdleSeconds = nextIdleSeconds;
+    if (!preserveDirty || !cloudDirtyFields.has("budgetCap")) budgetCapDollars = nextBudgetCapDollars;
+    if (cfg) {
+      cloudFormHydrated = true;
+    }
+    if (!preserveDirty) {
+      cloudDirtyFields = new Set();
+    }
+  }
+
+  function markCloudFormDirty(field: CloudFormField) {
+    cloudFormRevision += 1;
+    if (!cloudDirtyFields.has(field)) {
+      const next = new Set(cloudDirtyFields);
+      next.add(field);
+      cloudDirtyFields = next;
+    }
+  }
+
+  function resetCloudForm() {
+    cloudFormRevision += 1;
+    hydrateCloudForm(cloudConfig, budget, false);
+  }
 
   // Provision VM form
   let vmAlias = $state("");
@@ -120,48 +170,107 @@
   let vmHourlyCents = $state<string | number | null>("");
   let teardownConfirmId = $state<string | null>(null);
 
+  const globalGen = beginGeneration();
+  const sessionsGen = beginGeneration();
+  const approvalsGen = beginGeneration();
+
+  const tabScope = repoScope(
+    () => $currentRepoPath,
+    () => {
+      sessionsGen.next();
+      sessions = [];
+      lastBringBack = null;
+      startPrompt = "";
+      error = null;
+      notice = null;
+      sessionsLoading = active;
+      if (
+        busyId === "start-session" ||
+        busyId?.startsWith("reconnect:") ||
+        busyId?.startsWith("stop:") ||
+        busyId?.startsWith("bringback:") ||
+        busyId?.startsWith("cleanup:")
+      ) {
+        busyId = null;
+      }
+    },
+  );
+
   async function refreshAll() {
+    await Promise.all([refreshGlobal(), refreshSessions($currentRepoPath)]);
+  }
+
+  async function refreshGlobal() {
+    const token = globalGen.next();
     loading = true;
     error = null;
     try {
-      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg] = await Promise.all([
+      const [nextStatus, nextRunners, nextBudget, nextCfg] = await Promise.all([
         getRunnerStatus(),
         listRunners(),
-        listRunnerSessions($currentRepoPath),
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
+      if (!globalGen.isCurrent(token)) return;
       status = nextStatus;
       runners = nextRunners;
-      sessions = nextSessions;
       budget = nextBudget;
       cloudConfig = nextCfg;
       if (!startRunnerId && nextRunners[0]) {
         startRunnerId = nextRunners[0].id;
       }
-      if (nextCfg) {
-        cfgRegion = nextCfg.region || "us-east-1";
-        cfgProfile = nextCfg.profile || "";
-        cfgOwnerTag = nextCfg.owner_tag || "solo";
-        cfgInstanceType = nextCfg.instance_type ?? "t3.large";
-        cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
-        budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
+      if (!cloudFormHydrated) {
+        hydrateCloudForm(nextCfg, nextBudget, true);
+        cloudFormHydrated = true;
       }
     } catch (err) {
+      if (!globalGen.isCurrent(token)) return;
       error = formatError(err);
     } finally {
-      loading = false;
+      if (globalGen.isCurrent(token)) {
+        loading = false;
+      }
     }
     // After the rest has rendered: the approvals read asks ssh about every approved host.
-    void refreshApprovals();
+    if (globalGen.isCurrent(token)) {
+      void refreshApprovals();
+    }
+  }
+
+  async function refreshSessions(repo: string | null = $currentRepoPath) {
+    const token = sessionsGen.next();
+    const epoch = tabScope.epoch;
+    sessionsLoading = true;
+    try {
+      const nextSessions = await listRunnerSessions(repo);
+      if (!sessionsGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
+      sessions = nextSessions;
+    } catch (err) {
+      if (!sessionsGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
+      error = formatError(err);
+    } finally {
+      if (sessionsGen.isCurrent(token) && tabScope.isCurrent(epoch)) {
+        sessionsLoading = false;
+      }
+    }
   }
 
   $effect(() => {
-    if (active) void refreshAll();
+    if (active) {
+      untrack(() => {
+        void refreshGlobal();
+      });
+    }
   });
 
-  onMount(() => {
-    if (active && !status && !loading) void refreshAll();
+  $effect(() => {
+    const isActive = active;
+    const repo = $currentRepoPath;
+    if (isActive) {
+      untrack(() => {
+        void refreshSessions(repo);
+      });
+    }
   });
 
   async function handleAddRunner(event: SubmitEvent) {
@@ -234,6 +343,7 @@
       error = "Select a runner first.";
       return;
     }
+    const epoch = tabScope.epoch;
     busyId = "start-session";
     error = null;
     notice = null;
@@ -249,75 +359,99 @@
         // launcher or switch changed, or since removed, is not sent.
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
+      if (!tabScope.isCurrent(epoch)) return;
+      sessionsGen.next();
+      sessionsLoading = false;
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busyId = null;
+      if (tabScope.isCurrent(epoch)) busyId = null;
     }
   }
 
   async function handleReconnect(sessionId: string) {
-    busyId = `reconnect:${sessionId}`;
+    const epoch = tabScope.epoch;
+    const actionBusyId = `reconnect:${sessionId}`;
+    busyId = actionBusyId;
     error = null;
     try {
       const term = await reconnectRunnerSession({ sessionId });
+      if (!tabScope.isCurrent(epoch)) return;
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busyId = null;
+      if (tabScope.isCurrent(epoch) && busyId === actionBusyId) busyId = null;
     }
   }
 
   async function handleStopSession(sessionId: string) {
+    const repo = $currentRepoPath;
+    const epoch = tabScope.epoch;
     busyId = `stop:${sessionId}`;
     error = null;
     try {
       const outcome = await stopRunnerSession(sessionId);
+      if (!tabScope.isCurrent(epoch)) return;
       notice = `${outcome.result}: ${outcome.detail}`;
-      sessions = await listRunnerSessions($currentRepoPath);
+      await refreshSessions(repo);
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busyId = null;
+      if (tabScope.isCurrent(epoch)) busyId = null;
     }
   }
 
   async function handleBringBack(sessionId: string) {
+    const repo = $currentRepoPath;
+    const epoch = tabScope.epoch;
     busyId = `bringback:${sessionId}`;
     error = null;
     try {
       const review = await bringBackRunnerSession(sessionId);
+      if (!tabScope.isCurrent(epoch)) return;
       lastBringBack = review;
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
-      sessions = await listRunnerSessions($currentRepoPath);
+      await refreshSessions(repo);
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busyId = null;
+      if (tabScope.isCurrent(epoch)) busyId = null;
     }
   }
 
   async function handleCleanup(sessionId: string) {
+    const epoch = tabScope.epoch;
     busyId = `cleanup:${sessionId}`;
     error = null;
     try {
       await cleanupRunnerSession(sessionId);
+      if (!tabScope.isCurrent(epoch)) return;
+      sessionsGen.next();
+      sessionsLoading = false;
       sessions = sessions.filter((s) => s.id !== sessionId);
       notice = `Cleaned up remote files for session ${sessionId}.`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busyId = null;
+      if (tabScope.isCurrent(epoch)) busyId = null;
     }
   }
 
   async function refreshApprovals() {
+    const token = approvalsGen.next();
     // A failed read shows "could not be read", never an empty list.
-    approvals = await listRunnerApprovals().catch(() => null);
+    const nextApprovals = await listRunnerApprovals().catch(() => null);
+    if (!approvalsGen.isCurrent(token)) return;
+    approvals = nextApprovals;
     approvalsPending = false;
   }
 
@@ -386,13 +520,25 @@
       instance_type: cfgInstanceType.trim() || null,
       idle_destroy_after_s: idle.value,
     };
+    const submitRevision = cloudFormRevision;
     busyId = "save-cloud-cfg";
     error = null;
     notice = null;
     try {
-      cloudConfig = await saveCloudVmsConfig(input);
-      budget = await setProvisionBudget(capCents);
-      notice = `Saved BYOK AWS cloud-vms.json (${cloudConfig.region}, cap ${formatCentsUsd(capCents)}/mo).`;
+      const savedConfig = await saveCloudVmsConfig(input);
+      globalGen.next();
+      loading = false;
+      cloudConfig = savedConfig;
+      const savedBudget = await setProvisionBudget(capCents);
+      globalGen.next();
+      loading = false;
+      budget = savedBudget;
+      if (cloudFormRevision === submitRevision) {
+        hydrateCloudForm(savedConfig, savedBudget, false);
+      } else {
+        cloudFormHydrated = true;
+      }
+      notice = `Saved BYOK AWS cloud-vms.json (${savedConfig.region}, cap ${formatCentsUsd(capCents)}/mo).`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -470,11 +616,11 @@
       type="button"
       class="gp-btn"
       data-size="sm"
-      disabled={loading}
+      disabled={loading || sessionsLoading}
       onclick={() => void refreshAll()}
       data-testid="runners-refresh"
     >
-      <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
+      <RefreshCw size={11} class={loading || sessionsLoading ? "animate-spin" : ""} />
       <span>Refresh</span>
     </button>
   </header>
@@ -553,7 +699,9 @@
         </div>
       </form>
 
-      {#if runners.length === 0}
+      {#if loading && runners.length === 0}
+        <Skeleton variant="card" count={2} />
+      {:else if !loading && runners.length === 0}
         <p class="text-meta text-textMuted" data-testid="runners-empty">
           No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias with a pinned host key above.
         </p>
@@ -714,18 +862,29 @@
       {/if}
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleSaveCloudConfig}>
-        <div class="gp-label">BYOK AWS Config (<code class="font-mono">cloud-vms.json</code>)</div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
-          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" />
-          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" />
+        <div class="flex items-center justify-between gap-2">
+          <div class="gp-label">BYOK AWS Config (<code class="font-mono">cloud-vms.json</code>)</div>
+          {#if cloudFormDirty}
+            <span class="gp-chip" data-tone="warn" data-testid="cloud-config-unsaved">Unsaved changes</span>
+          {/if}
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" />
-          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
+          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} oninput={() => markCloudFormDirty("profile")} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
+          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} oninput={() => markCloudFormDirty("region")} aria-label="AWS region" data-testid="cloud-region-input" />
+          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} oninput={() => markCloudFormDirty("ownerTag")} aria-label="Owner tag" data-testid="cloud-owner-input" />
         </div>
-        <div class="flex justify-end">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} oninput={() => markCloudFormDirty("instanceType")} aria-label="Instance type" data-testid="cloud-instance-input" />
+          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} oninput={() => markCloudFormDirty("budgetCap")} aria-label="Monthly budget cap USD" data-testid="cloud-budget-input" />
+          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} oninput={() => markCloudFormDirty("idleSeconds")} aria-label="Idle destroy seconds" data-testid="cloud-idle-input" />
+        </div>
+        <div class="flex items-center justify-end gap-2">
+          {#if cloudFormDirty}
+            <button type="button" class="gp-btn" data-size="sm" onclick={resetCloudForm} data-testid="cloud-config-reset">
+              <RotateCcw size={11} />
+              <span>Reset</span>
+            </button>
+          {/if}
           <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
             Save Cloud VM config
           </button>
@@ -821,8 +980,10 @@
   <!-- Tracked Runner Sessions -->
   <div class="flex flex-col gap-2">
     <h4 class="gp-label">Remote Sessions ({sessions.length})</h4>
-    {#if sessions.length === 0}
-      <p class="text-meta text-textMuted">No tracked remote runner sessions for this workspace.</p>
+    {#if sessionsLoading && sessions.length === 0}
+      <Skeleton variant="card" count={2} />
+    {:else if !sessionsLoading && sessions.length === 0}
+      <p class="text-meta text-textMuted" data-testid="sessions-empty">No tracked remote runner sessions for this workspace.</p>
     {:else}
       <ul class="flex flex-col gap-1.5">
         {#each sessions as session (session.id)}
