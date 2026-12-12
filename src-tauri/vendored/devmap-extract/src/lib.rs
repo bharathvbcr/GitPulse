@@ -937,18 +937,22 @@ impl EntryStamp {
     /// recreated under the same name within about 15 seconds, because NTFS
     /// tunneling hands the new file the old one's creation time.
     fn moved_since(&self, before: &EntryStamp) -> bool {
-        if self.born != before.born {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            self.ino != before.ino
-                || (self.ctime != before.ctime && self.modified == before.modified)
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        self.born != before.born || self.identity_moved_since(before)
+    }
+
+    /// The part of [`Self::moved_since`] only Unix can see: a replaced inode (an
+    /// atomic save), or a status-change time that moved while the contents did
+    /// not.
+    #[cfg(unix)]
+    fn identity_moved_since(&self, before: &EntryStamp) -> bool {
+        self.ino != before.ino || (self.ctime != before.ctime && self.modified == before.modified)
+    }
+
+    /// Windows exposes neither an inode nor a status-change time through the
+    /// standard library, so only the birth time in [`Self::moved_since`] counts.
+    #[cfg(not(unix))]
+    fn identity_moved_since(&self, _before: &EntryStamp) -> bool {
+        false
     }
 
     /// Whether a directory's listing may have changed between the two stamps,

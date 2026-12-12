@@ -55,12 +55,25 @@ export interface CodeintelFileSymbols {
   truncated: boolean;
 }
 
+export type AccessMode = "read" | "write" | "read_write" | "unrecorded";
+
+export interface AccessAccounting {
+  read: number;
+  write: number;
+  read_write: number;
+  unrecorded: number;
+  filtered_out?: number;
+  sites_omitted?: number;
+  truncated: boolean;
+}
+
 export interface CodeintelEdge {
   source_file: string;
   target_file: string;
   source_symbol: string;
   target_symbol: string;
   confidence: number;
+  access_mode?: AccessMode;
 }
 
 export interface CodeintelDeadSymbol {
@@ -118,6 +131,8 @@ export interface CodeintelResponse<T> {
   rungs?: CodeintelRungHistogram;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
+  /** Pre-filter access-mode accounting (`read`, `write`, `read_write`, `unrecorded`) populated on symbol-access queries. */
+  access_accounting?: AccessAccounting;
 }
 
 export interface CodeintelStatus {
