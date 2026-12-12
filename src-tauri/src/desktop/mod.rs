@@ -49,6 +49,7 @@ pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
 pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
 pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
 pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
+pub const TERMINAL_SESSIONS_DETACHED_EVENT: &str = "gitpulse-terminal-sessions-detached";
 
 #[derive(Default)]
 pub struct DesktopState {
@@ -68,6 +69,46 @@ pub struct NativeEvent {
     pub id: String,
     pub path: Option<String>,
     pub repo_path: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct DetachedSessionsEvent {
+    pub window_label: String,
+    pub session_ids: Vec<String>,
+    pub reason: String,
+}
+
+fn detach_window_and_notify_main<R: Runtime>(
+    app: &AppHandle<R>,
+    window_label: &str,
+    reason: &str,
+) -> Vec<String> {
+    let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() else {
+        return Vec::new();
+    };
+    let detached = crate::terminal::detach_window_sessions(&sessions, window_label);
+    if detached.is_empty() {
+        return detached;
+    }
+    log::info!(
+        target: "terminal",
+        "window '{}' detached {} terminal session(s) ({reason}); sessions remain running",
+        window_label,
+        detached.len()
+    );
+    let payload = DetachedSessionsEvent {
+        window_label: window_label.to_owned(),
+        session_ids: detached.clone(),
+        reason: reason.to_owned(),
+    };
+    if let Err(error) = deliver_to_main(app, TERMINAL_SESSIONS_DETACHED_EVENT, payload, false) {
+        log::warn!(
+            target: "terminal",
+            "could not notify main window about detached sessions from '{}': {error}",
+            window_label
+        );
+    }
+    detached
 }
 
 pub fn install_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -165,31 +206,35 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
-    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
-        let app = window.app_handle();
-        if let Some(desktop) = app.try_state::<DesktopState>() {
-            desktop.hibernation.set_main_ready(false);
-            let lifecycle = desktop.hibernation.lifecycle();
-            if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
-                hibernate::complete_hibernated_transition(app);
-            } else if lifecycle != hibernate::MainWindowLifecycle::Waking
-                && lifecycle != hibernate::MainWindowLifecycle::Hibernated
-            {
-                desktop
-                    .hibernation
-                    .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
-                crate::workbench::external_changes::note_main_window_on_screen(false);
-            }
-            if desktop.hibernation.take_wake_after_destroy() {
-                let wake_app = app.clone();
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if let Err(err) = reveal_main(&wake_app) {
-                        log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+    if matches!(event, WindowEvent::Destroyed) {
+        if window.label() == "main" {
+            let app = window.app_handle();
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.hibernation.set_main_ready(false);
+                let lifecycle = desktop.hibernation.lifecycle();
+                if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
+                    hibernate::complete_hibernated_transition(app);
+                } else if lifecycle != hibernate::MainWindowLifecycle::Waking
+                    && lifecycle != hibernate::MainWindowLifecycle::Hibernated
+                {
+                    desktop
+                        .hibernation
+                        .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+                    crate::workbench::external_changes::note_main_window_on_screen(false);
+                }
+                if desktop.hibernation.take_wake_after_destroy() {
+                    let wake_app = app.clone();
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        if let Err(err) = reveal_main(&wake_app) {
+                            log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+                        }
+                    }) {
+                        log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
                     }
-                }) {
-                    log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
                 }
             }
+        } else {
+            detach_window_and_notify_main(window.app_handle(), window.label(), "window_destroyed");
         }
     }
     if let WindowEvent::CloseRequested { api, .. } = event {
@@ -313,6 +358,18 @@ pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// Detaches sessions owned by a reloading non-`"main"` popout window and
+/// notifies `"main"` so its detached-sessions list refreshes.
+pub fn detach_popout_window_on_reload<R: Runtime>(
+    app: &AppHandle<R>,
+    webview_label: &str,
+) -> Vec<String> {
+    if webview_label == "main" {
+        return Vec::new();
+    }
+    detach_window_and_notify_main(app, webview_label, "page_reload")
+}
+
 /// A reload replaces the page that acknowledged terminal output and the one
 /// that confirms quits, while the processes it started keep running here.
 /// Both are let go before the new page's script runs.
@@ -320,9 +377,11 @@ pub fn handle_page_load<R: Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if webview.label() != "main"
-        || !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-    {
+    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+        return;
+    }
+    if webview.label() != "main" {
+        detach_popout_window_on_reload(webview.app_handle(), webview.label());
         return;
     }
     if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {

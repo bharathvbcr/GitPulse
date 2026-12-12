@@ -18,7 +18,7 @@
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { sessionByNativeId, terminalSessions } from "../terminal/sessionRegistry";
-  import { adoptDetachedSessions } from "../terminal/detachedSessions";
+  import { adoptDetachedSessions, bindDetachedSessionsRefresh } from "../terminal/detachedSessions";
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
@@ -94,6 +94,16 @@
       (error: unknown) => say(`Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`, 15000),
     );
     const listeners = createListenerTracker();
+    void bindDetachedSessionsRefresh(listen, {
+      familyOf: (path) => repoStore.familyOf(path),
+      onError: (error: unknown) =>
+        say(
+          `Detached terminal sessions from a closed window couldn't be listed: ${describeError(error, "session-notifications")}`,
+          10000,
+        ),
+    })
+      .then((unlisten) => listeners.track(unlisten))
+      .catch(() => {});
     void listen<string>("gitpulse-session-notification-open", (event) => void open(event.payload))
       .then((unlisten) => listeners.track(unlisten))
       .catch(() => {

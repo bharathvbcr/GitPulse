@@ -603,12 +603,18 @@ type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 /// What a resize or size read of a closed terminal answers.
 const MASTER_CLOSED: &str = "the terminal has closed";
 
+/// Default Tauri window label when a caller does not specify a window (e.g.
+/// main-window launches, tracked task sessions, or headless tests).
+pub(crate) const DEFAULT_WINDOW_LABEL: &str = "main";
+
 struct SessionEntry {
     master: SharedMaster,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     dead: Arc<AtomicBool>,
     flow: Arc<OutputFlow>,
+    /// The Tauri window label currently viewing this session, or `None` when detached.
+    owner_window: Option<String>,
     /// Times the reader returned from waiting for this session to do
     /// something: output, an exit, or a timer. An idle session adds none.
     wakeups: Arc<AtomicU64>,
@@ -3460,9 +3466,55 @@ pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
-    spawn_session_with_isolation(
-        app, state, repo_path, start_dir, rows, cols, program, args, env, output, None, hints,
+    spawn_session_recorded_isolated_in_window(
+        app,
+        state,
+        repo_path,
+        start_dir,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        hints,
         isolation,
+        DEFAULT_WINDOW_LABEL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+pub fn spawn_session_recorded_isolated_in_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    owner_window: &str,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation_in_window(
+        app,
+        state,
+        repo_path,
+        start_dir,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        None,
+        hints,
+        isolation,
+        owner_window,
     )
 }
 
@@ -4108,17 +4160,96 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
     }
 }
 
+/// Detaches only the live sessions owned by `window_label` without affecting
+/// sessions shown in `"main"` or other popout windows. Returns the detached
+/// session IDs so the caller can notify `"main"` to refresh its detached list.
+pub fn detach_window_sessions(state: &TerminalSessions, window_label: &str) -> Vec<String> {
+    #[cfg(unix)]
+    let detached = state
+        .host
+        .detach_window(window_label)
+        .unwrap_or_else(|error| {
+            log::warn!(
+                target: "terminal",
+                "window '{}' could not detach its terminal sessions: {error}",
+                window_label
+            );
+            Vec::new()
+        });
+    #[cfg(not(unix))]
+    let detached = engine_detach_window_sessions(&state.engine, window_label);
+    if !detached.is_empty() {
+        state.session_ledger().record_lifecycle(
+            "window_detach",
+            serde_json::json!({
+                "window_label": window_label,
+                "detached": detached.len(),
+                "session_ids": detached,
+            }),
+        );
+    }
+    detached
+}
+
+/// The Tauri window label currently owning `session_id`, if attached.
+pub fn session_owner_window(state: &TerminalSessions, session_id: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        state.host.owner_window(session_id)
+    }
+    #[cfg(not(unix))]
+    {
+        state
+            .engine
+            .lock_sessions()
+            .get(session_id)
+            .and_then(|s| s.owner_window.clone())
+    }
+}
+
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
-    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
-        .lock_sessions()
-        .values()
-        .filter(|session| !session.dead.load(Ordering::Acquire))
-        .map(|session| (session.flow.clone(), session.ring.clone()))
-        .collect();
+    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = {
+        let mut guard = engine.lock_sessions();
+        guard
+            .values_mut()
+            .filter(|session| !session.dead.load(Ordering::Acquire))
+            .map(|session| {
+                session.owner_window = None;
+                (session.flow.clone(), session.ring.clone())
+            })
+            .collect()
+    };
     for (flow, ring) in &live {
         let_go(flow, ring);
     }
     live.len()
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+pub(in crate::terminal) fn engine_detach_window_sessions(
+    engine: &Engine,
+    window_label: &str,
+) -> Vec<String> {
+    let targets: Vec<(String, Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = {
+        let mut guard = engine.lock_sessions();
+        guard
+            .iter_mut()
+            .filter(|(_, session)| {
+                !session.dead.load(Ordering::Acquire)
+                    && session.owner_window.as_deref() == Some(window_label)
+            })
+            .map(|(id, session)| {
+                session.owner_window = None;
+                (id.clone(), session.flow.clone(), session.ring.clone())
+            })
+            .collect()
+    };
+    let mut detached = Vec::with_capacity(targets.len());
+    for (id, flow, ring) in targets {
+        let_go(&flow, &ring);
+        detached.push(id);
+    }
+    detached
 }
 
 /// The view holding a session is gone: its reader stops waiting on that view's
@@ -4278,12 +4409,16 @@ pub(in crate::terminal) fn engine_detach_session(
     engine: &Engine,
     session_id: &str,
 ) -> Result<bool, String> {
-    let Some((flow, ring)) = engine
-        .lock_sessions()
-        .get(session_id)
-        .filter(|s| !s.dead.load(Ordering::Acquire))
-        .map(|s| (s.flow.clone(), s.ring.clone()))
-    else {
+    let Some((flow, ring)) = ({
+        let mut guard = engine.lock_sessions();
+        guard
+            .get_mut(session_id)
+            .filter(|s| !s.dead.load(Ordering::Acquire))
+            .map(|s| {
+                s.owner_window = None;
+                (s.flow.clone(), s.ring.clone())
+            })
+    }) else {
         return Ok(false);
     };
     let_go(&flow, &ring);
@@ -4308,9 +4443,24 @@ pub fn attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
+    attach_session_for_window(state, session_id, rows, cols, output, DEFAULT_WINDOW_LABEL)
+}
+
+/// [`attach_session`] recording `owner_window` as the Tauri window label
+/// currently viewing `session_id`.
+pub fn attach_session_for_window(
+    state: &TerminalSessions,
+    session_id: &str,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+    owner_window: &str,
+) -> Result<TerminalSpawned, String> {
     #[cfg(unix)]
     {
-        let out = state.host.attach(session_id, rows, cols, output);
+        let out = state
+            .host
+            .attach(session_id, rows, cols, output, owner_window);
         if out.is_ok() {
             state.orchestration.resize(session_id, rows, cols);
         }
@@ -4318,6 +4468,7 @@ pub fn attach_session(
             "attach",
             serde_json::json!({
                 "session_id": session_id,
+                "window_label": owner_window,
                 "ok": out.is_ok(),
                 "error": out.as_ref().err(),
             }),
@@ -4326,7 +4477,14 @@ pub fn attach_session(
     }
     #[cfg(not(unix))]
     {
-        engine_attach_session(&state.engine, session_id, rows, cols, output)
+        engine_attach_session_for_window(
+            &state.engine,
+            session_id,
+            rows,
+            cols,
+            output,
+            owner_window,
+        )
     }
 }
 
@@ -4337,18 +4495,37 @@ pub(in crate::terminal) fn engine_attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
-    let (takeover, entry_rows, entry_cols) = engine
-        .lock_sessions()
-        .get(session_id)
-        .filter(|s| !s.dead.load(Ordering::Acquire))
-        .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
-        .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+    engine_attach_session_for_window(engine, session_id, rows, cols, output, DEFAULT_WINDOW_LABEL)
+}
+
+pub(in crate::terminal) fn engine_attach_session_for_window(
+    engine: &Engine,
+    session_id: &str,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+    owner_window: &str,
+) -> Result<TerminalSpawned, String> {
+    let (takeover, entry_rows, entry_cols) = {
+        let mut guard = engine.lock_sessions();
+        let entry = guard
+            .get_mut(session_id)
+            .filter(|s| !s.dead.load(Ordering::Acquire))
+            .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+        if entry.owner_window.is_some() {
+            return Err("This terminal is already shown in a tab.".into());
+        }
+        entry.owner_window = Some(owner_window.to_owned());
+        (Takeover::of(entry), entry.rows.clone(), entry.cols.clone())
+    };
     let out = takeover.hand_to(output, rows, cols, false, engine.output_stall());
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
         entry_cols.store(size.cols, Ordering::Release);
         engine.orchestration.resize(session_id, rows, cols);
+    } else if let Some(entry) = engine.lock_sessions().get_mut(session_id) {
+        entry.owner_window = None;
     }
     out
 }
@@ -4368,7 +4545,9 @@ pub(crate) fn attach_tracked_session(
 ) -> Option<TerminalSpawned> {
     #[cfg(unix)]
     {
-        state.host.attach_tracked(run_id, rows, cols, output)
+        state
+            .host
+            .attach_tracked(run_id, rows, cols, output, DEFAULT_WINDOW_LABEL)
     }
     #[cfg(not(unix))]
     {
@@ -4383,20 +4562,29 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
-    let takeover = engine
-        .lock_sessions()
-        .values()
-        .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
-        .map(Takeover::of)?;
+    let (session_id, takeover, previous_owner) = {
+        let mut guard = engine.lock_sessions();
+        let (id, entry) = guard.iter_mut().find(|(_, s)| {
+            s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire)
+        })?;
+        let previous_owner = entry.owner_window.replace(DEFAULT_WINDOW_LABEL.to_owned());
+        (id.clone(), Takeover::of(entry), previous_owner)
+    };
     // The caller brings its own channel, so even a session a view still holds
     // is taken over: the channel the lost launch response went with belongs to
     // a call that never learned this session's id, and what it was sent will
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
-    takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
-        .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
-        .ok()
+    match takeover.hand_to(output, rows, cols, true, engine.output_stall()) {
+        Ok(spawned) => Some(spawned),
+        Err(error) => {
+            if let Some(entry) = engine.lock_sessions().get_mut(&session_id) {
+                entry.owner_window = previous_owner;
+            }
+            log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
+            None
+        }
+    }
 }
 
 /// Has the program redraw at the size it already has: what a view that
@@ -4810,12 +4998,48 @@ fn spawn_session_with_isolation<R: tauri::Runtime>(
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation_in_window(
+        app,
+        state,
+        repo_path,
+        start_dir,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        observer,
+        hints,
+        isolation,
+        DEFAULT_WINDOW_LABEL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+fn spawn_session_with_isolation_in_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    observer: Option<Arc<dyn SessionObserver>>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    owner_window: &str,
+) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at_with_isolation(
+    spawn_at_with_isolation_in_window(
         state,
         Place::Repo {
             repo_path: repo_path.to_owned(),
@@ -4832,6 +5056,7 @@ fn spawn_session_with_isolation<R: tauri::Runtime>(
         None,
         hints,
         isolation,
+        owner_window,
     )
 }
 
@@ -4856,6 +5081,41 @@ pub(crate) fn spawn_at_with_isolation(
     orchestrated: Option<orchestrate::ChildSpawnMeta>,
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_at_with_isolation_in_window(
+        state,
+        place,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        events,
+        observer,
+        orchestrated,
+        hints,
+        isolation,
+        DEFAULT_WINDOW_LABEL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_at_with_isolation_in_window(
+    state: &TerminalSessions,
+    place: Place,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+    observer: Option<Arc<dyn SessionObserver>>,
+    orchestrated: Option<orchestrate::ChildSpawnMeta>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    owner_window: &str,
 ) -> Result<TerminalSpawned, CommandError> {
     let token = orchestrate::mint_session_token()?;
     let token_hash_hex = orchestrate::token_hash_hex(&token)?;
@@ -4966,10 +5226,17 @@ pub(crate) fn spawn_at_with_isolation(
     #[cfg(unix)]
     let started_res = state
         .host
-        .spawn(events, request, output, observer)
+        .spawn(events, request, output, observer, owner_window.to_owned())
         .map_err(CommandError::from);
     #[cfg(not(unix))]
-    let started_res = engine_start_session(&state.engine, request, output, events, observer);
+    let started_res = engine_start_session_in_window(
+        &state.engine,
+        request,
+        output,
+        events,
+        observer,
+        owner_window,
+    );
 
     let started = match started_res {
         Ok(started) => started,
@@ -5081,7 +5348,26 @@ pub(in crate::terminal) fn engine_start_session(
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<dyn SessionObserver>>,
 ) -> Result<Started, CommandError> {
-    start_session_with(engine, request, output, events, observer)
+    start_session_with(
+        engine,
+        request,
+        output,
+        events,
+        observer,
+        DEFAULT_WINDOW_LABEL,
+    )
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+pub(in crate::terminal) fn engine_start_session_in_window(
+    engine: &Engine,
+    request: SpawnRequest,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+    observer: Option<Arc<dyn SessionObserver>>,
+    owner_window: &str,
+) -> Result<Started, CommandError> {
+    start_session_with(engine, request, output, events, observer, owner_window)
 }
 
 /// [`engine_start_session`] for a session nobody observes: the terminal host's.
@@ -5094,7 +5380,7 @@ pub(in crate::terminal) fn engine_start_unobserved(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
 ) -> Result<Started, CommandError> {
-    start_session_with::<NoObserver>(engine, request, output, events, None)
+    start_session_with::<NoObserver>(engine, request, output, events, None, DEFAULT_WINDOW_LABEL)
 }
 
 fn start_session_with<O: SessionObserver + ?Sized + 'static>(
@@ -5103,6 +5389,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<O>>,
+    owner_window: &str,
 ) -> Result<Started, CommandError> {
     let SpawnRequest {
         session_id,
@@ -5585,6 +5872,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         child: child.clone(),
         dead: dead.clone(),
         flow: output_flow.clone(),
+        owner_window: Some(owner_window.to_owned()),
         wakeups: wakeups.clone(),
         output: output_slot.clone(),
         hidden: hidden.clone(),

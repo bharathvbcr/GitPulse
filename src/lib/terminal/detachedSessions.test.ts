@@ -404,3 +404,98 @@ describe("the adoption latches tell a failed listing from an empty one", () => {
     expect(get(detachedAdoptionFailed)).toBe(false);
   });
 });
+
+describe("popout detach event refreshes detached sessions in main", () => {
+  it("adopts newly detached sessions when gitpulse-terminal-sessions-detached fires without duplicating existing ones", async () => {
+    const { bindDetachedSessionsRefresh, TERMINAL_SESSIONS_DETACHED_EVENT } = await import("./detachedSessions");
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    let listings: TerminalListing[] = [row({ id: "term-existing" })];
+    const invoke = async <T,>(cmd: string): Promise<T> => {
+      if (cmd === "cmd_terminal_sessions") return listings as T;
+      return null as T;
+    };
+    const confirm = async () => true;
+
+    let subscribedEvent = "";
+    const handlers: Array<(event: { payload: { window_label: string; session_ids: string[]; reason: string } }) => void> = [];
+    let unlistened = false;
+    const listen = async <T,>(event: string, handler: (e: { payload: T }) => void) => {
+      subscribedEvent = event;
+      handlers.push(handler as (event: { payload: { window_label: string; session_ids: string[]; reason: string } }) => void);
+      return () => {
+        unlistened = true;
+      };
+    };
+
+    const unlisten = await bindDetachedSessionsRefresh(listen, { invoke, bus, registry, confirm });
+    expect(subscribedEvent).toBe(TERMINAL_SESSIONS_DETACHED_EVENT);
+
+    // Initial adoption before popout closes
+    expect(await adoptDetachedSessions({ invoke, bus, registry, confirm })).toBe(1);
+    expect(get(registry).map((r) => r.sessionId)).toEqual(["term-existing"]);
+
+    // Popout closes and releases two more sessions
+    listings = [
+      row({ id: "term-existing" }),
+      row({ id: "term-popout-1" }),
+      row({ id: "term-popout-2" }),
+      row({ id: "term-main-live", detached: false }),
+    ];
+    for (const handler of handlers) {
+      handler({
+        payload: {
+          window_label: "waylode-popout-terminal-1",
+          session_ids: ["term-popout-1", "term-popout-2"],
+          reason: "window_destroyed",
+        },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(get(registry).map((r) => r.sessionId)).toEqual([
+      "term-existing",
+      "term-popout-1",
+      "term-popout-2",
+    ]);
+
+    unlisten();
+    expect(unlistened).toBe(true);
+  });
+
+  it("reports adoption failures via onError instead of throwing unhandled rejections", async () => {
+    const { bindDetachedSessionsRefresh } = await import("./detachedSessions");
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    const errors: unknown[] = [];
+    const handlers: Array<(event: { payload: unknown }) => void> = [];
+    const listen = async <T,>(_event: string, handler: (e: { payload: T }) => void) => {
+      handlers.push(handler as (event: { payload: unknown }) => void);
+      return () => {};
+    };
+
+    await bindDetachedSessionsRefresh(listen, {
+      invoke: async () => {
+        throw new Error("host unreachable");
+      },
+      bus,
+      registry,
+      confirm: async () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    for (const handler of handlers) {
+      handler({
+        payload: {
+          window_label: "waylode-popout-terminal-1",
+          session_ids: ["term-1"],
+          reason: "window_destroyed",
+        },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("host unreachable");
+  });
+});

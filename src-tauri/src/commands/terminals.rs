@@ -20,6 +20,7 @@ use crate::ipc_error::CommandError;
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_terminal_spawn(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     rows: u16,
@@ -37,6 +38,7 @@ pub async fn cmd_terminal_spawn(
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
+    let window_label = window.label().to_owned();
     off_thread(move || {
         // Judged first, before anything reads settings or spawns: a purpose
         // this build does not know is refused, never ignored. It selects the
@@ -118,7 +120,7 @@ pub async fn cmd_terminal_spawn(
         };
         // The spawn owner records the session in the ledger; these are the
         // facts only this command knows.
-        let spawned = match crate::terminal::spawn_session_recorded_isolated(
+        let spawned = match crate::terminal::spawn_session_recorded_isolated_in_window(
             &app,
             &state,
             &repo_path,
@@ -142,6 +144,7 @@ pub async fn cmd_terminal_spawn(
                 placement: None,
             },
             isolation,
+            &window_label,
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -242,19 +245,22 @@ pub async fn cmd_terminal_sessions(
 /// `on_output`. Refused for a session a tab still holds.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
+    window: tauri::Window,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
+    let window_label = window.label().to_owned();
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
-        crate::terminal::attach_session(
+        crate::terminal::attach_session_for_window(
             state,
             &session_id,
             rows,
             cols,
             crate::terminal::OutputSink::channel(on_output),
+            &window_label,
         )
     })
     .await
