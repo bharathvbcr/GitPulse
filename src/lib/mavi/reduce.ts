@@ -45,6 +45,13 @@ export function emptyThread(): ThreadState {
     agentVersion: null,
     activity: null,
     costUsd: 0,
+    contextUsedTokens: null,
+    contextWindowTokens: null,
+    autocompactThresholdTokens: null,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens: 0,
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
@@ -68,6 +75,66 @@ function num(value: unknown): number | null {
 function arr(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
+function numAt(record: Json | null, keys: readonly string[]): number | null {
+  if (!record) return null;
+  for (const key of keys) {
+    const v = num(record[key]);
+    if (v !== null) return v;
+  }
+  return null;
+}
+
+function claudeContextUsed(usage: Json | null): number | null {
+  if (!usage) return null;
+  const input = numAt(usage, ["input_tokens", "inputTokens"]) ?? 0;
+  const cacheRead = numAt(usage, ["cache_read_input_tokens", "cacheReadInputTokens"]) ?? 0;
+  const cacheCreate = numAt(usage, ["cache_creation_input_tokens", "cacheCreationInputTokens"]) ?? 0;
+  const total = input + cacheRead + cacheCreate;
+  return total > 0 ? total : null;
+}
+
+function applyCodexTokenUsage(state: ThreadState, tu: Json | null): void {
+  if (!tu) return;
+  const totalBlock = obj(tu.total) ?? obj(tu.total_token_usage) ?? tu;
+  const lastBlock = obj(tu.last) ?? obj(tu.last_token_usage) ?? totalBlock;
+
+  const input = numAt(totalBlock, ["inputTokens", "input_tokens"]);
+  if (input !== null) state.inputTokens = input;
+  const cacheRead = numAt(totalBlock, [
+    "cachedInputTokens",
+    "cached_input_tokens",
+    "cacheReadInputTokens",
+    "cache_read_input_tokens",
+  ]);
+  if (cacheRead !== null) state.cacheReadTokens = cacheRead;
+  const cacheCreate = numAt(totalBlock, ["cacheCreationInputTokens", "cache_creation_input_tokens"]);
+  if (cacheCreate !== null) state.cacheCreationTokens = cacheCreate;
+  const output = numAt(totalBlock, ["outputTokens", "output_tokens"]);
+  if (output !== null) state.outputTokens = output;
+
+  const ctxDirect = numAt(lastBlock, ["totalTokens", "total_tokens"]);
+  const ctxUsed =
+    ctxDirect !== null
+      ? ctxDirect
+      : (() => {
+          const inp = numAt(lastBlock, ["inputTokens", "input_tokens"]) ?? 0;
+          const cached =
+            numAt(lastBlock, [
+              "cachedInputTokens",
+              "cached_input_tokens",
+              "cacheReadInputTokens",
+              "cache_read_input_tokens",
+            ]) ?? 0;
+          const sum = inp + cached;
+          return sum > 0 ? sum : null;
+        })();
+  if (ctxUsed !== null && ctxUsed > 0) state.contextUsedTokens = ctxUsed;
+
+  const win = numAt(tu, ["modelContextWindow", "model_context_window", "contextWindow", "context_window"]);
+  if (win !== null && win > 0) state.contextWindowTokens = win;
+  const thresh = numAt(tu, ["autocompactThreshold", "autocompact_threshold", "threshold"]);
+  if (thresh !== null && thresh > 0) state.autocompactThresholdTokens = thresh;
+}
 
 /** Per-thread scratch the reducer needs but components never read. */
 interface Scratch {
@@ -81,6 +148,8 @@ interface Scratch {
   summary: TurnSummary | null;
   /** The cumulative cost at the end of the previous turn. */
   costBefore: number;
+  /** Cumulative token counts at the end of the previous turn (for Codex turn deltas). */
+  tokensBefore: { input: number; cacheRead: number; cacheCreation: number; output: number };
   /** Next item id number: ids never repeat, even once old items are dropped. */
   nextId: number;
   /**
@@ -112,7 +181,19 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      tokensBefore: {
+        input: state.inputTokens ?? 0,
+        cacheRead: state.cacheReadTokens ?? 0,
+        cacheCreation: state.cacheCreationTokens ?? 0,
+        output: state.outputTokens ?? 0,
+      },
+      nextId: state.items.length,
+      turnBase: 0,
+    };
     scratch.set(state, s);
   }
   return s;
@@ -142,6 +223,7 @@ export function continueInNewSession(state: ThreadState): void {
   const s = scratchOf(state);
   s.turnBase = state.turn;
   s.costBefore = 0;
+  s.tokensBefore = { input: 0, cacheRead: 0, cacheCreation: 0, output: 0 };
   s.streams.clear();
   s.summary = null;
   state.lastSeq = 0;
@@ -176,6 +258,10 @@ function newTool(state: ThreadState, id: string, name: string, input: Json, pare
     partialInput: "",
     status: "running",
     result: "",
+    liveOutput: "",
+    liveOutputBytes: 0,
+    outputTruncated: false,
+    outputTotalBytes: null,
     patch: null,
     parentId,
     approval: null,
@@ -255,8 +341,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   const stream = streamOf(s, parent);
   switch (event.type) {
     case "message_start": {
-      stream.messageId = str(obj(event.message)?.id) ?? `m${uid(state)}`;
+      const msg = obj(event.message);
+      stream.messageId = str(msg?.id) ?? `m${uid(state)}`;
       stream.blocks.clear();
+      if (!parent) {
+        const ctx = claudeContextUsed(obj(msg?.usage));
+        if (ctx !== null) state.contextUsedTokens = ctx;
+      }
       break;
     }
     case "content_block_start": {
@@ -314,6 +405,10 @@ function onAssistant(state: ThreadState, line: Json): void {
   if (!message) return;
   const messageId = str(message.id) ?? `m${uid(state)}`;
   const parent = str(line.parent_tool_use_id);
+  if (!parent) {
+    const ctx = claudeContextUsed(obj(message.usage));
+    if (ctx !== null) state.contextUsedTokens = ctx;
+  }
   for (const raw of arr(message.content)) {
     const block = obj(raw);
     if (!block) continue;
@@ -362,7 +457,20 @@ function onUser(state: ThreadState, line: Json): void {
       if (!id) continue;
       const tool = toolById(state, id) ?? newTool(state, id, "tool", {}, str(line.parent_tool_use_id));
       const text = resultText(block.content);
-      tool.result = text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n…` : text;
+      const hostTotalBytes = num(block.mavi_output_bytes);
+      const cutMatch = /\n… \[(\d+) more bytes not shown\]$/.exec(text);
+      const omittedBytes = cutMatch ? Number(cutMatch[1]) : null;
+      const reducerCut = text.length > MAX_RESULT_CHARS;
+      tool.result = reducerCut ? `${text.slice(0, MAX_RESULT_CHARS)}\n…` : text;
+      tool.outputTruncated = hostTotalBytes !== null || omittedBytes !== null || reducerCut;
+      tool.outputTotalBytes =
+        hostTotalBytes !== null
+          ? Math.trunc(hostTotalBytes)
+          : omittedBytes !== null
+            ? text.length + omittedBytes
+            : reducerCut
+              ? text.length
+              : null;
       const isError = block.is_error === true;
       if (!isError) tool.status = "ok";
       else if (tool.approval?.state === "denied") tool.status = "denied";
@@ -424,6 +532,77 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     state.costUsd = total;
     s.costBefore = total;
   }
+  const usage = obj(line.usage);
+  const modelUsage = obj(line.modelUsage);
+  let turnInput: number | null = null;
+  let turnCacheRead: number | null = null;
+  let turnCacheCreation: number | null = null;
+  let turnOutput: number | null = null;
+
+  if (usage) {
+    const uIn = numAt(usage, ["input_tokens", "inputTokens"]);
+    const uCacheRead = numAt(usage, ["cache_read_input_tokens", "cacheReadInputTokens"]);
+    const uCacheCreate = numAt(usage, ["cache_creation_input_tokens", "cacheCreationInputTokens"]);
+    const uOut = numAt(usage, ["output_tokens", "outputTokens"]);
+    if (uIn !== null || uCacheRead !== null || uCacheCreate !== null || uOut !== null) {
+      turnInput = uIn ?? 0;
+      turnCacheRead = uCacheRead ?? 0;
+      turnCacheCreation = uCacheCreate ?? 0;
+      turnOutput = uOut ?? 0;
+    }
+    const iters = arr(usage.iterations);
+    if (iters.length > 0) {
+      const lastCtx = claudeContextUsed(obj(iters[iters.length - 1]));
+      if (lastCtx !== null) state.contextUsedTokens = lastCtx;
+    }
+  }
+
+  if (modelUsage && Object.keys(modelUsage).length > 0) {
+    let totalIn = 0;
+    let totalCacheRead = 0;
+    let totalCacheCreate = 0;
+    let totalOut = 0;
+    let maxWin = 0;
+    for (const rawEntry of Object.values(modelUsage)) {
+      const entry = obj(rawEntry);
+      if (!entry) continue;
+      totalIn += numAt(entry, ["inputTokens", "input_tokens"]) ?? 0;
+      totalCacheRead += numAt(entry, ["cacheReadInputTokens", "cache_read_input_tokens"]) ?? 0;
+      totalCacheCreate += numAt(entry, ["cacheCreationInputTokens", "cache_creation_input_tokens"]) ?? 0;
+      totalOut += numAt(entry, ["outputTokens", "output_tokens"]) ?? 0;
+      const win = numAt(entry, ["contextWindow", "context_window"]);
+      if (win !== null && win > maxWin) maxWin = win;
+    }
+    state.inputTokens = totalIn;
+    state.cacheReadTokens = totalCacheRead;
+    state.cacheCreationTokens = totalCacheCreate;
+    state.outputTokens = totalOut;
+    if (state.contextWindowTokens == null && maxWin > 0) state.contextWindowTokens = maxWin;
+  } else if (turnInput !== null || turnOutput !== null) {
+    state.inputTokens = (state.inputTokens ?? 0) + (turnInput ?? 0);
+    state.cacheReadTokens = (state.cacheReadTokens ?? 0) + (turnCacheRead ?? 0);
+    state.cacheCreationTokens = (state.cacheCreationTokens ?? 0) + (turnCacheCreation ?? 0);
+    state.outputTokens = (state.outputTokens ?? 0) + (turnOutput ?? 0);
+  } else {
+    // Codex reports token_usage via mavi_codex_usage before turn/completed.
+    const dIn = Math.max(0, (state.inputTokens ?? 0) - s.tokensBefore.input);
+    const dCacheRead = Math.max(0, (state.cacheReadTokens ?? 0) - s.tokensBefore.cacheRead);
+    const dCacheCreate = Math.max(0, (state.cacheCreationTokens ?? 0) - s.tokensBefore.cacheCreation);
+    const dOut = Math.max(0, (state.outputTokens ?? 0) - s.tokensBefore.output);
+    if (dIn > 0 || dCacheRead > 0 || dCacheCreate > 0 || dOut > 0) {
+      turnInput = dIn;
+      turnCacheRead = dCacheRead;
+      turnCacheCreation = dCacheCreate;
+      turnOutput = dOut;
+    }
+  }
+  s.tokensBefore = {
+    input: state.inputTokens ?? 0,
+    cacheRead: state.cacheReadTokens ?? 0,
+    cacheCreation: state.cacheCreationTokens ?? 0,
+    output: state.outputTokens ?? 0,
+  };
+
   const interrupted = subtype === "error_during_execution";
   for (const item of state.items) {
     if (item.turn !== state.turn) continue;
@@ -443,6 +622,10 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     interrupted,
     durationMs: num(line.duration_ms),
     costUsd: cost,
+    inputTokens: turnInput,
+    cacheReadTokens: turnCacheRead,
+    cacheCreationTokens: turnCacheCreation,
+    outputTokens: turnOutput,
     summary: s.summary,
     history: line.mavi_history === true,
   };
@@ -655,6 +838,22 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_codex_usage": {
+      const cost = num(line.cost_usd);
+      if (cost !== null) state.costUsd = cost;
+      applyCodexTokenUsage(state, obj(line.token_usage));
+      break;
+    }
+    case "mavi_tool_output_delta": {
+      const toolId = str(line.tool_use_id);
+      const delta = str(line.delta);
+      if (!toolId || !delta) break;
+      const tool = toolById(state, toolId) ?? newTool(state, toolId, "Bash", {}, null);
+      tool.liveOutputBytes = (tool.liveOutputBytes ?? 0) + delta.length;
+      const combined = (tool.liveOutput ?? "") + delta;
+      tool.liveOutput = combined.length > MAX_RESULT_CHARS ? combined.slice(combined.length - MAX_RESULT_CHARS) : combined;
+      break;
+    }
     default:
       break;
   }
@@ -698,6 +897,16 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       return onControlCancel(state, json);
     case "result":
       return onResult(state, json, s);
+    case "autocompact_state": {
+      const ac = obj(json.value);
+      if (ac) {
+        const win = num(ac.effective_window);
+        if (win !== null && win > 0) state.contextWindowTokens = win;
+        const threshold = num(ac.threshold);
+        if (threshold !== null && threshold > 0) state.autocompactThresholdTokens = threshold;
+      }
+      return;
+    }
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {

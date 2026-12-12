@@ -14,6 +14,7 @@ import type {
   MaviProbe,
   MaviReplay,
   MaviSummary,
+  MaviToolOutputPage,
   MaviWorkSummary,
   SummarizeRequest,
 } from "./types";
@@ -79,6 +80,8 @@ export const maviClient = {
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
+  toolOutput: (id: string, toolUseId: string, offset = 0, limit = 65_536) =>
+    invoke<MaviToolOutputPage>("cmd_mavi_tool_output", { id, toolUseId, offset, limit }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),

@@ -22,6 +22,8 @@ export type Row =
       readonly failed: number;
       readonly running: ToolItem | null;
       readonly editedFiles: readonly string[];
+      /** Child subagent tool calls indexed by their parent tool call id. */
+      readonly childTools: Readonly<Record<string, readonly ToolItem[]>>;
     };
 
 export type ToolVerb = "read" | "edit" | "command" | "search" | "web" | "agent" | "plan" | "ask" | "other";
@@ -161,6 +163,17 @@ function lastRunning(tools: readonly ToolItem[]): ToolItem | null {
 }
 
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
+  const childrenByParent = new Map<string, ToolItem[]>();
+  for (const item of items) {
+    if (item.kind === "tool" && item.parentId) {
+      let list = childrenByParent.get(item.parentId);
+      if (!list) {
+        list = [];
+        childrenByParent.set(item.parentId, list);
+      }
+      list.push(item);
+    }
+  }
   const rows: Row[] = [];
   let group: ToolItem[] = [];
   // A group's key names the message row before it and its place after that
@@ -172,11 +185,16 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
     if (!group.length) return;
     const tools = group;
     const edited: string[] = [];
+    const childTools: Record<string, readonly ToolItem[]> = {};
     for (const tool of tools) {
       const path = toolPath(tool);
       if (path && isEditTool(tool.name)) {
         const short = shortPath(path, root);
         if (!edited.includes(short)) edited.push(short);
+      }
+      const children = childrenByParent.get(tool.id);
+      if (children?.length) {
+        childTools[tool.id] = children;
       }
     }
     rows.push({
@@ -187,6 +205,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       failed: tools.filter((t) => t.status === "error" || t.status === "denied").length,
       running: lastRunning(tools),
       editedFiles: edited,
+      childTools,
     });
     group = [];
   };
