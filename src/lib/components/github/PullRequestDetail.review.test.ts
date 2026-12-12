@@ -84,4 +84,86 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("renders grouped remote GitHub review threads under anchored lines separately from local draft notes", () => {
+    reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      snippet: "if (!ok) throw new Error('bad');",
+      note: "Local draft for agent",
+    });
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        comments: reviewCommentsStore.forScope("pr:/repo#42"),
+        remoteThreads: [
+          {
+            root_id: 200,
+            path: "src/auth.ts",
+            line: 11,
+            original_line: 11,
+            side: "RIGHT",
+            comments: [
+              {
+                id: 200,
+                in_reply_to_id: null,
+                path: "src/auth.ts",
+                line: 11,
+                original_line: 11,
+                side: "RIGHT",
+                author: "maya-patel",
+                body: "Consider throwing a typed error here.",
+                body_truncated: false,
+                created_at: "2026-12-09T10:00:00Z",
+                updated_at: "2026-12-09T10:00:00Z",
+                html_url: "https://github.com/acme/repo/pull/42#discussion_r200",
+              },
+              {
+                id: 201,
+                in_reply_to_id: 200,
+                path: "src/auth.ts",
+                line: 11,
+                original_line: 11,
+                side: "RIGHT",
+                author: "alex-chen",
+                body: "Agreed, `AuthError` fits well.",
+                body_truncated: false,
+                created_at: "2026-12-09T10:05:00Z",
+                updated_at: "2026-12-09T10:05:00Z",
+                html_url: "https://github.com/acme/repo/pull/42#discussion_r201",
+              },
+            ],
+          },
+        ],
+        onAddComment: () => {},
+        onRemoveComment: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-remote-thread"');
+    expect(body).toContain('data-testid="unified-inline-comment"');
+    expect(body).toContain('data-testid="unified-file-remote-thread-count"');
+    expect(body).toContain("maya-patel");
+    expect(body).toContain("alex-chen");
+    expect(body).toContain("Consider throwing a typed error here.");
+    expect(body).toContain("Local draft for agent");
+    // REST API does not expose isResolved; never fabricate resolved labels.
+    expect(body).not.toMatch(/resolved/i);
+  });
+
+  it("wires PullRequestDetail Overview, Conversation, and Files tabs through MarkdownBody and cmd_github_pr_review_comments", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('import MarkdownBody from "../MarkdownBody.svelte";');
+    expect(prSource).toContain('data-testid="pr-tab-conversation"');
+    expect(prSource).toContain('data-testid="pr-conversation-panel"');
+    expect(prSource).toContain('data-testid="pr-overview-body"');
+    expect(prSource).toContain('invoke<PullRequestReviewCommentsReport>("cmd_github_pr_review_comments"');
+    expect(prSource).toContain('data-testid="pr-unanchored-threads-panel"');
+    expect(prSource).toContain('data-testid="pr-review-threads-error"');
+    expect(prSource).not.toContain("isResolved");
+  });
 });

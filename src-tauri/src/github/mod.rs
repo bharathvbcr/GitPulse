@@ -2795,6 +2795,32 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One top-level issue comment on a pull request, from `gh pr view --json comments`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    /// True when `body` was cut at [`PR_COMMENT_BODY_DISPLAY_BYTES`].
+    pub body_truncated: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub url: String,
+}
+
+/// One submitted pull request review summary, from `gh pr view --json reviews`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReview {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    /// True when `body` was cut at [`PR_COMMENT_BODY_DISPLAY_BYTES`].
+    pub body_truncated: bool,
+    /// GitHub review state (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`).
+    pub state: String,
+    pub submitted_at: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,10 +2849,71 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Top-level pull request issue comments, capped at [`MAX_PR_VIEW_COMMENTS`].
+    pub comments: Vec<PullRequestComment>,
+    /// True when more top-level comments existed than [`MAX_PR_VIEW_COMMENTS`].
+    pub comments_truncated: bool,
+    /// Submitted pull request reviews, capped at [`MAX_PR_VIEW_REVIEWS`].
+    pub reviews: Vec<PullRequestReview>,
+    /// True when more submitted reviews existed than [`MAX_PR_VIEW_REVIEWS`].
+    pub reviews_truncated: bool,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+/// How much of any single PR comment or review body the detail view carries.
+pub const PR_COMMENT_BODY_DISPLAY_BYTES: usize = 8 * 1024;
+/// Cap on top-level PR comments returned by `cmd_github_pr_view`.
+pub const MAX_PR_VIEW_COMMENTS: usize = 100;
+/// Cap on submitted PR reviews returned by `cmd_github_pr_view`.
+pub const MAX_PR_VIEW_REVIEWS: usize = 100;
+/// Cap on REST inline review comments returned by `cmd_github_pr_review_comments`.
+pub const MAX_PR_REVIEW_COMMENTS: usize = 100;
+
+/// Sanitizes a GitHub Markdown body and truncates it on a UTF-8 char boundary
+/// when it exceeds `max_bytes`.
+fn truncate_gh_body(body: &str, max_bytes: usize) -> (String, bool) {
+    let clean = sanitize_gh_body(body);
+    if clean.len() > max_bytes {
+        let mut cut = max_bytes;
+        while !clean.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (clean[..cut].to_string(), true)
+    } else {
+        (clean, false)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrComment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrReview {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    state: String,
+    #[serde(rename = "submittedAt", default)]
+    submitted_at: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2946,10 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    comments: Option<Vec<GhPrComment>>,
+    #[serde(default)]
+    reviews: Option<Vec<GhPrReview>>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,24 +2961,61 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews",
     ]
 }
 
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
-    let clean_body = sanitize_gh_body(&pr.body);
-    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
-    let body = if body_truncated {
-        let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !clean_body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        clean_body[..cut].to_string()
-    } else {
-        clean_body
-    };
+    let (body, body_truncated) = truncate_gh_body(&pr.body, PR_BODY_DISPLAY_BYTES);
+
+    let raw_comments = pr.comments.unwrap_or_default();
+    let comments_truncated = raw_comments.len() > MAX_PR_VIEW_COMMENTS;
+    let comments = raw_comments
+        .into_iter()
+        .take(MAX_PR_VIEW_COMMENTS)
+        .map(|item| {
+            let (comment_body, truncated) =
+                truncate_gh_body(&item.body, PR_COMMENT_BODY_DISPLAY_BYTES);
+            PullRequestComment {
+                id: item.id,
+                author: item.author.map(|a| a.login).unwrap_or_default(),
+                body: comment_body,
+                body_truncated: truncated,
+                created_at: item.created_at,
+                updated_at: item.updated_at,
+                url: item.url,
+            }
+        })
+        .collect();
+
+    // Exclude PENDING reviews because they are unsubmitted drafts rather than
+    // published verdicts, matching `earliest_review`.
+    let submitted_reviews: Vec<GhPrReview> = pr
+        .reviews
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|review| !review.state.eq_ignore_ascii_case("PENDING"))
+        .collect();
+    let reviews_truncated = submitted_reviews.len() > MAX_PR_VIEW_REVIEWS;
+    let reviews = submitted_reviews
+        .into_iter()
+        .take(MAX_PR_VIEW_REVIEWS)
+        .map(|item| {
+            let (review_body, truncated) =
+                truncate_gh_body(&item.body, PR_COMMENT_BODY_DISPLAY_BYTES);
+            PullRequestReview {
+                id: item.id,
+                author: item.author.map(|a| a.login).unwrap_or_default(),
+                body: review_body,
+                body_truncated: truncated,
+                state: item.state,
+                submitted_at: item.submitted_at.unwrap_or_default(),
+            }
+        })
+        .collect();
+
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2907,6 +3035,10 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        comments,
+        comments_truncated,
+        reviews,
+        reviews_truncated,
     })
 }
 
@@ -3164,6 +3296,217 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// One inline pull-request review comment returned by the GitHub REST API.
+///
+/// Both `line` (position in the current head diff, `None` when outdated) and
+/// `original_line` (position when the comment was authored) are preserved so
+/// the UI can anchor current comments inline and surface outdated ones with
+/// their original location.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestRestComment {
+    pub id: u64,
+    pub in_reply_to_id: Option<u64>,
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    pub side: String,
+    pub author: String,
+    pub body: String,
+    /// True when `body` was cut at [`PR_COMMENT_BODY_DISPLAY_BYTES`].
+    pub body_truncated: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub html_url: String,
+}
+
+/// A root inline review comment and its chronological replies stitched via
+/// `in_reply_to_id`. The GitHub REST endpoint does not expose thread
+/// `isResolved` status, so no resolved field is invented here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommentThread {
+    pub root_id: u64,
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    pub side: String,
+    pub comments: Vec<PullRequestRestComment>,
+}
+
+/// Wire payload of `cmd_github_pr_review_comments`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewCommentsReport {
+    pub threads: Vec<PullRequestCommentThread>,
+    /// True when the REST response reached [`MAX_PR_REVIEW_COMMENTS`] and
+    /// additional inline comments may exist on later pages.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPullRequestRestComment {
+    id: u64,
+    #[serde(default)]
+    in_reply_to_id: Option<u64>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    original_line: Option<u64>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    user: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    html_url: String,
+}
+
+fn normalize_comment_side(side: Option<&str>) -> String {
+    match side.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("LEFT") => "LEFT".to_string(),
+        _ => "RIGHT".to_string(),
+    }
+}
+
+/// Pure REST endpoint path for listing inline review comments on one PR.
+/// Always paired with [`capture_gh_api`] (which uses [`api_host_flags`] and
+/// never passes `--repo`).
+pub fn pr_review_comments_endpoint(
+    remote: &GitHubRepoRef,
+    number: u64,
+) -> Result<String, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    Ok(format!(
+        "repos/{}/{}/pulls/{number}/comments?per_page={MAX_PR_REVIEW_COMMENTS}",
+        remote.owner, remote.name
+    ))
+}
+
+/// Parses a GitHub REST `/pulls/{number}/comments` JSON array, bounds count
+/// and body bytes, and stitches replies under their root comment ID.
+pub fn parse_pr_review_comments(stdout: &[u8]) -> Result<PullRequestReviewCommentsReport, String> {
+    let raw: Vec<GhPullRequestRestComment> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh pull-request review comments: {e}"))?;
+    let truncated = raw.len() >= MAX_PR_REVIEW_COMMENTS;
+
+    let comments: Vec<PullRequestRestComment> = raw
+        .into_iter()
+        .take(MAX_PR_REVIEW_COMMENTS)
+        .map(|item| {
+            let (body, body_truncated) =
+                truncate_gh_body(&item.body, PR_COMMENT_BODY_DISPLAY_BYTES);
+            PullRequestRestComment {
+                id: item.id,
+                in_reply_to_id: item.in_reply_to_id,
+                path: item.path,
+                line: item.line,
+                original_line: item.original_line,
+                side: normalize_comment_side(item.side.as_deref()),
+                author: item.user.map(|u| u.login).unwrap_or_default(),
+                body,
+                body_truncated,
+                created_at: item.created_at,
+                updated_at: item.updated_at,
+                html_url: item.html_url,
+            }
+        })
+        .collect();
+
+    let parent_by_id: std::collections::HashMap<u64, Option<u64>> =
+        comments.iter().map(|c| (c.id, c.in_reply_to_id)).collect();
+    let max_hops = comments.len();
+
+    let resolve_root = |start_id: u64| -> u64 {
+        let mut current = start_id;
+        let mut hops = 0usize;
+        while let Some(Some(parent)) = parent_by_id.get(&current) {
+            if !parent_by_id.contains_key(parent) || *parent == current || hops >= max_hops {
+                break;
+            }
+            current = *parent;
+            hops += 1;
+        }
+        current
+    };
+
+    let mut grouped: std::collections::BTreeMap<u64, Vec<PullRequestRestComment>> =
+        std::collections::BTreeMap::new();
+    for comment in comments {
+        let root_id = resolve_root(comment.id);
+        grouped.entry(root_id).or_default().push(comment);
+    }
+
+    let mut threads: Vec<PullRequestCommentThread> = grouped
+        .into_iter()
+        .filter_map(|(root_id, mut list)| {
+            if list.is_empty() {
+                return None;
+            }
+            list.sort_by(|a, b| {
+                let a_is_root = a.id == root_id;
+                let b_is_root = b.id == root_id;
+                b_is_root
+                    .cmp(&a_is_root)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let first = &list[0];
+            Some(PullRequestCommentThread {
+                root_id,
+                path: first.path.clone(),
+                line: first.line,
+                original_line: first.original_line,
+                side: first.side.clone(),
+                comments: list,
+            })
+        })
+        .collect();
+
+    threads.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| {
+                a.line
+                    .or(a.original_line)
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.line.or(b.original_line).unwrap_or(u64::MAX))
+            })
+            .then_with(|| a.root_id.cmp(&b.root_id))
+    });
+
+    Ok(PullRequestReviewCommentsReport { threads, truncated })
+}
+
+/// Fetches inline pull request review comments via GitHub REST API and groups
+/// replies under their root comment ID. Read-only.
+pub fn fetch_pull_request_review_comments(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestReviewCommentsReport, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = pr_review_comments_endpoint(&remote, number)?;
+    let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    parse_pr_review_comments(&out.stdout).map_err(CommandError::from)
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
@@ -6430,5 +6773,162 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_reads_and_bounds_comments_and_reviews() {
+        let long_comment = format!("{}é", "c".repeat(PR_COMMENT_BODY_DISPLAY_BYTES - 1));
+        let mut raw_comments = Vec::new();
+        for idx in 0..(MAX_PR_VIEW_COMMENTS + 5) {
+            raw_comments.push(serde_json::json!({
+                "id": format!("IC_{idx}"),
+                "author": if idx == 0 { serde_json::json!({"login": "alice"}) } else { serde_json::Value::Null },
+                "body": if idx == 0 { long_comment.clone() } else { format!("Comment {idx}") },
+                "createdAt": format!("2026-12-09T10:{:02}:00Z", idx % 60),
+                "updatedAt": format!("2026-12-09T10:{:02}:00Z", idx % 60),
+                "url": format!("https://github.com/acme/repo/pull/5#issuecomment-{idx}")
+            }));
+        }
+        let json = serde_json::json!({
+            "number": 5, "title": "T", "state": "OPEN", "url": "https://github.com/acme/repo/pull/5",
+            "isDraft": false, "author": {"login": "ada"}, "headRefName": "feat", "baseRefName": "main",
+            "headRefOid": "b".repeat(40), "body": "PR description", "additions": 3, "deletions": 1, "changedFiles": 2,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+            "statusCheckRollup": [],
+            "comments": raw_comments,
+            "reviews": [
+                {
+                    "id": "PRR_pending",
+                    "author": {"login": "draft-reviewer"},
+                    "body": "Work in progress",
+                    "state": "PENDING",
+                    "submittedAt": null
+                },
+                {
+                    "id": "PRR_1",
+                    "author": {"login": "bob"},
+                    "body": "Looks great!",
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-09T11:00:00Z"
+                }
+            ]
+        });
+
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert!(detail.comments_truncated);
+        assert_eq!(detail.comments.len(), MAX_PR_VIEW_COMMENTS);
+        assert_eq!(detail.comments[0].author, "alice");
+        assert!(detail.comments[0].body_truncated);
+        assert_eq!(
+            detail.comments[0].body.len(),
+            PR_COMMENT_BODY_DISPLAY_BYTES - 1
+        );
+        assert_eq!(detail.comments[1].author, "");
+        assert!(!detail.reviews_truncated);
+        assert_eq!(detail.reviews.len(), 1);
+        assert_eq!(detail.reviews[0].id, "PRR_1");
+        assert_eq!(detail.reviews[0].state, "APPROVED");
+        assert_eq!(detail.reviews[0].author, "bob");
+    }
+
+    #[test]
+    fn parse_pr_review_comments_stitches_replies_preserves_original_line_and_bounds_bodies() {
+        let long_body = format!("{}é", "r".repeat(PR_COMMENT_BODY_DISPLAY_BYTES - 1));
+        let payload = serde_json::json!([
+            {
+                "id": 202,
+                "in_reply_to_id": 200,
+                "path": "src-tauri/src/github/mod.rs",
+                "line": 2914,
+                "original_line": 2914,
+                "side": "RIGHT",
+                "user": { "login": "alex-chen" },
+                "body": long_body,
+                "created_at": "2026-12-09T10:12:00Z",
+                "updated_at": "2026-12-09T10:12:00Z",
+                "html_url": "https://github.com/acme/repo/pull/142#discussion_r202"
+            },
+            {
+                "id": 300,
+                "in_reply_to_id": null,
+                "path": "src/lib/github/prActions.ts",
+                "line": null,
+                "original_line": 104,
+                "side": "LEFT",
+                "user": { "login": "maya-patel" },
+                "body": "Outdated comment on old hunk.",
+                "created_at": "2026-12-09T09:50:00Z",
+                "updated_at": "2026-12-09T09:50:00Z",
+                "html_url": "https://github.com/acme/repo/pull/142#discussion_r300"
+            },
+            {
+                "id": 200,
+                "in_reply_to_id": null,
+                "path": "src-tauri/src/github/mod.rs",
+                "line": 2914,
+                "original_line": 2910,
+                "side": "RIGHT",
+                "user": { "login": "maya-patel" },
+                "body": "Should we check if worktree path was removed?",
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z",
+                "html_url": "https://github.com/acme/repo/pull/142#discussion_r200"
+            },
+            {
+                "id": 201,
+                "in_reply_to_id": 200,
+                "path": "src-tauri/src/github/mod.rs",
+                "line": 2914,
+                "original_line": 2914,
+                "side": "RIGHT",
+                "user": { "login": "sam" },
+                "body": "Seconding this question.",
+                "created_at": "2026-12-09T10:05:00Z",
+                "updated_at": "2026-12-09T10:05:00Z",
+                "html_url": "https://github.com/acme/repo/pull/142#discussion_r201"
+            }
+        ])
+        .to_string();
+
+        let report = parse_pr_review_comments(payload.as_bytes()).unwrap();
+        assert!(!report.truncated);
+        assert_eq!(report.threads.len(), 2);
+
+        // Sorted alphabetically by path: src-tauri/... before src/...
+        assert_eq!(report.threads[0].root_id, 200);
+        assert_eq!(report.threads[0].path, "src-tauri/src/github/mod.rs");
+        assert_eq!(report.threads[0].line, Some(2914));
+        assert_eq!(report.threads[0].original_line, Some(2910));
+        assert_eq!(report.threads[0].side, "RIGHT");
+        let ids: Vec<u64> = report.threads[0].comments.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![200, 201, 202]);
+        assert!(report.threads[0].comments[2].body_truncated);
+        assert_eq!(
+            report.threads[0].comments[2].body.len(),
+            PR_COMMENT_BODY_DISPLAY_BYTES - 1
+        );
+
+        // Outdated thread keeps line = None and preserves original_line = Some(104).
+        assert_eq!(report.threads[1].root_id, 300);
+        assert_eq!(report.threads[1].path, "src/lib/github/prActions.ts");
+        assert_eq!(report.threads[1].line, None);
+        assert_eq!(report.threads[1].original_line, Some(104));
+        assert_eq!(report.threads[1].side, "LEFT");
+        assert_eq!(report.threads[1].comments.len(), 1);
+
+        let remote = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        assert_eq!(
+            pr_review_comments_endpoint(&remote, 142).unwrap(),
+            "repos/acme/repo/pulls/142/comments?per_page=100"
+        );
+        assert!(pr_review_comments_endpoint(&remote, 0).is_err());
+        assert_eq!(
+            api_host_flags(&remote),
+            vec!["--hostname", "git.corp.example"]
+        );
     }
 }

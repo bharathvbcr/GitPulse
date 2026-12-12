@@ -22,9 +22,24 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestCommentThread,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestReviewCommentsReport,
+  } from "../../github/types";
+  import {
+    buildPrConversationTimeline,
+    formatIsoRelative,
+    formatReviewState,
+    partitionReviewThreads,
+  } from "../../github/prThreads";
   import { shortHash } from "../../format";
+  import MarkdownBody from "../MarkdownBody.svelte";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import { ChevronDown, ChevronRight, MessageSquare } from "@lucide/svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,13 +186,27 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "conversation" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
+  let reviewThreads = $state<PullRequestCommentThread[]>([]);
+  let reviewThreadsTruncated = $state(false);
+  let reviewThreadsLoading = $state(false);
+  let reviewThreadsError = $state<string | null>(null);
+  let reviewThreadsGuard: AsyncGuard | null = null;
+  let loadedReviewThreadsKey = "";
+  let unanchoredPanelOpen = $state(false);
   let sendingComments = $state(false);
+
+  const conversationEntries = $derived(detail ? buildPrConversationTimeline(detail) : []);
+  const partitionedThreads = $derived(
+    diff ? partitionReviewThreads(diff.patch, reviewThreads) : { anchored: [], unanchored: reviewThreads },
+  );
+  const anchoredThreads = $derived(partitionedThreads.anchored);
+  const unanchoredThreads = $derived(partitionedThreads.unanchored);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,28 +264,76 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function loadReviewComments(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedReviewThreadsKey === key) return;
+    reviewThreadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    reviewThreadsGuard = guard;
+    reviewThreadsLoading = true;
+    reviewThreadsError = null;
+    try {
+      const report = await invoke<PullRequestReviewCommentsReport>("cmd_github_pr_review_comments", {
+        repoPath,
+        number,
+      });
+      if (guard.isLive()) {
+        reviewThreads = report.threads;
+        reviewThreadsTruncated = report.truncated;
+        loadedReviewThreadsKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        reviewThreadsError = failure("load", `#${number} inline review comments`, error);
+      }
+    } finally {
+      if (guard.isLive()) reviewThreadsLoading = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "conversation" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadReviewComments();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    reviewThreadsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    reviewThreads = [];
+    reviewThreadsTruncated = false;
+    reviewThreadsLoading = false;
+    reviewThreadsError = null;
+    loadedReviewThreadsKey = "";
+    unanchoredPanelOpen = false;
     return () => {
       diffGuard?.cancel();
+      reviewThreadsGuard?.cancel();
     };
   });
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
-      void loadDiff();
+    if (activeTab === "files" && detail) {
+      if (loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
+        void loadDiff();
+      }
+      if (
+        loadedReviewThreadsKey !== "" &&
+        loadedReviewThreadsKey !== key &&
+        !reviewThreadsLoading &&
+        !reviewThreadsError
+      ) {
+        void loadReviewComments();
+      }
     }
   });
 </script>
@@ -302,8 +379,28 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "conversation"}
+        data-active={activeTab === "conversation" ? "true" : "false"}
+        data-testid="pr-tab-conversation"
+        onclick={() => selectTab("conversation")}
+      >
+        {#if macos && activeTab === "conversation"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Conversation ({conversationEntries.length})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
+        data-testid="pr-tab-files"
         onclick={() => selectTab("files")}
       >
         {#if macos && activeTab === "files"}
@@ -317,7 +414,139 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "conversation"}
+      <div class="space-y-2" data-testid="pr-conversation-panel">
+        {#if detail.comments_truncated || detail.reviews_truncated}
+          <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-textPrimary">
+            Showing the first {detail.comments?.length ?? 0} comments and {detail.reviews?.length ?? 0} reviews; open on GitHub to view the full conversation.
+          </div>
+        {/if}
+        {#if conversationEntries.length === 0}
+          <div class="rounded border border-edge bg-surface/50 px-3 py-3 text-micro text-textMuted italic" data-testid="pr-conversation-empty">
+            No comments or reviews yet.
+          </div>
+        {:else}
+          {#each conversationEntries as entry (entry.kind === "comment" ? `c:${entry.comment.id}` : `r:${entry.review.id}`)}
+            {#if entry.kind === "review"}
+              {@const badge = formatReviewState(entry.review.state)}
+              <div class="rounded-lg border border-edge bg-surface/70 px-3 py-2 space-y-1.5" data-testid="pr-conversation-review">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-micro">
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <span class="font-medium text-textPrimary truncate">{entry.review.author || "unknown"}</span>
+                    <span class="gp-chip" data-tone={badge.tone}>{badge.label}</span>
+                  </span>
+                  {#if entry.review.submitted_at}
+                    <span class="text-textMuted font-mono shrink-0">{formatIsoRelative(entry.review.submitted_at)}</span>
+                  {/if}
+                </div>
+                {#if entry.review.body.trim()}
+                  <MarkdownBody
+                    source={entry.review.body}
+                    class="text-xs text-textPrimary/90 font-sans leading-relaxed"
+                  />
+                  {#if entry.review.body_truncated}
+                    <div class="text-micro text-warn">Review body truncated; open on GitHub to read the rest.</div>
+                  {/if}
+                {/if}
+              </div>
+            {:else}
+              <div class="rounded-lg border border-edge bg-background/70 px-3 py-2 space-y-1.5" data-testid="pr-conversation-comment">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-micro">
+                  <span class="font-medium text-textPrimary truncate">{entry.comment.author || "unknown"}</span>
+                  {#if entry.comment.created_at}
+                    <span class="text-textMuted font-mono shrink-0">{formatIsoRelative(entry.comment.created_at)}</span>
+                  {/if}
+                </div>
+                {#if entry.comment.body.trim()}
+                  <MarkdownBody
+                    source={entry.comment.body}
+                    class="text-xs text-textPrimary/90 font-sans leading-relaxed"
+                  />
+                  {#if entry.comment.body_truncated}
+                    <div class="text-micro text-warn">Comment truncated; open on GitHub to read the rest.</div>
+                  {/if}
+                {:else}
+                  <div class="text-micro text-textMuted italic">Empty comment.</div>
+                {/if}
+              </div>
+            {/if}
+          {/each}
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
+      {#if reviewThreadsError}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-review-threads-error">
+          <span class="min-w-0 flex-1">{reviewThreadsError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadReviewComments(true)}>Try again</button>
+        </div>
+      {/if}
+      {#if reviewThreadsTruncated}
+        <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-textPrimary">
+          Showing the first 100 inline review comments from GitHub; open on GitHub to view any remaining threads.
+        </div>
+      {/if}
+      {#if unanchoredThreads.length > 0}
+        <div class="rounded-lg border border-edge bg-surface/80 overflow-hidden" data-testid="pr-unanchored-threads-panel">
+          <button
+            type="button"
+            class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-micro hover:bg-background/60 transition-colors"
+            aria-expanded={unanchoredPanelOpen}
+            data-testid="pr-unanchored-threads-toggle"
+            onclick={() => (unanchoredPanelOpen = !unanchoredPanelOpen)}
+          >
+            <span class="flex items-center gap-1.5 font-medium text-textPrimary">
+              {#if unanchoredPanelOpen}
+                <ChevronDown size={13} class="text-textMuted shrink-0" />
+              {:else}
+                <ChevronRight size={13} class="text-textMuted shrink-0" />
+              {/if}
+              <MessageSquare size={12} class="text-textMuted shrink-0" />
+              <span>Outdated or unanchored review threads ({unanchoredThreads.length})</span>
+            </span>
+            <span class="text-textMuted font-mono">
+              {unanchoredPanelOpen ? "Hide" : "Show"}
+            </span>
+          </button>
+          {#if unanchoredPanelOpen}
+            <div class="p-2.5 pt-1 space-y-2 max-h-72 overflow-y-auto" data-testid="pr-unanchored-threads-list">
+              {#each unanchoredThreads as thread (thread.root_id)}
+                <div class="rounded border border-edge bg-background/80 px-2.5 py-2 space-y-1.5" data-testid="pr-unanchored-thread-item">
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted font-mono">
+                    <span class="truncate">
+                      {thread.path}{#if thread.line != null}:{thread.line}{:else if thread.original_line != null} (original line {thread.original_line}){/if}
+                    </span>
+                    <span class="flex items-center gap-1.5 shrink-0">
+                      {#if thread.line == null}
+                        <span class="gp-chip" data-tone="neutral">outdated</span>
+                      {/if}
+                      <span class="gp-chip" data-tone="neutral">{thread.side}</span>
+                    </span>
+                  </div>
+                  <div class="space-y-2">
+                    {#each thread.comments as comment, cIdx (comment.id)}
+                      <div class={cIdx > 0 ? "ml-2 px-2.5 py-1.5 rounded-md bg-surface/70 space-y-1" : "space-y-1"}>
+                        <div class="flex items-center justify-between gap-2 text-micro">
+                          <span class="font-medium text-textPrimary">{comment.author || "unknown"}</span>
+                          {#if comment.created_at}
+                            <span class="text-textMuted font-mono">{formatIsoRelative(comment.created_at)}</span>
+                          {/if}
+                        </div>
+                        <MarkdownBody
+                          source={comment.body}
+                          class="text-micro text-textPrimary/90 font-sans leading-relaxed"
+                        />
+                        {#if comment.body_truncated}
+                          <div class="text-micro text-warn">Comment truncated; open on GitHub to read the rest.</div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -369,13 +598,19 @@
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
+          remoteThreads={anchoredThreads}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
         />
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
+      <div class="max-h-48 overflow-auto" data-testid="pr-overview-body">
+        <MarkdownBody
+          source={detail.body}
+          class="text-xs text-textPrimary/90 font-sans leading-relaxed"
+        />
+      </div>
       {#if detail.body_truncated}
         <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
       {/if}

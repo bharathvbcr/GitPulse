@@ -204,6 +204,27 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestComment` in src-tauri/src/github/mod.rs (`gh pr view --json comments`). */
+export interface PullRequestComment {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  updated_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReview` in src-tauri/src/github/mod.rs (`gh pr view --json reviews`). */
+export interface PullRequestReview {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  state: string;
+  submitted_at: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +246,10 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  comments: PullRequestComment[];
+  comments_truncated: boolean;
+  reviews: PullRequestReview[];
+  reviews_truncated: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -233,6 +258,38 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PullRequestRestComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestRestComment {
+  id: number;
+  in_reply_to_id: number | null;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  updated_at: string;
+  html_url: string;
+}
+
+/** Mirrors `PullRequestCommentThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommentThread {
+  root_id: number;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: string;
+  comments: PullRequestRestComment[];
+}
+
+/** Mirrors `PullRequestReviewCommentsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewCommentsReport {
+  threads: PullRequestCommentThread[];
+  truncated: boolean;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

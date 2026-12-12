@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquare, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PullRequestCommentThread } from "../github/types";
+  import { formatIsoRelative, remoteAnchorKey } from "../github/prThreads";
+  import MarkdownBody from "./MarkdownBody.svelte";
 
   interface Props {
     patch: string;
@@ -11,6 +14,8 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    /** Remote GitHub inline review threads anchored to lines in this diff. */
+    remoteThreads?: readonly PullRequestCommentThread[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
   }
@@ -23,6 +28,7 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    remoteThreads = [],
     onAddComment,
     onRemoveComment,
   }: Props = $props();
@@ -58,6 +64,56 @@
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  const remoteThreadsByAnchor = $derived.by(() => {
+    const map = new Map<string, PullRequestCommentThread[]>();
+    for (const thread of remoteThreads) {
+      if (thread.line == null || thread.line <= 0) continue;
+      const key = remoteAnchorKey(thread.path, thread.side, thread.line);
+      const list = map.get(key);
+      if (list) list.push(thread);
+      else map.set(key, [thread]);
+    }
+    return map;
+  });
+
+  const remoteThreadCountByFile = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const thread of remoteThreads) {
+      counts.set(thread.path, (counts.get(thread.path) ?? 0) + 1);
+    }
+    return counts;
+  });
+
+  function remoteThreadsForLine(
+    filePath: string,
+    kind: "add" | "del" | "ctx" | "meta",
+    oldLine: number | null,
+    newLine: number | null,
+  ): PullRequestCommentThread[] {
+    if (remoteThreads.length === 0 || kind === "meta") return [];
+    if (kind === "del") {
+      return oldLine != null && oldLine > 0
+        ? (remoteThreadsByAnchor.get(remoteAnchorKey(filePath, "LEFT", oldLine)) ?? [])
+        : [];
+    }
+    if (kind === "add") {
+      return newLine != null && newLine > 0
+        ? (remoteThreadsByAnchor.get(remoteAnchorKey(filePath, "RIGHT", newLine)) ?? [])
+        : [];
+    }
+    const left =
+      oldLine != null && oldLine > 0
+        ? (remoteThreadsByAnchor.get(remoteAnchorKey(filePath, "LEFT", oldLine)) ?? [])
+        : [];
+    const right =
+      newLine != null && newLine > 0
+        ? (remoteThreadsByAnchor.get(remoteAnchorKey(filePath, "RIGHT", newLine)) ?? [])
+        : [];
+    if (left.length === 0) return right;
+    if (right.length === 0) return left;
+    return [...left, ...right];
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -223,6 +279,12 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if (remoteThreadCountByFile.get(file.path) ?? 0) > 0}
+                {@const threadCount = remoteThreadCountByFile.get(file.path) ?? 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-remote-thread-count">
+                  {threadCount} {threadCount === 1 ? "thread" : "threads"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -267,6 +329,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineRemoteThreads = remoteThreadsForLine(file.path, line.kind, line.oldLine, line.newLine)}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,6 +365,43 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineRemoteThreads as thread (thread.root_id)}
+                        <div
+                          class="mx-4 my-1.5 rounded-lg border border-edge bg-surface/90 px-3 py-2 font-sans text-micro text-textPrimary space-y-2"
+                          data-testid="unified-remote-thread"
+                          data-thread-id={thread.root_id}
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2 text-textMuted">
+                            <span class="inline-flex items-center gap-1.5 font-mono">
+                              <MessageSquare size={11} class="text-textMuted shrink-0" />
+                              <span>{thread.path}:{thread.line}</span>
+                              <span class="gp-chip" data-tone="neutral">{thread.side}</span>
+                            </span>
+                            <span class="font-mono">
+                              {thread.comments.length} {thread.comments.length === 1 ? "comment" : "comments"}
+                            </span>
+                          </div>
+                          <div class="space-y-2">
+                            {#each thread.comments as comment, cIdx (comment.id)}
+                              <div class={cIdx > 0 ? "ml-2 px-2.5 py-1.5 rounded-md bg-background/60 space-y-1" : "space-y-1"}>
+                                <div class="flex items-center justify-between gap-2">
+                                  <span class="font-medium text-textPrimary">{comment.author || "unknown"}</span>
+                                  {#if comment.created_at}
+                                    <span class="text-textMuted font-mono">{formatIsoRelative(comment.created_at)}</span>
+                                  {/if}
+                                </div>
+                                <MarkdownBody
+                                  source={comment.body}
+                                  class="text-micro text-textPrimary/90 font-sans leading-relaxed"
+                                />
+                                {#if comment.body_truncated}
+                                  <div class="text-micro text-warn">Comment truncated; open on GitHub to read the rest.</div>
+                                {/if}
+                              </div>
+                            {/each}
+                          </div>
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">

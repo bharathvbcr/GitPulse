@@ -199,6 +199,14 @@
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
+          comments: [], comments_truncated: false, reviews: [], reviews_truncated: false,
+        }),
+        cmd_github_pr_review_comments: () => ({ threads: [], truncated: false }),
+        cmd_markdown_render: (a) => ({
+          html: `<p>${a.text.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`,
+          headings: [],
+          frontmatter: [],
+          omittedBytes: 0,
         }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
