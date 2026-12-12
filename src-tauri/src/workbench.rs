@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 pub(crate) mod agent_models;
 #[doc(hidden)]
@@ -1476,6 +1476,7 @@ fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
 #[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_launch_terminal(
+    window: tauri::Window,
     state: State<'_, WorkbenchState>,
     terminals: State<'_, crate::terminal::TerminalSessions>,
     app: tauri::AppHandle,
@@ -1486,10 +1487,29 @@ pub async fn cmd_workbench_launch_terminal(
     let reservation = state.admit().await?;
     let state = state.inner().clone();
     let terminals = terminals.inner().clone();
+    let owner_window = window.label().to_owned();
     let output = crate::terminal::OutputSink::channel(on_output);
     tauri::async_runtime::spawn_blocking(move || {
         let _reservation = reservation;
-        terminal_run::spawn(&app, &terminals, &state, launch, output)
+        let spawned = terminal_run::spawn_in_window(
+            &app,
+            &terminals,
+            &state,
+            launch,
+            output,
+            Some(owner_window.clone()),
+        )?;
+        if owner_window != "main" && app.get_webview_window(&owner_window).is_none() {
+            let summary = crate::terminal::teardown_window_sessions(&terminals, &owner_window);
+            if !summary.killed.is_empty() {
+                terminals.session_ledger().emit_view(&app);
+            }
+            return Err(WorkbenchError::new(
+                "window_closed",
+                "The window that requested this terminal was closed.",
+            ));
+        }
+        Ok(spawned)
     })
     .await
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?

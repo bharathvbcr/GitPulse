@@ -4370,6 +4370,26 @@ pub struct WindowTeardownSummary {
     pub detached: Vec<String>,
 }
 
+/// Returns whether `session_id` is currently owned by `window_label`.
+fn session_is_owned_by_window(
+    state: &TerminalSessions,
+    session_id: &str,
+    window_label: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        state.host.is_owned_by_window(session_id, window_label)
+    }
+    #[cfg(not(unix))]
+    {
+        state
+            .engine
+            .lock_sessions()
+            .get(session_id)
+            .is_some_and(|s| s.owner_window.as_deref() == Some(window_label))
+    }
+}
+
 /// Reclaims terminal sessions owned by a closed non-`"main"` window.
 ///
 /// Unprotected sessions are terminated with [`KillOrigin::BatchClose`] so their
@@ -4400,6 +4420,11 @@ pub fn teardown_window_sessions(
     }
     let ledger = state.session_ledger();
     for session_id in owned {
+        // Recheck ownership right before acting so a session that was detached
+        // and reattached to a live window after the snapshot is never touched.
+        if !session_is_owned_by_window(state, &session_id, window_label) {
+            continue;
+        }
         if ledger.is_protected(&session_id) {
             match detach_session(state, &session_id) {
                 Ok(true) => summary.detached.push(session_id),
@@ -4410,18 +4435,26 @@ pub fn teardown_window_sessions(
             }
             continue;
         }
+        if !session_is_owned_by_window(state, &session_id, window_label) {
+            continue;
+        }
         match kill_session(state, &session_id, KillOrigin::BatchClose) {
             Ok(KillOutcome::Killed) => {
                 ledger.mark_user_closed(&session_id);
                 summary.killed.push(session_id);
             }
-            Ok(KillOutcome::SkippedProtected) => match detach_session(state, &session_id) {
-                Ok(true) => summary.detached.push(session_id),
-                Ok(false) => {}
-                Err(error) => {
-                    log::warn!(target: "terminal", "could not detach protected session skipped during window close: {error}");
+            Ok(KillOutcome::SkippedProtected) => {
+                if !session_is_owned_by_window(state, &session_id, window_label) {
+                    continue;
                 }
-            },
+                match detach_session(state, &session_id) {
+                    Ok(true) => summary.detached.push(session_id),
+                    Ok(false) => {}
+                    Err(error) => {
+                        log::warn!(target: "terminal", "could not detach protected session skipped during window close: {error}");
+                    }
+                }
+            }
             Err(error) => {
                 log::warn!(target: "terminal", "could not terminate session on window close: {error}");
             }
@@ -4552,6 +4585,7 @@ pub(in crate::terminal) fn engine_attach_session_in_window(
 ///
 /// Taken over by the calling view's channel, whether the page that held it was
 /// reloaded or the launch response was lost in the same page.
+#[cfg(test)]
 pub(crate) fn attach_tracked_session(
     state: &TerminalSessions,
     run_id: &str,
@@ -4559,13 +4593,33 @@ pub(crate) fn attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
+    attach_tracked_session_in_window(state, run_id, rows, cols, output, None)
+}
+
+pub(crate) fn attach_tracked_session_in_window(
+    state: &TerminalSessions,
+    run_id: &str,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+    owner_window: Option<String>,
+) -> Option<TerminalSpawned> {
     #[cfg(unix)]
     {
-        state.host.attach_tracked(run_id, rows, cols, output)
+        state
+            .host
+            .attach_tracked_in_window(run_id, rows, cols, output, owner_window)
     }
     #[cfg(not(unix))]
     {
-        engine_attach_tracked_session(&state.engine, run_id, rows, cols, output)
+        engine_attach_tracked_session_in_window(
+            &state.engine,
+            run_id,
+            rows,
+            cols,
+            output,
+            owner_window,
+        )
     }
 }
 
@@ -4576,20 +4630,41 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
-    let takeover = engine
-        .lock_sessions()
-        .values()
-        .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
-        .map(Takeover::of)?;
+    engine_attach_tracked_session_in_window(engine, run_id, rows, cols, output, None)
+}
+
+pub(in crate::terminal) fn engine_attach_tracked_session_in_window(
+    engine: &Engine,
+    run_id: &str,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+    owner_window: Option<String>,
+) -> Option<TerminalSpawned> {
+    let (session_id, prev_owner, takeover) = {
+        let mut sessions = engine.lock_sessions();
+        let (id, session) = sessions.iter_mut().find(|(_, s)| {
+            s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire)
+        })?;
+        let prev_owner = session.owner_window.clone();
+        session.owner_window = owner_window;
+        (id.clone(), prev_owner, Takeover::of(session))
+    };
     // The caller brings its own channel, so even a session a view still holds
     // is taken over: the channel the lost launch response went with belongs to
     // a call that never learned this session's id, and what it was sent will
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
-    takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
-        .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
-        .ok()
+    match takeover.hand_to(output, rows, cols, true, engine.output_stall()) {
+        Ok(spawned) => Some(spawned),
+        Err(error) => {
+            if let Some(session) = engine.lock_sessions().get_mut(&session_id) {
+                session.owner_window = prev_owner;
+            }
+            log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
+            None
+        }
+    }
 }
 
 /// Has the program redraw at the size it already has: what a view that
@@ -4703,7 +4778,7 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
 /// the directory inside it — a subdirectory when the attempt was prepared
 /// for one.
 #[allow(clippy::too_many_arguments)]
-#[cfg(feature = "gui")]
+#[cfg(all(test, feature = "gui"))]
 pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -4717,12 +4792,33 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     observer: Arc<dyn SessionObserver>,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_tracked_session_isolated_in_window(
+        app, state, cwd, rows, cols, launcher, program, args, output, observer, isolation, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+pub(crate) fn spawn_tracked_session_isolated_in_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    cwd: &str,
+    rows: u16,
+    cols: u16,
+    launcher: session_identity::Launcher,
+    program: String,
+    args: Vec<String>,
+    output: OutputSink,
+    observer: Arc<dyn SessionObserver>,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    owner_window: Option<String>,
+) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at_with_isolation(
+    spawn_at_with_isolation_in_window(
         state,
         Place::Task {
             cwd: cwd.to_owned(),
@@ -4741,6 +4837,7 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
             ..Default::default()
         },
         isolation,
+        owner_window,
     )
 }
 

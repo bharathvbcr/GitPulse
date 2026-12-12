@@ -281,12 +281,24 @@ fn prepare_brief_markdown(state: &WorkbenchState, task_id: &str, markdown: &str)
     }
 }
 
+#[cfg(test)]
 pub(super) fn spawn<R: tauri::Runtime>(
     app: &AppHandle<R>,
     terminals: &TerminalSessions,
     state: &WorkbenchState,
     launch: Launch,
     output: terminal::OutputSink,
+) -> Result<TerminalSpawned, WorkbenchError> {
+    spawn_in_window(app, terminals, state, launch, output, None)
+}
+
+pub(super) fn spawn_in_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    terminals: &TerminalSessions,
+    state: &WorkbenchState,
+    launch: Launch,
+    output: terminal::OutputSink,
+    owner_window: Option<String>,
 ) -> Result<TerminalSpawned, WorkbenchError> {
     // One launch of this attempt at a time, and a second one waits for the
     // first rather than failing. The claim below is single-use and the
@@ -309,12 +321,13 @@ pub(super) fn spawn<R: tauri::Runtime>(
         state.with_store(|store| query(store, "runs.get", &json!({"id":launch.id}).to_string()))?;
     let source: Source = serde_json::from_value(response["item"].clone())
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))?;
-    if let Some(session) = terminal::attach_tracked_session(
+    if let Some(session) = terminal::attach_tracked_session_in_window(
         terminals,
         &source.id,
         launch.rows,
         launch.cols,
         output.clone(),
+        owner_window.clone(),
     ) {
         return Ok(session);
     }
@@ -353,7 +366,15 @@ pub(super) fn spawn<R: tauri::Runtime>(
     log::info!(target: "workbench", "launch {}: checked after {}ms", source.id, began.elapsed().as_millis());
     let id = source.id.clone();
     let outcome = start(
-        app, terminals, state, launch, source, program, options, output,
+        app,
+        terminals,
+        state,
+        launch,
+        source,
+        program,
+        options,
+        output,
+        owner_window,
     );
     match &outcome {
         Ok(_) => {
@@ -376,6 +397,7 @@ fn start<R: tauri::Runtime>(
     program: String,
     options: terminal_command::LaunchOptions<'_>,
     output: terminal::OutputSink,
+    owner_window: Option<String>,
 ) -> Result<TerminalSpawned, WorkbenchError> {
     let brief_markdown = prepare_brief_markdown(state, &source.task_id, &source.brief.markdown);
     let brief = terminal_command::BriefFile::create(&brief_markdown)?;
@@ -430,7 +452,7 @@ fn start<R: tauri::Runtime>(
     // `terminal_command::check` above); the program is only where it lives.
     let launcher = terminal::session_identity::Launcher::from_name(&source.provider)
         .ok_or_else(|| WorkbenchError::new("launch_error", "That provider is not a launcher."))?;
-    terminal::spawn_tracked_session_isolated(
+    terminal::spawn_tracked_session_isolated_in_window(
         app,
         terminals,
         &source.cwd,
@@ -442,6 +464,7 @@ fn start<R: tauri::Runtime>(
         output,
         observer,
         isolation,
+        owner_window,
     )
     .map_err(|e| WorkbenchError::new("launch_error", e.into_message()))
 }

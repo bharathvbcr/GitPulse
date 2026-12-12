@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ipc_error::CommandError;
+use tauri::Manager;
 
 // ---------------------------------------------------------------------------
 // Terminal: interactive PTY sessions plus bounded one-shot execution.
@@ -144,7 +145,7 @@ pub async fn cmd_terminal_spawn(
                 placement: None,
             },
             isolation,
-            Some(owner_window),
+            Some(owner_window.clone()),
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -160,6 +161,15 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
+        if owner_window != "main" && app.get_webview_window(&owner_window).is_none() {
+            let summary = crate::terminal::teardown_window_sessions(&state, &owner_window);
+            if !summary.killed.is_empty() {
+                state.session_ledger().emit_view(&app);
+            }
+            return Err(CommandError::plain(
+                "The window that requested this terminal was closed.",
+            ));
+        }
         Ok(spawned)
     })
     .await
@@ -253,15 +263,24 @@ pub async fn cmd_terminal_attach(
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
     let owner_window = window.label().to_owned();
+    let app = window.app_handle().clone();
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
-        crate::terminal::attach_session_in_window(
+        let attached = crate::terminal::attach_session_in_window(
             state,
             &session_id,
             rows,
             cols,
             crate::terminal::OutputSink::channel(on_output),
-            Some(owner_window),
-        )
+            Some(owner_window.clone()),
+        )?;
+        if owner_window != "main" && app.get_webview_window(&owner_window).is_none() {
+            let summary = crate::terminal::teardown_window_sessions(state, &owner_window);
+            if !summary.killed.is_empty() {
+                state.session_ledger().emit_view(&app);
+            }
+            return Err("The window that requested this terminal was closed.".into());
+        }
+        Ok(attached)
     })
     .await
 }

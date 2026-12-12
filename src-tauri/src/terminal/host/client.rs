@@ -1186,30 +1186,58 @@ impl HostClient {
         }
     }
 
-    /// Returns the sorted IDs of currently viewed sessions owned by `window_label`.
+    /// Returns the sorted IDs of sessions owned by `window_label`.
+    ///
+    /// Matches on `owner_window` rather than `viewed` so sessions temporarily
+    /// unviewed during host reconnect recovery or dead-sink recovery are still
+    /// reclaimed when their owning window closes. Explicit `detach` /
+    /// `detach_all` clear `owner_window`, so intentionally detached sessions
+    /// are excluded.
     pub fn sessions_owned_by_window(&self, window_label: &str) -> Vec<String> {
         let mut owned: Vec<String> = lock(&self.inner.proxies)
             .iter()
-            .filter(|(_, proxy)| {
-                proxy.viewed && proxy.owner_window.as_deref() == Some(window_label)
-            })
+            .filter(|(_, proxy)| proxy.owner_window.as_deref() == Some(window_label))
             .map(|(id, _)| id.clone())
             .collect();
         owned.sort();
         owned
     }
 
+    /// Returns whether `session` is currently owned by `window_label`.
+    pub fn is_owned_by_window(&self, session: &str, window_label: &str) -> bool {
+        lock(&self.inner.proxies)
+            .get(session)
+            .is_some_and(|proxy| proxy.owner_window.as_deref() == Some(window_label))
+    }
+
     pub fn detach(&self, session: &str) -> Result<bool, String> {
-        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
-            proxy.viewed = false;
-            proxy.owner_window = None;
-        }
-        self.call(
+        let previous = {
+            let mut proxies = lock(&self.inner.proxies);
+            proxies.get_mut(session).map(|proxy| {
+                let prev = (proxy.viewed, proxy.owner_window.clone());
+                proxy.viewed = false;
+                proxy.owner_window = None;
+                prev
+            })
+        };
+        let result = self.call(
             Request::Detach {
                 session: session.to_owned(),
             },
             CALL_DEADLINE,
-        )
+        );
+        if result.is_err() {
+            if let Some((prev_viewed, prev_owner)) = previous {
+                let mut proxies = lock(&self.inner.proxies);
+                if let Some(proxy) = proxies.get_mut(session) {
+                    if !proxy.viewed && proxy.owner_window.is_none() {
+                        proxy.viewed = prev_viewed;
+                        proxy.owner_window = prev_owner;
+                    }
+                }
+            }
+        }
+        result
     }
 
     pub fn detach_all(&self) -> Result<usize, String> {
@@ -1293,14 +1321,28 @@ impl HostClient {
         cols: u16,
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
+        self.attach_tracked_in_window(run_id, rows, cols, output, None)
+    }
+
+    pub fn attach_tracked_in_window(
+        &self,
+        run_id: &str,
+        rows: u16,
+        cols: u16,
+        output: OutputSink,
+        owner_window: Option<String>,
+    ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, prev_viewed, prev_owner) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
+            let prev_viewed = proxy.viewed;
+            let prev_owner = proxy.owner_window.clone();
             proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            proxy.owner_window = owner_window;
+            (id.clone(), proxy.output.clone(), prev_viewed, prev_owner)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1324,10 +1366,18 @@ impl HostClient {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = prev_viewed;
+                    proxy.owner_window = prev_owner;
+                }
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = prev_viewed;
+                    proxy.owner_window = prev_owner;
+                }
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1993,6 +2043,21 @@ impl Inner {
     /// Shows a session again in the view that showed it before the connection
     /// was lost: the host replays its ring into that view.
     fn reattach(&self, conn: &Arc<Connection>, session: &str) {
+        let owner_window = lock(&self.proxies)
+            .get(session)
+            .and_then(|proxy| proxy.owner_window.clone());
+        if let Some(label) = owner_window {
+            if self
+                .events()
+                .is_some_and(|events| !events.window_exists(&label))
+            {
+                if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+                    proxy.viewed = false;
+                    proxy.output.replace(nowhere());
+                }
+                return;
+            }
+        }
         let size = conn
             .call(
                 Request::Size {
@@ -2163,14 +2228,19 @@ impl Inner {
         }
     }
 
-    /// If the owning Tauri window for `session` no longer exists, clears its
-    /// view ownership, swaps its output slot to `nowhere()`, and tells the
-    /// host to detach asynchronously (without blocking the delivery thread).
-    /// Returns `true` when the session was detached because its window is gone.
+    /// If the owning Tauri window for `session` no longer exists, marks it
+    /// unviewed, swaps its output slot to `nowhere()`, and writes a one-way
+    /// `Request::Detach` while holding `proxies` so no concurrent `attach` can
+    /// race ahead of the detach on the wire.
+    ///
+    /// Preserves `owner_window` until window teardown classifies the session
+    /// (killing unprotected sessions or detaching protected ones) or another
+    /// window explicitly attaches it. Returns `true` when the session was
+    /// detached because its window is gone.
     fn detach_if_owner_window_gone(&self, conn: &Connection, session: &str) -> bool {
         let owner_window = lock(&self.proxies)
             .get(session)
-            .and_then(|p| p.owner_window.clone());
+            .and_then(|p| p.viewed.then(|| p.owner_window.clone()).flatten());
         let Some(label) = owner_window else {
             return false;
         };
@@ -2180,22 +2250,16 @@ impl Inner {
         if !window_gone {
             return false;
         }
-        let detached = {
-            let mut proxies = lock(&self.proxies);
-            match proxies.get_mut(session) {
-                Some(proxy) if proxy.owner_window.as_deref() == Some(label.as_str()) => {
-                    proxy.viewed = false;
-                    proxy.owner_window = None;
-                    proxy.output.replace(nowhere());
-                    proxy.failing.store(false, Ordering::Release);
-                    true
-                }
-                _ => false,
-            }
+        let mut proxies = lock(&self.proxies);
+        let Some(proxy) = proxies.get_mut(session) else {
+            return false;
         };
-        if !detached {
+        if !proxy.viewed || proxy.owner_window.as_deref() != Some(label.as_str()) {
             return false;
         }
+        proxy.viewed = false;
+        proxy.output.replace(nowhere());
+        proxy.failing.store(false, Ordering::Release);
         if let Err(error) = conn.send(
             Request::Detach {
                 session: session.to_owned(),

@@ -271,6 +271,44 @@ fn dead_sink_for_missing_window_detaches_session_while_live_window_stays_attache
 }
 
 #[test]
+fn dead_sink_recovery_preserves_ownership_for_subsequent_window_teardown() {
+    let _guard = serial();
+    let repo = repo();
+    let repo_path = repo.path().to_str().unwrap();
+    let app = tauri::test::mock_builder()
+        .build(waylode_lib::context())
+        .unwrap();
+    let state = common::terminals();
+    let _cleanup = TerminalCleanup(state.clone());
+
+    let label = "waylode-popout-terminal-race";
+    let (gone_sink, gone_rx) = failing_sink_with_signal();
+    let session = spawn_sleep_in_window(app.handle(), &state, repo_path, label, gone_sink);
+    gone_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("failing sink for missing window should be invoked");
+
+    // Wait for dead-sink recovery to mark the session detached on the host.
+    assert!(
+        common::env::wait_until(Duration::from_secs(5), || {
+            list_sessions(&state)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == session)
+                .is_some_and(|s| s.detached)
+        }),
+        "dead-sink recovery did not detach session"
+    );
+
+    // Queued window teardown arriving afterward must STILL find and kill the
+    // unprotected session because owner_window was preserved.
+    let summary = teardown_window_sessions(&state, label);
+    assert_eq!(summary.killed, vec![session]);
+    assert!(summary.detached.is_empty());
+    wait_for_live_count(&state, 0, Duration::from_secs(10));
+}
+
+#[test]
 fn handle_window_event_destroyed_schedules_popout_teardown_off_ui_thread() {
     let _guard = serial();
     let repo = repo();
@@ -285,16 +323,56 @@ fn handle_window_event_destroyed_schedules_popout_teardown_off_ui_thread() {
         .build()
         .unwrap();
 
-    let _session = spawn_sleep_in_window(
+    // Trap SIGHUP so killing the session requires waiting through the hangup
+    // grace period (~2s) before SIGKILL. If handle_window_event ran teardown
+    // inline, it would block for the full grace period instead of returning
+    // immediately while the control pool finishes asynchronously.
+    let (ready_tx, ready_rx) = mpsc::sync_channel(4);
+    let ready_sink = OutputSink::channel(Channel::new(move |_| {
+        let _ = ready_tx.try_send(());
+        Ok(())
+    }));
+    let _session = spawn_session_recorded_isolated_in_window(
         app.handle(),
         &state,
         repo_path,
-        "waylode-popout-terminal-7",
-        noop_sink(),
-    );
+        None,
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec![
+            "-c".into(),
+            "trap '' HUP; echo ready; sleep 60".into(),
+        ]),
+        None,
+        ready_sink,
+        SpawnHints::default(),
+        None,
+        Some("waylode-popout-terminal-7".into()),
+    )
+    .expect("spawn SIGHUP-trapping shell in popout")
+    .id;
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shell should print ready after installing SIGHUP trap");
     wait_for_live_count(&state, 1, Duration::from_secs(5));
 
+    let started = std::time::Instant::now();
     waylode_lib::desktop::handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < common::env::coverage_relaxed(Duration::from_millis(500)),
+        "handle_window_event blocked the UI thread for {elapsed:?}"
+    );
+    let live_right_after = list_sessions(&state)
+        .unwrap()
+        .into_iter()
+        .filter(|s| !s.ending)
+        .count();
+    assert_eq!(
+        live_right_after, 1,
+        "session should still be alive immediately after non-blocking schedule"
+    );
 
     wait_for_live_count(&state, 0, Duration::from_secs(10));
 }
