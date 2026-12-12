@@ -327,6 +327,7 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    labsSlots,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */

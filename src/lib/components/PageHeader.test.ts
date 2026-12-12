@@ -101,7 +101,7 @@ describe("PageHeader", () => {
 });
 
 describe("every page takes its header from PageHeader", () => {
-  const read = (path: string) => readFileSync(join(here, path), "utf8");
+  const read = (path: string) => readFileSync(join(here, path.endsWith(".svelte") && !path.startsWith("..") ? `../../../packages/waylode-ui/src/components/${path}` : path), "utf8");
   const pages: ReadonlyArray<readonly [string, string]> = [
     ["WorkView.svelte", 'title="Overview"'],
     ["GitHubPanel.svelte", 'title="Remote"'],

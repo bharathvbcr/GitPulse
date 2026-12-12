@@ -8,7 +8,7 @@ import { TIMELINE_PREVIEW_COUNT, type TimelineRow } from "../delivery/timeline";
 import type { MonitorPhase } from "../delivery/phase";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DeliveryTimeline.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/DeliveryTimeline.svelte"),
   "utf8",
 );
 
@@ -55,8 +55,8 @@ describe("DeliveryTimeline preview contracts", () => {
   it("collapses the drawn list with the shared preview helpers, not a local copy", () => {
     // A second expander that counted differently from the run cards is how
     // "show all" came to mean two things on the same rail.
-    expect(source).toContain('from "../ui/previewList"');
-    expect(source).not.toContain('from "../github/runActions"');
+    expect(source).toContain('from "$waylode-lib/ui/previewList"');
+    expect(source).not.toContain('from "$waylode-lib/github/runActions"');
     expect(source).toContain("previewSlice(rows, expanded, TIMELINE_PREVIEW_COUNT)");
     // The control is the shared one, not a local button with its own label.
     expect(source).toContain("<ListPreviewToggle total={rows.length} noun={sampleNoun} bind:expanded />");

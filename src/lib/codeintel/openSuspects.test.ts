@@ -61,7 +61,7 @@ describe("openSuspectsFor", () => {
 });
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (...parts: string[]) => readFileSync(join(here, "..", ...parts), "utf8");
+const read = (...parts: string[]) => readFileSync(parts[0] === "components" ? join(here, "..", "..", "..", "packages", "waylode-ui", "src", ...parts) : join(here, "..", ...parts), "utf8");
 
 describe("the ways in", () => {
   it("Blame offers its file as the symptom", () => {

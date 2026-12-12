@@ -4,7 +4,7 @@ import { SEARCH_DEBOUNCE_MS } from "./searchLimits";
 import { DEFAULT_MAX_MATCHES, findMatches } from "../text/lineSearch";
 
 const viewer = readFileSync(
-  new URL("../components/files/CodeViewer.svelte", import.meta.url),
+  new URL("../../../packages/waylode-ui/src/components/files/CodeViewer.svelte", import.meta.url),
   "utf8",
 );
 

@@ -15,7 +15,7 @@ import { LIST_PREVIEW_ROWS } from "./previewList";
  * because the failure they guard is a file quietly keeping its own copy.
  */
 const lib = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (relative: string): string => readFileSync(join(lib, relative), "utf8");
+const read = (relative: string): string => readFileSync(relative.startsWith("components/") ? join(lib, "..", "..", "packages", "waylode-ui", "src", relative) : join(lib, relative), "utf8");
 
 /**
  * Every component whose long list is previewed, with the markup that proves it

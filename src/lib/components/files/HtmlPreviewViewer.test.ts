@@ -13,7 +13,7 @@ import {
 } from "../../files/htmlPreview";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "HtmlPreviewViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/HtmlPreviewViewer.svelte"), "utf8");
 
 afterEach(() => {
   clearHtmlViewMode();

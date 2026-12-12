@@ -43,7 +43,10 @@ function fnBody(source: string, name: string): string {
 const WRITE = /cmd_commit_graph_write(?!_plan|_cancel)\b/;
 
 describe("the frontend reaches the write from one place", () => {
-  const frontend = sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name));
+  const frontend = [
+    ...sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name)),
+    ...sources("packages/waylode-ui/src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name)),
+  ];
 
   it("only the write flow invokes cmd_commit_graph_write, and only the component builds the flow", () => {
     const code = (file: string) => read(file).replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, "");

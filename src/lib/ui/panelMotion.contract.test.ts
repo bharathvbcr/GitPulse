@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const read = (path: string) => readFileSync(join(root, path), "utf8");
+const read = (path: string) => readFileSync(join(root, path.startsWith("src/lib/components/") ? `packages/waylode-ui/src/${path.slice("src/lib/".length)}` : path), "utf8");
 const css = read("src/app.css");
 
 /** The body of a CSS block that starts at `header` (first match). */

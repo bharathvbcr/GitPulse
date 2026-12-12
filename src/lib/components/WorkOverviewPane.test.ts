@@ -174,13 +174,13 @@ describe("WorkOverviewPane", () => {
     Object.assign(state, { conflicted: true });
     expect(pane()).toContain('id="work-conflicts"');
     const view = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/WorkView.svelte"),
       "utf8",
     );
     // The buttons reach the anchor through the one door, which the pane
     // answers by scrolling to this id (ui/workConflicts.test.ts).
     expect(view).toContain("openConflicts();");
-    const own = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "WorkOverviewPane.svelte"), "utf8");
+    const own = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/WorkOverviewPane.svelte"), "utf8");
     expect(own).toContain("document.getElementById(WORK_CONFLICTS_ID)");
   });
 
@@ -236,7 +236,7 @@ describe("WorkOverviewPane", () => {
 
 describe("WorkOverviewPane source", () => {
   const source = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "WorkOverviewPane.svelte"),
+    join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/WorkOverviewPane.svelte"),
     "utf8",
   );
 

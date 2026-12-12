@@ -10,7 +10,7 @@ import StatusBar from "@waylode/ui/components/StatusBar.svelte";
 import { TERMINAL_AGENT_SCROLLBACK_DEFAULT, TERMINAL_SCROLLBACK_DEFAULT } from "../terminal/viewControls";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (rel: string) => readFileSync(join(here, rel), "utf8");
+const read = (rel: string) => readFileSync(join(here, "../../../packages/waylode-ui/src/components", rel), "utf8");
 
 describe("Wave-2 Power Ergonomics UI wiring", () => {
   it("renders LiveSpendHud with tokens, spend, and context formatting", () => {

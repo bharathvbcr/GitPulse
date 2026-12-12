@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
-const source = readFileSync(new URL("./TaskContextMenu.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskContextMenu.svelte", import.meta.url), "utf8");
 
 describe("TaskContextMenu", () => {
   it("compiles", () => {

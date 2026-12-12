@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import RepoPanel from "@waylode/ui/components/RepoPanel.svelte";
 import { parseRemoteList } from "../repos/remotes";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "RepoPanel.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/RepoPanel.svelte"), "utf8");
 
 describe("RepoPanel remotes", () => {
   it("renders the remotes heading", () => {
@@ -129,8 +129,8 @@ describe("RepoPanel submodules", () => {
   });
 
   it("defers CodeViewer via module-scoped LazyView for stash previews so the initial main bundle stays lean", () => {
-    expect(source).toContain('const loadCodeViewer: ViewLoader = () => import("@waylode/ui/components/files/CodeViewer.svelte");');
+    expect(source).toContain('const loadCodeViewer: ViewLoader = () => import("./files/CodeViewer.svelte");');
     expect(source).toContain('<LazyView load={loadCodeViewer} name="Stash preview"');
-    expect(source).not.toContain('import CodeViewer from "@waylode/ui/components/files/CodeViewer.svelte"');
+    expect(source).not.toContain('import CodeViewer from "./files/CodeViewer.svelte"');
   });
 });

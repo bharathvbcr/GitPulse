@@ -7,7 +7,7 @@ import LanguageSegment from "@waylode/ui/components/LanguageSegment.svelte";
 import { stripMarkupComments } from "../dom/markupText";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "LanguageSegment.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/LanguageSegment.svelte"), "utf8");
 
 describe("LanguageSegment", () => {
   it("draws nothing with no repository open", () => {

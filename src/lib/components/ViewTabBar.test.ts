@@ -11,7 +11,7 @@ import { VIEW_NAV } from "../views/viewNav";
 import { destinationGuide, tipGuideKey } from "../views/viewGuide";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "ViewTabBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/ViewTabBar.svelte"),
   "utf8",
 );
 

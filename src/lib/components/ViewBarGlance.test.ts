@@ -32,7 +32,7 @@ vi.mock("../agents/store", () => ({ agentPlaneStore: { subscribe: plane.subscrib
 const { default: ViewBarGlance } = await import("@waylode/ui/components/ViewBarGlance.svelte");
 const { notePullRequests } = await import("../github/pullRequestReads");
 
-const source = readFileSync(new URL("./ViewBarGlance.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/ViewBarGlance.svelte", import.meta.url), "utf8");
 const glance = () => render(ViewBarGlance, { props: { onOpenAgents: () => {} } }).body;
 const chip = (body: string, name: string) => new RegExp(`<(button|span)\\b[^>]*data-glance="${name}"[^>]*>`).exec(body)?.[0] ?? "";
 

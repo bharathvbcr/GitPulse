@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import CampaignsMatrixPanel from "@waylode/ui/components/campaigns/CampaignsMatrixPanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "CampaignsMatrixPanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/campaigns/CampaignsMatrixPanel.svelte"), "utf8");
 
 describe("CampaignsMatrixPanel", () => {
   it("renders Campaign DAG launcher and Best-of-N Matrix tab", () => {

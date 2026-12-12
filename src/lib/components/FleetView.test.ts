@@ -15,7 +15,7 @@ import type { FleetTally } from "../fleet/aggregate";
 import { UNSCANNED, deltaFrom, failedCell, readCell, type FleetRow } from "../fleet/types";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "FleetView.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/FleetView.svelte"), "utf8");
 
 function row(overrides: Partial<FleetRow> = {}): FleetRow {
   return {

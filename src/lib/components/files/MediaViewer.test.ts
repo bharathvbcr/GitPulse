@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/MediaViewer.svelte"), "utf8");
 
 describe("MediaViewer", () => {
   it("supports image viewing with zoom controls and fit options", () => {

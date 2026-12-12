@@ -7,8 +7,8 @@ import SecretsSection from "@waylode/ui/components/health/SecretsSection.svelte"
 import { HEALTH_SECTION_IDS } from "../../health/sections";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "SecretsSection.svelte"), "utf8");
-const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/health/SecretsSection.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/HealthPanel.svelte"), "utf8");
 
 describe("SecretsSection", () => {
   it("invokes the secrets scan command and never asks for secret fields", () => {

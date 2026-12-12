@@ -76,9 +76,9 @@ const PRODUCTION_OWNERS = [
   "../../App.svelte",
   "../desktop/nativeShell.ts",
   "../desktop/statusConnection.ts",
-  "../components/NativeNotificationBridgeView.svelte",
-  "../components/AttentionInbox.svelte",
-  "../components/TaskBoard.svelte",
+  "../../../packages/waylode-ui/src/components/NativeNotificationBridgeView.svelte",
+  "../../../packages/waylode-ui/src/components/AttentionInbox.svelte",
+  "../../../packages/waylode-ui/src/components/TaskBoard.svelte",
 ] as const;
 
 describe("createListenerTracker production owners", () => {

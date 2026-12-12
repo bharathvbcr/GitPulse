@@ -196,7 +196,7 @@ describe("GraphNodeTooltip author line", () => {
 });
 
 describe("GraphNodeTooltip id line layout", () => {
-  const source = readFileSync(new URL("./GraphNodeTooltip.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/GraphNodeTooltip.svelte", import.meta.url), "utf8");
 
   it("lets the chips wrap under the commit id instead of squeezing it", () => {
     // The id is a break-all span; with the kind, branch-line and mainline

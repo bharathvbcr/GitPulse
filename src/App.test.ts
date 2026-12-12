@@ -97,13 +97,13 @@ describe("App view code splitting", () => {
     expect(script).toMatch(/import\s+WorkspaceView\s+from/);
     expect(template).toContain("<WorkspaceView");
     const host = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "lib/components/WorkspaceView.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../packages/waylode-ui/src/components/WorkspaceView.svelte"),
       "utf8",
     );
     expect(host).toMatch(/import\s+WorkOverviewPane\s+from/);
     expect(host).toContain("<WorkOverviewPane");
     const pane = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "lib/components/WorkOverviewPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../packages/waylode-ui/src/components/WorkOverviewPane.svelte"),
       "utf8",
     );
     expect(pane).toMatch(/import\s+WorkView\s+from/);
@@ -482,7 +482,7 @@ describe("App display preferences", () => {
 });
 
 const viewBarSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "lib", "components", "ViewBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "waylode-ui", "src", "components", "ViewBar.svelte"),
   "utf8",
 );
 

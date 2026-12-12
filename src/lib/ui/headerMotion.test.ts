@@ -14,7 +14,7 @@ import {
   tabExit,
 } from "./headerMotion";
 
-const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+const read = (path: string) => readFileSync(new URL(path.startsWith("lib/components/") ? `../../../packages/waylode-ui/src/${path.slice("lib/".length)}` : `../../${path}`, import.meta.url), "utf8");
 const KINDS = Object.keys(HEADER_FRAMES) as (keyof typeof HEADER_FRAMES)[];
 const REDUCED = { matchMedia: () => ({ matches: true }) } as unknown as Pick<Window, "matchMedia">;
 const FULL = { matchMedia: () => ({ matches: false }) } as unknown as Pick<Window, "matchMedia">;

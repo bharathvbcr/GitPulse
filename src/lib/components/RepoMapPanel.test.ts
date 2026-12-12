@@ -8,8 +8,8 @@ import RepoMapPanel, { settleMapBeforeStatus } from "@waylode/ui/components/Repo
 import { stripMarkupTags } from "../dom/markupText";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "RepoMapPanel.svelte"), "utf8");
-const codeView = readFileSync(join(here, "CodeView.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/RepoMapPanel.svelte"), "utf8");
+const codeView = readFileSync(join(here, "../../../packages/waylode-ui/src/components/CodeView.svelte"), "utf8");
 
 describe("RepoMapPanel", () => {
   it("compiles", () => {
@@ -674,8 +674,8 @@ describe("RepoMapPanel long lists preview five rows", () => {
   const template = source.slice(source.lastIndexOf("</script>"));
 
   it("uses the shared preview seam and does not write its own", () => {
-    expect(source).toContain('import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList"');
-    expect(source).toContain('import ListPreviewToggle from "@waylode/ui/components/ListPreviewToggle.svelte"');
+    expect(source).toContain('import { LIST_PREVIEW_ROWS, previewSlice } from "$waylode-lib/ui/previewList"');
+    expect(source).toContain('import ListPreviewToggle from "./ListPreviewToggle.svelte"');
     // No private row limit or expand label beside the shared ones.
     expect(source).not.toMatch(/\b(?:PREVIEW|ROW_LIMIT|MAX_ROWS)\w*\s*=\s*\d/);
     expect(source).not.toMatch(/Show all \$\{/);

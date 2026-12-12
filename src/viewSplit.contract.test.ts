@@ -51,14 +51,18 @@ function sectionHostSource(site: string): string | null {
   const match = /<([A-Z][A-Za-z0-9]*View)\b/.exec(site);
   if (!match) return null;
   const name = match[1];
-  try {
-    return readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "lib", "components", `${name}.svelte`),
-      "utf8",
-    );
-  } catch {
-    return null;
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const candidate of [
+    join(here, "..", "packages", "waylode-ui", "src", "components", `${name}.svelte`),
+    join(here, "lib", "components", `${name}.svelte`),
+  ]) {
+    try {
+      return readFileSync(candidate, "utf8");
+    } catch {
+      // try next location
+    }
   }
+  return null;
 }
 
 describe("view code splitting follows the registry", () => {

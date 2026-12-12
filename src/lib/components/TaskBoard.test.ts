@@ -16,7 +16,7 @@ import { compile } from "svelte/compiler";
  *   handler would intercept on the desktop shell (Chrome has no such handler);
  * - no native `window.confirm`, which blocks the webview.
  */
-const source = readFileSync(new URL("./TaskBoard.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskBoard.svelte", import.meta.url), "utf8");
 
 describe("TaskBoard source contracts", () => {
   it("compiles", () => {
@@ -66,7 +66,7 @@ describe("TaskBoard source contracts", () => {
   });
 
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
-    expect(source).toContain('import Checkbox from "@waylode/ui/components/Checkbox.svelte"');
+    expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
     for (const dialect of ["archive-toggle", "hint-action", "chip-remove", "class=\"tab-close\"", "agents-chip", "gp-pill", "gp-btn-primary", "gp-btn-danger", 'class="link"']) {
       expect(source, `${dialect} is a retired dialect`).not.toContain(dialect);
     }

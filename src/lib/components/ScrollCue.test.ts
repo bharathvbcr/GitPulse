@@ -7,7 +7,7 @@ import { render as ssr } from "svelte/server";
 import ScrollCue from "@waylode/ui/components/ScrollCue.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "ScrollCue.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/ScrollCue.svelte"), "utf8");
 
 describe("ScrollCue", () => {
   it("compiles", () => {

@@ -4,7 +4,7 @@ import { DENSITY_SURFACES, rowHeight, type DensitySurface } from "./density";
 import { branchRowHeight } from "../sidebar/metrics";
 
 const read = (path: string) =>
-  readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
+  readFileSync(new URL(`../../../packages/waylode-ui/src/components/${path}`, import.meta.url), "utf8");
 
 describe("rowHeight", () => {
   it.each(DENSITY_SURFACES)("gives %s a tighter row when compact", (surface) => {

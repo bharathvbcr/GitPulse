@@ -16,8 +16,8 @@ import { SETTINGS_CATALOG } from "../ui/settingsCatalog";
 import { listedModel, type AgentModelCatalog, type CatalogState } from "../terminal/agentModelCatalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const row = readFileSync(join(here, "AgentModelSettings.svelte"), "utf8");
-const modal = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
+const row = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AgentModelSettings.svelte"), "utf8");
+const modal = readFileSync(join(here, "../../../packages/waylode-ui/src/components/SettingsModal.svelte"), "utf8");
 const markup = row.slice(row.indexOf("</script>"));
 
 describe("agent models", () => {

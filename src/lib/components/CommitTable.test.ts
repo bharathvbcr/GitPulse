@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import CommitTable from "@waylode/ui/components/CommitTable.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CommitTable.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/CommitTable.svelte"),
   "utf8",
 );
 
@@ -216,8 +216,8 @@ describe("CommitTable single current commit", () => {
     // The reconciler moved out of the table into its own component, which
     // History › Graph mounts under both lists: with Graph on HEAD's moves the
     // table is not mounted, and the diff must still follow the selection.
-    const reconciler = readFileSync(new URL("./CommitReconciler.svelte", import.meta.url), "utf8");
-    const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
+    const reconciler = readFileSync(new URL("../../../packages/waylode-ui/src/components/CommitReconciler.svelte", import.meta.url), "utf8");
+    const history = readFileSync(new URL("../../../packages/waylode-ui/src/components/HistoryView.svelte", import.meta.url), "utf8");
     expect(source).not.toContain("planCommitReconcile(");
     expect(history).toContain("<CommitReconciler />");
     expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf('{#if list === "moves"}'));

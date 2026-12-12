@@ -132,13 +132,13 @@ describe("knowledge tab announces a failed refresh once", () => {
   });
 
   it("PulseView turns the second copy off", () => {
-    const view = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
+    const view = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseView.svelte", import.meta.url), "utf8");
     const codeAge = view.slice(view.indexOf("<PulseCodeAge"));
     expect(codeAge.slice(0, codeAge.indexOf("/>"))).toContain("staleNotice={false}");
   });
 
   it("PulseView scopes the line-change totals to the selected author", () => {
-    const view = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
+    const view = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseView.svelte", import.meta.url), "utf8");
     const lineTrend = view.slice(view.indexOf("<PulseLineTrend"));
     expect(lineTrend.slice(0, lineTrend.indexOf("/>"))).toContain('scoped={authorFilter !== "all"}');
   });

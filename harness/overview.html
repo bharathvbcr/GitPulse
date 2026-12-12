@@ -120,7 +120,7 @@
         const { get } = await import("svelte/store");
         const { repoStore } = await import("../src/lib/stores/repoStore.ts");
         const { conflictsFocusRequest, takeConflictsFocus, takeConflictsReveal } = await import("../src/lib/ui/workConflicts.ts");
-        const { default: WorkView } = await import("../src/lib/components/WorkView.svelte");
+        const { default: WorkView } = await import("@waylode/ui/components/WorkView.svelte");
         if (scenario !== "closed") await repoStore.openRepo(root);
         let component = mount(WorkView, { target: document.querySelector("#app") });
         const settle = async () => { await tick(); await new Promise(r => setTimeout(r, 80)); await tick(); };

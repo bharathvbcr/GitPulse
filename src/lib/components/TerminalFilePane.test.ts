@@ -6,18 +6,18 @@ import { render } from "svelte/server";
 import TerminalFilePane from "@waylode/ui/components/TerminalFilePane.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "TerminalFilePane.svelte"), "utf8");
-const mediaSource = readFileSync(join(here, "files", "MediaViewer.svelte"), "utf8");
-const railSource = readFileSync(join(here, "files", "ExplorerRail.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalFilePane.svelte"), "utf8");
+const mediaSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/files/MediaViewer.svelte"), "utf8");
+const railSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/files/ExplorerRail.svelte"), "utf8");
 
 describe("TerminalFilePane contracts", () => {
   it("reuses ExplorerRail, MediaViewer, and EditorConflictBanner, and reads, drafts and saves through the shared open-file store", () => {
-    expect(source).toContain('import ExplorerRail from "@waylode/ui/components/files/ExplorerRail.svelte"');
-    expect(source).toContain('import MediaViewer from "@waylode/ui/components/files/MediaViewer.svelte"');
-    expect(source).toContain('import EditorConflictBanner from "@waylode/ui/components/files/EditorConflictBanner.svelte"');
+    expect(source).toContain('import ExplorerRail from "./files/ExplorerRail.svelte"');
+    expect(source).toContain('import MediaViewer from "./files/MediaViewer.svelte"');
+    expect(source).toContain('import EditorConflictBanner from "./files/EditorConflictBanner.svelte"');
     // One document per (checkout, path), shared with the Code page: no draft,
     // save queue run or registry write of the pane's own.
-    expect(source).toContain('from "../files/openDocuments"');
+    expect(source).toContain('from "$waylode-lib/files/openDocuments"');
     expect(source).toContain("saveDocument(repoPath, filePath, newContent, { overrideBase, overwrite })");
     expect(source).toContain("editDocument(repoPath, filePath, newContent, sourceContent)");
     expect(source).toContain("holdDocument(repo, path, holder)");
@@ -132,9 +132,9 @@ describe("TerminalFilePane contracts", () => {
   });
 
   it("opens the Explorer page from a double-click on its Explorer card's empty space, and from a toolbar button", () => {
-    const panelSource = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
+    const panelSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"), "utf8");
     const card = source.slice(source.lastIndexOf("<div", source.indexOf("data-terminal-file-explorer-card")), source.indexOf("<ExplorerRail"));
-    expect(source).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
+    expect(source).toContain('import { opensExplorerPage } from "$waylode-lib/files/explorerPageGesture"');
     expect(source).toContain("onOpenExplorerPage?: () => void;");
     expect(card).toMatch(/ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/);
     const button = source.indexOf('data-testid="terminal-file-open-explorer-page"');

@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import CommitComposer from "@waylode/ui/components/CommitComposer.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/CommitComposer.svelte"),
   "utf8",
 );
 
@@ -56,7 +56,7 @@ describe("CommitComposer", () => {
     const body = fn.slice(0, fn.indexOf("\n  }"));
     expect(body).toContain("await tick();");
     expect(body).toContain("messageEl?.focus(");
-    const prompt = source.slice(source.indexOf("<IdentityPrompt"), source.indexOf("{:else if commitError}"));
+    const prompt = source.slice(source.indexOf('commitError?.kind === "identity_missing"'), source.indexOf("{:else if commitError}"));
     expect(prompt.match(/void focusMessage\(\)/g)).toHaveLength(2);
     expect(prompt.indexOf("onSaved")).toBeLessThan(prompt.indexOf("void focusMessage()"));
     expect(prompt.indexOf("onDismiss")).toBeLessThan(prompt.lastIndexOf("void focusMessage()"));
@@ -204,7 +204,7 @@ describe("CommitComposer", () => {
     expect(footer).not.toContain("compact={true}");
 
     const menuSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentCommitMenu.svelte"),
       "utf8",
     );
     const segmentStart = menuSource.indexOf("{#if segment}");
@@ -251,7 +251,7 @@ describe("CommitComposer", () => {
    * effects read a derived repository path, which compares by value.
    */
   it("re-runs the preview and blast-radius effects on repo or staged-key change, not per keystroke", () => {
-    expect(source).toMatch(/import \{ currentRepoPath, repoStore \} from "\.\.\/stores\/repoStore";/);
+    expect(source).toMatch(/import \{ currentRepoPath, repoStore \} from "\$waylode-lib\/stores\/repoStore";/);
     const region = source.slice(
       source.indexOf("// The effects below key on the shared repository path"),
       source.indexOf("$effect(() => () => blastGuard?.cancel());"),

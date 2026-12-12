@@ -106,7 +106,7 @@ const { get } = await import("svelte/store");
 const { repoStore } = await import("../src/lib/stores/repoStore");
 const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
 const { requestReveal, revealRequest } = await import("../src/lib/files/revealRequests");
-const Viewer = (await import("../src/lib/components/FileViewer.svelte")).default;
+const Viewer = (await import("@waylode/ui/components/FileViewer.svelte")).default;
 const lens = await import("../src/lib/files/explorerLens");
 const { results, check, stopped } = createChecks();
 const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
@@ -641,7 +641,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     const side = document.createElement("div");
     side.style.cssText = "position:fixed;left:0;top:0;width:264px;height:420px;display:flex;flex-direction:column";
     document.body.append(side);
-    const SidebarPane = (await import("../src/lib/components/SidebarExplorerPane.svelte")).default;
+    const SidebarPane = (await import("@waylode/ui/components/SidebarExplorerPane.svelte")).default;
     const sidebar = mount(SidebarPane, { target: side });
     // A row's text starts with its language logo's label, so match the name anywhere in it.
     const row = name => [...side.querySelectorAll('[role="treeitem"]')].find(el => el.textContent.includes(name));
@@ -815,7 +815,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     const splitHost = document.createElement("div");
     splitHost.style.cssText = "position:fixed;right:0;top:0;width:520px;height:420px;display:flex;flex-direction:column;background:#0b0f19";
     document.body.append(splitHost);
-    const Pane = (await import("../src/lib/components/TerminalFilePane.svelte")).default;
+    const Pane = (await import("@waylode/ui/components/TerminalFilePane.svelte")).default;
     const { openDocuments } = await import("../src/lib/files/openDocuments");
     const { unsavedEditorDrafts } = await import("../src/lib/files/editorDraftRegistry");
     const inSplit = label => [...splitHost.querySelectorAll("button")].find(el => el.textContent.trim().startsWith(label));
@@ -947,7 +947,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
 
   // --- Raster MediaViewer zoomed overflow: top-left reachable without clipping ---
   {
-    const MediaViewer = (await import("../src/lib/components/files/MediaViewer.svelte")).default;
+    const MediaViewer = (await import("@waylode/ui/components/files/MediaViewer.svelte")).default;
     const rasterCanvas = document.createElement("canvas");
     rasterCanvas.width = 2000;
     rasterCanvas.height = 2000;

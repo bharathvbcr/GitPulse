@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { functionBody } from "../stores/sourceScan";
 
-const source = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/ReflogViewer.svelte", import.meta.url), "utf8");
 
 describe("ReflogViewer interaction contract", () => {
   it("keeps the entry table inside a scrollable body", () => {
@@ -41,10 +41,10 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).not.toContain("repoStore.resetTo(");
     // The selector still reaches the prompts, as the label of the selection.
     expect(functionBody(source, "inspectEntry")).toContain("label: entry.selector");
-    const details = readFileSync(new URL("./CommitDetails.svelte", import.meta.url), "utf8");
+    const details = readFileSync(new URL("../../../packages/waylode-ui/src/components/CommitDetails.svelte", import.meta.url), "utf8");
     expect(details).toContain("createBranchAt(selectedCommit.id, actionLabel)");
     expect(details).toContain("resetKeepTo(selectedCommit.id, actionLabel)");
-    const row = readFileSync(new URL("./CommitRow.svelte", import.meta.url), "utf8");
+    const row = readFileSync(new URL("../../../packages/waylode-ui/src/components/CommitRow.svelte", import.meta.url), "utf8");
     expect(row).toContain("await createBranchAt(row.id)");
     expect(row).toContain("await resetKeepTo(row.id)");
     expect(row).not.toContain("askText(");

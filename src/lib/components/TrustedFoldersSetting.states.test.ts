@@ -15,7 +15,7 @@ import {
   refusedFolderMessage,
 } from "../repos/trustedFolders";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TrustedFoldersSetting.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TrustedFoldersSetting.svelte"), "utf8");
 
 // `$effect` does not run under server rendering, so this is the panel before
 // anything was read: the state a person sees while the first list is loading.

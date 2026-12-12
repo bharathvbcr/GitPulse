@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (relative: string) => readFileSync(join(here, relative), "utf8");
+const read = (relative: string) => readFileSync(join(here, relative.endsWith(".svelte") && !relative.startsWith("..") ? `../../../packages/waylode-ui/src/components/${relative}` : relative), "utf8");
 
 // The Svelte components are not mounted by vitest and their `$effect`s do not
 // run, so what only a source read can pin is pinned here; the behaviour itself

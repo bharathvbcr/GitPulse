@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
-const source = readFileSync(new URL("./SettingToggle.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/SettingToggle.svelte", import.meta.url), "utf8");
 
 describe("SettingToggle", () => {
   it("compiles with a clickable label and optional disabled", () => {

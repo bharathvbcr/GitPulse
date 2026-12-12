@@ -13,9 +13,9 @@ import {
   registerPageSearch,
   registerStandingFilter,
   type FindProvider,
-} from "../search/pageSearch.svelte";
+} from "$waylode-lib/search/pageSearch.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PageSearch.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/PageSearch.svelte"), "utf8");
 
 /** The place the field reads, from the store as the field itself reads it. */
 function currentScope() {
@@ -166,6 +166,6 @@ describe("PageSearch", () => {
     // The view bar is in the entry chunk; the palette loads the first time the
     // results card has to open.
     expect(source).not.toMatch(/^\s*import\s+\w+\s+from\s+"\.\/CommandPalette\.svelte"/m);
-    expect(source).toContain('import("@waylode/ui/components/CommandPalette.svelte")');
+    expect(source).toContain('import("./CommandPalette.svelte")');
   });
 });

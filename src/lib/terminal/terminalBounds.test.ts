@@ -97,7 +97,7 @@ describe("the terminal command bounds against the backend they wait for", () => 
     const files = [
       join(here, "sessionLifecycle.ts"),
       join(here, "detachedSessions.ts"),
-      join(root, "src", "lib", "components", "TerminalSession.svelte"),
+      join(root, "packages", "waylode-ui", "src", "components", "TerminalSession.svelte"),
     ];
     for (const file of files) {
       const found = deadlineArguments(readFileSync(file, "utf8")).filter((args) => /^\s*\d[\d_]*\s*$/.test(args[1] ?? ""));

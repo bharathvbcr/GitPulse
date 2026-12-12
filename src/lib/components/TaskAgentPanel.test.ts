@@ -7,9 +7,9 @@ import { describe, expect, it } from "vitest";
 // `workbench/taskSessions.ts`, `workbench/taskTerminal.ts`), tested there;
 // the browser harness `task-runs` drives the pane itself. These pin that the
 // pane reaches those owners instead of keeping its own copies.
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskAgentPanel.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TaskAgentPanel.svelte"), "utf8");
 
-const boardSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskBoard.svelte"), "utf8");
+const boardSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TaskBoard.svelte"), "utf8");
 
 // ADVERSARIAL (L1, ft-67f95e2d item 3): `asksForReader` reads a module flag that
 // Svelte cannot track. A `$derived` that reaches it through a pure function is
@@ -85,7 +85,7 @@ describe("a history that could not be read is not an empty task", () => {
 });
 
 describe("a poll folds the first page into the paged history instead of replacing it", () => {
-  const decisions = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentDecisions.svelte"), "utf8");
+  const decisions = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentDecisions.svelte"), "utf8");
 
   it("both lists merge through the one owner and keep no replace-on-refresh path", () => {
     for (const text of [source, decisions]) expect(text).toContain("mergeLoadedPage(");

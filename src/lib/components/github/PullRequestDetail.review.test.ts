@@ -79,7 +79,7 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(maviRes.sent).toBe(true);
     expect(sendToMavi).toHaveBeenCalledTimes(1);
 
-    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const prSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/github/PullRequestDetail.svelte", import.meta.url), "utf8");
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");

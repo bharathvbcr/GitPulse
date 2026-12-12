@@ -134,7 +134,7 @@
     if (scene === "rail-overlay") { panelModes.set("sidebar", "overlay"); layoutStore.toggleCollapsed(); }
     if (scene === "dock" || scene === "dock-overlay") { if (scene === "dock-overlay") panelModes.set("dock", "overlay"); host.setDockOpen(true); }
     if (scene === "skeleton") {
-      const Skeleton = (await import("../src/lib/components/Skeleton.svelte")).default;
+      const Skeleton = (await import("@waylode/ui/components/Skeleton.svelte")).default;
       const stage = document.createElement("div");
       stage.style.cssText = "position:fixed;inset:0;padding:24px;background:rgb(var(--c-bg));display:grid;gap:16px;align-content:start;max-width:520px";
       document.body.append(stage);

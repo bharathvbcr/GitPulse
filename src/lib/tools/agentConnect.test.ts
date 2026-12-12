@@ -206,7 +206,7 @@ describe("plan wording", () => {
 
 describe("connect UI wiring", () => {
   const here = dirname(fileURLToPath(import.meta.url));
-  const read = (rel: string) => readFileSync(join(here, "..", rel), "utf8");
+  const read = (rel: string) => readFileSync(rel.startsWith("components/") ? join(here, "..", "..", "..", "packages", "waylode-ui", "src", rel) : join(here, "..", rel), "utf8");
 
   it("asks through the in-app dialog before applying, and offers the prompt", () => {
     const panel = read("components/AgentConnectPanel.svelte");

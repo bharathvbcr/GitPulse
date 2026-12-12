@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import DockAgentsSection, { type DockAgentRow } from "@waylode/ui/components/DockAgentsSection.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DockAgentsSection.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/DockAgentsSection.svelte"), "utf8");
 
 const launchers = [
   { kind: "claude" as const, label: "Claude", disabled: false, title: "Start Claude" },

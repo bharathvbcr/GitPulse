@@ -19,6 +19,7 @@ import { describe, expect, it } from "vitest";
  * `<style>` block still counts.
  */
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
+const UI_SRC = fileURLToPath(new URL("../../../packages/waylode-ui/src/", import.meta.url));
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -28,7 +29,7 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-const files = sourceFiles(SRC).map((path) => ({
+const files = [...sourceFiles(SRC), ...sourceFiles(UI_SRC)].map((path) => ({
   path,
   isTest: /\.(test|contract\.test)\.[tj]s$/.test(path),
   text: readFileSync(path, "utf8"),

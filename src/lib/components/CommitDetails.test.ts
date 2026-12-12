@@ -7,7 +7,7 @@ import CommitDetails from "@waylode/ui/components/CommitDetails.svelte";
 import { deriveAiReadiness, describeAiTarget, type AiStatus } from "../stores/harnessStore";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CommitDetails.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/CommitDetails.svelte"),
   "utf8",
 );
 
@@ -144,7 +144,7 @@ describe("CommitDetails explain error scope", () => {
 
 describe("CommitDetails single current commit", () => {
   it("takes its commit id from the same resolver as the commit list", () => {
-    expect(source).toContain('import { resolveCurrentCommitId } from "../graph/currentCommit"');
+    expect(source).toContain('import { resolveCurrentCommitId } from "$waylode-lib/graph/currentCommit"');
     expect(source).toContain("let currentCommitId = $derived(\n    resolveCurrentCommitId(");
     expect(source).not.toContain("$repoStore.selectedCommitId || $graphStore.selectedCommit?.id");
   });

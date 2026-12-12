@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(new URL("./FileTreeColumn.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/files/FileTreeColumn.svelte", import.meta.url), "utf8");
 
 describe("FileTreeColumn source contract", () => {
   it("is a keyboard splitter for the shared file-tree width", () => {

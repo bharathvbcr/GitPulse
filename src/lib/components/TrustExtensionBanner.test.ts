@@ -14,8 +14,8 @@ import { describe, expect, it } from "vitest";
  * it from `WorktreesPanel.test.ts`.
  */
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "TrustExtensionBanner.svelte"), "utf8");
-const sidebar = readFileSync(join(here, "Sidebar.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TrustExtensionBanner.svelte"), "utf8");
+const sidebar = readFileSync(join(here, "../../../packages/waylode-ui/src/components/Sidebar.svelte"), "utf8");
 
 describe("TrustExtensionBanner", () => {
   it("offers the extension only when inspection said so", () => {

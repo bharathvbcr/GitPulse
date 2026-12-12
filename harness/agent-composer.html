@@ -25,7 +25,7 @@
 
       const { mount, tick } = await import("svelte");
       const { createChecks } = await import("./checks.ts");
-      const AgentComposer = (await import("../src/lib/components/AgentComposer.svelte")).default;
+      const AgentComposer = (await import("@waylode/ui/components/AgentComposer.svelte")).default;
 
       const { results, check, stopped } = createChecks();
       const frames = (n = 2) => new Promise((resolve) => {

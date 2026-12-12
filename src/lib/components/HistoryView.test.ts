@@ -9,7 +9,7 @@ import { sectionsFor } from "../views/viewRegistry";
 import { panelId } from "../dom/tablist";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (name: string) => readFileSync(join(here, name), "utf8");
+const read = (name: string) => readFileSync(join(here, name.endsWith(".svelte") && !name.startsWith("..") ? `../../../packages/waylode-ui/src/components/${name}` : name), "utf8");
 const history = read("HistoryView.svelte");
 const sectionBar = read("ViewSectionTabs.svelte");
 const viewBar = read("ViewBar.svelte");

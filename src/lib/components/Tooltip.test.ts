@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "Tooltip.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/Tooltip.svelte"),
   "utf8",
 );
 

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { functionBody } from "../stores/sourceScan";
 
 function read(name: string): string {
-  return readFileSync(join(dirname(fileURLToPath(import.meta.url)), name), "utf8");
+  return readFileSync(join(dirname(fileURLToPath(import.meta.url)), name.endsWith(".svelte") ? `../../../packages/waylode-ui/src/components/${name}` : name), "utf8");
 }
 
 describe("blame and reflog commit navigation", () => {

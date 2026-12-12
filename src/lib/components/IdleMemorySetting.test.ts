@@ -18,7 +18,7 @@ const { loadIdleMemoryMode, resetIdleMemoryStateForTests, saveIdleMemoryMode } =
 );
 const { default: IdleMemorySetting } = await import("@waylode/ui/components/IdleMemorySetting.svelte");
 
-const source = readFileSync(new URL("./IdleMemorySetting.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/IdleMemorySetting.svelte", import.meta.url), "utf8");
 
 beforeEach(() => {
   invoke.mockReset();

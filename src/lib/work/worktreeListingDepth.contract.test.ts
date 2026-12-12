@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
  * it reads; one that forgot used to be handed — and pay for — the full scan.
  */
 const srcRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const uiSrcRoot = join(srcRoot, "..", "packages", "waylode-ui", "src");
 
 function productionSources(directory: string): string[] {
   const files: string[] = [];
@@ -27,12 +28,14 @@ function productionSources(directory: string): string[] {
 /** Every production call: the command name as an argument, then its args. */
 function listingCalls(): Array<{ location: string; args: string | null }> {
   const calls: Array<{ location: string; args: string | null }> = [];
-  for (const path of productionSources(srcRoot)) {
-    const source = readFileSync(path, "utf8");
-    for (const match of source.matchAll(/"cmd_list_worktrees"\s*,/g)) {
-      const line = source.slice(0, match.index).split("\n").length;
-      const literal = /^\s*(\{[^}]*\})/.exec(source.slice((match.index ?? 0) + match[0].length));
-      calls.push({ location: `${relative(srcRoot, path).split(sep).join("/")}:${line}`, args: literal ? literal[1] : null });
+  for (const [root, prefix] of [[srcRoot, ""], [uiSrcRoot, "lib/"]] as const) {
+    for (const path of productionSources(root)) {
+      const source = readFileSync(path, "utf8");
+      for (const match of source.matchAll(/"cmd_list_worktrees"\s*,/g)) {
+        const line = source.slice(0, match.index).split("\n").length;
+        const literal = /^\s*(\{[^}]*\})/.exec(source.slice((match.index ?? 0) + match[0].length));
+        calls.push({ location: `${prefix}${relative(root, path).split(sep).join("/")}:${line}`, args: literal ? literal[1] : null });
+      }
     }
   }
   return calls;

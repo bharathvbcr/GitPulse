@@ -480,16 +480,16 @@
       const { pickNamedFunction } = await import("../src/lib/stress/pickNamedFunction.ts");
 
       const LOADERS = {
-        PulseView: () => import("../src/lib/components/pulse/PulseView.svelte"),
-        StoragePanel: () => import("../src/lib/components/StoragePanel.svelte"),
-        HealthPanel: () => import("../src/lib/components/HealthPanel.svelte"),
-        CoverageViewer: () => import("../src/lib/components/CoverageViewer.svelte"),
-        FleetView: () => import("../src/lib/components/FleetView.svelte"),
-        TerminalPanel: () => import("../src/lib/components/TerminalPanel.svelte"),
-        GitHubPanel: () => import("../src/lib/components/GitHubPanel.svelte"),
-        StatusBar: () => import("../src/lib/components/StatusBar.svelte"),
+        PulseView: () => import("@waylode/ui/components/pulse/PulseView.svelte"),
+        StoragePanel: () => import("@waylode/ui/components/StoragePanel.svelte"),
+        HealthPanel: () => import("@waylode/ui/components/HealthPanel.svelte"),
+        CoverageViewer: () => import("@waylode/ui/components/CoverageViewer.svelte"),
+        FleetView: () => import("@waylode/ui/components/FleetView.svelte"),
+        TerminalPanel: () => import("@waylode/ui/components/TerminalPanel.svelte"),
+        GitHubPanel: () => import("@waylode/ui/components/GitHubPanel.svelte"),
+        StatusBar: () => import("@waylode/ui/components/StatusBar.svelte"),
         LoopCanary: () => import("./LoopCanary.svelte"),
-        FileTreePanel: () => import("../src/lib/components/files/FileTreePanel.svelte"),
+        FileTreePanel: () => import("@waylode/ui/components/files/FileTreePanel.svelte"),
       };
       const Component = (await pickNamedFunction(LOADERS, COMPONENT, Object.keys(LOADERS))()).default;
 

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SetupWizard.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../../packages/waylode-ui/src/components/onboarding/SetupWizard.svelte"), "utf8");
 
 describe("SetupWizard DevCouncil and Manvi install", () => {
   it("offers DevMap-only, analysis, and full presets plus Manvi CLI command generation", () => {
@@ -54,7 +54,7 @@ describe("SetupWizard with no repository open", () => {
 
 describe("SetupWizard dialog accessibility", () => {
   it("traps focus, closes on Escape, and restores focus through the shared action", () => {
-    expect(source).toContain('import { trapFocus } from "../../ui/focusTrap"');
+    expect(source).toContain('import { trapFocus } from "$waylode-lib/ui/focusTrap"');
     expect(source).toMatch(/aria-modal="true"[\s\S]*?use:trapFocus/);
     expect(source).toContain('event.key !== "Escape"');
     expect(source).toContain("isImeComposition(event)");
@@ -72,7 +72,7 @@ describe("SetupWizard dialog accessibility", () => {
   });
 
   it("displays Manvi's BrandMark in the wizard header and manvi tool selector", () => {
-    expect(source).toContain('import BrandMark from "@waylode/ui/components/BrandMark.svelte"');
+    expect(source).toContain('import BrandMark from "../BrandMark.svelte"');
     expect(source).toMatch(/\{#if \$wizard\.tool === "manvi"\}\s*<BrandMark mark="manvi"/);
     expect(source).toMatch(/\{#if t === "manvi"\}\s*<BrandMark mark="manvi"/);
   });

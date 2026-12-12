@@ -28,7 +28,7 @@ describe("launcher icons", () => {
   });
 
   it("names only marks BrandMark.svelte can draw, each as one filled path", () => {
-    const source = readFileSync(new URL("../components/BrandMark.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/BrandMark.svelte", import.meta.url), "utf8");
     const table = /const MARKS[^=]*=\s*\{([\s\S]*?)\n {2}\};/.exec(source)?.[1] ?? "";
     const drawn = new Map([...table.matchAll(/^ {4}(\w+): \{[\s\S]*?\bd: "([^"]+)"/gm)].map((m) => [m[1], m[2]]));
     expect(drawn.size).toBeGreaterThan(0);
@@ -44,7 +44,7 @@ describe("launcher icons", () => {
   });
 
   it("draws Manvi's published Fold M mark with brand plate, palette, and unique gradient IDs", () => {
-    const source = readFileSync(new URL("../components/BrandMark.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/BrandMark.svelte", import.meta.url), "utf8");
     const outline = /const MANVI_FOLD_OUTLINE =\s*"([^"]+)";/.exec(source)?.[1] ?? "";
     const lit = /const MANVI_FOLD_LIT =\s*"([^"]+)";/.exec(source)?.[1] ?? "";
     expect(outline).toBe(

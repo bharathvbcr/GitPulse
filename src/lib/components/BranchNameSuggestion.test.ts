@@ -7,8 +7,8 @@ import { functionBody } from "../stores/sourceScan";
 import BranchNameSuggestion from "@waylode/ui/components/BranchNameSuggestion.svelte";
 
 const dir = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(dir, "BranchNameSuggestion.svelte"), "utf8");
-const worktrees = readFileSync(join(dir, "WorktreesPanel.svelte"), "utf8");
+const source = readFileSync(join(dir, "../../../packages/waylode-ui/src/components/BranchNameSuggestion.svelte"), "utf8");
+const worktrees = readFileSync(join(dir, "../../../packages/waylode-ui/src/components/WorktreesPanel.svelte"), "utf8");
 
 describe("BranchNameSuggestion", () => {
   it("renders nothing until the model is ready for a repository", () => {
@@ -58,7 +58,7 @@ describe("WorktreesPanel hosts the suggestion beside the new-branch field", () =
     expect(branchField).toBeGreaterThan(-1);
     expect(suggestion).toBeGreaterThan(branchField);
     expect(worktrees.slice(branchField, suggestion)).toContain('placeholder="start point"');
-    expect(worktrees).toContain('const loadBranchNameSuggestion: ViewLoader = () => import("@waylode/ui/components/BranchNameSuggestion.svelte");');
+    expect(worktrees).toContain('const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");');
     expect(worktrees).toContain("onUse: (name: string) => (newBranch = name)");
   });
 });

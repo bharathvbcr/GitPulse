@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import CoverageViewer from "@waylode/ui/components/CoverageViewer.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CoverageViewer.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/CoverageViewer.svelte"),
   "utf8",
 );
 
@@ -66,7 +66,7 @@ describe("CoverageViewer source contracts", () => {
     // a second spelling of the command or of the result shape is not visible.
     expect(source).not.toContain('"cmd_manvi_run_action"');
     expect(source).not.toContain("interface TerminalRunResult {");
-    expect(source).toContain('from "../terminal/runResult"');
+    expect(source).toContain('from "$waylode-lib/terminal/runResult"');
   });
 
   it("pairs every feedback flash and copy timer with a reset and a dispose", () => {

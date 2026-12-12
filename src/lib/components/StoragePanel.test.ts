@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import StoragePanel from "@waylode/ui/components/StoragePanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "StoragePanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/StoragePanel.svelte"), "utf8");
 /** The panel's scan now lives behind the shared metric; assert it there. */
 const metricSource = readFileSync(join(here, "..", "metrics", "repoMetrics.ts"), "utf8");
 

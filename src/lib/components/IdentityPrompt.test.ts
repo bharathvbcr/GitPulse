@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import IdentityPrompt, { firstEmptyField, focusUnmoved } from "@waylode/ui/components/IdentityPrompt.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "IdentityPrompt.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/IdentityPrompt.svelte"),
   "utf8",
 );
 

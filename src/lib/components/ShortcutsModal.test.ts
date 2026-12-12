@@ -61,7 +61,7 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Jump to a repository tab; 9 is the last one");
     // The old binding, Ctrl+Alt+digit, is AltGr on many layouts and is gone.
     expect(body).not.toMatch(/<kbd[^>]*>Alt<\/kbd>\s*<kbd[^>]*>1–9<\/kbd>/);
-    const source = readFileSync(new URL("./ShortcutsModal.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/ShortcutsModal.svelte", import.meta.url), "utf8");
     expect(source).not.toContain('"Ctrl", "Alt", "1–9"');
     expect(source).toContain('{ keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" }');
   });

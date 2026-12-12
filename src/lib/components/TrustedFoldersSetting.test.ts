@@ -7,7 +7,7 @@ import TrustedFoldersSetting from "@waylode/ui/components/TrustedFoldersSetting.
 import { folderRemovedMessage, folderSource } from "../repos/trustedFolders";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TrustedFoldersSetting.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TrustedFoldersSetting.svelte"),
   "utf8",
 );
 

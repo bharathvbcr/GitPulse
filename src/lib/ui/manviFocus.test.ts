@@ -16,7 +16,7 @@ import {
   type ManviFocusId,
 } from "./manviFocus";
 
-const componentDir = join(dirname(fileURLToPath(import.meta.url)), "..", "components");
+const componentDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "packages", "waylode-ui", "src", "components");
 
 function componentSource(name: string): string {
   return readFileSync(join(componentDir, name), "utf8");

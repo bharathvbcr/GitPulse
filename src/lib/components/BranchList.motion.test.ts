@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/BranchList.svelte"), "utf8");
 const markup = source.slice(source.indexOf("</script>"));
 
 /** The class attribute of the first element whose class list starts with `prefix`. */

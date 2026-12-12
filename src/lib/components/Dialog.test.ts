@@ -9,7 +9,7 @@ import { setReduceMotionOverride, type MediaMatch } from "../motion/easing";
 import { LAYERS } from "../ui/layers";
 import { trapFocus } from "../ui/focusTrap";
 
-const source = readFileSync(new URL("./Dialog.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/Dialog.svelte", import.meta.url), "utf8");
 
 const text = (value: string) => createRawSnippet(() => ({ render: () => `<p>${value}</p>` }));
 

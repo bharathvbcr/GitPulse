@@ -7,8 +7,8 @@ import type { Task, TaskCard } from "../workbench/client";
 import type { TaskReadiness } from "../workbench/readiness";
 import type { AgentInboxThread } from "../agents/inboxTypes";
 
-const relationsSource = readFileSync(new URL("./TaskRelations.svelte", import.meta.url), "utf8");
-const editorSource = readFileSync(new URL("./TaskEditor.svelte", import.meta.url), "utf8");
+const relationsSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskRelations.svelte", import.meta.url), "utf8");
+const editorSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskEditor.svelte", import.meta.url), "utf8");
 
 const savedParent: Task = {
   id: "task-parent-1",

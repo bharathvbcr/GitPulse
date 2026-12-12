@@ -7,8 +7,8 @@ import OutgoingCommitReview, { outgoingState } from "@waylode/ui/components/Outg
 import type { BranchInfo } from "../branches/types";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "OutgoingCommitReview.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/OutgoingCommitReview.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/GitHubPanel.svelte"), "utf8");
 
 function branch(overrides: Partial<BranchInfo> = {}): BranchInfo {
   return {

@@ -28,7 +28,7 @@ describe("the verdict chip on a board card", () => {
 });
 
 describe("the board reads verdicts once per load, batched, and says when it cannot", () => {
-  const board = readFileSync(new URL("./TaskBoard.svelte", import.meta.url), "utf8");
+  const board = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskBoard.svelte", import.meta.url), "utf8");
   // One read per load, through getBoardVerdicts: it splits a board past one
   // host batch (256 cards, after Load more or Load all) into reads of 256.
   it("makes one batched call per load and no per-card read", () => {

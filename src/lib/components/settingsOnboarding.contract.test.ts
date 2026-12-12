@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
  * below cannot be driven here; what can be pinned is the one line each fix
  * turns on, so a revert fails loudly instead of waiting for a browser pass.
  */
-const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+const read = (name: string) => readFileSync(new URL(`../../../packages/waylode-ui/src/components/${name}`, import.meta.url), "utf8");
 
 describe("Settings panels load once (SO-1)", () => {
   for (const name of ["LappiSettings.svelte", "HostLoadSetting.svelte", "SessionAlertSettings.svelte"]) {

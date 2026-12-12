@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = (path: string) => readFileSync(join(here, path), "utf8");
+const source = (path: string) => readFileSync(join(here, path.endsWith(".svelte") && !path.startsWith("..") ? `../../../packages/waylode-ui/src/components/${path}` : path), "utf8");
 
 describe("modal accessible-name contract", () => {
   it.each([

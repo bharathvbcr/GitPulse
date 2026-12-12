@@ -7,7 +7,7 @@ import { scopedRunnerPresentation } from "../harness/policyPresentation";
 import ManviConnection from "@waylode/ui/components/ManviConnection.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "ManviConnection.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/ManviConnection.svelte"),
   "utf8",
 );
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
-const source = readFileSync(new URL("./PulseExtensionChurn.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseExtensionChurn.svelte", import.meta.url), "utf8");
 
 describe("PulseExtensionChurn component", () => {
   it("renders the backend's extension roll-up rather than re-deriving it", () => {

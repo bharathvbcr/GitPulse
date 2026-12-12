@@ -9,7 +9,16 @@ import { describe, expect, it } from "vitest";
  * so this pins the specific bars that lost a fill rather than banning
  * `bg-surface` across the app.
  */
-const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf8");
+const read = (relative: string) =>
+  readFileSync(
+    new URL(
+      relative.startsWith("../components/")
+        ? `../../../packages/waylode-ui/src/components/${relative.slice("../components/".length)}`
+        : relative,
+      import.meta.url,
+    ),
+    "utf8",
+  );
 
 /** The opening tag (or the `class:` directive's tag) that carries `anchor`. */
 function tagWith(source: string, anchor: string): string {

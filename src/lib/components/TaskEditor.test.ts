@@ -9,7 +9,7 @@ import { compile } from "svelte/compiler";
  * picker, logs, subtasks, assist, home workspace, save, discard and delete in
  * Chrome. Only what the rendered page cannot show stays here.
  */
-const source = readFileSync(new URL("./TaskEditor.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskEditor.svelte", import.meta.url), "utf8");
 
 describe("TaskEditor source contracts", () => {
   it("compiles", () => {

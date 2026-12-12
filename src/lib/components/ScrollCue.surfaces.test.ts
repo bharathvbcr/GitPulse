@@ -12,8 +12,12 @@ import { describe, expect, it } from "vitest";
  */
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
+const uiRoot = join(here, "../../../packages/waylode-ui/src");
 
 function read(rel: string): string {
+  if (rel.startsWith("lib/components/")) {
+    return readFileSync(join(uiRoot, rel.slice("lib/".length)), "utf8");
+  }
   return readFileSync(join(root, rel), "utf8");
 }
 

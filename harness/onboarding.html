@@ -289,7 +289,7 @@
           throw Error(`Unconfigured workbench method: ${args.method}`);
         },
       };
-      const NativeNotificationBridge = (await import("../src/lib/components/NativeNotificationBridge.svelte")).default;
+      const NativeNotificationBridge = (await import("@waylode/ui/components/NativeNotificationBridge.svelte")).default;
       const bridgeHost = document.body.appendChild(document.createElement("div"));
       check("nothing has consumed the queued activation before the bridge mounts", () => queued && pendingReads === 0);
       const bridge = mount(NativeNotificationBridge, { target: bridgeHost });

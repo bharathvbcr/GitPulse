@@ -14,7 +14,7 @@ import { VIEW_REGISTRY } from "../views/viewRegistry";
 // left here pin timer lifecycles that a rendered check cannot reach within a
 // harness deadline.
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "GitHubPanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/GitHubPanel.svelte"),
   "utf8",
 );
 
@@ -56,7 +56,7 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
   });
 
   it("hands the confirmation up instead of keeping a copy on the row that may unmount", () => {
-    const row = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "github", "PullRequestDetail.svelte"), "utf8");
+    const row = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/github/PullRequestDetail.svelte"), "utf8");
     expect(row).toContain("onChanged: (message: string) => void;");
     expect(row).not.toContain("let notice");
     expect(row).toContain(">Try again</button>");

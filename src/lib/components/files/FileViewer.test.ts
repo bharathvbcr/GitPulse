@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "../FileViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/FileViewer.svelte"), "utf8");
 const storeSource = readFileSync(join(here, "../../files/openDocuments.ts"), "utf8");
 
 describe("FileViewer", () => {
@@ -217,8 +217,8 @@ describe("FileViewer", () => {
   });
 
   it("reads a file's history through one owner that keeps a failed read distinct from none", () => {
-    const pulse = readFileSync(join(here, "LivePulseDashboard.svelte"), "utf8");
-    const menu = readFileSync(join(here, "FileHistoryMenu.svelte"), "utf8");
+    const pulse = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/LivePulseDashboard.svelte"), "utf8");
+    const menu = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/FileHistoryMenu.svelte"), "utf8");
     for (const surface of [pulse, menu]) {
       expect(surface).toContain("loadFileHistory(invoke,");
       expect(surface).not.toContain("query: `path:");
@@ -266,13 +266,13 @@ describe("FileViewer", () => {
   it("draws the Code page's bar on the page's ground, with no band fill or edge line", () => {
     const bar = source.slice(source.lastIndexOf("<div", source.indexOf("data-file-view-bar")), source.indexOf(">", source.indexOf("data-file-view-bar")));
     expect(bar).not.toMatch(/bg-surface|gp-section-edge/);
-    const pulse = readFileSync(join(here, "LivePulseDashboard.svelte"), "utf8");
+    const pulse = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/LivePulseDashboard.svelte"), "utf8");
     const head = pulse.slice(pulse.indexOf('<div class="flex items-center justify-between px-3 py-2.5'), pulse.indexOf(">", pulse.indexOf('<div class="flex items-center justify-between px-3 py-2.5')));
     expect(head).not.toMatch(/bg-surface|gp-section-edge/);
   });
 
   it("gives the Live pulse card the same clear ground as the Explorer card beside it", () => {
-    const pulse = readFileSync(join(here, "LivePulseDashboard.svelte"), "utf8");
+    const pulse = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/LivePulseDashboard.svelte"), "utf8");
     const body = pulse.slice(pulse.indexOf("</script>"));
     const root = body.slice(body.indexOf("<div"), body.indexOf(">", body.indexOf("<div")) + 1);
     expect(root).toContain("flex flex-col h-full");

@@ -227,7 +227,7 @@ and `--rust-lines`; `--help` prints the full flag list.
 **Labels:** `enhancement`, `area: frontend`
 
 *Implemented in [`src/lib/branches/health.ts`](../src/lib/branches/health.ts) and
-[`BranchHealthDot.svelte`](../src/lib/components/BranchHealthDot.svelte).*
+[`BranchHealthDot.svelte`](../packages/waylode-ui/src/components/BranchHealthDot.svelte).*
 
 No backend change was needed: `BranchInfo` already carries `last_commit_timestamp`,
 `commits_ahead_of_base`/`commits_behind_base`, `upstream`, `is_gone`, and
@@ -252,7 +252,7 @@ healthy majority noisy and the exceptions invisible.
 
 *Implemented in `src-tauri/src/github/mod.rs`,
 [`src/lib/github/prVelocity.ts`](../src/lib/github/prVelocity.ts), and
-[`GitHubPanel.svelte`](../src/lib/components/GitHubPanel.svelte).*
+[`GitHubPanel.svelte`](../packages/waylode-ui/src/components/GitHubPanel.svelte).*
 
 On the entry's warning: every added field name — `createdAt`, `updatedAt`,
 `reviewDecision`, `reviews` — was checked against `gh pr list --json` with no
@@ -279,7 +279,7 @@ camelCase vocabulary.
 **Labels:** `enhancement`, `area: frontend`
 
 *Implemented in [`src/lib/metrics/commitCadence.ts`](../src/lib/metrics/commitCadence.ts)
-and [`CommitCadence.svelte`](../src/lib/components/CommitCadence.svelte), mounted in
+and [`CommitCadence.svelte`](../packages/waylode-ui/src/components/CommitCadence.svelte), mounted in
 the status bar's centre segment.*
 
 Buckets are **local calendar days**, not fixed 86 400-second windows: a calendar day

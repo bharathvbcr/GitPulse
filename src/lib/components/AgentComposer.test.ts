@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import AgentComposer from "@waylode/ui/components/AgentComposer.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentComposer.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentComposer.svelte"), "utf8");
 const submit = async () => ({ ok: true }) as const;
 
 describe("AgentComposer", () => {

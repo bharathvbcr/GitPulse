@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { showsWorkspaceControls } from "@waylode/ui/components/WorkspaceActions.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "WorkspaceActions.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/WorkspaceActions.svelte"), "utf8");
 
 describe("showsWorkspaceControls", () => {
   it("hides the controls until a second repository is open", () => {

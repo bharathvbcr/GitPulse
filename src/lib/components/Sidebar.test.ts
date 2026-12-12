@@ -7,7 +7,7 @@ import Sidebar, { workingTreeSegments } from "@waylode/ui/components/Sidebar.sve
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/Sidebar.svelte"),
   "utf8"
 );
 
@@ -295,7 +295,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("windows both lists through VirtualList instead of growing them in steps", () => {
-    expect(source).toContain('import VirtualList from "@waylode/ui/components/VirtualList.svelte"');
+    expect(source).toContain('import VirtualList from "./VirtualList.svelte"');
     expect(source).toContain("items={filteredStaged}");
     expect(source).toContain("items={filteredUnstaged}");
     expect((source.match(/rowHeight=\{CHANGE_ROW_HEIGHT\}/g) ?? []).length).toBe(2);
@@ -336,7 +336,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("persists section collapse flags under the sections storage key", async () => {
-    expect(source).toContain('from "../sidebar/layoutStore"');
+    expect(source).toContain('from "$waylode-lib/sidebar/layoutStore"');
     const layoutStoreSource = readFileSync(
       join(dirname(fileURLToPath(import.meta.url)), "../sidebar/layoutStore.ts"),
       "utf8"
@@ -355,14 +355,14 @@ describe("Sidebar change lists", () => {
 
   it("switches between Git and File Explorer in both expanded header and collapsed rail, keeps Explorer lazy, and supports drag-to-terminal", () => {
     const explorerPaneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarExplorerPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarExplorerPane.svelte"),
       "utf8",
     );
     // Expanded switcher + collapsed rail navigation buttons with icons. The
     // expanded switcher is its own component; SidebarViewSwitch.test.ts
     // renders it and holds its test ids.
     const switchSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarViewSwitch.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarViewSwitch.svelte"),
       "utf8",
     );
     expect(switchSource).toContain('data-testid="sidebar-view-switcher"');
@@ -371,8 +371,8 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('data-testid="sidebar-rail-files"');
     expect(source).toContain("FolderTree");
     // Lazy-loaded Explorer chunk so main stays under the 640 kB budget
-    expect(source).toContain('const loadSidebarExplorer = () => import("@waylode/ui/components/SidebarExplorerPane.svelte")');
-    expect(source).not.toContain('from "@waylode/ui/components/files/ExplorerRail.svelte"');
+    expect(source).toContain('const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte")');
+    expect(source).not.toContain('from "./files/ExplorerRail.svelte"');
     expect(source).toContain("load={loadSidebarExplorer}");
     // Explicit user control over where clicked files open (Auto | Code | Tab |
     // Split), through the shared control (ExplorerOpenTarget.test.ts renders it
@@ -413,14 +413,14 @@ describe("Sidebar change lists", () => {
     // Its own chunk (the canvas renderer and the hover card's Markdown are
     // not in the entry), and not mounted behind a hidden tab, where it would
     // page history and read provenance for rows nobody is looking at.
-    expect(source).toContain('const loadSidebarGraph = () => import("@waylode/ui/components/SidebarGraphPane.svelte")');
-    expect(source).not.toContain('from "@waylode/ui/components/SidebarGraphPane.svelte"');
-    expect(source).not.toContain('from "@waylode/ui/components/CommitGraphRail.svelte"');
+    expect(source).toContain('const loadSidebarGraph = () => import("./SidebarGraphPane.svelte")');
+    expect(source).not.toContain('from "./SidebarGraphPane.svelte"');
+    expect(source).not.toContain('from "./CommitGraphRail.svelte"');
     expect(source).toMatch(/\{#if sidebarView === "graph"\}\s*<LazyView load=\{loadSidebarGraph\}/);
     // The panel itself always exists, so the tab's aria-controls resolves.
     expect(source).toContain('id={panelId("sidebar-view", "graph")}');
     const paneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarGraphPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarGraphPane.svelte"),
       "utf8",
     );
     // The Diff view's History graph, not a second implementation, under its
@@ -431,7 +431,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("draws the Git | Explorer switcher as tabs whose panels exist for them to point at", () => {
-    expect(source).toContain('import SidebarViewSwitch from "@waylode/ui/components/SidebarViewSwitch.svelte"');
+    expect(source).toContain('import SidebarViewSwitch from "./SidebarViewSwitch.svelte"');
     expect(source).toContain("<SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />");
     // Each panel names itself after its tab, so aria-controls resolves and a
     // screen reader can say which tab a panel belongs to.
@@ -451,7 +451,7 @@ describe("Sidebar change lists", () => {
 
   it("opens the Explorer page from a double-click on the docked Explorer's empty space or chrome, never a row", () => {
     const explorerPaneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarExplorerPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarExplorerPane.svelte"),
       "utf8",
     );
     const root = explorerPaneSource.slice(
@@ -461,7 +461,7 @@ describe("Sidebar change lists", () => {
     // One decision owns which targets count (opensExplorerPage); a row keeps
     // its own double-click, which pins the file where its click opened it.
     expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/);
-    expect(explorerPaneSource).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
+    expect(explorerPaneSource).toContain('import { opensExplorerPage } from "$waylode-lib/files/explorerPageGesture"');
     // Navigation goes through the page owner every other entry point uses.
     expect(explorerPaneSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/);
     // A gesture alone is mouse-only; the same move is one labelled button.

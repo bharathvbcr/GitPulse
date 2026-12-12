@@ -59,7 +59,7 @@ afterEach(() => {
 });
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/WorkView.svelte"),
   "utf8",
 );
 
@@ -420,7 +420,7 @@ describe("WorkView deep links", () => {
 });
 
 describe("WorkView's lazily loaded disclosures", () => {
-  const source = readFileSync(new URL("./WorkView.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/WorkView.svelte", import.meta.url), "utf8");
 
   it("waits for the requested disclosure's chunk before looking for its section", () => {
     // Branch and tag cleanup and Policy activity load as chunks of their own.

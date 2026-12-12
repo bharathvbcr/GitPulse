@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import AgentCommitMenu from "@waylode/ui/components/AgentCommitMenu.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentCommitMenu.svelte"),
   "utf8",
 );
 

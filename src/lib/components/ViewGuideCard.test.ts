@@ -6,8 +6,8 @@ import { compile } from "svelte/compiler";
 import { destinationGuide } from "../views/viewGuide";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const card = readFileSync(join(here, "ViewGuideCard.svelte"), "utf8");
-const art = readFileSync(join(here, "ViewGuideArt.svelte"), "utf8");
+const card = readFileSync(join(here, "../../../packages/waylode-ui/src/components/ViewGuideCard.svelte"), "utf8");
+const art = readFileSync(join(here, "../../../packages/waylode-ui/src/components/ViewGuideArt.svelte"), "utf8");
 
 describe("ViewGuideCard", () => {
   it("compiles", () => {

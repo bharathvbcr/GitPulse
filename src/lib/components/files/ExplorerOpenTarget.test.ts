@@ -7,8 +7,8 @@ import ExplorerOpenTarget from "@waylode/ui/components/files/ExplorerOpenTarget.
 import type { SidebarFileOpenTarget } from "../../sidebar/layoutStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "ExplorerOpenTarget.svelte"), "utf8");
-const read = (rel: string) => readFileSync(join(here, rel), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/ExplorerOpenTarget.svelte"), "utf8");
+const read = (rel: string) => readFileSync(join(here, rel.endsWith(".svelte") ? (rel.startsWith("../") ? `../../../../packages/waylode-ui/src/components/${rel.slice(3)}` : `../../../../packages/waylode-ui/src/components/files/${rel}`) : rel), "utf8");
 
 function html(props: { testidPrefix: string; targets: SidebarFileOpenTarget[] }): string {
   return render(ExplorerOpenTarget, { props }).body;

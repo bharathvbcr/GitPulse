@@ -12,14 +12,14 @@ const GATES = [
   "workbench/client.ts",
   "runtime/adaptiveTimer.ts",
   "async/backgroundScope.ts",
-  "components/TaskAgentPanel.svelte",
-  "components/TaskManviAssist.svelte",
-  "components/AutomaticEnhancements.svelte",
-  "components/AttentionInbox.svelte",
-  "components/TaskArchive.svelte",
-  "components/HygienePanel.svelte",
-  "components/TaskBoard.svelte",
-  "components/IssueTaskActions.svelte",
+  "../../packages/waylode-ui/src/components/TaskAgentPanel.svelte",
+  "../../packages/waylode-ui/src/components/TaskManviAssist.svelte",
+  "../../packages/waylode-ui/src/components/AutomaticEnhancements.svelte",
+  "../../packages/waylode-ui/src/components/AttentionInbox.svelte",
+  "../../packages/waylode-ui/src/components/TaskArchive.svelte",
+  "../../packages/waylode-ui/src/components/HygienePanel.svelte",
+  "../../packages/waylode-ui/src/components/TaskBoard.svelte",
+  "../../packages/waylode-ui/src/components/IssueTaskActions.svelte",
 ] as const;
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -47,7 +47,7 @@ describe("background work shares one foreground rule", () => {
   });
 
   it("polls a live task run through the shared delay", () => {
-    const panel = read("components/TaskAgentPanel.svelte");
+    const panel = read("../../packages/waylode-ui/src/components/TaskAgentPanel.svelte");
     expect(panel).toContain("nextTaskRunPollDelay");
     expect(panel).not.toMatch(/setTimeout\([^)]*1500\)/);
   });
@@ -58,7 +58,7 @@ describe("background work shares one foreground rule", () => {
     expect(liveLoader).toContain("const visible = liveOnScreen();");
     // Focus only decides whether a foreground event re-reads (`createLiveReturn`), never whether a surface runs.
     expect(liveLoader).toContain("if (returned(visible)) schedule();");
-    for (const path of ["components/AttentionInbox.svelte", "components/TaskArchive.svelte"]) {
+    for (const path of ["../../packages/waylode-ui/src/components/AttentionInbox.svelte", "../../packages/waylode-ui/src/components/TaskArchive.svelte"]) {
       expect(read(path), path).toContain("visible = $state(liveOnScreen())");
     }
   });
@@ -66,7 +66,7 @@ describe("background work shares one foreground rule", () => {
   it("drops a debounced workbench refresh while the window is hidden", () => {
     // The board refreshes through the shared live loader, which asks `canRun`
     // both when a refresh is scheduled and when it fires (liveLoader.test.ts).
-    const board = read("components/TaskBoard.svelte");
+    const board = read("../../packages/waylode-ui/src/components/TaskBoard.svelte");
     const loader = board.slice(board.indexOf("const background = createLiveLoader("), board.indexOf("function scheduleRefresh()"));
     expect(loader).toMatch(/canRun: \(\) => [^\n]*liveOnScreen\(\)/);
     expect(loader).not.toContain("readBackgroundDocument");
@@ -76,7 +76,7 @@ describe("background work shares one foreground rule", () => {
 
     // Issue import marks issues already on the board; the task list it reads
     // moved with the import actions from Policy into Remote's Open issues.
-    const ops = read("components/IssueTaskActions.svelte");
+    const ops = read("../../packages/waylode-ui/src/components/IssueTaskActions.svelte");
     const tasks = ops.slice(ops.indexOf("const repoTaskLoader = createLiveLoader("), ops.indexOf("async function loadRepoTasks"));
     expect(tasks).toMatch(/canRun: \(\) => liveOnScreen\(\)/);
     expect(tasks).toMatch(/function scheduleRefreshRepoTasks\(\) \{ repoTaskLoader\.schedule\(\); \}/);

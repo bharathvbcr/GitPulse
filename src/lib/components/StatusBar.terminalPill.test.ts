@@ -18,15 +18,15 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { terminalSessions } from "../terminal/sessionRegistry";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPill.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPill.svelte"),
   "utf8",
 );
 const menuSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPillMenu.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPillMenu.svelte"),
   "utf8",
 );
 const statusBarSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/StatusBar.svelte"),
   "utf8",
 );
 
@@ -169,7 +169,7 @@ describe("terminal pill", () => {
 
   it("lazy-loads TerminalPillMenu as its own chunk so the hover menu stays out of the entry bundle", () => {
     expect(source).not.toMatch(/^\s*import\s+TerminalPillMenu\b/m);
-    expect(source).toContain('import("@waylode/ui/components/TerminalPillMenu.svelte")');
+    expect(source).toContain('import("./TerminalPillMenu.svelte")');
     expect(source).toContain('diagnostics.error("terminal-pill:menu", error)');
     expect(source).toContain("onToggleDock={toggleDock}");
   });

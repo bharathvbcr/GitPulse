@@ -6,7 +6,7 @@ import { svelteFiles } from "../stores/sourceScan";
 const ROOT = resolve(import.meta.dirname, "../../..");
 
 function read(rel: string): string {
-  return readFileSync(resolve(ROOT, rel), "utf8");
+  return readFileSync(resolve(ROOT, rel.startsWith("src/lib/components/") ? `packages/waylode-ui/src/${rel.slice("src/lib/".length)}` : rel), "utf8");
 }
 
 describe("Waylode DOM moddability and protected contracts", () => {
@@ -101,14 +101,14 @@ describe("recovery doors are outside what a mod can style", () => {
     // recovery doors checked above, in the same change.
     const allowed = new Set([
       "src/App.svelte",
-      "src/lib/components/StatusBar.svelte",
-      "src/lib/components/ViewBar.svelte",
-      "src/lib/components/TerminalDock.svelte",
-      "src/lib/components/Sidebar.svelte",
+      "packages/waylode-ui/src/components/StatusBar.svelte",
+      "packages/waylode-ui/src/components/ViewBar.svelte",
+      "packages/waylode-ui/src/components/TerminalDock.svelte",
+      "packages/waylode-ui/src/components/Sidebar.svelte",
     ]);
     // Read in-process: CI runners have no ripgrep, and the list must not
     // depend on what tools a machine happens to have.
-    const files = svelteFiles(resolve(ROOT, "src"))
+    const files = [...svelteFiles(resolve(ROOT, "src")), ...svelteFiles(resolve(ROOT, "packages/waylode-ui/src"))]
       .filter((path) => readFileSync(path, "utf8").includes('data-waylode-moddable="true"'))
       .map((path) => relative(ROOT, path).split(sep).join("/"));
     // The scan reached the regions it must find, so an empty walk cannot pass.

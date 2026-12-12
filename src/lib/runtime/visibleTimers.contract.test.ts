@@ -19,6 +19,7 @@ const SELF_GUARDED: ReadonlyMap<string, string> = new Map([
 ]);
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
+const UI_SRC = fileURLToPath(new URL("../../../packages/waylode-ui/src/", import.meta.url));
 
 function sources(dir: string): string[] {
   const out: string[] = [];
@@ -46,18 +47,21 @@ function bareIntervalCalls(source: string): number[] {
 describe("recurring UI timers stop while the window is hidden", () => {
   it("no component or module calls bare setInterval unless it guards itself", () => {
     const offenders: string[] = [];
-    for (const file of sources(SRC)) {
-      const name = relative(SRC, file).split(sep).join("/");
-      if (SELF_GUARDED.has(name)) continue;
-      const lines = bareIntervalCalls(readFileSync(file, "utf8"));
-      if (lines.length > 0) offenders.push(`${name}:${lines.join(",")}`);
+    for (const [root, prefix] of [[SRC, ""], [UI_SRC, "lib/"]] as const) {
+      for (const file of sources(root)) {
+        const name = prefix + relative(root, file).split(sep).join("/");
+        if (SELF_GUARDED.has(name)) continue;
+        const lines = bareIntervalCalls(readFileSync(file, "utf8"));
+        if (lines.length > 0) offenders.push(`${name}:${lines.join(",")}`);
+      }
     }
     expect(offenders).toEqual([]);
   });
 
   it("each self-guarded exception still guards itself", () => {
     for (const name of SELF_GUARDED.keys()) {
-      const source = readFileSync(join(SRC, name), "utf8");
+      const full = name.startsWith("lib/components/") ? join(UI_SRC, name.slice("lib/".length)) : join(SRC, name);
+      const source = readFileSync(full, "utf8");
       expect(source, name).toContain("readBackgroundDocument");
       expect(bareIntervalCalls(source).length, name).toBeGreaterThan(0);
     }

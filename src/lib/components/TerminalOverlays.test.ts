@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const session = readFileSync(join(here, "TerminalSession.svelte"), "utf8");
-const panel = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
+const session = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalSession.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"), "utf8");
 
 /**
  * A row in the column above a grid changes the grid's height, and every height

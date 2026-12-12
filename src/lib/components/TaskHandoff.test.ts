@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
-const read = (name: string) => readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
+const read = (name: string) => readFileSync(new URL(`../../../packages/waylode-ui/src/components/${name}.svelte`, import.meta.url), "utf8");
 const form = read("TaskHandoffForm");
 const sheet = read("TaskHandoffSheet");
 const panel = read("TaskAgentPanel");
@@ -82,7 +82,7 @@ describe("the agent handoff has one implementation", () => {
     // edits"), which disagreed with Settings → Agents ("Edit files") for the
     // same mode. One table, and its detail line under the choice.
     for (const [name, host] of [["TaskHandoffForm", form], ["TaskAgentPanel", panel]] as const) {
-      expect(host, name).toContain('import { PERMISSION_LABELS } from "../terminal/agentDefaults"');
+      expect(host, name).toContain('import { PERMISSION_LABELS } from "$waylode-lib/terminal/agentDefaults"');
       expect(host, name).not.toMatch(/const PERMISSION_LABELS\s*:/);
     }
     expect(form).toContain('data-testid="permission-detail"');

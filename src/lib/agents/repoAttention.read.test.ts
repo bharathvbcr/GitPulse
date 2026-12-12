@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ensurePlaneRead, probeFor, repoAgentPill, resetPlaneReadRequests } from "./repoAttention";
 import { PATHS, probe, project } from "./__tests__/fixtures";
 
-const source = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf8");
+const source = (relative: string) => readFileSync(new URL(relative.startsWith("../components/") ? `../../../packages/waylode-ui/src/components/${relative.slice("../components/".length)}` : relative, import.meta.url), "utf8");
 
 describe("the unknown pill says why", () => {
   const unknown = (probes: ReturnType<typeof probe>[], scanning = false) =>

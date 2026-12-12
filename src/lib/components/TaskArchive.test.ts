@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
-const source = readFileSync(new URL("./TaskArchive.svelte", import.meta.url), "utf8");
-const board = readFileSync(new URL("./TaskBoard.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskArchive.svelte", import.meta.url), "utf8");
+const board = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskBoard.svelte", import.meta.url), "utf8");
 
 /**
  * The archive dock's behaviour is rendered and driven by the tasks harness
@@ -74,8 +74,8 @@ describe("the dock owns no write path or policy of its own", () => {
   it("stops at the caps the batch and the delete pass enforce, rather than inventing one", () => {
     // A cap of 100 (or 50) cannot be reached with the harness fixture's 34
     // archived tasks; the claim is that both are imported, never re-declared.
-    expect(source).toMatch(/import \{[^}]*\bMAX_TASK_SELECTION\b[^}]*\} from "\.\.\/workbench\/taskActions"/);
-    expect(source).toMatch(/import \{[^}]*\bMAX_DELETE_BATCH\b[^}]*\} from "\.\.\/workbench\/taskDelete"/);
+    expect(source).toMatch(/import \{[^}]*\bMAX_TASK_SELECTION\b[^}]*\} from "\$waylode-lib\/workbench\/taskActions"/);
+    expect(source).toMatch(/import \{[^}]*\bMAX_DELETE_BATCH\b[^}]*\} from "\$waylode-lib\/workbench\/taskDelete"/);
     expect(source).not.toMatch(/const\s+\w*[Cc]ap\w*\s*=\s*\d+/);
   });
 

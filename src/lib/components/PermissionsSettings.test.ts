@@ -8,7 +8,7 @@ import { DEFAULT_NEVER_REQUESTED_PERMISSIONS } from "../desktop/permissions";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/PermissionsSettings.svelte"),
   "utf8",
 );
 

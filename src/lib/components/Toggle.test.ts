@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import Toggle, { requestedState } from "@waylode/ui/components/Toggle.svelte";
 import SettingToggle from "@waylode/ui/components/SettingToggle.svelte";
 
-const source = readFileSync(new URL("./Toggle.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/Toggle.svelte", import.meta.url), "utf8");
 
 /** The `<button role="switch">` start tag of a rendered toggle. */
 function switchTag(html: string): string {

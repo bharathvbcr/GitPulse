@@ -5,7 +5,7 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import Checkbox, { requestedCheck } from "@waylode/ui/components/Checkbox.svelte";
 
-const source = readFileSync(new URL("./Checkbox.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/Checkbox.svelte", import.meta.url), "utf8");
 
 /** The `<input type="checkbox">` start tag of a rendered checkbox. */
 function boxTag(html: string): string {

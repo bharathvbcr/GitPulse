@@ -17,7 +17,7 @@ describe("BrowserSession host focus escape", () => {
   });
 
   it("wires gitpulse:escape-browser from BrowserSession to App.svelte", () => {
-    const browserSource = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
+    const browserSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/BrowserSession.svelte", import.meta.url), "utf8");
     const appSource = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
 
     expect(browserSource).toContain('new CustomEvent("gitpulse:escape-browser"');

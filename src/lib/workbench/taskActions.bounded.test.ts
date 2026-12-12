@@ -34,7 +34,7 @@ describe("bounded", () => {
 
 describe("TaskHandoffForm", () => {
   it("gives a worktree preparation the setup's bound, and says setup is running", () => {
-    const source = readFileSync(new URL("../components/TaskHandoffForm.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskHandoffForm.svelte", import.meta.url), "utf8");
     expect(source).toContain("bounded(prepareTaskRun(preparation), preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined)");
     expect(source).toContain("running this repository's setup");
   });

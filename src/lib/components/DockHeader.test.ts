@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import DockHeader from "@waylode/ui/components/DockHeader.svelte";
 import { dockStatus } from "../terminal/dockSections";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/DockHeader.svelte"), "utf8");
 
 const base = {
   section: "shell" as const,

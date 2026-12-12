@@ -26,7 +26,7 @@ describe("LazyView (server render)", () => {
 });
 
 describe("LazyView pending and failed states", () => {
-  const source = readFileSync(new URL("./LazyView.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/LazyView.svelte", import.meta.url), "utf8");
 
   it("holds the pane with a skeleton rather than a line of centred text", () => {
     // The text placeholder was replaced by content of a different size on

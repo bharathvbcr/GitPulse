@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
-const consoleSource = readFileSync(join(here, "DockConsoleSection.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"), "utf8");
+const consoleSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/DockConsoleSection.svelte"), "utf8");
 const app = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
 
 describe("TerminalPanel lifecycle hygiene", () => {
@@ -29,7 +29,7 @@ describe("TerminalPanel lifecycle hygiene", () => {
     // The command input moved from TerminalPanel into the dock's Console
     // section; its keydown handler is the one that acts on Enter, Tab and the
     // arrows, so that is where the guard has to lead.
-    const importIdx = consoleSource.indexOf('from "../keyboard/imeGuard"');
+    const importIdx = consoleSource.indexOf('from "$waylode-lib/keyboard/imeGuard"');
     expect(importIdx).toBeGreaterThan(-1);
     const handlerIdx = consoleSource.indexOf("function handleKeyDown");
     expect(handlerIdx).toBeGreaterThan(-1);
@@ -44,7 +44,7 @@ describe("TerminalPanel lifecycle hygiene", () => {
   });
 
   it("keeps the IME guard on TerminalPanel's own text-input key handlers", () => {
-    expect(source).toContain('from "../keyboard/imeGuard"');
+    expect(source).toContain('from "$waylode-lib/keyboard/imeGuard"');
     for (const handler of ["handleSessionSearchKey", "handleLauncherSearchKey", "onSessionListKey"]) {
       const at = source.indexOf(`function ${handler}`);
       expect(at, handler).toBeGreaterThan(-1);
@@ -56,7 +56,7 @@ describe("TerminalPanel lifecycle hygiene", () => {
   });
 });
 
-const read = (name: string) => readFileSync(join(here, name), "utf8");
+const read = (name: string) => readFileSync(join(here, "../../../packages/waylode-ui/src/components", name), "utf8");
 const panel = read("ViewSectionPanel.svelte");
 const VIEWS = ["WorkspaceView", "CodeView", "HistoryView", "InsightsView"];
 const KEY = "{#key $repoStore.currentPath}";

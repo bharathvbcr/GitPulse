@@ -56,10 +56,10 @@
     },
   };
   const { mount } = await import("svelte");
-  const TaskBoard = (await import("../src/lib/components/TaskBoard.svelte")).default;
+  const TaskBoard = (await import("@waylode/ui/components/TaskBoard.svelte")).default;
   mount(TaskBoard, { target: document.getElementById("board") });
-  mount((await import("../src/lib/components/PromptModal.svelte")).default, {target:document.getElementById("board")});
-  const NativeNotificationBridge = (await import("../src/lib/components/NativeNotificationBridge.svelte")).default;
+  mount((await import("@waylode/ui/components/PromptModal.svelte")).default, {target:document.getElementById("board")});
+  const NativeNotificationBridge = (await import("@waylode/ui/components/NativeNotificationBridge.svelte")).default;
   mount(NativeNotificationBridge, { target: document.getElementById("board") });
   const run = document.createElement("button");
   run.textContent = "Run enhancement checks";

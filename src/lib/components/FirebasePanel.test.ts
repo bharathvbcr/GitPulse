@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import FirebasePanel from "@waylode/ui/components/FirebasePanel.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "FirebasePanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/FirebasePanel.svelte"),
   "utf8",
 );
 

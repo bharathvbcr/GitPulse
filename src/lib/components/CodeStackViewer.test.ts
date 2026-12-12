@@ -7,7 +7,7 @@ import { render } from "svelte/server";
 import CodeStackViewer from "@waylode/ui/components/CodeStackViewer.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/CodeStackViewer.svelte"),
   "utf8"
 );
 
@@ -44,7 +44,7 @@ describe("CodeStackViewer restack safety", () => {
   it("records the harness verdict and journals the action", () => {
     // README contract: mutating verdicts are recorded centrally and surface
     // in the header badge; restack used to bypass both.
-    expect(source).toContain('from "../stores/harnessStore"');
+    expect(source).toContain('from "$waylode-lib/stores/harnessStore"');
     expect(source).toContain("harnessStore.recordVerdict(result.policy, repoPath)");
     expect(source).toMatch(/harnessStore\.recordAction\(\{\s+repoPath,/);
     expect(source).toContain('kind: "restack"');
@@ -71,9 +71,9 @@ describe("CodeStackViewer restack safety", () => {
   it("keeps every rejection routed through the diagnostics reporting seam", () => {
     // Catches (load + restack + submit stack) report through reportPanelError, which
     // formats like formatError and additionally feeds the diagnostics ring.
-    expect(source).toContain('from "../diagnostics/report"');
+    expect(source).toContain('from "$waylode-lib/diagnostics/report"');
     expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(3);
-    expect(source).not.toContain('from "../ui/formatError"');
+    expect(source).not.toContain('from "$waylode-lib/ui/formatError"');
     expect(source).not.toMatch(/String\(\s*(err|reason|error|e)\s*\)/);
   });
 });
@@ -108,7 +108,7 @@ describe("CodeStackViewer load correctness", () => {
     expect(effect).toContain("inflight?.cancel();");
     expect(effect).toMatch(/return \(\) => \{/);
     // WorkView mounts the view lazily, only while the branch-chains detail is open.
-    const work = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"), "utf8");
+    const work = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/WorkView.svelte"), "utf8");
     expect(work).toMatch(/\{#if showStackDetail\}\s*<[^>]*>\s*<LazyView load=\{loadStack\}/);
   });
 

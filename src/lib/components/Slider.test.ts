@@ -5,7 +5,7 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import Slider, { PAGE_STEPS, pageKeySteps, stepValue } from "@waylode/ui/components/Slider.svelte";
 
-const source = readFileSync(new URL("./Slider.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/Slider.svelte", import.meta.url), "utf8");
 
 function rangeTag(html: string): string {
   const tag = /<input\b[^>]*type="range"[^>]*>/.exec(html)?.[0];

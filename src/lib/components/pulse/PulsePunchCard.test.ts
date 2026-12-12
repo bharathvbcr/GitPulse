@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
-const source = readFileSync(new URL("./PulsePunchCard.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulsePunchCard.svelte", import.meta.url), "utf8");
 
 describe("PulsePunchCard component", () => {
   it("delegates bucketing to the tested metric", () => {

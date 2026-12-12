@@ -8,7 +8,7 @@ import { buildFilePatchForHunk } from "../diff/patchBuilder";
 import { expandDiffLinesWithContext } from "@waylode/ui/components/DiffViewer.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/DiffViewer.svelte"),
   "utf8"
 );
 
@@ -55,7 +55,7 @@ describe("DiffViewer source contracts", () => {
     // handles them on its own input and marks them handled, so the window
     // rule above (which returns on defaultPrevented) never sees them.
     expect(source).toContain("<FindField");
-    const field = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "FindField.svelte"), "utf8");
+    const field = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/FindField.svelte"), "utf8");
     const keys = field.slice(field.indexOf("function onkeydown"), field.indexOf("</script>"));
     expect(keys).toContain('event.key === "Enter"');
     expect(keys).toContain('event.key === "Escape"');

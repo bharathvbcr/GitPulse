@@ -18,7 +18,7 @@ import { render } from "svelte/server";
 import SessionAlertSettings from "@waylode/ui/components/SessionAlertSettings.svelte";
 import { hookReplyMisses, type SessionAlertStatus } from "../stores/sessionAlertsStore";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionAlertSettings.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SessionAlertSettings.svelte"), "utf8");
 
 function status(overrides: Partial<SessionAlertStatus> = {}): SessionAlertStatus {
   return {

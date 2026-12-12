@@ -8,7 +8,7 @@ import NativeNotificationBridgeView from "@waylode/ui/components/NativeNotificat
 import type { Attention, NotificationDelivery } from "../workbench/client";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "NativeNotificationBridgeView.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/NativeNotificationBridgeView.svelte"), "utf8");
 
 const deliveryFixture = {
   id: "n1",

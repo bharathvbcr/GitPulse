@@ -31,7 +31,7 @@ import { defaultAwakeConfig } from "./types";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const clientSource = readFileSync(join(here, "client.ts"), "utf8");
-const settingsSource = readFileSync(join(here, "../components/AwakeSettings.svelte"), "utf8");
+const settingsSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AwakeSettings.svelte"), "utf8");
 
 const AWAKE_COMMANDS = [
   "cmd_awake_status",

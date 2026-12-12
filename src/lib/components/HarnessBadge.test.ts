@@ -17,7 +17,7 @@ import {
 import { interfaceStore } from "../stores/interfaceStore";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/HarnessBadge.svelte"),
   "utf8",
 );
 

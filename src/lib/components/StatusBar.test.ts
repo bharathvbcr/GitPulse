@@ -15,12 +15,12 @@ import {
 } from "../stores/hostLoadStore";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/StatusBar.svelte"),
   "utf8",
 );
 
 const badgeSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/HarnessBadge.svelte"),
   "utf8",
 );
 

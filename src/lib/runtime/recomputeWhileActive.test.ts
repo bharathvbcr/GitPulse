@@ -52,7 +52,7 @@ describe("App hands FleetView its real active state", () => {
 });
 
 describe("FleetView hidden cost", () => {
-  const source = readFileSync(new URL("../components/FleetView.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/FleetView.svelte", import.meta.url), "utf8");
 
   it("takes the active prop and gates the store-derived grid inputs on it", () => {
     expect(source).toMatch(/active = true/);

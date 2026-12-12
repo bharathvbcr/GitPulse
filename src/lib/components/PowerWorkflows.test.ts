@@ -134,7 +134,7 @@ describe("OperationBanner bisect controls", () => {
 
 describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, ConflictEditor, RebaseModal, MaviBridge, StatusBar", () => {
   it("wires DiffViewer keyboard staging, unviewed jump, editor launch, 4k notice, font-scaled ROW_HEIGHT, and review comments", () => {
-    const source = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/DiffViewer.svelte", import.meta.url), "utf8");
     expect(source).toContain('scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100))');
     expect(source).toContain('lower === "s"');
     expect(source).toContain('lower === "u"');
@@ -146,14 +146,14 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("wires FileViewer preferred editor button and O shortcut", () => {
-    const source = readFileSync(new URL("./FileViewer.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/FileViewer.svelte", import.meta.url), "utf8");
     expect(source).toContain("openInPreferredEditor");
     expect(source).toContain('data-testid="file-open-in-editor"');
     expect(source).toContain('e.key.toLowerCase() === "o"');
   });
 
   it("wires WorktreesPanel dirty queue stepper ([l/]l) and Land Queue batch merge (cmd_worktree_merge_batch) with scratch verification", () => {
-    const source = readFileSync(new URL("./WorktreesPanel.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/WorktreesPanel.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepReviewQueue");
     expect(source).toContain('data-testid="worktree-queue-prev"');
     expect(source).toContain('data-testid="worktree-queue-next"');
@@ -165,7 +165,7 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder using $currentRepoPath", async () => {
-    const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/ConflictEditor.svelte", import.meta.url), "utf8");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
     expect(source).toContain("nonStandardRefInventory");
@@ -224,9 +224,9 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("guards window shortcuts in FileViewer, DiffViewer, and WorktreesPanel against hidden surfaces and modals", () => {
-    const fileSource = readFileSync(new URL("./FileViewer.svelte", import.meta.url), "utf8");
-    const diffSource = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
-    const wtSource = readFileSync(new URL("./WorktreesPanel.svelte", import.meta.url), "utf8");
+    const fileSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/FileViewer.svelte", import.meta.url), "utf8");
+    const diffSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/DiffViewer.svelte", import.meta.url), "utf8");
+    const wtSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/WorktreesPanel.svelte", import.meta.url), "utf8");
 
     expect(fileSource).toContain("isSurfaceShortcutVisible(fileViewRoot)");
     expect(fileSource).toContain("isSurfaceShortcutEligible(fileViewRoot, e.target)");
@@ -237,7 +237,7 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("wires expanded EditorChoice presets and Custom command template UI in SettingsModal", () => {
-    const source = readFileSync(new URL("./SettingsModal.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/SettingsModal.svelte", import.meta.url), "utf8");
     expect(source).toContain('data-testid="preferred-editor-select"');
     expect(source).toContain('data-testid="preferred-editor-custom-input"');
     expect(source).toContain("EDITOR_SEGMENT_OPTIONS");
@@ -245,7 +245,7 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("wires RebaseModal Alt+ArrowUp/Down commit reordering & buttons", () => {
-    const source = readFileSync(new URL("./RebaseModal.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/RebaseModal.svelte", import.meta.url), "utf8");
     expect(source).toContain("moveRebaseItem");
     expect(source).toContain("reorderCommit(idx, -1)");
     expect(source).toContain("reorderCommit(idx, 1)");
@@ -254,8 +254,8 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("wires MaviBridge severity routing and StatusBar Focus / DND toggle", () => {
-    const bridgeSource = readFileSync(new URL("./mavi/MaviBridge.svelte", import.meta.url), "utf8");
-    const statusSource = readFileSync(new URL("./StatusBar.svelte", import.meta.url), "utf8");
+    const bridgeSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/mavi/MaviBridge.svelte", import.meta.url), "utf8");
+    const statusSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/StatusBar.svelte", import.meta.url), "utf8");
     expect(bridgeSource).toContain("routeNotification");
     expect(bridgeSource).toContain('severity: "blocking"');
     expect(statusSource).toContain("notificationRoutingStore");

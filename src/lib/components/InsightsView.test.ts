@@ -6,7 +6,7 @@ import { sectionsFor } from "../views/viewRegistry";
 import { RETIRED_VIEWS, sanitizeViewSections } from "../repos/persist";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "InsightsView.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/InsightsView.svelte"), "utf8");
 
 describe("InsightsView", () => {
   it("hosts the scans that were separate header entries", () => {

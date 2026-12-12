@@ -14,8 +14,8 @@ import {
 } from "../../files/svgPreview";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "SvgPreviewViewer.svelte"), "utf8");
-const mediaSource = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/SvgPreviewViewer.svelte"), "utf8");
+const mediaSource = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/MediaViewer.svelte"), "utf8");
 
 afterEach(() => {
   clearSvgViewMode();

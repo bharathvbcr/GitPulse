@@ -43,7 +43,7 @@ describe("commitGraphHint", () => {
 
 describe("the panel wiring", () => {
   const here = dirname(fileURLToPath(import.meta.url));
-  const panel = readFileSync(join(here, "..", "components", "StoragePanel.svelte"), "utf8");
+  const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/StoragePanel.svelte"), "utf8");
 
   it("renders the hint as display text and offers no way to run it", () => {
     expect(panel).toContain("commitGraphHint(report?.commit_graph)");

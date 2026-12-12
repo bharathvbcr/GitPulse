@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import RebaseModal from "@waylode/ui/components/RebaseModal.svelte";
 
-const source = readFileSync(new URL("./RebaseModal.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/RebaseModal.svelte", import.meta.url), "utf8");
 
 /**
  * Execute is disabled for the plans the backend refuses ([Drop, Squash],
@@ -40,7 +40,7 @@ describe("RebaseModal plan validation", () => {
  */
 describe("RebaseModal scroll edge", () => {
   it("fades the plan list's clipped edge and pads its scroll by the fade band", () => {
-    expect(source).toContain('import { scrollEdgeFade } from "../ui/scrollEdgeFade";');
+    expect(source).toContain('import { scrollEdgeFade } from "$waylode-lib/ui/scrollEdgeFade";');
     expect(source).toMatch(/<div class="[^"]*overflow-y-auto[^"]*scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/);
     expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
   });

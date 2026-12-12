@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
  * a new caller is held to it without anyone remembering to add it here.
  */
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
+const UI_SRC = fileURLToPath(new URL("../../../packages/waylode-ui/src/", import.meta.url));
 
 function svelteFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -24,12 +25,13 @@ function svelteFiles(dir: string): string[] {
   });
 }
 
-const OWNER = "lib/components/MarkdownContent.svelte";
+const OWNER = "components/MarkdownContent.svelte";
 
 describe("rendered Markdown reaches the document through MarkdownContent only", () => {
-  const renderers = svelteFiles(SRC)
-    .map((path) => ({ path: relative(SRC, path).split(sep).join("/"), text: readFileSync(path, "utf8") }))
-    .filter((file) => file.text.includes("renderMarkDevMarkdown"));
+  const renderers = [
+    ...svelteFiles(SRC).map((path) => ({ path: relative(SRC, path).split(sep).join("/"), text: readFileSync(path, "utf8") })),
+    ...svelteFiles(UI_SRC).map((path) => ({ path: "lib/" + relative(UI_SRC, path).split(sep).join("/"), text: readFileSync(path, "utf8") })),
+  ].filter((file) => file.text.includes("renderMarkDevMarkdown"));
 
   it("finds the renderers it guards", () => {
     // A sweep that matched nothing would pass vacuously.
@@ -46,7 +48,7 @@ describe("rendered Markdown reaches the document through MarkdownContent only", 
   });
 
   it("the owner prepares before it inserts", () => {
-    const owner = readFileSync(join(SRC, OWNER), "utf8");
+    const owner = readFileSync(join(UI_SRC, OWNER), "utf8");
     const inserts = [...owner.matchAll(/\{@html\s+([^}]+)\}/g)].map((match) => match[1].trim());
     expect(inserts).toEqual(["prepared"]);
     expect(owner).toContain("const prepared = $derived(prepareRenderedMarkdown(html, note));");

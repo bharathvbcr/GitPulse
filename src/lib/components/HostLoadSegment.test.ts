@@ -22,7 +22,7 @@ vi.mock("../platform", async (importOriginal) => {
 });
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "HostLoadSegment.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/HostLoadSegment.svelte"), "utf8");
 
 let nextSeq = 240;
 

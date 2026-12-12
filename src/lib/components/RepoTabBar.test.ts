@@ -12,7 +12,7 @@ import { terminalSessions } from "../terminal/sessionRegistry";
 // Server-rendered output and one compile contract only. Everything that needs a
 // live page (menus and their focus, reorder, groups, drag, layout, the chips)
 // is checked in harness/repo-tabs.html, on Chrome and WebKit.
-const source = readFileSync(new URL("./RepoTabBar.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/RepoTabBar.svelte", import.meta.url), "utf8");
 
 describe("RepoTabBar", () => {
   it("ignores the tab-changing shortcuts while a prompt is open, before any of them runs", () => {

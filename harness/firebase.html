@@ -19,7 +19,7 @@
    */
   import "../src/app.css";
   import { mount, unmount, tick } from "svelte";
-  import FirebasePanel from "../src/lib/components/FirebasePanel.svelte";
+  import FirebasePanel from "@waylode/ui/components/FirebasePanel.svelte";
   import { createChecks } from "./checks.ts";
   const params = new URLSearchParams(location.search);
   const { results, check, stopped } = createChecks();

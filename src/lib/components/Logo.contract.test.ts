@@ -11,7 +11,7 @@ import Logo from "@waylode/ui/components/Logo.svelte";
  * source of the app icons. A redraw that reaches only some of them ships two
  * logos, so this holds every copy to the one in Logo.svelte.
  */
-const read = (path: string): string => readFileSync(new URL(path, import.meta.url), "utf8");
+const read = (path: string): string => readFileSync(new URL(path.endsWith(".svelte") && path.startsWith("./") ? `../../../packages/waylode-ui/src/components/${path.slice(2)}` : path, import.meta.url), "utf8");
 
 const component = read("./Logo.svelte");
 const copies: ReadonlyArray<readonly [string, string]> = [

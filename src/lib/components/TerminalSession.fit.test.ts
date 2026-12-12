@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { buildTermTheme, sameTheme, shouldRefit } from "@waylode/ui/components/TerminalSession.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
   "utf8",
 );
 

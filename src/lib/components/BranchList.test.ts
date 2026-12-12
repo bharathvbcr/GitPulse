@@ -11,7 +11,7 @@ import type { BranchInfo, BranchSection } from "../branches/types";
 import BranchList from "@waylode/ui/components/BranchList.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/BranchList.svelte"),
   "utf8"
 );
 
@@ -239,7 +239,7 @@ describe("BranchList", () => {
   });
 
   it("routes menu copies through the shared fallback and exposes failures", () => {
-    expect(source).toContain('from "../desktop/clipboard"');
+    expect(source).toContain('from "$waylode-lib/desktop/clipboard"');
     expect(source).toContain("if (!(await copyToClipboard(value)))");
     expect(source).not.toContain("navigator.clipboard");
   });
@@ -277,7 +277,7 @@ describe("BranchList tags", () => {
 
 describe("BranchList pin persistence via branches/pins", () => {
   it("routes storage through the pure pins helpers", () => {
-    expect(source).toContain('from "../branches/pins"');
+    expect(source).toContain('from "$waylode-lib/branches/pins"');
     expect(source).toContain("parsePinned");
     expect(source).toContain("serializePinned");
     expect(source).toContain("pinnedKey(path)");
@@ -358,7 +358,7 @@ describe("BranchList virtual window tail guarantee", () => {
   });
 
   it("takes overscan from the shared metrics module, not a local constant", () => {
-    expect(source).toContain('from "../sidebar/metrics"');
+    expect(source).toContain('from "$waylode-lib/sidebar/metrics"');
     expect(source).toContain("BRANCH_OVERSCAN");
     expect(source).not.toContain("const OVERSCAN");
   });
@@ -495,7 +495,7 @@ describe("BranchList context menu hardening", () => {
     // measured box beats the estimate; this holds the estimate to being only
     // a flash-length placeholder, and the old hardcoded margins to staying
     // gone.
-    expect(source).toContain('from "../ui/popover"');
+    expect(source).toContain('from "$waylode-lib/ui/popover"');
     expect(source).toContain("estimate: { width: MENU_ESTIMATED_W, height: MENU_ESTIMATED_H }");
     expect(source).not.toContain("innerWidth - 200");
     expect(source).not.toContain("innerHeight - 280");
@@ -566,7 +566,7 @@ describe("BranchList menu keyboard accessibility", () => {
     expect(tabBranch).toContain("focusAdjacentToMenuOpener(");
     expect(tabBranch).toContain("e.shiftKey");
     expect(tabBranch).not.toContain("restoreFocus");
-    expect(source).toMatch(/focusAdjacentToMenuOpener[^}]*\} from "[./]+\/ui\/focusTrap"/);
+    expect(source).toMatch(/focusAdjacentToMenuOpener[^}]*\} from "(?:[./]+|\$waylode-lib)\/ui\/focusTrap"/);
     expect(source).not.toContain("function focusAdjacentToMenuOpener");
   });
 

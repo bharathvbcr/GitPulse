@@ -146,7 +146,7 @@
       const { promptState, completePrompt } = await import("../src/lib/stores/modalStore.ts");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore.ts");
       const { resetStackState } = await import("../src/lib/repos/stackState.ts");
-      const RepoTabBar = (await import("../src/lib/components/RepoTabBar.svelte")).default;
+      const RepoTabBar = (await import("@waylode/ui/components/RepoTabBar.svelte")).default;
 
       const { results, check, stopped } = createChecks();
       const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));

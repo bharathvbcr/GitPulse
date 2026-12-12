@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import SessionNotificationBridge from "@waylode/ui/components/SessionNotificationBridge.svelte";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const read = (...path: string[]) => readFileSync(join(root, ...path), "utf8");
+const read = (...path: string[]) => readFileSync(path[0] === "src" && path[1] === "lib" && path[2] === "components" && path[path.length - 1].endsWith(".svelte") ? join(root, "packages", "waylode-ui", "src", "components", ...path.slice(3)) : join(root, ...path), "utf8");
 
 /**
  * SessionNotificationBridge stays in the entry chunk, on purpose.
@@ -32,7 +32,7 @@ describe("SessionNotificationBridge placement", () => {
   const app = read("src", "App.svelte");
 
   it("is mounted directly by the app, not through LazyMount", () => {
-    expect(app).toMatch(/import SessionNotificationBridge from "\.\/lib\/components\/SessionNotificationBridge\.svelte";/);
+    expect(app).toMatch(/import SessionNotificationBridge from "@waylode\/ui\/components\/SessionNotificationBridge\.svelte";/);
     expect(app).toContain("<SessionNotificationBridge />");
     expect(app).not.toMatch(/load[A-Za-z]*SessionNotificationBridge/);
   });
