@@ -256,9 +256,11 @@ fn has_path_traversal(source: &str) -> bool {
 }
 
 fn split_colon_mount_source(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
     let mut i = 0;
     let mut brace_depth: usize = 0;
+    let mut fallback_colon: Option<usize> = None;
     while i < bytes.len() {
         if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             brace_depth += 1;
@@ -270,7 +272,7 @@ fn split_colon_mount_source(s: &str) -> Option<&str> {
             i += 1;
             continue;
         }
-        if bytes[i] == b':' && brace_depth == 0 {
+        if bytes[i] == b':' {
             // Skip Windows drive letter prefix like `C:\...` or `C:/...`.
             if i == 1
                 && bytes[0].is_ascii_alphabetic()
@@ -280,9 +282,19 @@ fn split_colon_mount_source(s: &str) -> Option<&str> {
                 i += 1;
                 continue;
             }
-            return Some(s[..i].trim());
+            if brace_depth == 0 {
+                return Some(trimmed[..i].trim());
+            }
+            if fallback_colon.is_none() {
+                fallback_colon = Some(i);
+            }
         }
         i += 1;
+    }
+    // If an interpolation `${...` was never closed, fall back to the first non-drive colon
+    // so malformed mount declarations are classified rather than silently skipped.
+    if let Some(idx) = fallback_colon.filter(|_| brace_depth > 0) {
+        return Some(trimmed[..idx].trim());
     }
     None
 }
@@ -326,34 +338,83 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
 }
 
 /// Normalizes a mount source path for policy matching: trims whitespace, lowercases ASCII,
-/// converts backslashes to `/`, collapses repeated `/` characters, and strips trailing `/`
-/// characters except for the root `/`.
+/// converts backslashes to `/`, collapses repeated `/` characters, resolves standalone `.`
+/// path segments, and strips trailing `/` characters except for the root `/`.
 fn normalize_mount_source_path(source: &str) -> String {
-    let mut normalized = String::with_capacity(source.len());
-    let mut prev_slash = false;
-    for ch in source.trim().chars() {
-        let c = if ch == '\\' {
-            '/'
-        } else {
-            ch.to_ascii_lowercase()
-        };
-        if c == '/' {
-            if !prev_slash {
-                normalized.push('/');
-                prev_slash = true;
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lowered: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_lowercase()
             }
+        })
+        .collect();
+    let is_abs = lowered.starts_with('/');
+    let segments: Vec<&str> = lowered
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if is_abs {
+        if segments.is_empty() {
+            "/".to_owned()
         } else {
-            normalized.push(c);
-            prev_slash = false;
+            format!("/{}", segments.join("/"))
+        }
+    } else if segments.is_empty() {
+        ".".to_owned()
+    } else {
+        segments.join("/")
+    }
+}
+
+/// Strips a Windows drive prefix (`c:` or `c:/...`), returning `(true, "/")` for drive roots
+/// and `(true, "/...")` for paths on a Windows drive.
+fn strip_windows_drive_prefix(normalized: &str) -> (bool, &str) {
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 {
+            return (true, "/");
+        }
+        if bytes[2] == b'/' {
+            return (true, &normalized[2..]);
         }
     }
-    while normalized.len() > 1 && normalized.ends_with('/') {
-        normalized.pop();
+    (false, normalized)
+}
+
+/// Canonicalizes macOS `/System/Volumes/Data` and `/private` volume/symlink aliases so
+/// `/private`, `/private/etc`, `/private/var/run`, `/private/var/root`, and
+/// `/System/Volumes/Data/Users/<name>` follow the same rules as their canonical paths.
+fn canonicalize_macos_alias(path: &str) -> &str {
+    let path = if path == "/system/volumes/data" {
+        "/"
+    } else if let Some(rest) = path
+        .strip_prefix("/system/volumes/data")
+        .filter(|r| r.starts_with('/'))
+    {
+        rest
+    } else {
+        path
+    };
+    if path == "/private" {
+        "/"
+    } else if let Some(rest) = path.strip_prefix("/private").filter(|r| r.starts_with('/')) {
+        rest
+    } else {
+        path
     }
-    normalized
 }
 
 fn is_same_or_subpath(path: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
     path.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -361,22 +422,13 @@ fn is_same_or_subpath(path: &str, root: &str) -> bool {
 fn is_full_home_directory_mount(normalized: &str) -> bool {
     if matches!(
         normalized,
-        "~" | "${localenv:home}" | "${localenv:userprofile}" | "/root" | "/users" | "/home"
+        "~" | "${localenv:home}" | "${localenv:userprofile}"
     ) {
         return true;
     }
-    // Strip an optional Windows drive prefix (e.g. `c:/users/alice` -> `/users/alice`).
-    let bytes = normalized.as_bytes();
-    let path = if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'/'
-    {
-        &normalized[2..]
-    } else {
-        normalized
-    };
-    if matches!(path, "/users" | "/home") {
+    let (_, without_drive) = strip_windows_drive_prefix(normalized);
+    let path = canonicalize_macos_alias(without_drive);
+    if matches!(path, "/root" | "/var/root" | "/users" | "/home") {
         return true;
     }
     if let Some(rest) = path
@@ -407,6 +459,9 @@ fn classify_mount_source(
     if normalized.contains("docker.sock")
         || normalized.contains("podman.sock")
         || normalized.contains("containerd.sock")
+        || normalized.contains("/pipe/docker")
+        || normalized.contains("/pipe/podman")
+        || normalized.contains("/pipe/containerd")
     {
         return Some((
             FindingSeverity::Block,
@@ -426,18 +481,17 @@ fn classify_mount_source(
             ));
         }
     }
-    // Strip macOS `/private` prefix when checking sensitive system roots so `/private/etc`
-    // and `/private/var/run` follow the same rules as `/etc` and `/var/run`.
-    let sys_path = normalized
-        .strip_prefix("/private")
-        .filter(|rest| rest.starts_with('/'))
-        .unwrap_or(normalized.as_str());
+    let (is_windows_drive, without_drive) = strip_windows_drive_prefix(&normalized);
+    let sys_path = canonicalize_macos_alias(without_drive);
     const SENSITIVE_SYSTEM_ROOTS: [&str; 6] = ["/etc", "/var/run", "/run", "/proc", "/sys", "/dev"];
-    if sys_path == "/"
+    let is_sensitive_unix = sys_path == "/"
         || SENSITIVE_SYSTEM_ROOTS
             .iter()
-            .any(|root| is_same_or_subpath(sys_path, root))
-    {
+            .any(|root| is_same_or_subpath(sys_path, root) || is_same_or_subpath(root, sys_path));
+    let is_sensitive_windows = is_windows_drive
+        && (is_same_or_subpath(sys_path, "/windows")
+            || is_same_or_subpath(sys_path, "/programdata"));
+    if is_sensitive_unix || is_sensitive_windows {
         return Some((
             FindingSeverity::Block,
             "mount exposes sensitive host root or runtime directory",
@@ -972,25 +1026,54 @@ mod tests {
         let blocked_sources = [
             "${localEnv:HOME}",
             "${localEnv:HOME}/",
+            "${localEnv:HOME}/.",
             "${localEnv:USERPROFILE}",
             "/Users/alice",
             "/Users/alice/",
+            "/Users/alice/.",
             "/Users",
             "/home/alice",
             "/home/alice/",
+            "/home/alice/.",
             "/home",
             "/root",
+            "/var/root",
+            "/private/var/root",
+            "/System/Volumes/Data/private/var/root",
+            "/System/Volumes/Data/Users/alice",
+            "/System/Volumes/Data/Users/alice/.",
+            "/System/Volumes/Data",
             "~",
             "~/",
+            "~/.",
+            "/.",
+            "/private",
             "/private/etc",
             "/private/etc/hosts",
+            "/private/var",
             "/private/var/run/dbus",
+            "/var",
             "//etc/hosts",
+            "/./etc",
+            "/./etc/hosts",
             r"\\etc\hosts",
             "/proc/1",
             "/sys/fs",
             "/dev/disk0",
             "/run/user/1000",
+            r"\\.\pipe\docker_engine",
+            r"\\?\pipe\docker_engine",
+            "//./pipe/docker_engine",
+            r"\\.\pipe\podman-machine-default",
+            r"\\.\pipe\containerd-containerd",
+            r"C:\",
+            "C:/",
+            r"C:\.",
+            r"C:\Windows",
+            "C:/Windows/System32",
+            r"C:\ProgramData",
+            r"C:\Users\alice",
+            r"C:\Users\alice\.",
         ];
 
         for source in blocked_sources {
@@ -1045,6 +1128,7 @@ mod tests {
         // Safe workspace mounts and named volumes remain admitted even in strict mode.
         let safe_fixtures = [
             r#"{"image":"ubuntu:24.04","workspaceMount":"source=${localWorkspaceFolder},target=/workspace,type=bind"}"#,
+            r#"{"image":"ubuntu:24.04","workspaceMount":"source=${localWorkspaceFolder}/.,target=/workspace,type=bind"}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/subdir,target=/sub,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=${containerWorkspaceFolder}/cache,target=/cache,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=cargo-cache,target=/usr/local/cargo,type=volume"]}"#,
@@ -1059,11 +1143,15 @@ mod tests {
             );
         }
 
-        // Arbitrary project subdirectories under user home warn (admitted) in break-glass mode,
-        // and block in strict mode.
+        // Arbitrary project subdirectories under user home (and non-sensitive /var subdirs)
+        // warn (admitted) in break-glass mode, and block in strict mode.
         let project_subdirs = [
             r#"{"image":"ubuntu:24.04","mounts":["source=/Users/alice/projects/repo,target=/repo,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/Users/alice/projects/./repo,target=/repo,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=/home/alice/work/repo,target=/repo,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/System/Volumes/Data/Users/alice/projects/repo,target=/repo,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=C:\\Users\\alice\\projects\\repo,target=/repo,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/var/tmp/my-cache,target=/cache,type=bind"]}"#,
         ];
         for fixture in project_subdirs {
             let spec = parse_devcontainer_jsonc(fixture).unwrap();
@@ -1099,5 +1187,23 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.severity == FindingSeverity::Block));
+
+        // Unterminated `${...` interpolation in colon-delimited mounts must still be classified
+        // and blocked in strict mode rather than silently ignored.
+        for malformed in [
+            r#"{"image":"ubuntu:24.04","mounts":["${localEnv:HOME:/host"]}"#,
+            r#"{"image":"ubuntu:24.04","workspaceMount":"${localEnv:HOME:/host"}"#,
+        ] {
+            let spec = parse_devcontainer_jsonc(malformed).unwrap();
+            let strict = evaluate_devcontainer(&spec, true);
+            assert!(
+                !strict.admitted,
+                "unterminated interpolation mount must be blocked in strict mode: {malformed}"
+            );
+            assert!(strict
+                .findings
+                .iter()
+                .any(|f| f.severity == FindingSeverity::Block));
+        }
     }
 }
