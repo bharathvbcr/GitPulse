@@ -21,7 +21,7 @@ describe("PulseExportModal component", () => {
     expect(source).toContain('title="Export Pulse summary card"');
     expect(source).not.toContain("gp-scrim");
     expect(source).not.toContain("use:trapFocus");
-    expect(dialog).toContain('role="dialog"');
+    expect(dialog).toContain("<dialog");
     expect(dialog).toContain('aria-modal="true"');
     expect(dialog).toContain("LAYERS.MODAL");
     expect(dialog).toContain("out:fade");

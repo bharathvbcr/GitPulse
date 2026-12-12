@@ -215,6 +215,8 @@
 </script>
 
 {#if isOpen}
+  <!-- Justified: the <dialog> scrim area is a pointer-only dismiss target;
+       keyboard users dismiss via native cancel / Escape on onkeydown. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
   <dialog
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"

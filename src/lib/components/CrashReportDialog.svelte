@@ -262,6 +262,8 @@
 {/if}
 
 {#if view && open}
+  <!-- Justified: the <dialog> scrim area is a pointer-only dismiss target;
+       keyboard users dismiss via native cancel / Escape on onkeydown. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
   <dialog
     aria-modal="true"
