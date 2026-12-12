@@ -287,22 +287,34 @@ mod tests {
     #[test]
     fn discover_ssh_binary_prefers_default_candidate_and_falls_back_to_path() {
         let dir = tempfile::tempdir().unwrap();
-        let fake_ssh = dir.path().join("ssh");
-        std::fs::write(&fake_ssh, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let default_dir = dir.path().join("default");
+        let path_dir = dir.path().join("path");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let default_ssh = default_dir.join("ssh");
+        let path_ssh = path_dir.join("ssh");
+        for bin in [&default_ssh, &path_ssh] {
+            std::fs::write(bin, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
-        // Default candidate hit first.
-        let found = discover_ssh_binary_with(None, None, std::slice::from_ref(&fake_ssh));
-        assert_eq!(found, Some(fake_ssh.clone()));
+
+        // Default candidate is preferred even when PATH also contains an ssh binary.
+        let found = discover_ssh_binary_with(
+            Some(path_dir.as_os_str()),
+            None,
+            std::slice::from_ref(&default_ssh),
+        );
+        assert_eq!(found, Some(default_ssh));
 
         // Missing default candidate falls back to PATH.
         let missing = dir.path().join("nope-ssh");
-        let found_via_path =
-            discover_ssh_binary_with(Some(dir.path().as_os_str()), None, &[missing]);
-        assert_eq!(found_via_path, Some(fake_ssh));
+        let found_via_path = discover_ssh_binary_with(Some(path_dir.as_os_str()), None, &[missing]);
+        assert_eq!(found_via_path, Some(path_ssh));
     }
 
     // Not `#[cfg(unix)]`: the alphabet is the contract on every platform. A
