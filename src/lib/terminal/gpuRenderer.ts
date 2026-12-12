@@ -626,6 +626,13 @@ export interface GpuRenderer {
 export function createGpuRenderer(deps: {
   /** Creates the addon and loads it into the terminal; may throw (no WebGL2). */
   attach: () => GpuAddon;
+  /**
+   * Optional visibility/dimension guard checked right before `attach()`.
+   * Returning `false` (for example on a hidden or zero-sized canvas) defers
+   * attachment without taking a slot or finalizing as `lost` until the next
+   * non-zero resize triggers `sync()`.
+   */
+  canAttach?: () => boolean;
   slots?: GpuSlots;
   policy?: GpuPolicy;
   /**
@@ -736,6 +743,7 @@ export function createGpuRenderer(deps: {
 
   const attempt = () => {
     if (closed || final || addon || !wanted) return;
+    if (deps.canAttach && !deps.canAttach()) return;
     if (!slots.take()) {
       stopWaiting ??= slots.wait(retry);
       return;

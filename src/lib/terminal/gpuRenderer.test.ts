@@ -168,6 +168,53 @@ describe("terminal GPU renderer lifecycle", () => {
     expect(slots.take()).toBe(true);
     expect(slots.take()).toBe(false);
   });
+
+  it("defers attach while canAttach returns false and attaches once dimensions become non-zero", () => {
+    const slots = createGpuSlots();
+    const made: ReturnType<typeof fakeAddon>[] = [];
+    let visibleBox = false;
+    const renderer = createGpuRenderer({
+      attach: (): GpuAddon => {
+        const addon = fakeAddon();
+        made.push(addon);
+        return addon;
+      },
+      canAttach: () => visibleBox,
+      slots,
+      policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
+    });
+
+    // Hidden or zero-sized container: never calls attach, takes no slot, never finalizes as lost.
+    expect(renderer.sync(true, true)).toBe("dom");
+    expect(made).toHaveLength(0);
+    expect(slots.held()).toBe(0);
+
+    // Once ResizeObserver reports non-zero dimensions, sync attaches cleanly.
+    visibleBox = true;
+    expect(renderer.sync(true, true)).toBe("webgl");
+    expect(made).toHaveLength(1);
+    expect(slots.held()).toBe(1);
+  });
+
+  it("falls back to DOM renderer cleanly if attach fails after becoming visible", () => {
+    const slots = createGpuSlots();
+    let visibleBox = false;
+    const renderer = createGpuRenderer({
+      attach: (): GpuAddon => {
+        throw new Error("WebGL2 context creation failed");
+      },
+      canAttach: () => visibleBox,
+      slots,
+      policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
+    });
+
+    expect(renderer.sync(true, true)).toBe("dom");
+    expect(slots.held()).toBe(0);
+
+    visibleBox = true;
+    expect(renderer.sync(true, true)).toBe("lost");
+    expect(slots.held()).toBe(0);
+  });
 });
 
 function fakeCanvas(classes: string[] = []): WebglHostCanvas & {
