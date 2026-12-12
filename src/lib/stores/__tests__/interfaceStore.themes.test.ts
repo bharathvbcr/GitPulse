@@ -5,7 +5,6 @@ import { themeStore } from "../themeStore";
 import { presetById } from "../../ui/appearance/presets";
 import { MAX_SAVED_THEMES } from "../../ui/appearance/savedThemes";
 import { APPEARANCE_DEFAULTS } from "../../ui/appearance/apply";
-import { themeToPatch } from "../../ui/appearance/themeFile";
 import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "../../ui/appearance/themeSchema";
 
 function theme(name: string, appearance: "dark" | "light" = "dark"): GitPulseTheme {
@@ -24,20 +23,26 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     interfaceStore.setAccent("teal");
     interfaceStore.applyPreset(presetById("paper")!);
     const prefs = get(interfaceStore);
-    expect(prefs.customTheme?.name).toBe("Paper");
+    expect(prefs.customThemeByAppearance.light?.name).toBe("Paper");
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.accent).toBe("blue");
     expect(prefs.backdrop).toBe("none");
     expect(themeStore.preference()).toBe("light");
     interfaceStore.applyPreset(presetById("neural-hud")!);
+    expect(get(interfaceStore).customThemeByAppearance.dark?.name).toBe("Neural HUD");
+    expect(get(interfaceStore).customThemeByAppearance.light?.name).toBe("Paper");
     expect(get(interfaceStore).backdrop).toBe("neural");
     expect(themeStore.preference()).toBe("dark");
   });
 
-  it("applying a saved theme leaves the wallpaper as it is", () => {
+  it("applying a saved theme leaves the wallpaper and opposite appearance slot intact", () => {
+    interfaceStore.applyPreset(presetById("neural-hud")!);
     interfaceStore.setBackdrop("circuit");
     interfaceStore.applyTheme(theme("Mine", "light"));
-    expect(get(interfaceStore).backdrop).toBe("circuit");
-    expect(get(interfaceStore).customTheme?.name).toBe("Mine");
+    const prefs = get(interfaceStore);
+    expect(prefs.backdrop).toBe("circuit");
+    expect(prefs.customThemeByAppearance.light?.name).toBe("Mine");
+    expect(prefs.customThemeByAppearance.dark?.name).toBe("Neural HUD");
     expect(themeStore.preference()).toBe("light");
   });
 
@@ -53,18 +58,21 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     expect(get(interfaceStore).savedThemes.some((entry) => entry.name === "a")).toBe(false);
   });
 
-  it("removing a preset takes back its wallpaper and material too", () => {
+  it("removing a preset takes back its wallpaper and material too, without clearing the opposite mode", () => {
+    interfaceStore.applyPreset(presetById("paper")!);
     interfaceStore.applyPreset(presetById("neural-hud")!);
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     let prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
+    expect(prefs.customThemeByAppearance.light?.name).toBe("Paper");
     expect(prefs.backdrop).toBe("none");
 
     interfaceStore.applyPreset(presetById("pure-black")!);
     expect(get(interfaceStore).materialIntensity.dark).toBe(1);
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
+    expect(prefs.customThemeByAppearance.light?.name).toBe("Paper");
     expect(prefs.materialIntensity.dark).toBe(0);
   });
 
@@ -72,14 +80,14 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     interfaceStore.applyPreset(presetById("neural-hud")!);
     interfaceStore.setBackdrop("hex");
     interfaceStore.setMaterialIntensity("dark", 0.4);
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     const prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.backdrop).toBe("hex");
     expect(prefs.materialIntensity.dark).toBe(0.4);
   });
 
-  it("removing a saved theme leaves the wallpaper, and undoes the corner scale and fonts it brought", () => {
+  it("importing and removing a theme leaves the wallpaper and opposite mode intact, and undoes the corner scale and fonts it brought", () => {
     const checked = validateTheme({
       schema: THEME_SCHEMA_ID,
       name: "Dusk",
@@ -89,11 +97,15 @@ describe("interfaceStore theme presets and the theme shelf", () => {
       fonts: { ui: "Helvetica Neue", mono: "Menlo" },
     });
     if (!checked.ok) throw new Error("fixture invalid");
+    interfaceStore.applyTheme(theme("Day", "light"));
     interfaceStore.setBackdrop("circuit");
-    interfaceStore.patchAppearance(themeToPatch(checked.theme));
-    interfaceStore.clearTheme();
+    interfaceStore.importTheme(checked.theme);
+    expect(get(interfaceStore).customThemeByAppearance.dark?.name).toBe("Dusk");
+    expect(get(interfaceStore).customThemeByAppearance.light?.name).toBe("Day");
+    interfaceStore.clearTheme("dark");
     const prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
+    expect(prefs.customThemeByAppearance.light?.name).toBe("Day");
     expect(prefs.backdrop).toBe("circuit");
     expect(prefs.radiusScale).toBe(APPEARANCE_DEFAULTS.radiusScale);
     expect(prefs.fontUi).toBe("");
@@ -109,9 +121,9 @@ describe("interfaceStore theme presets and the theme shelf", () => {
       fonts: { ui: "Helvetica Neue", mono: "Menlo" },
     });
     if (!checked.ok) throw new Error("fixture invalid");
-    interfaceStore.patchAppearance(themeToPatch(checked.theme));
+    interfaceStore.importTheme(checked.theme);
     interfaceStore.patchAppearance({ fontMono: "Monaco" });
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     expect(get(interfaceStore).fontMono).toBe("Monaco");
     expect(get(interfaceStore).fontUi).toBe("");
   });
@@ -119,17 +131,18 @@ describe("interfaceStore theme presets and the theme shelf", () => {
   it("removing with no theme in force changes nothing", () => {
     interfaceStore.setBackdrop("hex");
     const before = JSON.stringify(get(interfaceStore));
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     expect(JSON.stringify(get(interfaceStore))).toBe(before);
   });
 
-  it("Reset appearance keeps the saved themes but drops the wallpaper and the applied theme", () => {
+  it("Reset appearance keeps the saved themes but drops the wallpaper and the applied themes", () => {
     interfaceStore.saveTheme(theme("Keep me"));
     interfaceStore.applyPreset(presetById("crimson")!);
+    interfaceStore.applyPreset(presetById("paper")!);
     interfaceStore.resetAppearance();
     const prefs = get(interfaceStore);
     expect(prefs.savedThemes.map((entry) => entry.name)).toEqual(["Keep me"]);
     expect(prefs.backdrop).toBe("none");
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance).toEqual({ dark: null, light: null });
   });
 });

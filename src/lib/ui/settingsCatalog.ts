@@ -817,7 +817,6 @@ export const SECTION_RESET_FIELDS: Partial<
     "wallpaperMotion",
     "logoStyle",
     "logoPalette",
-    "customTheme",
     "customThemeByAppearance",
     "timestampStyle",
   ],
@@ -890,7 +889,8 @@ export function isSectionModified(
         prefs.uiFontScale !== 1 ||
         prefs.density !== "comfortable" ||
         prefs.backdrop !== "none" ||
-        prefs.customTheme !== null
+        prefs.customThemeByAppearance.dark !== null ||
+        prefs.customThemeByAppearance.light !== null
       );
     default:
       return false;

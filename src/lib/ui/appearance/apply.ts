@@ -76,10 +76,8 @@ export interface AppearancePrefs {
   readonly accent: AccentId;
   /** `#rrggbb`, or `""` for "use the preset". */
   readonly customAccent: string;
-  /** An imported theme; kept for backward compatibility with single-slot callers. */
-  readonly customTheme: GitPulseTheme | null;
   /** Per-appearance custom themes so System Auto keeps custom themes in both modes. */
-  readonly customThemeByAppearance?: Readonly<Record<Appearance, GitPulseTheme | null>>;
+  readonly customThemeByAppearance: Readonly<Record<Appearance, GitPulseTheme | null>>;
   /** A local family name, or `""` for the system font. */
   readonly fontUi: string;
   readonly fontMono: string;
@@ -113,7 +111,7 @@ export interface AppearancePrefs {
    * video plays. Only while the host has room for it (wallpaperMotion.ts).
    */
   readonly wallpaperMotion: boolean;
-  /** The reader's theme shelf. `customTheme` is the applied one; these are the ones kept. */
+  /** The reader's theme shelf. `customThemeByAppearance` holds the applied themes; these are the ones kept. */
   readonly savedThemes: readonly GitPulseTheme[];
   /** Brand mark geometry rendered by `<Logo>`. */
   readonly logoStyle: BrandLogoStyle;
@@ -130,7 +128,6 @@ export const SHIPPED_RADIUS_SCALE = 1;
 export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   accent: DEFAULT_ACCENT,
   customAccent: "",
-  customTheme: null,
   customThemeByAppearance: { dark: null, light: null },
   fontUi: "",
   fontMono: "",
@@ -232,7 +229,6 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
   return {
     accent: isAccentId(raw.accent) ? raw.accent : APPEARANCE_DEFAULTS.accent,
     customAccent: custom ? formatHex(custom) : "",
-    customTheme: singleTheme,
     customThemeByAppearance,
     fontUi: fontUi ?? "",
     fontMono: fontMono ?? "",
@@ -446,26 +442,12 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     vars["--brand-gradient"] = brandGradientCss(prefs.logoPalette, theme);
   }
 
-  // Palette and accent. Resolve per-appearance custom theme first, falling back to
-  // single-slot `customTheme` and then to the highest-priority enabled Mod theme
-  // for this appearance.
-  const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
-  const fallbackSingle = prefs.customTheme;
+  // Palette and accent. Resolve per-appearance custom theme first, falling back
+  // only to the highest-priority enabled Mod theme for this appearance.
+  const pairSlot = prefs.customThemeByAppearance[theme];
   const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
-  const customTheme =
-    pairSlot && pairSlot.appearance === theme
-      ? pairSlot
-      : fallbackSingle !== null && fallbackSingle.appearance === theme
-        ? fallbackSingle
-        : modTheme;
+  const customTheme = pairSlot !== null && pairSlot.appearance === theme ? pairSlot : modTheme;
   const themeActive = customTheme !== null && customTheme.appearance === theme;
-  if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
-    notes.push({
-      id: "theme-other-mode",
-      tone: "info",
-      text: `“${fallbackSingle.name}” draws in ${fallbackSingle.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
-    });
-  }
   const requestedAccent =
     prefs.customAccent !== ""
       ? prefs.customAccent

@@ -10,7 +10,6 @@
   import {
     exportCurrentTheme,
     importThemeFile,
-    themeToPatch,
   } from "../ui/appearance/themeFile";
   import { MAX_VSCODE_JSON_BYTES, MAX_VSIX_BYTES } from "../ui/appearance/vscodeTheme";
   import type { GitPulseTheme } from "../ui/appearance/themeSchema";
@@ -35,7 +34,7 @@
 
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const active = $derived(prefs.customTheme);
+  const active = $derived(prefs.customThemeByAppearance[theme]);
   const chosenName = $derived(name.trim() === "" ? "My theme" : name.trim());
 
   function say(text: string) {
@@ -100,8 +99,7 @@
       fail("import", "the theme", result.reason);
       return;
     }
-    interfaceStore.patchAppearance(themeToPatch(result.theme));
-    themeStore.setTheme(result.theme.appearance);
+    interfaceStore.importTheme(result.theme);
     // Kept on the shelf too, so it can be switched back to after trying another.
     const shelved = interfaceStore.saveTheme(result.theme);
     name = result.theme.name;

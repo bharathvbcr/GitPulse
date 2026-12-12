@@ -203,10 +203,17 @@ describe("applying from the gallery", () => {
     expect(presetPatch(preset, before).materialIntensity).toEqual({ light: 0.4, dark: 1 });
   });
 
-  it("a saved theme carries its corner scale and leaves the wallpaper alone", () => {
-    const preset = presetById("neural-hud")!;
-    const patch = themeSelectionPatch({ ...preset.theme, shape: { radiusScale: 0.5 } });
+  it("a saved theme carries its corner scale, leaves the wallpaper alone, and preserves the opposite appearance slot", () => {
+    const darkPreset = presetById("neural-hud")!;
+    const lightPreset = presetById("paper")!;
+    const before: AppearancePrefs = {
+      ...APPEARANCE_DEFAULTS,
+      customThemeByAppearance: { dark: null, light: lightPreset.theme },
+    };
+    const patch = themeSelectionPatch({ ...darkPreset.theme, shape: { radiusScale: 0.5 } }, before);
     expect(patch.radiusScale).toBe(0.5);
     expect("backdrop" in patch).toBe(false);
+    expect(patch.customThemeByAppearance?.dark?.name).toBe(darkPreset.theme.name);
+    expect(patch.customThemeByAppearance?.light).toBe(lightPreset.theme);
   });
 });

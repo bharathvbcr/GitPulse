@@ -35,12 +35,31 @@ describe("appearance preferences", () => {
     const prefs = get(interfaceStore);
     expect(prefs.density).toBe("comfortable");
     expect(prefs.customAccent).toBe("");
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance).toEqual({ dark: null, light: null });
+    expect("customTheme" in prefs).toBe(false);
     expect(prefs.radiusScale).toBe(1);
     expect(prefs.materialIntensity).toEqual({ light: 0, dark: 0 });
     expect(prefs.floatBlur).toBe(34);
     expect(prefs.fieldLevel).toBe("vivid");
     expect(prefs.reduceTransparency).toBe(false);
+  });
+
+  it("migrates legacy stored customTheme into the matching customThemeByAppearance slot", async () => {
+    storage.setItem(
+      KEY,
+      JSON.stringify({
+        customTheme: {
+          schema: "waylode-theme/1",
+          name: "Legacy Dark",
+          appearance: "dark",
+          colors: { base: "#121622", accent: "#60a5fa" },
+        },
+      }),
+    );
+    const prefs = get((await fresh()).interfaceStore);
+    expect(prefs.customThemeByAppearance.dark?.name).toBe("Legacy Dark");
+    expect(prefs.customThemeByAppearance.light).toBeNull();
+    expect("customTheme" in prefs).toBe(false);
   });
 
   it("migrates the pre-merge density key: spacious stays spacious, compact stays compact", async () => {

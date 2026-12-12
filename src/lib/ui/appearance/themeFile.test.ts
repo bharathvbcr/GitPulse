@@ -49,15 +49,27 @@ describe("export then import", () => {
     expect(exported.theme.appearance).toBe("light");
   });
 
-  it("carries an applied theme's palette through, so it imports back to the same palette", () => {
+  it("carries an applied theme's palette, syntax, and ansi through, so it imports back cleanly", () => {
     const first = exportCurrentTheme(prefs(), "dark", "Seed");
     if (!first.ok) throw new Error("fixture");
-    const custom = { ...first.theme, colors: { ...first.theme.colors, base: "#101a2b", contrast: 0.6 } };
-    const again = exportCurrentTheme(prefs({ customTheme: custom }), "dark", "Again");
+    const custom = {
+      ...first.theme,
+      colors: { ...first.theme.colors, base: "#101a2b", contrast: 0.6 },
+      syntax: { keyword: "#c678dd", string: "#98c379" },
+      ansi: { red: "#e06c75", blue: "#61afef" },
+    };
+    const again = exportCurrentTheme(
+      prefs({ customThemeByAppearance: { dark: custom, light: null } }),
+      "dark",
+      "Again",
+    );
     expect(again.ok).toBe(true);
     if (!again.ok) return;
     expect(again.theme.colors.base).toBe("#101a2b");
     expect(again.theme.colors.contrast).toBe(0.6);
+    expect(again.theme.syntax).toEqual({ keyword: "#c678dd", string: "#98c379" });
+    expect(again.theme.ansi).toEqual({ red: "#e06c75", blue: "#61afef" });
+    expect(validateTheme(JSON.parse(again.json)).ok).toBe(true);
   });
 });
 
@@ -120,7 +132,14 @@ describe("importing an untrusted file", () => {
 });
 
 describe("themeToPatch", () => {
-  it("brings the theme's shape and fonts along and drops a stale custom accent", () => {
+  it("brings the theme's shape and fonts along, drops stale accents, and preserves the opposite mode slot", () => {
+    const existingLight = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Daylight",
+      appearance: "light",
+      colors: { base: "#f6f7fb", accent: "#2563eb" },
+    });
+    if (!existingLight.ok) throw new Error("fixture");
     const parsed = validateTheme({
       schema: "gitpulse-theme/1",
       name: "Soft",
@@ -130,13 +149,15 @@ describe("themeToPatch", () => {
       fonts: { ui: "Inter", mono: "ui-monospace" },
     });
     if (!parsed.ok) throw new Error("fixture");
-    const patch = themeToPatch(parsed.theme);
+    const patch = themeToPatch(parsed.theme, prefs({ customThemeByAppearance: { dark: null, light: existingLight.theme } }));
     expect(patch.customAccent).toBe("");
+    expect(patch.accent).toBe("blue");
     expect(patch.radiusScale).toBe(0.5);
     expect(patch.fontUi).toBe("Inter");
     // "ui-monospace" is the file's word for the system monospace font.
     expect(patch.fontMono).toBe("");
-    expect(patch.customTheme).toBe(parsed.theme);
+    expect(patch.customThemeByAppearance?.dark).toBe(parsed.theme);
+    expect(patch.customThemeByAppearance?.light).toBe(existingLight.theme);
   });
 
   it("applied, the imported palette reaches the plan", () => {
@@ -147,7 +168,10 @@ describe("themeToPatch", () => {
       colors: { base: "#14101f", accent: "#c08cff" },
     });
     if (!parsed.ok) throw new Error("fixture");
-    const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
+    const plan = planAppearance(prefs(themeToPatch(parsed.theme, APPEARANCE_DEFAULTS)), {
+      theme: "dark",
+      nativeMaterial: true,
+    });
     expect(plan.vars["--c-bg"]).toBeDefined();
   });
 });

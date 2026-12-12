@@ -1,9 +1,9 @@
 /**
  * The reader's own theme library ("My themes" in the gallery).
  *
- * `customTheme` stays the one applied slot; this is the shelf beside it, so a
+ * `customThemeByAppearance` holds the applied per-mode slots; this is the shelf beside them, so a
  * reader can keep several imported or saved themes and switch between them.
- * Every entry is untrusted on read, exactly like `customTheme`: it goes back
+ * Every entry is untrusted on read, exactly like `customThemeByAppearance`: it goes back
  * through `validateTheme`, and anything that fails is dropped rather than
  * repaired. The list is bounded so it cannot grow the preference blob, which is
  * saved whole on every change, without limit.

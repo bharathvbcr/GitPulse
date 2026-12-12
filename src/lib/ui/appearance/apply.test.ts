@@ -257,16 +257,16 @@ describe("imported theme", () => {
   const theme = exported.theme;
 
   it("draws only in its own appearance", () => {
-    const dark = planAppearance(prefs({ customTheme: theme }), mac);
+    const dark = planAppearance(prefs({ customThemeByAppearance: { dark: theme, light: null } }), mac);
     expect(dark.vars["--c-bg"]).toBeDefined();
     expect(dark.vars["--c-surface"]).toBeDefined();
-    const light = planAppearance(prefs({ customTheme: theme }), macLight);
+    const light = planAppearance(prefs({ customThemeByAppearance: { dark: theme, light: null } }), macLight);
     expect(light.vars["--c-bg"]).toBeUndefined();
-    expect(light.notes.map((note) => note.id)).toContain("theme-other-mode");
+    expect(light.notes.map((note) => note.id)).not.toContain("theme-other-mode");
   });
 
   it("writes the guarded syntax colours with the palette, and clears them when no palette applies", () => {
-    const on = planAppearance(prefs({ customTheme: theme }), mac);
+    const on = planAppearance(prefs({ customThemeByAppearance: { dark: theme, light: null } }), mac);
     for (const key of SYNTAX_KEYS) {
       expect(on.vars[key], key).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
       expect(MANAGED_VARS).toContain(key);
@@ -276,7 +276,7 @@ describe("imported theme", () => {
   });
 
   it("hands the accent to applyAccent, the one writer of --c-accent", () => {
-    const plan = planAppearance(prefs({ customTheme: theme }), mac);
+    const plan = planAppearance(prefs({ customThemeByAppearance: { dark: theme, light: null } }), mac);
     expect(plan.vars["--c-accent"]).toBeUndefined();
     expect(plan.accentOverride).not.toBeNull();
   });
@@ -284,7 +284,7 @@ describe("imported theme", () => {
   it("is refused, with the reason, when the guard cannot honour it", () => {
     const mid = exportTheme({ name: "Mid", appearance: "dark", colors: { base: "#808080", accent: "#808080" } });
     if (!mid.ok) throw new Error("fixture theme invalid");
-    const plan = planAppearance(prefs({ customTheme: mid.theme }), mac);
+    const plan = planAppearance(prefs({ customThemeByAppearance: { dark: mid.theme, light: null } }), mac);
     expect(plan.vars["--c-bg"]).toBeUndefined();
     const note = plan.notes.find((entry) => entry.id === "theme-refused");
     expect(note?.tone).toBe("warn");
@@ -384,7 +384,8 @@ describe("sanitizeAppearance", () => {
     });
     expect(read.accent).toBe("blue");
     expect(read.customAccent).toBe("");
-    expect(read.customTheme).toBeNull();
+    expect(read.customThemeByAppearance).toEqual({ dark: null, light: null });
+    expect("customTheme" in read).toBe(false);
     expect(read.fontUi).toBe("");
     expect(read.fontMono).toBe("");
     expect(read.density).toBe("comfortable");
@@ -396,10 +397,22 @@ describe("sanitizeAppearance", () => {
     expect(read.reduceTransparency).toBe(false);
   });
 
-  it("re-validates a stored theme", () => {
+  it("re-validates a stored legacy customTheme and migrates it into customThemeByAppearance", () => {
     const ok = exportTheme({ name: "Ok", appearance: "light", colors: { base: "#f3f4fa", accent: "#3040af" } });
     if (!ok.ok) throw new Error("fixture invalid");
-    expect(sanitizeAppearance({ customTheme: ok.theme }).customTheme?.name).toBe("Ok");
+    const migrated = sanitizeAppearance({ customTheme: ok.theme });
+    expect("customTheme" in migrated).toBe(false);
+    expect(migrated.customThemeByAppearance.light?.name).toBe("Ok");
+    expect(migrated.customThemeByAppearance.dark).toBeNull();
+
+    // Explicit per-appearance slot takes precedence over legacy customTheme.
+    const newer = exportTheme({ name: "Newer", appearance: "light", colors: { base: "#f8f9fc", accent: "#2563eb" } });
+    if (!newer.ok) throw new Error("fixture invalid");
+    const kept = sanitizeAppearance({
+      customTheme: ok.theme,
+      customThemeByAppearance: { dark: null, light: newer.theme },
+    });
+    expect(kept.customThemeByAppearance.light?.name).toBe("Newer");
   });
 });
 
@@ -569,7 +582,10 @@ describe("the material floor follows the palette in force", () => {
     // shipped dark floor (0) would let the slider reach a stack that fails AA.
     const black = exportTheme({ name: "Black", appearance: "dark", colors: { base: "#000000", accent: "#d4d4d8" } });
     if (!black.ok) throw new Error("fixture invalid");
-    const plan = planAppearance(prefs({ customTheme: black.theme, materialIntensity: both(0) }), mac);
+    const plan = planAppearance(
+      prefs({ customThemeByAppearance: { dark: black.theme, light: null }, materialIntensity: both(0) }),
+      mac,
+    );
     expect(plan.materialFloor).toBeGreaterThan(MATERIAL_FLOOR.dark);
     // And the window is held there, with the note the reader is owed.
     expect(Number(plan.vars["--gp-material"])).toBe(plan.materialFloor);

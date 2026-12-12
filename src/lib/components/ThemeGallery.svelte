@@ -19,7 +19,7 @@
    */
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const active = $derived(prefs.customTheme);
+  const active = $derived(prefs.customThemeByAppearance[theme]);
   const custom = $derived($customWallpaper);
 
   let status = $state("");
@@ -38,7 +38,7 @@
   function clear() {
     if (active === null) return;
     const name = active.name;
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme(theme);
     status = `Removed “${name}”. Back to the default palette.`;
   }
 </script>
@@ -53,11 +53,6 @@
     <span class="min-w-0 text-textPrimary">
       {#if active}
         Using “{active.name}”{#if wallpaperName}<span class="text-textMuted"> with the {wallpaperName} wallpaper</span>{/if}
-        {#if active.appearance !== theme}
-          <span class="block text-micro text-textMuted">
-            It draws in {active.appearance} mode, so this {theme} window uses the default palette.
-          </span>
-        {/if}
       {:else}
         Default palette{#if wallpaperName}<span class="text-textMuted"> with the {wallpaperName} wallpaper</span>{/if}
       {/if}

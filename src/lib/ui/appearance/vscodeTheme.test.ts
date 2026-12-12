@@ -1,10 +1,14 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { deriveTokens, SHIPPED_CONTRAST } from "../color/derive";
-import { parseHex, rgbToOklch } from "../color/oklch";
+import { TEXT_MIN } from "../color/guard";
+import { contrastRatio, parseHex, rgbToOklch } from "../color/oklch";
+import { THEME_SYNTAX_KEYS } from "./themeSchema";
 import { importThemeText } from "./themeFile";
 import {
   MAX_VSCODE_COLOR_KEYS,
+  MAX_VSCODE_SCOPE_DEPTH,
+  MAX_VSCODE_TOKEN_COLOR_RULES,
   MAX_VSIX_ENTRY_BYTES,
   MIN_STATUS_ACCENT_SEPARATION,
   clearHueFromAccent,
@@ -223,6 +227,87 @@ describe("importVsCodeThemeText", () => {
     );
     expect(tokens.ok).toBe(true);
   });
+
+  it("extracts specificity-ranked tokenColors and prioritizes semanticTokenColors with TEXT_MIN contrast", () => {
+    const raw = JSON.stringify({
+      name: "Syntax Rich",
+      type: "dark",
+      colors: {
+        "editor.background": "#121622",
+        "focusBorder": "#7aa2f7",
+      },
+      tokenColors: [
+        { scope: "keyword", settings: { foreground: "#bb9af7" } },
+        { scope: "keyword.operator", settings: { foreground: "#89ddff" } },
+        { scope: "string", settings: { foreground: "#9ece6a" } },
+        { scope: "string.regexp", settings: { foreground: "#f7768e" } },
+        { scope: "entity.name.function", settings: { foreground: "#7aa2f7" } },
+        { scope: "source.rust entity.name.function", settings: { foreground: "#ff0000" } },
+        { scope: "constant.numeric", settings: { foreground: "#ff9e64" } },
+        { scope: "entity.name.type", settings: { foreground: "#2ac3de" } },
+        { scope: "entity.other.attribute-name", settings: { foreground: "#e0af68" } },
+        { scope: "variable.other.property", settings: { foreground: "#73daca" } },
+        { scope: "variable", settings: { foreground: "#c0caf5" } },
+        { scope: "punctuation.separator", settings: { foreground: "#222638" } }, // low contrast: must be fitted
+      ],
+      semanticTokenColors: {
+        function: { foreground: "#7dcfff" },
+        "function.declaration": "#ff5555",
+      },
+    });
+    const result = importVsCodeThemeText(raw);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const syntax = result.theme.syntax;
+    expect(syntax).toBeDefined();
+    if (!syntax) return;
+
+    // Specific scopes win without hijacking parent scopes.
+    expect(syntax.keyword).toBe("#bb9af7");
+    expect(syntax.operator).toBe("#89ddff");
+    expect(syntax.string).toBe("#9ece6a");
+    expect(syntax.regex).toBe("#f7768e");
+    // Unqualified semanticTokenColors overrides TextMate tokenColors (and beats modifier-qualified semantic rule).
+    expect(syntax.function).toBe("#7dcfff");
+    expect(syntax.number).toBe("#ff9e64");
+    expect(syntax.type).toBe("#2ac3de");
+    expect(syntax.attribute).toBe("#e0af68");
+    expect(syntax.property).toBe("#73daca");
+    expect(syntax.variable).toBe("#c0caf5");
+    // Low-contrast punctuation must be lifted to >= TEXT_MIN against base.
+    expect(syntax.punctuation).toBeDefined();
+    expect(syntax.punctuation).not.toBe("#222638");
+    const baseRgb = parseHex(result.theme.colors.base)!;
+    for (const key of THEME_SYNTAX_KEYS) {
+      const hex = syntax[key];
+      expect(hex, key).toBeDefined();
+      expect(contrastRatio(parseHex(hex!)!, baseRgb), key).toBeGreaterThanOrEqual(TEXT_MIN - 0.05);
+    }
+  });
+
+  it("bounds excessive tokenColors rule counts and overly deep scopes without throwing", () => {
+    const deepScope = Array.from({ length: MAX_VSCODE_SCOPE_DEPTH + 4 }, (_, i) => `seg${i}`).join(".");
+    const rules = [
+      { scope: deepScope, settings: { foreground: "#ff00ff" } },
+      { scope: "keyword", settings: { foreground: "#bb9af7" } },
+      ...Array.from({ length: MAX_VSCODE_TOKEN_COLOR_RULES + 25 }, () => ({
+        scope: "string",
+        settings: { foreground: "#9ece6a" },
+      })),
+    ];
+    const result = importVsCodeThemeText(
+      JSON.stringify({
+        name: "Bounded Syntax",
+        type: "dark",
+        colors: { "editor.background": "#121622", focusBorder: "#7aa2f7" },
+        tokenColors: rules,
+      }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.theme.syntax?.keyword).toBe("#bb9af7");
+    expect(result.theme.syntax?.string).toBe("#9ece6a");
+  });
 });
 
 describe("importVsixBytes", () => {
@@ -303,6 +388,14 @@ describe("importVsixBytes", () => {
           "colors": {
             "editor.background": "#f8fafc",
             "editor.foreground": "#0f172a"
+          },
+          "tokenColors": [
+            { "scope": "keyword", "settings": { "foreground": "#7c3aed" } },
+            { "scope": "string", "settings": { "foreground": "#15803d" } }
+          ],
+          "semanticTokenColors": {
+            "function": "#1d4ed8",
+            "type": "#0f766e"
           }
         }`,
       },
@@ -319,6 +412,12 @@ describe("importVsixBytes", () => {
           "include": "./base-light.json",
           "colors": {
             "focusBorder": "#2563eb"
+          },
+          "tokenColors": [
+            { "scope": "string", "settings": { "foreground": "#047857" } }
+          ],
+          "semanticTokenColors": {
+            "function": "#be123c"
           }
         }`,
       },
@@ -329,6 +428,11 @@ describe("importVsixBytes", () => {
     expect(pickedLight.theme.name).toBe("Suite Light");
     expect(pickedLight.theme.appearance).toBe("light");
     expect(pickedLight.theme.colors.base).toBe("#f8fafc");
+    // Inherited from base-light.json and overridden by light.json across include chain.
+    expect(pickedLight.theme.syntax?.keyword).toBe("#7c3aed");
+    expect(pickedLight.theme.syntax?.string).toBe("#047857");
+    expect(pickedLight.theme.syntax?.type).toBe("#0f766e");
+    expect(pickedLight.theme.syntax?.function).toBe("#be123c");
   });
 
   it("rejects circular includes, encrypted entries, and EOCD markers spoofed in ZIP comments", async () => {

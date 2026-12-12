@@ -134,12 +134,19 @@ export async function importThemeFile(
   return importThemeText(await file.text());
 }
 
-/** The preference changes importing `theme` makes. The palette stays in `customTheme`. */
-export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
+/** The preference changes importing `theme` makes. The palette stays in `customThemeByAppearance`. */
+export function themeToPatch(
+  theme: GitPulseTheme,
+  current: Pick<AppearancePrefs, "customThemeByAppearance">,
+): Partial<AppearancePrefs> {
   return {
-    customTheme: theme,
-    // The theme brings its own accent; a leftover custom accent would hide it.
+    customThemeByAppearance: {
+      ...current.customThemeByAppearance,
+      [theme.appearance]: theme,
+    },
+    // The theme brings its own accent; a leftover preset or custom accent would hide it.
     customAccent: "",
+    accent: DEFAULT_ACCENT,
     ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),
     ...(theme.fonts === undefined
       ? {}
@@ -172,8 +179,8 @@ export function exportCurrentTheme(
   appearance: Appearance,
   name: string,
 ): ThemeExportResult {
-  const active =
-    prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null;
+  const slot = prefs.customThemeByAppearance[appearance];
+  const active = slot !== null && slot.appearance === appearance ? slot : null;
   const base = active?.colors.base ?? SHIPPED_BASE_HEX[appearance];
   const contrast = active?.colors.contrast ?? SHIPPED_CONTRAST;
   const accentChosen = prefs.customAccent !== "" || prefs.accent !== DEFAULT_ACCENT;
@@ -200,6 +207,8 @@ export function exportCurrentTheme(
     ...(prefs.fontUi !== "" || prefs.fontMono !== ""
       ? { fonts: { ui: prefs.fontUi || SYSTEM_UI, mono: prefs.fontMono || SYSTEM_MONO } }
       : {}),
+    ...(active?.ansi ? { ansi: active.ansi } : {}),
+    ...(active?.syntax ? { syntax: active.syntax } : {}),
   });
   if (!result.ok) {
     const first = result.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);

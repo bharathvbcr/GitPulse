@@ -20,6 +20,20 @@ import {
 } from "../color/oklch";
 import { MAX_NAME_LENGTH, validateTheme } from "./themeSchema";
 import type { ThemeImport } from "./themeFile";
+import {
+  MAX_VSCODE_SCOPE_DEPTH,
+  MAX_VSCODE_SCOPES_PER_RULE,
+  MAX_VSCODE_SEMANTIC_TOKEN_KEYS,
+  MAX_VSCODE_TOKEN_COLOR_RULES,
+  extractVsCodeSyntax,
+} from "./vscodeSyntax";
+
+export {
+  MAX_VSCODE_SCOPE_DEPTH,
+  MAX_VSCODE_SCOPES_PER_RULE,
+  MAX_VSCODE_SEMANTIC_TOKEN_KEYS,
+  MAX_VSCODE_TOKEN_COLOR_RULES,
+};
 
 export const MAX_VSCODE_JSON_BYTES = 512 * 1024;
 export const MAX_VSIX_BYTES = 2 * 1024 * 1024;
@@ -425,6 +439,8 @@ export function importVsCodeThemeObject(
     if (rgb) ansiEntries[ansiKey] = formatHex(fitReadableColor(rgb, baseRgb, appearance));
   }
 
+  const syntaxEntries = extractVsCodeSyntax(parsed, baseRgb, appearance, parseHexWithAlpha, fitReadableColor);
+
   const candidate = {
     schema: "waylode-theme/1",
     name: sanitizeThemeName(parsed.name, hints.fallbackName ?? "Imported VS Code Theme"),
@@ -441,6 +457,7 @@ export function importVsCodeThemeObject(
       ...(mutedRaw ? { textMuted: formatHex(fitReadableColor(mutedRaw, baseRgb, appearance)) } : {}),
     },
     ...(Object.keys(ansiEntries).length > 0 ? { ansi: ansiEntries } : {}),
+    ...(Object.keys(syntaxEntries).length > 0 ? { syntax: syntaxEntries } : {}),
   };
 
   const validated = validateTheme(candidate);
@@ -459,6 +476,13 @@ export function importVsCodeThemeObject(
     const safeBaseRgb = parseHexWithAlpha(safeBaseHex, initialBackdrop) ?? initialBackdrop;
     const safeAccentFit = fitReadableColor(accentRaw, safeBaseRgb, appearance);
     const safeAccentOklch = rgbToOklch(safeAccentFit);
+    const safeSyntaxEntries = extractVsCodeSyntax(
+      parsed,
+      safeBaseRgb,
+      appearance,
+      parseHexWithAlpha,
+      fitReadableColor,
+    );
     const safeCandidate = {
       ...validated.theme,
       colors: {
@@ -470,6 +494,7 @@ export function importVsCodeThemeObject(
         danger: clearAndFitStatusColor(dangerRaw, STATUS_HUES.danger, safeAccentOklch, safeBaseRgb, appearance),
         info: clearAndFitStatusColor(infoRaw, STATUS_HUES.info, safeAccentOklch, safeBaseRgb, appearance),
       },
+      ...(Object.keys(safeSyntaxEntries).length > 0 ? { syntax: safeSyntaxEntries } : {}),
     };
     const rechecked = validateTheme(safeCandidate);
     if (!rechecked.ok) {
@@ -700,12 +725,37 @@ async function loadVsixThemeWithIncludes(
   if (Object.keys(mergedColors).length > MAX_VSCODE_COLOR_KEYS) {
     throw new Error(`Merged VS Code theme exceeds ${MAX_VSCODE_COLOR_KEYS} color keys.`);
   }
+  const baseTokenColors = Array.isArray(baseObj.tokenColors) ? baseObj.tokenColors : [];
+  const childTokenColors = Array.isArray(parsed.tokenColors) ? parsed.tokenColors : [];
+  const combinedTokenColors = [...baseTokenColors, ...childTokenColors];
+  const mergedTokenColors =
+    combinedTokenColors.length > MAX_VSCODE_TOKEN_COLOR_RULES
+      ? combinedTokenColors.slice(-MAX_VSCODE_TOKEN_COLOR_RULES)
+      : combinedTokenColors;
+  const mergedSemanticEntries = Object.entries({
+    ...(isPlainRecord(baseObj.semanticTokenColors) ? baseObj.semanticTokenColors : {}),
+    ...(isPlainRecord(parsed.semanticTokenColors) ? parsed.semanticTokenColors : {}),
+  });
+  const mergedSemanticTokenColors = Object.fromEntries(
+    mergedSemanticEntries.length > MAX_VSCODE_SEMANTIC_TOKEN_KEYS
+      ? mergedSemanticEntries.slice(-MAX_VSCODE_SEMANTIC_TOKEN_KEYS)
+      : mergedSemanticEntries,
+  );
   return {
     ...baseObj,
     ...parsed,
     name: parsed.name ?? baseObj.name,
     type: parsed.type ?? baseObj.type,
     colors: mergedColors,
+    ...(mergedTokenColors.length > 0 ? { tokenColors: mergedTokenColors } : {}),
+    ...(Object.keys(mergedSemanticTokenColors).length > 0
+      ? { semanticTokenColors: mergedSemanticTokenColors }
+      : {}),
+    ...(parsed.semanticHighlighting !== undefined
+      ? { semanticHighlighting: parsed.semanticHighlighting }
+      : baseObj.semanticHighlighting !== undefined
+        ? { semanticHighlighting: baseObj.semanticHighlighting }
+        : {}),
   };
 }
 

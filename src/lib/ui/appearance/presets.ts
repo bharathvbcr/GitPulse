@@ -337,13 +337,11 @@ export function presetById(id: string): ThemePreset | undefined {
  */
 export function themeSelectionPatch(
   theme: GitPulseTheme,
-  current?: Pick<AppearancePrefs, "customThemeByAppearance">,
+  current: Pick<AppearancePrefs, "customThemeByAppearance">,
 ): Partial<AppearancePrefs> {
   return {
-    customTheme: theme,
     customThemeByAppearance: {
-      dark: current?.customThemeByAppearance?.dark ?? null,
-      light: current?.customThemeByAppearance?.light ?? null,
+      ...current.customThemeByAppearance,
       [theme.appearance]: theme,
     },
     customAccent: "",
@@ -365,30 +363,24 @@ export function presetPatch(
   };
 }
 
-type ClearableFields = "customTheme" | "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
+type ClearableFields = "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
 
 export function clearThemePatch(
   current: Pick<AppearancePrefs, ClearableFields>,
-  appearanceToClear?: Appearance,
+  appearanceToClear: Appearance,
 ): Partial<AppearancePrefs> {
-  const targetAppearance = appearanceToClear ?? current.customTheme?.appearance;
-  const theme =
-    (targetAppearance ? current.customThemeByAppearance?.[targetAppearance] : null) ??
-    current.customTheme;
+  const theme = current.customThemeByAppearance[appearanceToClear];
   if (theme === null) return {};
-  const stamped = themeToPatch(theme);
+  const stamped = themeToPatch(theme, current);
   const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(key: K): Partial<AppearancePrefs> =>
     stamped[key] !== undefined && current[key] === stamped[key] ? { [key]: APPEARANCE_DEFAULTS[key] } : {};
   const preset = THEME_PRESETS.find((candidate) => sameTheme(candidate.theme, theme));
   const appearance: Appearance | null = preset ? preset.theme.appearance : null;
-  const nextByApp = {
-    dark: current.customThemeByAppearance?.dark ?? null,
-    light: current.customThemeByAppearance?.light ?? null,
-    [theme.appearance]: null,
-  };
   return {
-    customTheme: current.customTheme && sameTheme(current.customTheme, theme) ? null : current.customTheme,
-    customThemeByAppearance: nextByApp,
+    customThemeByAppearance: {
+      ...current.customThemeByAppearance,
+      [appearanceToClear]: null,
+    },
     ...keptUnless("radiusScale"),
     ...keptUnless("fontUi"),
     ...keptUnless("fontMono"),

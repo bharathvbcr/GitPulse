@@ -165,8 +165,9 @@
   const accent = $derived(resolveAccent(prefs, theme));
   // An imported theme brings its own accent; with the default preset still
   // selected, that accent is what draws, so no swatch may read as picked.
+  const activeTheme = $derived(prefs.customThemeByAppearance[theme]);
   const themeDrawsAccent = $derived(
-    prefs.customTheme !== null && prefs.customTheme.appearance === theme && prefs.customAccent === "" && prefs.accent === "blue",
+    activeTheme !== null && prefs.customAccent === "" && prefs.accent === "blue",
   );
   // Drafts follow the stored value, but only when that value itself changes:
   // reading the whole preference object here would reset a half-typed field on
@@ -475,7 +476,7 @@
           {accent.requested} can't reach readable contrast in {theme} mode. Using the nearest preset instead.
         </p>
       {/if}
-      {#each $appearanceNotes.filter((note) => note.id === "theme-refused" || note.id === "theme-other-mode") as note (note.id)}
+      {#each $appearanceNotes.filter((note) => note.id === "theme-refused") as note (note.id)}
         <p class="text-meta {note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}" role="status">{note.text}</p>
       {/each}
 
