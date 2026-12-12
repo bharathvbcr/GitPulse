@@ -140,7 +140,7 @@
 <svelte:window onkeydown={handleKeydown} />
 
 <div
-  class="fixed inset-0 flex justify-end bg-background/60"
+  class="gp-scrim bg-black/40 flex justify-end gp-gpu"
   style="z-index: {LAYERS.MODAL}"
   role="dialog"
   aria-modal="true"
@@ -266,7 +266,7 @@
             rows={8}
             bind:value={includeContent}
             placeholder={".env\n.env.local\n"}
-            class="w-full rounded-xl bg-background border border-edge p-3 font-mono text-xs text-textPrimary focus:outline-none focus:border-accent resize-y"
+            class="gp-field gp-field-multi w-full p-3 font-mono text-xs resize-y"
           ></textarea>
           <p class="text-micro text-textMuted">
             Uses .gitignore pattern syntax. Only gitignored files matching these patterns are copied via reflink/CoW; tracked files are never duplicated.

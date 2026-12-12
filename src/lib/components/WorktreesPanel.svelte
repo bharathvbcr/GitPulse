@@ -1066,6 +1066,23 @@
     return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
   });
 
+  function handleScriptOutput(payload: WorktreeScriptOutputEvent | undefined) {
+    if (!payload?.worktree_path) return;
+    const prev = scriptLogs[payload.worktree_path] ?? [];
+    scriptLogs = {
+      ...scriptLogs,
+      [payload.worktree_path]: appendScriptLogLine(prev, payload),
+    };
+  }
+
+  function handleScriptStatus(payload: WorktreeScriptStatusEvent | undefined) {
+    if (!payload?.worktree_path) return;
+    scriptRunning = { ...scriptRunning, [payload.worktree_path]: payload.running };
+    if (!payload.running) {
+      scriptExitCode = { ...scriptExitCode, [payload.worktree_path]: payload.exit_code };
+    }
+  }
+
   $effect(() => {
     if (typeof window === "undefined") return;
     let active = true;
@@ -1073,22 +1090,11 @@
     void Promise.all([
       listen<WorktreeScriptOutputEvent>("worktree-script-output", (event) => {
         if (!active) return;
-        const payload = event.payload;
-        if (!payload?.worktree_path) return;
-        const prev = scriptLogs[payload.worktree_path] ?? [];
-        scriptLogs = {
-          ...scriptLogs,
-          [payload.worktree_path]: appendScriptLogLine(prev, payload),
-        };
+        handleScriptOutput(event.payload);
       }),
       listen<WorktreeScriptStatusEvent>("worktree-script-status", (event) => {
         if (!active) return;
-        const payload = event.payload;
-        if (!payload?.worktree_path) return;
-        scriptRunning = { ...scriptRunning, [payload.worktree_path]: payload.running };
-        if (!payload.running) {
-          scriptExitCode = { ...scriptExitCode, [payload.worktree_path]: payload.exit_code };
-        }
+        handleScriptStatus(event.payload);
       }),
     ])
       .then((fns) => {
