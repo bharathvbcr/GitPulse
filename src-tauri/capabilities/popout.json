@@ -424,6 +424,8 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-focus-main-window",
+    "allow-cmd-redock-popout-window"
   ]
 }

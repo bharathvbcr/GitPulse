@@ -943,6 +943,8 @@ pub fn run() {
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
+            desktop::cmd_focus_main_window,
+            desktop::cmd_redock_popout_window,
             desktop::accessibility::cmd_get_accessibility_display,
             desktop::permissions::cmd_system_permissions_status,
             desktop::permissions::cmd_open_system_settings_pane,

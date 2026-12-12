@@ -241,6 +241,12 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import {
+    POPOUT_REDOCK_EVENT,
+    focusMainWindow,
+    openPopoutWindow,
+    type PopoutRedockPayload,
+  } from "./lib/windowing/popout";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -699,6 +705,9 @@
 
   onMount(() => {
     applyPlatformClass();
+    if (isPopoutMode) {
+      return;
+    }
     // HMR/unmount can tear the component down while the async subscription
     // chain is still awaiting; listeners tracked after dispose unlisten
     // immediately instead of leaking past the component.
@@ -987,6 +996,23 @@
         case "zoom.reset":
           interfaceStore.resetZoom();
           return true;
+        case "window.popout_diff":
+          if ($repoStore.currentPath) {
+            void openPopoutWindow("diff", $repoStore.currentPath);
+            return true;
+          }
+          return false;
+        case "window.popout_terminal":
+          if ($repoStore.currentPath) {
+            void openPopoutWindow("terminal", $repoStore.currentPath);
+            return true;
+          }
+          return false;
+        case "window.focus_main":
+          void focusMainWindow();
+          return true;
+        case "window.redock":
+          return false;
         default:
           return false;
       }
@@ -1008,6 +1034,10 @@
       "zoom.in",
       "zoom.out",
       "zoom.reset",
+      "window.popout_diff",
+      "window.popout_terminal",
+      "window.redock",
+      "window.focus_main",
     ]);
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
@@ -1148,6 +1178,24 @@
               return;
             }
             break;
+          case "window.popout_diff":
+            if ($repoStore.currentPath) {
+              e.preventDefault();
+              void openPopoutWindow("diff", $repoStore.currentPath);
+              return;
+            }
+            break;
+          case "window.popout_terminal":
+            if ($repoStore.currentPath) {
+              e.preventDefault();
+              void openPopoutWindow("terminal", $repoStore.currentPath);
+              return;
+            }
+            break;
+          case "window.focus_main":
+            e.preventDefault();
+            void focusMainWindow();
+            return;
         }
       }
 
@@ -1461,6 +1509,26 @@
       (err) => diagnostics.warn("boot:awake-open-settings", err),
     );
 
+    const popoutRedockListenReady = listen<PopoutRedockPayload>(
+      POPOUT_REDOCK_EVENT,
+      async (event) => {
+        const payload = event.payload;
+        if (!payload || (payload.kind !== "diff" && payload.kind !== "terminal")) return;
+        if (payload.repo_path && get(repoStore).currentPath !== payload.repo_path) {
+          await repoStore.openRepo(payload.repo_path);
+        }
+        interfaceStore.setGlobalSurface("repository");
+        if (payload.kind === "diff") {
+          repoStore.setActiveTab("history", "diff");
+        } else {
+          repoStore.setTerminalOpen(true);
+        }
+      },
+    ).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:popout-redock", err),
+    );
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1473,6 +1541,7 @@
         repoGoneListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
+        popoutRedockListenReady,
         tick(),
       ])
         .then(() => {
@@ -1663,6 +1732,7 @@
 
   const trustRequired = $derived($repoStore.trustRequired);
   $effect(() => {
+    if (isPopoutMode) return;
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
       query: $filterStore.searchQuery,
@@ -1689,6 +1759,7 @@
 
   $effect(() => {
     const scale = uiFontScale;
+    if (isPopoutMode) return;
     void (async () => {
       if (!zoomSetterResolved) {
         zoomSetter = await nativeZoomSetter(isTauri());
@@ -1721,6 +1792,7 @@
 
   const currentBranch = $derived($repoStore.currentBranch);
   $effect(() => {
+    if (isPopoutMode) return;
     void syncWindowChrome(repoWindowTitle($currentRepoPath, currentBranch), conflictedCount);
   });
 

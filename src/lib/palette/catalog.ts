@@ -31,6 +31,7 @@ import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
+import { focusMainWindow, openPopoutWindow, parsePopoutQuery, redockPopoutWindow } from "../windowing/popout";
 
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
@@ -297,6 +298,56 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
+    {
+      id: "window:popout-diff",
+      label: "Pop out Diff",
+      description: "Open the diff viewer in a detached window",
+      keywords: "popout detach diff window second monitor",
+      category: "Workspace",
+      icon: SquareArrowOutUpRight,
+      shortcut: "⌥⌘D",
+      disabledReason: unavailable,
+      action: () => void openPopoutWindow("diff", state.currentPath),
+    },
+    {
+      id: "window:popout-terminal",
+      label: "Pop out Terminal",
+      description: "Open the terminal dock in a detached window",
+      keywords: "popout detach terminal shell console window second monitor",
+      category: "Workspace",
+      icon: Terminal,
+      shortcut: "⌥⌘T",
+      disabledReason: unavailable,
+      action: () => void openPopoutWindow("terminal", state.currentPath),
+    },
+    {
+      id: "window:redock",
+      label: "Re-dock window",
+      description: "Return this detached window to the main window",
+      keywords: "redock dock attach popout window close main",
+      category: "Workspace",
+      icon: Layers,
+      shortcut: "⌘⇧D",
+      disabledReason:
+        typeof window !== "undefined" && parsePopoutQuery(window.location?.search ?? "")
+          ? undefined
+          : "Available in detached windows.",
+      action: () => {
+        const popout =
+          typeof window !== "undefined" ? parsePopoutQuery(window.location?.search ?? "") : null;
+        if (popout) void redockPopoutWindow(popout.kind, popout.repoPath ?? state.currentPath);
+      },
+    },
+    {
+      id: "window:focus-main",
+      label: "Focus main window",
+      description: "Bring the main Waylode window to the front",
+      keywords: "focus main window switch bring front",
+      category: "Workspace",
+      icon: LayoutGrid,
+      shortcut: "⌘⇧M",
+      action: () => void focusMainWindow(),
+    },
     { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",
