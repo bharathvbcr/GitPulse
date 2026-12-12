@@ -4181,10 +4181,11 @@ pub fn detach_for_window(state: &TerminalSessions, window_label: &str) -> usize 
             Ok(true) => detached += 1,
             Ok(false) => {}
             Err(error) => {
+                let who = loggable_id(session_id);
                 log::warn!(
                     target: "terminal",
                     "could not detach terminal session {} for window {}: {error}",
-                    loggable_id(session_id),
+                    who,
                     window_label
                 );
             }
