@@ -293,7 +293,7 @@
       const bridgeHost = document.body.appendChild(document.createElement("div"));
       check("nothing has consumed the queued activation before the bridge mounts", () => queued && pendingReads === 0);
       const bridge = mount(NativeNotificationBridge, { target: bridgeHost });
-      const review = () => document.querySelector('[aria-label="Notification review"]');
+      const review = () => document.querySelector('.native-activation')?.closest('[role="dialog"]');
       for (let i = 0; i < 40 && !review(); i++) await settle();
       check("a queued activation is found when the lazy bridge mounts, without any wake event", () => review() && pendingReads >= 1);
       check("the review names what the saved notification pointed at", () => review().textContent.includes("Coding agent exited") && review().textContent.includes("task deleted"));

@@ -46,6 +46,7 @@
   layer={LAYERS.PROMPT}
   size="md"
   dismissable={!busy && !uncertain}
+  containKeys={true}
   onclose={close}
   initialFocus={() => cancelButton ?? null}
   title={deleting ? `Delete ${rows.length === 1 ? "task" : `${rows.length} tasks`}?` : "Update tasks"}

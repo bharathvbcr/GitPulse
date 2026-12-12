@@ -55,8 +55,18 @@ class FakeElement {
   }
 
   dispatch(type: string, event: Record<string, unknown>): void {
+    if (!("target" in event)) event.target = this;
+    if (!("composedPath" in event)) {
+      const path: FakeElement[] = [];
+      let cur: FakeElement | null = (event.target as FakeElement | null) ?? this;
+      while (cur) {
+        path.push(cur);
+        cur = cur.parentElement;
+      }
+      event.composedPath = () => path;
+    }
     for (const fn of [...(this.listeners.get(type) ?? [])]) {
-      fn(event);
+      fn.call(this, event);
     }
   }
 
@@ -271,6 +281,36 @@ describe("modalShell", () => {
 
     action.destroy();
     expect(active()).toBe(opener);
+  });
+
+  it("contains non-Escape keydown events when containKeys is true", () => {
+    const { card } = setup();
+    const onClose = vi.fn();
+    const action = modalShell(card as unknown as HTMLElement, {
+      onClose,
+      containKeys: true,
+    });
+
+    const find = keyEvent({ key: "f", ctrlKey: true });
+    card.dispatch("keydown", find.event);
+    expect(find.wasStopped()).toBe(true);
+    expect(find.wasPrevented()).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Escape still dismisses normally.
+    const esc = keyEvent();
+    card.dispatch("keydown", esc.event);
+    expect(esc.wasPrevented()).toBe(true);
+    expect(esc.wasStopped()).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Default containKeys: false allows non-Escape keys to bubble.
+    action.update({ onClose, containKeys: false });
+    const bubbling = keyEvent({ key: "f", ctrlKey: true });
+    card.dispatch("keydown", bubbling.event);
+    expect(bubbling.wasStopped()).toBe(false);
+
+    action.destroy();
   });
 
   it("is a safe no-op when document is undefined (SSR)", () => {

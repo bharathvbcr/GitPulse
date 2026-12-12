@@ -790,7 +790,7 @@ if(params.has("check")) {
     check("source choices occupy one Tab stop",[...document.querySelectorAll('[data-merge-choice]')].filter(choice=>choice.tabIndex===0).length===1);
     check("branch origin filters are discoverable",button("Local branches")&&button("Remote branches"));
     button("Cancel").focus();button("Cancel").dispatchEvent(new KeyboardEvent("keydown",{key:"Tab",bubbles:true,cancelable:true}));await settle();
-    check("Tab wraps around disabled submit within the dialog",document.activeElement===button("Close merge dialog"));
+    check("Tab wraps around disabled submit within the dialog",document.activeElement===document.querySelector("#merge-branch-title")?.closest('[role="dialog"]')?.querySelector('button[aria-label="Close"]'));
     document.querySelector("#merge-branch-search").focus();
     check("destination is explicit",dialog().textContent.includes("Into current")&&dialog().textContent.includes("main"));
     check("current and remote HEAD excluded",!button("Select local branch main")&&!button("Select remote branch origin/HEAD"));

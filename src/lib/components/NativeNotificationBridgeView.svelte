@@ -22,6 +22,7 @@
   let current = $state<NotificationDelivery | null>(untrack(() => initialCurrent)), notice = $state<Attention | null>(untrack(() => initialNotice)), task = $state<Task | null>(null);
   let repositories = $state<Repository[]>([]), workspaces = $state<WorkspaceCard[]>([]);
   let Editor = $state<typeof import("./TaskEditor.svelte").default | null>(null);
+  let editorRef = $state<{ canLeave: () => Promise<boolean> } | null>(null);
   let error = $state(untrack(() => initialError)), busy = $state(false);
   let dialogOpen = $state(Boolean(untrack(() => initialCurrent)));
   let disposed = false, loading = false, again = false;
@@ -85,13 +86,13 @@
 </script>
 
 {#if current}
-  <Dialog bind:open={dialogOpen} size="lg" dismissable={!busy} onclose={() => { void close(); }}>
+  <Dialog bind:open={dialogOpen} size="lg" dismissable={!busy} beforeClose={() => (editorRef ? editorRef.canLeave() : true)} onclose={() => { void close(); }}>
     {#snippet title()}
       <span class="receipt-head flex items-center gap-2"><span class="receipt-logo inline-flex shrink-0" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong class="min-w-0 break-words">{notice?.title || "Waylode activity"}</strong></span>
     {/snippet}
     <div class="native-activation flex flex-col gap-3 text-textPrimary [&_.task-editor]:w-full [&_.task-editor]:box-border [&_.task-editor]:border-l-0 [&_.task-editor]:flex-1 [&_.task-editor]:min-h-0 [&_.task-editor]:overflow-hidden">
       <div class="receipt shrink-0 pb-1 text-xs"><p class="text-textMuted leading-relaxed">{notice?.target_status === "current" ? "Opened from a desktop notification. Review and task acceptance remain your decision." : notice ? `This notification’s target is ${notice.target_status.replaceAll("_", " ")}. Available task details show the current saved version.` : "Resolving the saved notification…"}</p>{#if error}<p role="alert" class="text-danger">{error}</p>{/if}{#if !task}<button type="button" class="gp-btn" onclick={close} disabled={busy}>Close notification</button>{/if}</div>
-      {#if Editor && task}<Editor value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
+      {#if Editor && task}<Editor bind:this={editorRef} value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
     </div>
   </Dialog>
 {:else if error}<div class="activation-error gp-card shadow-float fixed bottom-7.5 right-5 max-w-90 p-3 text-xs flex items-center gap-2" style:z-index={LAYERS.MODAL} role="status" out:fade={backdropFadeOut()}><span class="receipt-logo inline-flex shrink-0" aria-hidden="true"><Logo size={16} variant="badge" /></span><span class="activation-error-body flex-1 min-w-0 break-words">{error}</span> <button type="button" class="gp-btn" onclick={() => { error = ""; }}>Dismiss</button></div>{/if}

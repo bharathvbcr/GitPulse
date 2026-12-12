@@ -106,6 +106,8 @@
     edge = "right",
     dismissable = true,
     onclose,
+    beforeClose,
+    containKeys = false,
     initialFocus,
     layer = LAYERS.MODAL,
     portal = false,
@@ -122,6 +124,14 @@
     edge?: SheetEdge;
     dismissable?: boolean;
     onclose?: () => void;
+    /**
+     * Optional synchronous or async guard evaluated before Escape, scrim click,
+     * or the header Close button dismisses the dialog. Return `false` (or
+     * resolve to `false`) to keep the dialog open.
+     */
+    beforeClose?: () => boolean | Promise<boolean>;
+    /** Stop keydown events from bubbling past the dialog card to window shortcuts. */
+    containKeys?: boolean;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
     /** Canonical z-index tier from `LAYERS` (defaults to `LAYERS.MODAL`). */
@@ -133,11 +143,27 @@
   const uid = $props.id();
   const titleId = `dialog-title-${uid}`;
   const sheet = $derived(size === "sheet");
+  let closing = false;
 
   function close() {
     if (!dismissable) return;
     open = false;
     onclose?.();
+  }
+
+  async function requestButtonClose() {
+    if (!dismissable || closing) return;
+    if (!beforeClose) {
+      close();
+      return;
+    }
+    closing = true;
+    try {
+      const allowed = await beforeClose();
+      if (allowed && dismissable) close();
+    } finally {
+      closing = false;
+    }
   }
 
   function maybePortal(node: HTMLElement, target: boolean | PortalTarget) {
@@ -169,9 +195,12 @@
       const preferred = preferredFocus(card);
       return preferred instanceof HTMLElement ? preferred : card;
     };
+    const guard = () => (beforeClose ? beforeClose() : true);
     const instance = modalShell(card, {
       onClose: close,
       dismissable: isDismissable,
+      beforeClose: guard,
+      containKeys,
       initial: resolveInitial,
     });
     return {
@@ -179,6 +208,8 @@
         instance.update({
           onClose: close,
           dismissable: nextDismissable,
+          beforeClose: guard,
+          containKeys,
           initial: resolveInitial,
         });
       },
@@ -257,7 +288,7 @@
       {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
     </h2>
     {#if dismissable}
-      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label="Close" onclick={close}>
+      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label="Close" onclick={() => { void requestButtonClose(); }}>
         <X size={16} />
       </button>
     {/if}

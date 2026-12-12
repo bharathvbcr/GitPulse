@@ -1,3 +1,4 @@
+import { on } from "svelte/events";
 import { isDialogEscape } from "../keyboard/dialogEscape";
 import { trapFocus, type TrapFocusOptions } from "./focusTrap";
 
@@ -21,6 +22,11 @@ export interface ModalShellOptions extends TrapFocusOptions {
    * Always protected by a pointerdown-on-scrim drag-out guard.
    */
   closeOnScrim?: boolean;
+  /**
+   * Stop keydown events from bubbling past the dialog card to global window
+   * shortcuts (e.g. `Cmd/Ctrl+F` moving focus behind the modal). Defaults to false.
+   */
+  containKeys?: boolean;
   /**
    * Explicit scrim element (or getter). Pass `null` to disable scrim binding.
    * When omitted, defaults to `node.parentElement` when it carries `.gp-scrim`
@@ -107,6 +113,9 @@ export function modalShell(node: HTMLElement, options: ModalShellOptions = {}) {
   }
 
   function onKeyDown(event: KeyboardEvent) {
+    if (config.containKeys) {
+      event.stopPropagation();
+    }
     if (event.defaultPrevented) return;
     if (!isDismissable() || !isDialogEscape(event)) return;
     event.preventDefault();
@@ -145,7 +154,10 @@ export function modalShell(node: HTMLElement, options: ModalShellOptions = {}) {
     boundScrim.addEventListener("click", onScrimClick);
   }
 
-  node.addEventListener("keydown", onKeyDown);
+  // Use Svelte's ordering-preserving `on()` helper so delegated `onkeydown`
+  // handlers on child elements (e.g. search-clear Escape, shortcut chord
+  // capture) run before the modal shell's card-level Escape dismissal.
+  const offKeyDown = on(node, "keydown", onKeyDown);
   syncScrim();
 
   return {
@@ -156,7 +168,7 @@ export function modalShell(node: HTMLElement, options: ModalShellOptions = {}) {
     },
     destroy() {
       destroyed = true;
-      node.removeEventListener("keydown", onKeyDown);
+      offKeyDown();
       unbindScrim();
       trap.destroy();
     },

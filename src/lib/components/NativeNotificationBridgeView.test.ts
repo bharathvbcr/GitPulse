@@ -91,4 +91,9 @@ describe("NativeNotificationBridgeView", () => {
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(body).toMatch(/<span class="receipt-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/);
   });
+
+  it("guards Dialog dismissal with TaskEditor.canLeave() when the editor is mounted", () => {
+    expect(source).toContain("bind:this={editorRef}");
+    expect(source).toContain("beforeClose={() => (editorRef ? editorRef.canLeave() : true)}");
+  });
 });

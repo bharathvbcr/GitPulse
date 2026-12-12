@@ -58,6 +58,7 @@
   layer={LAYERS.PROMPT}
   size="md"
   dismissable={!busy}
+  containKeys={true}
   onclose={close}
   initialFocus={() => cancelButton ?? null}
   title={`Merge ${cards.length} tasks`}
