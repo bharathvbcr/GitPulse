@@ -1,13 +1,21 @@
 <script lang="ts">
   import Skeleton from "../Skeleton.svelte";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
-  import type { PrReviewVerdict, PullRequestDiff } from "../../github/types";
+  import type { PrReviewVerdict } from "../../github/types";
+  import type { UnifiedPatchFile } from "../../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment } from "../../diff/reviewComments";
 
   let {
-    diff,
+    prFiles,
+    filesLoaded,
+    hasMoreFiles,
     diffLoading,
+    loadingMoreFiles,
     diffError,
+    maxFilesNotice,
+    loadingFilePaths,
+    filePatchErrors,
+    filePatchNotices,
     prComments,
     sendingComments,
     open,
@@ -17,15 +25,24 @@
     inlineVerdict = $bindable<PrReviewVerdict>("comment"),
     inlineSummary = $bindable(""),
     onRetry,
+    onLoadMoreFiles,
+    onLoadFilePatch,
     onAddComment,
     onRemoveComment,
     onSendCommentsToAgent,
     onClearComments,
     onPublishInlineReview,
   }: {
-    diff: PullRequestDiff | null;
+    prFiles: UnifiedPatchFile[];
+    filesLoaded: boolean;
+    hasMoreFiles: boolean;
     diffLoading: boolean;
+    loadingMoreFiles: boolean;
     diffError: string | null;
+    maxFilesNotice: string | null;
+    loadingFilePaths: Set<string>;
+    filePatchErrors: Record<string, string>;
+    filePatchNotices: Record<string, string>;
     prComments: ReviewComment[];
     sendingComments: boolean;
     open: boolean;
@@ -35,6 +52,8 @@
     inlineVerdict?: PrReviewVerdict;
     inlineSummary?: string;
     onRetry: () => void;
+    onLoadMoreFiles: () => void;
+    onLoadFilePatch: (filePath: string) => void;
     onAddComment: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment: (id: string) => void;
     onSendCommentsToAgent: (target: "terminal" | "mavi") => void;
@@ -43,14 +62,17 @@
   } = $props();
 </script>
 
-{#if diffLoading && !diff}
+{#if diffLoading && !filesLoaded}
   <Skeleton variant="text" count={4} />
 {:else if diffError}
   <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
     <span>{diffError}</span>
     <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
   </div>
-{:else if diff}
+{:else if filesLoaded}
+  {#if maxFilesNotice}
+    <div class="gp-notice text-micro" data-tone="unknown">{maxFilesNotice}</div>
+  {/if}
   {#if prComments.length > 0}
     <div class="space-y-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-2 text-micro" data-testid="pr-review-comments-bar">
       <div class="flex flex-wrap items-center gap-2">
@@ -136,9 +158,14 @@
     </div>
   {/if}
   <UnifiedPatchView
-    patch={diff.patch}
-    truncated={diff.truncated}
-    totalBytes={diff.total_bytes}
+    files={prFiles}
+    hasMoreFiles={hasMoreFiles}
+    loadingMoreFiles={loadingMoreFiles}
+    onLoadMoreFiles={onLoadMoreFiles}
+    onLoadFilePatch={onLoadFilePatch}
+    {loadingFilePaths}
+    {filePatchErrors}
+    {filePatchNotices}
     emptyMessage="No textual file changes in this pull request."
     comments={prComments}
     onAddComment={onAddComment}

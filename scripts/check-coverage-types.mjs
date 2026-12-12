@@ -235,10 +235,12 @@ export const CONTRACTS = Object.freeze([
   { label: "native rendering", rustPath: rust("native_rendering.rs"), tsPath: ts("desktop", "nativeRendering.ts"), structs: ["FlagStatus", "NativeRenderingStatus"] },
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
-  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage"] },
+  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage", "WorkflowJobStep", "WorkflowJobInfo", "WorkflowRunJobs", "WorkflowJobLog"] },
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage"] },
   { label: "github-pr", rustPath: rust("github", "pr", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestCheck", "PullRequestDetail", "PullRequestDiff"] },
   { label: "github-pr-threads", rustPath: rust("github", "pr", "threads.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestComment", "PullRequestReviewSummary", "PullRequestReviewThread", "PullRequestThreads", "PrInlineReviewComment", "PrSubmitReviewInput"] },
+  { label: "github-pr-timeline", rustPath: rust("github", "pr", "timeline.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestTimelineItem", "PullRequestReviewer", "PullRequestTimelinePage"] },
+  { label: "github-pr-files", rustPath: rust("github", "pr", "files.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFilePatch"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.

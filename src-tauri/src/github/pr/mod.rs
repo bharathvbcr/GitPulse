@@ -5,12 +5,24 @@
 //! dedicated module boundary instead of contending on the top-level GitHub
 //! integration file.
 
+pub mod files;
 pub mod threads;
+pub mod timeline;
+pub use files::{
+    extract_file_patch_from_reader, fetch_pull_request_file_patch, fetch_pull_request_files,
+    parse_pr_files_page, pr_files_endpoint, PullRequestFileEntry, PullRequestFilePatch,
+    PullRequestFilesPage, MAX_GITHUB_PR_FILES, MAX_PR_FILES_PER_PAGE, MAX_PR_FILE_PATCH_BYTES,
+};
 pub use threads::{
     build_pr_submit_review_payload, fetch_pull_request_threads, parse_pr_threads,
     pr_submit_review_argv, pr_threads_graphql_query, run_pr_submit_review, PrInlineReviewComment,
     PrSubmitReviewInput, PullRequestComment, PullRequestReviewSummary, PullRequestReviewThread,
     PullRequestThreads,
+};
+pub use timeline::{
+    fetch_pull_request_timeline, parse_pr_timeline, pr_timeline_graphql_args, PullRequestReviewer,
+    PullRequestTimelineItem, PullRequestTimelinePage, PR_TIMELINE_BODY_BYTES,
+    PR_TIMELINE_DEFAULT_PER_PAGE, PR_TIMELINE_MAX_PER_PAGE,
 };
 
 use crate::engine::git_cli::validate_repo;

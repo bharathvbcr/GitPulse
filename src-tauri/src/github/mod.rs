@@ -12,12 +12,18 @@ pub mod outcome;
 pub mod pr;
 pub mod pr_worktree;
 pub use pr::{
-    build_pr_submit_review_payload, fetch_pull_request_diff, fetch_pull_request_threads,
-    parse_actions_ids_from_url, parse_checks, parse_pr_diff, parse_pr_threads,
-    pr_diff_leading_args, pr_submit_review_argv, pr_threads_graphql_query, run_pr_submit_review,
-    view_pull_request, PrInlineReviewComment, PrSubmitReviewInput, PullRequestCheck,
-    PullRequestComment, PullRequestDetail, PullRequestDiff, PullRequestReviewSummary,
-    PullRequestReviewThread, PullRequestThreads, MAX_PR_DIFF_BYTES, PR_BODY_DISPLAY_BYTES,
+    build_pr_submit_review_payload, extract_file_patch_from_reader, fetch_pull_request_diff,
+    fetch_pull_request_file_patch, fetch_pull_request_files, fetch_pull_request_threads,
+    fetch_pull_request_timeline, parse_actions_ids_from_url, parse_checks, parse_pr_diff,
+    parse_pr_files_page, parse_pr_threads, parse_pr_timeline, pr_diff_leading_args,
+    pr_files_endpoint, pr_submit_review_argv, pr_threads_graphql_query, pr_timeline_graphql_args,
+    run_pr_submit_review, view_pull_request, PrInlineReviewComment, PrSubmitReviewInput,
+    PullRequestCheck, PullRequestComment, PullRequestDetail, PullRequestDiff, PullRequestFileEntry,
+    PullRequestFilePatch, PullRequestFilesPage, PullRequestReviewSummary, PullRequestReviewThread,
+    PullRequestReviewer, PullRequestThreads, PullRequestTimelineItem, PullRequestTimelinePage,
+    MAX_GITHUB_PR_FILES, MAX_PR_DIFF_BYTES, MAX_PR_FILES_PER_PAGE, MAX_PR_FILE_PATCH_BYTES,
+    PR_BODY_DISPLAY_BYTES, PR_TIMELINE_BODY_BYTES, PR_TIMELINE_DEFAULT_PER_PAGE,
+    PR_TIMELINE_MAX_PER_PAGE,
 };
 #[cfg(test)]
 use pr::{parse_pr_view, pr_view_leading_args};

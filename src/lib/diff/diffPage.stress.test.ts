@@ -16,6 +16,9 @@ import {
 } from "./rowModel";
 import { buildOutline, hunkAt, sectionAt } from "./outline";
 import { buildRailRows, disambiguatePaths } from "./railRows";
+import { splitUnifiedPatch } from "./unifiedPatch";
+import { buildCommentIndexes, flattenPatchDisplayRows } from "./unifiedPatchRows";
+import { VariableHeightIndex } from "../dom/virtualWindow";
 import { buildTicks, maxScroll, scrollForRatio, scrollForRow, viewportBand } from "./minimap";
 import { composeLineSpans } from "./highlight";
 import { findMatches, hasUnboundedNesting, matchLabel } from "../text/lineSearch";
@@ -715,6 +718,103 @@ describe("performance bounds", () => {
       expect(result.matches).toHaveLength(400_000);
       expect(result.truncated).toBe(false);
       expectWithinBudget(performance.now() - started, 400, "findMatches: 400k lines");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "parses a 50k-line patch with splitUnifiedPatch and precomputes hunk offsets in linear time",
+    () => {
+      const raw = randomDiff(323, 50, 20, 50);
+      const started = performance.now();
+      const files = splitUnifiedPatch(raw);
+      const elapsed = performance.now() - started;
+
+      expect(files).toHaveLength(50);
+      let grandTotal = 0;
+      for (const file of files) {
+        let running = 0;
+        for (const hunk of file.hunks) {
+          expect(hunk.startLineOffset).toBe(running);
+          running += hunk.lines.length;
+        }
+        expect(file.totalLines).toBe(running);
+        grandTotal += file.totalLines;
+      }
+      expect(grandTotal).toBeGreaterThan(50_000);
+      expectWithinBudget(elapsed, 400, "splitUnifiedPatch: 50k lines");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "flattens a 100-file 20k-line patch with O(1) comment indexing",
+    () => {
+      const raw = randomDiff(337, 100, 4, 50);
+      const files = splitUnifiedPatch(raw);
+      expect(files).toHaveLength(100);
+
+      const comments = Array.from({ length: 500 }, (_, i) => ({
+        id: `c-${i}`,
+        scopeKey: "pr:stress",
+        filePath: files[i % files.length].path,
+        startLine: (i % 40) + 1,
+        endLine: (i % 40) + 1,
+        side: "new" as const,
+        snippet: "+line",
+        note: `Review note ${i}`,
+        createdAt: 1_700_000_000_000 + i,
+      }));
+
+      const indexedFiles = files.map((file, i) => ({ file, key: `${i}:${file.path}` }));
+      const fullLimits: Record<string, number> = {};
+      for (const { file, key } of indexedFiles) {
+        fullLimits[key] = file.totalLines;
+      }
+
+      const started = performance.now();
+      const commentIndexes = buildCommentIndexes(comments);
+      const rows = flattenPatchDisplayRows({
+        indexedFiles,
+        isExpanded: () => true,
+        lineLimits: fullLimits,
+        commentIndexes,
+        draftAnchor: null,
+      });
+      const elapsed = performance.now() - started;
+
+      expect(rows.length).toBeGreaterThan(20_000);
+      expectWithinBudget(elapsed, 250, "flattenPatchDisplayRows: 100 files / 20k lines");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "windows and updates VariableHeightIndex across 300k wrapped rows within budget",
+    () => {
+      const ROWS = 300_000;
+      const started = performance.now();
+      const index = new VariableHeightIndex(ROWS, 20);
+      // Simulate 5,000 wrapped rows of varying heights and 1,000 scroll window queries.
+      for (let i = 0; i < 5_000; i += 1) {
+        index.setHeight((i * 59) % ROWS, 20 + ((i % 4) + 1) * 20);
+      }
+      const total = index.totalHeight();
+      expect(total).toBeGreaterThan(ROWS * 20);
+
+      let lastStart = 0;
+      for (let step = 0; step < 1_000; step += 1) {
+        const scrollTop = Math.floor((total * step) / 1_000);
+        const win = index.computeWindow(scrollTop, 800, 20);
+        expect(win.start).toBeGreaterThanOrEqual(0);
+        expect(win.end).toBeLessThanOrEqual(ROWS);
+        expect(win.end).toBeGreaterThan(win.start);
+        expect(win.end - win.start).toBeLessThan(120);
+        expect(win.start).toBeGreaterThanOrEqual(lastStart);
+        lastStart = win.start;
+      }
+      const elapsed = performance.now() - started;
+      expectWithinBudget(elapsed, 250, "VariableHeightIndex: 300k rows");
     },
     STRESS_TIMEOUT_MS,
   );

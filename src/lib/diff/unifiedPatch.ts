@@ -16,6 +16,8 @@ export interface UnifiedDiffHunk {
   header: string;
   oldStart: number;
   newStart: number;
+  /** Zero-based cumulative line offset of this hunk within its file. */
+  startLineOffset: number;
   lines: UnifiedDiffLine[];
 }
 
@@ -28,7 +30,19 @@ export interface UnifiedPatchFile {
   additions: number;
   deletions: number;
   binary: boolean;
+  /** Total diff lines across all hunks in this file. */
+  totalLines: number;
   hunks: UnifiedDiffHunk[];
+  /**
+   * Whether the patch body has been loaded for this file. Defaults to `true`
+   * for parsed patch strings; `false` for paginated PR entries whose inline
+   * patch was omitted by GitHub and must be fetched on demand.
+   */
+  patchLoaded?: boolean;
+  /** True when the on-demand per-file patch fetch hit the 4 MiB ceiling. */
+  patchTruncated?: boolean;
+  /** Observed byte size of an on-demand per-file patch when truncated. */
+  patchTotalBytes?: number;
 }
 
 const utf8Encoder = new TextEncoder();
@@ -163,6 +177,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
         additions: 0,
         deletions: 0,
         binary: false,
+        totalLines: 0,
         hunks: [],
       };
     }
@@ -176,13 +191,15 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
     oldRemaining = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
     newCursor = Number.parseInt(match[3], 10);
     newRemaining = match[4] === undefined ? 1 : Number.parseInt(match[4], 10);
+    const file = ensureFile();
     const hunk: UnifiedDiffHunk = {
       header: rawLine,
       oldStart: oldCursor,
       newStart: newCursor,
+      startLineOffset: file.totalLines,
       lines: [],
     };
-    ensureFile().hunks.push(hunk);
+    file.hunks.push(hunk);
     return hunk;
   };
 
@@ -199,6 +216,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
         additions: 0,
         deletions: 0,
         binary: false,
+        totalLines: 0,
         hunks: [],
       };
       continue;
@@ -212,6 +230,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
           newLine: null,
           text: rawLine,
         });
+        ensureFile().totalLines += 1;
         continue;
       }
       if (oldRemaining === 0 && newRemaining === 0) {
@@ -227,6 +246,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
         if (rawLine.startsWith("+")) {
           const file = ensureFile();
           file.additions += 1;
+          file.totalLines += 1;
           currentHunk.lines.push({
             kind: "add",
             oldLine: null,
@@ -240,6 +260,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
         if (rawLine.startsWith("-")) {
           const file = ensureFile();
           file.deletions += 1;
+          file.totalLines += 1;
           currentHunk.lines.push({
             kind: "del",
             oldLine: oldCursor,
@@ -251,6 +272,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
           continue;
         }
         if (rawLine.startsWith(" ")) {
+          ensureFile().totalLines += 1;
           currentHunk.lines.push({
             kind: "ctx",
             oldLine: oldCursor,
@@ -265,6 +287,7 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
         }
         if (rawLine.length === 0) {
           // Empty context line inside an active hunk (whitespace-stripped patch).
+          ensureFile().totalLines += 1;
           currentHunk.lines.push({
             kind: "ctx",
             oldLine: oldCursor,
@@ -342,4 +365,107 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
 
   finalizeFile();
   return files;
+}
+
+export interface PrFileEntryLike {
+  filename: string;
+  previous_filename?: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes?: number;
+  patch?: string | null;
+}
+
+function normalizeGitHubFileStatus(status: string): UnifiedFileStatus {
+  switch (status.toLowerCase()) {
+    case "added":
+      return "added";
+    case "removed":
+    case "deleted":
+      return "deleted";
+    case "renamed":
+      return "renamed";
+    case "binary":
+      return "binary";
+    default:
+      return "modified";
+  }
+}
+
+/**
+ * Parses a single file's patch text (either a full `diff --git` section or
+ * GitHub REST API's hunk-only `@@ ... @@` patch) and merges it into a
+ * [`UnifiedPatchFile`] while preserving authoritative file metadata.
+ */
+export function applyPatchToUnifiedFile(
+  base: UnifiedPatchFile,
+  rawPatch: string,
+  options?: { truncated?: boolean; totalBytes?: number },
+): UnifiedPatchFile {
+  const trimmed = rawPatch.trim();
+  if (!trimmed) {
+    return {
+      ...base,
+      hunks: [],
+      totalLines: 0,
+      patchLoaded: true,
+      patchTruncated: options?.truncated ?? false,
+      patchTotalBytes: options?.totalBytes,
+    };
+  }
+  const normalized = trimmed.startsWith("diff --git ")
+    ? rawPatch
+    : `diff --git a/${base.oldPath ?? base.path} b/${base.path}\n--- a/${base.oldPath ?? base.path}\n+++ b/${base.path}\n${rawPatch}`;
+  const parsed = splitUnifiedPatch(normalized)[0];
+  if (!parsed) {
+    return {
+      ...base,
+      hunks: [],
+      totalLines: 0,
+      patchLoaded: true,
+      patchTruncated: options?.truncated ?? false,
+      patchTotalBytes: options?.totalBytes,
+    };
+  }
+  return {
+    ...base,
+    binary: parsed.binary || base.binary,
+    status: parsed.binary ? "binary" : base.status,
+    hunks: parsed.hunks,
+    totalLines: parsed.totalLines,
+    patchLoaded: true,
+    patchTruncated: options?.truncated ?? false,
+    patchTotalBytes: options?.totalBytes,
+  };
+}
+
+/**
+ * Converts one paginated GitHub PR file entry into a [`UnifiedPatchFile`].
+ *
+ * When GitHub omits `patch` (typically for large or binary files), `patchLoaded`
+ * is `false` when the file has text line changes so the UI can fetch it on demand.
+ */
+export function unifiedPatchFileFromPrEntry(entry: PrFileEntryLike): UnifiedPatchFile {
+  const status = normalizeGitHubFileStatus(entry.status);
+  const base: UnifiedPatchFile = {
+    path: entry.filename,
+    oldPath: entry.previous_filename ?? null,
+    status,
+    additions: entry.additions,
+    deletions: entry.deletions,
+    binary: false,
+    totalLines: 0,
+    hunks: [],
+    patchLoaded: entry.patch !== null && entry.patch !== undefined,
+  };
+  if (entry.patch !== null && entry.patch !== undefined) {
+    return applyPatchToUnifiedFile(base, entry.patch);
+  }
+  // Mode/rename-only files with 0 changes have no patch to fetch.
+  const hasLineChanges = entry.additions > 0 || entry.deletions > 0 || (entry.changes ?? 0) > 0;
+  return {
+    ...base,
+    patchLoaded: !hasLineChanges,
+  };
 }

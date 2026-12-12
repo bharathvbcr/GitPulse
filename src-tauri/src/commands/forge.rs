@@ -295,6 +295,65 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// One page of changed files for a pull request via GitHub REST API. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    page: u32,
+    per_page: u32,
+) -> Result<crate::github::PullRequestFilesPage, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page, per_page))
+        .await
+}
+
+/// On-demand unified patch for a single pull request file when omitted from the paginated list.
+/// Read-only and ungated; bounded to `MAX_PR_FILE_PATCH_BYTES`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_patch(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFilePatch, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_patch(&repo_path, number, &file_path))
+        .await
+}
+
+/// Paginated pull request conversation timeline (comments, reviews, and pending
+/// review requests) via `gh api graphql`. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_timeline(
+    repo_path: String,
+    number: u64,
+    cursor: Option<String>,
+    per_page: Option<u32>,
+) -> Result<crate::github::PullRequestTimelinePage, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_timeline(&repo_path, number, cursor.as_deref(), per_page)
+    })
+    .await
+}
+
+/// Structured job and step breakdown for one workflow run (`gh run view <id> --json jobs`).
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_run_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::WorkflowRunJobs, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_jobs(&repo_path, run_id)).await
+}
+
+/// Bounded failure log for one workflow job (`gh run view --job <id> --log-failed`).
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_job_log(
+    repo_path: String,
+    job_id: u64,
+) -> Result<crate::github::actions::WorkflowJobLog, IpcError> {
+    off_thread(move || crate::github::actions::fetch_job_log(&repo_path, job_id)).await
+}
+
 /// Issue comments, top-level reviews, and inline review threads for one PR
 /// via `gh api graphql`. Read-only and ungated.
 #[tauri::command(async)]
