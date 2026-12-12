@@ -108,6 +108,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "untagged enum, not a unit enum; the relay tunnel's wire message, whose parts are mirrored for the mobile app in packages/waylode-core/src/protocol/types.ts, not for the desktop frontend",
   ],
   [
+    "NoiseHandshakeWireMessage",
+    "internally tagged enum, not a unit enum; the relay tunnel's Noise IK handshake wire message mirrored for the mobile app in apps/mobile/src/client/noiseRelayTransport.ts, not for the desktop frontend",
+  ],
+  [
     "RemoteApprovalState",
     "the remote-approval state persisted to the remote-approval.state file that waylode-hook and the approval broker read (remote/tunnel.rs); no IPC command carries it and no frontend reads it",
   ],

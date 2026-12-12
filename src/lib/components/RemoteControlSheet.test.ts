@@ -26,12 +26,14 @@ function macStatus(overrides: Partial<RemoteControlStatusDto> = {}): RemoteContr
     keychain_status: { status: "unlocked", access_group: "com.gitpulse.desktop.shared" },
     keychain_provisioned: true,
     config: {
+      version: 1,
       remote_control_enabled: true,
       tier: "pro",
       relay_url: "wss://relay.gitpulse.dev",
       keychain_access_group: "com.gitpulse.desktop.shared",
       pty_input_entitled: true,
       workspace_roots: [],
+      allow_insecure_loopback: false,
     },
     gate_allowed: true,
     gate_reason: null,
@@ -98,17 +100,28 @@ describe("RemoteControlSheet", () => {
     expect(body).not.toContain('data-testid="remote-non-macos-notice"');
   });
 
-  it("builds a deterministic 29x29 pairing QR matrix with finder patterns", () => {
+  it("builds a deterministic ISO/IEC 18004 pairing QR matrix with finder patterns", () => {
     const m1 = buildPairingMatrix('{"v":1,"host_id":"h1"}');
     const m2 = buildPairingMatrix('{"v":1,"host_id":"h1"}');
-    expect(m1).toHaveLength(29);
-    expect(m1[0]).toHaveLength(29);
+    // 22-byte UTF-8 payload fits in QR Version 2 (25x25) at EC level L
+    expect(m1).toHaveLength(25);
+    expect(m1[0]).toHaveLength(25);
     expect(m1).toEqual(m2);
-    // Top-left 7x7 finder border
-    expect(m1[0][0]).toBe(true);
-    expect(m1[0][6]).toBe(true);
-    expect(m1[6][0]).toBe(true);
-    expect(m1[3][3]).toBe(true);
+    // Top-left, top-right, and bottom-left 7x7 finder patterns
+    const n = m1.length;
+    for (const [r0, c0] of [
+      [0, 0],
+      [0, n - 7],
+      [n - 7, 0],
+    ]) {
+      expect(m1[r0][c0]).toBe(true);
+      expect(m1[r0][c0 + 6]).toBe(true);
+      expect(m1[r0 + 6][c0]).toBe(true);
+      expect(m1[r0 + 3][c0 + 3]).toBe(true);
+      expect(m1[r0 + 1][c0 + 1]).toBe(false);
+    }
+    // Dark module at (4*v + 9, 8) = (17, 8) for Version 2
+    expect(m1[n - 8][8]).toBe(true);
   });
 
   it("wires all 7 remote control IPC wrappers and clamps PTY consent TTL to <= 15m", async () => {

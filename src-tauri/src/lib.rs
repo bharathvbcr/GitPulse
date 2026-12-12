@@ -347,7 +347,6 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
-        .manage(remote::desktop::DesktopRemoteState::new())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -377,6 +376,10 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            // Registered after profile migration so `DesktopRemoteState` opens
+            // the migrated config directory and never creates a premature
+            // `Waylode/` directory before legacy migration completes.
+            app.manage(remote::desktop::DesktopRemoteState::new());
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -1167,7 +1170,9 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
-                remote::desktop::shutdown(&app.state::<remote::desktop::DesktopRemoteState>());
+                if let Some(remote_state) = app.try_state::<remote::desktop::DesktopRemoteState>() {
+                    remote::desktop::shutdown(&remote_state);
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());

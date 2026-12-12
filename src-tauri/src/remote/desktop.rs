@@ -25,8 +25,8 @@ use crate::alerts::control_plane::{
 };
 
 use super::config::{
-    evaluate_relay_gate, KeychainStatus, RemoteControlConfig, DEFAULT_CLOUD_RELAY_URL,
-    DEFAULT_KEYCHAIN_ACCESS_GROUP,
+    evaluate_relay_gate, KeychainStatus, RemoteApprovalPolicy, RemoteControlConfig,
+    DEFAULT_CLOUD_RELAY_URL, DEFAULT_KEYCHAIN_ACCESS_GROUP,
 };
 use super::manvi_tickets::ManviTicketBridge;
 use super::pty_gate::{PtyInputConsentToken, PtyInputGate};
@@ -34,8 +34,9 @@ use super::revocations::{
     PlatformTrustAnchor, RevocationCache, TrustAnchorProvider, DEFAULT_REVOCATION_STALE_TTL,
 };
 use super::tunnel::{
-    now_unix_ms, now_unix_secs, write_remote_approval_state, HostTunnelParams,
-    RemoteApprovalState, SteeringIngressGate, TunnelSessionEnd,
+    load_revoked_devices, now_unix_ms, now_unix_secs, save_revoked_devices,
+    write_remote_approval_state, HostTunnelParams, RemoteApprovalState, SteeringIngressGate,
+    TunnelSessionEnd,
 };
 use super::{derive_host_device_id, RelayRuntime};
 
@@ -129,7 +130,18 @@ pub struct RevokeDeviceResultDto {
     pub status: RemoteControlStatusDto,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeFingerprint {
+    relay_url: String,
+    host_device_id: String,
+    identity_pub: [u8; 32],
+    host_noise_x25519_pub: [u8; 32],
+    remote_approval_policy: RemoteApprovalPolicy,
+    keychain_access_group: String,
+}
+
 struct ActiveRelayHandle {
+    fingerprint: RuntimeFingerprint,
     runtime: Arc<RelayRuntime>,
     shutdown_tx: watch::Sender<bool>,
     task: tauri::async_runtime::JoinHandle<TunnelSessionEnd>,
@@ -153,6 +165,7 @@ pub struct DesktopRemoteState {
     _broker_server: Mutex<Option<ApprovalBrokerServer>>,
     pty_gate: Arc<PtyInputGate>,
     paired_devices: Mutex<Vec<PairedDeviceDto>>,
+    active_pairing_token: Mutex<Option<(String, i64)>>,
     active_relay: Mutex<Option<ActiveRelayHandle>>,
 }
 
@@ -184,11 +197,9 @@ impl DesktopRemoteState {
         let presence: Arc<dyn PresenceProvider> = {
             #[cfg(target_os = "macos")]
             {
-                Arc::new(
-                    crate::alerts::approval_broker::MacOsPresenceProvider::new(
-                        crate::alerts::approval_broker::DEFAULT_IDLE_THRESHOLD,
-                    ),
-                )
+                Arc::new(crate::alerts::approval_broker::MacOsPresenceProvider::new(
+                    crate::alerts::approval_broker::DEFAULT_IDLE_THRESHOLD,
+                ))
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -205,20 +216,26 @@ impl DesktopRemoteState {
         ) {
             Ok(Some(lock)) => {
                 let mailbox_root = config_dir.join("mailbox");
-                let broker =
-                    Arc::new(ApprovalBroker::new(host_id.clone(), mailbox_root, presence, keys));
+                let broker = Arc::new(ApprovalBroker::new(
+                    host_id.clone(),
+                    mailbox_root,
+                    presence,
+                    keys,
+                ));
                 #[cfg(unix)]
-                let server =
-                    match ApprovalBrokerServer::bind_and_start(broker_socket, Arc::clone(&broker)) {
-                        Ok(s) => Some(s),
-                        Err(err) => {
-                            log::warn!(
-                                target: "remote",
-                                "approval broker socket not started in desktop: {err}"
-                            );
-                            None
-                        }
-                    };
+                let server = match ApprovalBrokerServer::bind_and_start(
+                    broker_socket,
+                    Arc::clone(&broker),
+                ) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        log::warn!(
+                            target: "remote",
+                            "approval broker socket not started in desktop: {err}"
+                        );
+                        None
+                    }
+                };
                 #[cfg(not(unix))]
                 let server: Option<()> = None;
                 let cp = Arc::new(InProcessControlPlane::new(lock, broker, None));
@@ -244,6 +261,17 @@ impl DesktopRemoteState {
         let _ = broker_server;
 
         let pty_gate = Arc::new(PtyInputGate::default_readonly(host_id));
+        let mut initial_devices: Vec<PairedDeviceDto> = load_revoked_devices(&config_dir)
+            .into_iter()
+            .map(|device_id| PairedDeviceDto {
+                label: device_id.clone(),
+                device_id,
+                connected: false,
+                revoked: true,
+                last_seen_ms: None,
+            })
+            .collect();
+        initial_devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
 
         Self {
             config_dir,
@@ -251,7 +279,8 @@ impl DesktopRemoteState {
             #[cfg(unix)]
             _broker_server: Mutex::new(broker_server),
             pty_gate,
-            paired_devices: Mutex::new(Vec::new()),
+            paired_devices: Mutex::new(initial_devices),
+            active_pairing_token: Mutex::new(None),
             active_relay: Mutex::new(None),
         }
     }
@@ -281,31 +310,60 @@ impl DesktopRemoteState {
         self.pty_gate.set_entitled(effective.pty_input_entitled);
 
         let Ok(seed) = trust.host_device_ed25519_seed() else {
+            self.pty_gate.set_entitled(false);
             self.stop_runtime("keychain_anchors_missing");
             return;
         };
         let Ok(identity_pub) = trust.pinned_identity_key_ed25519() else {
+            self.pty_gate.set_entitled(false);
             self.stop_runtime("keychain_anchors_incomplete");
             return;
         };
-        if trust.host_noise_static_x25519().is_err() {
+        let Ok(noise_secret) = trust.host_noise_static_x25519() else {
+            self.pty_gate.set_entitled(false);
             self.stop_runtime("keychain_anchors_incomplete");
             return;
-        }
+        };
 
+        let host_ed25519_pub = waylode_protocol::crypto::ed25519_public_from_secret(&seed);
+        let host_noise_x25519_pub =
+            waylode_protocol::crypto::x25519_public_from_secret(&noise_secret);
+        let host_device_id = derive_host_device_id(&host_ed25519_pub);
+
+        // Keep ApprovalBroker and PtyInputGate host_id and identity pubkey in
+        // sync with the currently provisioned Keychain material.
+        self.pty_gate.set_host_id(host_device_id.clone());
         if let Some(cp) = &self.control_plane {
+            cp.broker().set_host_id(host_device_id.clone());
             cp.broker().keys().set_identity_pub_ed25519(identity_pub);
         }
 
-        let host_ed25519_pub = waylode_protocol::crypto::ed25519_public_from_secret(&seed);
-        let host_device_id = derive_host_device_id(&host_ed25519_pub);
+        let desired_fingerprint = RuntimeFingerprint {
+            relay_url: effective.relay_url.clone(),
+            host_device_id: host_device_id.clone(),
+            identity_pub,
+            host_noise_x25519_pub,
+            remote_approval_policy: effective.remote_approval_policy,
+            keychain_access_group: trust.access_group().to_string(),
+        };
+
         let mut active = self
             .active_relay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = active.as_ref() {
-            if !existing.task.inner().is_finished() {
+            if !existing.task.inner().is_finished() && existing.fingerprint == desired_fingerprint {
                 return;
+            }
+        }
+        // Stop any stale runtime whose config, policy, or rotated keys changed
+        // before spawning the replacement task.
+        if let Some(stale) = active.take() {
+            let _ = stale.shutdown_tx.send(true);
+            stale.task.abort();
+            if let Some(cp) = &self.control_plane {
+                let _ = cp.set_remote_approval_active(false);
+                let _ = cp.release_all_holds("runtime_reconfigured");
             }
         }
 
@@ -316,9 +374,11 @@ impl DesktopRemoteState {
             after_seq: 0,
             state_dir: self.config_dir.clone(),
         };
-        let revocations = Arc::new(Mutex::new(RevocationCache::new(
+        let revocations = Arc::new(Mutex::new(RevocationCache::load_from_dir(
+            &self.config_dir,
             identity_pub,
             DEFAULT_REVOCATION_STALE_TTL,
+            now_unix_secs(),
         )));
         let cp_trait: Option<Arc<dyn ControlPlaneService>> = self
             .control_plane
@@ -343,6 +403,7 @@ impl DesktopRemoteState {
             rt_clone.run_until_shutdown(trust_arc, shutdown_rx).await
         });
         *active = Some(ActiveRelayHandle {
+            fingerprint: desired_fingerprint,
             runtime,
             shutdown_tx,
             task,
@@ -376,6 +437,10 @@ impl DesktopRemoteState {
     /// releasing any held approvals and writing `ReleasedToNative` to
     /// `remote-approval.state`.
     pub fn shutdown(&self) {
+        self.active_pairing_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.stop_runtime("desktop_exit");
         #[cfg(unix)]
         {
@@ -407,7 +472,8 @@ impl DesktopRemoteState {
             && trust.host_noise_static_x25519().is_ok()
             && trust.pinned_identity_key_ed25519().is_ok();
 
-        let (gate_allowed, gate_reason) = match evaluate_relay_gate(&config, None, now_unix_secs()) {
+        let (gate_allowed, gate_reason) = match evaluate_relay_gate(&config, None, now_unix_secs())
+        {
             Ok(_) => (true, None),
             Err(block) => (false, Some(block.to_string())),
         };
@@ -542,9 +608,17 @@ pub fn cmd_remote_provision_keychain(
 ) -> Result<KeychainProvisionResultDto, String> {
     let config = RemoteControlConfig::load_from_dir(&state.config_dir).unwrap_or_default();
     let trust = trust_anchor_for_config(&config);
+    let rotate_flag = rotate.unwrap_or(false);
     let provisioned = trust
-        .provision_trust_anchors(rotate.unwrap_or(false))
+        .provision_trust_anchors(rotate_flag)
         .map_err(|e| e.to_string())?;
+    if rotate_flag {
+        state
+            .active_pairing_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
     if let Some(cp) = &state.control_plane {
         cp.broker()
             .keys()
@@ -567,15 +641,15 @@ pub fn cmd_remote_generate_pairing_qr(
 ) -> Result<PairingQrResultDto, String> {
     let config = RemoteControlConfig::load_from_dir(&state.config_dir).unwrap_or_default();
     let trust = trust_anchor_for_config(&config);
-    let effective = evaluate_relay_gate(&config, None, now_unix_secs())
-        .map_err(|block| block.to_string())?;
+    let effective =
+        evaluate_relay_gate(&config, None, now_unix_secs()).map_err(|block| block.to_string())?;
 
     let seed = trust
         .host_device_ed25519_seed()
         .map_err(|e| format!("Host Ed25519 key unavailable in Data Protection Keychain: {e}"))?;
-    let noise_secret = trust
-        .host_noise_static_x25519()
-        .map_err(|e| format!("Host Noise X25519 key unavailable in Data Protection Keychain: {e}"))?;
+    let noise_secret = trust.host_noise_static_x25519().map_err(|e| {
+        format!("Host Noise X25519 key unavailable in Data Protection Keychain: {e}")
+    })?;
     let host_ed25519_pub = waylode_protocol::crypto::ed25519_public_from_secret(&seed);
     let host_x25519_pub = waylode_protocol::crypto::x25519_public_from_secret(&noise_secret);
     let host_id = derive_host_device_id(&host_ed25519_pub);
@@ -586,6 +660,11 @@ pub fn cmd_remote_generate_pairing_qr(
     let pairing_token = BASE64_URL.encode(token_bytes);
     let safety_code = compute_safety_code(&host_x25519_pub, &pairing_token);
     let expires_at_ms = now_unix_ms() + PAIRING_QR_TTL_MS;
+    *state
+        .active_pairing_token
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((pairing_token.clone(), expires_at_ms));
 
     let relay_url = if effective.relay_url.trim().is_empty() {
         DEFAULT_CLOUD_RELAY_URL.to_string()
@@ -630,7 +709,19 @@ pub fn cmd_remote_revoke_device(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_ref() {
             Some(h) => h.runtime.revoke_device(trimmed),
-            None => (false, 0),
+            None => {
+                // Persist revocation even when the relay tunnel is currently stopped
+                // so the revoked device cannot reconnect on next start.
+                let mut denylist = load_revoked_devices(&state.config_dir);
+                denylist.insert(trimmed.to_string());
+                if let Err(err) = save_revoked_devices(&state.config_dir, &denylist) {
+                    log::warn!(
+                        target: "remote",
+                        "failed to persist revoked device while tunnel stopped: {err}"
+                    );
+                }
+                (false, 0)
+            }
         }
     };
     revoked_consents += state.pty_gate.revoke_device_consents(trimmed);

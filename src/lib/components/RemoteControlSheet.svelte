@@ -12,6 +12,8 @@
     Trash2,
     X,
   } from "@lucide/svelte";
+  import Checkbox from "./Checkbox.svelte";
+  import { LAYERS } from "../ui/layers";
   import {
     MAX_PTY_CONSENT_TTL_SECS,
     buildPairingMatrix,
@@ -107,12 +109,15 @@
     successMsg = null;
     try {
       const payload: RemoteControlConfig = {
+        version: status.config.version ?? 1,
         remote_control_enabled: enabled,
         tier,
-        relay_url: relayUrl.trim() || null,
+        relay_url: relayUrl.trim() || undefined,
         keychain_access_group: keychainAccessGroup.trim() || "com.gitpulse.desktop.shared",
         pty_input_entitled: ptyInputEntitled,
+        org_policy_bundle: status.config.org_policy_bundle,
         workspace_roots: status.config.workspace_roots ?? [],
+        allow_insecure_loopback: status.config.allow_insecure_loopback ?? false,
       };
       const updated = await saveRemoteControlConfig(payload);
       syncFormFromStatus(updated);
@@ -234,7 +239,8 @@
 
 {#if isOpen}
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+    class="gp-scrim bg-black/45 flex items-center justify-center p-4"
+    style="z-index: {LAYERS.MODAL}"
     role="dialog"
     aria-modal="true"
     aria-label="Remote Control Setup and Device Management"
@@ -244,7 +250,7 @@
   >
     <div class="gp-card w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden bg-surface border border-border shadow-2xl rounded-xl">
       <!-- Header -->
-      <div class="px-5 py-4 border-b border-border flex items-center justify-between gap-3">
+      <div class="px-5 py-4 bg-surfaceHover/20 flex items-center justify-between gap-3">
         <div class="flex items-center gap-2.5">
           <div class="w-8 h-8 rounded-lg bg-accent/15 text-accent flex items-center justify-center">
             <Smartphone size={16} />
@@ -258,10 +264,10 @@
         </div>
         <div class="flex items-center gap-2">
           <span
-            class="px-2 py-0.5 rounded-full text-[11px] font-medium border {activeStatus?.tunnel_state === 'running'
-              ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+            class="px-2 py-0.5 rounded-full text-micro font-medium border {activeStatus?.tunnel_state === 'running'
+              ? 'bg-ok/15 text-ok border-ok/35'
               : activeStatus?.platform_supported === false
-                ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                ? 'bg-warn/15 text-warn border-warn/35'
                 : 'bg-surfaceHover text-textMuted border-border'}"
             data-testid="remote-tunnel-badge"
           >
@@ -288,10 +294,10 @@
         {:else if activeStatus && !activeStatus.platform_supported}
           <!-- Fail-closed non-macOS notice -->
           <div
-            class="p-4 rounded-lg border border-amber-500/35 bg-amber-500/10 flex items-start gap-3"
+            class="p-4 rounded-lg border border-warn/35 bg-warn/10 flex items-start gap-3"
             data-testid="remote-non-macos-notice"
           >
-            <AlertTriangle size={18} class="text-amber-400 shrink-0 mt-0.5" />
+            <AlertTriangle size={18} class="text-warn shrink-0 mt-0.5" />
             <div class="flex flex-col gap-1.5">
               <h4 class="text-xs font-semibold text-text">
                 macOS Data Protection Keychain Required
@@ -318,11 +324,11 @@
                 ? 'border-accent bg-accent/10 text-text'
                 : 'border-border bg-surfaceHover/30 text-textMuted hover:text-text'}"
             >
-              <div class="flex items-center gap-1.5 text-[11px] font-semibold">
+              <div class="flex items-center gap-1.5 text-micro font-semibold">
                 <KeyRound size={12} />
                 <span>1. Keychain &amp; Policy</span>
               </div>
-              <div class="text-[10px] opacity-80 mt-0.5">
+              <div class="text-meta opacity-80 mt-0.5">
                 {activeStatus.keychain_provisioned ? "Anchors provisioned" : "Setup required"}
               </div>
             </button>
@@ -336,11 +342,11 @@
                 ? 'border-accent bg-accent/10 text-text'
                 : 'border-border bg-surfaceHover/30 text-textMuted hover:text-text'}"
             >
-              <div class="flex items-center gap-1.5 text-[11px] font-semibold">
+              <div class="flex items-center gap-1.5 text-micro font-semibold">
                 <QrCode size={12} />
                 <span>2. Tunnel &amp; Pair</span>
               </div>
-              <div class="text-[10px] opacity-80 mt-0.5">
+              <div class="text-meta opacity-80 mt-0.5">
                 {activeStatus.tunnel_state === "running" ? "Connected" : "QR + safety code"}
               </div>
             </button>
@@ -354,11 +360,11 @@
                 ? 'border-accent bg-accent/10 text-text'
                 : 'border-border bg-surfaceHover/30 text-textMuted hover:text-text'}"
             >
-              <div class="flex items-center gap-1.5 text-[11px] font-semibold">
+              <div class="flex items-center gap-1.5 text-micro font-semibold">
                 <Shield size={12} />
                 <span>3. Devices &amp; PTY</span>
               </div>
-              <div class="text-[10px] opacity-80 mt-0.5">
+              <div class="text-meta opacity-80 mt-0.5">
                 {activeStatus.paired_devices.filter((d) => !d.revoked).length} paired device(s)
               </div>
             </button>
@@ -366,7 +372,7 @@
 
           {#if errorMsg}
             <div
-              class="px-3 py-2 rounded-lg border border-red-500/35 bg-red-500/10 text-xs text-red-300"
+              class="px-3 py-2 rounded-lg border border-danger/35 bg-danger/10 text-xs text-danger"
               data-testid="remote-error-banner"
             >
               {errorMsg}
@@ -374,7 +380,7 @@
           {/if}
           {#if successMsg}
             <div
-              class="px-3 py-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-xs text-emerald-300"
+              class="px-3 py-2 rounded-lg border border-ok/35 bg-ok/10 text-xs text-ok"
               data-testid="remote-success-banner"
             >
               {successMsg}
@@ -393,12 +399,12 @@
                     </span>
                   </div>
                   {#if activeStatus.keychain_provisioned}
-                    <span class="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+                    <span class="inline-flex items-center gap-1 text-micro text-ok">
                       <CheckCircle2 size={12} />
                       Provisioned
                     </span>
                   {:else}
-                    <span class="text-[11px] text-amber-300">Not provisioned</span>
+                    <span class="text-micro text-warn">Not provisioned</span>
                   {/if}
                 </div>
                 <p class="text-micro text-textMuted">
@@ -437,19 +443,13 @@
               </div>
 
               <div class="p-3.5 rounded-lg border border-border bg-surfaceHover/20 flex flex-col gap-3">
-                <label class="flex items-center justify-between gap-3 cursor-pointer">
-                  <div>
-                    <div class="text-xs font-medium text-text">Enable Remote Control</div>
-                    <div class="text-micro text-textMuted">
-                      Runs the embedded Noise IK relay tunnel inside Waylode Desktop.
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    bind:checked={enabled}
-                    data-testid="remote-enabled-toggle"
-                  />
-                </label>
+                <Checkbox
+                  label="Enable Remote Control"
+                  description="Runs the embedded Noise IK relay tunnel inside Waylode Desktop."
+                  checked={enabled}
+                  testId="remote-enabled-toggle"
+                  onchange={(next) => (enabled = next)}
+                />
 
                 <div class="grid grid-cols-2 gap-3">
                   <label class="flex flex-col gap-1">
@@ -457,7 +457,7 @@
                     <select
                       bind:value={tier}
                       data-testid="remote-tier-select"
-                      class="px-2.5 py-1.5 rounded-md bg-surface border border-border text-xs text-text"
+                      class="gp-select"
                     >
                       <option value="free">Free (local only — relay blocked)</option>
                       <option value="pro">Pro</option>
@@ -477,24 +477,16 @@
                   </label>
                 </div>
 
-                <label class="flex items-center justify-between gap-3 cursor-pointer">
-                  <div>
-                    <div class="text-xs font-medium text-text">
-                      Allow time-boxed PTY input grants
-                    </div>
-                    <div class="text-micro text-textMuted">
-                      Off by default. Even when entitled, every mobile session requires an explicit in-memory Desktop consent token (&le; 15 min).
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    bind:checked={ptyInputEntitled}
-                    data-testid="remote-pty-entitled-toggle"
-                  />
-                </label>
+                <Checkbox
+                  label="Allow time-boxed PTY input grants"
+                  description="Off by default. Even when entitled, every mobile session requires an explicit in-memory Desktop consent token (<= 15 min)."
+                  checked={ptyInputEntitled}
+                  testId="remote-pty-entitled-toggle"
+                  onchange={(next) => (ptyInputEntitled = next)}
+                />
 
                 {#if !activeStatus.gate_allowed && activeStatus.gate_reason}
-                  <p class="text-micro text-amber-300" data-testid="remote-gate-reason">
+                  <p class="text-micro text-warn" data-testid="remote-gate-reason">
                     Gate status: {activeStatus.gate_reason}
                   </p>
                 {/if}
@@ -541,20 +533,19 @@
                   class="p-4 rounded-lg border border-border bg-surfaceHover/20 flex flex-col sm:flex-row items-center gap-5"
                   data-testid="remote-pairing-qr-card"
                 >
-                  <div class="p-3 bg-white rounded-lg shrink-0 shadow-xs">
+                  <div class="p-3 bg-white text-black rounded-lg shrink-0 shadow-xs">
                     <svg
-                      viewBox="0 0 29 29"
-                      width="156"
-                      height="156"
+                      viewBox="-4 -4 {qrMatrix.length + 8} {qrMatrix.length + 8}"
+                      width="168"
+                      height="168"
                       shape-rendering="crispEdges"
                       aria-label="Mobile pairing QR code"
                       data-testid="remote-qr-svg"
                     >
-                      <rect width="29" height="29" fill="#ffffff" />
                       {#each qrMatrix as row, r}
                         {#each row as cell, c}
                           {#if cell}
-                            <rect x={c} y={r} width="1" height="1" fill="#111111" />
+                            <rect x={c} y={r} width="1" height="1" fill="currentColor" />
                           {/if}
                         {/each}
                       {/each}
@@ -562,11 +553,11 @@
                   </div>
                   <div class="flex-1 flex flex-col gap-2.5 min-w-0">
                     <div>
-                      <div class="text-micro uppercase tracking-wider text-textMuted">
+                      <div class="gp-label text-textMuted">
                         6-Digit Safety Code
                       </div>
                       <div
-                        class="text-2xl font-mono font-bold tracking-widest text-text mt-0.5"
+                        class="text-lg font-mono font-semibold tracking-widest text-text mt-0.5"
                         data-testid="remote-safety-code"
                       >
                         {pairingQr.safety_code}
@@ -614,7 +605,7 @@
                           <div class="text-micro text-textMuted font-mono">{device.device_id}</div>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
-                          <span class="text-[11px] text-textMuted">
+                          <span class="text-micro text-textMuted">
                             {device.revoked ? "Revoked" : device.connected ? "Connected" : "Offline"}
                           </span>
                           {#if !device.revoked}
@@ -645,7 +636,7 @@
                       In-Memory PTY Input Consent (&le; 15m TTL)
                     </span>
                   </div>
-                  <span class="text-[11px] text-textMuted">
+                  <span class="text-micro text-textMuted">
                     {activeStatus.pty_input_entitled ? "Entitled" : "Read-only (off by default)"}
                   </span>
                 </div>
@@ -724,7 +715,7 @@
       </div>
 
       <!-- Footer -->
-      <div class="px-5 py-3 border-t border-border bg-surfaceHover/25 flex items-center justify-between gap-2">
+      <div class="px-5 py-3 bg-surfaceHover/25 flex items-center justify-between gap-2">
         {#if activeStatus?.platform_supported}
           <div class="flex items-center gap-2">
             {#if step > 1}

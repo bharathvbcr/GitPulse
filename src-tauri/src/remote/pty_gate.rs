@@ -292,7 +292,7 @@ pub struct PtyAuditEntry {
 
 /// Policy and state enforcing Opus P0-7 for `pty.input`.
 pub struct PtyInputGate {
-    host_id: String,
+    host_id: Mutex<String>,
     /// Separate entitlement, OFF by default.
     pty_input_entitled: AtomicBool,
     enterprise_policy: RemoteApprovalPolicy,
@@ -308,12 +308,37 @@ impl PtyInputGate {
         enterprise_policy: RemoteApprovalPolicy,
     ) -> Self {
         Self {
-            host_id: host_id.into(),
+            host_id: Mutex::new(host_id.into()),
             pty_input_entitled: AtomicBool::new(pty_input_entitled),
             enterprise_policy,
             consents: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
             audit_log: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn host_id(&self) -> String {
+        self.host_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Updates the bound host identifier (e.g. after Keychain provisioning or
+    /// key rotation). Clears any active consent tokens bound to the prior host.
+    pub fn set_host_id(&self, new_host_id: impl Into<String>) {
+        let next = new_host_id.into();
+        let mut guard = self
+            .host_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard != next {
+            *guard = next;
+            drop(guard);
+            self.consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
     }
 
@@ -444,7 +469,7 @@ impl PtyInputGate {
         }
         log.push_back(PtyAuditEntry {
             timestamp_secs: now_secs,
-            host_id: self.host_id.clone(),
+            host_id: self.host_id(),
             session_id: req.session_id.clone(),
             device_id: req.step_up.device_id.clone(),
             consent_token_id: req.consent_token_id.clone(),
@@ -510,11 +535,12 @@ impl PtyInputGate {
         let policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+        let current_host_id = self.host_id();
         let kind = verify_approval_decision(
             &req.step_up,
             device_cert,
             revocations.identity_pub_ed25519(),
-            &self.host_id,
+            &current_host_id,
             &req.consent_token_id,
             &payload_sha256,
             policy,

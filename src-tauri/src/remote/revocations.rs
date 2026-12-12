@@ -21,6 +21,8 @@
 
 use crate::remote::config::{probe_keychain_status, KeychainStatus};
 use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 pub use waylode_protocol::crypto::{
     issue_device_certificate, issue_revocation_list, verify_device_certificate,
@@ -30,6 +32,15 @@ pub use waylode_protocol::wire::{DeviceCertificate, DeviceKind, SignedRevocation
 use waylode_protocol::ProtocolError;
 use zeroize::Zeroizing;
 
+/// Persisted signed revocation list filename (signature-verified on load against
+/// the Keychain-pinned Account IdentityKey).
+pub const REVOCATION_LIST_FILE: &str = "revocation-list.json";
+const MAX_REVOCATION_LIST_BYTES: u64 = 256 * 1024;
+
+/// Process-level mutex serializing `PlatformTrustAnchor::provision_trust_anchors`
+/// so concurrent wizard invocations cannot race or interleave partial rotations.
+static PROVISION_LOCK: Mutex<()> = Mutex::new(());
+
 /// Default staleness ceiling for the host's cached revocation list (15 minutes).
 pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -37,6 +48,9 @@ pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
+/// Keychain account name storing the 32-byte locally provisioned Account IdentityKey
+/// Ed25519 signing seed so Desktop can sign device certificates and revocation lists.
+pub const IDENTITY_ED25519_SEED_ACCOUNT: &str = "account-identity-ed25519-seed";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
@@ -46,6 +60,7 @@ pub const HOST_NOISE_X25519_ACCOUNT: &str = "host-noise-static-x25519";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustAnchorError {
     KeychainLocked(String),
+    NotFound(String),
     Unavailable(String),
     InvalidKeyMaterial(String),
 }
@@ -54,6 +69,7 @@ impl std::fmt::Display for TrustAnchorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TrustAnchorError::KeychainLocked(msg) => write!(f, "keychain_locked: {msg}"),
+            TrustAnchorError::NotFound(msg) => write!(f, "trust_anchor_not_found: {msg}"),
             TrustAnchorError::Unavailable(msg) => write!(f, "trust_anchor_unavailable: {msg}"),
             TrustAnchorError::InvalidKeyMaterial(msg) => write!(f, "invalid key material: {msg}"),
         }
@@ -161,7 +177,14 @@ impl PlatformTrustAnchor {
         }
         #[cfg(target_os = "macos")]
         {
-            macos_data_protection::write_item_32(&self.access_group, &self.service, account, secret)
+            macos_data_protection::write_item_32(
+                &self.access_group,
+                &self.service,
+                account,
+                secret,
+                true,
+            )
+            .map(|_| ())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -173,15 +196,60 @@ impl PlatformTrustAnchor {
         }
     }
 
-    /// Provisions all required host trust anchors (`IDENTITY_PUB_ACCOUNT`,
-    /// `HOST_ED25519_SEED_ACCOUNT`, `HOST_NOISE_X25519_ACCOUNT`) inside the
-    /// macOS Data Protection Keychain if absent (or overwrites when `rotate` is
-    /// `true`), returning the public key material safe to display or embed in a
-    /// pairing QR payload. Fails closed on non-macOS targets.
+    /// Writes a 32-byte key only if absent; if another process concurrently
+    /// inserted the same item (`errSecDuplicateItem`), re-reads and returns the
+    /// existing item instead of overwriting it.
+    fn write_fixed_32_if_absent(
+        &self,
+        account: &str,
+        secret: &[u8; 32],
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::write_item_32(
+                &self.access_group,
+                &self.service,
+                account,
+                secret,
+                false,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (account, secret);
+            Err(TrustAnchorError::Unavailable(
+                "macOS Data Protection Keychain is required for remote control trust anchors"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Reads the locally provisioned Account IdentityKey Ed25519 signing seed,
+    /// if one was generated on this host.
+    pub fn account_identity_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(IDENTITY_ED25519_SEED_ACCOUNT)
+    }
+
+    /// Provisions all required host trust anchors (`IDENTITY_ED25519_SEED_ACCOUNT`,
+    /// `IDENTITY_PUB_ACCOUNT`, `HOST_ED25519_SEED_ACCOUNT`, `HOST_NOISE_X25519_ACCOUNT`)
+    /// inside the macOS Data Protection Keychain if absent (or overwrites when
+    /// `rotate` is `true`), returning the public key material safe to display or
+    /// embed in a pairing QR payload.
+    ///
+    /// - Serialized across threads via `PROVISION_LOCK`.
+    /// - Non-rotating calls only create items that return [`TrustAnchorError::NotFound`]
+    ///   and never overwrite existing items on transient errors or duplicate-item races.
+    /// - Rotating calls snapshot prior values and roll back written items if a
+    ///   subsequent Keychain write fails.
+    /// - Fails closed on non-macOS targets.
     pub fn provision_trust_anchors(
         &self,
         rotate: bool,
     ) -> Result<ProvisionedTrustAnchors, TrustAnchorError> {
+        let _guard = PROVISION_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         match self.keychain_status() {
             KeychainStatus::Unlocked { .. } => {}
             KeychainStatus::KeychainLocked { reason } => {
@@ -192,81 +260,107 @@ impl PlatformTrustAnchor {
             }
         }
 
-        let identity_pub = if !rotate {
-            match self.pinned_identity_key_ed25519() {
+        let generate_32 = || -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+            let mut buf = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *buf).map_err(|e| {
+                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+            })?;
+            Ok(buf)
+        };
+
+        if !rotate {
+            let identity_pub = match self.pinned_identity_key_ed25519() {
                 Ok(existing) => existing,
-                Err(TrustAnchorError::Unavailable(_)) => {
-                    let mut id_seed = Zeroizing::new([0u8; 32]);
-                    getrandom::fill(&mut *id_seed).map_err(|e| {
-                        TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
-                    })?;
+                Err(TrustAnchorError::NotFound(_)) => {
+                    let id_seed = match self.account_identity_ed25519_seed() {
+                        Ok(existing_seed) => existing_seed,
+                        Err(TrustAnchorError::NotFound(_)) => {
+                            let fresh = generate_32()?;
+                            self.write_fixed_32_if_absent(IDENTITY_ED25519_SEED_ACCOUNT, &fresh)?
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let pubkey = waylode_protocol::crypto::ed25519_public_from_secret(&id_seed);
-                    self.write_fixed_32(IDENTITY_PUB_ACCOUNT, &pubkey)?;
-                    pubkey
+                    let stored_pub =
+                        self.write_fixed_32_if_absent(IDENTITY_PUB_ACCOUNT, &pubkey)?;
+                    *stored_pub
                 }
                 Err(err) => return Err(err),
-            }
-        } else {
-            let mut id_seed = Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut *id_seed).map_err(|e| {
-                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
-            })?;
-            let pubkey = waylode_protocol::crypto::ed25519_public_from_secret(&id_seed);
-            self.write_fixed_32(IDENTITY_PUB_ACCOUNT, &pubkey)?;
-            pubkey
-        };
+            };
 
-        let host_ed25519_seed = if !rotate {
-            match self.host_device_ed25519_seed() {
+            let host_ed25519_seed = match self.host_device_ed25519_seed() {
                 Ok(existing) => existing,
-                Err(TrustAnchorError::Unavailable(_)) => {
-                    let mut seed = Zeroizing::new([0u8; 32]);
-                    getrandom::fill(&mut *seed).map_err(|e| {
-                        TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
-                    })?;
-                    self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, &seed)?;
-                    seed
+                Err(TrustAnchorError::NotFound(_)) => {
+                    let fresh = generate_32()?;
+                    self.write_fixed_32_if_absent(HOST_ED25519_SEED_ACCOUNT, &fresh)?
                 }
                 Err(err) => return Err(err),
-            }
-        } else {
-            let mut seed = Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut *seed).map_err(|e| {
-                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
-            })?;
-            self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, &seed)?;
-            seed
-        };
+            };
 
-        let host_noise_secret = if !rotate {
-            match self.host_noise_static_x25519() {
+            let host_noise_secret = match self.host_noise_static_x25519() {
                 Ok(existing) => existing,
-                Err(TrustAnchorError::Unavailable(_)) => {
-                    let mut secret = Zeroizing::new([0u8; 32]);
-                    getrandom::fill(&mut *secret).map_err(|e| {
-                        TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
-                    })?;
-                    self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, &secret)?;
-                    secret
+                Err(TrustAnchorError::NotFound(_)) => {
+                    let fresh = generate_32()?;
+                    self.write_fixed_32_if_absent(HOST_NOISE_X25519_ACCOUNT, &fresh)?
                 }
                 Err(err) => return Err(err),
+            };
+
+            return Ok(ProvisionedTrustAnchors {
+                identity_pub_ed25519: identity_pub,
+                host_ed25519_pub: waylode_protocol::crypto::ed25519_public_from_secret(
+                    &host_ed25519_seed,
+                ),
+                host_noise_x25519_pub: waylode_protocol::crypto::x25519_public_from_secret(
+                    &host_noise_secret,
+                ),
+            });
+        }
+
+        // Rotating path: snapshot any prior values so we can roll back on partial failure.
+        let prev_id_seed = self.account_identity_ed25519_seed().ok();
+        let prev_id_pub = self.pinned_identity_key_ed25519().ok();
+        let prev_host_seed = self.host_device_ed25519_seed().ok();
+
+        let new_id_seed = generate_32()?;
+        let new_id_pub = waylode_protocol::crypto::ed25519_public_from_secret(&new_id_seed);
+        let new_host_seed = generate_32()?;
+        let new_host_noise = generate_32()?;
+
+        self.write_fixed_32(IDENTITY_ED25519_SEED_ACCOUNT, &new_id_seed)?;
+        if let Err(err) = self.write_fixed_32(IDENTITY_PUB_ACCOUNT, &new_id_pub) {
+            if let Some(prev) = &prev_id_seed {
+                let _ = self.write_fixed_32(IDENTITY_ED25519_SEED_ACCOUNT, prev);
             }
-        } else {
-            let mut secret = Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut *secret).map_err(|e| {
-                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
-            })?;
-            self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, &secret)?;
-            secret
-        };
+            return Err(err);
+        }
+        if let Err(err) = self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, &new_host_seed) {
+            if let Some(prev) = &prev_id_pub {
+                let _ = self.write_fixed_32(IDENTITY_PUB_ACCOUNT, prev);
+            }
+            if let Some(prev) = &prev_id_seed {
+                let _ = self.write_fixed_32(IDENTITY_ED25519_SEED_ACCOUNT, prev);
+            }
+            return Err(err);
+        }
+        if let Err(err) = self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, &new_host_noise) {
+            if let Some(prev) = &prev_host_seed {
+                let _ = self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, prev);
+            }
+            if let Some(prev) = &prev_id_pub {
+                let _ = self.write_fixed_32(IDENTITY_PUB_ACCOUNT, prev);
+            }
+            if let Some(prev) = &prev_id_seed {
+                let _ = self.write_fixed_32(IDENTITY_ED25519_SEED_ACCOUNT, prev);
+            }
+            return Err(err);
+        }
 
         Ok(ProvisionedTrustAnchors {
-            identity_pub_ed25519: identity_pub,
-            host_ed25519_pub: waylode_protocol::crypto::ed25519_public_from_secret(
-                &host_ed25519_seed,
-            ),
+            identity_pub_ed25519: new_id_pub,
+            host_ed25519_pub: waylode_protocol::crypto::ed25519_public_from_secret(&new_host_seed),
             host_noise_x25519_pub: waylode_protocol::crypto::x25519_public_from_secret(
-                &host_noise_secret,
+                &new_host_noise,
             ),
         })
     }
@@ -338,7 +432,8 @@ mod macos_data_protection {
         static kSecMatchLimitOne: CFStringRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
-        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+            -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -479,7 +574,7 @@ mod macos_data_protection {
             ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
                 "Data Protection Keychain locked for '{account}' (OSStatus {status})"
             ))),
-            ERR_SEC_ITEM_NOT_FOUND => Err(TrustAnchorError::Unavailable(format!(
+            ERR_SEC_ITEM_NOT_FOUND => Err(TrustAnchorError::NotFound(format!(
                 "Keychain trust anchor '{account}' not provisioned in access group '{access_group}'"
             ))),
             ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
@@ -525,14 +620,18 @@ mod macos_data_protection {
         Ok(CfGuard(dict_ptr))
     }
 
-    /// Writes (adds or updates) a 32-byte key in the macOS Data Protection
-    /// Keychain Access Group via `SecItemAdd` / `SecItemUpdate`.
+    /// Writes (adds or, when `allow_overwrite` is `true`, updates) a 32-byte
+    /// key in the macOS Data Protection Keychain Access Group via `SecItemAdd`
+    /// / `SecItemUpdate`. When `allow_overwrite` is `false` and `SecItemAdd`
+    /// returns `ERR_SEC_DUPLICATE_ITEM`, re-reads and returns the existing item
+    /// without overwriting it.
     pub(super) fn write_item_32(
         access_group: &str,
         service: &str,
         account: &str,
         secret: &[u8; 32],
-    ) -> Result<(), TrustAnchorError> {
+        allow_overwrite: bool,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         let cf_service = cf_string(service)?;
         let cf_account = cf_string(account)?;
         let cf_group = cf_string(access_group)?;
@@ -542,11 +641,17 @@ mod macos_data_protection {
         // constant CFTypeRefs for the lifetime of the process.
         let add_attrs = unsafe {
             cf_dict(&[
-                (kSecClass as CFTypeRef, kSecClassGenericPassword as CFTypeRef),
+                (
+                    kSecClass as CFTypeRef,
+                    kSecClassGenericPassword as CFTypeRef,
+                ),
                 (kSecAttrService as CFTypeRef, cf_service.0),
                 (kSecAttrAccount as CFTypeRef, cf_account.0),
                 (kSecAttrAccessGroup as CFTypeRef, cf_group.0),
-                (kSecUseDataProtectionKeychain as CFTypeRef, kCFBooleanTrue as CFTypeRef),
+                (
+                    kSecUseDataProtectionKeychain as CFTypeRef,
+                    kCFBooleanTrue as CFTypeRef,
+                ),
                 (
                     kSecAttrAccessible as CFTypeRef,
                     kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as CFTypeRef,
@@ -558,7 +663,10 @@ mod macos_data_protection {
         // SAFETY: `add_attrs.0` is a valid CFDictionaryRef.
         let status = unsafe { SecItemAdd(add_attrs.0, std::ptr::null_mut()) };
         match status {
-            ERR_SEC_SUCCESS => Ok(()),
+            ERR_SEC_SUCCESS => Ok(Zeroizing::new(*secret)),
+            ERR_SEC_DUPLICATE_ITEM if !allow_overwrite => {
+                read_item_32(access_group, service, account)
+            }
             ERR_SEC_DUPLICATE_ITEM => {
                 // SAFETY: Security.framework and CoreFoundation extern statics are valid.
                 let query = unsafe {
@@ -575,7 +683,7 @@ mod macos_data_protection {
                 // SAFETY: `query.0` and `update_attrs.0` are valid CFDictionaryRefs.
                 let upd = unsafe { SecItemUpdate(query.0, update_attrs.0) };
                 match upd {
-                    ERR_SEC_SUCCESS => Ok(()),
+                    ERR_SEC_SUCCESS => Ok(Zeroizing::new(*secret)),
                     ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
                         "Data Protection Keychain locked while updating '{account}' (OSStatus {upd})"
                     ))),
@@ -726,6 +834,108 @@ impl RevocationCache {
 
     pub fn current_version(&self) -> u64 {
         self.current_version
+    }
+
+    /// Returns `true` if at least one cryptographically verified
+    /// [`SignedRevocationList`] has been ingested into this cache.
+    pub fn has_list(&self) -> bool {
+        self.current_list.is_some()
+    }
+
+    pub fn current_list(&self) -> Option<&SignedRevocationList> {
+        self.current_list.as_ref()
+    }
+
+    /// Loads and cryptographically verifies a previously persisted
+    /// `revocation-list.json` against `identity_pub_ed25519`. If absent,
+    /// unreadable, symlinked, tampered, or expired, returns an empty fail-closed
+    /// cache.
+    pub fn load_from_dir(
+        dir: &Path,
+        identity_pub_ed25519: [u8; 32],
+        stale_ttl: Duration,
+        now_secs: i64,
+    ) -> Self {
+        use std::io::Read as _;
+        let mut cache = Self::new(identity_pub_ed25519, stale_ttl);
+        let path = dir.join(REVOCATION_LIST_FILE);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return cache;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > MAX_REVOCATION_LIST_BYTES
+        {
+            return cache;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return cache;
+        };
+        let mut raw = String::new();
+        if file
+            .take(MAX_REVOCATION_LIST_BYTES + 1)
+            .read_to_string(&mut raw)
+            .is_err()
+        {
+            return cache;
+        }
+        if raw.len() as u64 > MAX_REVOCATION_LIST_BYTES {
+            return cache;
+        }
+        if let Ok(list) = serde_json::from_str::<SignedRevocationList>(&raw) {
+            let _ = cache.update(list, now_secs);
+        }
+        cache
+    }
+
+    /// Atomically persists the currently verified [`SignedRevocationList`] to
+    /// `revocation-list.json` (`0600` temp file + rename). Because every load
+    /// strictly re-verifies the Ed25519 signature against the Keychain-pinned
+    /// `IdentityKey`, tampering with this file fails closed.
+    pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
+        use std::io::Write as _;
+        let Some(list) = self.current_list.as_ref() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create state dir {}: {e}", dir.display()))?;
+        let target = dir.join(REVOCATION_LIST_FILE);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write symlinked revocation list {}",
+                    target.display()
+                ));
+            }
+        }
+        let body = serde_json::to_vec_pretty(list)
+            .map_err(|e| format!("failed to serialize revocation list: {e}"))?;
+        let tmp = dir.join(format!(
+            ".{REVOCATION_LIST_FILE}.tmp.{}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("failed to open temp revocation list {}: {e}", tmp.display()))?;
+        file.write_all(&body)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| {
+                format!(
+                    "failed to write temp revocation list {}: {e}",
+                    tmp.display()
+                )
+            })?;
+        drop(file);
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| format!("failed to rename revocation list {}: {e}", target.display()))?;
+        Ok(())
     }
 
     /// Ingests a freshly fetched [`SignedRevocationList`] via

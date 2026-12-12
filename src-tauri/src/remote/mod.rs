@@ -61,10 +61,11 @@ impl InboxSnapshotProvider for ControlPlaneInboxSnapshotProvider {
             .unwrap_or_default()
             .into_iter()
             .map(|summary| {
-                let tool_input = serde_json::from_str::<serde_json::Value>(&summary.canonical_input)
-                    .ok()
-                    .and_then(|v| v.get("tool_input").cloned())
-                    .unwrap_or(serde_json::Value::Null);
+                let tool_input =
+                    serde_json::from_str::<serde_json::Value>(&summary.canonical_input)
+                        .ok()
+                        .and_then(|v| v.get("tool_input").cloned())
+                        .unwrap_or(serde_json::Value::Null);
                 ApprovalTicket {
                     ticket_id: summary.ticket_id,
                     host_id: summary.host_id,
@@ -111,15 +112,18 @@ impl RelayRuntime {
         control_plane: Option<Arc<dyn ControlPlaneService>>,
         snapshot_provider: Option<Arc<dyn InboxSnapshotProvider>>,
     ) -> Self {
-        let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(
-            params.host_device_id.clone(),
-            params.after_epoch.max(1),
-        )));
-        let snapshot_provider: Arc<dyn InboxSnapshotProvider> = match (snapshot_provider, &control_plane) {
-            (Some(custom), _) => custom,
-            (None, Some(cp)) => Arc::new(ControlPlaneInboxSnapshotProvider::new(Arc::clone(cp))),
-            (None, None) => Arc::new(tunnel::StaticInboxSnapshotProvider::default()),
-        };
+        let mut raw_noise_mgr =
+            HostNoiseManager::new(params.host_device_id.clone(), params.after_epoch.max(1));
+        raw_noise_mgr.set_revoked_devices(tunnel::load_revoked_devices(&params.state_dir));
+        let noise_mgr = Arc::new(Mutex::new(raw_noise_mgr));
+        let snapshot_provider: Arc<dyn InboxSnapshotProvider> =
+            match (snapshot_provider, &control_plane) {
+                (Some(custom), _) => custom,
+                (None, Some(cp)) => {
+                    Arc::new(ControlPlaneInboxSnapshotProvider::new(Arc::clone(cp)))
+                }
+                (None, None) => Arc::new(tunnel::StaticInboxSnapshotProvider::default()),
+            };
         Self {
             params,
             noise_mgr,
@@ -160,14 +164,24 @@ impl RelayRuntime {
         &self.steering_gate
     }
 
-    /// Immediately evicts a paired mobile device's Noise `IK` session and
-    /// invalidates all its in-memory [`PtyInputConsentToken`] leases.
+    /// Immediately evicts a paired mobile device's Noise `IK` session, records
+    /// the device in the persisted local revocation denylist so it cannot
+    /// reconnect, and invalidates all its in-memory [`PtyInputConsentToken`] leases.
     pub fn revoke_device(&self, device_id: &str) -> (bool, usize) {
-        let evicted_session = self
-            .noise_mgr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .evict_device(device_id);
+        let (evicted_session, denylist) = {
+            let mut mgr = self
+                .noise_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let evicted = mgr.revoke_device(device_id);
+            (evicted, mgr.revoked_device_ids())
+        };
+        if let Err(err) = tunnel::save_revoked_devices(&self.params.state_dir, &denylist) {
+            log::warn!(
+                target: "wayloded",
+                "failed to persist local revoked devices list: {err}"
+            );
+        }
         let revoked_consents = self.pty_gate.revoke_device_consents(device_id);
         (evicted_session, revoked_consents)
     }
@@ -199,7 +213,12 @@ impl RelayRuntime {
             }
 
             if let Some(cp) = &self.control_plane {
-                let _ = cp.set_remote_approval_active(true);
+                let rev_fresh = !self
+                    .revocations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .should_bypass_remote_holds(now_unix_secs());
+                let _ = cp.set_remote_approval_active(rev_fresh);
             }
 
             let (inbound_tx, mut inbound_rx) = mpsc::channel::<(String, ControlPlaneEvent)>(64);
@@ -462,9 +481,12 @@ impl RelayRuntime {
         };
         if let Some(frames) = frames {
             for frame in frames {
-                let _ = outbound_tx
-                    .send(tunnel::RelayWireMessage::Frame(frame))
-                    .await;
+                if let Err(err) = outbound_tx.try_send(tunnel::RelayWireMessage::Frame(frame)) {
+                    log::warn!(
+                        target: "wayloded",
+                        "dropping outbound control-plane frame because tunnel channel is full or closed: {err}"
+                    );
+                }
             }
         }
     }
@@ -527,8 +549,9 @@ pub fn run_relay_mode(
         };
 
     // Production trust anchor ONLY — never falls back to an in-memory anchor!
-    let platform_trust = PlatformTrustAnchor::new(&effective.keychain_access_group);
-    run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
+    let platform_trust: Arc<dyn TrustAnchorProvider> =
+        Arc::new(PlatformTrustAnchor::new(&effective.keychain_access_group));
+    run_relay_with_trust_anchor(config_dir, once, &effective, platform_trust)
 }
 
 /// Core relay lifecycle parameterized over [`TrustAnchorProvider`].
@@ -540,11 +563,12 @@ pub fn run_relay_with_trust_anchor(
     config_dir: &Path,
     once: bool,
     effective: &EffectiveRelayConfig,
-    trust: &dyn TrustAnchorProvider,
+    trust: Arc<dyn TrustAnchorProvider>,
 ) -> i32 {
     if let Err(err) = trust.verify_ready() {
         let code_reason = match &err {
             TrustAnchorError::KeychainLocked(reason) => format!("keychain_locked: {reason}"),
+            TrustAnchorError::NotFound(reason) => format!("trust_anchor_unavailable: {reason}"),
             TrustAnchorError::Unavailable(reason) => format!("trust_anchor_unavailable: {reason}"),
             TrustAnchorError::InvalidKeyMaterial(reason) => {
                 format!("trust_anchor_unavailable: {reason}")
@@ -615,13 +639,10 @@ pub fn run_relay_with_trust_anchor(
             return EXIT_CODE_FREE_OR_DISABLED;
         }
     };
-    let host_noise = match trust.host_noise_static_x25519() {
-        Ok(secret) => secret,
-        Err(err) => {
-            log::error!(target: "wayloded", "failed to load host noise secret: {err}");
-            return EXIT_CODE_FREE_OR_DISABLED;
-        }
-    };
+    if let Err(err) = trust.host_noise_static_x25519() {
+        log::error!(target: "wayloded", "failed to load host noise secret: {err}");
+        return EXIT_CODE_FREE_OR_DISABLED;
+    }
     let host_ed25519_pub = waylode_protocol::crypto::ed25519_public_from_secret(&host_seed);
     let host_device_id = derive_host_device_id(&host_ed25519_pub);
 
@@ -637,9 +658,11 @@ pub fn run_relay_with_trust_anchor(
         }
     };
 
-    let revocations = Arc::new(Mutex::new(RevocationCache::new(
+    let revocations = Arc::new(Mutex::new(RevocationCache::load_from_dir(
+        config_dir,
         identity_pub,
         DEFAULT_REVOCATION_STALE_TTL,
+        now_unix_secs(),
     )));
     let pty_gate = Arc::new(PtyInputGate::new(
         host_device_id.clone(),
@@ -667,37 +690,6 @@ pub fn run_relay_with_trust_anchor(
         None,
     ));
 
-    // Adapter holding the already-verified trust anchor snapshot for the async
-    // runtime while delegating live keychain_status() checks to PlatformTrustAnchor
-    // in production or returning the verified status.
-    struct VerifiedSnapshotAnchor {
-        status: KeychainStatus,
-        identity_pub: [u8; 32],
-        host_seed: zeroize::Zeroizing<[u8; 32]>,
-        host_noise: zeroize::Zeroizing<[u8; 32]>,
-    }
-    impl TrustAnchorProvider for VerifiedSnapshotAnchor {
-        fn keychain_status(&self) -> KeychainStatus {
-            self.status.clone()
-        }
-        fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
-            Ok(self.identity_pub)
-        }
-        fn host_device_ed25519_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, TrustAnchorError> {
-            Ok(self.host_seed.clone())
-        }
-        fn host_noise_static_x25519(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, TrustAnchorError> {
-            Ok(self.host_noise.clone())
-        }
-    }
-
-    let snapshot_trust: Arc<dyn TrustAnchorProvider> = Arc::new(VerifiedSnapshotAnchor {
-        status: trust.keychain_status(),
-        identity_pub,
-        host_seed,
-        host_noise,
-    });
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     rt.block_on(async move {
         let tx = shutdown_tx.clone();
@@ -705,7 +697,10 @@ pub fn run_relay_with_trust_anchor(
             let _ = tokio::signal::ctrl_c().await;
             let _ = tx.send(true);
         });
-        let _ = runtime.run_until_shutdown(snapshot_trust, shutdown_rx).await;
+        // Pass the live `Arc<dyn TrustAnchorProvider>` directly so every
+        // reconnect and handshake re-checks live Keychain status and fails
+        // closed immediately if the Keychain locks after startup.
+        let _ = runtime.run_until_shutdown(trust, shutdown_rx).await;
         ctrl_c_task.abort();
     });
 

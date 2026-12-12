@@ -11,7 +11,7 @@ use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorP
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -350,6 +350,87 @@ pub fn build_host_tunnel_url(
     Ok((full, request_uri))
 }
 
+/// Persisted local device revocation denylist filename (`0600` atomic write).
+pub const REVOKED_DEVICES_FILE: &str = "revoked-devices.json";
+const MAX_REVOKED_DEVICES_BYTES: u64 = 128 * 1024;
+
+/// Loads the locally persisted revoked device IDs from `revoked-devices.json`.
+/// Refuses symlinks and oversized files.
+pub fn load_revoked_devices(dir: &Path) -> HashSet<String> {
+    use std::io::Read as _;
+    let path = dir.join(REVOKED_DEVICES_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return HashSet::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_REVOKED_DEVICES_BYTES {
+        return HashSet::new();
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return HashSet::new();
+    };
+    let mut raw = String::new();
+    if file
+        .take(MAX_REVOKED_DEVICES_BYTES + 1)
+        .read_to_string(&mut raw)
+        .is_err()
+    {
+        return HashSet::new();
+    }
+    if raw.len() as u64 > MAX_REVOKED_DEVICES_BYTES {
+        return HashSet::new();
+    }
+    serde_json::from_str::<Vec<String>>(&raw)
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Atomically persists the local revoked device IDs to `revoked-devices.json`
+/// (`0600` temp file + rename, refusing symlinks).
+pub fn save_revoked_devices(dir: &Path, ids: &HashSet<String>) -> Result<(), String> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create state dir {}: {e}", dir.display()))?;
+    let target = dir.join(REVOKED_DEVICES_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write symlinked revoked devices file {}",
+                target.display()
+            ));
+        }
+    }
+    let mut sorted: Vec<&String> = ids.iter().collect();
+    sorted.sort();
+    let body = serde_json::to_vec_pretty(&sorted)
+        .map_err(|e| format!("failed to serialize revoked devices: {e}"))?;
+    let tmp = dir.join(format!(
+        ".{REVOKED_DEVICES_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to open temp revoked devices {}: {e}", tmp.display()))?;
+    file.write_all(&body)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            format!(
+                "failed to write temp revoked devices {}: {e}",
+                tmp.display()
+            )
+        })?;
+    drop(file);
+    std::fs::rename(&tmp, &target)
+        .map_err(|e| format!("failed to rename revoked devices {}: {e}", target.display()))?;
+    Ok(())
+}
+
 /// Manages per-mobile-device `waylode_protocol::crypto::TunnelSession`s on the
 /// host, tied to a single `host_epoch`, `EpochHandshakeReplayGuard`, and
 /// mandatory [`RevocationCache`].
@@ -358,6 +439,7 @@ pub struct HostNoiseManager {
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
     device_certs: HashMap<String, DeviceCertificate>,
+    revoked_devices: HashSet<String>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -368,6 +450,7 @@ impl HostNoiseManager {
             host_epoch,
             sessions: HashMap::new(),
             device_certs: HashMap::new(),
+            revoked_devices: HashSet::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
     }
@@ -404,6 +487,37 @@ impl HostNoiseManager {
         removed_session || removed_cert
     }
 
+    /// Adds `device_id` to the local revocation denylist so future Noise `IK`
+    /// handshakes and frames from that device are rejected even before a new
+    /// signed revocation list is published, and evicts any active session.
+    pub fn revoke_device(&mut self, device_id: &str) -> bool {
+        self.revoked_devices.insert(device_id.to_string());
+        self.evict_device(device_id)
+    }
+
+    /// Replaces the local revocation denylist (e.g. on startup from disk) and
+    /// evicts any active session matching an entry in the denylist.
+    pub fn set_revoked_devices(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.revoked_devices = ids.into_iter().collect();
+        let to_evict: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|id| self.revoked_devices.contains(*id))
+            .cloned()
+            .collect();
+        for id in to_evict {
+            self.evict_device(&id);
+        }
+    }
+
+    pub fn is_locally_revoked(&self, device_id: &str) -> bool {
+        self.revoked_devices.contains(device_id)
+    }
+
+    pub fn revoked_device_ids(&self) -> HashSet<String> {
+        self.revoked_devices.clone()
+    }
+
     /// Bumps `host_epoch`, drops all prior Noise sessions, and resets the
     /// per-epoch msg1 replay guard so every device performs a fresh Noise `IK`
     /// handshake (Opus R1).
@@ -417,8 +531,9 @@ impl HostNoiseManager {
     }
 
     /// Completes a Noise `IK` responder handshake via `waylode-protocol`,
-    /// enforcing mandatory `RevocationPolicy::Enforced`, `DeviceCertificate`
-    /// static-key pinning, empty msg1 payload, and per-epoch msg1 replay guard.
+    /// enforcing mandatory `RevocationPolicy::Enforced`, local revocation
+    /// denylist, `DeviceCertificate` static-key pinning, empty msg1 payload,
+    /// and per-epoch msg1 replay guard.
     pub fn accept_mobile(
         &mut self,
         host_noise_static_x25519: &[u8; 32],
@@ -427,6 +542,9 @@ impl HostNoiseManager {
         msg1: &[u8],
         now_secs: i64,
     ) -> Result<Vec<u8>, ProtocolError> {
+        if self.revoked_devices.contains(&cert.device_id) {
+            return Err(ProtocolError::Revoked(cert.device_id.clone()));
+        }
         let policy = revocations.enforced_policy(now_secs)?;
         let stream_id = self.stream_id();
         let mut hs = NoiseHandshake::new_responder(
@@ -442,7 +560,8 @@ impl HostNoiseManager {
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
-        self.device_certs.insert(cert.device_id.clone(), cert.clone());
+        self.device_certs
+            .insert(cert.device_id.clone(), cert.clone());
         Ok(msg2)
     }
 
@@ -514,8 +633,11 @@ impl HostNoiseManager {
                 frame.v
             )));
         }
-        if revocations.is_revoked(&frame.from_device) {
+        if self.revoked_devices.contains(&frame.from_device)
+            || revocations.is_revoked(&frame.from_device)
+        {
             self.sessions.remove(&frame.from_device);
+            self.device_certs.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
         }
         // A stream_id that carries no parseable epoch is refused, not skipped:
@@ -743,11 +865,17 @@ pub async fn run_host_tunnel_once(
     }
 
     let now_secs = now_unix_secs();
-    let rev_version = {
+    let (has_fresh_revocations, rev_version) = {
         let guard = revocations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.should_bypass_remote_holds(now_secs) {
+        // If a previously loaded revocation list has gone stale past TTL, fail
+        // closed before connecting. If no list has been loaded yet (cold
+        // bootstrap), allow the outbound relay connection so the host can
+        // receive the initial signed revocation list, while keeping remote
+        // approval holds released and Noise handshakes fail-closed until a
+        // verified list arrives.
+        if guard.has_list() && guard.should_bypass_remote_holds(now_secs) {
             drop(guard);
             let _ = write_remote_approval_state(
                 &params.state_dir,
@@ -758,12 +886,16 @@ pub async fn run_host_tunnel_once(
             );
             return TunnelSessionEnd::RevocationStale;
         }
-        guard.current_version()
+        (
+            !guard.should_bypass_remote_holds(now_secs),
+            guard.current_version(),
+        )
     };
 
     let seed = match trust.host_device_ed25519_seed() {
         Ok(seed) => seed,
         Err(TrustAnchorError::KeychainLocked(reason))
+        | Err(TrustAnchorError::NotFound(reason))
         | Err(TrustAnchorError::Unavailable(reason)) => {
             let _ = write_remote_approval_state(
                 &params.state_dir,
@@ -826,15 +958,25 @@ pub async fn run_host_tunnel_once(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .host_epoch();
 
-    let _ = write_remote_approval_state(
-        &params.state_dir,
-        &RemoteApprovalState::Active {
-            host_device: params.host_device_id.clone(),
-            host_epoch,
-            revocation_version: rev_version,
-            updated_at_ms: now_unix_ms(),
-        },
-    );
+    if has_fresh_revocations {
+        let _ = write_remote_approval_state(
+            &params.state_dir,
+            &RemoteApprovalState::Active {
+                host_device: params.host_device_id.clone(),
+                host_epoch,
+                revocation_version: rev_version,
+                updated_at_ms: now_unix_ms(),
+            },
+        );
+    } else {
+        let _ = write_remote_approval_state(
+            &params.state_dir,
+            &RemoteApprovalState::ReleasedToNative {
+                reason: "awaiting_revocation_list".into(),
+                updated_at_ms: now_unix_ms(),
+            },
+        );
+    }
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let mut snapshot_seq: u64 = 0;
@@ -1008,7 +1150,12 @@ pub async fn run_host_tunnel_once(
                                             .await;
                                         }
                                         if let Some(tx) = inbound_tx {
-                                            let _ = tx.send((outer.from_device, event)).await;
+                                            if let Err(err) = tx.try_send((outer.from_device, event)) {
+                                                log::warn!(
+                                                    target: "wayloded",
+                                                    "dropping inbound control-plane event because consumer channel is full or closed: {err}"
+                                                );
+                                            }
                                         }
                                     }
                                 }

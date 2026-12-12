@@ -384,7 +384,10 @@ impl RemoteControlConfig {
 
         std::fs::rename(&tmp, &target).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            format!("failed to rename remote config to {}: {e}", target.display())
+            format!(
+                "failed to rename remote config to {}: {e}",
+                target.display()
+            )
         })?;
         Ok(target)
     }

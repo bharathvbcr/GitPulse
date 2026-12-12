@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 180 contracts over
+ * 468 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -373,6 +373,10 @@ export const CONTRACTS = Object.freeze([
   // dropped field would silently send a report without its message or build.
   { label: "crash-report", rustPath: rust("logging", "crash.rs"), tsPath: ts("diagnostics", "crashReport.ts"), structs: ["CrashMarker", "CrashReportView", "Preflight", "DuplicateCheck", "PostOutcome", "CrashBundle", "SafeModeStatus"] },
   { label: "crash-issue-hit", rustPath: rust("github", "upstream.rs"), tsPath: ts("diagnostics", "crashReport.ts"), structs: ["IssueHit"] },
+  // Desktop Remote Control (`cmd_remote_*`): Keychain provisioning, QR pairing,
+  // paired-device revocation, and in-memory PTY consent leases cross IPC here.
+  { label: "remote-control", rustPath: rust("remote", "desktop.rs"), tsPath: ts("remote", "remoteControl.ts"), structs: ["PairedDeviceDto", "PtyConsentDto", "RemoteControlStatusDto", "KeychainProvisionResultDto", "PairingQrPayloadDto", "PairingQrResultDto", "RevokeDeviceResultDto"] },
+  { label: "remote-control-config", rustPath: rust("remote", "config.rs"), tsPath: ts("remote", "remoteControl.ts"), structs: ["RemoteControlConfig"] },
   { label: "log-forward", rustPath: rust("logging", "forward.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["ForwardOutcome"] },
   // A degraded subsystem and a mismatched daemon are only ever shown, so a
   // dropped field would silently stop saying so.

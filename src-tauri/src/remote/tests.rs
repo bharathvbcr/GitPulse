@@ -206,9 +206,11 @@ fn run_relay_mode_refuses_with_exit_4_and_trust_anchor_unavailable_without_platf
 
     // Conversely, with a ready test anchor, `run_relay_with_trust_anchor` succeeds cleanly.
     let eff = evaluate_relay_gate(&cfg, None, now_secs()).unwrap();
-    let ready_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32]);
+    let ready_anchor = Arc::new(InMemoryTrustAnchor::unlocked(
+        [0x11; 32], [0x22; 32], [0x33; 32],
+    ));
     assert_eq!(
-        run_relay_with_trust_anchor(dir.path(), true, &eff, &ready_anchor),
+        run_relay_with_trust_anchor(dir.path(), true, &eff, ready_anchor),
         0
     );
 }
@@ -1912,7 +1914,10 @@ fn remote_config_save_to_dir_is_atomic_private_and_refuses_symlinks() {
     let loaded = RemoteControlConfig::load_from_dir(dir.path()).expect("load_from_dir");
     assert!(loaded.remote_control_enabled);
     assert_eq!(loaded.tier, Tier::Pro);
-    assert_eq!(loaded.relay_url.as_deref(), Some("wss://relay.example.test"));
+    assert_eq!(
+        loaded.relay_url.as_deref(),
+        Some("wss://relay.example.test")
+    );
 
     // Planting a symlink at the target path must be refused.
     let outside = tempfile::tempdir().expect("outside");
@@ -1963,6 +1968,7 @@ async fn tunnel_handles_noise_ik_init_and_returns_noise_ik_resp() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
     let cert_for_server = cert.clone();
     let server_task = tokio::spawn(async move {
@@ -2020,7 +2026,7 @@ async fn tunnel_handles_noise_ik_init_and_returns_noise_ik_resp() {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = done_rx.await;
         let _ = sink.send(Message::Close(None)).await;
     });
 
@@ -2067,6 +2073,7 @@ async fn tunnel_handles_noise_ik_init_and_returns_noise_ik_resp() {
         .active_session_ids()
         .contains(&"mob-iphone-1".to_string()));
 
+    let _ = done_tx.send(());
     let _ = shutdown_tx.send(true);
     let _ = tunnel_task.await.unwrap();
     server_task.await.unwrap();
@@ -2146,7 +2153,10 @@ async fn relay_runtime_revokes_device_and_writes_released_to_native_on_shutdown(
                 break;
             }
         }
-        assert!(got_pong, "expected encrypted Pong {{ ts_ms: 999 }} from RelayRuntime");
+        assert!(
+            got_pong,
+            "expected encrypted Pong {{ ts_ms: 999 }} from RelayRuntime"
+        );
         let _ = pong_tx.send(());
 
         // Keep connection open until host shuts down.
@@ -2194,26 +2204,21 @@ async fn relay_runtime_revokes_device_and_writes_released_to_native_on_shutdown(
     let rt_run = Arc::clone(&runtime);
     let run_task = tokio::spawn(async move { rt_run.run_until_shutdown(trust, shutdown_rx).await });
 
-    // Wait for Noise IK handshake to register mob-iphone-1.
-    let mut connected = false;
-    for _ in 0..50 {
-        if runtime
-            .noise_manager()
-            .lock()
-            .unwrap()
-            .active_session_ids()
-            .contains(&"mob-iphone-1".to_string())
-        {
-            connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(connected, "mobile device should have completed Noise IK handshake");
+    // Waiting for the encrypted Pong roundtrip guarantees the Noise IK
+    // handshake has completed and registered mob-iphone-1 with no polling sleep.
     tokio::time::timeout(Duration::from_secs(5), pong_rx)
         .await
         .expect("timeout waiting for encrypted Pong roundtrip")
         .expect("server task dropped pong_tx");
+    assert!(
+        runtime
+            .noise_manager()
+            .lock()
+            .unwrap()
+            .active_session_ids()
+            .contains(&"mob-iphone-1".to_string()),
+        "mobile device should have completed Noise IK handshake"
+    );
 
     // Revoking device must evict Noise session AND invalidate all its PtyInputConsentToken leases.
     let (evicted, revoked_consents) = runtime.revoke_device("mob-iphone-1");
@@ -2231,7 +2236,10 @@ async fn relay_runtime_revokes_device_and_writes_released_to_native_on_shutdown(
     server_task.await.unwrap();
 
     let persisted = read_remote_approval_state(state_dir.path()).unwrap();
-    assert!(persisted.is_released(), "expected ReleasedToNative on shutdown");
+    assert!(
+        persisted.is_released(),
+        "expected ReleasedToNative on shutdown"
+    );
 }
 
 #[cfg(feature = "gui")]
@@ -2257,3 +2265,97 @@ fn desktop_remote_state_safety_code_and_shutdown_state() {
     assert!(persisted.is_released());
 }
 
+#[test]
+fn local_revocation_denylist_blocks_reconnect_and_persists_across_reload() {
+    let now = now_secs();
+    let (_, _, _, mobile_x_secret, cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x61u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 1);
+
+    // First handshake succeeds before revocation.
+    let mut mob_hs1 =
+        NoiseHandshake::new_initiator_pinned(&mobile_x_secret, &host_x_pub, "host-mac-1:1", 1)
+            .unwrap();
+    let msg1_a = mob_hs1.write_message(&[]).unwrap();
+    assert!(host_mgr
+        .accept_mobile(&host_x_secret, &cert, &rev_cache, &msg1_a, now)
+        .is_ok());
+
+    // Revoking locally evicts the session and persists the denylist to disk.
+    assert!(host_mgr.revoke_device("mob-iphone-1"));
+    super::tunnel::save_revoked_devices(dir.path(), &host_mgr.revoked_device_ids()).unwrap();
+
+    // Even with a fresh Noise IK handshake and an un-updated signed revocation
+    // list, a reloaded HostNoiseManager must reject the revoked device.
+    let mut reloaded = HostNoiseManager::new("host-mac-1", 2);
+    reloaded.set_revoked_devices(super::tunnel::load_revoked_devices(dir.path()));
+    assert!(reloaded.is_locally_revoked("mob-iphone-1"));
+
+    let mut mob_hs2 =
+        NoiseHandshake::new_initiator_pinned(&mobile_x_secret, &host_x_pub, "host-mac-1:2", 2)
+            .unwrap();
+    let msg1_b = mob_hs2.write_message(&[]).unwrap();
+    let err = reloaded
+        .accept_mobile(&host_x_secret, &cert, &rev_cache, &msg1_b, now)
+        .unwrap_err();
+    assert!(
+        matches!(err, waylode_protocol::ProtocolError::Revoked(ref id) if id == "mob-iphone-1"),
+        "expected Revoked error for locally revoked device, got {err:?}"
+    );
+}
+
+#[test]
+fn revocation_cache_persists_verified_list_and_rejects_tampered_file() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) =
+        build_verified_mobile_fixture(now, vec!["dev-old".into()]);
+    let dir = tempfile::tempdir().unwrap();
+
+    assert!(rev_cache.has_list());
+    rev_cache.save_to_dir(dir.path()).unwrap();
+
+    // Reloading with matching pinned identity pubkey restores the verified list.
+    let loaded = RevocationCache::load_from_dir(
+        dir.path(),
+        identity_pub,
+        super::revocations::DEFAULT_REVOCATION_STALE_TTL,
+        now,
+    );
+    assert!(loaded.has_list());
+    assert!(!loaded.is_stale(now));
+    assert!(loaded.is_revoked("dev-old"));
+
+    // Tampering with the persisted file fails closed to an empty stale cache.
+    let path = dir.path().join(super::revocations::REVOCATION_LIST_FILE);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, raw.replace("dev-old", "dev-tampered")).unwrap();
+    let tampered = RevocationCache::load_from_dir(
+        dir.path(),
+        identity_pub,
+        super::revocations::DEFAULT_REVOCATION_STALE_TTL,
+        now,
+    );
+    assert!(!tampered.has_list());
+    assert!(tampered.is_stale(now));
+}
+
+#[test]
+fn pty_gate_set_host_id_updates_binding_and_clears_old_host_consents() {
+    let now = now_secs();
+    let gate = PtyInputGate::new("waylode-desktop", true, RemoteApprovalPolicy::Allow);
+    let _tok = gate
+        .grant_desktop_consent("sess-1", "mob-1", 300, now)
+        .expect("grant consent");
+    assert_eq!(gate.active_consents(now).len(), 1);
+    assert_eq!(gate.host_id(), "waylode-desktop");
+
+    gate.set_host_id("host_1122334455667788");
+    assert_eq!(gate.host_id(), "host_1122334455667788");
+    assert!(
+        gate.active_consents(now).is_empty(),
+        "changing host_id must invalidate consents minted for the prior host"
+    );
+}

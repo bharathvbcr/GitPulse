@@ -40,7 +40,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_protocol::canonical as proto_canonical;
 use waylode_protocol::crypto::{
@@ -828,7 +828,7 @@ fn wall_now_secs() -> i64 {
 /// Single-owner broker managing presence-gated approval tickets and read-only
 /// human-issuance verification.
 pub struct ApprovalBroker {
-    host_id: String,
+    host_id: RwLock<String>,
     mailbox_root: PathBuf,
     human_ledger: Option<Arc<HumanIssuanceLedger>>,
     presence: Arc<dyn PresenceProvider>,
@@ -849,7 +849,7 @@ impl ApprovalBroker {
         keys: Arc<TrustedApprovalKeyStore>,
     ) -> Self {
         Self {
-            host_id: host_id.into(),
+            host_id: RwLock::new(host_id.into()),
             mailbox_root,
             human_ledger: None,
             presence,
@@ -886,8 +886,21 @@ impl ApprovalBroker {
         self
     }
 
-    pub fn host_id(&self) -> &str {
-        &self.host_id
+    pub fn host_id(&self) -> String {
+        self.host_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Updates the broker's bound host identifier (e.g. after Keychain
+    /// provisioning or key rotation).
+    pub fn set_host_id(&self, new_host_id: impl Into<String>) {
+        let mut guard = self
+            .host_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = new_host_id.into();
     }
 
     pub fn keys(&self) -> &Arc<TrustedApprovalKeyStore> {
@@ -913,7 +926,7 @@ impl ApprovalBroker {
             .by_id
             .len();
         BrokerStatus {
-            host_id: self.host_id.clone(),
+            host_id: self.host_id(),
             remote_approval_active: self.is_remote_approval_active(),
             presence: self.presence.current_presence(),
             pending_tickets: pending,
@@ -1058,9 +1071,10 @@ impl ApprovalBroker {
                 .unwrap_or_else(|| signed.input_sha256.clone())
         };
 
+        let current_host_id = self.host_id();
         let verified_decision = self.keys.verify_decision(
             signed,
-            &self.host_id,
+            &current_host_id,
             &signed.ticket_id,
             &expected_hash,
             now_secs,
@@ -1249,7 +1263,8 @@ impl ApprovalBroker {
 
         guard.next_ticket_seq = guard.next_ticket_seq.saturating_add(1);
         let seq = guard.next_ticket_seq;
-        let ticket_id = format!("{}:tkt-{seq}", self.host_id);
+        let current_host_id = self.host_id();
+        let ticket_id = format!("{current_host_id}:tkt-{seq}");
         let now_secs = wall_now_secs();
         let expires_at =
             now_secs.saturating_add(i64::try_from(wait_duration.as_secs()).unwrap_or(1740));
@@ -1258,7 +1273,7 @@ impl ApprovalBroker {
 
         let summary = ApprovalTicketSummary {
             ticket_id: ticket_id.clone(),
-            host_id: self.host_id.clone(),
+            host_id: current_host_id,
             session_id: req.session_id.clone(),
             dedup_key: dkey.clone(),
             tool_name: req.tool_name.clone(),
