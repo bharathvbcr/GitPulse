@@ -614,7 +614,7 @@
                     data-tone="neutral"
                     title="Read-only inventory — never deleted by branch cleanup"
                   >
-                    {ns.namespace}/* ({ns.count})
+                    {ns.namespace}/{"*"} ({ns.count})
                   </span>
                 {/each}
               </div>
@@ -664,6 +664,7 @@
                   <span class="w-36">Last commit author</span>
                 </div>
 
+                <!-- Justified: delegates Arrow/Page/Home/End keyboard navigation across focusable branch rows inside the virtualized list. -->
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div
                   bind:this={branchListEl}

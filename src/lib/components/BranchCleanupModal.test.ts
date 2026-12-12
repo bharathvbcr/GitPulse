@@ -120,7 +120,7 @@ describe("BranchCleanupModal warnings, non-standard refs, and virtualization", (
     expect(source).toContain("aria-expanded={nonStandardRefsExpanded}");
     expect(source).toContain("Non-standard refs ({inventory.total_refs} read-only)");
     expect(source).toContain("{#each inventory.namespaces as ns (ns.namespace)}");
-    expect(source).toContain("{ns.namespace}/* ({ns.count})");
+    expect(source).toContain('{ns.namespace}/{"*"} ({ns.count})');
   });
 
   it("virtualizes displayedBranches with VirtualList instead of an eager #each loop", () => {
