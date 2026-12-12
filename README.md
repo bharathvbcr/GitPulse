@@ -109,8 +109,9 @@ The [feature reference](docs/FEATURES.md) lists every area.
    ```sh
    xattr -dr com.apple.quarantine /Applications/Waylode.app
    ```
-2. Complete the **9-step interactive walkthrough** on first launch (on `main`; beta.1 has a 6-step one; replay any time
-   from **Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**)
+2. Optionally start the **9-step interactive walkthrough** from the welcome screen
+   (**Take the guided walkthrough**), **Help → Guided Walkthrough…**, or
+   **Settings → Appearance → Guided walkthrough** (on `main`; beta.1 has a 6-step one)
    to explore repositories, the five views, **Fleet** (`⌘⇧F`), **Agents** (`⌘⇧A`), the
    **Terminal Dock** (`⌃\``), Tasks, and `⌘K` power tips.
 3. Review **Privacy & Permissions** (**Help → Privacy & Permissions…** or

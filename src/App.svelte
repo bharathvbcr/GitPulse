@@ -1875,14 +1875,14 @@
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
-    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
+    <div class="gp-welcome flex-1 flex flex-col items-center p-8 bg-background select-none relative overflow-y-auto overflow-x-hidden">
       <!-- Ambient brand glow behind the hero card. -->
       <div
         aria-hidden="true"
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-2xl w-full rounded-2xl border border-edge bg-surface p-8 shadow-float flex flex-col items-center text-center gap-6 relative">
+      <div class="gp-welcome-card gp-glass gp-view my-auto max-w-2xl w-full rounded-2xl border border-edge bg-surface p-8 shadow-float flex flex-col items-center text-center gap-6 relative">
         <div class="flex flex-col items-center text-center gap-2">
           <Logo size={48} variant="badge" animated />
           <h1 class="text-lg font-semibold tracking-tight text-textPrimary mt-2">Welcome to Waylode</h1>

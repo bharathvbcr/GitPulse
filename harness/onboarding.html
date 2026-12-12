@@ -55,6 +55,7 @@
   };
   resetHostPlatformForTests({ os: "macos", dock_hiding: true });
   if (params.get("theme") === "light") document.documentElement.classList.add("light");
+  tour.initialize();
   await mountTour();
   if (!params.has("check")) {
     picker = "open";
@@ -72,7 +73,7 @@
     const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
-      check("first launch stays closed", () => !body());
+      check("first launch stays closed", () => !body() && get(tour).status === "deferred" && !get(tour).open);
       await click("Walkthrough");
       for (let i = 0; i < 40 && !body(); i++) await settle();
       check("walkthrough opens on demand", () => body());
