@@ -10,13 +10,12 @@
 //! under Tailscale's own ACL policy and Waylode's strict zero-TOFU host-key
 //! verification.
 
-use super::{apply_no_window, valid_ssh_destination};
+use super::valid_ssh_destination;
+use crate::engine::process::{build_capture_command, is_timed_out, run_bounded_capped, Incomplete};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum wall-clock duration allowed for `tailscale status --json`.
 pub const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -126,76 +125,53 @@ fn find_tailscale_binary(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
 
-/// Executes `<binary> status --json` directly (no shell) with bounded timeout
-/// and bounded stdout size.
+/// Executes `<binary> status --json` directly (no shell) through the gated
+/// `engine::process` seam with bounded timeout and bounded stdout size.
 fn run_tailscale_status(binary: &Path, timeout: Duration) -> Result<String, String> {
-    let mut cmd = Command::new(binary);
-    cmd.args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_no_window(&mut cmd);
+    let program = binary.to_string_lossy();
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command(
+        program.as_ref(),
+        &["status", "--json"],
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Could not run tailscale status ({}).", err.kind()))?;
-
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Tailscale status produced no stdout handle.".to_string())?;
-    let mut stderr = child.stderr.take();
-
-    // Drain stdout on a worker thread with a strict byte cap so the child
-    // never blocks on a full pipe while we enforce the wall-clock deadline.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout
-            .by_ref()
-            .take(MAX_TAILSCALE_OUTPUT_BYTES + 1)
-            .read_to_end(&mut buf);
-        res.map(|_| buf)
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(exit)) => break exit,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Timed out waiting for tailscale status.".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(25));
+    let run = match run_bounded_capped(
+        cmd,
+        "tailscale status",
+        timeout,
+        None,
+        MAX_TAILSCALE_OUTPUT_BYTES as usize,
+    ) {
+        Ok(run) => run,
+        Err(err) => {
+            let msg = err.message();
+            if is_timed_out(msg) {
+                return Err("Timed out waiting for tailscale status.".to_string());
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "Failed waiting for tailscale status ({}).",
-                    err.kind()
-                ));
-            }
+            return Err(format!("Could not run tailscale status: {msg}"));
         }
     };
 
-    let buf = match reader.join() {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => return Err(format!("Failed reading tailscale status ({}).", err.kind())),
-        Err(_) => return Err("Failed reading tailscale status output.".to_string()),
-    };
-
-    if (buf.len() as u64) > MAX_TAILSCALE_OUTPUT_BYTES {
-        return Err("Tailscale status output exceeded the 2 MiB safety limit.".to_string());
+    match run.incomplete {
+        Some(Incomplete::OverCap(_)) => {
+            return Err("Tailscale status output exceeded the 2 MiB safety limit.".to_string());
+        }
+        Some(Incomplete::Deadline { .. }) => {
+            return Err("Timed out waiting for tailscale status.".to_string());
+        }
+        Some(Incomplete::Unread(_)) => {
+            return Err("Failed reading tailscale status output.".to_string());
+        }
+        None => {}
     }
 
-    if !status.success() {
-        let mut err_buf = Vec::new();
-        if let Some(ref mut se) = stderr {
-            let _ = se.take(512).read_to_end(&mut err_buf);
-        }
-        let detail = String::from_utf8_lossy(&err_buf)
+    if !run.success {
+        let detail = String::from_utf8_lossy(&run.stderr)
             .lines()
             .next()
             .unwrap_or("")
@@ -207,7 +183,8 @@ fn run_tailscale_status(binary: &Path, timeout: Duration) -> Result<String, Stri
         return Err(format!("Tailscale is unavailable: {detail}"));
     }
 
-    String::from_utf8(buf).map_err(|_| "Tailscale status output was not valid UTF-8.".to_string())
+    String::from_utf8(run.stdout)
+        .map_err(|_| "Tailscale status output was not valid UTF-8.".to_string())
 }
 
 #[derive(Debug, Deserialize)]
