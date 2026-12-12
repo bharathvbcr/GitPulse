@@ -3,6 +3,8 @@
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
 
+import type { Omissions } from "../diff/turnCheckpoints";
+
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
@@ -213,12 +215,21 @@ export interface BackgroundTask {
   readonly since: number | null;
 }
 
+export interface RestoreUndoInfo {
+  readonly repoPath: string;
+  readonly turn: number;
+  readonly opSnapshotRef: string;
+  readonly opSnapshotSeq: number;
+  undone: boolean;
+}
+
 export interface NoticeItem {
   readonly kind: "notice";
   readonly id: string;
   readonly turn: number;
   readonly tone: "info" | "warn" | "error";
   readonly text: string;
+  readonly undoRestore?: RestoreUndoInfo;
 }
 
 export interface TurnSummary {
@@ -259,6 +270,26 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export type TurnCheckpointEventKind = "turn_start" | "turn_end";
+
+export type TurnCheckpointOutcome = "captured" | "unchanged" | "coalesced" | "skipped" | "failed";
+
+/** One `mavi_turn_checkpoint` capture record emitted by the host at a turn boundary. */
+export interface TurnCheckpointRecord {
+  readonly turn: number;
+  readonly event: TurnCheckpointEventKind;
+  readonly outcome: TurnCheckpointOutcome;
+  readonly checkpointId: string | null;
+  readonly refName: string | null;
+  readonly omissions: Omissions | null;
+  readonly reason: string | null;
+}
+
+export interface TurnCheckpoints {
+  start?: TurnCheckpointRecord;
+  end?: TurnCheckpointRecord;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -277,6 +308,7 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  turnCheckpoints: Record<number, TurnCheckpoints>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

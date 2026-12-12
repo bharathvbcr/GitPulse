@@ -11,9 +11,12 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  undoTurnCheckpointRestore,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -80,6 +83,61 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("reads and saves TurnCheckpointSettings and undoes op snapshots", async () => {
+    invoke.mockReset();
+    invoke
+      .mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ enabled: true })
+      .mockResolvedValueOnce({
+        entries: [
+          {
+            seq: 11,
+            op_ref: "refs/gitpulse/ops/11",
+            snapshot_oid: "aaaa",
+            created_at: 1,
+            command: "turn_checkpoint.restore",
+            head_ref: "refs/heads/main",
+            head_oid: "bbbb",
+            stash_oid: null,
+            refs: [{ refname: "refs/heads/main", oid: "bbbb", current_oid: "bbbb" }],
+          },
+        ],
+        total: 1,
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        policy: {},
+        output: {
+          seq: 11,
+          op_ref: "refs/gitpulse/ops/11",
+          restored_refs: 1,
+          head_before: "bbbb",
+          head_after: "bbbb",
+        },
+      });
+
+    expect(await getTurnCheckpointSettings()).toEqual({ enabled: false });
+    expect(await saveTurnCheckpointSettings({ enabled: true })).toEqual({ enabled: true });
+    const undone = await undoTurnCheckpointRestore("/tmp/repo", 11);
+    expect(undone.seq).toBe(11);
+    expect(invoke).toHaveBeenNthCalledWith(1, "cmd_turn_checkpoint_settings");
+    expect(invoke).toHaveBeenNthCalledWith(2, "cmd_turn_checkpoint_settings_save", {
+      settings: { enabled: true },
+    });
+    expect(invoke).toHaveBeenNthCalledWith(3, "cmd_list_op_snapshots", {
+      repoPath: "/tmp/repo",
+      limit: 50,
+    });
+    expect(invoke).toHaveBeenNthCalledWith(4, "cmd_undo_op_snapshot", {
+      repoPath: "/tmp/repo",
+      plan: {
+        seq: 11,
+        expected_refs: [{ refname: "refs/heads/main", expected_oid: "bbbb" }],
+        confirm_dirty: true,
+      },
+    });
   });
 });
 

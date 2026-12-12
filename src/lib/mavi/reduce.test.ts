@@ -210,6 +210,47 @@ describe("approvals and live changes", () => {
     expect(changes[0]!.edits[0]!.hunks[0]!.newStart).toBe(3);
     expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 2, added: 1, removed: 1 });
   });
+
+  it("reduces mavi_turn_checkpoint events into ThreadState.turnCheckpoints", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "refactor", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_start",
+        outcome: "captured",
+        checkpoint_id: "0000000000000001",
+        ref_name: "refs/gitpulse/turns/abcd1234/0000000000000001",
+        omissions: { untracked_found: 1, untracked_admitted: 1, env_files: 0, secret_flagged: 0, unreadable_or_special: 0, too_large: 0, nested_repos: 0, tool_state: 0, wholesale: null, wholesale_detail: null, cap_files: 5000, cap_bytes: 268435456, found_bytes: 120 },
+        reason: null,
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_end",
+        outcome: "captured",
+        checkpoint_id: "0000000000000002",
+        ref_name: "refs/gitpulse/turns/abcd1234/0000000000000002",
+        omissions: { untracked_found: 2, untracked_admitted: 1, env_files: 1, secret_flagged: 0, unreadable_or_special: 0, too_large: 0, nested_repos: 0, tool_state: 0, wholesale: null, wholesale_detail: null, cap_files: 5000, cap_bytes: 268435456, found_bytes: 240 },
+        reason: null,
+      }),
+    );
+    expect(state.turnCheckpoints[1]?.start?.refName).toBe("refs/gitpulse/turns/abcd1234/0000000000000001");
+    expect(state.turnCheckpoints[1]?.end).toMatchObject({
+      turn: 1,
+      event: "turn_end",
+      outcome: "captured",
+      checkpointId: "0000000000000002",
+      refName: "refs/gitpulse/turns/abcd1234/0000000000000002",
+      reason: null,
+    });
+    expect(state.turnCheckpoints[1]?.end?.omissions?.env_files).toBe(1);
+  });
 });
 
 describe("rows", () => {

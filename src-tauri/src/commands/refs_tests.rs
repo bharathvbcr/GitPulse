@@ -120,4 +120,40 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         )
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
+
+    // Active Mavi turn in Working or Approval must block restore until Idle.
+    crate::mavi::session::set_test_active_turn_phase(
+        &wt,
+        Some(crate::mavi::session::MaviPhase::Working),
+    );
+    let working_err = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo.to_str().unwrap().to_string(),
+        Some(wt_str.clone()),
+        wt_ref.clone(),
+        Some(true),
+    ))
+    .expect_err("restore must be refused while Mavi is working");
+    assert!(working_err.message.contains("running a turn"));
+
+    crate::mavi::session::set_test_active_turn_phase(
+        &wt,
+        Some(crate::mavi::session::MaviPhase::Approval),
+    );
+    let approval_err = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo.to_str().unwrap().to_string(),
+        Some(wt_str.clone()),
+        wt_ref.clone(),
+        Some(true),
+    ))
+    .expect_err("restore must be refused while Mavi is waiting for approval");
+    assert!(approval_err.message.contains("waiting for approval"));
+
+    crate::mavi::session::set_test_active_turn_phase(&wt, None);
+    let allowed = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo.to_str().unwrap().to_string(),
+        Some(wt_str),
+        wt_ref,
+        Some(true),
+    ));
+    assert!(allowed.is_ok(), "restore should succeed once Mavi is idle");
 }

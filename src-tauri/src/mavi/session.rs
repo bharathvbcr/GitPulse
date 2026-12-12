@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -360,6 +360,7 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
+        register_live_session(&session);
         // Earlier turns of a resumed conversation go first in the ring, so a
         // page replays them like any other lines, and the next turn continues
         // their numbering.
@@ -501,6 +502,7 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
+        register_live_session(&session);
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
@@ -900,6 +902,12 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let start_checkpoint = capture_local_turn_checkpoint(
+            &self.target,
+            &self.id,
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            Some(text.trim()),
+        );
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -926,6 +934,9 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
+        if let Some(cp) = start_checkpoint {
+            self.note("mavi_turn_checkpoint", turn_checkpoint_event(turn, &cp));
+        }
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
@@ -1656,13 +1667,30 @@ impl Session {
         }
     }
 
-    /// Fingerprints the worktree again and records what moved during the turn,
-    /// off the processor thread (git status can take seconds).
+    /// Fingerprints the worktree again, records what moved during the turn,
+    /// and captures a `TurnEnd` checkpoint when enabled for local worktrees —
+    /// all off the processor thread (git status/staging can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
         let Some(baseline) = baseline else {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
+            }
+            if !no_repo && matches!(self.target, MaviTarget::Local { .. }) {
+                let target = self.target.clone();
+                let me = Arc::clone(self);
+                let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+                    let label = format!("Mavi turn {turn}");
+                    if let Some(cp) = capture_local_turn_checkpoint(
+                        &target,
+                        &me.id,
+                        crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                        Some(&label),
+                    ) {
+                        me.note("mavi_turn_checkpoint", turn_checkpoint_event(turn, &cp));
+                    }
+                    me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
+                });
             }
             return;
         };
@@ -1686,9 +1714,127 @@ impl Session {
                     );
                 }
             }
+            let label = format!("Mavi turn {turn}");
+            if let Some(cp) = capture_local_turn_checkpoint(
+                &target,
+                &me.id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                Some(&label),
+            ) {
+                me.note("mavi_turn_checkpoint", turn_checkpoint_event(turn, &cp));
+            }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Live local Mavi sessions tracked weakly so `cmd_restore_turn_checkpoint`
+/// can refuse restores while an agent turn or approval is active in that worktree.
+fn live_sessions() -> &'static Mutex<Vec<Weak<Session>>> {
+    static LIVE: OnceLock<Mutex<Vec<Weak<Session>>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_live_session(session: &Arc<Session>) {
+    let mut list = live_sessions().lock().unwrap_or_else(|p| p.into_inner());
+    list.retain(|weak| weak.strong_count() > 0);
+    list.push(Arc::downgrade(session));
+}
+
+#[cfg(test)]
+fn test_phase_overrides() -> &'static Mutex<Vec<(PathBuf, MaviPhase)>> {
+    static OVERRIDES: OnceLock<Mutex<Vec<(PathBuf, MaviPhase)>>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_active_turn_phase(worktree: &Path, phase: Option<MaviPhase>) {
+    let canon = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let mut list = test_phase_overrides()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    list.retain(|(p, _)| *p != canon);
+    if let Some(phase) = phase {
+        list.push((canon, phase));
+    }
+}
+
+/// Returns the active turn phase (`Working` or `Approval`) if a local Mavi
+/// session is currently running a turn or waiting for approval in `worktree`.
+pub(crate) fn active_turn_phase(worktree: &Path) -> Option<MaviPhase> {
+    let target = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    #[cfg(test)]
+    {
+        let overrides = test_phase_overrides()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((_, phase)) = overrides.iter().find(|(p, _)| *p == target) {
+            if matches!(phase, MaviPhase::Working | MaviPhase::Approval) {
+                return Some(*phase);
+            }
+        }
+    }
+    let list = live_sessions().lock().unwrap_or_else(|p| p.into_inner());
+    for weak in list.iter() {
+        let Some(session) = weak.upgrade() else {
+            continue;
+        };
+        let MaviTarget::Local { root } = &session.target else {
+            continue;
+        };
+        let root_path = Path::new(root);
+        let root_canon =
+            std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+        if root_canon != target {
+            continue;
+        }
+        let phase = session.core.lock().unwrap_or_else(|p| p.into_inner()).phase;
+        if matches!(phase, MaviPhase::Working | MaviPhase::Approval) {
+            return Some(phase);
+        }
+    }
+    None
+}
+
+/// Captures a turn checkpoint for a local Mavi thread when `turn_checkpoints.enabled`
+/// is true. SSH threads and disabled configs return `None` without touching Git.
+fn capture_local_turn_checkpoint(
+    target: &MaviTarget,
+    session_id: &str,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    label: Option<&str>,
+) -> Option<crate::engine::turn_checkpoint::CaptureResult> {
+    let MaviTarget::Local { root } = target else {
+        return None;
+    };
+    if !crate::tool_config::turn_checkpoint_settings().enabled {
+        return None;
+    }
+    Some(crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        root,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event,
+            session_id: Some(session_id),
+            label,
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    ))
+}
+
+/// Formats a `mavi_turn_checkpoint` wire event payload from a capture result.
+fn turn_checkpoint_event(
+    turn: u32,
+    result: &crate::engine::turn_checkpoint::CaptureResult,
+) -> Value {
+    json!({
+        "turn": turn,
+        "event": result.event.as_str(),
+        "outcome": result.outcome.as_str(),
+        "checkpoint_id": result.id,
+        "ref_name": result.ref_name,
+        "omissions": result.omissions,
+        "reason": result.reason,
+    })
 }
 
 /// What a turn starts from, given the fingerprint read before it: the

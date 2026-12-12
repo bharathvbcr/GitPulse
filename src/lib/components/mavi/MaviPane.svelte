@@ -52,8 +52,9 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, NoticeItem } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import { restoreMaviTurn, undoMaviRestore } from "../../mavi/restore";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -190,6 +191,43 @@
   });
 
   let moving = $state(false);
+  let restoringTurn = $state<number | null>(null);
+
+  async function refreshRestoredRepo(repoPath: string) {
+    const normalizedRoot = repoPath.replace(/\/+$/, "");
+    const normalizedCurrent = ($currentRepoPath ?? "").replace(/\/+$/, "");
+    if (normalizedRoot && normalizedRoot === normalizedCurrent) {
+      await repoStore.refresh(repoPath);
+    }
+  }
+
+  async function handleRestoreTurn(turn: number) {
+    if (!thread || restoringTurn !== null) return;
+    restoringTurn = turn;
+    try {
+      await restoreMaviTurn(
+        {
+          thread,
+          root,
+          phase: summary?.phase ?? null,
+          turn,
+        },
+        { refreshRepo: refreshRestoredRepo },
+      );
+    } finally {
+      restoringTurn = null;
+    }
+  }
+
+  async function handleUndoRestore(notice: NoticeItem) {
+    if (!thread || restoringTurn !== null) return;
+    restoringTurn = notice.turn;
+    try {
+      await undoMaviRestore(thread, notice, { refreshRepo: refreshRestoredRepo });
+    } finally {
+      restoringTurn = null;
+    }
+  }
 
   async function moveToTerminal() {
     if (!record || moving) return;
@@ -764,6 +802,9 @@
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
+          onRestoreTurn={(turn) => void handleRestoreTurn(turn)}
+          onUndoRestore={(notice) => void handleUndoRestore(notice)}
+          {restoringTurn}
         />
       {/key}
       {#if maviStore.errors[record.key]}

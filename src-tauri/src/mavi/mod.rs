@@ -39,6 +39,7 @@ pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
+pub(crate) use session::active_turn_phase;
 pub use session::MaviBackend;
 use session::{MaviSummary, MaviTarget, Session};
 use std::collections::HashMap;

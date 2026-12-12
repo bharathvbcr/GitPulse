@@ -2,6 +2,13 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../ops/model";
+import type { Guarded } from "../stores/harnessStore";
+
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -67,6 +74,16 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
@@ -93,6 +110,31 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+/**
+ * Reverts a turn-checkpoint restore by invoking `cmd_undo_op_snapshot` against
+ * the pre-restore `refs/gitpulse/ops/*` snapshot sequence number.
+ */
+export async function undoTurnCheckpointRestore(
+  repoPath: string,
+  opSnapshotSeq: number,
+): Promise<OpUndoOutcome> {
+  const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", { repoPath, limit: 50 });
+  const snap = list.entries.find((entry) => entry.seq === opSnapshotSeq);
+  if (!snap) {
+    throw new Error(`Pre-restore snapshot #${opSnapshotSeq} is no longer available.`);
+  }
+  const plan: OpUndoPlan = {
+    seq: snap.seq,
+    expected_refs: snap.refs.map((r) => ({
+      refname: r.refname,
+      expected_oid: r.current_oid,
+    })),
+    confirm_dirty: true,
+  };
+  const guarded = await invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", { repoPath, plan });
+  return guarded.output;
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {
