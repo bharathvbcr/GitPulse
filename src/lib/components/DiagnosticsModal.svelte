@@ -111,18 +111,30 @@
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
-  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
+  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug, Search } from "@lucide/svelte";
 
   let {
     isOpen = false,
     onClose,
     onReportIssue,
+    onOpenInspector,
   }: {
     isOpen?: boolean;
     onClose?: () => void;
     /** Opens the project's new-issue page; the report itself goes on the clipboard. */
     onReportIssue?: () => void;
+    /** Opens the on-demand Provenance & MCP Inspector overlay. */
+    onOpenInspector?: (tab?: "fts" | "mcp") => void;
   } = $props();
+
+  function openProvenanceInspector() {
+    onClose?.();
+    if (onOpenInspector) {
+      onOpenInspector("mcp");
+    } else if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("gitpulse:inspector", { detail: { tab: "mcp" } }));
+    }
+  }
 
   const FILTERS: Array<{ value: SeverityFilter; label: string }> = [
     { value: "all", label: "All" },
@@ -932,6 +944,16 @@
               </button>
             {/if}
             <DiagnosticsBundleCard compact />
+            <button
+              type="button"
+              class="gp-btn"
+              onclick={openProvenanceInspector}
+              data-testid="diagnostics-open-inspector"
+              title="Open Cross-Session FTS5 Search and Live MCP Call Inspector"
+            >
+              <Search size={13} />
+              <span>Provenance &amp; MCP</span>
+            </button>
           </div>
           <div class="flex gap-2">
             <button

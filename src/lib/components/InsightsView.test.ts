@@ -65,4 +65,13 @@ describe("InsightsView", () => {
       });
     }
   });
+
+  it("renders ViewSectionPanel directly with no Provenance & MCP toolbar or bg-surface band above it", () => {
+    expect(source).not.toContain("bg-surface");
+    expect(source).not.toContain("insights-fts-toggle");
+    expect(source).not.toContain("insights-mcp-toggle");
+    expect(source).not.toContain("InsightsSearchInspector");
+    const template = source.slice(source.indexOf("</script>") + "</script>".length).trim();
+    expect(template).toMatch(/^<div class="flex-1 flex flex-col min-h-0">\s*<ViewSectionPanel \{view\} \{section\}>/);
+  });
 });

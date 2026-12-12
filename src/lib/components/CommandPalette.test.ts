@@ -50,6 +50,12 @@ describe("CommandPalette", () => {
     expect(source).toContain("MCP 2.0");
   });
 
+  it("exposes Cross-Session FTS5 Search and Live MCP Call Inspector overlay commands", () => {
+    expect(source).toContain('id: "insights:fts-search"');
+    expect(source).toContain('id: "insights:mcp-inspector"');
+    expect(source).toContain("gitpulse:inspector");
+  });
+
   it("renders LanguageLogo for symbol and file hits", () => {
     expect(source).toContain("LanguageLogo");
     expect(source).toContain("filePath={cmd.filePath}");

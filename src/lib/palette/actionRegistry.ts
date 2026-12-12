@@ -24,7 +24,9 @@ export type RegisteredActionId =
   | "zoom.in"
   | "zoom.out"
   | "zoom.reset"
-  | "repo.refresh";
+  | "repo.refresh"
+  | "inspector.fts"
+  | "inspector.mcp";
 
 export interface RegisteredActionSpec {
   readonly id: RegisteredActionId;
@@ -34,9 +36,9 @@ export interface RegisteredActionSpec {
   run(): void;
 }
 
-function dispatchWindowEvent(name: string) {
+function dispatchWindowEvent(name: string, detail?: unknown) {
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(name));
+    window.dispatchEvent(detail === undefined ? new CustomEvent(name) : new CustomEvent(name, { detail }));
   }
 }
 
@@ -59,6 +61,8 @@ export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActi
   "zoom.out": { id: "zoom.out", label: "Zoom Out", run: () => interfaceStore.zoomOut() },
   "zoom.reset": { id: "zoom.reset", label: "Reset Zoom", run: () => interfaceStore.resetZoom() },
   "repo.refresh": { id: "repo.refresh", label: "Refresh Repository", run: () => void repoStore.refresh() },
+  "inspector.fts": { id: "inspector.fts", label: "Open Cross-Session FTS5 Search", run: () => dispatchWindowEvent("gitpulse:inspector", { tab: "fts" }) },
+  "inspector.mcp": { id: "inspector.mcp", label: "Open Live MCP Call Inspector", run: () => dispatchWindowEvent("gitpulse:inspector", { tab: "mcp" }) },
 };
 
 export function isRegisteredActionId(value: unknown): value is RegisteredActionId {

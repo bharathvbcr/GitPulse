@@ -338,6 +338,15 @@ describe("command catalog and context", () => {
     expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({
       section: "permissions",
     });
+    for (const [id, tab] of [["insights:fts-search", "fts"], ["insights:mcp-inspector", "mcp"]] as const) {
+      const cmd = commands.find(command => command.id === id);
+      expect(cmd, id).toBeDefined();
+      expect(cmd?.closeBefore).toBe(true);
+      expect(cmd?.disabledReason).toBeUndefined();
+      await cmd?.action();
+      expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:inspector");
+      expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({ tab });
+    }
     await helpCommands(() => {}).find(command => command.id === "help_shortcuts")?.action();
     expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:shortcuts");
     await commands.find(command => command.id === "optional_tools_setup")?.action();

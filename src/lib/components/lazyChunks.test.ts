@@ -58,6 +58,7 @@ const DEFERRED = [
   "CommandPalette",
   "ShortcutsModal",
   "DiagnosticsModal",
+  "InsightsSearchInspectorModal",
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
   "InterruptedAgentsNotice",

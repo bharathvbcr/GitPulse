@@ -169,6 +169,7 @@
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
+  const loadInsightsSearchInspectorModal = () => import("./lib/components/InsightsSearchInspectorModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
@@ -251,6 +252,8 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+  let isInspectorOpen = $state(false);
+  let inspectorTab = $state<"fts" | "mcp">("fts");
 
   // The one route to a page of the project's GitHub site: the Help menu and the
   // Diagnostics modal's "Report an issue" both come through here.
@@ -270,6 +273,7 @@
   let settingsMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
+  let inspectorMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
@@ -301,6 +305,7 @@
     if (isSettingsModalOpen) settingsMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
+    if (isInspectorOpen) inspectorMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
@@ -733,6 +738,7 @@
         isSettingsModalOpen ||
         isShortcutsOpen ||
         isDiagnosticsOpen ||
+        isInspectorOpen ||
         isBranchCleanupOpen ||
         get(setupWizard).open,
       onFlushBeforeHibernate: flushBeforeExit,
@@ -795,6 +801,15 @@
     };
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
     track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
+
+    // Command palette, registered actions, and Diagnostics open Provenance & MCP here.
+    const openInspector = (event: Event) => {
+      const tab = (event as CustomEvent<{ tab?: unknown }>).detail?.tab;
+      inspectorTab = tab === "mcp" ? "mcp" : "fts";
+      isInspectorOpen = true;
+    };
+    window.addEventListener("gitpulse:inspector", openInspector);
+    track(() => window.removeEventListener("gitpulse:inspector", openInspector));
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
@@ -2146,6 +2161,9 @@
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
+    {#if inspectorMounted}
+      <LazyMount load={loadInsightsSearchInspectorModal} name="Provenance & MCP Inspector" props={{ isOpen: isInspectorOpen, initialTab: inspectorTab, onClose: () => (isInspectorOpen = false) }} />
+    {/if}
     <LeaderHud />
     <Tooltip />
   </svelte:boundary>
@@ -2156,7 +2174,7 @@
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
+      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose"), onOpenInspector: (tab?: "fts" | "mcp") => { isDiagnosticsOpen = false; inspectorTab = tab === "mcp" ? "mcp" : "fts"; isInspectorOpen = true; } }} />
     {/if}
   </svelte:boundary>
   <Splash />

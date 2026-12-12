@@ -12,7 +12,13 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { initialTab = "fts" }: { initialTab?: "fts" | "mcp" } = $props();
+  let {
+    initialTab = "fts",
+    embedded = false,
+  }: {
+    initialTab?: "fts" | "mcp";
+    embedded?: boolean;
+  } = $props();
 
   let tabOverride = $state<"fts" | "mcp" | null>(null);
   const tab = $derived(tabOverride ?? initialTab);
@@ -31,8 +37,11 @@
   let snapshot = $state<McpInspectorSnapshot | null>(null);
 
   $effect(() => {
-    void initialTab;
+    const nextTab = initialTab;
     tabOverride = null;
+    if (nextTab === "mcp" && !snapshot && !mcpLoading) {
+      void refreshInspector();
+    }
   });
 
   onMount(() => {
@@ -68,7 +77,11 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-3" data-testid="insights-search-inspector" aria-label="Cross-Session Search and MCP Call Inspector">
+<section
+  class={embedded ? "flex flex-col gap-3.5" : "gp-card p-4 flex flex-col gap-3"}
+  data-testid="insights-search-inspector"
+  aria-label="Cross-Session Search and MCP Call Inspector"
+>
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="gp-segmented" role="group" aria-label="Insights diagnostics tool">
       <button

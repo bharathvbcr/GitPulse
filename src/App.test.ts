@@ -135,6 +135,7 @@ const DEFERRED_OVERLAYS = [
   "ShortcutsModal",
   "CommandPalette",
   "DiagnosticsModal",
+  "InsightsSearchInspectorModal",
   "BranchCleanupModal",
   "SetupWizard",
 ];
@@ -165,6 +166,7 @@ describe("App overlay code splitting", () => {
       "settingsMounted",
       "shortcutsMounted",
       "diagnosticsMounted",
+      "inspectorMounted",
       "branchCleanupMounted",
       "setupWizardMounted",
     ]) {

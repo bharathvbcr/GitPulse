@@ -42,6 +42,8 @@ describe("DiagnosticsModal", () => {
     expect(body).toContain("Loading backend diagnostics");
     expect(body).toContain("Review local paths and command output before sharing");
     expect(body).toContain("Clear frontend");
+    expect(body).toContain('data-testid="diagnostics-open-inspector"');
+    expect(body).toContain("Provenance &amp; MCP");
     // The frontend can be empty immediately after a backend crash. Copy must
     // remain available so the durable log can still be exported after relaunch.
     expect(source).not.toContain(

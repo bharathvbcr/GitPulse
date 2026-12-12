@@ -7,6 +7,7 @@ import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
 import { toastStore } from "../stores/toastStore";
 import { buildCommands } from "./catalog";
+import { isRegisteredActionId, runRegisteredAction } from "./actionRegistry";
 
 vi.mock("../codeintel/openSuspects", () => ({ openSuspectsFor: vi.fn() }));
 vi.mock("../ui/workConflicts", () => ({ openConflicts: vi.fn() }));
@@ -104,5 +105,24 @@ describe("palette commands that hand off to the stores and views", () => {
     vi.mocked(copyText).mockResolvedValueOnce(false);
     await find(ready(), "terminal_flicker").action();
     expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "warning" }));
+  });
+
+  it("registers inspector.fts and inspector.mcp actions that open the Provenance & MCP overlay", () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent });
+    try {
+      expect(isRegisteredActionId("inspector.fts")).toBe(true);
+      expect(isRegisteredActionId("inspector.mcp")).toBe(true);
+
+      expect(runRegisteredAction("inspector.fts")).toBe(true);
+      expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:inspector");
+      expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({ tab: "fts" });
+
+      expect(runRegisteredAction("inspector.mcp")).toBe(true);
+      expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:inspector");
+      expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({ tab: "mcp" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
