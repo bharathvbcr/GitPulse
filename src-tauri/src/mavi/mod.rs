@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub(crate) mod policy_gate;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -936,6 +937,255 @@ pub async fn cmd_mavi_summarize(
     off_thread(move || summary::summarize(&state, &workbench, request)).await
 }
 
+/// Outcome of a Manvi `work.verify.task` turn verification run triggered from Mavi.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviTurnVerification {
+    pub turn: u32,
+    pub task_id: String,
+    pub request_id: String,
+    pub state: String,
+    pub outcome: String,
+    pub summary: String,
+    pub degraded: Vec<String>,
+    pub error: Option<String>,
+    pub at_ms: u64,
+}
+
+const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const VERIFY_MAX_POLLS: usize = 120;
+
+fn extract_verification_fields(raw: &serde_json::Value) -> (String, String, String, Vec<String>) {
+    let record = raw.get("record").unwrap_or(raw);
+    let state = record
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("running")
+        .to_owned();
+    let outcome = record
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let summary = record
+        .get("critic_summary")
+        .or_else(|| record.get("summary"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let degraded = record
+        .get("degraded")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    (state, outcome, summary, degraded)
+}
+
+fn normalize_settled_outcome(outcome: &str, degraded: &[String]) -> String {
+    match outcome.to_ascii_lowercase().as_str() {
+        "passed" => {
+            if degraded.is_empty() {
+                "passed".to_owned()
+            } else {
+                "degraded".to_owned()
+            }
+        }
+        "failed" => "failed".to_owned(),
+        "degraded" => "degraded".to_owned(),
+        "" => "could_not_run".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn poll_turn_verification<FStart, FGet, FSleep>(
+    turn: u32,
+    task_id: &str,
+    request_id: &str,
+    max_polls: usize,
+    start_fn: FStart,
+    mut get_fn: FGet,
+    mut sleep_fn: FSleep,
+) -> MaviTurnVerification
+where
+    FStart: FnOnce() -> Result<serde_json::Value, String>,
+    FGet: FnMut() -> Result<serde_json::Value, String>,
+    FSleep: FnMut(),
+{
+    let started = match start_fn() {
+        Ok(value) => value,
+        Err(err) => {
+            return MaviTurnVerification {
+                turn,
+                task_id: task_id.to_owned(),
+                request_id: request_id.to_owned(),
+                state: "could_not_run".to_owned(),
+                outcome: "could_not_run".to_owned(),
+                summary: String::new(),
+                degraded: Vec::new(),
+                error: Some(err),
+                at_ms: session::now_ms(),
+            };
+        }
+    };
+    let (state, outcome, summary, degraded) = extract_verification_fields(&started);
+    if state == "settled" {
+        let normalized = normalize_settled_outcome(&outcome, &degraded);
+        return MaviTurnVerification {
+            turn,
+            task_id: task_id.to_owned(),
+            request_id: request_id.to_owned(),
+            state,
+            outcome: normalized,
+            summary,
+            degraded,
+            error: None,
+            at_ms: session::now_ms(),
+        };
+    }
+
+    for _ in 0..max_polls {
+        sleep_fn();
+        match get_fn() {
+            Ok(value) => {
+                let (state, outcome, summary, degraded) = extract_verification_fields(&value);
+                if state == "settled" {
+                    let normalized = normalize_settled_outcome(&outcome, &degraded);
+                    return MaviTurnVerification {
+                        turn,
+                        task_id: task_id.to_owned(),
+                        request_id: request_id.to_owned(),
+                        state,
+                        outcome: normalized,
+                        summary,
+                        degraded,
+                        error: None,
+                        at_ms: session::now_ms(),
+                    };
+                }
+            }
+            Err(err) => {
+                return MaviTurnVerification {
+                    turn,
+                    task_id: task_id.to_owned(),
+                    request_id: request_id.to_owned(),
+                    state: "could_not_run".to_owned(),
+                    outcome: "could_not_run".to_owned(),
+                    summary: String::new(),
+                    degraded: Vec::new(),
+                    error: Some(err),
+                    at_ms: session::now_ms(),
+                };
+            }
+        }
+    }
+
+    MaviTurnVerification {
+        turn,
+        task_id: task_id.to_owned(),
+        request_id: request_id.to_owned(),
+        state: "could_not_run".to_owned(),
+        outcome: "could_not_run".to_owned(),
+        summary: String::new(),
+        degraded: Vec::new(),
+        error: Some("Timed out waiting for Manvi turn verification to settle.".to_owned()),
+        at_ms: session::now_ms(),
+    }
+}
+
+/// Runs Manvi `work.verify.task` for a task-bound local Mavi thread turn,
+/// polls `work.verify.get` until settled, and emits `mavi_turn_verification`
+/// into the thread timeline.
+#[tauri::command(async)]
+pub async fn cmd_mavi_verify_turn(
+    state: State<'_, MaviState>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+    id: String,
+    turn: u32,
+) -> Result<MaviTurnVerification, IpcError> {
+    let state = state.inner().clone();
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        let root = match &session.target {
+            MaviTarget::Local { root } => root.clone(),
+            MaviTarget::Ssh { .. } => {
+                return Err(CommandError::plain(
+                    "Turn verification is only available for local Mavi threads.",
+                ));
+            }
+        };
+        let binding = crate::ledger::bindings::resolve_binding_readonly(&root, &root)
+            .map_err(|e| CommandError::plain(format!("Could not read task binding: {e}")))?
+            .ok_or_else(|| {
+                CommandError::plain(
+                    "This worktree is not bound to a task, so there is no task verification contract to run.",
+                )
+            })?;
+        let task_id = binding.task_id;
+        let head = crate::workbench::verification_gate::current_head(&root)?;
+        let base =
+            crate::workbench::verification_driver::verification_base(Path::new(&root), &head)?;
+        let request_id = format!("mavi-{id}-t{turn}-{}", session::now_ms());
+
+        let running = MaviTurnVerification {
+            turn,
+            task_id: task_id.clone(),
+            request_id: request_id.clone(),
+            state: "running".to_owned(),
+            outcome: "running".to_owned(),
+            summary: String::new(),
+            degraded: Vec::new(),
+            error: None,
+            at_ms: session::now_ms(),
+        };
+        if let Ok(payload) = serde_json::to_value(&running) {
+            session.note("mavi_turn_verification", payload);
+        }
+
+        let start_input = serde_json::json!({
+            "id": task_id,
+            "request_id": request_id,
+            "worktree": root,
+            "base": base,
+            "head": head,
+        })
+        .to_string();
+        let get_input = serde_json::json!({
+            "id": task_id,
+            "request_id": request_id,
+        })
+        .to_string();
+
+        let settled = poll_turn_verification(
+            turn,
+            &task_id,
+            &request_id,
+            VERIFY_MAX_POLLS,
+            || {
+                workbench
+                    .request("verifications.start", &start_input)
+                    .map_err(|e| e.message)
+            },
+            || {
+                workbench
+                    .request("verifications.get", &get_input)
+                    .map_err(|e| e.message)
+            },
+            || std::thread::sleep(VERIFY_POLL_INTERVAL),
+        );
+        if let Ok(payload) = serde_json::to_value(&settled) {
+            session.note("mavi_turn_verification", payload);
+        }
+        Ok(settled)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1483,73 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn poll_turn_verification_reports_passed_failed_and_degraded() {
+        let mut polls = 0usize;
+        let passed = poll_turn_verification(
+            2,
+            "task-1",
+            "req-1",
+            5,
+            || Ok(serde_json::json!({"state": "running"})),
+            || {
+                polls += 1;
+                if polls < 2 {
+                    Ok(serde_json::json!({"state": "running"}))
+                } else {
+                    Ok(serde_json::json!({
+                        "record": {
+                            "state": "settled",
+                            "outcome": "passed",
+                            "critic_summary": "All checks passed.",
+                            "degraded": []
+                        }
+                    }))
+                }
+            },
+            || {},
+        );
+        assert_eq!(passed.state, "settled");
+        assert_eq!(passed.outcome, "passed");
+        assert_eq!(passed.summary, "All checks passed.");
+        assert_eq!(polls, 2);
+
+        let failed = poll_turn_verification(
+            3,
+            "task-1",
+            "req-2",
+            3,
+            || {
+                Ok(serde_json::json!({
+                    "state": "settled",
+                    "outcome": "failed",
+                    "critic_summary": "Unit tests failed."
+                }))
+            },
+            || unreachable!("already settled on start"),
+            || {},
+        );
+        assert_eq!(failed.outcome, "failed");
+        assert_eq!(failed.summary, "Unit tests failed.");
+
+        let degraded = poll_turn_verification(
+            4,
+            "task-1",
+            "req-3",
+            3,
+            || {
+                Ok(serde_json::json!({
+                    "state": "settled",
+                    "outcome": "passed",
+                    "degraded": ["repo_map_missing"]
+                }))
+            },
+            || unreachable!("already settled on start"),
+            || {},
+        );
+        assert_eq!(degraded.outcome, "degraded");
+        assert_eq!(degraded.degraded, vec!["repo_map_missing".to_owned()]);
     }
 }

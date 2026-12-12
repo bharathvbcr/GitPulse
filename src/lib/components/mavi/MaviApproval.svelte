@@ -11,8 +11,10 @@
    * screen reader starts at the request, but focus alone answers nothing.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import { ShieldAlert, ShieldCheck, ShieldQuestion, Check, X, Copy, LoaderCircle, TriangleAlert } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
+  import type { PolicyStatus, PolicyVerdict } from "../../stores/harnessStore";
+  import { verdictDetail } from "../../stores/harnessStore";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
@@ -53,9 +55,57 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let policy = $derived(tool.approval?.policy ?? null);
+  let gateFailed = $derived(
+    policy !== null && policy.status === "unchecked" && policy.detail_code !== "not_installed",
+  );
+  let allowBlocked = $derived(policy !== null && (policy.status === "blocked" || gateFailed));
+
+  const POLICY_BADGE_LABEL: Record<PolicyStatus, string> = {
+    allowed: "Allowed",
+    demoted: "Demoted",
+    granted: "Granted",
+    widened: "Widened",
+    degraded: "Degraded",
+    warned: "Warned",
+    blocked: "Blocked",
+    unchecked: "Unchecked",
+  };
+
+  function policyTone(v: PolicyVerdict): "ok" | "accent" | "warn" | "danger" | "neutral" {
+    switch (v.status) {
+      case "allowed":
+        return "ok";
+      case "granted":
+        return "accent";
+      case "demoted":
+      case "widened":
+      case "degraded":
+      case "warned":
+        return "warn";
+      case "blocked":
+        return "danger";
+      case "unchecked":
+        return v.detail_code === "not_installed" ? "neutral" : "danger";
+    }
+  }
+
+  function policySummary(v: PolicyVerdict): string {
+    if (v.status === "unchecked" && v.detail_code === "not_installed") {
+      return "Manvi is not installed. This action was not policy-checked and stays manually answerable.";
+    }
+    if (v.status === "unchecked") {
+      return `Manvi policy gate failed closed${v.detail_code ? ` (${v.detail_code})` : ""}${v.detail ? `: ${v.detail}` : "."}`;
+    }
+    if (v.status === "warned" && v.rule) {
+      return v.reason ? `${v.rule}: ${v.reason}` : `Rule ${v.rule} warned on this action.`;
+    }
+    return verdictDetail(v);
+  }
 
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
+    if (decision === "allow" && allowBlocked) return;
     busy = true;
     pendingDecision = decision;
     error = null;
@@ -148,12 +198,47 @@
     {#if tool.parentId}
       <span class="gp-chip shrink-0" data-tone="warn" title="Asked by a subagent the agent started">Subagent</span>
     {/if}
-    {#if tool.approval?.reason && tool.approval.reason !== subject}
+    {#if tool.approval?.reason && tool.approval.reason !== subject && !policy}
       <span class="text-meta text-textMuted truncate ml-auto">{tool.approval.reason}</span>
+    {/if}
+    {#if policy}
+      {@const tone = policyTone(policy)}
+      <span
+        class="gp-chip shrink-0 ml-auto inline-flex items-center gap-1"
+        data-tone={tone}
+        data-policy-status={policy.status}
+        title={policySummary(policy)}
+      >
+        {#if policy.status === "allowed" || policy.status === "granted"}
+          <ShieldCheck size={11} aria-hidden="true" />
+        {:else if policy.status === "blocked" || gateFailed}
+          <ShieldAlert size={11} aria-hidden="true" />
+        {:else}
+          <TriangleAlert size={11} aria-hidden="true" />
+        {/if}
+        <span>{POLICY_BADGE_LABEL[policy.status]}</span>
+      </span>
     {/if}
   </header>
 
   <div class="mavi-approval-body">
+    {#if policy}
+      <p
+        class="text-meta mb-2.5 flex flex-wrap items-center gap-1.5 {policy.status === 'blocked' || gateFailed ? 'text-danger' : policy.status === 'allowed' ? 'text-textMuted' : policy.status === 'unchecked' ? 'text-textMuted' : 'text-warn'}"
+        data-policy-summary
+      >
+        {#if policy.rule}
+          <span>Rule</span>
+          <code class="font-mono text-micro px-1 py-0.5 rounded bg-surface border border-border text-textPrimary">{policy.rule}</code>
+          <span>{policy.reason || policySummary(policy)}</span>
+        {:else}
+          <span>{policySummary(policy)}</span>
+        {/if}
+        {#if policy.degraded.length > 0}
+          <span class="text-micro text-textMuted">({policy.degraded.join(", ")})</span>
+        {/if}
+      </p>
+    {/if}
     {#if bypass && tool.name !== "AskUserQuestion"}
       <p class="text-meta text-textMuted mb-2" data-bypass-note>
         This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.
@@ -218,7 +303,13 @@
         </button>
         <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})">
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          disabled={busy || allowBlocked}
+          onclick={() => answer("allow")}
+          title={allowBlocked ? "Blocked by Manvi policy" : `Allow (${shortcutTextLabel('⌘↵', $hostPlatform.os)})`}
+        >
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}

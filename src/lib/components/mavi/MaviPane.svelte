@@ -762,6 +762,7 @@
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
           onShowTurn={showTurn}
+          onVerifyTurn={record.target.kind === "local" ? (turn) => void maviStore.verifyTurn(record.key, turn) : undefined}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
         />

@@ -264,6 +264,11 @@
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
             />
+            <Toggle
+              label="Auto-verify task turns"
+              checked={maviPrefs.autoVerifyTurns}
+              onchange={(next) => (maviPrefs.autoVerifyTurns = next)}
+            />
           </div>
         </div>
       </div>

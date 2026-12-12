@@ -21,6 +21,7 @@
     CircleX,
     Info,
     LoaderCircle,
+    ShieldCheck,
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
@@ -67,6 +68,7 @@
     summaryError = null,
     onAnswer,
     onShowTurn,
+    onVerifyTurn,
     onOpenFile,
     onOpenAttachment,
     onRegenerateSummary,
@@ -86,6 +88,7 @@
     summaryError?: string | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
+    onVerifyTurn?: (turn: number) => Promise<void> | void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
@@ -428,6 +431,7 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const verification = thread.turnVerifications[end.turn]}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -447,6 +451,45 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if verification}
+              <span
+                class="gp-chip inline-flex items-center gap-1"
+                data-tone={verification.outcome === "passed" ? "ok" : verification.outcome === "failed" || verification.outcome === "could_not_run" ? "danger" : verification.outcome === "degraded" ? "warn" : "accent"}
+                data-turn-verification={verification.outcome}
+                title={verification.error || verification.summary || `Manvi verification: ${verification.outcome}`}
+              >
+                {#if verification.outcome === "running"}
+                  <LoaderCircle size={11} class="animate-spin" aria-hidden="true" />
+                  <span>Verifying…</span>
+                {:else if verification.outcome === "passed"}
+                  <ShieldCheck size={11} aria-hidden="true" />
+                  <span>Passed</span>
+                {:else if verification.outcome === "failed"}
+                  <CircleX size={11} aria-hidden="true" />
+                  <span>Failed</span>
+                {:else if verification.outcome === "degraded"}
+                  <TriangleAlert size={11} aria-hidden="true" />
+                  <span>Degraded</span>
+                {:else}
+                  <TriangleAlert size={11} aria-hidden="true" />
+                  <span>Couldn't verify</span>
+                {/if}
+              </span>
+            {/if}
+            {#if !end.history && onVerifyTurn && files?.boundTaskId && verification?.outcome !== "running"}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-verify-turn-btn"
+                onclick={() => onVerifyTurn?.(end.turn)}
+                title="Run Manvi verification for this task-bound turn"
+              >
+                <ShieldCheck size={12} class="text-ok" aria-hidden="true" />
+                <span>Verify turn</span>
+              </button>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">

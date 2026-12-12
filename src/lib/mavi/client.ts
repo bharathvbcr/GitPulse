@@ -14,6 +14,7 @@ import type {
   MaviProbe,
   MaviReplay,
   MaviSummary,
+  MaviTurnVerification,
   MaviWorkSummary,
   SummarizeRequest,
 } from "./types";
@@ -85,6 +86,7 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  verifyTurn: (id: string, turn: number) => invoke<MaviTurnVerification>("cmd_mavi_verify_turn", { id, turn }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {
