@@ -17,6 +17,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 import {
   EXIT_SCRATCH_NOT_REMOVED,
   EXIT_TREE_UNSTABLE,
@@ -46,6 +47,27 @@ import {
  */
 const workflow = (name: string) =>
   readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
+
+/** Active `run` commands of a workflow job, parsed from YAML so commented-out steps are excluded. */
+function jobRunCommands(workflowName: string, jobId: string): string[] {
+  const root = parseWorkflowYaml(workflow(workflowName));
+  if (!(root instanceof Map)) return [];
+  const jobs = root.get("jobs");
+  if (!(jobs instanceof Map)) return [];
+  const job = jobs.get(jobId);
+  if (!(job instanceof Map)) return [];
+  const steps = job.get("steps");
+  if (!Array.isArray(steps)) return [];
+  const commands: string[] = [];
+  for (const step of steps) {
+    if (!(step instanceof Map)) continue;
+    const run = step.get("run");
+    if (run && typeof run === "object" && "kind" in run && run.kind === "scalar") {
+      commands.push(run.value.trim());
+    }
+  }
+  return commands;
+}
 
 /**
  * package.json script names a workflow (or a command line) invokes: `bun run x`.
@@ -172,8 +194,8 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const line = commandLine(gate!);
     expect(line).toBe(`cargo test --manifest-path ${manifest} --locked --no-fail-fast -- --test-threads=1`);
     expect(gate!.covers).toEqual([line]);
-    expect(workflow("ci.yml")).toContain(line);
-    expect(workflow("release.yml")).toContain(line);
+    expect(jobRunCommands("ci.yml", "rust-test-protocol")).toContain(line);
+    expect(jobRunCommands("release.yml", "tests")).toContain(line);
   });
 
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
