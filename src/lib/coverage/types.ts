@@ -2,6 +2,12 @@ export interface CoverageTotals {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number | null;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number | null;
 }
 
 export interface CoverageFamilyStatus {
@@ -40,6 +46,12 @@ export interface FileCoverageSummary {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number | null;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number | null;
 }
 
 export interface CoveredLine {
@@ -64,6 +76,12 @@ export interface CoverageLanguageSplit {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number | null;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number | null;
 }
 
 /**
