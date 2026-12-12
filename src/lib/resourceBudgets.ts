@@ -70,6 +70,40 @@ export function prewarmTabLimit(
   return PREWARM_TABS[profile.tier] ?? 0;
 }
 
+export type ProfileTierName = "compact" | "standard" | "roomy";
+
+/**
+ * Frontend-only appearance caps by memory tier. Not a field of
+ * `ResourceBudgets` (the backend does not send them): compact hosts (8 GiB or
+ * less) skip animated wallpaper layers and floating backdrop-filter blur to
+ * avoid GPU compositing stalls, standard hosts cap float blur at 18px, and
+ * roomy hosts keep the shipped 34px float blur and full wallpaper motion.
+ */
+export interface AppearanceTierCaps {
+  /** Maximum floating backdrop-filter blur radius in px; 0 disables blur. */
+  readonly floatBlurMaxPx: number;
+  /** Whether animated wallpaper layers may run on this tier. */
+  readonly wallpaperMotionAllowed: boolean;
+}
+
+export const APPEARANCE_TIER_CAPS: Readonly<Record<ProfileTierName, AppearanceTierCaps>> = {
+  compact: { floatBlurMaxPx: 0, wallpaperMotionAllowed: false },
+  standard: { floatBlurMaxPx: 18, wallpaperMotionAllowed: true },
+  roomy: { floatBlurMaxPx: 34, wallpaperMotionAllowed: true },
+};
+
+/**
+ * Appearance caps for `profile`. Before the backend has reported a profile
+ * (`null`), treat the host as `compact`, matching `COMPACT_BUDGETS` and
+ * `prewarmTabLimit`.
+ */
+export function appearanceTierCaps(
+  profile: { readonly tier: ProfileTierName } | null | undefined,
+): AppearanceTierCaps {
+  if (profile == null) return APPEARANCE_TIER_CAPS.compact;
+  return APPEARANCE_TIER_CAPS[profile.tier] ?? APPEARANCE_TIER_CAPS.compact;
+}
+
 /** The consumers a profile sizes, each through the one bound it already has. */
 export interface ResourceBudgetTargets {
   slots: { setCap(cap: number): void };

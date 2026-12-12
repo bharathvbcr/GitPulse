@@ -27,7 +27,8 @@
  */
 import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
-import { readHiddenDocument } from "../../runtime/foreground";
+import { bindForegroundChanges, isBackgroundDocument, isHiddenDocument, readBackgroundDocument } from "../../runtime/foreground";
+import { appearanceTierCaps, type ProfileTierName } from "../../resourceBudgets";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
@@ -46,13 +47,13 @@ export const EXPIRY_CHECK_MS = 2_500;
 export const EXPIRY_CHECK_MAX_MS = 5_000;
 
 /**
- * The re-check's host: the shared adaptive timer, background only while the
- * window is HIDDEN. Unfocused but visible still paints the layer, so readings
- * must keep expiring then; hidden draws nothing (the gate removes the layer).
+ * The re-check's host: the shared adaptive timer, paused while the window is
+ * hidden or unfocused (background). Both remove the layer, so readings do not
+ * need to be polled for expiry until the window returns to the foreground.
  */
 function expiryHost(): AdaptiveHost | null {
   const base = browserAdaptiveHost();
-  return base && { ...base, isHidden: () => readHiddenDocument() };
+  return base && { ...base, isHidden: () => readBackgroundDocument() };
 }
 
 export type MotionReason =
@@ -61,9 +62,11 @@ export type MotionReason =
   | "off"
   | "still"
   | "host"
+  | "compact-tier"
   | "reduce-transparency"
   | "reduce-motion"
   | "hidden"
+  | "unfocused"
   | "refused"
   | "unknown"
   | "sensing-off"
@@ -79,9 +82,13 @@ export interface MotionInputs {
   readonly moves: boolean;
   /** Whether wallpapers draw at all here (`native_material`). */
   readonly nativeMaterial: boolean;
+  /** Whether the host's memory tier allows animated wallpapers. Defaults to true when omitted. */
+  readonly tierAllowed?: boolean;
   readonly reduceMotion: boolean;
   readonly reduceTransparency: boolean;
   readonly visible: boolean;
+  /** Whether the window currently has focus. Defaults to true when omitted. */
+  readonly focused?: boolean;
   /** This window refused to play the chosen video (an autoplay policy, an unplayable file). */
   readonly refused: boolean;
   readonly pulse: HostLoadPulse | null;
@@ -142,9 +149,11 @@ export function decideMotion(prev: MotionState, input: MotionInputs): MotionStat
   if (!input.wanted) return held("off");
   if (!input.nativeMaterial) return held("host");
   if (!input.moves) return held("still");
+  if (input.tierAllowed === false) return held("compact-tier");
   if (input.reduceTransparency) return held("reduce-transparency");
   if (input.reduceMotion) return held("reduce-motion");
   if (!input.visible) return held("hidden");
+  if (input.focused === false) return held("unfocused");
   if (input.refused) return held("refused");
   return host.room ? { ...base, play: true, reason: "playing" } : held(host.reason);
 }
@@ -162,12 +171,16 @@ export function motionReasonText(state: MotionState): string | null {
       return "Plugged in and quiet: it starts moving in a few seconds.";
     case "still":
       return "This wallpaper is a still image, so it has nothing to animate.";
+    case "compact-tier":
+      return "Still: wallpaper motion is off on the compact memory tier (8 GiB or less) to keep the Mac responsive.";
     case "reduce-transparency":
       return "Still: transparency is reduced, so the wallpaper is hidden.";
     case "reduce-motion":
       return "Still: Reduce Motion is on.";
     case "hidden":
       return "Still while the window is hidden.";
+    case "unfocused":
+      return "Still while the window is unfocused. It moves again when you return to Waylode.";
     case "refused":
       return "Still: this window wouldn't play the video, so its first frame is shown instead.";
     case "unknown":
@@ -323,6 +336,8 @@ export interface MotionSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
+  /** Backend resource profile for memory-tier gating; `null` before startup counts as `compact`. */
+  readonly resourceProfile?: Readable<{ readonly tier: ProfileTierName } | null>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
   readonly startPulse: () => void;
   readonly doc?: Document | null;
@@ -377,16 +392,22 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     // `html.macos` (main.ts); the menu-bar popover loads these stores but never
     // draws a wallpaper, and must not decode a video nobody can see.
     const drawsHere = get(sources.platform).native_material && root.classList.contains("macos");
-    if (wanted && plan !== null && drawsHere) sources.startPulse();
+    const tierAllowed = sources.resourceProfile
+      ? appearanceTierCaps(get(sources.resourceProfile)).wallpaperMotionAllowed
+      : true;
+    const canRun = wanted && plan !== null && drawsHere && tierAllowed;
+    if (canRun) sources.startPulse();
     state = decideMotion(state, {
       wanted,
       moves: plan !== null,
       nativeMaterial: drawsHere,
+      tierAllowed,
       reduceMotion:
         prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
       reduceTransparency:
         root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
-      visible: doc.visibilityState !== "hidden",
+      visible: !isHiddenDocument(doc),
+      focused: !isBackgroundDocument(doc),
       refused: plan?.kind === "video" && plan.src === refusedSrc,
       pulse: get(sources.pulse),
       pulseAgeMs: pulseAt === null ? null : Math.max(0, now() - pulseAt),
@@ -397,10 +418,10 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
       evaluate();
     });
     setState(state);
-    // Expiry needs a clock only while movement is wanted.
-    if (wanted && plan !== null && drawsHere && stopTimer === null) {
+    // Expiry needs a clock only while movement is wanted and allowed by the tier.
+    if (canRun && stopTimer === null) {
       stopTimer = createAdaptiveTimer(evaluate, EXPIRY_CHECK_MS, expiryHost(), { maxMs: EXPIRY_CHECK_MAX_MS });
-    } else if (!(wanted && plan !== null && drawsHere) && stopTimer !== null) {
+    } else if (!canRun && stopTimer !== null) {
       stopTimer();
       stopTimer = null;
     }
@@ -410,6 +431,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   stops.push(sources.prefs.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
   stops.push(sources.custom.subscribe(() => evaluate()));
+  if (sources.resourceProfile) {
+    stops.push(sources.resourceProfile.subscribe(() => evaluate()));
+  }
   stops.push(
     sources.pulse.subscribe((pulse) => {
       if (pulse !== null) {
@@ -420,8 +444,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     }),
   );
   const onChange = () => evaluate();
-  doc.addEventListener("visibilitychange", onChange);
-  stops.push(() => doc.removeEventListener("visibilitychange", onChange));
+  const frame = view && typeof view.addEventListener === "function" ? view : null;
+  stops.push(bindForegroundChanges(doc, frame, onChange));
   for (const query of [systemReduceMotion, systemReduceTransparency]) {
     if (!query) continue;
     query.addEventListener("change", onChange);

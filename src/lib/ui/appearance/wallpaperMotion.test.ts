@@ -42,9 +42,11 @@ function inputs(over: Partial<MotionInputs> = {}): MotionInputs {
     wanted: true,
     moves: true,
     nativeMaterial: true,
+    tierAllowed: true,
     reduceMotion: false,
     reduceTransparency: false,
     visible: true,
+    focused: true,
     refused: false,
     pulse: quietPulse,
     pulseAgeMs: 100,
@@ -152,9 +154,11 @@ describe("decideMotion: the reader and the window win over the host", () => {
     ["switched off", { wanted: false }, "off"],
     ["no glass material here", { nativeMaterial: false }, "host"],
     ["a still image", { moves: false }, "still"],
+    ["compact memory tier", { tierAllowed: false }, "compact-tier"],
     ["Reduce Transparency", { reduceTransparency: true }, "reduce-transparency"],
     ["Reduce Motion", { reduceMotion: true }, "reduce-motion"],
     ["a hidden window", { visible: false }, "hidden"],
+    ["an unfocused window", { focused: false }, "unfocused"],
     ["a video this window refused to play", { refused: true }, "refused"],
   ];
   for (const [label, change, reason] of cases) {
@@ -171,6 +175,14 @@ describe("decideMotion: the reader and the window win over the host", () => {
     expect(hidden.room).toBe(true);
     expect(feed(hidden, 1).play).toBe(true);
   });
+
+  it("keeps the host's room through an unfocused spell, so it resumes on focus without settling", () => {
+    const unfocused = feed(playing(), 2, { focused: false });
+    expect(unfocused.play).toBe(false);
+    expect(unfocused.reason).toBe("unfocused");
+    expect(unfocused.room).toBe(true);
+    expect(feed(unfocused, 1).play).toBe(true);
+  });
 });
 
 describe("motionReasonText", () => {
@@ -185,7 +197,23 @@ describe("motionReasonText", () => {
   });
 
   it("has a line for every reason a reader can see", () => {
-    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
+    for (const reason of [
+      "playing",
+      "settling",
+      "still",
+      "compact-tier",
+      "reduce-transparency",
+      "reduce-motion",
+      "hidden",
+      "unfocused",
+      "refused",
+      "unknown",
+      "sensing-off",
+      "battery",
+      "thermal",
+      "pressure",
+      "busy",
+    ] as const) {
       expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
     }
   });

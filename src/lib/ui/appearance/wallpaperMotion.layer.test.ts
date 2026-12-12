@@ -1,5 +1,7 @@
 import { get, writable } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetForegroundFocus } from "../../runtime/foreground";
+import type { ProfileTierName } from "../../resourceBudgets";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION } from "./backdrops";
 import {
@@ -116,11 +118,26 @@ class FakeDocument {
   documentElement = new FakeElement("html");
   body: FakeElement | null = new FakeElement("body");
   visibilityState = "visible";
+  focused = true;
   listeners = new Map<string, Set<() => void>>();
+  windowListeners = new Map<string, Set<() => void>>();
   media = { motion: new FakeMedia(), transparency: new FakeMedia() };
   defaultView = {
     matchMedia: (query: string) => (query.includes("motion") ? this.media.motion : this.media.transparency),
+    addEventListener: (type: string, fn: () => void) => {
+      if (!this.windowListeners.has(type)) this.windowListeners.set(type, new Set());
+      this.windowListeners.get(type)?.add(fn);
+    },
+    removeEventListener: (type: string, fn: () => void) => {
+      this.windowListeners.get(type)?.delete(fn);
+    },
+    fire: (type: string) => {
+      for (const fn of this.windowListeners.get(type) ?? []) fn();
+    },
   };
+  hasFocus() {
+    return this.focused;
+  }
   createElement(tag: string) {
     return new FakeElement(tag);
   }
@@ -271,22 +288,53 @@ describe("installWallpaperMotion", () => {
   const pulse = (over: Partial<HostLoadPulse> = {}) =>
     ({ enabled: true, state: "fresh", power: "ac", thermal: "nominal", pressure: "normal", compressor_thrash: false, load_per_core: 0.1, ...over }) as unknown as HostLoadPulse;
 
-  function setup(over: { backdrop?: string; custom?: WallpaperState } = {}) {
+  function setup(over: { backdrop?: string; custom?: WallpaperState; tier?: ProfileTierName | null } = {}) {
     const doc = new FakeDocument();
     doc.documentElement.classes.add("macos");
     const prefs = writable({ backdrop: over.backdrop ?? "neural", wallpaperMotion: true, reduceMotion: false });
     const platform = writable({ native_material: true });
     const custom = writable<WallpaperState>(over.custom ?? NONE);
     const pulses = writable<HostLoadPulse | null>(null);
+    const resourceProfile =
+      "tier" in over
+        ? writable<{ tier: ProfileTierName } | null>(over.tier === null ? null : { tier: over.tier! })
+        : undefined;
     let time = 1_000;
     const startPulse = vi.fn();
-    const sources = { prefs, platform, custom, pulse: pulses, startPulse, doc: asDoc(doc), now: () => time } as unknown as MotionSources;
+    const sources = {
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      ...(resourceProfile ? { resourceProfile } : {}),
+      startPulse,
+      doc: asDoc(doc),
+      now: () => time,
+    } as unknown as MotionSources;
     const stop = installWallpaperMotion(sources);
-    return { doc, prefs, platform, custom, pulses, startPulse, stop, advance: (ms: number) => { time += ms; } };
+    return {
+      doc,
+      prefs,
+      platform,
+      custom,
+      pulses,
+      resourceProfile,
+      startPulse,
+      stop,
+      advance: (ms: number) => {
+        time += ms;
+      },
+    };
   }
 
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  beforeEach(() => {
+    resetForegroundFocus();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    resetForegroundFocus();
+    vi.useRealTimers();
+  });
 
   it("does nothing without a document", () => {
     const stop = installWallpaperMotion({ doc: null } as unknown as MotionSources);
@@ -425,5 +473,112 @@ describe("installWallpaperMotion", () => {
     t.prefs.update((p) => ({ ...p, wallpaperMotion: false }));
     expect(seen).toHaveLength(count);
     t.stop();
+  });
+
+  it("stops motion immediately on window blur, releases video decoders, and resumes on focus", () => {
+    const t = setup({ backdrop: "custom", custom: READY_VIDEO });
+    for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
+    expect(get(wallpaperMotionState)).toMatchObject({ play: true, reason: "playing" });
+    const video = t.doc.layer()?.querySelector("video") as FakeElement;
+    expect(video).not.toBeNull();
+
+    t.doc.focused = false;
+    t.doc.defaultView.fire("blur");
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "unfocused" });
+    expect(t.doc.layer()).toBeNull();
+    expect(t.doc.documentElement.getAttribute(MOTION_ATTRIBUTE)).toBeNull();
+    expect(video.pauses).toBe(1);
+    expect(video.loads).toBe(1);
+    expect(video.getAttribute("src")).toBeNull();
+
+    t.doc.focused = true;
+    t.doc.defaultView.fire("focus");
+    expect(get(wallpaperMotionState)).toMatchObject({ play: true, reason: "playing" });
+    expect(t.doc.layer()?.dataset.wallpaperMotion).toBe("video");
+    expect(t.doc.documentElement.getAttribute(MOTION_ATTRIBUTE)).toBe("");
+    t.stop();
+  });
+
+  it("stays stopped on compact or null resourceProfile and starts when upgraded to standard or roomy", () => {
+    const t = setup({ tier: null });
+    expect(t.startPulse).not.toHaveBeenCalled();
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "compact-tier" });
+    expect(t.doc.layer()).toBeNull();
+
+    t.resourceProfile?.set({ tier: "compact" });
+    for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
+    expect(t.startPulse).not.toHaveBeenCalled();
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "compact-tier" });
+    expect(t.doc.layer()).toBeNull();
+
+    t.resourceProfile?.set({ tier: "standard" });
+    expect(t.startPulse).toHaveBeenCalled();
+    expect(get(wallpaperMotionState)).toMatchObject({ play: true, reason: "playing" });
+    expect(t.doc.layer()?.dataset.wallpaperMotion).toBe("neural");
+
+    t.resourceProfile?.set({ tier: "compact" });
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "compact-tier" });
+    expect(t.doc.layer()).toBeNull();
+    t.stop();
+  });
+
+  it("pauses the expiry timer while the window is unfocused and re-checks on focus", async () => {
+    const winListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    const fireGlobal = (map: Map<string, Set<() => void>>, type: string) => {
+      for (const fn of map.get(type) ?? []) fn();
+    };
+    let focused = true;
+    vi.stubGlobal("window", {
+      setTimeout: (handler: () => void, ms: number) => setTimeout(handler, ms),
+      clearTimeout: (handle: number) => clearTimeout(handle),
+      addEventListener: (type: string, fn: () => void) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)?.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
+      },
+    });
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      hasFocus: () => focused,
+      addEventListener: (type: string, fn: () => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)?.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        docListeners.get(type)?.delete(fn);
+      },
+    });
+    try {
+      const t = setup();
+      for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
+      expect(get(wallpaperMotionState).play).toBe(true);
+
+      focused = false;
+      t.doc.focused = false;
+      fireGlobal(winListeners, "blur");
+      t.doc.defaultView.fire("blur");
+      expect(get(wallpaperMotionState).reason).toBe("unfocused");
+
+      // Advance well past PULSE_EXPIRY_MS while unfocused: timer is paused, so
+      // state stays at "unfocused" (no timer ticks firing while blurred).
+      t.advance(PULSE_EXPIRY_MS + 1_000);
+      await vi.advanceTimersByTimeAsync(PULSE_EXPIRY_MS + 6_000);
+      expect(get(wallpaperMotionState).reason).toBe("unfocused");
+      expect(get(wallpaperMotionState).room).toBe(true);
+
+      // Returning focus resumes the timer and immediately re-checks expiry.
+      focused = true;
+      t.doc.focused = true;
+      fireGlobal(winListeners, "focus");
+      t.doc.defaultView.fire("focus");
+      expect(get(wallpaperMotionState).reason).toBe("unknown");
+      expect(t.doc.layer()).toBeNull();
+      t.stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

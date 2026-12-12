@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
 import {
+  APPEARANCE_TIER_CAPS,
+  appearanceTierCaps,
   applyResourceBudgets,
   bindResourceBudgets,
   COMPACT_BUDGETS,
@@ -11,6 +13,7 @@ import {
   type ResourceBudgets,
   type ResourceBudgetTargets,
 } from "./resourceBudgets";
+import { FLOAT_BLUR_SHIPPED } from "./ui/appearance/apply";
 import { MAX_VISIBLE_SESSIONS } from "./terminal/attendance";
 import { GPU_HIDE_GRACE_MS, gpuPolicy, gpuSlots } from "./terminal/gpuRenderer";
 import { GRAPH_CACHE_LIMIT } from "./stores/graphLimits";
@@ -171,5 +174,31 @@ describe("prewarmTabLimit", () => {
     expect(prewarmTabLimit({ tier: "roomy" }, "warn")).toBe(0);
     expect(prewarmTabLimit({ tier: "roomy" }, "critical")).toBe(0);
     expect(prewarmTabLimit({ tier: "roomy" }, "unavailable")).toBe(1);
+  });
+});
+
+describe("appearanceTierCaps", () => {
+  it("maps compact, standard, and roomy tiers to their float blur and wallpaper motion caps", () => {
+    expect(appearanceTierCaps({ tier: "compact" })).toEqual({
+      floatBlurMaxPx: 0,
+      wallpaperMotionAllowed: false,
+    });
+    expect(appearanceTierCaps({ tier: "standard" })).toEqual({
+      floatBlurMaxPx: 18,
+      wallpaperMotionAllowed: true,
+    });
+    expect(appearanceTierCaps({ tier: "roomy" })).toEqual({
+      floatBlurMaxPx: FLOAT_BLUR_SHIPPED,
+      wallpaperMotionAllowed: true,
+    });
+    expect(APPEARANCE_TIER_CAPS).toEqual({
+      compact: { floatBlurMaxPx: 0, wallpaperMotionAllowed: false },
+      standard: { floatBlurMaxPx: 18, wallpaperMotionAllowed: true },
+      roomy: { floatBlurMaxPx: FLOAT_BLUR_SHIPPED, wallpaperMotionAllowed: true },
+    });
+  });
+
+  it("treats a null profile before startup as compact", () => {
+    expect(appearanceTierCaps(null)).toEqual(APPEARANCE_TIER_CAPS.compact);
   });
 });

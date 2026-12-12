@@ -64,6 +64,7 @@ import {
   type BrandLogoStyle,
 } from "./brandLogo";
 import { readSavedThemes } from "./savedThemes";
+import { appearanceTierCaps, type ProfileTierName } from "../../resourceBudgets";
 
 export type FieldLevel = "off" | "subtle" | "vivid";
 export function isFieldLevel(value: unknown): value is FieldLevel {
@@ -381,6 +382,8 @@ export interface AppearanceContext {
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
   readonly modThemes?: readonly GitPulseTheme[];
+  /** Backend resource profile for memory-tier caps; `null` before startup counts as `compact`. */
+  readonly resourceProfile?: { readonly tier: ProfileTierName } | null;
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -596,9 +599,25 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       });
     }
 
-    const blur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
+    const requestedBlur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
+    const blurCap =
+      context.resourceProfile === undefined
+        ? FLOAT_BLUR_MAX
+        : appearanceTierCaps(context.resourceProfile).floatBlurMaxPx;
+    const blur = Math.min(requestedBlur, blurCap);
     if (blur === 0) attributes["data-float-blur"] = "off";
     else if (blur !== FLOAT_BLUR_SHIPPED) vars["--gp-float-blur"] = `${blur}px`;
+    if (blur < requestedBlur) {
+      const tier = context.resourceProfile?.tier ?? "compact";
+      notes.push({
+        id: "float-blur-tier-cap",
+        tone: "info",
+        text:
+          blur === 0
+            ? `Float blur is turned off on the ${tier} memory tier to keep menus and dialogs responsive.`
+            : `Float blur is capped at ${blur}px on the ${tier} memory tier to keep menus and dialogs responsive.`,
+      });
+    }
 
     if (share !== 1) vars["--mac-hue-gain"] = String(Number((shipped.gain * share).toFixed(3)));
     if (fieldTheme || prefs.fieldHue !== 0) {
@@ -713,6 +732,9 @@ const floorStore = writable<number>(0);
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
+const NO_RESOURCE_PROFILE: Readable<{ readonly tier: ProfileTierName } | null | undefined> = {
+  subscribe: (run) => (run(undefined), () => {}),
+};
 
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
@@ -720,6 +742,8 @@ export interface AppearanceSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
+  /** Backend resource profile for tier-based float blur capping. */
+  readonly resourceProfile?: Readable<{ readonly tier: ProfileTierName } | null>;
   readonly target?: AppearanceTarget | null;
 }
 
@@ -732,16 +756,28 @@ export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    [
+      sources.prefs,
+      sources.theme,
+      sources.platform,
+      sources.customBackdrop ?? NO_CUSTOM_BACKDROP,
+      sources.resourceProfile ?? NO_RESOURCE_PROFILE,
+    ],
+    ([prefs, theme, platform, customBackdrop, resourceProfile]) => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      resourceProfile,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop, resourceProfile }) => {
+    const plan = planAppearance(prefs, {
+      theme,
+      nativeMaterial,
+      customBackdrop,
+      ...(resourceProfile === undefined ? {} : { resourceProfile }),
+    });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.

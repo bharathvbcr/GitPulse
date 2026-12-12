@@ -94,6 +94,41 @@ describe("planAppearance: float blur", () => {
     expect(planAppearance(prefs({ floatBlur: 400 }), mac).vars["--gp-float-blur"]).toBe("40px");
     expect(planAppearance(prefs({ floatBlur: -5 }), mac).attributes["data-float-blur"]).toBe("off");
   });
+
+  it("applies memory-tier float blur caps and emits an info note only when lowering requested blur", () => {
+    const compact = planAppearance(prefs({ floatBlur: 34 }), { ...mac, resourceProfile: { tier: "compact" } });
+    expect(compact.attributes["data-float-blur"]).toBe("off");
+    expect(compact.vars["--gp-float-blur"]).toBeUndefined();
+    expect(compact.notes.find((n) => n.id === "float-blur-tier-cap")).toMatchObject({
+      id: "float-blur-tier-cap",
+      tone: "info",
+    });
+
+    const beforeStartup = planAppearance(prefs({ floatBlur: 34 }), { ...mac, resourceProfile: null });
+    expect(beforeStartup.attributes["data-float-blur"]).toBe("off");
+    expect(beforeStartup.notes.map((n) => n.id)).toContain("float-blur-tier-cap");
+
+    const compactAlreadyOff = planAppearance(prefs({ floatBlur: 0 }), { ...mac, resourceProfile: { tier: "compact" } });
+    expect(compactAlreadyOff.attributes["data-float-blur"]).toBe("off");
+    expect(compactAlreadyOff.notes.map((n) => n.id)).not.toContain("float-blur-tier-cap");
+
+    const standard = planAppearance(prefs({ floatBlur: 34 }), { ...mac, resourceProfile: { tier: "standard" } });
+    expect(standard.attributes["data-float-blur"]).toBeNull();
+    expect(standard.vars["--gp-float-blur"]).toBe("18px");
+    expect(standard.notes.find((n) => n.id === "float-blur-tier-cap")).toMatchObject({
+      id: "float-blur-tier-cap",
+      tone: "info",
+    });
+
+    const standardUnderCap = planAppearance(prefs({ floatBlur: 12 }), { ...mac, resourceProfile: { tier: "standard" } });
+    expect(standardUnderCap.vars["--gp-float-blur"]).toBe("12px");
+    expect(standardUnderCap.notes.map((n) => n.id)).not.toContain("float-blur-tier-cap");
+
+    const roomy = planAppearance(prefs({ floatBlur: 34 }), { ...mac, resourceProfile: { tier: "roomy" } });
+    expect(roomy.attributes["data-float-blur"]).toBeNull();
+    expect(roomy.vars["--gp-float-blur"]).toBeUndefined();
+    expect(roomy.notes.map((n) => n.id)).not.toContain("float-blur-tier-cap");
+  });
 });
 
 describe("planAppearance: material intensity", () => {
@@ -425,6 +460,29 @@ describe("installAppearance", () => {
     store.set(prefs({ density: "compact" }));
     expect(root.attributes.get("data-density")).toBe("comfortable");
   });
+
+  it("reacts to resourceProfile changes without mutating stored prefs", () => {
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ floatBlur: 34 }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const profile = writable<{ tier: "compact" | "standard" | "roomy" } | null>(null);
+    const stop = installAppearance({ prefs: store, theme, platform, resourceProfile: profile, target: root });
+
+    expect(root.attributes.get("data-float-blur")).toBe("off");
+    expect(get(appearanceNotes).map((n) => n.id)).toContain("float-blur-tier-cap");
+
+    profile.set({ tier: "standard" });
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(root.values.get("--gp-float-blur")).toBe("18px");
+
+    profile.set({ tier: "roomy" });
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(root.values.has("--gp-float-blur")).toBe(false);
+    expect(get(appearanceNotes).map((n) => n.id)).not.toContain("float-blur-tier-cap");
+    expect(get(store).floatBlur).toBe(34);
+    stop();
+  });
 });
 
 describe("the wallpaper", () => {
@@ -556,6 +614,10 @@ describe("the wallpaper", () => {
     // Movement is declared only where motion is welcome.
     const motionBlock = css.indexOf("html:not([data-motion=\"reduced\"]) .gp-wallpaper-motion > .gp-wp-drift");
     expect(css.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock)).toBeGreaterThan(-1);
+    expect(css).toContain(
+      'html[data-backdrop-motion]:not([data-motion="reduced"]) .gp-wallpaper-motion > * {\n    will-change: transform, opacity;',
+    );
+    expect(css).not.toMatch(/html:not\(\[data-motion="reduced"\]\) \.gp-wallpaper-motion > \* \{\s*will-change:/);
     expect(css).not.toMatch(/\.gp-wallpaper-motion[^{]*\{[^}]*\bfilter:/);
   });
 });

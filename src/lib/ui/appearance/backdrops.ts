@@ -614,6 +614,7 @@ export const BACKDROP_MOTION: Readonly<Record<BuiltinBackdropId, readonly Motion
     { kind: "fade", texture: "skyline-windows-b", seconds: 6, delay: 2 },
   ],
   warp: [
+    { kind: "drift", texture: "base", seconds: 100 },
     { kind: "rush", texture: "warp-stars", seconds: 4 },
     { kind: "rush", texture: "warp-stars-b", seconds: 4, delay: 2 },
     { kind: "fade", texture: "warp-core", seconds: 3 },

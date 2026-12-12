@@ -611,6 +611,9 @@
         format={(n) => (n === 0 ? "Off" : `${n} px`)}
         oninput={(next) => interfaceStore.setFloatBlur(next)}
       />
+      {#each $appearanceNotes.filter((note) => note.id === "float-blur-tier-cap") as note (note.id)}
+        <p class="text-meta text-textMuted" role="status">{note.text}</p>
+      {/each}
       <p class="text-micro text-textMuted">
         Blur behind menus, popovers and dialogs only. Larger radii cost graphics time; Off draws them without any
         blur.

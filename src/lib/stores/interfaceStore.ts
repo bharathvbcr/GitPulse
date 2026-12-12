@@ -53,7 +53,7 @@ import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
-import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
+import { hostLoadPulse, resourceProfile, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
@@ -1515,6 +1515,7 @@ installAppearance({
   theme: themeStore,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
+  resourceProfile,
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.
@@ -1523,6 +1524,7 @@ installWallpaperMotion({
   platform: hostPlatform,
   custom: customWallpaper,
   pulse: hostLoadPulse,
+  resourceProfile,
   startPulse: startHostLoad,
 });
 installHeaderLabels(interfaceStore);
