@@ -149,6 +149,7 @@
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -1744,7 +1745,7 @@
                     />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "turn-checkpoints"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -1778,6 +1779,9 @@
                   </div>
                   <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
                     <AgentShellReadsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>

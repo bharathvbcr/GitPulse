@@ -204,6 +204,8 @@
     "allow-cmd-hygiene-prepare",
     "allow-cmd-idle-memory-settings",
     "allow-cmd-idle-memory-settings-save",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
     "allow-cmd-idle-memory-status",
     "allow-cmd-inbox-decompose-task",
     "allow-cmd-inbox-post",

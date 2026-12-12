@@ -1,7 +1,13 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
+import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../ops/model";
+import type { Guarded } from "../stores/harnessStore";
+
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -93,6 +99,50 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
+/**
+ * Undoes a turn checkpoint restore using its recorded pre-restore op snapshot
+ * sequence number (`cmd_undo_op_snapshot`). Resolves the snapshot's recorded
+ * refs from `cmd_list_op_snapshots` so CAS ref checks remain intact.
+ */
+export async function undoTurnCheckpointRestore(
+  repoPath: string,
+  opSnapshotSeq: number,
+): Promise<OpUndoOutcome> {
+  const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", { repoPath, limit: 60 });
+  const snap = list.entries.find((entry) => entry.seq === opSnapshotSeq);
+  if (!snap) {
+    throw new Error(`Op snapshot #${opSnapshotSeq} is no longer available.`);
+  }
+  const plan: OpUndoPlan = {
+    seq: snap.seq,
+    expected_refs: snap.refs.map((ref) => ({
+      refname: ref.refname,
+      expected_oid: ref.current_oid,
+    })),
+    confirm_dirty: true,
+  };
+  const result = await invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
+    repoPath,
+    plan,
+  });
+  return result.output;
+}
+
+/** True when a restore error indicates a dirty working tree requiring `force: true`. */
+export function isDirtyWorktreeError(error: unknown): boolean {
+  return ipcErrorKind(error) === "dirty_worktree";
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {
