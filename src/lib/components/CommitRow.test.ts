@@ -74,6 +74,26 @@ describe("CommitRow accessible graph context", () => {
     expect(buttons[1]).toContain(row.summary);
   });
 
+  it("wires commit selection and row focus/blur handlers to the sibling buttons", () => {
+    const copyStart = source.indexOf("<!-- Short SHA with interactive Copy Button -->");
+    const selectStart = source.indexOf("<!-- Commit Summary, Badges, Ref Pills, Author & Timestamp -->");
+    const copyButton = source.slice(copyStart, selectStart);
+    const selectButton = source.slice(selectStart, source.indexOf(">", source.indexOf("<button", selectStart)) + 1);
+
+    expect(copyButton).toContain("onclick={handleCopySha}");
+    expect(copyButton).toContain("onfocus={handleFocus}");
+    expect(copyButton).toContain("onblur={handleBlur}");
+
+    expect(selectButton).toContain("onclick={onSelect}");
+    expect(selectButton).toContain("onfocus={handleFocus}");
+    expect(selectButton).toContain("onblur={handleBlur}");
+  });
+
+  it("updates menuReturnFocusEl on right-click and clears it on close", () => {
+    expect(functionBody(source, "handleContextMenu")).toContain("menuReturnFocusEl =");
+    expect(functionBody(source, "closeMenu")).toContain("menuReturnFocusEl = undefined");
+  });
+
   it("lets native button activation handle Enter and Space", () => {
     const keydown = functionBody(source, "handleKeydown");
     expect(keydown).not.toContain('"Enter"');

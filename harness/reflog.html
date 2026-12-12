@@ -390,6 +390,44 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
   const cut=()=>[...full.querySelectorAll("*")].filter(el=>{if(getComputedStyle(el).webkitLineClamp!=="none")return false;const r=el.getBoundingClientRect();return el.scrollWidth>el.clientWidth+1&&getComputedStyle(el).overflowX!=="visible"||r.right>full.getBoundingClientRect().right+0.5;}).map(el=>el.tagName+":"+el.textContent.trim().slice(0,60));
   check("nothing in a crowded hover card is cut or runs out of it",()=>full&&cut().length===0,()=>JSON.stringify(cut()));
   check("the crowded card shows every ref name, the address and the load hint in full",()=>full&&[...LONG_REFS.map(r=>r.name),"ada.lovelace.with.a.long.address@analytical-engine.example.com","load older history to follow it"].every(t=>full.textContent.replace(/\s+/g," ").includes(t)),()=>full?.textContent.replace(/\s+/g," ").slice(0,400));
+
+  // Behavioral keyboard, focus, and context-menu checks on a mounted CommitRow.
+  {
+   let selects=0,focuses=0,blurs=0;
+   const interactive=host(700);
+   const outside=document.createElement("button");outside.type="button";outside.textContent="outside";lab.appendChild(outside);
+   mount(CommitRow,{target:interactive,props:{row:fixtureRow(7,{summary:"feat: verify keyboard access"}),refs:TIP,onSelect:()=>{selects++;},onFocusRow:()=>{focuses++;},onBlurRow:()=>{blurs++;}}});
+   await tick();
+   const [copyBtn,selectBtn]=[...interactive.querySelectorAll("button")];
+   selectBtn.click();
+   check("activating the commit-select button invokes onSelect",()=>selects===1,()=>`selects=${selects}`);
+   const enterEv=new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true});
+   const spaceEv=new KeyboardEvent("keydown",{key:" ",bubbles:true,cancelable:true});
+   selectBtn.dispatchEvent(enterEv);
+   selectBtn.dispatchEvent(spaceEv);
+   check("Enter and Space on the select button are not canceled by CommitRow",()=>!enterEv.defaultPrevented&&!spaceEv.defaultPrevented,()=>`enter=${enterEv.defaultPrevented}, space=${spaceEv.defaultPrevented}`);
+
+   copyBtn.focus();
+   const focusedCopy=focuses;
+   selectBtn.focus();
+   const blursIntraRow=blurs;
+   outside.focus();
+   check("focusing the copy-SHA button reports row focus, intra-row move does not blur, and leaving the row blurs",()=>focusedCopy===1&&focuses===2&&blursIntraRow===0&&blurs===1,()=>`focusedCopy=${focusedCopy}, focuses=${focuses}, blursIntraRow=${blursIntraRow}, blurs=${blurs}`);
+
+   // Keyboard-opened menu on copyBtn dismissed without Escape, then right-clicked
+   // on selectBtn and dismissed with Escape must restore focus to selectBtn.
+   copyBtn.focus();
+   copyBtn.dispatchEvent(new KeyboardEvent("keydown",{key:"F10",shiftKey:true,bubbles:true,cancelable:true}));
+   await tick();await wait(20);
+   outside.click();
+   await tick();await wait(20);
+   selectBtn.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:120,clientY:120}));
+   await tick();await wait(20);
+   const menu=document.querySelector('[role="menu"]');
+   menu?.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,cancelable:true}));
+   await tick();
+   check("Escape after right-clicking select button restores focus to select button, not an earlier menu trigger",()=>document.activeElement===selectBtn,()=>`active=${document.activeElement?.getAttribute("aria-label")||document.activeElement?.tagName}`);
+  }
   lab.remove();
  }
 

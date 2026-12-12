@@ -159,11 +159,21 @@
   function handleContextMenu(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
+    const clickedButton =
+      e.target instanceof Element ? e.target.closest("button") : null;
+    menuReturnFocusEl =
+      clickedButton instanceof HTMLElement && rowEl?.contains(clickedButton)
+        ? clickedButton
+        : document.activeElement instanceof HTMLElement &&
+            rowEl?.contains(document.activeElement)
+          ? document.activeElement
+          : selectButtonEl;
     openContextMenu(e.clientX, e.clientY);
   }
 
   function closeMenu() {
     isMenuOpen = false;
+    menuReturnFocusEl = undefined;
   }
 
   // One owner for both (branches/commitActions.ts), shared with the details
@@ -194,9 +204,9 @@
   function handleMenuKeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
       e.preventDefault();
+      const returnTarget = menuReturnFocusEl ?? selectButtonEl;
       closeMenu();
-      (menuReturnFocusEl ?? selectButtonEl)?.focus();
-      menuReturnFocusEl = undefined;
+      returnTarget?.focus();
     }
   }
 
@@ -204,7 +214,8 @@
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
       menuReturnFocusEl =
-        document.activeElement instanceof HTMLElement
+        document.activeElement instanceof HTMLElement &&
+        rowEl?.contains(document.activeElement)
           ? document.activeElement
           : selectButtonEl;
       const target = rowEl ?? (e.currentTarget instanceof HTMLElement ? e.currentTarget : null);
@@ -224,6 +235,12 @@
     const el = e.currentTarget;
     if (!(el instanceof HTMLElement)) return;
     onFocusRow?.(rowEl ?? el, isKeyboardFocus(el));
+  }
+
+  function handleBlur(e: FocusEvent) {
+    const next = e.relatedTarget;
+    if (next instanceof Node && rowEl?.contains(next)) return;
+    onBlurRow?.();
   }
 
   $effect(() => {
@@ -266,6 +283,8 @@
   <button
     type="button"
     onclick={handleCopySha}
+    onfocus={handleFocus}
+    onblur={handleBlur}
     class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha cursor-pointer {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
     title="Click to copy full SHA ({row.id})"
     aria-label="Copy full SHA {row.id}"
@@ -284,7 +303,7 @@
     type="button"
     onclick={onSelect}
     onfocus={handleFocus}
-    onblur={() => onBlurRow?.()}
+    onblur={handleBlur}
     aria-pressed={isSelected}
     aria-haspopup="menu"
     aria-expanded={isMenuOpen}
