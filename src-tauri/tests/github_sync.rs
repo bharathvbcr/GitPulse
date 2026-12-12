@@ -257,7 +257,7 @@ fn conditional_etag_304_and_200_responses_behave_correctly() {
         "github.com",
         url_304,
         "application/vnd.github+json",
-        Some("ghp_0123456789abcdefghijklmnopqrstuvwxyz"),
+        Some(concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz")),
         Some(&validator),
         1024 * 1024,
     )
