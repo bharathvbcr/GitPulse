@@ -8,21 +8,23 @@
 //! the very same argv via [`run_pr_review_mutation`].
 
 use super::{
-    api_host_flags, bounded_error, capture_gh_graphql, discover_github_remote,
-    gh_api_error_message, gh_unavailable_reason, probe_gh_cli, validate_gh_body, GitHubRepoRef,
-    PrReviewVerdict,
+    api_host_flags, bounded_error, capture_gh_args, capture_gh_graphql, discover_github_remote,
+    gh_api_error_message, gh_graphql_args, gh_unavailable_reason, probe_gh_cli, validate_gh_body,
+    GitHubRepoRef, PrReviewVerdict,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::process::run_command_in;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Duration;
 
 const PR_REVIEW_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PR_REVIEW_MUTATION_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_NODE_ID_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 1024;
+const MAX_REVIEW_STATE_PAGES: usize = 10;
 
 /// One inline review comment, either inside a published thread or attached to
 /// the viewer's pending GitHub review.
@@ -205,13 +207,14 @@ fn validate_optional_oid(oid: &Option<String>) -> Result<(), CommandError> {
 /// embeds the validated `u64` pull request number directly.
 pub(crate) fn build_review_state_query(number: u64) -> String {
     format!(
-        r#"query($owner: String!, $name: String!) {{
+        r#"query($owner: String!, $name: String!, $threadsCursor: String) {{
   viewer {{ login }}
   repository(owner: $owner, name: $name) {{
     pullRequest(number: {number}) {{
       id
       headRefOid
-      reviewThreads(first: 100) {{
+      reviewThreads(first: 100, after: $threadsCursor) {{
+        pageInfo {{ hasNextPage endCursor }}
         nodes {{
           id
           path
@@ -252,6 +255,7 @@ pub(crate) fn build_review_state_query(number: u64) -> String {
           author {{ login }}
           commit {{ oid }}
           comments(first: 100) {{
+            pageInfo {{ hasNextPage endCursor }}
             nodes {{
               id
               body
@@ -396,10 +400,31 @@ fn extract_graphql_error(value: &Value) -> Option<String> {
     None
 }
 
-/// Parses the JSON output of `build_review_state_query`.
-pub(crate) fn parse_review_state_response(
-    stdout: &str,
-) -> Result<PullRequestReviewState, CommandError> {
+struct ParsedReviewStatePage {
+    state: PullRequestReviewState,
+    next_threads_cursor: Option<String>,
+    next_pending_comments_cursor: Option<String>,
+    thread_side_by_comment: HashMap<String, String>,
+}
+
+fn next_page_cursor(container: &Value, pointer: &str) -> Option<String> {
+    let page_info = container.pointer(pointer)?;
+    let has_next = page_info
+        .get("hasNextPage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !has_next {
+        return None;
+    }
+    page_info
+        .get("endCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn parse_review_state_page(stdout: &str) -> Result<ParsedReviewStatePage, CommandError> {
     let value: Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("Invalid GitHub GraphQL review response: {e}"))?;
     if let Some(err) = extract_graphql_error(&value) {
@@ -429,6 +454,7 @@ pub(crate) fn parse_review_state_response(
         .to_string();
 
     // Parse pending review owned by the authenticated viewer.
+    let mut next_pending_comments_cursor: Option<String> = None;
     let pending_review = pr
         .pointer("/reviews/nodes")
         .and_then(Value::as_array)
@@ -463,6 +489,7 @@ pub(crate) fn parse_review_state_response(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                next_pending_comments_cursor = next_page_cursor(node, "/comments/pageInfo");
                 let comments = node
                     .pointer("/comments/nodes")
                     .and_then(Value::as_array)
@@ -491,10 +518,10 @@ pub(crate) fn parse_review_state_response(
 
     // Build a quick lookup of comment side from threads so pending comments
     // inherit their thread's diffSide if GitHub omits diffSide on the comment.
-    let mut thread_side_by_comment: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut thread_side_by_comment: HashMap<String, String> = HashMap::new();
 
     let mut threads = Vec::new();
+    let next_threads_cursor = next_page_cursor(pr, "/reviewThreads/pageInfo");
     if let Some(nodes) = pr.pointer("/reviewThreads/nodes").and_then(Value::as_array) {
         for node in nodes {
             let Some(id) = node.get("id").and_then(Value::as_str) else {
@@ -587,17 +614,54 @@ pub(crate) fn parse_review_state_response(
         pending
     });
 
-    Ok(PullRequestReviewState {
-        pull_request_id,
-        head_oid,
-        viewer_login,
-        pending_review,
-        threads,
+    Ok(ParsedReviewStatePage {
+        state: PullRequestReviewState {
+            pull_request_id,
+            head_oid,
+            viewer_login,
+            pending_review,
+            threads,
+        },
+        next_threads_cursor,
+        next_pending_comments_cursor,
+        thread_side_by_comment,
     })
 }
 
+/// Parses the JSON output of `build_review_state_query`.
+pub(crate) fn parse_review_state_response(
+    stdout: &str,
+) -> Result<PullRequestReviewState, CommandError> {
+    Ok(parse_review_state_page(stdout)?.state)
+}
+
+fn parse_pending_comments_page(
+    stdout: &str,
+) -> Result<(Vec<PullRequestReviewComment>, Option<String>), CommandError> {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid GitHub GraphQL pending review page: {e}"))?;
+    if let Some(err) = extract_graphql_error(&value) {
+        return Err(err.into());
+    }
+    let Some(node) = value.pointer("/data/node") else {
+        return Ok((Vec::new(), None));
+    };
+    let next_cursor = next_page_cursor(node, "/comments/pageInfo");
+    let comments = node
+        .pointer("/comments/nodes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|c| parse_comment_node(c, "new"))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((comments, next_cursor))
+}
+
 /// Fetches published review threads and any viewer-owned `PENDING` draft review
-/// for pull request `number`.
+/// for pull request `number`, following pagination cursors for large reviews.
 pub fn fetch_pull_request_review_state(
     repo_path: &str,
     number: u64,
@@ -614,13 +678,194 @@ pub fn fetch_pull_request_review_state(
     let query = build_review_state_query(number);
     let out = capture_gh_graphql(&remote, &query, PR_REVIEW_READ_TIMEOUT)?;
     let stdout = out.stdout_text();
-    if out.success {
-        return parse_review_state_response(&stdout);
+    let first_page = if out.success || serde_json::from_str::<Value>(stdout.trim()).is_ok() {
+        parse_review_state_page(&stdout)?
+    } else {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    };
+
+    let mut state = first_page.state;
+    let mut thread_side_by_comment = first_page.thread_side_by_comment;
+    let mut threads_cursor = first_page.next_threads_cursor;
+    let mut page_count = 1usize;
+
+    while let Some(cursor) = threads_cursor.take() {
+        if page_count >= MAX_REVIEW_STATE_PAGES {
+            break;
+        }
+        page_count += 1;
+        let mut args = gh_graphql_args(&remote, &query);
+        push_string_var(&mut args, "threadsCursor", &cursor);
+        let page_out = capture_gh_args(&args, PR_REVIEW_READ_TIMEOUT)?;
+        let page_stdout = page_out.stdout_text();
+        let page = if page_out.success || serde_json::from_str::<Value>(page_stdout.trim()).is_ok()
+        {
+            parse_review_state_page(&page_stdout)?
+        } else {
+            return Err(bounded_error(gh_api_error_message(&page_out)).into());
+        };
+        thread_side_by_comment.extend(page.thread_side_by_comment);
+        state.threads.extend(page.state.threads);
+        threads_cursor = page.next_threads_cursor;
     }
-    if serde_json::from_str::<Value>(stdout.trim()).is_ok() {
-        return parse_review_state_response(&stdout);
+
+    if let (Some(pending), Some(mut pending_cursor)) = (
+        state.pending_review.as_mut(),
+        first_page.next_pending_comments_cursor,
+    ) {
+        let pending_query = r#"query($reviewId: ID!, $cursor: String) {
+  node(id: $reviewId) {
+    ... on PullRequestReview {
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          createdAt
+          updatedAt
+          url
+          state
+          path
+          line
+          originalLine
+          startLine
+          outdated
+          viewerDidAuthor
+          author { login }
+          pullRequestReview { id state }
+          replyTo { id }
+        }
+      }
     }
-    Err(bounded_error(gh_api_error_message(&out)).into())
+  }
+}"#;
+        let mut pending_pages = 1usize;
+        while pending_pages < MAX_REVIEW_STATE_PAGES {
+            pending_pages += 1;
+            let mut args: Vec<String> = vec!["api".into(), "graphql".into()];
+            push_string_var(&mut args, "query", pending_query);
+            push_string_var(&mut args, "reviewId", &pending.id);
+            push_string_var(&mut args, "cursor", &pending_cursor);
+            args.extend(api_host_flags(&remote));
+            let page_out = capture_gh_args(&args, PR_REVIEW_READ_TIMEOUT)?;
+            let page_stdout = page_out.stdout_text();
+            let (more_comments, next_cursor) =
+                if page_out.success || serde_json::from_str::<Value>(page_stdout.trim()).is_ok() {
+                    parse_pending_comments_page(&page_stdout)?
+                } else {
+                    return Err(bounded_error(gh_api_error_message(&page_out)).into());
+                };
+            pending.comments.extend(more_comments);
+            match next_cursor {
+                Some(c) => pending_cursor = c,
+                None => break,
+            }
+        }
+        for comment in &mut pending.comments {
+            if let Some(thread_side) = thread_side_by_comment.get(&comment.id) {
+                comment.side = thread_side.clone();
+            }
+        }
+    }
+
+    Ok(state)
+}
+
+/// Returns all GitHub node IDs targeted by a [`PrReviewMutation`] so they can
+/// be verified against the selected repository before executing the mutation.
+pub(crate) fn mutation_target_node_ids(mutation: &PrReviewMutation) -> Vec<&str> {
+    match mutation {
+        PrReviewMutation::StartPendingReview {
+            pull_request_id, ..
+        } => vec![pull_request_id.trim()],
+        PrReviewMutation::AddPendingThread {
+            pull_request_id,
+            review_id,
+            ..
+        } => vec![pull_request_id.trim(), review_id.trim()],
+        PrReviewMutation::UpdatePendingComment { comment_id, .. }
+        | PrReviewMutation::DeletePendingComment { comment_id } => vec![comment_id.trim()],
+        PrReviewMutation::SubmitPendingReview { review_id, .. }
+        | PrReviewMutation::DiscardPendingReview { review_id } => vec![review_id.trim()],
+        PrReviewMutation::ReplyToThread {
+            thread_id,
+            review_id,
+            ..
+        } => {
+            let mut ids = vec![thread_id.trim()];
+            if let Some(rid) = review_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(rid);
+            }
+            ids
+        }
+        PrReviewMutation::ResolveThread { thread_id }
+        | PrReviewMutation::UnresolveThread { thread_id } => vec![thread_id.trim()],
+    }
+}
+
+pub(crate) fn verify_node_ownership_response(
+    expected_repo_nwo: &str,
+    stdout: &str,
+) -> Result<(), CommandError> {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid GitHub node ownership response: {e}"))?;
+    if let Some(err) = extract_graphql_error(&value) {
+        return Err(err.into());
+    }
+    let Some(node) = value.pointer("/data/node").filter(|v| !v.is_null()) else {
+        return Err("Target review resource could not be resolved on GitHub".into());
+    };
+    let actual_nwo = node
+        .pointer("/repository/nameWithOwner")
+        .or_else(|| node.pointer("/pullRequest/repository/nameWithOwner"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !actual_nwo.eq_ignore_ascii_case(expected_repo_nwo) {
+        return Err("Target review resource does not belong to this repository".into());
+    }
+    Ok(())
+}
+
+/// Verifies that every GitHub node ID referenced by `mutation` belongs to the
+/// selected repository (`remote.owner/remote.name`) before `guard()` or `gh`
+/// executes the mutation.
+pub fn verify_mutation_target_ownership(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    mutation: &PrReviewMutation,
+) -> Result<(), CommandError> {
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let expected_nwo = format!("{}/{}", remote.owner, remote.name);
+    let query = r#"query($id: ID!) {
+  node(id: $id) {
+    ... on PullRequest { repository { nameWithOwner } }
+    ... on PullRequestReview { pullRequest { repository { nameWithOwner } } }
+    ... on PullRequestReviewThread { pullRequest { repository { nameWithOwner } } }
+    ... on PullRequestReviewComment { pullRequest { repository { nameWithOwner } } }
+  }
+}"#;
+    for target_id in mutation_target_node_ids(mutation) {
+        validate_node_id("Target node ID", target_id)?;
+        let mut args: Vec<String> = vec!["api".into(), "graphql".into()];
+        push_string_var(&mut args, "query", query);
+        push_string_var(&mut args, "id", target_id);
+        args.extend(api_host_flags(remote));
+        let out = capture_gh_args(&args, PR_REVIEW_READ_TIMEOUT)?;
+        let stdout = out.stdout_text();
+        if out.success || serde_json::from_str::<Value>(stdout.trim()).is_ok() {
+            verify_node_ownership_response(&expected_nwo, &stdout)?;
+        } else {
+            return Err(bounded_error(gh_api_error_message(&out)).into());
+        }
+    }
+    Ok(())
 }
 
 fn push_string_var(args: &mut Vec<String>, key: &str, value: &str) {
@@ -1387,6 +1632,73 @@ mod tests {
             json,
         )
         .expect_err("GraphQL error must fail");
-        assert!(err.message.contains("one pending review"));
+        assert!(err.message().contains("one pending review"));
+    }
+
+    #[test]
+    fn verifies_node_ownership_against_selected_repository() {
+        let same_repo = r#"{
+          "data": {
+            "node": {
+              "pullRequest": { "repository": { "nameWithOwner": "acme/waylode" } }
+            }
+          }
+        }"#;
+        assert!(verify_node_ownership_response("acme/waylode", same_repo).is_ok());
+
+        let other_repo = r#"{
+          "data": {
+            "node": {
+              "pullRequest": { "repository": { "nameWithOwner": "other/secret-repo" } }
+            }
+          }
+        }"#;
+        let err = verify_node_ownership_response("acme/waylode", other_repo)
+            .expect_err("cross-repo target must be rejected");
+        assert!(err.message().contains("does not belong to this repository"));
+    }
+
+    #[test]
+    fn extracts_pagination_cursors_from_review_state_page() {
+        let json = r#"{
+          "data": {
+            "viewer": { "login": "bharathvbcr" },
+            "repository": {
+              "pullRequest": {
+                "id": "PR_kwDO123",
+                "headRefOid": "9f4c2a1000000000000000000000000000000000",
+                "reviewThreads": {
+                  "pageInfo": { "hasNextPage": true, "endCursor": "cursor_threads_2" },
+                  "nodes": []
+                },
+                "reviews": {
+                  "nodes": [
+                    {
+                      "id": "PRR_pending_1",
+                      "body": "Draft",
+                      "state": "PENDING",
+                      "viewerDidAuthor": true,
+                      "author": { "login": "bharathvbcr" },
+                      "commit": { "oid": "9f4c2a1000000000000000000000000000000000" },
+                      "comments": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": "cursor_pending_2" },
+                        "nodes": []
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let page = parse_review_state_page(json).expect("valid page");
+        assert_eq!(
+            page.next_threads_cursor.as_deref(),
+            Some("cursor_threads_2")
+        );
+        assert_eq!(
+            page.next_pending_comments_cursor.as_deref(),
+            Some("cursor_pending_2")
+        );
     }
 }

@@ -239,9 +239,102 @@ describe("prReviewSession state machine", () => {
     await session.load();
 
     expect(await session.replyToThread("PRRT_open_1", "Good catch!")).toBe(true);
+    expect(mutate).toHaveBeenNthCalledWith(1, "/repo", {
+      kind: "reply_to_thread",
+      thread_id: "PRRT_open_1",
+      review_id: null,
+      body: "Good catch!",
+    });
     expect(session.getState().threads[0]?.comments).toHaveLength(2);
 
     expect(await session.toggleResolveThread("PRRT_open_1", true)).toBe(true);
+    expect(session.getState().threads[0]?.is_resolved).toBe(true);
+  });
+
+  it("flags head drift when pending review commit_oid lags behind current PR head", async () => {
+    const fetchState = vi.fn().mockResolvedValue(
+      sampleState({
+        head_oid: "bbbbbbbb00000000000000000000000000000000",
+        pending_review: {
+          id: "PRR_pending_stale",
+          body: "Saved summary",
+          commit_oid: "aaaaaaaa00000000000000000000000000000000",
+          author: "bharathvbcr",
+          comments: [],
+        },
+      }),
+    );
+    const session = createPrReviewSession(
+      { repoPath: "/repo", number: 184, slug: "acme/waylode" },
+      { fetchState, recordVerdict: vi.fn() },
+    );
+
+    await session.load("bbbbbbbb00000000000000000000000000000000");
+    expect(session.getState().headDrifted).toBe(true);
+  });
+
+  it("reconciles with GitHub when add_pending_thread fails after start_pending_review succeeds", async () => {
+    const createdReview = {
+      id: "PRR_created_1",
+      body: "",
+      commit_oid: "9f4c2a1000000000000000000000000000000000",
+      author: "bharathvbcr",
+      comments: [],
+    };
+    const fetchState = vi
+      .fn()
+      .mockResolvedValueOnce(sampleState({ pending_review: null }))
+      .mockResolvedValueOnce(sampleState({ pending_review: createdReview }));
+
+    const mutate = vi
+      .fn()
+      .mockResolvedValueOnce(okMutation({ review_id: "PRR_created_1", state: "PENDING" }))
+      .mockRejectedValueOnce(new Error("Line is not part of the pull request diff"));
+
+    const session = createPrReviewSession(
+      { repoPath: "/repo", number: 184, slug: "acme/waylode" },
+      { fetchState, mutate, recordVerdict: vi.fn() },
+    );
+    await session.load();
+
+    const ok = await session.addPendingComment({
+      path: "src/app.ts",
+      line: 99,
+      side: "new",
+      body: "Out of hunk",
+    });
+
+    expect(ok).toBe(false);
+    expect(session.getState().pendingReview?.id).toBe("PRR_created_1");
+    expect(session.getState().error).toContain("not part of the pull request diff");
+  });
+
+  it("ignores stale in-flight load results that finish after a thread resolve confirms", async () => {
+    let resolveStaleLoad: (value: PullRequestReviewState) => void = () => {};
+    const staleLoadPromise = new Promise<PullRequestReviewState>((resolve) => {
+      resolveStaleLoad = resolve;
+    });
+    const fetchState = vi
+      .fn()
+      .mockResolvedValueOnce(sampleState())
+      .mockReturnValueOnce(staleLoadPromise);
+    const mutate = vi
+      .fn()
+      .mockResolvedValueOnce(okMutation({ thread_id: "PRRT_open_1", is_resolved: true }));
+
+    const session = createPrReviewSession(
+      { repoPath: "/repo", number: 184, slug: "acme/waylode" },
+      { fetchState, mutate, recordVerdict: vi.fn() },
+    );
+    await session.load();
+
+    const inFlightRefresh = session.load();
+    expect(await session.toggleResolveThread("PRRT_open_1", true)).toBe(true);
+    expect(session.getState().threads[0]?.is_resolved).toBe(true);
+
+    // Stale refresh resolves with is_resolved: false — must not overwrite confirmed state.
+    resolveStaleLoad(sampleState());
+    await inFlightRefresh;
     expect(session.getState().threads[0]?.is_resolved).toBe(true);
   });
 

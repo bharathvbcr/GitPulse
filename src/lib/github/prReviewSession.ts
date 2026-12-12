@@ -130,10 +130,17 @@ export function isStalePendingReviewError(error: unknown): boolean {
   );
 }
 
-function computeDrift(remoteHeadOid: string, expectedHeadOid: string): boolean {
+function computeDrift(
+  remoteHeadOid: string,
+  expectedHeadOid: string,
+  pendingCommitOid?: string | null,
+): boolean {
   const remote = remoteHeadOid.trim().toLowerCase();
   const expected = expectedHeadOid.trim().toLowerCase();
-  return Boolean(remote && expected && remote !== expected);
+  const pendingCommit = (pendingCommitOid ?? "").trim().toLowerCase();
+  if (remote && expected && remote !== expected) return true;
+  const currentHead = remote || expected;
+  return Boolean(pendingCommit && currentHead && pendingCommit !== currentHead);
 }
 
 /** Projects review session state into the three Review Inspector rail tabs. */
@@ -224,13 +231,57 @@ export function createPrReviewSession(
         pullRequestId: remote.pull_request_id,
         remoteHeadOid: remote.head_oid,
         expectedHeadOid: expected,
-        headDrifted: computeDrift(remote.head_oid, expected),
+        headDrifted: computeDrift(
+          remote.head_oid,
+          expected,
+          remote.pending_review?.commit_oid,
+        ),
         viewerLogin: remote.viewer_login,
         pendingReview: remote.pending_review,
         threads: remote.threads,
         error: null,
       };
     });
+  }
+
+  async function reconcileAfterFailure(
+    error: unknown,
+    syncingId: string | null,
+    fallback: (current: PrReviewSessionState) => Partial<PrReviewSessionState>,
+  ) {
+    const msg = errorMessage(error);
+    try {
+      const refreshed = await io.fetchState(params.repoPath, params.number);
+      generation += 1;
+      patch((current) => ({
+        ...current,
+        phase: "ready",
+        pullRequestId: refreshed.pull_request_id,
+        remoteHeadOid: refreshed.head_oid,
+        headDrifted: computeDrift(
+          refreshed.head_oid,
+          current.expectedHeadOid,
+          refreshed.pending_review?.commit_oid,
+        ),
+        viewerLogin: refreshed.viewer_login,
+        pendingReview: refreshed.pending_review,
+        threads: refreshed.threads,
+        syncingIds: syncingId
+          ? current.syncingIds.filter((id) => id !== syncingId)
+          : current.syncingIds,
+        error: msg,
+      }));
+    } catch {
+      patch((current) => ({
+        ...current,
+        ...fallback(current),
+        phase: "ready",
+        syncingIds: syncingId
+          ? current.syncingIds.filter((id) => id !== syncingId)
+          : current.syncingIds,
+        error: msg,
+      }));
+    }
   }
 
   async function runGuardedMutation(mutation: PrReviewMutation): Promise<PrReviewMutationResult> {
@@ -247,7 +298,11 @@ export function createPrReviewSession(
         ...current,
         phase: current.phase === "idle" ? "loading" : current.phase,
         expectedHeadOid: nextExpected,
-        headDrifted: computeDrift(current.remoteHeadOid, nextExpected),
+        headDrifted: computeDrift(
+          current.remoteHeadOid,
+          nextExpected,
+          current.pendingReview?.commit_oid,
+        ),
         error: null,
       };
     });
@@ -321,6 +376,7 @@ export function createPrReviewSession(
           },
     }));
 
+    let createdOrAdoptedReviewId: string | null = null;
     try {
       let reviewId = snapshot?.id ?? null;
       if (!reviewId) {
@@ -332,6 +388,7 @@ export function createPrReviewSession(
             body: "",
           });
           reviewId = started.review_id;
+          if (reviewId) createdOrAdoptedReviewId = reviewId;
         } catch (startError) {
           if (isDuplicatePendingReviewError(startError)) {
             // Another client (e.g. GitHub web) already started a pending review.
@@ -339,6 +396,7 @@ export function createPrReviewSession(
             const refreshed = await io.fetchState(params.repoPath, params.number);
             applyRemoteState(refreshed);
             reviewId = refreshed.pending_review?.id ?? null;
+            if (reviewId) createdOrAdoptedReviewId = reviewId;
             if (!reviewId) throw startError;
           } else {
             throw startError;
@@ -361,6 +419,7 @@ export function createPrReviewSession(
       });
 
       const resolvedId = added.comment_id ?? tempId;
+      generation += 1;
       patch((state) => {
         const baseReview: PendingPullRequestReview = state.pendingReview
           ? { ...state.pendingReview, id: reviewId }
@@ -396,12 +455,19 @@ export function createPrReviewSession(
       });
       return true;
     } catch (error) {
-      patch((state) => ({
-        ...state,
-        phase: "ready",
-        pendingReview: snapshot,
-        syncingIds: state.syncingIds.filter((id) => id !== tempId),
-        error: errorMessage(error),
+      await reconcileAfterFailure(error, tempId, (state) => ({
+        pendingReview: createdOrAdoptedReviewId
+          ? {
+              id: createdOrAdoptedReviewId,
+              body: state.pendingReview?.body ?? "",
+              commit_oid:
+                state.pendingReview?.commit_oid ||
+                state.remoteHeadOid ||
+                state.expectedHeadOid,
+              author: state.pendingReview?.author || state.viewerLogin || "you",
+              comments: (state.pendingReview?.comments ?? []).filter((c) => c.id !== tempId),
+            }
+          : snapshot,
       }));
       return false;
     }
@@ -435,6 +501,7 @@ export function createPrReviewSession(
         comment_id: commentId,
         body: trimmed,
       });
+      generation += 1;
       patch((state) => ({
         ...state,
         phase: "ready",
@@ -450,16 +517,7 @@ export function createPrReviewSession(
       }));
       return true;
     } catch (error) {
-      patch((state) => ({
-        ...state,
-        phase: "ready",
-        pendingReview: snapshot,
-        syncingIds: state.syncingIds.filter((id) => id !== commentId),
-        error: errorMessage(error),
-      }));
-      if (isStalePendingReviewError(error)) {
-        void load();
-      }
+      await reconcileAfterFailure(error, commentId, () => ({ pendingReview: snapshot }));
       return false;
     }
   }
@@ -487,6 +545,7 @@ export function createPrReviewSession(
         kind: "delete_pending_comment",
         comment_id: commentId,
       });
+      generation += 1;
       patch((state) => ({
         ...state,
         phase: "ready",
@@ -494,16 +553,7 @@ export function createPrReviewSession(
       }));
       return true;
     } catch (error) {
-      patch((state) => ({
-        ...state,
-        phase: "ready",
-        pendingReview: snapshot,
-        syncingIds: state.syncingIds.filter((id) => id !== commentId),
-        error: errorMessage(error),
-      }));
-      if (isStalePendingReviewError(error)) {
-        void load();
-      }
+      await reconcileAfterFailure(error, commentId, () => ({ pendingReview: snapshot }));
       return false;
     }
   }
@@ -546,6 +596,7 @@ export function createPrReviewSession(
         review_id: result.review_id,
         reply_to_id: snapshotThreads.find((t) => t.id === threadId)?.comments[0]?.id ?? null,
       };
+      generation += 1;
       patch((state) => ({
         ...state,
         phase: "ready",
@@ -556,13 +607,7 @@ export function createPrReviewSession(
       }));
       return true;
     } catch (error) {
-      patch((state) => ({
-        ...state,
-        phase: "ready",
-        threads: snapshotThreads,
-        syncingIds: state.syncingIds.filter((id) => id !== threadId),
-        error: errorMessage(error),
-      }));
+      await reconcileAfterFailure(error, threadId, () => ({ threads: snapshotThreads }));
       return false;
     }
   }
@@ -587,6 +632,7 @@ export function createPrReviewSession(
           ? { kind: "resolve_thread", thread_id: threadId }
           : { kind: "unresolve_thread", thread_id: threadId },
       );
+      generation += 1;
       patch((state) => ({
         ...state,
         phase: "ready",
@@ -597,13 +643,7 @@ export function createPrReviewSession(
       }));
       return true;
     } catch (error) {
-      patch((state) => ({
-        ...state,
-        phase: "ready",
-        threads: snapshotThreads,
-        syncingIds: state.syncingIds.filter((id) => id !== threadId),
-        error: errorMessage(error),
-      }));
+      await reconcileAfterFailure(error, threadId, () => ({ threads: snapshotThreads }));
       return false;
     }
   }
@@ -640,11 +680,7 @@ export function createPrReviewSession(
       await load();
       return { submitted: true, message: result.output || "Submitted pending review." };
     } catch (error) {
-      const msg = errorMessage(error);
-      patch((state) => ({ ...state, phase: "ready", error: msg }));
-      if (isStalePendingReviewError(error)) {
-        await load();
-      }
+      await reconcileAfterFailure(error, null, () => ({}));
       return { submitted: false };
     }
   }
@@ -677,11 +713,7 @@ export function createPrReviewSession(
       await load();
       return { discarded: true, message: result.output || "Discarded pending review." };
     } catch (error) {
-      const msg = errorMessage(error);
-      patch((state) => ({ ...state, phase: "ready", error: msg }));
-      if (isStalePendingReviewError(error)) {
-        await load();
-      }
+      await reconcileAfterFailure(error, null, () => ({}));
       return { discarded: false };
     }
   }
@@ -697,7 +729,11 @@ export function createPrReviewSession(
       patch((current) => ({
         ...current,
         expectedHeadOid: oid,
-        headDrifted: computeDrift(current.remoteHeadOid, oid),
+        headDrifted: computeDrift(
+          current.remoteHeadOid,
+          oid,
+          current.pendingReview?.commit_oid,
+        ),
       }));
     },
     load,

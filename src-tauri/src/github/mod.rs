@@ -13,8 +13,9 @@ pub mod pr_review;
 pub mod pr_worktree;
 pub use pr_review::{
     fetch_pull_request_review_state, pr_review_mutation_argv, run_pr_review_mutation,
-    PendingPullRequestReview, PrReviewMutation, PrReviewMutationResult, PullRequestReviewComment,
-    PullRequestReviewState, PullRequestReviewThread,
+    verify_mutation_target_ownership, PendingPullRequestReview, PrReviewMutation,
+    PrReviewMutationResult, PullRequestReviewComment, PullRequestReviewState,
+    PullRequestReviewThread,
 };
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]

@@ -9,8 +9,8 @@
     state: PrReviewSessionState;
     open: boolean;
     busy?: boolean;
-    onJumpToLine: (filePath: string, line: number) => void;
-    onSubmitPendingReview: (verdict: PrReviewVerdict, body: string) => Promise<void> | void;
+    onJumpToLine: (filePath: string, line: number, side?: string) => void;
+    onSubmitPendingReview: (verdict: PrReviewVerdict, body: string) => Promise<boolean> | boolean | Promise<void> | void;
     onDiscardPendingReview: () => Promise<void> | void;
     onRefresh: () => Promise<void> | void;
     onCollapse: () => void;
@@ -30,7 +30,21 @@
 
   let activeFilter = $state<"pending" | "open" | "outdated">("pending");
   let summaryBody = $state("");
+  let summaryDirty = $state(false);
+  let syncedReviewId = $state<string | null>(null);
   let verdict = $state<PrReviewVerdict>("comment");
+
+  $effect(() => {
+    const pending = reviewState.pendingReview;
+    const nextId = pending?.id ?? null;
+    if (nextId !== syncedReviewId) {
+      syncedReviewId = nextId;
+      summaryBody = pending?.body ?? "";
+      summaryDirty = false;
+    } else if (!summaryDirty && pending && summaryBody !== pending.body) {
+      summaryBody = pending.body;
+    }
+  });
 
   const sections = $derived(selectInspectorSections(reviewState));
   const pendingCount = $derived(sections.pending.length);
@@ -47,8 +61,11 @@
 
   async function handleSubmit() {
     if (!hasPendingReview || mutating) return;
-    await onSubmitPendingReview(verdict, summaryBody);
-    summaryBody = "";
+    const submitted = await onSubmitPendingReview(verdict, summaryBody);
+    if (submitted === true) {
+      summaryBody = "";
+      summaryDirty = false;
+    }
   }
 </script>
 
@@ -165,7 +182,7 @@
           type="button"
           class="w-full text-left rounded-lg px-2.5 py-2 hover:bg-background/70 transition-colors flex flex-col gap-0.5"
           data-testid="inspector-row"
-          onclick={() => onJumpToLine(row.path, row.line)}
+          onclick={() => onJumpToLine(row.path, row.line, row.side)}
         >
           <div class="flex items-center justify-between gap-2">
             <span class="font-mono text-micro text-accent truncate">{row.path}</span>
@@ -190,6 +207,7 @@
         placeholder="Leave a summary comment…"
         aria-label="Pending review summary for #{number}"
         bind:value={summaryBody}
+        oninput={() => (summaryDirty = true)}
         disabled={mutating || !hasPendingReview}
       ></textarea>
 

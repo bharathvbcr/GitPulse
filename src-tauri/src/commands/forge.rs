@@ -221,6 +221,7 @@ pub async fn cmd_github_pr_review_mutation(
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv = crate::github::pr_review_mutation_argv(&remote, &mutation)?;
+        crate::github::verify_mutation_target_ownership(&repo_path, &remote, &mutation)?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_review_mutation(&repo_path, &argv, &mutation)?;

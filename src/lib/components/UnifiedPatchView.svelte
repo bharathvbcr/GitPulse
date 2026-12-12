@@ -38,7 +38,7 @@
     /** Comment or thread IDs currently syncing with GitHub. */
     syncingIds?: readonly string[];
     /** Target line to expand and scroll into view from the Review Inspector rail. */
-    highlightedTarget?: { filePath: string; line: number; token: number } | null;
+    highlightedTarget?: { filePath: string; line: number; side?: string; token: number } | null;
     onAddGithubComment?: (input: {
       filePath: string;
       line: number;
@@ -167,9 +167,26 @@
     return syncingIds.includes(id);
   }
 
-  function sideMatches(itemSide: string, lineSide: ReviewCommentSide): boolean {
-    if (itemSide === "old") return lineSide === "old";
-    return lineSide !== "old";
+  function matchesLineAndSide(
+    itemSide: string,
+    targetLine: number | null,
+    oldLine: number | null,
+    newLine: number | null,
+    lineSide: ReviewCommentSide,
+  ): boolean {
+    if (targetLine == null) return false;
+    if (lineSide === "old") {
+      return itemSide === "old" && oldLine === targetLine;
+    }
+    if (lineSide === "new") {
+      return itemSide !== "old" && newLine === targetLine;
+    }
+    // Context lines exist on both sides of the diff, so match old-side
+    // comments against oldLine and new-side comments against newLine.
+    if (itemSide === "old") {
+      return oldLine != null && oldLine === targetLine;
+    }
+    return newLine != null && newLine === targetLine;
   }
 
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
@@ -180,23 +197,25 @@
 
   function pendingForLine(
     filePath: string,
-    lineNumber: number,
+    oldLine: number | null,
+    newLine: number | null,
     side: ReviewCommentSide,
   ): PullRequestReviewComment[] {
     return pendingComments.filter((c) => {
       const targetLine = c.line ?? c.original_line;
-      return c.path === filePath && targetLine === lineNumber && sideMatches(c.side, side);
+      return c.path === filePath && matchesLineAndSide(c.side, targetLine, oldLine, newLine, side);
     });
   }
 
   function threadsForLine(
     filePath: string,
-    lineNumber: number,
+    oldLine: number | null,
+    newLine: number | null,
     side: ReviewCommentSide,
   ): PullRequestReviewThread[] {
     return reviewThreads.filter((t) => {
       const targetLine = t.line ?? t.original_line;
-      return t.path === filePath && targetLine === lineNumber && sideMatches(t.side, side);
+      return t.path === filePath && matchesLineAndSide(t.side, targetLine, oldLine, newLine, side);
     });
   }
 
@@ -281,11 +300,22 @@
     const fileKey = `${matchIndex}:${files[matchIndex].path}`;
     expandedMap = { ...expandedMap, [fileKey]: true };
     lineLimits = { ...lineLimits, [fileKey]: MAX_RENDERED_LINES_PER_FILE };
-    const highlightId = `${target.filePath}:${target.line}`;
+    const normalizedSide = target.side === "old" ? "old" : target.side ? "new" : null;
+    const highlightId = normalizedSide
+      ? `${target.filePath}:${normalizedSide}:${target.line}`
+      : `${target.filePath}:${target.line}`;
     activeHighlightKey = highlightId;
     void tick().then(() => {
-      const selector = `[data-diff-line="${CSS.escape(highlightId)}"]`;
-      const row = rootEl?.querySelector<HTMLElement>(selector);
+      const baseKey = CSS.escape(`${target.filePath}:${target.line}`);
+      const sideSelector =
+        normalizedSide === "old"
+          ? `[data-diff-line-old="${baseKey}"]`
+          : normalizedSide === "new"
+            ? `[data-diff-line-new="${baseKey}"]`
+            : null;
+      const row =
+        (sideSelector ? rootEl?.querySelector<HTMLElement>(sideSelector) : null) ??
+        rootEl?.querySelector<HTMLElement>(`[data-diff-line="${baseKey}"]`);
       row?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
     const timer = setTimeout(() => {
@@ -465,18 +495,32 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineKey = `${file.path}:${lineNum}`}
+                      {@const oldLineKey = line.oldLine != null ? `${file.path}:${line.oldLine}` : undefined}
+                      {@const newLineKey = line.newLine != null ? `${file.path}:${line.newLine}` : undefined}
+                      {@const isHighlighted =
+                        activeHighlightKey === lineKey ||
+                        (line.oldLine != null && activeHighlightKey === `${file.path}:old:${line.oldLine}`) ||
+                        (line.newLine != null && activeHighlightKey === `${file.path}:new:${line.newLine}`)}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
-                      {@const linePending = lineNum > 0 ? pendingForLine(file.path, lineNum, side) : []}
-                      {@const lineThreads = lineNum > 0 ? threadsForLine(file.path, lineNum, side) : []}
+                      {@const linePending =
+                        line.oldLine != null || line.newLine != null
+                          ? pendingForLine(file.path, line.oldLine, line.newLine, side)
+                          : []}
+                      {@const lineThreads =
+                        line.oldLine != null || line.newLine != null
+                          ? threadsForLine(file.path, line.oldLine, line.newLine, side)
+                          : []}
                       <div
                         data-diff-line={lineNum > 0 ? lineKey : undefined}
+                        data-diff-line-old={oldLineKey}
+                        data-diff-line-new={newLineKey}
                         class="group flex items-stretch whitespace-pre transition-colors {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
                           : line.kind === 'del'
                             ? 'bg-danger/10 text-text'
                             : line.kind === 'meta'
                               ? 'text-textMuted italic'
-                              : 'text-textMuted'} {activeHighlightKey === lineKey ? 'ring-1 ring-accent bg-accent/15' : ''}"
+                              : 'text-textMuted'} {isHighlighted ? 'ring-1 ring-accent bg-accent/15' : ''}"
                       >
                         {#if canOpenLineComposer && lineNum > 0 && line.kind !== "meta"}
                           <button

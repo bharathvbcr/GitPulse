@@ -186,7 +186,7 @@
   let loadedDiffKey = "";
   let sendingComments = $state(false);
   let inspectorOpen = $state(true);
-  let highlightedTarget = $state<{ filePath: string; line: number; token: number } | null>(null);
+  let highlightedTarget = $state<{ filePath: string; line: number; side?: string; token: number } | null>(null);
 
   const reviewSession = $derived<PrReviewSession>(createPrReviewSession({ repoPath, number, slug }));
   let reviewState = $state<PrReviewSessionState>({
@@ -224,12 +224,12 @@
     reviewCommentsStore.remove(reviewScopeKey, id);
   }
 
-  function jumpToDiffLine(filePath: string, line: number) {
-    highlightedTarget = { filePath, line, token: Date.now() };
+  function jumpToDiffLine(filePath: string, line: number, side?: string) {
+    highlightedTarget = { filePath, line, side, token: Date.now() };
   }
 
-  async function handleSubmitPendingReview(verdict: PrReviewVerdict, body: string) {
-    if (busy || locked) return;
+  async function handleSubmitPendingReview(verdict: PrReviewVerdict, body: string): Promise<boolean> {
+    if (busy || locked) return false;
     busy = true;
     actionError = null;
     try {
@@ -237,9 +237,12 @@
       if (outcome.submitted) {
         onChanged(outcome.message || "Submitted pending review.");
         await load();
+        return true;
       }
+      return false;
     } catch (error) {
       actionError = failure("submit", "the pending review", error);
+      return false;
     } finally {
       busy = false;
     }
@@ -502,7 +505,8 @@
               onSubmitPendingReview={handleSubmitPendingReview}
               onDiscardPendingReview={handleDiscardPendingReview}
               onRefresh={async () => {
-                await Promise.all([loadDiff(true), reviewSession.load(detail?.head_oid ?? "")]);
+                await Promise.all([load(), loadDiff(true)]);
+                await reviewSession.load(detail?.head_oid ?? "");
               }}
               onCollapse={() => (inspectorOpen = false)}
             />
