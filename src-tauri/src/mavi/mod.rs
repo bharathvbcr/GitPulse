@@ -592,6 +592,31 @@ fn start(
             cfg.env = profile.env;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
+        MaviBackend::Manvi => {
+            let manvi_mode = codex::manvi_mode_for_mavi(&mode, request.acknowledged)?;
+            let MaviTarget::Local { root } = &target else {
+                return Err(CommandError::plain("Manvi requires a local worktree."));
+            };
+            let program = match crate::harness::sidecar::resolve_binary() {
+                Some(bin) => bin,
+                None => resolve("manvi").map(|(bin, _)| bin).map_err(|_| {
+                    CommandError::plain(crate::harness::sidecar::resolve_binary_absence())
+                })?,
+            };
+            let cwd = root.clone();
+            let mut cfg = crate::acp::AcpLaunchConfig::new(program, &cwd);
+            cfg.args = vec![
+                "acp".to_owned(),
+                "--stdio".to_owned(),
+                "--mode".to_owned(),
+                manvi_mode.to_owned(),
+            ];
+            if let Some(m) = model.as_deref() {
+                cfg.args.push("--model".to_owned());
+                cfg.args.push(m.to_owned());
+            }
+            Session::spawn_manvi(id.clone(), target, mode, model, cfg, cwd, emit)?
+        }
     };
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());

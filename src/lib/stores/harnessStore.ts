@@ -80,6 +80,16 @@ export interface Guarded<T> {
   output: T;
 }
 
+export interface GovernanceSummary {
+  posture_tier: string;
+  serve_posture: string;
+  strict_run: boolean;
+  non_strict_reasons: string[];
+  weakened_flags: string[];
+  degraded_checks: string[];
+  active_grant_count: number;
+}
+
 export interface HarnessStatus {
   available: boolean;
   binary: string;
@@ -88,6 +98,8 @@ export interface HarnessStatus {
   ops: string[];
   error: string;
   error_code: string;
+  governance?: GovernanceSummary;
+  governance_notice?: string;
 }
 
 export interface DiscoveredEndpoint {

@@ -490,6 +490,10 @@ pub struct SessionSpendRow {
     pub cache_creation_tokens: u64,
     pub cost_usd: f64,
     pub cost_nano_usd: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_cost_nano_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_source: Option<String>,
     pub tripped: bool,
 }
 
@@ -581,17 +585,56 @@ fn json_token_u64(v: &serde_json::Value) -> u64 {
     0
 }
 
-fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
+struct ParsedUsageDetail {
+    usage: TokenUsage,
+    model: Option<String>,
+    settled_cost_nano_usd: Option<u64>,
+    pricing_source: Option<String>,
+}
+
+fn parse_usage_detail(detail_json: Option<&str>) -> Option<ParsedUsageDetail> {
     let raw = detail_json?;
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let u = val.get("usage")?;
-    let usage = TokenUsage {
-        input: u.get("input").map(json_token_u64).unwrap_or(0),
-        output: u.get("output").map(json_token_u64).unwrap_or(0),
-        cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
-        cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+    let u = val.get("usage");
+    let usage = match u {
+        Some(u) => TokenUsage {
+            input: u
+                .get("input")
+                .or_else(|| u.get("input_tokens"))
+                .map(json_token_u64)
+                .unwrap_or(0),
+            output: u
+                .get("output")
+                .or_else(|| u.get("output_tokens"))
+                .map(json_token_u64)
+                .unwrap_or(0),
+            cache_read: u
+                .get("cache_read")
+                .or_else(|| u.get("cache_read_tokens"))
+                .map(json_token_u64)
+                .unwrap_or(0),
+            cache_creation: u
+                .get("cache_creation")
+                .or_else(|| u.get("cache_write_tokens"))
+                .map(json_token_u64)
+                .unwrap_or(0),
+        },
+        None => TokenUsage::default(),
     };
-    if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
+    let settled_cost_nano_usd = val
+        .get("settled_cost_nano_usd")
+        .or_else(|| u.and_then(|obj| obj.get("settled_cost_nano_usd")))
+        .and_then(|raw| {
+            raw.as_u64()
+                .or_else(|| raw.as_i64().and_then(|i| (i > 0).then_some(i as u64)))
+        })
+        .filter(|n| *n > 0);
+    if usage.input == 0
+        && usage.output == 0
+        && usage.cache_read == 0
+        && usage.cache_creation == 0
+        && settled_cost_nano_usd.is_none()
+    {
         return None;
     }
     let model = val
@@ -600,7 +643,19 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((usage, model))
+    let pricing_source = val
+        .get("pricing_source")
+        .or_else(|| u.and_then(|obj| obj.get("pricing_source")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ParsedUsageDetail {
+        usage,
+        model,
+        settled_cost_nano_usd,
+        pricing_source,
+    })
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -689,6 +744,8 @@ pub fn spend_summary_in_dir(
         model: String,
         usage: TokenUsage,
         cost_nano: u64,
+        settled_cost_nano: Option<u64>,
+        pricing_source: Option<String>,
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
@@ -721,12 +778,16 @@ pub fn spend_summary_in_dir(
             if !ev.ts_utc.starts_with(&period_ym) {
                 continue;
             }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            let Some(parsed) = parse_usage_detail(ev.detail_json.as_deref()) else {
                 continue;
             };
+            let usage = parsed.usage;
+            let model_opt = parsed.model;
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-            let nano = compute_cost_nano_usd(usage, pricing);
+            let nano = parsed
+                .settled_cost_nano_usd
+                .unwrap_or_else(|| compute_cost_nano_usd(usage, pricing));
 
             month_nano = month_nano.saturating_add(nano);
             if ev.ts_utc.starts_with(today_prefix) {
@@ -759,6 +820,13 @@ pub fn spend_summary_in_dir(
                 .cache_creation
                 .saturating_add(usage.cache_creation);
             entry.cost_nano = entry.cost_nano.saturating_add(nano);
+            if let Some(settled) = parsed.settled_cost_nano_usd {
+                entry.settled_cost_nano =
+                    Some(entry.settled_cost_nano.unwrap_or(0).saturating_add(settled));
+            }
+            if entry.pricing_source.is_none() {
+                entry.pricing_source = parsed.pricing_source;
+            }
         }
         if last_id <= after_id || (!page.more && !page.byte_capped) {
             break;
@@ -786,6 +854,8 @@ pub fn spend_summary_in_dir(
                 cache_creation_tokens: acc.usage.cache_creation,
                 cost_usd,
                 cost_nano_usd: acc.cost_nano,
+                settled_cost_nano_usd: acc.settled_cost_nano,
+                pricing_source: acc.pricing_source,
                 tripped,
             }
         })
@@ -1168,5 +1238,83 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn spend_summary_prefers_settled_cost_nano_usd_and_preserves_estimated_claude_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+
+        // Manvi turn with authoritative settled_cost_nano_usd + pricing_source.
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("manvi".into()),
+            session_id: Some("s-manvi-settled".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "gemini-2.5-pro",
+                    "usage": {
+                        "input": 100_000,
+                        "output": 10_000,
+                        "settled_cost_nano_usd": 12_345_678_u64,
+                        "pricing_source": "manvi_budget"
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Claude turn without settled_cost_nano_usd: falls back to token-based table estimate.
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("s-claude-est".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 100_000, "output": 10_000 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        let manvi = summary
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-manvi-settled")
+            .expect("manvi session");
+        assert_eq!(manvi.cost_nano_usd, 12_345_678);
+        assert_eq!(manvi.settled_cost_nano_usd, Some(12_345_678));
+        assert_eq!(manvi.pricing_source.as_deref(), Some("manvi_budget"));
+
+        let claude = summary
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-claude-est")
+            .expect("claude session");
+        assert!(claude.cost_nano_usd > 0);
+        assert_eq!(claude.settled_cost_nano_usd, None);
+        assert_eq!(claude.pricing_source, None);
     }
 }

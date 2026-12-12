@@ -9,7 +9,7 @@ export type MaviTarget =
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
@@ -26,6 +26,9 @@ export interface MaviSummary {
   readonly pending: number;
   readonly turns: number;
   readonly cost_usd: number;
+  readonly settled_cost_nano_usd?: number;
+  readonly pricing_source?: string;
+  readonly task_id?: string;
   readonly touched: string[];
   readonly background_tasks: number;
   readonly started_at_ms: number;

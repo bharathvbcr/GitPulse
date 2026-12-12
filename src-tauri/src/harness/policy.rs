@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::protocol::{RawDecision, OP_POLICY_CHECK_COMMAND, OP_POLICY_CHECK_FILE};
+use super::protocol::{
+    GovernanceStatusParams, GovernanceSummary, RawDecision, OP_GOVERNANCE_STATUS,
+    OP_POLICY_CHECK_COMMAND, OP_POLICY_CHECK_FILE,
+};
 use super::sidecar::{self, HarnessError, Lane, DEFAULT_CALL_TIMEOUT};
 
 const POLICY_TIMEOUT: Duration = DEFAULT_CALL_TIMEOUT;
@@ -358,18 +361,35 @@ pub fn check_command_allowing(
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
-    check_command_on(Lane::Shared, root, command, scope, allowed)
+    check_command_on(Lane::Shared, root, command, scope, allowed, false)
+}
+
+/// Evaluates a command with `enforce_allowlist: true`, preventing `PostureHost`
+/// from demoting unlisted commands into `Allow`. Used when an enforced policy
+/// bundle or strict workspace allowlist is bound.
+pub fn check_command_enforcing(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+) -> PolicyVerdict {
+    check_command_on(Lane::Shared, root, command, scope, allowed, true)
 }
 
 /// [`check_command_allowing`] asked of `lane`'s sidecar. The hook lane has a
 /// shorter ceiling than [`POLICY_TIMEOUT`]: its caller is a hook with a
 /// deadline of its own, and a verdict that outlasts it is of no use to anyone.
+///
+/// When `enforce_allowlist` is `true`, `policy.check.command` receives
+/// `"enforce_allowlist": true` so `manvi serve` denies unlisted commands rather
+/// than demoting them under `PostureHost`.
 pub(crate) fn check_command_on(
     lane: Lane,
     root: &str,
     command: &str,
     scope: Option<&HostScope>,
     allowed: &[String],
+    enforce_allowlist: bool,
 ) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
@@ -383,6 +403,9 @@ pub(crate) fn check_command_on(
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    if enforce_allowlist {
+        params["enforce_allowlist"] = serde_json::Value::Bool(true);
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);
@@ -392,6 +415,30 @@ pub(crate) fn check_command_on(
         }
         Err(e) => PolicyVerdict::unchecked(command, &e),
     }
+}
+
+/// Queries `governance.status` from `manvi serve` to retrieve the authoritative
+/// posture tier, strictness status, weakened flags, degraded checks, and active
+/// grant count. Gated on `HelloResult.ops` capability discovery so older `manvi`
+/// binaries degrade gracefully.
+pub fn governance_status(root: Option<&str>) -> Result<GovernanceSummary, HarnessError> {
+    let (_, hello) = sidecar::handshake()?;
+    if !hello.supports_op(OP_GOVERNANCE_STATUS) {
+        if let Some(summary) = hello.governance {
+            return Ok(summary);
+        }
+        return Err(HarnessError::Protocol(format!(
+            "installed manvi binary does not advertise {OP_GOVERNANCE_STATUS}"
+        )));
+    }
+    let params = serde_json::to_value(GovernanceStatusParams {
+        root: root
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    })
+    .map_err(|e| HarnessError::Protocol(format!("encode {OP_GOVERNANCE_STATUS}: {e}")))?;
+    sidecar::call_typed::<GovernanceSummary>(OP_GOVERNANCE_STATUS, Some(params), POLICY_TIMEOUT)
 }
 
 /// Applies an active local scoped capability grant to `verdict` when the

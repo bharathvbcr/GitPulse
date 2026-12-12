@@ -54,6 +54,25 @@ pub fn codex_policy_for_mode(
     }
 }
 
+/// Maps a Mavi permission mode onto Manvi's `manvi acp --mode` flag (`plan`,
+/// `ask`, `auto`, `full-access`). Mirrors `codex_policy_for_mode`: `bypass`
+/// requires explicit `acknowledged == true`.
+pub fn manvi_mode_for_mavi(mode: &str, acknowledged: bool) -> Result<&'static str, String> {
+    if mode == "bypass" && !acknowledged {
+        return Err("Bypass mode requires explicit acknowledgement.".into());
+    }
+    if mode != "bypass" && acknowledged {
+        return Err("Only bypass mode takes an acknowledgement.".into());
+    }
+    match mode {
+        "inspect" | "plan" => Ok("plan"),
+        "ask" => Ok("ask"),
+        "edit" | "preapproved" | "auto_review" => Ok("auto"),
+        "bypass" => Ok("full-access"),
+        other => Err(format!("Unsupported permission mode for Manvi: {other}")),
+    }
+}
+
 /// Maps Mavi's `allow`/`deny` decision onto Codex's P0-4 decision surface.
 pub(crate) fn codex_decision_from_mavi(decision: super::wire::Decision) -> ApprovalDecisionKind {
     match decision {
@@ -707,6 +726,7 @@ pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
+    backend_label: &'static str,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
@@ -758,7 +778,7 @@ pub(crate) fn spawn_acp_driver(
                     "type": "system",
                     "subtype": "init",
                     "session_id": session_id,
-                    "backend": "acp",
+                    "backend": backend_label,
                     "model": model,
                 })
                 .to_string(),
@@ -801,10 +821,22 @@ pub(crate) fn spawn_acp_driver(
                                         "type": "result",
                                         "subtype": subtype,
                                         "is_error": is_error,
-                                        "backend": "acp",
+                                        "backend": backend_label,
                                     });
-                                    if let Some(cost) = res.total_cost_usd {
+                                    if let Some(nano) = res.settled_cost_nano_usd() {
+                                        obj["settled_cost_nano_usd"] = json!(nano);
+                                        obj["total_cost_usd"] = json!(nano as f64 / 1_000_000_000.0);
+                                    } else if let Some(cost) = res.total_cost_usd {
                                         obj["total_cost_usd"] = json!(cost);
+                                    }
+                                    if let Some(src) = res.pricing_source() {
+                                        obj["pricing_source"] = json!(src);
+                                    }
+                                    if let Some(tid) = res.task_id() {
+                                        obj["task_id"] = json!(tid);
+                                    }
+                                    if let Some(usage) = res.usage {
+                                        obj["usage"] = usage;
                                     }
                                     obj.to_string()
                                 }
@@ -814,7 +846,7 @@ pub(crate) fn spawn_acp_driver(
                                         "type": "result",
                                         "subtype": "failed",
                                         "is_error": true,
-                                        "backend": "acp",
+                                        "backend": backend_label,
                                     })
                                     .to_string()
                                 }
@@ -1100,5 +1132,24 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn maps_mavi_modes_to_manvi_acp_modes_with_bypass_guard() {
+        assert_eq!(manvi_mode_for_mavi("inspect", false), Ok("plan"));
+        assert_eq!(manvi_mode_for_mavi("plan", false), Ok("plan"));
+        assert!(
+            manvi_mode_for_mavi("plan", true).is_err(),
+            "non-bypass modes must reject bypass acknowledgement"
+        );
+        assert_eq!(manvi_mode_for_mavi("ask", false), Ok("ask"));
+        assert_eq!(manvi_mode_for_mavi("edit", false), Ok("auto"));
+        assert_eq!(manvi_mode_for_mavi("preapproved", false), Ok("auto"));
+        assert_eq!(manvi_mode_for_mavi("auto_review", false), Ok("auto"));
+        assert!(
+            manvi_mode_for_mavi("bypass", false).is_err(),
+            "unacknowledged bypass must fail closed"
+        );
+        assert_eq!(manvi_mode_for_mavi("bypass", true), Ok("full-access"));
     }
 }

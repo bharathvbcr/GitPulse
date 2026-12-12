@@ -279,6 +279,12 @@ pub struct BestOfNRace {
     pub status: RaceStatus,
     pub winner_id: Option<String>,
     pub candidates: Vec<CandidateLane>,
+    /// Optional shared USD budget ceiling registered with `manvi serve` (`work.budget.register`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    /// True once aggregate spend across candidate lanes reaches `max_budget_usd`.
+    #[serde(default)]
+    pub budget_exhausted: bool,
 }
 
 /// Outcome of retiring one losing candidate worktree and branch.
@@ -529,12 +535,49 @@ impl BestOfNCoordinator {
             status: RaceStatus::Running,
             winner_id: None,
             candidates,
+            max_budget_usd: None,
+            budget_exhausted: false,
         };
         self.races
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(race_id, race.clone());
         Ok(race)
+    }
+
+    /// Registers a shared USD spend ceiling for `race_id` via `work.budget.register`
+    /// on `manvi serve` (degrading gracefully to local enforcement if the sidecar
+    /// is unavailable or omits budget pool ops).
+    pub fn set_race_budget(
+        &self,
+        race_id: &str,
+        max_budget_usd: f64,
+    ) -> Result<BestOfNRace, CommandError> {
+        if !max_budget_usd.is_finite() || max_budget_usd <= 0.0 {
+            return Err(CommandError::plain(
+                "Race max_budget_usd must be a positive finite dollar amount.",
+            ));
+        }
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        race.max_budget_usd = Some(max_budget_usd);
+        let group_id = race.id.clone();
+        let snapshot = race.clone();
+        drop(guard);
+
+        if let Err(err) = crate::harness::budget::register(&group_id, max_budget_usd) {
+            log::debug!(
+                target: "best_of_n",
+                "work.budget.register unavailable for {group_id}; enforcing locally: {}",
+                err.message()
+            );
+        }
+        Ok(snapshot)
     }
 
     /// Lists races (optionally filtered to `repo_path`), newest first.
@@ -620,6 +663,46 @@ impl BestOfNCoordinator {
             CandidateStatus::Completed
         };
         cand.score = score_candidate(&cand.metrics);
+
+        let budget_cap = race.max_budget_usd;
+        let aggregate_spent: f64 = race.candidates.iter().map(|c| c.metrics.cost_usd).sum();
+        let group_id = race.id.clone();
+        let mut tripped = budget_cap.is_some_and(|cap| aggregate_spent >= cap);
+        drop(guard);
+
+        if budget_cap.is_some() && cost_usd > 0.0 {
+            if let Ok(Some(st)) =
+                crate::harness::budget::record(&group_id, Some(candidate_id), cost_usd.max(0.0))
+            {
+                if st.exhausted {
+                    tripped = true;
+                }
+            }
+        }
+
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+
+        if tripped {
+            race.budget_exhausted = true;
+            for other in &mut race.candidates {
+                if matches!(
+                    other.status,
+                    CandidateStatus::Provisioned | CandidateStatus::Running
+                ) {
+                    other.status = CandidateStatus::Failed;
+                    other.error = Some(format!(
+                        "Stopped: Best-of-N race budget ceiling (${:.4}) reached.",
+                        budget_cap.unwrap_or(0.0)
+                    ));
+                }
+            }
+        }
 
         if race.candidates.iter().all(|c| {
             matches!(
@@ -807,6 +890,10 @@ impl BestOfNCoordinator {
             }
         }
 
+        if race.max_budget_usd.is_some() {
+            let _ = crate::harness::budget::release(&race.id);
+        }
+
         Ok(PromotionReport {
             race_id: race.id,
             winner_id: winner.id,
@@ -840,6 +927,9 @@ impl BestOfNCoordinator {
             for cand in &mut stored.candidates {
                 cand.status = CandidateStatus::Retired;
             }
+        }
+        if race.max_budget_usd.is_some() {
+            let _ = crate::harness::budget::release(&race.id);
         }
         Ok(retired)
     }
@@ -1311,5 +1401,64 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn race_budget_cap_trips_and_stops_remaining_lanes() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Lane A".into(),
+                provider: "manvi".into(),
+                model: Some("gemini-2.5-pro".into()),
+            },
+            BestOfNCandidateSpec {
+                label: "Lane B".into(),
+                provider: "claude".into(),
+                model: None,
+            },
+        ];
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Budget Race",
+                "Fix bug",
+                &specs,
+                None,
+            )
+            .expect("create race");
+        let armed = coordinator
+            .set_race_budget(&race.id, 1.00)
+            .expect("set race budget");
+        assert_eq!(armed.max_budget_usd, Some(1.00));
+        assert!(!armed.budget_exhausted);
+
+        let updated = coordinator
+            .record_candidate_run(&race.id, "cand-1", 1200, 1.25, None)
+            .expect("record cand-1");
+        assert!(
+            updated.budget_exhausted,
+            "race should mark budget_exhausted"
+        );
+        let cand2 = updated
+            .candidates
+            .iter()
+            .find(|c| c.id == "cand-2")
+            .expect("cand-2");
+        assert_eq!(
+            cand2.status,
+            CandidateStatus::Failed,
+            "remaining provisioned lane must be stopped when race budget is exceeded"
+        );
+        assert!(
+            cand2
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("budget ceiling"),
+            "cand-2 error should mention budget ceiling: {:?}",
+            cand2.error
+        );
     }
 }

@@ -14,6 +14,12 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
 pub const OP_POLICY_CHECK_COMMAND: &str = "policy.check.command";
+pub const OP_GOVERNANCE_STATUS: &str = "governance.status";
+pub const OP_POLICY_BUNDLE_VERIFY_AND_APPLY: &str = "policy.bundle.verify_and_apply";
+pub const OP_BUDGET_REGISTER: &str = "work.budget.register";
+pub const OP_BUDGET_STATUS: &str = "work.budget.status";
+pub const OP_BUDGET_RECORD: &str = "work.budget.record";
+pub const OP_BUDGET_RELEASE: &str = "work.budget.release";
 pub const OP_CAPABILITY_PROBE: &str = "capability.probe";
 pub const OP_LOCAL_SCAN: &str = "local.scan";
 pub const OP_CHAT_PREPARE: &str = "chat.prepare";
@@ -24,6 +30,11 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+
+/// Wire error code returned when cryptographic policy bundle verification fails.
+pub const ERR_SIGNATURE_INVALID: &str = "E_SIGNATURE_INVALID";
+/// Wire error code returned when a budget group reaches its configured ceiling.
+pub const ERR_BUDGET_EXCEEDED: &str = "E_BUDGET_EXCEEDED";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -85,6 +96,122 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Authoritative cross-surface governance summary emitted by `manvi serve`.
+    #[serde(default)]
+    pub governance: Option<GovernanceSummary>,
+}
+
+/// Request payload for `governance.status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// Authoritative cross-surface governance summary emitted by `manvi serve`
+/// (`hello.governance` and `governance.status`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceSummary {
+    #[serde(default)]
+    pub posture_tier: String,
+    #[serde(default)]
+    pub serve_posture: String,
+    #[serde(default)]
+    pub strict_run: bool,
+    #[serde(default)]
+    pub non_strict_reasons: Vec<String>,
+    #[serde(default)]
+    pub weakened_flags: Vec<String>,
+    #[serde(default)]
+    pub degraded_checks: Vec<String>,
+    #[serde(default)]
+    pub active_grant_count: i64,
+}
+
+/// Request payload for `policy.bundle.verify_and_apply`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyBundleVerifyAndApplyParams {
+    pub space_id: String,
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_device_id: Option<String>,
+    pub pinned_public_key_b64: String,
+    pub signature_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub bundle_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_payload: Option<String>,
+}
+
+/// Response payload for `policy.bundle.verify_and_apply`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyBundleApplyResult {
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub space_id: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub bundle_name: String,
+    #[serde(default)]
+    pub bundle_version: String,
+    #[serde(default)]
+    pub signer_device_id: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub allowed_commands_count: i64,
+    #[serde(default)]
+    pub forbidden_changes_count: i64,
+}
+
+/// Request payload for `work.budget.register`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BudgetRegisterParams {
+    pub group_id: String,
+    pub max_budget_usd: f64,
+}
+
+/// Request payload for `work.budget.status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BudgetStatusParams {
+    pub group_id: String,
+}
+
+/// Request payload for `work.budget.record`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BudgetRecordParams {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub cost_usd: f64,
+}
+
+/// Request payload for `work.budget.release`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BudgetReleaseParams {
+    pub group_id: String,
+}
+
+/// Response payload for `work.budget.{register,status,record}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BudgetGroupStatus {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub max_budget_usd: f64,
+    #[serde(default)]
+    pub spent_usd: f64,
+    #[serde(default)]
+    pub remaining_usd: f64,
+    #[serde(default)]
+    pub active_runs: i64,
+    #[serde(default)]
+    pub exhausted: bool,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -116,6 +243,11 @@ pub enum ManagedAdapter {
 }
 
 impl HelloResult {
+    /// Reports whether this `manvi serve` build advertises `op` in `HelloResult.ops`.
+    pub fn supports_op(&self, op: &str) -> bool {
+        self.ops.iter().any(|advertised| advertised == op)
+    }
+
     /// Classifies one provider against this handshake. The only place that
     /// decision is made; callers branch on the verdict rather than re-reading
     /// `managed_providers` and inventing a fourth opinion about it.

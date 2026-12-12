@@ -18,6 +18,8 @@ export interface SessionSpendRow {
   cache_creation_tokens: number;
   cost_usd: number;
   cost_nano_usd: number;
+  settled_cost_nano_usd?: number;
+  pricing_source?: string;
   tripped: boolean;
 }
 

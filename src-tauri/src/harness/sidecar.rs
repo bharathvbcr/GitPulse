@@ -1817,8 +1817,19 @@ fn claude_credential_with(
 /// than by a denylist that has to know every name. `MANVI_*` settings pass
 /// unless they look like a secret. Names compare case-insensitively because
 /// Windows environment names are.
+/// Budget envelope environment variable forwarded to `manvi serve` ONLY when
+/// local spend breakers are armed.
+pub const BUDGET_ENVELOPE_ENV: &str = "WAYLODE_BUDGET_ENVELOPE";
+
 fn sidecar_ambient_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    sidecar_ambient_env_with_budget(vars, false)
+}
+
+fn sidecar_ambient_env_with_budget(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    allow_budget_envelope: bool,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     const EXACT: &[&str] = &[
         "PATH",
@@ -1877,6 +1888,7 @@ fn sidecar_ambient_env(
         };
         let upper = name.to_ascii_uppercase();
         EXACT.contains(&upper.as_str())
+            || (allow_budget_envelope && upper == BUDGET_ENVELOPE_ENV)
             || upper.starts_with("LC_")
             || upper.starts_with("XDG_")
             || (upper.starts_with("MANVI_")
@@ -1914,7 +1926,11 @@ fn sidecar_command(
         _ => Command::new(binary),
     };
     command.env_clear();
-    for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
+    let breakers_armed = crate::insights::spend::load_breaker_config_in_dir(
+        crate::insights::spend::effective_config_dir().as_deref(),
+    )
+    .enabled;
+    for (name, value) in sidecar_ambient_env_with_budget(std::env::vars_os(), breakers_armed) {
         command.env(name, value);
     }
     command
@@ -7325,6 +7341,59 @@ done
         sidecar.terminate();
         drop(sidecar);
         assert!(live.is_dir());
+    }
+
+    #[test]
+    fn sidecar_ambient_env_gates_budget_envelope_and_withholds_secrets() {
+        use std::ffi::{OsStr, OsString};
+        let env = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (
+                OsString::from("WAYLODE_BUDGET_ENVELOPE"),
+                OsString::from("daily=5.00"),
+            ),
+            (
+                OsString::from("ANTHROPIC_API_KEY"),
+                OsString::from("sk-ant-secret"),
+            ),
+            (
+                OsString::from("OPENAI_API_KEY"),
+                OsString::from("sk-openai-secret"),
+            ),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("ghp_secret")),
+        ];
+
+        let unarmed = sidecar_ambient_env_with_budget(env.clone().into_iter(), false);
+        assert!(
+            !unarmed
+                .iter()
+                .any(|(k, _)| k == OsStr::new(BUDGET_ENVELOPE_ENV)),
+            "unarmed breakers must not pass WAYLODE_BUDGET_ENVELOPE"
+        );
+        assert!(
+            !unarmed.iter().any(|(k, _)| {
+                k == OsStr::new("ANTHROPIC_API_KEY")
+                    || k == OsStr::new("OPENAI_API_KEY")
+                    || k == OsStr::new("GITHUB_TOKEN")
+            }),
+            "secrets must stay withheld"
+        );
+
+        let armed = sidecar_ambient_env_with_budget(env.into_iter(), true);
+        assert!(
+            armed
+                .iter()
+                .any(|(k, v)| k == OsStr::new(BUDGET_ENVELOPE_ENV) && v == OsStr::new("daily=5.00")),
+            "armed breakers must pass WAYLODE_BUDGET_ENVELOPE"
+        );
+        assert!(
+            !armed.iter().any(|(k, _)| {
+                k == OsStr::new("ANTHROPIC_API_KEY")
+                    || k == OsStr::new("OPENAI_API_KEY")
+                    || k == OsStr::new("GITHUB_TOKEN")
+            }),
+            "secrets must stay withheld even when budget envelope is passed"
+        );
     }
 }
 

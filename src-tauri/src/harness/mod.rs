@@ -10,6 +10,7 @@
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
 pub(crate) mod anthropic_account;
+pub mod budget;
 pub(crate) mod claude_key;
 pub mod hosted;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
@@ -32,11 +33,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use policy::{
-    check_command, check_command_allowing, check_file, render_command, HostScope, PolicyStatus,
-    PolicyVerdict,
+    check_command, check_command_allowing, check_command_enforcing, check_file, governance_status,
+    render_command, HostScope, PolicyStatus, PolicyVerdict,
 };
 pub use protocol::{
-    HelloResult, PrepareResult, ProbeResult, ScanModel, ScanResult, ScanServer, SettleResult,
+    BudgetGroupStatus, GovernanceSummary, HelloResult, PrepareResult, ProbeResult, ScanModel,
+    ScanResult, ScanServer, SettleResult,
 };
 pub(crate) use sidecar::Lane;
 pub use sidecar::{HarnessError, DEFAULT_CALL_TIMEOUT};
@@ -53,20 +55,54 @@ pub struct HarnessStatus {
     /// Empty when available; otherwise why not.
     pub error: String,
     pub error_code: String,
+    /// Authoritative governance summary from `manvi serve` (`governance.status` or `hello.governance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<GovernanceSummary>,
+    /// Capability notice when an older `manvi` binary omits `governance.status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance_notice: Option<String>,
 }
 
 impl HarnessStatus {
     pub fn probe() -> Self {
         match sidecar::handshake() {
-            Ok((binary, hello)) => HarnessStatus {
-                available: true,
-                binary,
-                protocol: hello.protocol,
-                posture: hello.posture,
-                ops: hello.ops,
-                error: String::new(),
-                error_code: String::new(),
-            },
+            Ok((binary, hello)) => {
+                let (governance, governance_notice) = if hello
+                    .supports_op(protocol::OP_GOVERNANCE_STATUS)
+                {
+                    match policy::governance_status(None) {
+                        Ok(summary) => (Some(summary), None),
+                        Err(err) => (
+                            hello.governance.clone(),
+                            Some(format!(
+                                "governance.status query degraded: {}",
+                                err.message()
+                            )),
+                        ),
+                    }
+                } else if let Some(summary) = hello.governance.clone() {
+                    (Some(summary), None)
+                } else {
+                    (
+                            None,
+                            Some(
+                                "Installed manvi binary does not advertise governance.status; upgrade manvi for posture and degraded-check telemetry."
+                                    .to_owned(),
+                            ),
+                        )
+                };
+                HarnessStatus {
+                    available: true,
+                    binary,
+                    protocol: hello.protocol,
+                    posture: hello.posture,
+                    ops: hello.ops,
+                    error: String::new(),
+                    error_code: String::new(),
+                    governance,
+                    governance_notice,
+                }
+            }
             Err(e) => HarnessStatus {
                 available: false,
                 binary: sidecar::resolve_binary().unwrap_or_default(),
@@ -75,6 +111,8 @@ impl HarnessStatus {
                 ops: Vec::new(),
                 error: e.message(),
                 error_code: e.code().to_string(),
+                governance: None,
+                governance_notice: None,
             },
         }
     }
@@ -220,8 +258,10 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             verdict: protected_agent_write_verdict(command, &protected),
         };
     }
-    let ask =
-        |scope: Option<&HostScope>| policy::check_command_on(lane, repo_path, command, scope, &[]);
+    let ask = |scope: Option<&HostScope>| {
+        let enforce = scope.is_some_and(|s| !s.allowed_commands.is_empty());
+        policy::check_command_on(lane, repo_path, command, scope, &[], enforce)
+    };
     let caller = match hook_scope(repo_path) {
         HookScope::Declared(scope) => ScopedVerdict {
             bound: true,
@@ -264,8 +304,15 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
         };
         match hook_scope(sib_str) {
             HookScope::Declared(sib_scope) => {
-                let sib_verdict =
-                    policy::check_command_on(lane, sib_str, &rewritten_cmd, Some(&sib_scope), &[]);
+                let sib_enforce = !sib_scope.allowed_commands.is_empty();
+                let sib_verdict = policy::check_command_on(
+                    lane,
+                    sib_str,
+                    &rewritten_cmd,
+                    Some(&sib_scope),
+                    &[],
+                    sib_enforce,
+                );
                 let real_sibling_block = sib_verdict.blocks()
                     && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
                 if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {

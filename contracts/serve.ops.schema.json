@@ -7,8 +7,10 @@
       "chat.forget",
       "chat.prepare",
       "chat.settle",
+      "governance.status",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
       "policy.check.file"
     ],
@@ -27,6 +29,10 @@
       "work.automation.list",
       "work.automation.prepare",
       "work.automation.put",
+      "work.budget.record",
+      "work.budget.register",
+      "work.budget.release",
+      "work.budget.status",
       "work.decisions.claim",
       "work.decisions.create",
       "work.decisions.decide",
@@ -193,7 +199,8 @@
         },
         "enforce_allowlist": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "root": {
           "type": "string",
@@ -634,6 +641,57 @@
         "withholds_provider_credentials": {
           "type": "boolean",
           "required": true
+        },
+        "governance": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "active_grant_count": {
+              "type": "integer",
+              "required": true
+            },
+            "degraded_checks": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "non_strict_reasons": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "posture_tier": {
+              "type": "string",
+              "required": true
+            },
+            "serve_posture": {
+              "type": "string",
+              "required": true
+            },
+            "strict_run": {
+              "type": "boolean",
+              "required": true
+            },
+            "weakened_flags": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
         }
       }
     },
@@ -2061,6 +2119,237 @@
         },
         "worktree": {
           "type": "string",
+          "required": true
+        }
+      }
+    },
+    "GovernanceStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "root": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "GovernanceSummary": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_grant_count": {
+          "type": "integer",
+          "required": true
+        },
+        "degraded_checks": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "non_strict_reasons": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "posture_tier": {
+          "type": "string",
+          "required": true
+        },
+        "serve_posture": {
+          "type": "string",
+          "required": true
+        },
+        "strict_run": {
+          "type": "boolean",
+          "required": true
+        },
+        "weakened_flags": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        }
+      }
+    },
+    "PolicyBundleVerifyAndApplyParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signed_payload": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleApplyResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "applied": {
+          "type": "boolean",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": true
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "BudgetRegisterParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": true
+        }
+      }
+    },
+    "BudgetStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "BudgetRecordParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cost_usd": {
+          "type": "number",
+          "required": true
+        },
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "BudgetReleaseParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "BudgetGroupStatus": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_runs": {
+          "type": "integer",
+          "required": true
+        },
+        "exhausted": {
+          "type": "boolean",
+          "required": true
+        },
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": true
+        },
+        "remaining_usd": {
+          "type": "number",
+          "required": true
+        },
+        "spent_usd": {
+          "type": "number",
           "required": true
         }
       }

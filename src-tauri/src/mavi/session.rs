@@ -70,6 +70,7 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
 /// Where the agent runs.
@@ -109,6 +110,15 @@ pub struct MaviSummary {
     pub turns: u32,
     /// Cumulative, as the agent reports it in each `result`.
     pub cost_usd: f64,
+    /// Cumulative authoritative settled cost in nano-USD (populated by Manvi ACP turns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_cost_nano_usd: Option<u64>,
+    /// Authoritative pricer identifier (for example `"manvi_budget"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_source: Option<String>,
+    /// Optional task attribution reported by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     /// Files the agent edited with its own tools, relative to the worktree
     /// root when local, in first-touched order.
     pub touched: Vec<String>,
@@ -161,6 +171,9 @@ struct Core {
     conversation_id: Option<String>,
     turns: u32,
     cost_usd: f64,
+    settled_cost_nano_usd: Option<u64>,
+    pricing_source: Option<String>,
+    task_id: Option<String>,
     touched: Vec<String>,
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
@@ -339,6 +352,9 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                settled_cost_nano_usd: None,
+                pricing_source: None,
+                task_id: None,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -428,11 +444,59 @@ impl Session {
         cwd: String,
         emit: Emit,
     ) -> Result<Arc<Session>, String> {
+        Self::spawn_acp_with_backend(
+            id,
+            MaviBackend::Acp,
+            "acp",
+            target,
+            mode,
+            model,
+            config,
+            cwd,
+            emit,
+        )
+    }
+
+    /// Starts a Mavi session backed by `manvi acp --stdio` via `AcpClient` (`MaviBackend::Manvi`).
+    pub(crate) fn spawn_manvi(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::acp::AcpLaunchConfig,
+        cwd: String,
+        emit: Emit,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_acp_with_backend(
+            id,
+            MaviBackend::Manvi,
+            "manvi",
+            target,
+            mode,
+            model,
+            config,
+            cwd,
+            emit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_acp_with_backend(
+        id: String,
+        backend: MaviBackend,
+        backend_label: &'static str,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::acp::AcpLaunchConfig,
+        cwd: String,
+        emit: Emit,
+    ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id,
-            MaviBackend::Acp,
+            backend,
             target,
             mode,
             model.clone(),
@@ -440,7 +504,7 @@ impl Session {
             None,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(config, cwd, model, backend_label, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -480,6 +544,9 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                settled_cost_nano_usd: None,
+                pricing_source: None,
+                task_id: None,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -722,6 +789,9 @@ impl Session {
             pending: core.pending.len(),
             turns: core.turns,
             cost_usd: core.cost_usd,
+            settled_cost_nano_usd: core.settled_cost_nano_usd,
+            pricing_source: core.pricing_source.clone(),
+            task_id: core.task_id.clone(),
             touched: core.touched.clone(),
             background_tasks: core.background.len(),
             started_at_ms: self.started_at_ms,
@@ -1461,13 +1531,44 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
-                if let Some(cost) = prepared
+                let settled_nano = prepared.value.as_ref().and_then(|v| {
+                    v.get("settled_cost_nano_usd")
+                        .or_else(|| v.pointer("/usage/settled_cost_nano_usd"))
+                        .and_then(|raw| {
+                            raw.as_u64()
+                                .or_else(|| raw.as_i64().and_then(|i| (i > 0).then_some(i as u64)))
+                        })
+                        .filter(|n| *n > 0)
+                });
+                if let Some(nano) = settled_nano {
+                    let cumulative = core.settled_cost_nano_usd.unwrap_or(0).saturating_add(nano);
+                    core.settled_cost_nano_usd = Some(cumulative);
+                    core.cost_usd = cumulative as f64 / 1_000_000_000.0;
+                } else if let Some(cost) = prepared
                     .value
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
                 {
                     core.cost_usd = cost;
+                }
+                if let Some(src) = prepared.value.as_ref().and_then(|v| {
+                    v.get("pricing_source")
+                        .or_else(|| v.pointer("/usage/pricing_source"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }) {
+                    core.pricing_source = Some(src.to_owned());
+                }
+                if let Some(tid) = prepared.value.as_ref().and_then(|v| {
+                    v.get("task_id")
+                        .or_else(|| v.pointer("/usage/task_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }) {
+                    core.task_id = Some(tid.to_owned());
                 }
                 dirty = true;
             }

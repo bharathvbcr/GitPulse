@@ -173,6 +173,27 @@ pub enum StopReason {
     Cancelled,
 }
 
+/// Structured usage metadata parsed from an ACP `session/prompt` result,
+/// including Manvi's authoritative `settled_cost_nano_usd`, `pricing_source`,
+/// and `task_id` fields (`manvi/llm/provider.go`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PromptUsage {
+    #[serde(default, alias = "inputTokens")]
+    pub input_tokens: u64,
+    #[serde(default, alias = "outputTokens")]
+    pub output_tokens: u64,
+    #[serde(default, alias = "cacheReadTokens")]
+    pub cache_read_tokens: u64,
+    #[serde(default, alias = "cacheWriteTokens")]
+    pub cache_write_tokens: u64,
+    #[serde(default, alias = "settledCostNanoUsd")]
+    pub settled_cost_nano_usd: Option<i64>,
+    #[serde(default, alias = "pricingSource")]
+    pub pricing_source: Option<String>,
+    #[serde(default, alias = "taskId")]
+    pub task_id: Option<String>,
+}
+
 /// Response returned from `session/prompt`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -183,6 +204,62 @@ pub struct PromptResult {
     pub usage: Option<Value>,
     #[serde(default)]
     pub total_cost_usd: Option<f64>,
+}
+
+impl PromptResult {
+    /// Parses typed usage fields from `self.usage` when present.
+    pub fn parsed_usage(&self) -> Option<PromptUsage> {
+        let usage = self.usage.as_ref()?;
+        serde_json::from_value::<PromptUsage>(usage.clone()).ok()
+    }
+
+    /// Authoritative settled cost in nano-USD reported by Manvi (`usage.settled_cost_nano_usd`).
+    pub fn settled_cost_nano_usd(&self) -> Option<u64> {
+        let usage = self.usage.as_ref()?;
+        let raw = usage
+            .get("settled_cost_nano_usd")
+            .or_else(|| usage.get("settledCostNanoUsd"))?;
+        if let Some(u) = raw.as_u64() {
+            return (u > 0).then_some(u);
+        }
+        if let Some(i) = raw.as_i64() {
+            return (i > 0).then_some(i as u64);
+        }
+        None
+    }
+
+    /// Authoritative pricer identifier (e.g. `"manvi_budget"`).
+    pub fn pricing_source(&self) -> Option<String> {
+        let usage = self.usage.as_ref()?;
+        usage
+            .get("pricing_source")
+            .or_else(|| usage.get("pricingSource"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Optional task attribution reported on the turn's usage payload.
+    pub fn task_id(&self) -> Option<String> {
+        let usage = self.usage.as_ref()?;
+        usage
+            .get("task_id")
+            .or_else(|| usage.get("taskId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Authoritative USD cost for this turn: prefers `usage.settled_cost_nano_usd`
+    /// from Manvi and falls back to `total_cost_usd` for other ACP agents.
+    pub fn effective_cost_usd(&self) -> Option<f64> {
+        if let Some(nano) = self.settled_cost_nano_usd() {
+            return Some(nano as f64 / 1_000_000_000.0);
+        }
+        self.total_cost_usd.filter(|c| c.is_finite() && *c >= 0.0)
+    }
 }
 
 /// Streaming `session/update` notification payload.
@@ -478,4 +555,43 @@ pub fn env_vars_from_map(map: &BTreeMap<String, String>) -> Vec<AcpEnvVar> {
             value: v.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prompt_result_prefers_settled_cost_nano_usd_and_preserves_metadata() {
+        let result = PromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(json!({
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "settled_cost_nano_usd": 42_500_000_i64,
+                "pricing_source": "manvi_budget",
+                "task_id": "task-99"
+            })),
+            total_cost_usd: Some(0.99),
+        };
+        assert_eq!(result.settled_cost_nano_usd(), Some(42_500_000));
+        assert_eq!(result.pricing_source().as_deref(), Some("manvi_budget"));
+        assert_eq!(result.task_id().as_deref(), Some("task-99"));
+        let effective = result.effective_cost_usd().expect("effective cost");
+        assert!((effective - 0.0425).abs() < 1e-9, "got {effective}");
+    }
+
+    #[test]
+    fn prompt_result_falls_back_to_total_cost_usd_when_unsettled() {
+        let result = PromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(json!({ "input_tokens": 500, "output_tokens": 100 })),
+            total_cost_usd: Some(0.1234),
+        };
+        assert_eq!(result.settled_cost_nano_usd(), None);
+        assert_eq!(result.pricing_source(), None);
+        assert_eq!(result.task_id(), None);
+        assert_eq!(result.effective_cost_usd(), Some(0.1234));
+    }
 }
