@@ -867,13 +867,10 @@ origin\thttps://github.com/attacker/fake.git (push)
         );
 
         let target_url = format!("https://ip6-localhost:{port}");
-        let prev_token = std::env::var_os("JIRA_API_TOKEN");
-        std::env::set_var("JIRA_API_TOKEN", "inert-canary-token");
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("JIRA_API_TOKEN", "inert-canary-token");
         let jira_result = trackers::fetch_jira_issues(&target_url, "project = TEST", None, 1);
-        match prev_token {
-            Some(val) => std::env::set_var("JIRA_API_TOKEN", val),
-            None => std::env::remove_var("JIRA_API_TOKEN"),
-        }
         assert!(
             jira_result.is_err(),
             "fetch_jira_issues must fail for loopback-resolving hostname alias"
