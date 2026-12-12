@@ -142,7 +142,8 @@ impl Store {
             // symbols in: carried files where they were, files this build
             // rewrote after them (see `MIGRATION_V27_TO_V28`).
             "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
+                    n.span_start, n.span_end, n.is_exported, f.content_hash,
+                    n.docstring
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -165,6 +166,7 @@ impl Store {
                 span_end,
                 is_exported: row.get::<_, i64>(6)? != 0,
                 content_hash: row.get::<_, i64>(7)? as u64,
+                docstring: row.get(8)?,
             })
         })?;
         rows.collect()
@@ -250,7 +252,8 @@ impl Store {
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
+                    n.span_start, n.span_end, n.is_exported, f.content_hash,
+                    n.docstring
              FROM nodes_fts
              CROSS JOIN payload_nodes n
                ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
@@ -278,6 +281,7 @@ impl Store {
                     span_end,
                     is_exported: row.get::<_, i64>(6)? != 0,
                     content_hash: row.get::<_, i64>(7)? as u64,
+                    docstring: row.get(8)?,
                 })
             })
             .map_err(|error| Self::fts_verdict(conn, error))?;
@@ -526,7 +530,8 @@ impl Store {
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let mut page_sql = format!(
             "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
+                    n.span_start, n.span_end, n.is_exported, f.content_hash,
+                    n.docstring
              FROM nodes_fts
              CROSS JOIN payload_nodes n
                ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
@@ -1217,6 +1222,41 @@ impl Store {
             *cache = Some((loaded, std::sync::Arc::clone(&index)));
         }
         Ok(Some((loaded, index)))
+    }
+
+    /// Look up a cached per-generation TF-IDF index handle for `slot` at `generation`.
+    pub fn cached_semantic_index<T: Send + Sync + 'static>(
+        &self,
+        slot: super::SemanticCacheSlot,
+        generation: u32,
+    ) -> Option<std::sync::Arc<T>> {
+        let mutex = match slot {
+            super::SemanticCacheSlot::NameOnly => &self.semantic_name_index,
+            super::SemanticCacheSlot::NameAndDocstring => &self.semantic_ask_index,
+        };
+        let cache = mutex.lock().ok()?;
+        let (cached_gen, value) = cache.as_ref()?;
+        if *cached_gen != generation {
+            return None;
+        }
+        std::sync::Arc::clone(value).downcast::<T>().ok()
+    }
+
+    /// Store a per-generation TF-IDF index handle for `slot`, replacing any
+    /// previous generation so memory is bounded to at most one generation per slot.
+    pub fn store_semantic_index<T: Send + Sync + 'static>(
+        &self,
+        slot: super::SemanticCacheSlot,
+        generation: u32,
+        value: std::sync::Arc<T>,
+    ) {
+        let mutex = match slot {
+            super::SemanticCacheSlot::NameOnly => &self.semantic_name_index,
+            super::SemanticCacheSlot::NameAndDocstring => &self.semantic_ask_index,
+        };
+        if let Ok(mut cache) = mutex.lock() {
+            *cache = Some((generation, value));
+        }
     }
 
     /// Materialize and atomically write the `<db_path>.csr` zero-copy mmap sidecar

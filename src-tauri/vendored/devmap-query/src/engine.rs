@@ -89,6 +89,13 @@ pub(crate) use self::hits::{SOURCE_SPAN_BYTES, SOURCE_SPAN_READS};
 /// reach cost one round trip instead of thirty-two.
 pub const MAX_NEIGHBOR_TARGETS: usize = 16;
 
+/// Unscoped per-generation TF-IDF index paired with the symbol snapshot it was
+/// built from, stored behind a generation-keyed cache slot on [`Store`].
+struct CachedSemanticCorpus {
+    snapshot: devmap_store::SearchPage,
+    index: crate::semantic::SemanticIndex,
+}
+
 /// Largest token budget any request may ask for.
 ///
 /// A budget is how much answer the caller is willing to read, and every budget
@@ -2939,6 +2946,28 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             self.cancel.check()?;
+            if scope.is_none()
+                && kinds.is_empty()
+                && !self.stacked.is_some_and(|s| s.has_delta_changes())
+            {
+                let Some(cached) =
+                    self.unscoped_semantic_corpus(devmap_store::SemanticCacheSlot::NameOnly)?
+                else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                let wt_root = self
+                    .stacked
+                    .map(|s| s.worktree_root().to_string_lossy().into_owned());
+                return self.search_semantic_with_index(
+                    query,
+                    token_budget,
+                    &cached.snapshot,
+                    &cached.index,
+                    wt_root.as_deref(),
+                );
+            }
             let Some((mut snapshot, resolved)) = self.ranking_corpus(scope)? else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
@@ -3178,6 +3207,49 @@ impl<'a> StoreQueryEngine<'a> {
         Ok(Some((page, Some(resolved))))
     }
 
+    /// Unscoped per-generation TF-IDF index and its symbol snapshot, memoized
+    /// on `Store` by `generation_id`.
+    ///
+    /// Never holds the SQLite connection lock while building `SemanticIndex`:
+    /// reads the generation id (and on cache miss, the symbol rows) under the
+    /// SQLite lock, releases the lock, builds the index with cancellation
+    /// checks, and stores the `Arc` keyed by the generation the rows came from.
+    fn unscoped_semantic_corpus(
+        &self,
+        slot: devmap_store::SemanticCacheSlot,
+    ) -> anyhow::Result<Option<std::sync::Arc<CachedSemanticCorpus>>> {
+        let Some(current_gen) = self.store.latest_generation_id()? else {
+            return Ok(None);
+        };
+        if let Some(cached) = self
+            .store
+            .cached_semantic_index::<CachedSemanticCorpus>(slot, current_gen)
+        {
+            return Ok(Some(cached));
+        }
+        let Some(snapshot) = self.store.all_symbols_page()? else {
+            return Ok(None);
+        };
+        let loaded_gen = snapshot.generation;
+        let texts: Vec<String> = match slot {
+            devmap_store::SemanticCacheSlot::NameOnly => snapshot
+                .rows
+                .iter()
+                .map(|s| format!("{} {}", s.name, s.qualified_name))
+                .collect(),
+            devmap_store::SemanticCacheSlot::NameAndDocstring => snapshot
+                .rows
+                .iter()
+                .map(|s| crate::ask::seed_text(&s.name, &s.qualified_name, s.docstring.as_deref()))
+                .collect(),
+        };
+        let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+        let cached = std::sync::Arc::new(CachedSemanticCorpus { snapshot, index });
+        self.store
+            .store_semantic_index(slot, loaded_gen, std::sync::Arc::clone(&cached));
+        Ok(Some(cached))
+    }
+
     fn search_semantic_over(
         &self,
         query: &str,
@@ -3185,21 +3257,39 @@ impl<'a> StoreQueryEngine<'a> {
         snapshot: devmap_store::SearchPage,
     ) -> anyhow::Result<Response<SymbolHit>> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
-        let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        if snapshot.rows.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
         // and type it sits under.
-        let texts: Vec<String> = symbols
+        let texts: Vec<String> = snapshot
+            .rows
             .iter()
             .map(|s| format!("{} {}", s.name, s.qualified_name))
             .collect();
         let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+        self.search_semantic_with_index(query, token_budget, &snapshot, &index, None)
+    }
 
-        let repo_root = snapshot.repo_root;
+    fn search_semantic_with_index(
+        &self,
+        query: &str,
+        token_budget: u32,
+        snapshot: &devmap_store::SearchPage,
+        index: &crate::semantic::SemanticIndex,
+        repo_root_override: Option<&str>,
+    ) -> anyhow::Result<Response<SymbolHit>> {
+        let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
+        let symbols = &snapshot.rows;
+        if symbols.is_empty() || query.trim().is_empty() {
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            response.walk_incomplete = coverage_gap;
+            return Ok(response);
+        }
+
+        let repo_root = repo_root_override.or(snapshot.repo_root.as_deref());
         let scored = index.score(query, &self.cancel)?;
         let total = u32::try_from(scored.len()).unwrap_or(u32::MAX);
         let head: Vec<usize> = scored
@@ -3218,7 +3308,7 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check()?;
             hits.push(hit_from_stored(
                 symbols[position].clone(),
-                repo_root.as_deref(),
+                repo_root,
                 token_budget,
                 score,
             ));
@@ -3493,6 +3583,33 @@ impl<'a> StoreQueryEngine<'a> {
     )> {
         self.cancel.check()?;
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
+        if scope.is_none() && !self.stacked.is_some_and(|s| s.has_delta_changes()) {
+            let Some(cached) =
+                self.unscoped_semantic_corpus(devmap_store::SemanticCacheSlot::NameAndDocstring)?
+            else {
+                return Ok((
+                    unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }),
+                    Vec::new(),
+                    None,
+                ));
+            };
+            let wt_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned());
+            let (response, qualified) = self.ask_ranked_with_index(
+                query,
+                token_budget,
+                min_confidence,
+                shape,
+                &cached.snapshot,
+                &cached.index,
+                wt_root.as_deref(),
+                None,
+            )?;
+            return Ok((response, qualified, None));
+        }
         let Some((snapshot, resolved)) = self.ranking_corpus(scope)? else {
             return Ok((
                 unavailable_response(ResolutionAvailability::Unavailable {
@@ -3526,34 +3643,57 @@ impl<'a> StoreQueryEngine<'a> {
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
-        let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        if snapshot.rows.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
             return Ok((response, Vec::new()));
         }
 
-        // The docstring read decodes every payload of the generation while
-        // holding the store's connection, so a caller that has already gone is
-        // asked first, and again between rows.
         self.cancel.check()?;
-        let extractions = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            stacked.merged_extractions_cancellable(&self.cancel)?
-        } else {
-            latest_extractions_cancellable(self.store, &self.cancel)?
-        };
-        let docstrings = crate::ask::docstring_by_qualified_name(&extractions);
-        let texts: Vec<String> = symbols
+        let texts: Vec<String> = snapshot
+            .rows
             .iter()
             .map(|symbol| {
                 crate::ask::seed_text(
                     &symbol.name,
                     &symbol.qualified_name,
-                    docstrings.get(&symbol.qualified_name).map(String::as_str),
+                    symbol.docstring.as_deref(),
                 )
             })
             .collect();
         let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+        self.ask_ranked_with_index(
+            query,
+            token_budget,
+            min_confidence,
+            shape,
+            &snapshot,
+            &index,
+            None,
+            scope,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_ranked_with_index(
+        &self,
+        query: &str,
+        token_budget: u32,
+        min_confidence: f32,
+        shape: crate::ask::AskShape,
+        snapshot: &devmap_store::SearchPage,
+        index: &crate::semantic::SemanticIndex,
+        repo_root_override: Option<&str>,
+        scope: Option<&crate::scope::ResolvedScope>,
+    ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
+        let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
+        let symbols = &snapshot.rows;
+        if symbols.is_empty() || query.trim().is_empty() {
+            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
+            response.walk_incomplete = coverage_gap;
+            return Ok((response, Vec::new()));
+        }
+        let repo_root = repo_root_override.or(snapshot.repo_root.as_deref());
         let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
         if scored.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -3569,7 +3709,7 @@ impl<'a> StoreQueryEngine<'a> {
             crate::ask::AskShape::Hits => None,
         };
         let shaped = |ordered: Vec<(usize, f32)>| match &test_symbols {
-            Some(tests) => crate::ask::implementation_first(&symbols, ordered, tests),
+            Some(tests) => crate::ask::implementation_first(symbols, ordered, tests),
             None => ordered,
         };
 
@@ -3595,9 +3735,9 @@ impl<'a> StoreQueryEngine<'a> {
             // the TF-IDF order rather than inventing a graph walk.
             let ordered = shaped(scored);
             return self.ask_hits_from_seeds(
-                &symbols,
+                symbols,
                 &ordered,
-                snapshot.repo_root.as_deref(),
+                repo_root,
                 token_budget,
                 coverage_gap,
                 coverage_note,
@@ -3704,9 +3844,9 @@ impl<'a> StoreQueryEngine<'a> {
         let ordered = shaped(ordered);
 
         self.ask_hits_from_seeds(
-            &symbols,
+            symbols,
             &ordered,
-            snapshot.repo_root.as_deref(),
+            repo_root,
             token_budget,
             coverage_gap,
             coverage_note,

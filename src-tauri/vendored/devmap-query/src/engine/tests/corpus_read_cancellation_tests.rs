@@ -96,22 +96,20 @@ fn assert_cancelled(outcome: anyhow::Result<impl std::fmt::Debug>, what: &str) {
 #[test]
 fn a_cancelled_ask_stops_before_decoding_the_generation() {
     let (root, store) = fixture("ask");
-    // Sanity: the corrupted row is what an uncancelled ask trips on, so the
-    // assertion below can only pass if the decode never ran.
+    // Persisted docstrings (schema v31) let `ask` answer without decoding
+    // `file_payloads.extraction_json`, so a corrupt payload blob does not break
+    // an uncancelled `ask`.
     corrupt_extraction(&root, "z.py");
-    let uncancelled = StoreQueryEngine::new(&store).ask("total rows", 8_000, 0.0);
-    let error = uncancelled.expect_err("the corrupted row is decoded by ask");
-    assert!(
-        error.downcast_ref::<QueryCancelled>().is_none(),
-        "an uncancelled ask must not report cancellation: {error:#}"
-    );
+    StoreQueryEngine::new(&store)
+        .ask("total rows", 8_000, 0.0)
+        .expect("uncancelled ask reads persisted docstrings without decoding extraction_json");
 
     // The entry check passes; the caller gives up on the next one.
     let (cancel, _checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
         .ask("total rows", 8_000, 0.0);
-    assert_cancelled(outcome, "a cancelled ask must stop before the decode");
+    assert_cancelled(outcome, "a cancelled ask must stop before ranking");
     std::fs::remove_dir_all(&root).ok();
 }
 

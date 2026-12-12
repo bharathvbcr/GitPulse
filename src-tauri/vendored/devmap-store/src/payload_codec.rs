@@ -282,3 +282,34 @@ pub(crate) fn entry_wiring_of_document(json: &str, what: &str) -> rusqlite::Resu
         .map_err(|error| refusal(format!("stored extraction for {what} is invalid: {error}")))?;
     entry_wiring_json(&parsed.wiring)
 }
+
+/// Normalize a symbol docstring for storage and TF-IDF indexing: trimmed,
+/// `None` when absent or whitespace-only.
+pub fn normalize_docstring(docstring: Option<&str>) -> Option<&str> {
+    docstring.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Normalized symbol docstrings in extraction order (`ord_in_file`) from a
+/// stored extraction JSON document. `what` names the payload for the refusal.
+pub(crate) fn symbol_docstrings_of_document(
+    json: &str,
+    what: &str,
+) -> rusqlite::Result<Vec<Option<String>>> {
+    #[derive(serde::Deserialize)]
+    struct SymbolsOnly {
+        #[serde(default)]
+        symbols: Vec<SymbolDoc>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SymbolDoc {
+        #[serde(default)]
+        docstring: Option<String>,
+    }
+    let parsed: SymbolsOnly = serde_json::from_str(json)
+        .map_err(|error| refusal(format!("stored extraction for {what} is invalid: {error}")))?;
+    Ok(parsed
+        .symbols
+        .into_iter()
+        .map(|symbol| normalize_docstring(symbol.docstring.as_deref()).map(str::to_string))
+        .collect())
+}

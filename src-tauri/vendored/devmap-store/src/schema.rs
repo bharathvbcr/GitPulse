@@ -1777,7 +1777,66 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: persist trimmed, non-empty symbol docstrings on `payload_nodes` and
+/// expose them through `generation_nodes` so `ask` and `ask_evidence` never
+/// have to decompress and JSON-parse every file's `extraction_json` payload.
+///
+/// The column is nullable and appended to `payload_nodes` and `generation_nodes`
+/// without changing any existing column's meaning, so `MIN_READER_SCHEMA_VERSION`
+/// remains at 30 for older read-only binaries.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+ALTER TABLE payload_nodes ADD COLUMN docstring TEXT;
+
+DROP VIEW IF EXISTS generation_nodes;
+
+CREATE VIEW generation_nodes AS
+SELECT g.id AS generation_id,
+       (n.payload_id << 24) | n.ord_in_file AS ordinal,
+       r.file_id         AS file_id,
+       n.name            AS name,
+       n.qualified_name  AS qualified_name,
+       n.kind            AS kind,
+       n.span_start      AS span_start,
+       n.span_end        AS span_end,
+       n.is_exported     AS is_exported,
+       n.body_exact      AS body_exact,
+       n.body_structural AS body_structural,
+       n.body_nodes      AS body_nodes,
+       n.docstring       AS docstring
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_nodes n ON n.payload_id = r.payload_id;
+"#;
+
+/// View-only portion of [`MIGRATION_V30_TO_V31`], used when re-entering the
+/// rung on a store whose `payload_nodes` table already carries `docstring`.
+pub const MIGRATION_V30_TO_V31_VIEW: &str = r#"
+DROP VIEW IF EXISTS generation_nodes;
+
+CREATE VIEW generation_nodes AS
+SELECT g.id AS generation_id,
+       (n.payload_id << 24) | n.ord_in_file AS ordinal,
+       r.file_id         AS file_id,
+       n.name            AS name,
+       n.qualified_name  AS qualified_name,
+       n.kind            AS kind,
+       n.span_start      AS span_start,
+       n.span_end        AS span_end,
+       n.is_exported     AS is_exported,
+       n.body_exact      AS body_exact,
+       n.body_structural AS body_structural,
+       n.body_nodes      AS body_nodes,
+       n.docstring       AS docstring
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_nodes n ON n.payload_id = r.payload_id;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1815,7 +1874,8 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1954,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds nullable `docstring` on `payload_nodes` and exposes it in `generation_nodes`.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
