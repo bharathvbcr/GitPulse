@@ -50,6 +50,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import PullRequestHoverPreview from "./github/PullRequestHoverPreview.svelte";
   import RunInspectorDrawer from "./github/RunInspectorDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
@@ -65,12 +66,18 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PullRequestDetail as PullRequestDetailData,
     PullRequestsPage,
     IssuesPage,
     ReleasesPage,
     WorkflowsPage,
     WorkflowRunsPage,
   } from "../github/types";
+  import {
+    prPreviewCache,
+    PR_PREVIEW_HOVER_DELAY_MS,
+    PR_PREVIEW_LEAVE_DELAY_MS,
+  } from "../github/prPreview";
   import {
     formatLoadedVsTotal,
     formatLoadMoreLabel,
@@ -228,6 +235,109 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  /** The pull request showing an inline hover/focus preview, if any. */
+  let hoveredPr = $state<number | null>(null);
+  let previewDetail = $state<PullRequestDetailData | null>(null);
+  let previewLoading = $state(false);
+  let previewError = $state<string | null>(null);
+  let previewOpenTimer: ReturnType<typeof setTimeout> | null = null;
+  let previewCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  let previewInflight: AsyncGuard | null = null;
+
+  function clearPreviewTimers() {
+    if (previewOpenTimer !== null) {
+      clearTimeout(previewOpenTimer);
+      previewOpenTimer = null;
+    }
+    if (previewCloseTimer !== null) {
+      clearTimeout(previewCloseTimer);
+      previewCloseTimer = null;
+    }
+  }
+
+  function dismissPrPreview() {
+    clearPreviewTimers();
+    previewInflight?.cancel();
+    previewInflight = null;
+    hoveredPr = null;
+    previewDetail = null;
+    previewLoading = false;
+    previewError = null;
+  }
+
+  function openPrPreviewNow(prNumber: number) {
+    if (expandedPr === prNumber) return;
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    hoveredPr = prNumber;
+    previewError = null;
+    const cached = prPreviewCache.peek(repo, prNumber);
+    if (cached) {
+      previewDetail = cached;
+      previewLoading = false;
+      return;
+    }
+    previewDetail = null;
+    previewLoading = true;
+    previewInflight?.cancel();
+    const guard = createAsyncGuard();
+    previewInflight = guard;
+    void prPreviewCache.load(repo, prNumber).then(
+      (detail) => {
+        if (!guard.isLive() || hoveredPr !== prNumber) return;
+        previewDetail = detail;
+        previewLoading = false;
+      },
+      (err) => {
+        if (!guard.isLive() || hoveredPr !== prNumber) return;
+        previewError = formatError(err);
+        previewLoading = false;
+      },
+    );
+  }
+
+  function schedulePrPreview(prNumber: number) {
+    if (expandedPr === prNumber) return;
+    if (previewCloseTimer !== null) {
+      clearTimeout(previewCloseTimer);
+      previewCloseTimer = null;
+    }
+    if (hoveredPr === prNumber) return;
+    if (previewOpenTimer !== null) {
+      clearTimeout(previewOpenTimer);
+    }
+    previewOpenTimer = setTimeout(() => {
+      previewOpenTimer = null;
+      openPrPreviewNow(prNumber);
+    }, PR_PREVIEW_HOVER_DELAY_MS);
+  }
+
+  function schedulePrPreviewClose(prNumber: number) {
+    if (previewOpenTimer !== null) {
+      clearTimeout(previewOpenTimer);
+      previewOpenTimer = null;
+    }
+    if (hoveredPr !== prNumber) return;
+    if (previewCloseTimer !== null) {
+      clearTimeout(previewCloseTimer);
+    }
+    previewCloseTimer = setTimeout(() => {
+      previewCloseTimer = null;
+      if (hoveredPr === prNumber) dismissPrPreview();
+    }, PR_PREVIEW_LEAVE_DELAY_MS);
+  }
+
+  function toggleExpandPr(prNumber: number) {
+    dismissPrPreview();
+    expandedPr = expandedPr === prNumber ? null : prNumber;
+  }
+
+  $effect(() => {
+    const _repo = $repoStore.currentPath;
+    return () => {
+      dismissPrPreview();
+    };
+  });
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -487,6 +597,7 @@
 
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
   async function loadFor(repo: string, force = true) {
+    if (force) prPreviewCache.invalidate(repo);
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
@@ -1513,7 +1624,20 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  <div
+                    class="gp-card p-3.5 transition-colors hover:border-accent/35"
+                    data-testid="github-pr-row"
+                    onmouseenter={() => schedulePrPreview(pr.number)}
+                    onmouseleave={() => schedulePrPreviewClose(pr.number)}
+                    onfocusin={() => schedulePrPreview(pr.number)}
+                    onfocusout={(e) => {
+                      const next = e.relatedTarget as Node | null;
+                      if (!e.currentTarget.contains(next)) schedulePrPreviewClose(pr.number);
+                    }}
+                    onkeydown={(e) => {
+                      if (e.key === "Escape" && hoveredPr === pr.number) dismissPrPreview();
+                    }}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1542,7 +1666,7 @@
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => toggleExpandPr(pr.number)}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
@@ -1591,6 +1715,15 @@
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}
                       onBusyChange={(busy) => (detailBusy = busy)}
+                    />
+                  {:else if hoveredPr === pr.number}
+                    <PullRequestHoverPreview
+                      {pr}
+                      detail={previewDetail}
+                      loading={previewLoading}
+                      error={previewError}
+                      onOpenDetails={() => toggleExpandPr(pr.number)}
+                      onClose={dismissPrPreview}
                     />
                   {/if}
                   </div>
