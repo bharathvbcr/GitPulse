@@ -977,4 +977,86 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(state.sessions).toHaveLength(1);
     expect(state.openTickets).toHaveLength(1);
   });
+
+  it("closes the newly created native handshake session if rollback-floor persistence rejects", async () => {
+    let rawSocket: RawCarrierSocketLike | null = null;
+    const closedSessions: string[] = [];
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 2,
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        remoteCertJson: JSON.stringify({ device_id: "mac-studio-1" }),
+      }),
+      revocationVersionStore: {
+        async getMinRevocationVersion() {
+          return 1;
+        },
+        async setMinRevocationVersion() {
+          throw new Error("Keychain write failed");
+        },
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            version: 5,
+            issued_at: 1700000000,
+            expires_at: 1700003600,
+            revoked_device_ids: [],
+            identity_sig_b64: "valid-sig==",
+          };
+        },
+      }),
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "sig==",
+          };
+        },
+        async tunnelInitiatorNew() {
+          return { session_id: "leaked-sess-99", handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_s, pt) {
+          return pt;
+        },
+        async tunnelDecrypt(_s, ct) {
+          return ct;
+        },
+        async tunnelClose(sessionId) {
+          closedSessions.push(sessionId);
+        },
+      },
+    });
+
+    const errors: unknown[] = [];
+    const sock = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock.onerror = (e) => errors.push(e);
+    await new Promise((r) => setTimeout(r, 10));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(closedSessions).toEqual(["leaked-sess-99"]);
+    expect(String(errors[0])).toMatch(/Keychain write failed/);
+  });
 });

@@ -23,7 +23,8 @@ pub use waylode_protocol::canonical::steering_text_sha256_hex;
 pub use waylode_protocol::crypto::{
     sign_relay_request, verify_approval_decision, verify_steering_confirm,
     EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
-    DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    DEVICE_HEADER, MAX_TUNNEL_PLAINTEXT_BYTES, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER,
+    TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
@@ -433,10 +434,14 @@ impl HostNoiseManager {
             FrameClass::Pty => MAX_PTY_FRAME_BYTES,
             FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
         };
-        let projected_wire_len = plaintext.len().saturating_add(TUNNEL_WIRE_OVERHEAD_BYTES);
-        if projected_wire_len > max_wire {
+        let max_plaintext = max_wire
+            .saturating_sub(TUNNEL_WIRE_OVERHEAD_BYTES)
+            .min(MAX_TUNNEL_PLAINTEXT_BYTES);
+        if plaintext.len() > max_plaintext {
             return Err(ProtocolError::TooLarge(format!(
-                "encrypted frame {projected_wire_len} bytes exceeds {max_wire}"
+                "plaintext {} bytes exceeds max plaintext {} (wire limit {max_wire})",
+                plaintext.len(),
+                max_plaintext
             )));
         }
         let stream_id = self.stream_id();
@@ -728,7 +733,7 @@ pub async fn run_host_tunnel_once(
     }
 
     let now_secs = now_unix_secs();
-    let rev_version = {
+    {
         let guard = revocations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -743,8 +748,7 @@ pub async fn run_host_tunnel_once(
             );
             return TunnelSessionEnd::RevocationStale;
         }
-        guard.current_version()
-    };
+    }
 
     let seed = match trust.host_device_ed25519_seed() {
         Ok(seed) => seed,
@@ -806,6 +810,25 @@ pub async fn run_host_tunnel_once(
             Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
         };
 
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+    // Recheck revocation freshness and read the current version AFTER the
+    // WebSocket upgrade completes so a list that expired during TLS/WS
+    // handshake can never write `Active` or emit an initial snapshot.
+    let (post_upgrade_stale, rev_version) = {
+        let guard = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            guard.should_bypass_remote_holds(now_unix_secs()),
+            guard.current_version(),
+        )
+    };
+    if post_upgrade_stale {
+        release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+        return TunnelSessionEnd::RevocationStale;
+    }
+
     let host_epoch = noise_mgr
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -821,7 +844,6 @@ pub async fn run_host_tunnel_once(
         },
     );
 
-    let (mut ws_sink, mut ws_source) = ws_stream.split();
     let mut snapshot_seq: u64 = 0;
 
     // Periodic HTTP fallback refresh & staleness check timer so a silent relay
@@ -859,36 +881,47 @@ pub async fn run_host_tunnel_once(
     let mut refresh_task = AbortOnDrop(None);
     let mut revocation_tick = tokio::time::interval(refresh_period);
     revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Consume the immediate initial tick (we just verified freshness before connecting).
+    // Freshness was just rechecked after the WS upgrade above; consume the
+    // immediate initial tick so the first periodic poll runs after `refresh_period`.
     revocation_tick.tick().await;
 
     // Opus R6: Host is source of truth — emit full `inbox_snapshot` on every
-    // connect/reconnect re-announcing all open approval tickets.
+    // connect/reconnect re-announcing all open approval tickets, bounded by the
+    // remaining revocation freshness budget.
     snapshot_seq += 1;
-    if let Err(err) = emit_inbox_snapshot(
-        &mut ws_sink,
-        &params.host_device_id,
-        snapshot_seq,
-        noise_mgr,
-        snapshot_provider,
+    let init_budget = remaining_freshness_budget(revocations);
+    if init_budget.is_zero() {
+        release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+        return TunnelSessionEnd::RevocationStale;
+    }
+    match tokio::time::timeout(
+        init_budget,
+        emit_inbox_snapshot(
+            &mut ws_sink,
+            &params.host_device_id,
+            snapshot_seq,
+            noise_mgr,
+            snapshot_provider,
+        ),
     )
     .await
     {
-        return TunnelSessionEnd::TransportError(err);
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return TunnelSessionEnd::TransportError(err),
+        Err(_) => {
+            release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+            return TunnelSessionEnd::RevocationStale;
+        }
     }
 
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
-                        &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "daemon_shutdown".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
-                    );
+                    if let Some(handle) = refresh_task.0.take() {
+                        handle.abort();
+                    }
+                    release_and_close_ws(&params.state_dir, "daemon_shutdown", &mut ws_sink).await;
                     return TunnelSessionEnd::Shutdown;
                 }
             }
@@ -925,14 +958,7 @@ pub async fn run_host_tunnel_once(
                     if let Some(handle) = refresh_task.0.take() {
                         handle.abort();
                     }
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
-                        &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "revocation_list_stale".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
-                    );
+                    release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
                     return TunnelSessionEnd::RevocationStale;
                 }
             }
@@ -968,14 +994,7 @@ pub async fn run_host_tunnel_once(
                         };
                         if let Some((host_revoked, version, epoch)) = update_outcome {
                             if host_revoked {
-                                let _ = ws_sink.send(Message::Close(None)).await;
-                                let _ = write_remote_approval_state(
-                                    &params.state_dir,
-                                    &RemoteApprovalState::ReleasedToNative {
-                                        reason: "host_device_revoked".into(),
-                                        updated_at_ms: now_unix_ms(),
-                                    },
-                                );
+                                release_and_close_ws(&params.state_dir, "host_device_revoked", &mut ws_sink).await;
                                 return TunnelSessionEnd::RevokedOrDowngraded(
                                     "host_device_revoked".into(),
                                 );
@@ -1007,8 +1026,24 @@ pub async fn run_host_tunnel_once(
             } => {
                 if let Some(msg) = maybe_out {
                     if let Ok(json) = serde_json::to_string(&msg) {
-                        if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
-                            return TunnelSessionEnd::TransportError(format!("ws send: {e}"));
+                        let budget = remaining_freshness_budget(revocations);
+                        if budget.is_zero() {
+                            if let Some(handle) = refresh_task.0.take() {
+                                handle.abort();
+                            }
+                            release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                            return TunnelSessionEnd::RevocationStale;
+                        }
+                        match tokio::time::timeout(budget, ws_sink.send(Message::Text(json.into()))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return TunnelSessionEnd::TransportError(format!("ws send: {e}")),
+                            Err(_) => {
+                                if let Some(handle) = refresh_task.0.take() {
+                                    handle.abort();
+                                }
+                                release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                return TunnelSessionEnd::RevocationStale;
+                            }
                         }
                     }
                 }
@@ -1022,8 +1057,24 @@ pub async fn run_host_tunnel_once(
                         return TunnelSessionEnd::TransportError(format!("ws read: {e}"));
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(e) = ws_sink.send(Message::Pong(payload)).await {
-                            return TunnelSessionEnd::TransportError(format!("ws pong: {e}"));
+                        let budget = remaining_freshness_budget(revocations);
+                        if budget.is_zero() {
+                            if let Some(handle) = refresh_task.0.take() {
+                                handle.abort();
+                            }
+                            release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                            return TunnelSessionEnd::RevocationStale;
+                        }
+                        match tokio::time::timeout(budget, ws_sink.send(Message::Pong(payload))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return TunnelSessionEnd::TransportError(format!("ws pong: {e}")),
+                            Err(_) => {
+                                if let Some(handle) = refresh_task.0.take() {
+                                    handle.abort();
+                                }
+                                release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                return TunnelSessionEnd::RevocationStale;
+                            }
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
@@ -1083,14 +1134,10 @@ pub async fn run_host_tunnel_once(
                                     };
                                     if let Some((host_revoked, version, epoch)) = update_outcome {
                                         if host_revoked {
-                                            let _ = ws_sink.send(Message::Close(None)).await;
-                                            let _ = write_remote_approval_state(
-                                                &params.state_dir,
-                                                &RemoteApprovalState::ReleasedToNative {
-                                                    reason: "host_device_revoked".into(),
-                                                    updated_at_ms: now_unix_ms(),
-                                                },
-                                            );
+                                            if let Some(handle) = refresh_task.0.take() {
+                                                handle.abort();
+                                            }
+                                            release_and_close_ws(&params.state_dir, "host_device_revoked", &mut ws_sink).await;
                                             return TunnelSessionEnd::RevokedOrDowngraded(
                                                 "host_device_revoked".into(),
                                             );
@@ -1110,16 +1157,35 @@ pub async fn run_host_tunnel_once(
                                     if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
                                 {
                                     snapshot_seq += 1;
-                                    if let Err(err) = emit_inbox_snapshot(
-                                        &mut ws_sink,
-                                        &params.host_device_id,
-                                        snapshot_seq,
-                                        noise_mgr,
-                                        snapshot_provider,
+                                    let budget = remaining_freshness_budget(revocations);
+                                    if budget.is_zero() {
+                                        if let Some(handle) = refresh_task.0.take() {
+                                            handle.abort();
+                                        }
+                                        release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                        return TunnelSessionEnd::RevocationStale;
+                                    }
+                                    match tokio::time::timeout(
+                                        budget,
+                                        emit_inbox_snapshot(
+                                            &mut ws_sink,
+                                            &params.host_device_id,
+                                            snapshot_seq,
+                                            noise_mgr,
+                                            snapshot_provider,
+                                        ),
                                     )
                                     .await
                                     {
-                                        return TunnelSessionEnd::TransportError(err);
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(err)) => return TunnelSessionEnd::TransportError(err),
+                                        Err(_) => {
+                                            if let Some(handle) = refresh_task.0.take() {
+                                                handle.abort();
+                                            }
+                                            release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                            return TunnelSessionEnd::RevocationStale;
+                                        }
                                     }
                                 }
                                 RelayWireMessage::Frame(outer) => {
@@ -1131,14 +1197,10 @@ pub async fn run_host_tunnel_once(
                                         rev.is_stale(now_secs)
                                     };
                                     if is_stale {
-                                        let _ = ws_sink.send(Message::Close(None)).await;
-                                        let _ = write_remote_approval_state(
-                                            &params.state_dir,
-                                            &RemoteApprovalState::ReleasedToNative {
-                                                reason: "revocation_list_stale".into(),
-                                                updated_at_ms: now_unix_ms(),
-                                            },
-                                        );
+                                        if let Some(handle) = refresh_task.0.take() {
+                                            handle.abort();
+                                        }
+                                        release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
                                         return TunnelSessionEnd::RevocationStale;
                                     }
                                     let opened = {
@@ -1153,17 +1215,50 @@ pub async fn run_host_tunnel_once(
                                     if let Ok(event) = opened {
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
-                                            let _ = emit_inbox_snapshot(
-                                                &mut ws_sink,
-                                                &params.host_device_id,
-                                                snapshot_seq,
-                                                noise_mgr,
-                                                snapshot_provider,
+                                            let budget = remaining_freshness_budget(revocations);
+                                            if budget.is_zero() {
+                                                if let Some(handle) = refresh_task.0.take() {
+                                                    handle.abort();
+                                                }
+                                                release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                                return TunnelSessionEnd::RevocationStale;
+                                            }
+                                            if tokio::time::timeout(
+                                                budget,
+                                                emit_inbox_snapshot(
+                                                    &mut ws_sink,
+                                                    &params.host_device_id,
+                                                    snapshot_seq,
+                                                    noise_mgr,
+                                                    snapshot_provider,
+                                                ),
                                             )
-                                            .await;
+                                            .await
+                                            .is_err()
+                                            {
+                                                if let Some(handle) = refresh_task.0.take() {
+                                                    handle.abort();
+                                                }
+                                                release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                                return TunnelSessionEnd::RevocationStale;
+                                            }
                                         }
                                         if let Some(tx) = inbound_tx {
-                                            let _ = tx.send((outer.from_device, event)).await;
+                                            let budget = remaining_freshness_budget(revocations);
+                                            if budget.is_zero()
+                                                || tokio::time::timeout(
+                                                    budget,
+                                                    tx.send((outer.from_device, event)),
+                                                )
+                                                .await
+                                                .is_err()
+                                            {
+                                                if let Some(handle) = refresh_task.0.take() {
+                                                    handle.abort();
+                                                }
+                                                release_and_close_ws(&params.state_dir, "revocation_list_stale", &mut ws_sink).await;
+                                                return TunnelSessionEnd::RevocationStale;
+                                            }
                                         }
                                     }
                                 }
@@ -1176,6 +1271,31 @@ pub async fn run_host_tunnel_once(
             }
         }
     }
+}
+
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn remaining_freshness_budget(revocations: &Arc<Mutex<RevocationCache>>) -> Duration {
+    let rev = revocations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    rev.time_until_stale(now_unix_secs())
+}
+
+async fn release_and_close_ws<S, E>(state_dir: &Path, reason: &str, ws_sink: &mut S)
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+{
+    // Persist ReleasedToNative BEFORE attempting a network Close frame so a
+    // stalled or half-open relay socket can never block native approval handoff.
+    let _ = write_remote_approval_state(
+        state_dir,
+        &RemoteApprovalState::ReleasedToNative {
+            reason: reason.to_string(),
+            updated_at_ms: now_unix_ms(),
+        },
+    );
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.send(Message::Close(None))).await;
 }
 
 fn is_loopback_host(host: Option<&str>) -> bool {
@@ -1397,7 +1517,9 @@ where
 {
     let open_approvals = snapshot_provider.open_approvals();
     let sessions = snapshot_provider.sessions();
-    let max_plaintext_bytes = MAX_CONTROL_FRAME_BYTES.saturating_sub(TUNNEL_WIRE_OVERHEAD_BYTES);
+    let max_plaintext_bytes = MAX_CONTROL_FRAME_BYTES
+        .saturating_sub(TUNNEL_WIRE_OVERHEAD_BYTES)
+        .min(MAX_TUNNEL_PLAINTEXT_BYTES);
     let frames = {
         let mut mgr = noise_mgr
             .lock()

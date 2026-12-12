@@ -410,11 +410,14 @@ impl ManviTicketBridge {
 
         // Delegate 100% of cert + mandatory RevocationPolicy::Enforced + P-256
         // DER signature verification to `waylode-protocol`, enforcing the
-        // separate biometric-gated `step_up_pub_p256_b64` key under StepUp policy!
+        // separate biometric-gated `step_up_pub_p256_b64` key for `AllowOnce`
+        // grants under StepUp policy while still permitting standard-key
+        // `Deny`/`DenyAndInterrupt` (e.g. background lockscreen quick-deny).
         let rev_policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
-        let require_step_up_key = self.policy == RemoteApprovalPolicy::StepUp;
+        let require_step_up_key = self.policy == RemoteApprovalPolicy::StepUp
+            && decision.signed.decision == ApprovalDecisionKind::AllowOnce;
         let verified_kind = verify_approval_decision(
             &decision.signed,
             device_cert,

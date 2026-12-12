@@ -38,8 +38,9 @@ use super::tunnel::{
     ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass, HostNoiseManager,
     HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff, RelayWireMessage,
     SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
-    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, MAX_TUNNEL_PLAINTEXT_BYTES,
+    RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
 use super::{run_relay_mode, run_relay_mode_with_anchor, run_relay_with_trust_anchor};
 use crate::daemon_lock;
@@ -1374,6 +1375,44 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         Err(ManviTicketError::ProtocolVerificationFailed(_))
     ));
 
+    // Under StepUp policy, a Deny signed with the standard `approval_pub_p256_b64`
+    // key (e.g. background lockscreen quick-deny) must still be accepted.
+    let deny_ticket = bridge
+        .open_ticket(
+            "/repo",
+            "task-1",
+            "scope.unplanned",
+            "src/deny_me.rs",
+            "quick deny test",
+            120,
+            now,
+        )
+        .expect("soft rule opens deny ticket");
+    let signed_deny = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &deny_ticket.ticket_id,
+        &deny_ticket.action_sha256,
+        ApprovalDecisionKind::Deny,
+        "mn-deny-1",
+        now,
+        now + 60,
+    )
+    .unwrap();
+    let deny_outcome = bridge
+        .apply_mobile_decision(
+            &ManviMobileDecision {
+                signed: signed_deny,
+                cache_requested: false,
+            },
+            &mob_cert,
+            &rev_cache,
+            now,
+        )
+        .expect("standard-key Deny must succeed under StepUp policy");
+    assert!(matches!(deny_outcome, ManviDecisionOutcome::Denied { .. }));
+
     let grant = match bridge
         .apply_mobile_decision(
             &make_decision(&step_up_p256_secret, false, "mn-3"),
@@ -2363,10 +2402,24 @@ fn enterprise_relay_mode_loads_pinned_org_key_from_trust_anchor_and_fails_closed
     assert_eq!(code_missing, 1);
     assert!(relay_running(dir.path()).unwrap().is_none());
 
-    // 2. PlatformTrustAnchor with no Keychain org key must also fail closed when invoked via
-    // `run_relay_mode(..., None)` (the exact call made by `wayloded --relay`).
+    // 2. Locked trust anchor must fail closed with EXIT_CODE_FREE_OR_DISABLED (4)
+    // and write ReleasedToNative before acquiring any relay lock.
+    let anchor_locked = InMemoryTrustAnchor::locked("keychain locked in test");
+    let code_locked = run_relay_mode_with_anchor(dir.path(), true, &cfg, None, &anchor_locked);
+    assert_eq!(code_locked, super::config::EXIT_CODE_FREE_OR_DISABLED);
+    assert!(relay_running(dir.path()).unwrap().is_none());
+    let locked_state = read_remote_approval_state(dir.path()).unwrap();
+    assert!(locked_state.is_released());
+
+    // 2a. PlatformTrustAnchor invoked via `run_relay_mode(..., None)` (the exact call made by
+    // `wayloded --relay`) must always fail closed without acquiring a relay lock — returning
+    // either exit 1 (no org key provisioned) or exit 4 (macOS Keychain locked in CI).
     let code_platform = run_relay_mode(dir.path(), true, None);
-    assert_eq!(code_platform, 1);
+    assert!(
+        code_platform == 1 || code_platform == super::config::EXIT_CODE_FREE_OR_DISABLED,
+        "expected fail-closed exit code 1 or {}, got {code_platform}",
+        super::config::EXIT_CODE_FREE_OR_DISABLED
+    );
     assert!(relay_running(dir.path()).unwrap().is_none());
 
     // 2b. A mismatched pinned org key in the trust anchor must also fail closed before locking.
@@ -2391,4 +2444,158 @@ fn enterprise_relay_mode_loads_pinned_org_key_from_trust_anchor_and_fails_closed
         code_valid, 0,
         "Enterprise bundle with matching pinned org key in trust anchor must pass run_relay_mode_with_anchor"
     );
+}
+
+#[test]
+fn emit_inbox_snapshot_chunks_at_noise_plaintext_boundary_65501_bytes() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x88u8; 32];
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 4);
+    let mut mob_session = handshake_mobile_and_host(
+        now,
+        &mut host_mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+
+    // Construct multiple individually small tickets whose combined InboxSnapshot
+    // serializes to between MAX_TUNNEL_PLAINTEXT_BYTES + 1 (65,501) and
+    // MAX_CONTROL_FRAME_BYTES - 24 (65,512) bytes.
+    let make_ticket = |i: usize, cmd_len: usize| ApprovalTicket {
+        ticket_id: format!("tk-b-{i}"),
+        host_id: "host-mac-1".into(),
+        session_id: "sess-b".into(),
+        dedup_key: format!("sess-b:{i}"),
+        harness: "claude".into(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".into(),
+        tool_input: json!({ "command": "a".repeat(cmd_len) }),
+        cwd: "/repo".into(),
+        input_sha256: "b".repeat(64),
+        summary: Some(format!("t{i}")),
+        repo_label: Some("repo".into()),
+        issued_at: now,
+        expires_at: now + 1800,
+    };
+
+    let mut tickets: Vec<ApprovalTicket> = (0..14).map(|i| make_ticket(i, 4000)).collect();
+    // Measure current serialized snapshot length and pad the final ticket so the
+    // full snapshot lands strictly at 65,501 bytes.
+    let base_len = serde_json::to_vec(&ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-mac-1".into(),
+        host_epoch: 4,
+        seq: 1,
+        sessions: vec![],
+        open_approvals: tickets.clone(),
+        generated_at_ms: 1_700_000_000_000,
+    })
+    .unwrap()
+    .len();
+    let target = MAX_TUNNEL_PLAINTEXT_BYTES + 1; // 65,501 bytes
+    let mut pad_ticket = make_ticket(14, 0);
+    tickets.push(pad_ticket.clone());
+    let with_empty_last = serde_json::to_vec(&ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-mac-1".into(),
+        host_epoch: 4,
+        seq: 1,
+        sessions: vec![],
+        open_approvals: tickets.clone(),
+        generated_at_ms: 1_700_000_000_000,
+    })
+    .unwrap()
+    .len();
+    assert!(base_len < target && with_empty_last < target);
+    pad_ticket.tool_input = json!({ "command": "a".repeat(target - with_empty_last) });
+    *tickets.last_mut().unwrap() = pad_ticket;
+
+    let exact_len = serde_json::to_vec(&ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-mac-1".into(),
+        host_epoch: 4,
+        seq: 1,
+        sessions: vec![],
+        open_approvals: tickets.clone(),
+        generated_at_ms: 1_700_000_000_000,
+    })
+    .unwrap()
+    .len();
+    assert_eq!(exact_len, 65_501);
+
+    struct VecSink(Vec<Message>);
+    impl futures_util::Sink<Message> for VecSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            self.0.push(item);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(tickets);
+    let mut vec_sink = VecSink(Vec::new());
+    rt.block_on(emit_inbox_snapshot(
+        &mut vec_sink,
+        "host-mac-1",
+        1,
+        &mgr_arc,
+        &snapshot_provider,
+    ))
+    .expect("65,501-byte snapshot must chunk to <= MAX_TUNNEL_PLAINTEXT_BYTES and encrypt cleanly");
+
+    assert!(
+        vec_sink.0.len() >= 2,
+        "65,501-byte snapshot must be split into at least 2 frames"
+    );
+
+    let mut reconstructed = Vec::new();
+    for (idx, msg) in vec_sink.0.into_iter().enumerate() {
+        let Message::Text(text) = msg else {
+            panic!("expected Text WS frame at idx {idx}");
+        };
+        let outer: OuterFrame = serde_json::from_str(&text).unwrap();
+        let wire_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&outer.ciphertext_b64)
+            .unwrap();
+        let decrypted = mob_session.decrypt(&wire_bytes).unwrap();
+        assert!(decrypted.len() <= MAX_TUNNEL_PLAINTEXT_BYTES);
+        let decoded: ControlPlaneEvent = serde_json::from_slice(&decrypted).unwrap();
+        match (idx, decoded) {
+            (0, ControlPlaneEvent::InboxSnapshot { open_approvals, .. }) => {
+                reconstructed.extend(open_approvals.into_iter().map(|t| t.ticket_id));
+            }
+            (_, ControlPlaneEvent::ApprovalCreated { ticket }) => {
+                reconstructed.push(ticket.ticket_id);
+            }
+            other => panic!("unexpected chunked event at idx {idx}: {other:?}"),
+        }
+    }
+    assert_eq!(reconstructed.len(), 15);
 }

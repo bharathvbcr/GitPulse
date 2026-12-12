@@ -593,6 +593,33 @@ impl RevocationCache {
         age > i64::try_from(self.stale_ttl.as_secs()).unwrap_or(i64::MAX)
     }
 
+    /// Returns the remaining duration until this cache becomes stale (reaching
+    /// either `list.expires_at` or `last_refreshed_at + stale_ttl`), or
+    /// [`Duration::ZERO`] when already stale or uninitialized.
+    ///
+    /// Used by the host tunnel loop to bound blocking sends (`inbound_tx`,
+    /// `emit_inbox_snapshot`, `ws_sink`) so stalled event delivery can never
+    /// delay fail-closed revocation staleness enforcement.
+    pub fn time_until_stale(&self, now_secs: i64) -> Duration {
+        let (Some(refreshed), Some(list)) = (self.last_refreshed_at, &self.current_list) else {
+            return Duration::ZERO;
+        };
+        if now_secs >= list.expires_at {
+            return Duration::ZERO;
+        }
+        let ttl_secs = i64::try_from(self.stale_ttl.as_secs()).unwrap_or(i64::MAX);
+        // `is_stale` triggers when `now_secs - refreshed > ttl_secs`, i.e. at
+        // `refreshed + ttl_secs + 1`.
+        let ttl_deadline = refreshed.saturating_add(ttl_secs).saturating_add(1);
+        let deadline = list.expires_at.min(ttl_deadline);
+        let remaining = deadline.saturating_sub(now_secs);
+        if remaining <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(remaining as u64)
+        }
+    }
+
     /// Opus R3: if the host cannot refresh its IdentityKey-signed revocation
     /// list within TTL, it MUST fail closed and bypass remote approval holds.
     pub fn should_bypass_remote_holds(&self, now_secs: i64) -> bool {

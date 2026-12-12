@@ -708,13 +708,20 @@ export function createNoiseRelayTransport(
                 stream_id: streamId,
                 host_epoch: hostEpoch,
               });
-              assertNoRawKeyMaterial(created, "tunnelInitiatorNew");
+              try {
+                assertNoRawKeyMaterial(created, "tunnelInitiatorNew");
 
-              if (revocations.version > persistedMinVersion) {
-                await revocationVersionStore.setMinRevocationVersion(
-                  activeHost.hostId,
-                  revocations.version,
-                );
+                if (revocations.version > persistedMinVersion) {
+                  await revocationVersionStore.setMinRevocationVersion(
+                    activeHost.hostId,
+                    revocations.version,
+                  );
+                }
+              } catch (err) {
+                // Release the unadopted native handshake handle before rethrowing
+                // so failed rollback-floor writes do not leak pending sessions.
+                await crypto.tunnelClose(created.session_id).catch(() => {});
+                throw err;
               }
               return created;
             });
