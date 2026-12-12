@@ -44,6 +44,19 @@
   let installing = $state<ExternalTool | null>(null);
   let lastOutcome = $state<InstallOutcome | null>(null);
   let progress = $state<ToolInstallProgress | null>(null);
+  let active = true;
+  let unlistenProgress: (() => void) | null = null;
+
+  function stopProgressListener() {
+    const fn = unlistenProgress;
+    unlistenProgress = null;
+    if (!fn) return;
+    try {
+      fn();
+    } catch {
+      // Mocked or torn-down WebView environments may omit `__TAURI_EVENT_PLUGIN_INTERNALS__`.
+    }
+  }
 
   const rows = $derived.by((): ToolStatus[] => {
     if (!status) return [];
@@ -67,6 +80,23 @@
     installing = tool;
     lastOutcome = null;
     progress = null;
+    stopProgressListener();
+    try {
+      const fn = await listen<ToolInstallProgress>("tool-install-progress", (event) => {
+        if (active && event.payload.tool === tool) progress = event.payload;
+      });
+      if (active) {
+        unlistenProgress = fn;
+      } else {
+        try {
+          fn();
+        } catch {
+          // Ignore teardown errors if unmounted before registration resolved.
+        }
+      }
+    } catch {
+      // Progress streaming is a courtesy; installation still proceeds without it.
+    }
     try {
       const outcome = await installExternalTool(tool);
       lastOutcome = outcome;
@@ -89,6 +119,7 @@
         reason: formatError(error),
       };
     } finally {
+      stopProgressListener();
       installing = null;
       progress = null;
     }
@@ -116,20 +147,11 @@
   }
 
   onMount(() => {
+    active = true;
     void refresh();
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void listen<ToolInstallProgress>("tool-install-progress", (event) => {
-      if (active) progress = event.payload;
-    })
-      .then((fn) => {
-        if (active) unlisten = fn;
-        else fn();
-      })
-      .catch(() => {});
     return () => {
       active = false;
-      unlisten?.();
+      stopProgressListener();
     };
   });
 </script>
