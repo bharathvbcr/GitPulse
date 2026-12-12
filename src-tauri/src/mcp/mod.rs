@@ -18452,15 +18452,16 @@ mod deferral_retry_tests {
 
     #[test]
     fn mcp_host_mutating_handlers_fail_closed_under_non_native_and_corrupt_policy() {
-        let _serial = crate::test_support::env_serial();
+        let serial = crate::test_support::env::env_serial();
         let cfg_root = tempfile::tempdir().expect("cfg root");
         #[cfg(target_os = "macos")]
-        let _env_guard = crate::test_support::bind_env(&_serial, "HOME", cfg_root.path());
+        let _env_guard = crate::test_support::env::bind_env(&serial).set("HOME", cfg_root.path());
         #[cfg(target_os = "windows")]
-        let _env_guard = crate::test_support::bind_env(&_serial, "APPDATA", cfg_root.path());
+        let _env_guard =
+            crate::test_support::env::bind_env(&serial).set("APPDATA", cfg_root.path());
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _env_guard =
-            crate::test_support::bind_env(&_serial, "XDG_CONFIG_HOME", cfg_root.path());
+            crate::test_support::env::bind_env(&serial).set("XDG_CONFIG_HOME", cfg_root.path());
 
         let policy_dir = crate::tool_config::default_config_dir().expect("config dir");
         std::fs::create_dir_all(&policy_dir).expect("mkdir policy dir");
