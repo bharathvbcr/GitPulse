@@ -686,6 +686,7 @@ pub fn run() {
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
+            mavi::cmd_mavi_verify_turn,
             workbench::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,

@@ -2,6 +2,7 @@
  * Mavi's typed model. Components read these shapes only; the agent's wire
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
+import type { PolicyVerdict } from "../stores/harnessStore";
 
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
@@ -196,6 +197,8 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Manvi 8-status policy verdict evaluated for local permission requests. */
+    policy?: PolicyVerdict | null;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -257,7 +260,25 @@ export interface TurnFiles {
   readonly partial: boolean;
   readonly moved: readonly MovedPath[];
   readonly reason: string | null;
+  readonly boundTaskId?: string | null;
 }
+
+export type TurnVerificationOutcome = "running" | "passed" | "failed" | "degraded" | "could_not_run";
+
+/** `MaviTurnVerification` in src-tauri/src/mavi/mod.rs (`cmd_mavi_verify_turn`). */
+export interface MaviTurnVerification {
+  readonly turn: number;
+  readonly taskId: string;
+  readonly requestId: string;
+  readonly state: string;
+  readonly outcome: TurnVerificationOutcome;
+  readonly summary: string;
+  readonly degraded: readonly string[];
+  readonly error: string | null;
+  readonly atMs: number;
+}
+
+export type TurnVerification = MaviTurnVerification;
 
 export interface ThreadState {
   items: TimelineItem[];
@@ -277,6 +298,7 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  turnVerifications: Record<number, TurnVerification>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

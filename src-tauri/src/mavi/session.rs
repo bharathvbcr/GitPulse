@@ -13,11 +13,13 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::policy_gate;
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
+use crate::harness::PolicyVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -143,12 +145,18 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+/// Optional policy evaluator hook (defaults to `policy_gate::evaluate_permission_request`).
+#[cfg(test)]
+pub(crate) type PolicyEvaluator =
+    Arc<dyn Fn(&str, &str, &Value) -> Option<PolicyVerdict> + Send + Sync>;
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    pending_gate: Option<(String, String, Value)>,
 }
 
 struct Core {
@@ -157,6 +165,7 @@ struct Core {
     ring_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
+    policy_verdicts: HashMap<String, PolicyVerdict>,
     phase: MaviPhase,
     conversation_id: Option<String>,
     turns: u32,
@@ -234,6 +243,8 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    #[cfg(test)]
+    policy_evaluator: Mutex<Option<PolicyEvaluator>>,
     emit: Emit,
 }
 
@@ -335,6 +346,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                policy_verdicts: HashMap::new(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -358,6 +370,8 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            #[cfg(test)]
+            policy_evaluator: Mutex::new(None),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -476,6 +490,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                policy_verdicts: HashMap::new(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -499,6 +514,8 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            #[cfg(test)]
+            policy_evaluator: Mutex::new(None),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -802,7 +819,7 @@ impl Session {
     /// so it is numbered and emitted after every agent line received before
     /// it; once the processor has stopped (after the exit) it is pushed and
     /// emitted here.
-    fn note(&self, kind: &str, fields: Value) {
+    pub(crate) fn note(&self, kind: &str, fields: Value) {
         let line = wire::synthetic(kind, fields);
         let sender = self
             .events
@@ -955,20 +972,28 @@ impl Session {
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, tool, input) = {
+        let (line, tool, input, verdict) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
                 .pending
                 .peek(request_id)
                 .ok_or("That request is no longer waiting for an answer.")?;
+            if decision == wire::Decision::Allow {
+                if let Some(verdict) = core.policy_verdicts.get(request_id) {
+                    if policy_gate::should_refuse(verdict) {
+                        return Err(policy_gate::refusal_message(verdict));
+                    }
+                }
+            }
             // Built before the request closes: an answer the host refuses (a
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
             core.pending.take(request_id);
+            let verdict = core.policy_verdicts.remove(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input)
+            (line, tool, input, verdict)
         };
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
@@ -982,6 +1007,9 @@ impl Session {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             core.pending.restore(request_id, tool, input);
+            if let Some(verdict) = verdict {
+                core.policy_verdicts.insert(request_id.to_owned(), verdict);
+            }
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Approval;
             }
@@ -1010,6 +1038,7 @@ impl Session {
             core.interrupts += 1;
             core.interrupting = true;
             core.pending.clear();
+            core.policy_verdicts.clear();
             format!("mavi-interrupt-{}", core.interrupts)
         };
         let deliver = if self.has_backend_ctrl() {
@@ -1195,11 +1224,52 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let mut flush_now =
+                        outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some((request_id, tool, input)) = outcome.pending_gate {
+                        if let MaviTarget::Local { root } = &self.target {
+                            if let Some(verdict) = self.evaluate_policy(root, &tool, &input) {
+                                let auto_refused = policy_gate::should_refuse(&verdict);
+                                let notice =
+                                    auto_refused.then(|| policy_gate::refusal_message(&verdict));
+                                let verdict_entry = {
+                                    let mut core =
+                                        self.core.lock().unwrap_or_else(|p| p.into_inner());
+                                    core.policy_verdicts
+                                        .insert(request_id.clone(), verdict.clone());
+                                    Self::push(
+                                        &mut core,
+                                        wire::synthetic(
+                                            "mavi_policy_verdict",
+                                            json!({
+                                                "request_id": request_id,
+                                                "tool": tool,
+                                                "verdict": verdict,
+                                                "auto_refused": auto_refused,
+                                                "notice": notice,
+                                            }),
+                                        ),
+                                        true,
+                                    )
+                                };
+                                batch.push(verdict_entry);
+                                self.flush(&mut batch, &mut status_dirty);
+                                window_opened = None;
+                                flush_now = false;
+                                if let Some(reason) = notice {
+                                    let _ = self.answer(
+                                        &request_id,
+                                        wire::Decision::Deny,
+                                        Some(&reason),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1246,6 +1316,7 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
                         core.pending.clear();
+                        core.policy_verdicts.clear();
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
                             core.finishing = baseline.is_some();
@@ -1314,6 +1385,7 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
                         core.pending.clear();
+                        core.policy_verdicts.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
                                 "The agent ended before confirming the permission mode change."
@@ -1419,13 +1491,20 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut pending_gate: Option<(String, String, Value)> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                    if core.pending.record(request_id, value)
+                        && matches!(self.target, MaviTarget::Local { .. })
+                    {
+                        if let Some((tool, input)) = core.pending.peek(request_id) {
+                            pending_gate = Some((request_id.clone(), tool, input));
+                        }
+                    }
                 }
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
@@ -1438,6 +1517,7 @@ impl Session {
                     core.phase = MaviPhase::Idle;
                 }
                 core.pending.clear();
+                core.policy_verdicts.clear();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
                     == Some("success")
@@ -1567,7 +1647,40 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            pending_gate,
         }
+    }
+
+    fn evaluate_policy(&self, root: &str, tool: &str, input: &Value) -> Option<PolicyVerdict> {
+        #[cfg(test)]
+        {
+            let hook = self
+                .policy_evaluator
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(eval) = hook {
+                return eval(root, tool, input);
+            }
+        }
+        policy_gate::evaluate_permission_request(root, tool, input)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy_evaluator(&self, evaluator: Option<PolicyEvaluator>) {
+        *self
+            .policy_evaluator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = evaluator;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_policy_verdict_for_test(&self, request_id: &str, verdict: PolicyVerdict) {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .policy_verdicts
+            .insert(request_id.to_owned(), verdict);
     }
 
     /// Updates touched files and background tasks from one line.
@@ -1669,6 +1782,15 @@ impl Session {
         let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            let bound_task_id = match &target {
+                MaviTarget::Local { root } => {
+                    crate::ledger::bindings::resolve_binding_readonly(root, root)
+                        .ok()
+                        .flatten()
+                        .map(|binding| binding.task_id)
+                }
+                MaviTarget::Ssh { .. } => None,
+            };
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -1676,13 +1798,13 @@ impl Session {
                     let moved = worktree::moved(&baseline, &after);
                     me.note(
                         "mavi_turn_files",
-                        json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
+                        json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved, "bound_task_id": bound_task_id}),
                     );
                 }
                 Err(reason) => {
                     me.note(
                         "mavi_turn_files",
-                        json!({"turn": turn, "available": false, "reason": reason}),
+                        json!({"turn": turn, "available": false, "reason": reason, "bound_task_id": bound_task_id}),
                     );
                 }
             }
@@ -3320,6 +3442,230 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answer_rejects_allow_on_blocked_and_gate_failed_verdicts_and_allows_unchecked_not_installed()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (emit, _seen) = collector();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null"]).current_dir(dir.path());
+        let session = Session::spawn(
+            "mavi-policy-answer-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        let make_verdict =
+            |status: crate::harness::PolicyStatus, detail_code: &str| PolicyVerdict {
+                status,
+                checked: status != crate::harness::PolicyStatus::Unchecked,
+                target: "git push --force".into(),
+                rule: if status == crate::harness::PolicyStatus::Blocked {
+                    "command.force_push".into()
+                } else {
+                    String::new()
+                },
+                severity: if status == crate::harness::PolicyStatus::Blocked {
+                    "hard".into()
+                } else {
+                    String::new()
+                },
+                reason: "Refused by policy".into(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: if detail_code.is_empty() {
+                    String::new()
+                } else {
+                    format!("detail:{detail_code}")
+                },
+                detail_code: detail_code.into(),
+            };
+
+        // Record a pending request + hard-blocked verdict; direct Allow must be refused.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.pending.record(
+                "req-block",
+                &json!({"request": {"tool_name": "Bash", "input": {"command": "git push --force"}}}),
+            );
+        }
+        session.record_policy_verdict_for_test(
+            "req-block",
+            make_verdict(crate::harness::PolicyStatus::Blocked, ""),
+        );
+        let err = session
+            .answer("req-block", wire::Decision::Allow, None)
+            .expect_err("hard-blocked verdict must reject Allow");
+        assert!(err.contains("command.force_push"), "{err}");
+
+        // Record a pending request + gate_failed() verdict; direct Allow must be refused.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.pending.record(
+                "req-gate-fail",
+                &json!({"request": {"tool_name": "Bash", "input": {"command": "git push origin main"}}}),
+            );
+        }
+        session.record_policy_verdict_for_test(
+            "req-gate-fail",
+            make_verdict(crate::harness::PolicyStatus::Unchecked, "timeout"),
+        );
+        let err = session
+            .answer("req-gate-fail", wire::Decision::Allow, None)
+            .expect_err("gate_failed() verdict must reject Allow");
+        assert!(err.contains("timeout"), "{err}");
+
+        // Absent manvi (detail_code == "not_installed") must stay manually answerable.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.pending.record(
+                "req-not-installed",
+                &json!({"request": {"tool_name": "Bash", "input": {"command": "echo hi"}}}),
+            );
+        }
+        session.record_policy_verdict_for_test(
+            "req-not-installed",
+            make_verdict(crate::harness::PolicyStatus::Unchecked, "not_installed"),
+        );
+        session
+            .answer("req-not-installed", wire::Decision::Allow, None)
+            .expect("not_installed must remain manually answerable");
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_request_emits_policy_verdict_and_auto_refuses_hard_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (emit, seen) = collector();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null"]).current_dir(dir.path());
+        let session = Session::spawn(
+            "mavi-policy-auto-refuse-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.set_policy_evaluator(Some(Arc::new(|_root, tool, input| {
+            let cmd = input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if tool == "Bash" && cmd.contains("--force") {
+                Some(PolicyVerdict {
+                    status: crate::harness::PolicyStatus::Blocked,
+                    checked: true,
+                    target: cmd.into(),
+                    rule: "command.force_push".into(),
+                    severity: "hard".into(),
+                    reason: "Force push is blocked.".into(),
+                    demoted: String::new(),
+                    grant_id: String::new(),
+                    granted_by: String::new(),
+                    widened: String::new(),
+                    degraded: Vec::new(),
+                    task_id: String::new(),
+                    detail: String::new(),
+                    detail_code: String::new(),
+                })
+            } else {
+                Some(PolicyVerdict {
+                    status: crate::harness::PolicyStatus::Warned,
+                    checked: true,
+                    target: cmd.into(),
+                    rule: "command.protected_branch_push".into(),
+                    severity: "soft".into(),
+                    reason: "Pushing to main.".into(),
+                    demoted: String::new(),
+                    grant_id: String::new(),
+                    granted_by: String::new(),
+                    widened: String::new(),
+                    degraded: Vec::new(),
+                    task_id: String::new(),
+                    detail: String::new(),
+                    detail_code: String::new(),
+                })
+            }
+        })));
+
+        let tx = session.events.lock().unwrap().clone().unwrap();
+        tx.send(Msg::Line(
+            json!({
+                "type": "control_request",
+                "request_id": "req-hard-1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "tool_use_id": "tu-1",
+                    "input": { "command": "git push --force origin main" }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let auto_denied = crate::test_support::wait_until(Duration::from_secs(5), || {
+            let entries: Vec<Value> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .filter_map(|e| {
+                    e["line"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                })
+                .collect();
+            let has_verdict = entries.iter().any(|v| {
+                v["type"] == "mavi_policy_verdict"
+                    && v["request_id"] == "req-hard-1"
+                    && v["auto_refused"] == true
+                    && v["verdict"]["status"] == "blocked"
+            });
+            let has_deny = entries.iter().any(|v| {
+                v["type"] == "mavi_answered"
+                    && v["request_id"] == "req-hard-1"
+                    && v["decision"] == "deny"
+            });
+            has_verdict && has_deny
+        });
+        assert!(
+            auto_denied,
+            "hard block must emit mavi_policy_verdict and auto-deny"
+        );
 
         session.stop();
         assert!(crate::test_support::wait_until(

@@ -23,7 +23,7 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   shown as chips. The call running now is shown live.
 - **Permission requests & `AskUserQuestion` cards** appear where they happen, with what the agent wants
   to run: the command, or for an edit the change itself, built from the
-  request. **Allow** or **Deny** (with an optional note for the agent). When an agent invokes `AskUserQuestion`, Mavi renders the structured question choices directly (`MaviQuestion.svelte`); an unanswered or declined question returns an explicit refusal (`QUESTION_DECLINED`) telling the agent it is **not consent** and must not pick a recommended option or continue as if agreed, and `--append-system-prompt` (`AGENT_GUIDANCE`) also instructs agents spawning terminal children (`waylode_terminal_spawn`) to wait via `waylode_terminal_wait` and report `needs_input` rather than answering prompts themselves. There is
+  request. For local threads across all Mavi backends (**Claude**, **Codex**, and **ACP**), Waylode evaluates command and file-write permission requests through Manvi's policy gate on `Lane::Hook` and attaches the full 8-status `PolicyVerdict` (`allowed`, `demoted`, `granted`, `widened`, `degraded`, `warned`, `blocked`, `unchecked`) directly to the approval card. Requests that are `blocked` or fail the gate (`gate_failed`) are refused automatically and cannot be approved manually; when `manvi` is not installed (`detail_code: "not_installed"`), the card displays an `Unchecked` badge and manual approval remains functional. **Allow** or **Deny** (with an optional note for the agent). When an agent invokes `AskUserQuestion`, Mavi renders the structured question choices directly (`MaviQuestion.svelte`); an unanswered or declined question returns an explicit refusal (`QUESTION_DECLINED`) telling the agent it is **not consent** and must not pick a recommended option or continue as if agreed, and `--append-system-prompt` (`AGENT_GUIDANCE`) also instructs agents spawning terminal children (`waylode_terminal_spawn`) to wait via `waylode_terminal_wait` and report `needs_input` rather than answering prompts themselves. There is
   no single-key shortcut: someone who lands on the card and starts typing must
   never allow a command by accident. A subagent's request is shown in the main
   flow, marked as a subagent's, never folded away under its Task row. A
@@ -48,6 +48,7 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   conversation id that still resumes it in a terminal, and invokes `cmd_mavi_close_thread_children({ threadKey })` to stop unprotected child terminals owned by that thread while skipping and counting protected tabs.
 - **Changes** (right column): what the selected turn, or the whole thread,
   changed, file by file. See below.
+- **Turn verification**: when a local Mavi thread runs in a worktree bound to a task, each completed turn footer offers **Verify turn** (`cmd_mavi_verify_turn`), forwarding to Manvi's `work.verify.task` and polling `work.verify.get` to display the `Passed`, `Failed`, or `Degraded` outcome inline. Customize → **Auto-verify task turns** (off by default) runs verification automatically when a task-bound turn ends.
 - **Resume**: quitting Waylode ends every agent. A thread keeps the
   conversation id, and **Resume** continues the conversation with
   `--resume`, and shows the earlier turns read from Claude Code's transcript (see
@@ -214,7 +215,7 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   agent terminal and the default is **Ask first**.
 - **Answers are the host's.** The page sends a request id and allow or deny.
   The host echoes back the input the agent proposed, from the request it
-  received, so what was shown is what runs. There is no "allow for the session":
+  received, so what was shown is what runs. For local threads across Claude, Codex, and ACP backends, the host also enforces the recorded Manvi `PolicyVerdict` inside `Session::answer`, rejecting `Allow` whenever the verdict is `blocked` or `gate_failed`. There is no "allow for the session":
   the rule Claude Code suggests with a request can raise the whole session's mode
   (an Edit suggests `acceptEdits`), and that choice belongs to the thread's
   mode.

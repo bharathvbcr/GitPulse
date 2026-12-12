@@ -47,6 +47,7 @@ export interface MaviPrefs {
   summarizeOnEnd: boolean;
   summaryEngine: MaviSummaryEngine;
   summaryModel: string;
+  autoVerifyTurns: boolean;
 }
 
 export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
@@ -66,6 +67,7 @@ export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
   summarizeOnEnd: false,
   summaryEngine: "claude",
   summaryModel: "haiku",
+  autoVerifyTurns: false,
 };
 
 export const MAVI_CHAT_WIDTH_CSS: Readonly<Record<MaviChatWidth, string>> = {
@@ -177,6 +179,7 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     summarizeOnEnd: parseBool(obj.summarizeOnEnd, MAVI_PREF_DEFAULTS.summarizeOnEnd),
     summaryEngine: isSummaryEngine(obj.summaryEngine) ? obj.summaryEngine : MAVI_PREF_DEFAULTS.summaryEngine,
     summaryModel: isValidSummaryModel(obj.summaryModel) ? obj.summaryModel : MAVI_PREF_DEFAULTS.summaryModel,
+    autoVerifyTurns: parseBool(obj.autoVerifyTurns, MAVI_PREF_DEFAULTS.autoVerifyTurns),
   };
 }
 
@@ -336,6 +339,14 @@ export class MaviPrefsStore {
   }
   set summaryModel(value: string) {
     this.#state.summaryModel = isValidSummaryModel(value) ? value : MAVI_PREF_DEFAULTS.summaryModel;
+    this.#persist();
+  }
+
+  get autoVerifyTurns(): boolean {
+    return this.#state.autoVerifyTurns;
+  }
+  set autoVerifyTurns(value: boolean) {
+    this.#state.autoVerifyTurns = Boolean(value);
     this.#persist();
   }
 

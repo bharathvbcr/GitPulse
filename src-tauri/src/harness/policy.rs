@@ -425,11 +425,26 @@ pub(crate) fn apply_capability_grant(
 /// harness rather than guessed at here. Like [`check_command`], the verdict is
 /// retried once on a fresh connection before being reported unchecked.
 pub fn check_file(root: &str, path: &str, op: &str, scope: Option<&HostScope>) -> PolicyVerdict {
+    check_file_on(Lane::Shared, root, path, op, scope)
+}
+
+/// [`check_file`] asked of `lane`'s sidecar.
+pub(crate) fn check_file_on(
+    lane: Lane,
+    root: &str,
+    path: &str,
+    op: &str,
+    scope: Option<&HostScope>,
+) -> PolicyVerdict {
+    let timeout = match lane {
+        Lane::Shared => POLICY_TIMEOUT,
+        Lane::Hook => HOOK_LANE_TIMEOUT,
+    };
     let mut params = serde_json::json!({ "root": root, "path": path, "op": op });
     if let Some(scope) = scope {
         params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);
     }
-    match sidecar::call_policy::<RawDecision>(OP_POLICY_CHECK_FILE, params, POLICY_TIMEOUT) {
+    match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_FILE, params, timeout) {
         Ok(d) => PolicyVerdict::from_decision(path, d),
         Err(e) => PolicyVerdict::unchecked(path, &e),
     }

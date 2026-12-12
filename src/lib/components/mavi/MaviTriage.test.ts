@@ -125,6 +125,7 @@ describe("MaviChanges cross-worktree actions", () => {
       backgroundTasks: [],
       lineAt: null,
       turnFiles: {},
+      turnVerifications: {},
       stderr: [],
       ended: null,
       lastSeq: 1,

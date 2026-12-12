@@ -16,6 +16,7 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import type { PolicyStatus, PolicyVerdict } from "../stores/harnessStore";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -28,6 +29,8 @@ import type {
   ToolItem,
   TurnEndItem,
   TurnSummary,
+  TurnVerification,
+  TurnVerificationOutcome,
 } from "./types";
 
 export const MAX_ITEMS = 4000;
@@ -48,6 +51,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnVerifications: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -526,6 +530,53 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
   return out;
 }
 
+const POLICY_STATUSES: ReadonlySet<PolicyStatus> = new Set<PolicyStatus>([
+  "allowed",
+  "demoted",
+  "granted",
+  "widened",
+  "degraded",
+  "warned",
+  "blocked",
+  "unchecked",
+]);
+
+function parsePolicyVerdict(raw: unknown): PolicyVerdict | null {
+  const v = obj(raw);
+  if (!v) return null;
+  const rawStatus = str(v.status);
+  if (!rawStatus || !POLICY_STATUSES.has(rawStatus as PolicyStatus)) return null;
+  return {
+    status: rawStatus as PolicyStatus,
+    checked: v.checked === true,
+    target: str(v.target) ?? "",
+    rule: str(v.rule) ?? "",
+    severity: str(v.severity) ?? "",
+    reason: str(v.reason) ?? "",
+    demoted: str(v.demoted) ?? "",
+    grant_id: str(v.grant_id) ?? "",
+    granted_by: str(v.granted_by) ?? "",
+    widened: str(v.widened) ?? "",
+    degraded: arr(v.degraded).filter((entry): entry is string => typeof entry === "string"),
+    task_id: str(v.task_id) ?? "",
+    detail: str(v.detail) ?? "",
+    detail_code: str(v.detail_code) ?? "",
+  };
+}
+
+function parseVerificationOutcome(raw: string | null): TurnVerificationOutcome {
+  switch (raw) {
+    case "running":
+    case "passed":
+    case "failed":
+    case "degraded":
+    case "could_not_run":
+      return raw;
+    default:
+      return "could_not_run";
+  }
+}
+
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
@@ -561,6 +612,28 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
+    case "mavi_policy_verdict": {
+      const requestId = str(line.request_id);
+      const verdict = parsePolicyVerdict(line.verdict);
+      if (requestId && verdict) {
+        for (const item of state.items) {
+          if (item.kind === "tool" && item.approval?.requestId === requestId) {
+            item.approval.policy = verdict;
+          }
+        }
+      }
+      if (line.auto_refused === true) {
+        const notice = str(line.notice)?.trim() || (verdict?.rule ? `Blocked by Manvi policy rule ${verdict.rule}.` : "Blocked by Manvi policy.");
+        push(state, {
+          kind: "notice",
+          id: `policy:${requestId ?? uid(state)}:${uid(state)}`,
+          turn: state.turn,
+          tone: "error",
+          text: notice,
+        });
+      }
+      break;
+    }
     case "mavi_mode": {
       const mode = str(line.mode);
       if (!mode) break;
@@ -589,8 +662,25 @@ function onMavi(state: ThreadState, line: Json): void {
           .filter((m): m is Json => !!m && typeof m.path === "string")
           .map((m) => ({ path: m.path as string, code: str(m.code) ?? "" })),
         reason: str(line.reason),
+        boundTaskId: str(line.bound_task_id),
       };
       break;
+    case "mavi_turn_verification": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const verification: TurnVerification = {
+        turn,
+        taskId: str(line.taskId) ?? str(line.task_id) ?? "",
+        requestId: str(line.requestId) ?? str(line.request_id) ?? "",
+        state: str(line.state) ?? "could_not_run",
+        outcome: parseVerificationOutcome(str(line.outcome)),
+        summary: str(line.summary) ?? "",
+        degraded: arr(line.degraded).filter((entry): entry is string => typeof entry === "string"),
+        error: str(line.error),
+        atMs: num(line.atMs) ?? num(line.at_ms) ?? 0,
+      };
+      state.turnVerifications[turn] = verification;
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {

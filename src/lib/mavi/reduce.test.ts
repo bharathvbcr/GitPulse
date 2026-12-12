@@ -463,3 +463,149 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_policy_verdict", () => {
+  it("preserves all 8 PolicyStatus variants on the matching tool approval without collapsing", () => {
+    const statuses = [
+      "allowed",
+      "demoted",
+      "granted",
+      "widened",
+      "degraded",
+      "warned",
+      "blocked",
+      "unchecked",
+    ] as const;
+
+    for (const [idx, status] of statuses.entries()) {
+      const state = emptyThread();
+      const toolId = `tool_${idx}`;
+      const reqId = `req_${idx}`;
+      applyLine(state, JSON.stringify({ type: "mavi_user", text: "run", turn: 1 }));
+      applyLine(state, JSON.stringify({
+        type: "assistant",
+        message: { id: `m_${idx}`, content: [{ type: "tool_use", id: toolId, name: "Bash", input: { command: "git status" } }] },
+      }));
+      applyLine(state, JSON.stringify({
+        type: "control_request",
+        request_id: reqId,
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: toolId, input: { command: "git status" } },
+      }));
+      applyLine(state, JSON.stringify({
+        type: "mavi_policy_verdict",
+        request_id: reqId,
+        auto_refused: status === "blocked",
+        verdict: {
+          status,
+          checked: status !== "unchecked",
+          rule: `rule.${status}`,
+          reason: `Reason for ${status}`,
+          severity: status === "blocked" ? "error" : "warn",
+          target: "git status",
+          detail: status === "degraded" ? "policy engine timeout" : "",
+          detail_code: status === "unchecked" ? "not_installed" : "",
+          degraded: status === "degraded" ? ["policy engine timeout"] : [],
+          demoted: "",
+          widened: "",
+          granted_by: "",
+          grant_id: "",
+          task_id: "",
+        },
+        at: 1000 + idx,
+      }));
+
+      const tool = tools(state)[0]!;
+      expect(tool.approval?.policy).toEqual({
+        status,
+        checked: status !== "unchecked",
+        rule: `rule.${status}`,
+        reason: `Reason for ${status}`,
+        severity: status === "blocked" ? "error" : "warn",
+        target: "git status",
+        detail: status === "degraded" ? "policy engine timeout" : "",
+        detail_code: status === "unchecked" ? "not_installed" : "",
+        degraded: status === "degraded" ? ["policy engine timeout"] : [],
+        demoted: "",
+        widened: "",
+        granted_by: "",
+        grant_id: "",
+        task_id: "",
+      });
+      if (status === "blocked") {
+        expect(state.items.some((i) => i.kind === "notice" && i.tone === "error" && i.text.includes("rule.blocked"))).toBe(true);
+      } else {
+        expect(state.items.some((i) => i.kind === "notice" && i.tone === "error")).toBe(false);
+      }
+    }
+  });
+});
+
+describe("mavi_turn_files bound_task_id and mavi_turn_verification", () => {
+  it("tracks boundTaskId on turn files and updates turn verification outcomes", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({
+      type: "mavi_turn_files",
+      turn: 2,
+      available: true,
+      moved: [{ path: "src/a.ts", code: "M" }],
+      partial: false,
+      bound_task_id: "task-42",
+    }));
+    expect(state.turnFiles[2]).toEqual({
+      available: true,
+      moved: [{ path: "src/a.ts", code: "M" }],
+      partial: false,
+      reason: null,
+      boundTaskId: "task-42",
+    });
+
+    applyLine(state, JSON.stringify({
+      type: "mavi_turn_verification",
+      turn: 2,
+      task_id: "task-42",
+      request_id: "ver-9",
+      state: "running",
+      outcome: "running",
+      summary: "Verification running…",
+      degraded: [],
+      error: null,
+      at_ms: 2000,
+    }));
+    expect(state.turnVerifications[2]).toEqual({
+      turn: 2,
+      taskId: "task-42",
+      requestId: "ver-9",
+      state: "running",
+      outcome: "running",
+      summary: "Verification running…",
+      degraded: [],
+      error: null,
+      atMs: 2000,
+    });
+
+    applyLine(state, JSON.stringify({
+      type: "mavi_turn_verification",
+      turn: 2,
+      task_id: "task-42",
+      request_id: "ver-9",
+      state: "passed",
+      outcome: "passed",
+      summary: "Verification passed.",
+      degraded: [],
+      error: null,
+      at_ms: 3000,
+    }));
+    expect(state.turnVerifications[2]).toEqual({
+      turn: 2,
+      taskId: "task-42",
+      requestId: "ver-9",
+      state: "passed",
+      outcome: "passed",
+      summary: "Verification passed.",
+      degraded: [],
+      error: null,
+      atMs: 3000,
+    });
+  });
+});
+

@@ -71,6 +71,7 @@ describe("mavi prefs clamping and parsing", () => {
         summarizeOnEnd: true,
         summaryEngine: "ai",
         summaryModel: "claude-haiku-5-5",
+        autoVerifyTurns: true,
       }),
     ).toEqual({
       railWidth: 380,
@@ -89,6 +90,7 @@ describe("mavi prefs clamping and parsing", () => {
       summarizeOnEnd: true,
       summaryEngine: "ai",
       summaryModel: "claude-haiku-5-5",
+      autoVerifyTurns: true,
     });
 
     expect(
@@ -104,6 +106,7 @@ describe("mavi prefs clamping and parsing", () => {
         summarizeOnEnd: "yes",
         summaryEngine: "local",
         summaryModel: "-bad flag",
+        autoVerifyTurns: "yes",
       }),
     ).toEqual(MAVI_PREF_DEFAULTS);
 
@@ -191,6 +194,7 @@ describe("mavi prefs storage round-trip", () => {
       summarizeOnEnd: true,
       summaryEngine: "ai",
       summaryModel: "sonnet",
+      autoVerifyTurns: false,
     });
 
     const writesBefore = storage.writes;
@@ -247,6 +251,7 @@ describe("mavi prefs storage round-trip", () => {
       summarizeOnEnd: false,
       summaryEngine: "claude",
       summaryModel: "claude-haiku-5-5",
+      autoVerifyTurns: false,
     });
   });
 

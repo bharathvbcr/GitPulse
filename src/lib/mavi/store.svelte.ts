@@ -22,6 +22,7 @@ import {
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviPrefs } from "./prefs.svelte";
 import {
   readThreadRecords,
   threadStatus,
@@ -509,7 +510,37 @@ class MaviStore {
     }
     const timeline = this.timelines[record.key];
     if (!timeline) return;
-    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    for (const entry of entries) {
+      applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+      if (
+        maviPrefs.autoVerifyTurns &&
+        record.target.kind === "local" &&
+        record.sessionId &&
+        entry.line.includes('"mavi_turn_files"')
+      ) {
+        try {
+          const parsed = JSON.parse(entry.line) as {
+            type?: string;
+            turn?: number;
+            bound_task_id?: string | null;
+            moved?: unknown[];
+          };
+          if (
+            parsed.type === "mavi_turn_files" &&
+            typeof parsed.turn === "number" &&
+            typeof parsed.bound_task_id === "string" &&
+            parsed.bound_task_id.length > 0 &&
+            Array.isArray(parsed.moved) &&
+            parsed.moved.length > 0 &&
+            !timeline.turnVerifications[parsed.turn]
+          ) {
+            void this.verifyTurn(record.key, parsed.turn);
+          }
+        } catch {
+          /* ignore malformed line */
+        }
+      }
+    }
   }
 
   /**
@@ -872,6 +903,34 @@ class MaviStore {
     const record = this.record(key);
     if (!record?.sessionId) return;
     await maviClient.answer(record.sessionId, requestId, decision, message);
+  }
+
+  async verifyTurn(key: string, turn: number): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId || record.target.kind !== "local") return;
+    const timeline = this.timelines[key];
+    if (timeline?.turnVerifications[turn]?.outcome === "running") return;
+    try {
+      const result = await maviClient.verifyTurn(record.sessionId, turn);
+      const current = this.timelines[key];
+      if (current) current.turnVerifications[turn] = result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const current = this.timelines[key];
+      if (current) {
+        current.turnVerifications[turn] = {
+          turn,
+          taskId: current.turnFiles[turn]?.boundTaskId ?? "",
+          requestId: "",
+          state: "could_not_run",
+          outcome: "could_not_run",
+          summary: "",
+          degraded: [],
+          error: message,
+          atMs: Date.now(),
+        };
+      }
+    }
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
