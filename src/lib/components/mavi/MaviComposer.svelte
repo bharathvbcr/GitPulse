@@ -20,7 +20,8 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
+  import { listCustomLaunchers, type CustomLauncherProfile } from "../../settings/platformOps";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -29,6 +30,7 @@
     filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
+    type ComposerAgentKind,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -51,6 +53,7 @@
     onDropPaths,
     onDropFiles,
     mode = "ask",
+    backend = "claude",
     remote = false,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
@@ -83,6 +86,7 @@
     onDropPaths?: (paths: readonly string[]) => Promise<void>;
     onDropFiles?: (files: FileList | readonly File[]) => Promise<void>;
     mode?: MaviModeId;
+    backend?: MaviBackend;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
@@ -91,13 +95,13 @@
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: ComposerAgentKind; model: string | null; launcherId?: string | null; label?: string } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: ComposerAgentKind, model: string | null, launcherId?: string | null, label?: string) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -121,6 +125,11 @@
   let filesLoading = $state(false);
   let loadedRepoPath = "";
   let modelsRequested = false;
+  let acpProfiles = $state<CustomLauncherProfile[]>([]);
+
+  let isClaude = $derived(backend === "claude");
+  const LIVE_MODE_LOCKED_HINT = "Mode is fixed while this thread is running. Stop and resume to change mode.";
+  const ATTACHMENTS_CLAUDE_ONLY_HINT = "Attachments are currently supported only for Claude Code threads.";
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
@@ -141,24 +150,35 @@
   );
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      codexCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading",
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
       claudeCatalogState?.status === "ready"
         ? claudeCatalogState.catalog.models
         : claudeCatalogState?.previous?.models;
+    const codexModels =
+      codexCatalogState?.status === "ready"
+        ? codexCatalogState.catalog.models
+        : codexCatalogState?.previous?.models;
     const agyModels =
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    return buildAgentModelOptions({ claude: claudeModels, codex: codexModels, acp: acpProfiles, agy: agyModels });
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: true, working }).filter(
+          (cmd) => isClaude || (cmd.id !== "handoff" && cmd.id !== "attach"),
+        )
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
@@ -218,7 +238,15 @@
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
       void loadAgentModels("claude");
+      void loadAgentModels("codex");
       void loadAgentModels("agy");
+      void listCustomLaunchers()
+        .then((list) => {
+          acpProfiles = list.filter((p) => p.mode === "acp");
+        })
+        .catch(() => {
+          acpProfiles = [];
+        });
     }
   });
 
@@ -264,6 +292,7 @@
       }
       if (cmd.id === "attach") {
         void applyReplacement("");
+        if (!isClaude) return;
         void triggerAttach();
         return;
       }
@@ -281,9 +310,10 @@
   function handleSelectAgentModel(opt: AgentModelOption) {
     if (onPickAgentModel) {
       void applyReplacement("");
-      onPickAgentModel(opt.agent, opt.model);
+      onPickAgentModel(opt.agent, opt.model, opt.launcherId ?? null, opt.label);
     } else {
-      const mention = `&${opt.agent}${opt.model ? `:${opt.model}` : ""} `;
+      const suffix = opt.launcherId ? `:${opt.launcherId}` : opt.model ? `:${opt.model}` : "";
+      const mention = `&${opt.agent}${suffix} `;
       void applyReplacement(mention);
     }
   }
@@ -322,7 +352,7 @@
   }
 
   async function triggerAttach() {
-    if (disabled) return;
+    if (disabled || !isClaude) return;
     if (isTauri() && onPickFiles) {
       await onPickFiles();
     } else {
@@ -343,7 +373,7 @@
   }
 
   function hasAcceptedDrag(event: DragEvent): boolean {
-    if (disabled) return false;
+    if (disabled || !isClaude) return false;
     if (terminalDropZones.currentInAppDrag()) return true;
     const types = event.dataTransfer?.types;
     if (!types) return false;
@@ -389,7 +419,7 @@
     event.preventDefault();
     dragDepth = 0;
     localDragOver = false;
-    if (disabled) return;
+    if (disabled || !isClaude) return;
     if (paths.length > 0) {
       terminalDropZones.endInAppDrag();
       void onDropPaths?.(paths);
@@ -399,7 +429,7 @@
   }
 
   function handlePaste(event: ClipboardEvent) {
-    if (disabled) return;
+    if (disabled || !isClaude) return;
     const images = extractClipboardImageFiles(event.clipboardData);
     if (images.length === 0) return;
     event.preventDefault();
@@ -556,7 +586,13 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy"
+            ? "Hand off to Antigravity"
+            : pendingHandoff.agent === "codex"
+              ? "New Codex thread"
+              : pendingHandoff.agent === "acp"
+                ? `New ACP thread${pendingHandoff.label ? ` · ${pendingHandoff.label}` : ""}`
+                : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -648,6 +684,7 @@
               requireBypassAck={true}
               {remote}
               {disabled}
+              lockedReason={isClaude ? null : LIVE_MODE_LOCKED_HINT}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
@@ -658,9 +695,9 @@
               type="button"
               class="gp-icon-btn"
               data-size="sm"
-              {disabled}
+              disabled={disabled || !isClaude}
               aria-label="Attach files"
-              title="Attach files (/attach)"
+              title={isClaude ? "Attach files (/attach)" : ATTACHMENTS_CLAUDE_ONLY_HINT}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => void triggerAttach()}
             >

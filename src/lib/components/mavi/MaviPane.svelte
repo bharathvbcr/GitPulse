@@ -30,6 +30,7 @@
     PanelRightOpen,
     Paperclip,
     Play,
+    Plug,
     RotateCcw,
     Server,
     Sparkles,
@@ -55,7 +56,9 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { STATUS_LABEL, backendLabel, statusTone, targetLabel, threadBackend } from "../../mavi/threads";
+  import type { ComposerAgentKind } from "../../mavi/composerTriggers";
+  import LauncherIcon from "../LauncherIcon.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -116,7 +119,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: ComposerAgentKind; model: string | null; launcherId?: string | null; label?: string } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,8 +147,9 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<ComposerAgentKind | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
+  let initialLauncherId = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
 
@@ -156,6 +160,7 @@
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -167,6 +172,7 @@
     preferWorktree = false;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -267,6 +273,10 @@
         void shellHere();
         break;
       case "handoff":
+        if (!isClaude) {
+          toastStore.info("Continue in terminal is currently supported only for Claude Code threads.");
+          break;
+        }
         void moveToTerminal();
         break;
       case "stop":
@@ -281,8 +291,8 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(nextAgent: ComposerAgentKind, nextModel: string | null, nextLauncherId?: string | null, label?: string) {
+    pendingHandoff = { agent: nextAgent, model: nextModel, launcherId: nextLauncherId ?? null, label };
   }
 
   function confirmHandoff() {
@@ -294,7 +304,8 @@
     preferWorktree = false;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
-    handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
+    initialLauncherId = chosen.launcherId ?? undefined;
+    handoffAttachments = record && chosen.agent === "claude" ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
   }
@@ -383,6 +394,10 @@
       return true;
     }
     if (record && running) {
+      if (!isClaude) {
+        toastStore.info("Attachments are currently supported only for Claude Code threads.");
+        return true;
+      }
       void attachPathsToThread(record.key, paths);
       return true;
     }
@@ -436,7 +451,11 @@
       if (showNew) {
         void newThreadRef?.attachFiles(files);
       } else if (record && running) {
-        void attachBrowserFilesToThread(record.key, files);
+        if (!isClaude) {
+          toastStore.info("Attachments are currently supported only for Claude Code threads.");
+        } else {
+          void attachBrowserFilesToThread(record.key, files);
+        }
       } else {
         toastStore.info("Resume this thread to attach files");
       }
@@ -445,6 +464,8 @@
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
+  let backend = $derived(record ? threadBackend(record) : summary?.backend ?? "claude");
+  let isClaude = $derived(backend === "claude");
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
@@ -542,7 +563,7 @@
     resumeError = null;
     try {
       const ack = record.mode === "bypass" ? resumeAck : false;
-      if (record.conversationId) {
+      if (isClaude && record.conversationId) {
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
         if (!result.ok) resumeError = result.reason;
@@ -587,7 +608,13 @@
         <div class="mavi-drop-card gp-card flex items-center gap-2 px-4 py-2.5 shadow-float">
           <Paperclip size={16} class="text-accent shrink-0" aria-hidden="true" />
           <span class="text-xs font-medium text-textPrimary">
-            {showNew || (record && running) ? "Drop files to attach" : "Resume this thread to attach files"}
+            {showNew
+              ? "Drop files to attach"
+              : record && running
+                ? isClaude
+                  ? "Drop files to attach"
+                  : "Attachments are Claude-only"
+                : "Resume this thread to attach files"}
           </span>
         </div>
       </div>
@@ -607,6 +634,23 @@
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+            {#if !isClaude}
+              <span
+                class="gp-chip shrink-0 inline-flex items-center gap-1"
+                data-tone="accent"
+                data-testid="mavi-thread-backend-badge"
+                title={backend === "codex"
+                  ? "Codex thread (local worktree)"
+                  : `ACP thread${record.launcherId ? ` (${record.launcherId})` : ""} (local worktree)`}
+              >
+                {#if backend === "acp"}
+                  <Plug size={10} aria-hidden="true" />
+                {:else}
+                  <LauncherIcon kind="codex" size={10} />
+                {/if}
+                <span>{backendLabel(backend, record.launcherId)}</span>
+              </span>
+            {/if}
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -626,7 +670,7 @@
             <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />
             </button>
-            {#if !moved}
+            {#if !moved && isClaude}
               <button
                 class="gp-btn"
                 data-variant="ghost"
@@ -715,7 +759,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, ACP, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -728,6 +772,7 @@
               {preferWorktree}
               {initialAgent}
               {initialModel}
+              {initialLauncherId}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
               {onOpenCustomize}
@@ -791,6 +836,7 @@
             onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
+            {backend}
             remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}

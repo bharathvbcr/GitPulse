@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -190,6 +191,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  backend?: MaviBackend;
+  launcherId?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -432,6 +435,10 @@ class MaviStore {
         record.lastActivityAt = summary.last_activity_ms;
         changed = true;
       }
+      if (summary.backend && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
       if (summary.conversation_id && record.conversationId !== summary.conversation_id) {
         record.conversationId = summary.conversation_id;
         changed = true;
@@ -580,20 +587,26 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend) request.backend = options.backend;
+    const launcherId = options.launcherId?.trim();
+    if (launcherId) request.launcherId = launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
+    const backend: MaviBackend = options.backend ?? summary.backend ?? "claude";
     const now = Date.now();
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend,
+      ...(backend === "acp" && launcherId ? { launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
-      conversationId: null,
+      conversationId: summary.conversation_id ?? null,
       createdAt: now,
       lastActivityAt: now,
       seenAt: now,
@@ -624,10 +637,13 @@ class MaviStore {
   async resume(key: string, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;
+    const backend: MaviBackend = record.backend ?? "claude";
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+    if (backend !== "claude") base.backend = backend;
+    if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
@@ -636,7 +652,7 @@ class MaviStore {
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
-    if (record.conversationId) {
+    if (record.conversationId && backend === "claude") {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
       // replay instead of keeping this run's partial copy beside it.
@@ -653,7 +669,7 @@ class MaviStore {
         id: `resume:${summary.id}`,
         turn: timeline.turn,
         tone: "info",
-        text: "Started a new agent for this thread.",
+        text: record.conversationId ? "Resumed conversation." : "Started a new agent for this thread.",
       });
       // What it printed before this record pointed at it (a startup hook).
       await this.#load(record);
@@ -712,6 +728,7 @@ class MaviStore {
         sessionId: summary.id,
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
+        backend: "claude",
         mode: options.mode,
         model: null,
         conversationId: options.conversationId.toLowerCase(),

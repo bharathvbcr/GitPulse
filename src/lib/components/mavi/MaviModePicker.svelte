@@ -41,6 +41,7 @@
     place = "below",
     requireBypassAck = false,
     remote = false,
+    lockedReason = null,
     testId,
     onSelect,
   }: {
@@ -51,6 +52,8 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** When set, renders a non-interactive static mode pill with this explanation tooltip. */
+    lockedReason?: string | null;
     testId?: string;
     onSelect: (mode: MaviModeId, acknowledged: boolean) => void | Promise<void>;
   } = $props();
@@ -86,7 +89,7 @@
   });
 
   $effect(() => {
-    if (disabled && open) close();
+    if ((disabled || lockedReason) && open) close();
   });
 
   function close() {
@@ -150,27 +153,40 @@
 </script>
 
 <div class="relative shrink-0" data-mavi-mode-pop={uid}>
-  <button
-    type="button"
-    bind:this={triggerEl}
-    class="gp-chip px-2.5 py-1 text-xs gap-1.5"
-    class:cursor-pointer={!disabled && !isBusy}
-    data-tone={modeInfo.id === "bypass" ? "danger" : "neutral"}
-    disabled={disabled || isBusy}
-    aria-expanded={open}
-    aria-haspopup="dialog"
-    title={modeInfo.hint}
-    data-testid={testId}
-    onclick={toggle}
-  >
-    {#if isBusy}
-      <LoaderCircle size={12} class="animate-spin text-textMuted" aria-hidden="true" />
-    {:else}
+  {#if lockedReason}
+    <span
+      class="gp-chip px-2.5 py-1 text-xs gap-1.5 opacity-85"
+      data-tone={modeInfo.id === "bypass" ? "danger" : "neutral"}
+      title={lockedReason}
+      aria-label={`${modeInfo.label} (${lockedReason})`}
+      data-testid={testId}
+    >
       <ModeIcon size={12} class={modeInfo.id === "bypass" ? "text-danger" : "text-textMuted"} aria-hidden="true" />
-    {/if}
-    <span class={modeInfo.id === "bypass" ? "text-danger font-medium" : "text-textPrimary"}>{modeInfo.label}</span>
-    <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
-  </button>
+      <span class={modeInfo.id === "bypass" ? "text-danger font-medium" : "text-textPrimary"}>{modeInfo.label}</span>
+    </span>
+  {:else}
+    <button
+      type="button"
+      bind:this={triggerEl}
+      class="gp-chip px-2.5 py-1 text-xs gap-1.5"
+      class:cursor-pointer={!disabled && !isBusy}
+      data-tone={modeInfo.id === "bypass" ? "danger" : "neutral"}
+      disabled={disabled || isBusy}
+      aria-expanded={open}
+      aria-haspopup="dialog"
+      title={modeInfo.hint}
+      data-testid={testId}
+      onclick={toggle}
+    >
+      {#if isBusy}
+        <LoaderCircle size={12} class="animate-spin text-textMuted" aria-hidden="true" />
+      {:else}
+        <ModeIcon size={12} class={modeInfo.id === "bypass" ? "text-danger" : "text-textMuted"} aria-hidden="true" />
+      {/if}
+      <span class={modeInfo.id === "bypass" ? "text-danger font-medium" : "text-textPrimary"}>{modeInfo.label}</span>
+      <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
+    </button>
+  {/if}
 
   {#if open}
     <div

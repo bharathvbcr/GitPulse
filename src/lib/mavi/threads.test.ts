@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  backendLabel,
+  readThreadRecords,
+  statusTone,
+  targetLabel,
+  threadBackend,
+  THREADS_STORAGE_KEY,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -55,6 +65,7 @@ describe("thread records in storage", () => {
         sessionId: null,
         title: "Untitled thread",
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
+        backend: "claude",
         mode: "ask",
         model: null,
         conversationId: null,
@@ -64,6 +75,54 @@ describe("thread records in storage", () => {
         movedToTerminalAt: null,
       },
     ]);
+  });
+
+  it("persists backend and launcherId, defaults missing backend to claude, and preserves safe non-UUID conversationIds for codex and acp", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        // Legacy record omitting backend defaults to claude and still requires UUID conversationId.
+        { key: "legacy", target: { kind: "local", root: "/r" }, conversationId: UUID },
+        // Codex thread with non-UUID conversation id survives reload.
+        { key: "codex-ok", target: { kind: "local", root: "/r" }, backend: "codex", conversationId: "thr_01JABC_codex-thread" },
+        // ACP thread with launcherId and non-UUID session id survives reload.
+        {
+          key: "acp-ok",
+          target: { kind: "local", root: "/r" },
+          backend: "acp",
+          launcherId: "opencode-local",
+          conversationId: "acp:session/42",
+        },
+        // Non-claude ids with control chars, surrounding whitespace, or oversized length are cleared.
+        { key: "codex-ctrl", target: { kind: "local", root: "/r" }, backend: "codex", conversationId: "bad\nid" },
+        { key: "codex-space", target: { kind: "local", root: "/r" }, backend: "codex", conversationId: " padded " },
+        { key: "acp-long", target: { kind: "local", root: "/r" }, backend: "acp", launcherId: "ok", conversationId: "x".repeat(257) },
+        // Unknown backend falls back to claude (and drops non-UUID conversationId & launcherId).
+        { key: "unknown", target: { kind: "local", root: "/r" }, backend: "other", launcherId: "ignored", conversationId: "not-uuid" },
+      ]),
+    );
+
+    const parsed = readThreadRecords(storage);
+    const byKey = new Map(parsed.map((r) => [r.key, r]));
+
+    expect(byKey.get("legacy")).toMatchObject({ backend: "claude", conversationId: UUID });
+    expect(byKey.get("codex-ok")).toMatchObject({ backend: "codex", conversationId: "thr_01JABC_codex-thread" });
+    expect(byKey.get("codex-ok")?.launcherId).toBeUndefined();
+    expect(byKey.get("acp-ok")).toMatchObject({ backend: "acp", launcherId: "opencode-local", conversationId: "acp:session/42" });
+    expect(byKey.get("codex-ctrl")?.conversationId).toBeNull();
+    expect(byKey.get("codex-space")?.conversationId).toBeNull();
+    expect(byKey.get("acp-long")?.conversationId).toBeNull();
+    expect(byKey.get("unknown")).toMatchObject({ backend: "claude", conversationId: null });
+    expect(byKey.get("unknown")?.launcherId).toBeUndefined();
+
+    expect(threadBackend(undefined)).toBe("claude");
+    expect(threadBackend({ backend: "codex" })).toBe("codex");
+    expect(backendLabel("claude")).toBe("Claude Code");
+    expect(backendLabel("codex")).toBe("Codex");
+    expect(backendLabel("acp", "opencode", "OpenCode")).toBe("OpenCode");
+    expect(backendLabel("acp", "opencode")).toBe("ACP · opencode");
+    expect(backendLabel("acp")).toBe("ACP");
   });
 
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
