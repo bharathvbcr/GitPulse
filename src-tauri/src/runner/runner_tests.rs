@@ -5262,8 +5262,7 @@ fn bring_back_recovers_amended_remote_history_via_merge_base_and_scans_secrets()
             .secrets
             .iter()
             .any(|f| f.path == "amended.txt" && f.line == Some(2)),
-        "dc_redact inbound scan must detect credential in amended.txt: {:?}",
-        review.secrets
+        "dc_redact inbound scan must detect credential in amended.txt"
     );
 
     // Listing and re-reading the quarantine entry must return the persisted review.
