@@ -22,6 +22,7 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
+  import { fetchPullRequestDetail, prDetailCache } from "../../github/prDetailCache";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
@@ -44,6 +45,7 @@
     repoPath,
     number,
     slug,
+    updatedAt = "",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +55,8 @@
     repoPath: string;
     number: number;
     slug: string;
+    /** Last-updated timestamp from the PR list, used as part of the shared detail cache key. */
+    updatedAt?: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -90,13 +94,21 @@
     return () => onBusyChange?.(false);
   });
 
-  async function load() {
+  async function load(force = false) {
     inflight?.cancel();
+    loadError = null;
+    if (!force) {
+      const cached = prDetailCache.get(repoPath, number, updatedAt);
+      if (cached) {
+        inflight = null;
+        detail = cached;
+        return;
+      }
+    }
     const guard = createAsyncGuard();
     inflight = guard;
-    loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = await fetchPullRequestDetail(repoPath, number, updatedAt, { force });
       if (guard.isLive()) detail = next;
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
@@ -104,7 +116,7 @@
   }
 
   $effect(() => {
-    void number;
+    void `${repoPath}:${number}:${updatedAt}`;
     void load();
     return () => inflight?.cancel();
   });
@@ -122,7 +134,7 @@
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      await load(true);
     } catch (error) {
       actionError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
@@ -265,7 +277,7 @@
   {#if loadError}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load(true)}>Try again</button>
     </div>
   {:else if !detail}
     <Skeleton variant="text" count={2} />

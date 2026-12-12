@@ -49,7 +49,14 @@
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
+  import PullRequestPreviewPopover from "./github/PullRequestPreviewPopover.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import { fetchPullRequestDetail, prDetailCache } from "../github/prDetailCache";
+  import {
+    createPrPreviewController,
+    EMPTY_PR_PREVIEW_STATE,
+    type PrPreviewState,
+  } from "../github/prPreview";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -64,6 +71,7 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PullRequestInfo,
   } from "../github/types";
   import {
     canCancelRun,
@@ -206,6 +214,41 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  /** Debounced hover/focus preview state for PR rows. */
+  let prPreviewState = $state<PrPreviewState>(EMPTY_PR_PREVIEW_STATE);
+  const prPreview = createPrPreviewController({
+    cache: prDetailCache,
+    fetchDetail: (repoPath, number, updatedAt) => fetchPullRequestDetail(repoPath, number, updatedAt),
+    onChange: (next) => {
+      prPreviewState = next;
+    },
+  });
+
+  function schedulePrPreview(pr: PullRequestInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo || expandedPr === pr.number) return;
+    prPreview.schedule(repo, pr);
+  }
+
+  function handlePrRowFocusOut(event: FocusEvent) {
+    const row = event.currentTarget as HTMLElement | null;
+    const next = event.relatedTarget as Node | null;
+    if (!row || !next || !row.contains(next)) {
+      prPreview.dismiss();
+    }
+  }
+
+  function handlePrRowKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      prPreview.dismiss();
+    }
+  }
+
+  function toggleExpandedPr(number: number) {
+    prPreview.dismiss();
+    expandedPr = expandedPr === number ? null : number;
+  }
+
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -573,6 +616,8 @@
   async function loadAll() {
     const repo = $repoStore.currentPath;
     if (!repo) return;
+    prPreview.dismiss();
+    prDetailCache.invalidate(repo);
     actionNotice = null;
     actionError = null;
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
@@ -603,6 +648,9 @@
     if (!open) return;
     untrack(() => {
       if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
+      if (prPreviewState.pr !== null && !open.some((p) => p.number === prPreviewState.pr?.number)) {
+        prPreview.dismiss();
+      }
     });
   });
 
@@ -611,6 +659,7 @@
       inflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
+      prPreview.dispose();
     };
   });
 
@@ -663,6 +712,7 @@
       // branch switch either — rows missing for a reason that scrolled away
       // with the previous repository is worse than showing all of them.
       fetchedAt = null;
+      prPreview.dismiss();
       clearPrFilter();
       issueQuery = "";
       runsThisBranch = false;
@@ -1277,7 +1327,18 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                  <div
+                    role="group"
+                    aria-label={`Pull request #${pr.number}: ${pr.title}`}
+                    data-pr-row={pr.number}
+                    class="gp-card relative p-3.5 transition-colors hover:border-accent/35"
+                    onmouseenter={() => schedulePrPreview(pr)}
+                    onmouseleave={() => prPreview.dismiss()}
+                    onfocusin={() => schedulePrPreview(pr)}
+                    onfocusout={handlePrRowFocusOut}
+                    onkeydown={handlePrRowKeydown}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1288,25 +1349,35 @@
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
                       </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      <div class="mt-1 text-meta text-textMuted font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>{pr.head_ref} → {pr.base_ref}</span>
+                        {#if pr.author}
+                          <span data-testid="pr-row-author">by {pr.author}</span>
+                        {/if}
+                        {#if pr.additions !== undefined || pr.deletions !== undefined || pr.changed_files !== undefined}
+                          <span data-testid="pr-row-diff-stats">
+                            <span class="text-ok">+{pr.additions ?? 0}</span>
+                            <span class="text-danger">−{pr.deletions ?? 0}</span>
+                            <span>({pr.changed_files ?? 0} {pr.changed_files === 1 ? "file" : "files"})</span>
+                          </span>
+                        {/if}
+                        <span class={ciClass(pr.ci_status)}>CI {pr.ci_status}</span>
+                        <span title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                          <span class="text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => toggleExpandedPr(pr.number)}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
@@ -1345,11 +1416,20 @@
                       </button>
                     </div>
                   </div>
+                  {#if prPreviewState.pr?.number === pr.number && expandedPr !== pr.number}
+                    <PullRequestPreviewPopover
+                      pr={pr}
+                      detail={prPreviewState.detail}
+                      loading={prPreviewState.loading}
+                      error={prPreviewState.error}
+                    />
+                  {/if}
                   {#if expandedPr === pr.number && $repoStore.currentPath}
                     <PullRequestDetail
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      updatedAt={pr.updated_at}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}

@@ -64,7 +64,11 @@
       const pr = (number, extra = {}) => ({
         number, title: `PR ${number}`, state: "OPEN", head_ref: `topic-${number}`, base_ref: "main",
         url: `https://github.com/acme/app/pull/${number}`, is_draft: false, ci_status: "success",
-        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300), ...extra,
+        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300),
+        additions: 40 + number * 7, deletions: 10 + number * 3, changed_files: 2 + number,
+        author: number % 2 === 0 ? "grace" : "ada", labels: ["frontend", "ux"], comment_count: number,
+        checks_total: 4, checks_passed: extra.ci_status === "failure" ? 3 : 4,
+        checks_failed: extra.ci_status === "failure" ? 1 : 0, checks_pending: 0, ...extra,
       });
       const withOutcome = (r) => ({ ...r, outcome: outcomeFor(r.status, r.conclusion) });
       const run = (id, extra = {}) => withOutcome({
@@ -882,6 +886,44 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Enriched PR rows + debounced cached hover preview -----------------------------
+          const prRow = (n) => $(`[data-pr-row="${n}"]`);
+          check("PR rows display inline diff stats and author immediately on list load", () => {
+            const row = prRow(1);
+            return !!row && words(row).includes("by ada") && words(row).includes("+47") && words(row).includes("−13") && words(row).includes("3 files");
+          });
+          const viewsBeforeSweep = count("cmd_github_pr_view");
+          prRow(2)?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+          await new Promise((r) => setTimeout(r, 80));
+          prRow(2)?.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+          await new Promise((r) => setTimeout(r, 260));
+          check("hovering a PR row for less than 250 ms triggers zero cmd_github_pr_view calls", () =>
+            count("cmd_github_pr_view") === viewsBeforeSweep && !$('[data-testid="pr-preview-popover"]'));
+
+          prRow(2)?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+          await until(() => !!$('[data-testid="pr-preview-popover"][data-pr-preview="2"]'));
+          await until(() => !!$('[data-testid="pr-preview-mergeability"]'));
+          const viewsAfterPreview = count("cmd_github_pr_view");
+          check("hovering a PR row for 250 ms opens popover with local stats and hydrates body + mergeability", () => {
+            const pop = $('[data-testid="pr-preview-popover"][data-pr-preview="2"]');
+            return !!pop && viewsAfterPreview === viewsBeforeSweep + 1 &&
+              words(pop).includes("by ada") && words(pop).includes("2 comments") &&
+              words(pop).includes("Mergeable · clean") && words(pop).includes("Adds repository search.");
+          });
+
+          // Escape dismisses the hover popover cleanly.
+          prRow(2)?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await until(() => !$('[data-testid="pr-preview-popover"]'));
+          check("Escape dismisses the PR hover preview popover cleanly", () => !$('[data-testid="pr-preview-popover"]'));
+
+          // Expanding the already-previewed PR reuses the shared cache with zero extra cmd_github_pr_view calls.
+          $('button[aria-label="Show details for pull request #2"]')?.click();
+          await until(() => !!$('[data-pr-detail="2"]') && words($('[data-pr-detail="2"]')).includes("Adds repository search."));
+          check("expanding a previously previewed PR renders from shared cache without a second cmd_github_pr_view call", () =>
+            count("cmd_github_pr_view") === viewsAfterPreview);
+          $('button[aria-label="Hide details for pull request #2"]')?.click();
+          await until(() => !$('[data-pr-detail="2"]'));
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);
