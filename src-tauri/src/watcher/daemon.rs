@@ -1923,6 +1923,7 @@ fn run_scheduler_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use notify::event::{DataChange, ModifyKind};
     use notify::EventKind;
     use std::process::Command;
@@ -1932,7 +1933,7 @@ mod tests {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .output_locked()
             .expect("spawn git");
         assert!(
             out.status.success(),
