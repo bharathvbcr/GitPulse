@@ -1,5 +1,4 @@
 <script lang="ts">
-  import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
    * to it from here: open it in a new worktree, check it out in place,
@@ -24,7 +23,8 @@
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PullRequestFilesTab from "./PullRequestFilesTab.svelte";
+  import PullRequestOverviewTab from "./PullRequestOverviewTab.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -318,127 +318,33 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
-        <Skeleton variant="text" count={4} />
-      {:else if diffError}
-        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
-          <span>{diffError}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
-        </div>
-      {:else if diff}
-        {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
-          </div>
-        {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
-      {/if}
+      <PullRequestFilesTab
+        {diff}
+        {diffLoading}
+        {diffError}
+        {prComments}
+        {sendingComments}
+        onRetry={() => void loadDiff(true)}
+        onAddComment={addPrComment}
+        onRemoveComment={removePrComment}
+        onSendCommentsToAgent={(target) => void sendPrCommentsToAgent(target)}
+        onClearComments={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+      />
     {:else}
-      {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
-      {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
-      {/if}
-    {:else}
-      <div class="text-textMuted italic">No description.</div>
-    {/if}
-
-    <div class="flex flex-wrap gap-1.5">
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void checkoutInPlace()}
-      >Checkout in place</button>
-    </div>
-
-    {#if open}
-      <div class="space-y-1.5">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
-          bind:value={reviewBody}
-          disabled={busy || locked}
-        ></textarea>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
-        </div>
-      </div>
-      <div class="flex flex-wrap items-center gap-2 pt-3">
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
-            <option value="squash">squash</option>
-            <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
-          delete branch
-        </label>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="danger"
-          data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
-        >Merge…</button>
-      </div>
-    {/if}
+      <PullRequestOverviewTab
+        {detail}
+        {number}
+        {open}
+        {busy}
+        {locked}
+        bind:reviewBody
+        bind:mergeMethod
+        bind:deleteBranch
+        onOpenInWorktree={() => void openInWorktree()}
+        onCheckoutInPlace={() => void checkoutInPlace()}
+        onReview={review}
+        onMerge={merge}
+      />
     {/if}
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
