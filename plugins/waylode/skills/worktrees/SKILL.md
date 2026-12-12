@@ -27,6 +27,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_checkpoint_restore` | write, destructive | Restore a worktree from a turn checkpoint or list/undo pre-op git snapshots |
 | `waylode_merge_conflicts` | read | Pairwise ODB-quarantined merge-conflict matrix across all worktrees |
 | `waylode_provenance` | read | Verification freshness (`verified`, `confidence`, `verification.verdict`) and base relation |
+| `waylode_list_refs` | read | Paginated local/remote branches, tags, configured remotes, and exact ref counts |
 | `waylode_stack_info` | read | Inspect branch stack parent/child topology and ahead/behind counts |
 | `waylode_stack_restack` | write | Restack a stacked branch onto a new base via ODB replay (`--onto`) |
 | `waylode_land_proposals` | write | List, inspect, decide, or drop ODB conflict-resolution land proposals |

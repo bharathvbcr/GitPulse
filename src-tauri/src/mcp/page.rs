@@ -106,6 +106,25 @@ pub struct Page {
     pub next_cursor: Option<String>,
 }
 
+/// Slice `items` at `cursor` with a caller-selected `limit` (clamped to at
+/// least 1) and mint the follow-on cursor.
+pub fn slice_with_limit(
+    items: Vec<Value>,
+    cursor: Option<&str>,
+    list: &'static str,
+    limit: usize,
+) -> Result<Page, CursorError> {
+    let total = items.len();
+    let start = offset(cursor, list, total)?;
+    let page_size = limit.max(1);
+    let end = start.saturating_add(page_size).min(total);
+    let next_cursor = (end < total).then(|| encode(list, end, total));
+    Ok(Page {
+        items: items.into_iter().skip(start).take(end - start).collect(),
+        next_cursor,
+    })
+}
+
 /// Slice `items` at `cursor` and mint the follow-on cursor.
 ///
 /// Takes the whole list by value because every catalog in this server is built
@@ -115,14 +134,7 @@ pub fn slice(
     cursor: Option<&str>,
     list: &'static str,
 ) -> Result<Page, CursorError> {
-    let total = items.len();
-    let start = offset(cursor, list, total)?;
-    let end = start.saturating_add(PAGE_SIZE).min(total);
-    let next_cursor = (end < total).then(|| encode(list, end, total));
-    Ok(Page {
-        items: items.into_iter().skip(start).take(end - start).collect(),
-        next_cursor,
-    })
+    slice_with_limit(items, cursor, list, PAGE_SIZE)
 }
 
 #[cfg(test)]
