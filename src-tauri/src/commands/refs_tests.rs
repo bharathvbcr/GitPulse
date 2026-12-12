@@ -211,12 +211,12 @@ fn fork_turn_checkpoint_command_creates_branch_worktree_and_ledger_events() {
 
 #[test]
 fn turn_checkpoint_settings_commands_round_trip() {
+    let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg_path = dir.path().join("tools.json");
-    let _env = crate::test_support::ScopedEnv::set(
-        crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
-        cfg_path.to_str().unwrap(),
-    );
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+        .invalidating(crate::tool_config::invalidate_cache);
 
     let initial = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
         .expect("initial turn checkpoint settings");
