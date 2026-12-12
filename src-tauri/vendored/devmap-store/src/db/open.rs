@@ -16,7 +16,9 @@ impl Store {
     /// is parsed on first use. Refusing triggers outright is
     /// [`Self::reject_triggers`]; this is the second layer under it.
     pub(super) fn harden_connection(conn: &Connection) -> Result<()> {
-        conn.pragma_update(None, "trusted_schema", "OFF")
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        super::install_sql_statement_tracer(conn);
+        Ok(())
     }
 
     fn configure_connection(conn: &Connection) -> Result<()> {

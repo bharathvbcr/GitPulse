@@ -1193,11 +1193,16 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
 
 /// Replaces `StackedStore::overlay().dirty_nodes` (which carries ordinal delta file
 /// indices) with true CSR node IDs from `csr_reader`, and ensures file-scoped
-/// symbol tombstones are populated from `base_store.latest_symbols_for_file`.
+/// symbol tombstones are populated from one batched `base_store.latest_symbols_for_files`
+/// call. Returns `(rows_by_path, queried_paths)` so callers scanning the same store
+/// can reuse already-fetched symbols without repeating queries.
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
     csr_reader: Option<&devmap_store::CsrGraphReader>,
+) -> (
+    std::collections::BTreeMap<String, Vec<devmap_store::StoredSymbol>>,
+    std::collections::HashSet<String>,
 ) {
     overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
     let csr_lookup = csr_reader
@@ -1215,15 +1220,34 @@ fn enrich_stacked_overlay_with_csr(
         .filter_map(|p| p.to_str().map(str::to_owned))
         .collect();
 
-    for rel_path in &tombstoned_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
+    let mut queried_paths: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(tombstoned_paths.len() + modified_paths.len());
+    let mut batch_paths: Vec<&str> =
+        Vec::with_capacity(tombstoned_paths.len() + modified_paths.len());
+    for rel_path in tombstoned_paths.iter().chain(modified_paths.iter()) {
+        if queried_paths.insert(rel_path.clone()) {
+            batch_paths.push(rel_path.as_str());
+        }
+    }
+
+    let rows_by_path = if batch_paths.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        base_store
+            .latest_symbols_for_files(&batch_paths)
             .ok()
             .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+            .map(|p| p.rows_by_path)
+            .unwrap_or_default()
+    };
+
+    for rel_path in &tombstoned_paths {
+        let rows = rows_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
-        for row in &rows {
+        for row in rows {
             if !row.kind.eq_ignore_ascii_case("file") {
                 overlay.mark_symbol_tombstone(file_scoped_symbol_id(rel_path, &row.name), None);
                 overlay.mark_symbol_tombstone(
@@ -1244,12 +1268,10 @@ fn enrich_stacked_overlay_with_csr(
     }
 
     for rel_path in &modified_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows = rows_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
         let missing_tombstones: Vec<String> = if let Some(ext) =
             overlay.added_extractions.get(rel_path.as_str())
@@ -1261,7 +1283,7 @@ fn enrich_stacked_overlay_with_csr(
                 .map(|s| s.name.as_str())
                 .collect();
             let mut missing = Vec::new();
-            for row in &rows {
+            for row in rows {
                 if !row.kind.eq_ignore_ascii_case("file") && !live_names.contains(row.name.as_str())
                 {
                     missing.push(file_scoped_symbol_id(rel_path, &row.name));
@@ -1275,7 +1297,7 @@ fn enrich_stacked_overlay_with_csr(
         for tomb in missing_tombstones {
             overlay.mark_symbol_tombstone(tomb, None);
         }
-        for row in &rows {
+        for row in rows {
             qnames.push(row.name.clone());
             if row.qualified_name != row.name {
                 qnames.push(row.qualified_name.clone());
@@ -1287,6 +1309,8 @@ fn enrich_stacked_overlay_with_csr(
             }
         }
     }
+
+    (rows_by_path, queried_paths)
 }
 
 fn insert_cone_symbol_and_identifiers(
@@ -1581,22 +1605,32 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
         return false;
     }
 
-    for rel_path in &modified_paths {
-        if cone_paths.contains(rel_path.as_str()) {
-            return false;
-        }
-        match anchor_store.latest_symbols_for_file(rel_path) {
-            Ok(Some(page)) => {
-                if page.rows.iter().any(|row| {
-                    cone_symbols.contains(row.name.as_str())
-                        || cone_symbols.contains(row.qualified_name.as_str())
-                        || cone_identifiers.contains(row.name.as_str())
-                }) {
-                    return false;
-                }
-            }
-            Ok(None) => {}
+    if modified_paths
+        .iter()
+        .any(|rel_path| cone_paths.contains(rel_path.as_str()))
+    {
+        return false;
+    }
+
+    let rows_by_path = if modified_paths.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        match anchor_store.latest_symbols_for_files(&modified_paths) {
+            Ok(Some(page)) => page.rows_by_path,
+            Ok(None) => std::collections::BTreeMap::new(),
             Err(_) => return false,
+        }
+    };
+
+    for rel_path in &modified_paths {
+        if let Some(rows) = rows_by_path.get(rel_path.as_str()) {
+            if rows.iter().any(|row| {
+                cone_symbols.contains(row.name.as_str())
+                    || cone_symbols.contains(row.qualified_name.as_str())
+                    || cone_identifiers.contains(row.name.as_str())
+            }) {
+                return false;
+            }
         }
         let lang = devmap_extract::detect_language(Path::new(rel_path));
         if devmap_extract::fallback::applies_to(lang) {
@@ -1841,14 +1875,24 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
     let mut dirty_nodes = devmap_query::RoaringBitmap::new();
     let mut skipped_large_files = 0usize;
 
-    for (rel_path, kind) in deltas {
-        let indexed_rows = local_store
+    let delta_paths: Vec<&str> = deltas.iter().map(|(p, _)| p.as_str()).collect();
+    let rows_by_path = if delta_paths.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        local_store
             .as_ref()
-            .and_then(|s| s.latest_symbols_for_file(&rel_path).ok().flatten())
-            .map(|p| p.rows)
-            .unwrap_or_default();
+            .and_then(|s| s.latest_symbols_for_files(&delta_paths).ok().flatten())
+            .map(|p| p.rows_by_path)
+            .unwrap_or_default()
+    };
+
+    for (rel_path, kind) in deltas {
+        let indexed_rows = rows_by_path
+            .get(&rel_path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(indexed_rows.len() * 2);
-        for r in &indexed_rows {
+        for r in indexed_rows {
             qnames.push(r.name.clone());
             if r.qualified_name != r.name {
                 qnames.push(r.qualified_name.clone());
@@ -1862,7 +1906,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         match kind {
             DeltaKind::Deleted => {
                 tombstoned_files += 1;
-                for row in &indexed_rows {
+                for row in indexed_rows {
                     if !row.kind.eq_ignore_ascii_case("file") {
                         tombstoned_symbols.insert(file_scoped_symbol_id(&rel_path, &row.name));
                         tombstoned_symbols
@@ -1876,7 +1920,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
                     Some(_) => modified_files += 1,
                     None if !full_path.exists() => {
                         tombstoned_files += 1;
-                        for row in &indexed_rows {
+                        for row in indexed_rows {
                             if !row.kind.eq_ignore_ascii_case("file") {
                                 tombstoned_symbols
                                     .insert(file_scoped_symbol_id(&rel_path, &row.name));
@@ -1982,10 +2026,18 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     };
 
     let mut dirty = devmap_query::RoaringBitmap::new();
+    let mut cached_rows: std::collections::BTreeMap<String, Vec<devmap_store::StoredSymbol>> =
+        std::collections::BTreeMap::new();
+    let mut cached_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some((ref base_store, _, ref stacked)) = stacked_open {
         if stacked.delta_present() {
             let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
+            let (rows_by_path, queried_paths) =
+                enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
+            // `active_store` resolves to `base_store` whenever `stacked_open` is `Some`,
+            // so the delta loop below can reuse every symbol row already fetched here.
+            cached_rows = rows_by_path;
+            cached_paths = queried_paths;
             if ov.generation == csr_reader.generation() {
                 for nid in ov.dirty_nodes.to_vec() {
                     dirty.insert(nid);
@@ -2006,18 +2058,26 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         });
 
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
+    let missing_paths: Vec<&str> = deltas
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| !cached_paths.contains(*p))
+        .collect();
+    if !missing_paths.is_empty() {
+        if let Ok(Some(page)) = store.latest_symbols_for_files(&missing_paths) {
+            cached_rows.extend(page.rows_by_path);
+        }
+    }
     for (rel_path, _kind) in deltas {
-        let indexed_symbols: Vec<String> = store
-            .latest_symbols_for_file(&rel_path)
-            .ok()
-            .flatten()
-            .map(|page| {
-                let mut names = Vec::with_capacity(page.rows.len() * 2);
-                for r in page.rows {
+        let indexed_symbols: Vec<String> = cached_rows
+            .get(&rel_path)
+            .map(|rows| {
+                let mut names = Vec::with_capacity(rows.len() * 2);
+                for r in rows {
                     if r.qualified_name != r.name {
-                        names.push(r.qualified_name);
+                        names.push(r.qualified_name.clone());
                     }
-                    names.push(r.name);
+                    names.push(r.name.clone());
                 }
                 names
             })
@@ -2030,6 +2090,16 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         dirty_nodes: dirty,
         truncated,
     })
+}
+
+/// Bench-only entry point for `benches/worktree_dirty_nodes.rs` to time
+/// [`compute_worktree_dirty_nodes_readonly`] without widening its return type.
+#[doc(hidden)]
+pub fn benchmark_worktree_dirty_nodes_readonly(
+    repo_path: &str,
+) -> Result<(u64, bool), CommandError> {
+    let scan = compute_worktree_dirty_nodes_readonly(repo_path, None)?;
+    Ok((scan.dirty_nodes.len() as u64, scan.truncated))
 }
 
 #[cfg(test)]
@@ -3715,6 +3785,218 @@ mod tests {
         assert!(
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
+        );
+    }
+
+    #[test]
+    fn multi_file_dirty_overlay_scales_by_chunk_count_not_file_count() {
+        const FILE_COUNT: usize = 600;
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path();
+        git(anchor, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let mut file_specs = Vec::with_capacity(FILE_COUNT);
+        for i in 0..FILE_COUNT {
+            let rel = format!("src/mod_{i:04}.rs");
+            let sym = format!("sym_{i:04}");
+            let src = format!("pub fn {sym}(x: u32) -> u32 {{ x.wrapping_add({i}) }}\n");
+            fs::write(anchor.join(&rel), &src).unwrap();
+            file_specs.push((rel, sym, src.len() as i64));
+        }
+
+        git(anchor, &["add", "."]);
+        git(
+            anchor,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "seed 600 files",
+            ],
+        );
+
+        let canon_anchor = crate::engine::process::canonicalize_plain(anchor).unwrap();
+        let mut head_out_cmd = Command::new("git");
+        crate::test_support::pin_git(&mut head_out_cmd);
+        let head_out = head_out_cmd
+            .current_dir(&canon_anchor)
+            .args(["rev-parse", "HEAD"])
+            .output_locked()
+            .unwrap();
+        let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        crate::test_support::trust_repo(&canon_anchor);
+        crate::devmap::ensure_state_dir_excluded(&canon_anchor);
+
+        let db = devmap_query::paths::store_path(&canon_anchor);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.bind_repo_root(&canon_anchor).unwrap();
+        drop(store);
+
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        let mut conn = Connection::open(&db).unwrap();
+        let tx = conn.transaction().unwrap();
+        let root_str = canon_anchor.to_string_lossy().into_owned();
+        tx.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &head_sha,
+                format!(
+                    r#"{{"total_files":{FILE_COUNT},"total_symbols":{FILE_COUNT},"total_edges":{FILE_COUNT},"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#
+                ),
+                &root_str,
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&tx);
+        for (idx, (path, sym, span_end)) in file_specs.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            let qname = format!("{path}::{sym}");
+            let extraction_json = serde_json::json!({
+                "file_path": path,
+                "language": "rust",
+                "content_hash": id as u64,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": sym,
+                    "qualified_name": &qname,
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            tx.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+                .unwrap();
+            tx.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    id,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, sym, &qname, *span_end),
+            )
+            .unwrap();
+        }
+        for (idx, (_, sym, _)) in file_specs.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            let next_idx = (idx + 1) % FILE_COUNT;
+            let next_id = (next_idx + 1) as i64;
+            let next_sym = &file_specs[next_idx].1;
+            tx.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.95, 1, NULL)",
+                (idx as i64, id, next_id, sym, next_sym),
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, ?2, ?2, ?2, 0, 0, 0, 1, NULL, 0)",
+            (&head_sha, FILE_COUNT as i64),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        let csr_reader =
+            crate::codeintel::open_repo_csr_graph(canon_anchor.to_str().unwrap()).unwrap();
+
+        // Dirty all 600 files so both readonly scan and sync must resolve 600 paths (2 chunks).
+        for (rel, sym, _) in &file_specs {
+            let body = format!("pub fn {sym}(x: u32) -> u32 {{ x.wrapping_add(999) }}\n");
+            fs::write(canon_anchor.join(rel), body).unwrap();
+        }
+
+        let anchor_str = canon_anchor.to_str().unwrap();
+
+        let (readonly_res, readonly_stmts) = devmap_store::db::count_sql_statements(|| {
+            compute_worktree_dirty_nodes_readonly(anchor_str, None)
+        });
+        let scan = readonly_res.expect("compute_worktree_dirty_nodes_readonly");
+        assert!(!scan.truncated);
+        assert_eq!(scan.dirty_nodes.len(), FILE_COUNT);
+        // Linear per-file queries would execute > 3,000 SQLite statements for 600 files;
+        // chunked lookup executes 2 chunks + connection open overhead (< 200 total).
+        assert!(
+            readonly_stmts < 200,
+            "compute_worktree_dirty_nodes_readonly executed {readonly_stmts} SQLite statements for {FILE_COUNT} dirty files (expected chunked scaling, < 200)"
+        );
+
+        let (sync_res, sync_stmts) =
+            devmap_store::db::count_sql_statements(|| sync_worktree_overlay(anchor_str));
+        let report = sync_res.expect("sync_worktree_overlay");
+        assert_eq!(report.modified_files, FILE_COUNT);
+        assert_eq!(report.dirty_nodes, FILE_COUNT);
+        assert!(
+            sync_stmts < 200,
+            "sync_worktree_overlay executed {sync_stmts} SQLite statements for {FILE_COUNT} dirty files (expected chunked scaling, < 200)"
+        );
+
+        // Directly verify enrich_stacked_overlay_with_csr on an already-open Store:
+        // 600 paths across 2 chunks => BEGIN + latest_gen + head_sha + 2 chunk SELECTs + ROLLBACK = 6.
+        let opened_store = Store::open_read_only(&db).unwrap();
+        let mut overlay = WorktreeOverlay::new("wt-regression", 1);
+        for (idx, (rel, _, _)) in file_specs.iter().enumerate() {
+            if idx % 2 == 0 {
+                overlay
+                    .modified_files
+                    .insert(std::path::PathBuf::from(rel), format!("b3_{idx}"));
+            } else {
+                overlay.mark_file_tombstone(std::path::PathBuf::from(rel), None);
+            }
+        }
+        let ((rows_by_path, queried_paths), enrich_stmts) =
+            devmap_store::db::count_sql_statements(|| {
+                enrich_stacked_overlay_with_csr(&mut overlay, &opened_store, Some(&csr_reader))
+            });
+        assert_eq!(queried_paths.len(), FILE_COUNT);
+        assert_eq!(rows_by_path.len(), FILE_COUNT);
+        assert_eq!(overlay.dirty_nodes.len(), FILE_COUNT);
+        assert!(
+            enrich_stmts <= 10,
+            "enrich_stacked_overlay_with_csr executed {enrich_stmts} SQLite statements for {FILE_COUNT} paths (expected <= 10 for 2 chunks)"
         );
     }
 }
