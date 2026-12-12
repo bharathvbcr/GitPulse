@@ -58,6 +58,8 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
 pub mod deliver;
+#[cfg(unix)]
+pub mod guard_shim;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
@@ -451,6 +453,7 @@ impl HookInput {
         // is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
+            string_at(tool_input, "path"),
             string_at(tool_input, "notebook_path"),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
@@ -5678,6 +5681,9 @@ fn summary(name: &str) -> &'static str {
         }
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        "guard-shim" => {
+            "guard-shim -- <program> [args]: run command-gate and Signal Guard before exec"
+        }
         _ => "",
     }
 }
@@ -5734,10 +5740,12 @@ pub fn identity() -> String {
 }
 
 /// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`). Advertised on the
-/// `--version` line so `mcp:doctor` can tell a binary that has it from an older
-/// one, but not a hook subcommand: no host sends it and `dispatch` refuses it.
-pub const BINARY_MODES: [&str; 1] = ["lease"];
+/// (`waylode-hook lease -- cargo build`, `lease_wrapper`) and the PATH command
+/// guard shim (`waylode-hook guard-shim -- git ...`, `guard_shim`). Advertised
+/// on the `--version` line so `mcp:doctor` can tell a binary that has them from
+/// an older one, but not a hook subcommand: no host sends them and `dispatch`
+/// refuses them.
+pub const BINARY_MODES: [&str; 2] = ["lease", "guard-shim"];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -13197,7 +13205,10 @@ done
         assert_eq!(served, expected);
         assert!(served.contains(&"lease"), "the lease wrapper is advertised");
         #[cfg(unix)]
-        assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);
+        assert_eq!(
+            BINARY_MODES,
+            [lease_wrapper::SUBCOMMAND, guard_shim::SUBCOMMAND]
+        );
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 

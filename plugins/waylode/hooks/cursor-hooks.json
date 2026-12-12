@@ -1,5 +1,17 @@
 {
   "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "^(Write|Edit|MultiEdit|StrReplace|NotebookEdit)$",
+        "command": "waylode-hook collision-guard",
+        "timeout": 10
+      },
+      {
+        "matcher": "^(Shell|Bash)$",
+        "command": "waylode-hook command-gate",
+        "timeout": 10
+      }
+    ],
     "sessionStart": [
       {
         "command": "waylode-hook peer-inbox",

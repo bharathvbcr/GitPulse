@@ -2770,7 +2770,12 @@ fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
         // Pre-existing installer / pre-GUI sidecar artifacts must not block
         // migrating authoritative state (`workbench.sqlite`, `tools.json`,
         // `repository-trust-v1`, etc.).
-        if is_dir && matches!(name_str.as_ref(), "bin" | "lease-bin" | "wayloded") {
+        if is_dir
+            && matches!(
+                name_str.as_ref(),
+                "bin" | "lease-bin" | "guard-bin" | "wayloded"
+            )
+        {
             continue;
         }
         if is_dir && name_str == "pty-host" && !pty_host_has_persisted_state(&entry.path()) {
@@ -3001,7 +3006,7 @@ pub fn migrate_profile_in(
         moved?;
         return Ok(ProfileMigrationOutcome::Copied { files });
     }
-    for preserved_dir_name in ["bin", "lease-bin"] {
+    for preserved_dir_name in ["bin", "lease-bin", "guard-bin"] {
         let existing_dir = target_dir.join(preserved_dir_name);
         if existing_dir.is_dir() {
             let mut preserved = 0;

@@ -82,6 +82,43 @@ pub struct AgentCommand {
     pub verify: String,
 }
 
+/// Pre-execution guard tier active for an agent host when launched by Waylode.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardTier {
+    /// Native `PreToolUse` hooks enforce command-gate, Signal Guard, and collision-guard.
+    FullHook,
+    /// `guard-bin` `PATH` shim enforces command-gate and Signal Guard for PTY sessions.
+    CommandShim,
+    /// Neither native hooks nor `guard-bin` shim is available (e.g. missing hook binary).
+    Ungated,
+}
+
+/// MCP connection state for one agent host in the Guard Coverage Matrix.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMcpStatus {
+    Connected,
+    NotConfigured,
+    Blocked,
+    NotApplicable,
+}
+
+/// One row of the unified 5-host Guard Coverage Matrix surfaced in Settings > Agents.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostGuardCoverage {
+    pub host: String,
+    pub label: String,
+    pub detected: bool,
+    pub mcp_status: HostMcpStatus,
+    pub guard_tier: GuardTier,
+    pub command_gate: bool,
+    pub signal_guard: bool,
+    pub collision_check: bool,
+    pub note: String,
+    pub detected_version: Option<String>,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ConnectPlan {
     /// False when nothing can be offered (no bundled binary was found).
@@ -95,6 +132,12 @@ pub struct ConnectPlan {
     /// on this machine or not. Empty when the server binary was not found.
     pub agent_commands: Vec<AgentCommand>,
     pub actions: Vec<ConnectAction>,
+    /// Whether `waylode-hook` is available to back the `guard-bin` PATH shim
+    /// for non-hooked PTYs (`grok`, Antigravity <= 2.32.1).
+    pub guard_bin_active: bool,
+    /// Unified 5-host safety coverage matrix (Claude Code, Codex, Cursor,
+    /// Antigravity, Grok CLI).
+    pub guard_matrix: Vec<HostGuardCoverage>,
 }
 
 impl ConnectPlan {
@@ -1562,6 +1605,133 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
     (plugin, legacy_action)
 }
 
+/// Builds the unified 5-host Guard Coverage Matrix for `ConnectPlan`.
+fn build_guard_matrix(
+    actions: &[ConnectAction],
+    agents_found: &[String],
+    hook_available: bool,
+    agy_version: Option<&str>,
+    agy_passthrough_passed: bool,
+) -> Vec<HostGuardCoverage> {
+    let mcp_status_for = |host_key: &str| -> HostMcpStatus {
+        let action_id = format!("register:{host_key}");
+        match actions.iter().find(|a| a.id == action_id).map(|a| a.state) {
+            Some(ConnectActionState::Done) => HostMcpStatus::Connected,
+            Some(ConnectActionState::Todo) => HostMcpStatus::NotConfigured,
+            Some(ConnectActionState::Blocked) => HostMcpStatus::Blocked,
+            None => HostMcpStatus::NotConfigured,
+        }
+    };
+    let is_detected = |host_key: &str| agents_found.iter().any(|a| a == host_key);
+
+    let full_hook_tier = if hook_available {
+        GuardTier::FullHook
+    } else {
+        GuardTier::Ungated
+    };
+    let shim_tier = if hook_available {
+        GuardTier::CommandShim
+    } else {
+        GuardTier::Ungated
+    };
+
+    let agy_canary = crate::workbench::agy_plugin::evaluate_pre_tool_use_canary(
+        agy_version,
+        agy_passthrough_passed,
+    );
+    let (agy_tier, agy_collision, agy_note) = if !hook_available {
+        (
+            GuardTier::Ungated,
+            false,
+            "waylode-hook binary missing".to_string(),
+        )
+    } else if agy_canary.enabled {
+        (GuardTier::FullHook, true, String::new())
+    } else {
+        (
+            GuardTier::CommandShim,
+            false,
+            "hook unlocks > 2.32.1".to_string(),
+        )
+    };
+
+    let hook_missing_note = if hook_available {
+        String::new()
+    } else {
+        "waylode-hook binary missing".to_string()
+    };
+
+    vec![
+        HostGuardCoverage {
+            host: "claude".into(),
+            label: "Claude Code".into(),
+            detected: is_detected("claude"),
+            mcp_status: mcp_status_for("claude"),
+            guard_tier: full_hook_tier,
+            command_gate: hook_available,
+            signal_guard: hook_available,
+            collision_check: hook_available,
+            note: hook_missing_note.clone(),
+            detected_version: None,
+        },
+        HostGuardCoverage {
+            host: "codex".into(),
+            label: "Codex".into(),
+            detected: is_detected("codex"),
+            mcp_status: mcp_status_for("codex"),
+            guard_tier: full_hook_tier,
+            command_gate: hook_available,
+            signal_guard: hook_available,
+            collision_check: hook_available,
+            note: hook_missing_note.clone(),
+            detected_version: None,
+        },
+        HostGuardCoverage {
+            host: "cursor".into(),
+            label: "Cursor".into(),
+            detected: is_detected("cursor"),
+            mcp_status: mcp_status_for("cursor"),
+            guard_tier: full_hook_tier,
+            command_gate: hook_available,
+            signal_guard: hook_available,
+            collision_check: hook_available,
+            note: hook_missing_note,
+            detected_version: None,
+        },
+        HostGuardCoverage {
+            host: "antigravity".into(),
+            label: match agy_canary.detected_version.as_deref() {
+                Some(ver) => format!("Antigravity (IDE {ver})"),
+                None => "Antigravity".into(),
+            },
+            detected: is_detected("antigravity"),
+            mcp_status: mcp_status_for("antigravity"),
+            guard_tier: agy_tier,
+            command_gate: hook_available,
+            signal_guard: hook_available,
+            collision_check: agy_collision,
+            note: agy_note,
+            detected_version: agy_canary.detected_version,
+        },
+        HostGuardCoverage {
+            host: "grok".into(),
+            label: "Grok CLI".into(),
+            detected: is_detected("grok"),
+            mcp_status: HostMcpStatus::NotApplicable,
+            guard_tier: shim_tier,
+            command_gate: hook_available,
+            signal_guard: hook_available,
+            collision_check: false,
+            note: if hook_available {
+                "PATH guard-bin".into()
+            } else {
+                "waylode-hook binary missing".into()
+            },
+            detected_version: None,
+        },
+    ]
+}
+
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
@@ -1573,6 +1743,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         agents_found: Vec::new(),
         agent_commands: Vec::new(),
         actions: Vec::new(),
+        guard_bin_active: false,
+        guard_matrix: Vec::new(),
     };
     // Without an absolute home every link path would resolve against the
     // process's working directory, so refuse rather than write there.
@@ -2311,7 +2483,21 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 verify: devmap_integrate_shell_line(host, &command, false),
             });
         }
+        // Detect Grok CLI (`grok`) so it appears in `agents_found` and the
+        // unified 5-host Guard Coverage Matrix (protected via PATH `guard-bin`).
+        if (env.find_tool)("grok").is_some() {
+            plan.agents_found.push("grok".into());
+        }
     }
+    let hook_available = env.hook.is_ok();
+    plan.guard_bin_active = hook_available;
+    plan.guard_matrix = build_guard_matrix(
+        &plan.actions,
+        &plan.agents_found,
+        hook_available,
+        None,
+        false,
+    );
     for note in notes {
         plan.reason.push_str(&note);
         plan.reason.push(' ');
@@ -2829,5 +3015,49 @@ mod cursor_antigravity_tests {
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{not json"
         );
+    }
+
+    #[test]
+    fn guard_matrix_reports_all_five_hosts_including_grok_and_antigravity_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = dir.path().join("Waylode.app/Contents/MacOS");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("waylode-hook"), b"#!/bin/sh\n").unwrap();
+
+        let runner = NoopRunner;
+        let find_grok = |name: &str| {
+            if name == "grok" {
+                Some("/usr/local/bin/grok".to_string())
+            } else {
+                None
+            }
+        };
+        let e = make_env(home, &bundle, &runner, &find_grok);
+        let plan = build_plan(&e);
+        assert!(plan.guard_bin_active);
+        assert!(plan.agents_found.contains(&"grok".to_string()));
+        assert_eq!(plan.guard_matrix.len(), 5);
+
+        let by_host = |h: &str| plan.guard_matrix.iter().find(|r| r.host == h).unwrap();
+        assert_eq!(by_host("claude").guard_tier, GuardTier::FullHook);
+        assert_eq!(by_host("codex").guard_tier, GuardTier::FullHook);
+        assert_eq!(by_host("cursor").guard_tier, GuardTier::FullHook);
+        assert_eq!(by_host("antigravity").guard_tier, GuardTier::CommandShim);
+        assert!(!by_host("antigravity").collision_check);
+        assert_eq!(by_host("grok").guard_tier, GuardTier::CommandShim);
+        assert!(by_host("grok").detected);
+        assert_eq!(by_host("grok").mcp_status, HostMcpStatus::NotApplicable);
+        assert!(by_host("grok").command_gate && by_host("grok").signal_guard);
+        assert!(!by_host("grok").collision_check);
+
+        // Canary-verified Antigravity IDE > 2.32.1 upgrades Antigravity to FullHook.
+        let upgraded = build_guard_matrix(&[], &["antigravity".into()], true, Some("2.33.0"), true);
+        let agy = upgraded.iter().find(|r| r.host == "antigravity").unwrap();
+        assert_eq!(agy.guard_tier, GuardTier::FullHook);
+        assert!(agy.collision_check);
+        assert_eq!(agy.label, "Antigravity (IDE 2.33.0)");
     }
 }

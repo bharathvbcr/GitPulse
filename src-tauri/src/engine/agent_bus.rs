@@ -4194,23 +4194,54 @@ fn peer_provably_dead(p: &PeerRecord) -> bool {
 pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
     let provider = canonical_provider(&peer.provider);
     if provider == "agy" {
+        let canary = crate::workbench::agy_plugin::runtime_capabilities(None, false)
+            .pre_tool_use_canary
+            .enabled;
+        let (ungated, gating_label) = if canary {
+            (false, "hook_gated")
+        } else if matches!(peer.surface.as_str(), "terminal" | "managed") {
+            (
+                false,
+                crate::workbench::agy_plugin::AGY_GATING_LABEL_COMMAND_SHIM,
+            )
+        } else {
+            (true, crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED)
+        };
         PeerCapabilities {
             supports_idle_wake: false,
-            ungated: true,
-            gating_label: Some(crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED.to_string()),
+            ungated,
+            gating_label: Some(gating_label.to_string()),
             idle_wake_label: Some(
                 crate::workbench::agy_plugin::AGY_IDLE_WAKE_LABEL_QUEUED.to_string(),
             ),
             max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
         }
-    } else if provider == "claude" {
-        let idle_wake = peer.auto_wake || matches!(peer.surface.as_str(), "terminal" | "managed");
+    } else if matches!(provider.as_str(), "claude" | "codex" | "cursor") {
+        let idle_wake = peer.auto_wake
+            || (provider == "claude" && matches!(peer.surface.as_str(), "terminal" | "managed"))
+            || peer.surface == "managed";
         PeerCapabilities {
             supports_idle_wake: idle_wake,
             ungated: false,
             gating_label: Some("hook_gated".to_string()),
-            idle_wake_label: Some(if idle_wake {
+            idle_wake_label: Some(if idle_wake && provider == "claude" {
                 "asyncRewake".to_string()
+            } else if idle_wake {
+                "Managed wake".to_string()
+            } else {
+                "Queued (next turn)".to_string()
+            }),
+            max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
+        }
+    } else if provider == "grok" {
+        let idle_wake = peer.auto_wake || peer.surface == "managed";
+        let shimmed = matches!(peer.surface.as_str(), "terminal" | "managed");
+        PeerCapabilities {
+            supports_idle_wake: idle_wake,
+            ungated: !shimmed,
+            gating_label: Some(if shimmed { "command_shim" } else { "ungated" }.to_string()),
+            idle_wake_label: Some(if idle_wake {
+                "Managed wake".to_string()
             } else {
                 "Queued (next turn)".to_string()
             }),

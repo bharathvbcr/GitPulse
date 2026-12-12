@@ -11,6 +11,21 @@ import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
 export type ConnectActionKind = "link" | "register";
 export type ConnectActionState = "todo" | "done" | "blocked";
+export type GuardTier = "full_hook" | "command_shim" | "ungated";
+export type HostMcpStatus = "connected" | "not_configured" | "blocked" | "not_applicable";
+
+export interface HostGuardCoverage {
+  host: string;
+  label: string;
+  detected: boolean;
+  mcp_status: HostMcpStatus;
+  guard_tier: GuardTier;
+  command_gate: boolean;
+  signal_guard: boolean;
+  collision_check: boolean;
+  note: string;
+  detected_version: string | null;
+}
 
 export interface ConnectAction {
   id: string;
@@ -45,6 +60,8 @@ export interface ConnectPlan {
   agents_found: string[];
   agent_commands: AgentCommand[];
   actions: ConnectAction[];
+  guard_bin_active: boolean;
+  guard_matrix: HostGuardCoverage[];
 }
 
 export interface ConnectResult {
@@ -69,6 +86,59 @@ export function applyAgentConnect(): Promise<ConnectOutcome> {
 /** Applying is only offered when something would change. */
 export function canConnect(plan: ConnectPlan): boolean {
   return plan.available && plan.actions.some((a) => a.state === "todo");
+}
+
+/** Human-readable label for a host's guard protection tier. */
+export function guardTierLabel(tier: GuardTier): string {
+  switch (tier) {
+    case "full_hook":
+      return "Full hook";
+    case "command_shim":
+      return "Command shim";
+    case "ungated":
+      return "Ungated";
+  }
+}
+
+/** Human-readable label for a host's MCP status cell. */
+export function hostMcpLabel(status: HostMcpStatus): string {
+  switch (status) {
+    case "connected":
+      return "Connected";
+    case "not_configured":
+      return "Needs setup";
+    case "blocked":
+      return "Blocked";
+    case "not_applicable":
+      return "Not applicable";
+  }
+}
+
+/** Formats the active protections cell for a host row in the Guard Coverage Matrix. */
+export function formatHostProtections(row: HostGuardCoverage): string {
+  const guards: string[] = [];
+  if (row.command_gate) guards.push("Command gate");
+  if (row.signal_guard) guards.push("Signal Guard");
+  if (row.collision_check) guards.push("Collision check");
+  if (guards.length === 0) {
+    return row.note ? `Unprotected (${row.note})` : "Unprotected";
+  }
+  const base = guards.join(" · ");
+  return row.note ? `${base} (${row.note})` : base;
+}
+
+/** Top-level protection summary line for the Guard Coverage Matrix header. */
+export function guardCoverageSummary(plan: ConnectPlan): string {
+  const matrix = plan.guard_matrix ?? [];
+  if (matrix.length === 0) return connectSummary(plan);
+  const fullHook = matrix.filter((r) => r.guard_tier === "full_hook").length;
+  const shim = matrix.filter((r) => r.guard_tier === "command_shim").length;
+  const ungated = matrix.filter((r) => r.guard_tier === "ungated").length;
+  const protectedCount = fullHook + shim;
+  if (ungated === 0) {
+    return `All ${matrix.length} agent hosts protected (${fullHook} Full hook, ${shim} Command shim fallback).`;
+  }
+  return `${protectedCount} of ${matrix.length} agent hosts protected (${fullHook} Full hook, ${shim} Command shim, ${ungated} Ungated).`;
 }
 
 /** The one-line state under the card title. */

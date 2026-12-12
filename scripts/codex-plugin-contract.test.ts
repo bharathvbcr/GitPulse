@@ -92,6 +92,11 @@ describe("Codex peer-inbox push delivery", () => {
     }
     expect(commands("Stop")).toContain("waylode-hook deliver");
   });
+
+  it("enforces PreToolUse command-gate and collision-guard in the shared hooks manifest", () => {
+    const pre = commands("PreToolUse").sort();
+    expect(pre).toEqual(["waylode-hook collision-guard", "waylode-hook command-gate"]);
+  });
 });
 
 describe("Codex marketplace and app-bundle discovery", () => {
