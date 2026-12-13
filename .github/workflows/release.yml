@@ -26,8 +26,7 @@ concurrency:
 
 # Cache writes happen on a tag push only. A manual dispatch runs in the default
 # branch's cache scope while building whatever tag it names, so anything it
-# saved would be restored by CI on main (CodeQL
-# actions/cache-poisoning/poisonable-step); a tag push saves under its own ref.
+# saved would be restored by CI on main; a tag push saves under its own ref.
 # So every actions/cache/save step is `if: github.event_name == 'push'`, every
 # Swatinem/rust-cache has `save-if` on it, and setup-bun (which otherwise saves
 # the Bun executable in its post step) has `no-cache` on a dispatch; that one

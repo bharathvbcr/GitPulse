@@ -840,13 +840,15 @@ it("saves to the Actions cache from a tag push only, whichever step does the sav
   expect(saves.length).toBeGreaterThanOrEqual(16);
   for (const step of saves) {
     const name = /- name: (.*)/.exec(step)?.[1] ?? step.slice(0, 80);
-    expect(step, name).toMatch(/^ {8}if: \$\{\{ github\.event_name == 'push'( && [^\n]+)? \}\}$/m);
+    expect(step, name).toMatch(/^ {8}if: \$\{\{ github\.event_name == 'push'( && [^\n|]+)? \}\}$/m);
   }
   // actions/cache (restore and save in one) would save in its post step.
   expect(using("actions/cache")).toEqual([]);
   const bun = using("oven-sh/setup-bun");
   expect(bun.length).toBeGreaterThanOrEqual(2);
   for (const step of bun) expect(step).toMatch(/^ {10}no-cache: \$\{\{ github\.event_name != 'push' \}\}$/m);
+  // setup-go saves its module and build caches unless `cache: false`.
+  for (const step of using("actions/setup-go")) expect(step).toMatch(/^ {10}cache: false$/m);
   // setup-node saves only with a `cache:` input or when package.json names npm.
   for (const step of using("actions/setup-node")) expect(step).not.toMatch(/^ {10}cache:/m);
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
