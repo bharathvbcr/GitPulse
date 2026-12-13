@@ -29,7 +29,10 @@ describe("Windows test binaries and the lib cdylib share the comctl32 manifest",
     expect(buildRs).not.toMatch(/tauri_build::build\s*\(\s*\)/);
     expect(buildRs).toContain("tests.manifest");
     expect(buildRs).toContain('println!("cargo:rustc-link-arg=/MANIFEST:EMBED")');
-    expect(buildRs).toContain('println!("cargo:rustc-link-arg=/MANIFESTINPUT:\\"{path}\\"")');
+    // The path is passed bare. Wrapping it in literal quotes made mt.exe read
+    // the quote as part of the file name (c1010070, LNK1327) on the runner.
+    expect(buildRs).toContain('println!("cargo:rustc-link-arg=/MANIFESTINPUT:{path}")');
+    expect(buildRs).not.toMatch(/MANIFESTINPUT:\\"/);
     expect(buildRs).not.toMatch(/println!\("cargo:rustc-link-arg-tests=/);
     expect(buildRs).not.toMatch(/println!\("cargo:rustc-link-arg-bins=/);
     expect(buildRs).not.toMatch(/println!\("cargo:rustc-cdylib-link-arg=/);
