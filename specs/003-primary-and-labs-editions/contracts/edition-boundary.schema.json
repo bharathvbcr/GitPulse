@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gitpulse.vbcr.dev/schemas/edition-boundary.schema.json",
   "title": "Waylode Primary and Waylode Labs Edition Boundary Contract",
-  "description": "Public wire tier definitions and boundary invariants separating Waylode Primary (free OSS, MIT OR Apache-2.0, zero sign-in) from Waylode Labs hosted relay tiers (free inbox, pro, team, enterprise).",
+  "description": "Public wire tier definitions and boundary invariants separating Waylode Primary (free OSS, MIT OR Apache-2.0, zero sign-in) from Waylode Labs hosted relay tiers (free inbox, pro, team, enterprise). Base-tier private_pr_gates and unlimited_private_pr_gates are scoped strictly to deterministic DevMap blast-radius summaries and Manvi static gates; pr_gate_agentic_reviews and pr_gate_autofix_commits are opt-in metered capabilities requiring explicit consent and relay budget leases.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -165,7 +165,9 @@
             "task_sharing_5",
             "r2_devmap_cache",
             "mobile_steering",
-            "private_pr_gates"
+            "private_pr_gates",
+            "pr_gate_agentic_reviews",
+            "pr_gate_autofix_commits"
           ]
         },
         {
