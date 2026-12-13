@@ -601,6 +601,8 @@ pub struct CreateProposalRequest {
 pub struct ProposalSummary {
     pub ref_name: String,
     pub branch_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
     pub source_commit_oid: String,
     pub proposal_commit_oid: String,
     pub tree_oid: String,
@@ -608,6 +610,57 @@ pub struct ProposalSummary {
     pub committer_unix: i64,
     pub resolver: String,
     pub requested_by: String,
+}
+
+/// Validates and resolves the target branch name for a stored proposal.
+///
+/// Any caller-supplied `caller_branch` is validated against `summary.branch_hash`
+/// via [`branch_proposal_hash`] (and against `summary.target_branch` when present).
+/// When `caller_branch` is omitted, uses `summary.target_branch` from the proposal's
+/// `Target-Branch:` trailer after verifying its hash matches `summary.branch_hash`.
+pub fn resolve_proposal_target_branch(
+    summary: &ProposalSummary,
+    caller_branch: Option<&str>,
+) -> Result<String, CommandError> {
+    if let Some(raw) = caller_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_branch_name(raw)?;
+        let computed_hash = branch_proposal_hash(normalized)?;
+        if computed_hash != summary.branch_hash {
+            return Err(format!(
+                "Target branch {normalized:?} (hash {computed_hash}) does not match proposal ref {} (branch hash {})",
+                summary.ref_name, summary.branch_hash
+            )
+            .into());
+        }
+        if let Some(recorded) = summary.target_branch.as_deref() {
+            if recorded != normalized {
+                return Err(format!(
+                    "Target branch {normalized:?} does not match proposal Target-Branch trailer {recorded:?}"
+                )
+                .into());
+            }
+        }
+        return Ok(normalized.to_string());
+    }
+
+    if let Some(recorded) = summary.target_branch.as_deref() {
+        let normalized = normalize_branch_name(recorded)?;
+        let computed_hash = branch_proposal_hash(normalized)?;
+        if computed_hash != summary.branch_hash {
+            return Err(format!(
+                "Proposal {} has mismatched Target-Branch trailer {recorded:?} (hash {computed_hash} != {})",
+                summary.ref_name, summary.branch_hash
+            )
+            .into());
+        }
+        return Ok(normalized.to_string());
+    }
+
+    Err(format!(
+        "Proposal {} does not record a Target-Branch trailer; specify the target branch explicitly",
+        summary.ref_name
+    )
+    .into())
 }
 
 /// Result of listing proposals, including count of skipped non-commit/symbolic refs.
@@ -943,8 +996,10 @@ pub fn create_proposal(
     verify_commit_oid(repo, &request.tip_oid, "tip_oid")?;
     verify_commit_oid(repo, &request.source_commit_oid, "source_commit_oid")?;
 
-    let ref_name = proposal_ref_name(&request.branch, &request.source_commit_oid)?;
-    let branch_hash = branch_proposal_hash(&request.branch)?;
+    let normalized_branch = normalize_branch_name(&request.branch)?.to_string();
+    let ref_name = proposal_ref_name(&normalized_branch, &request.source_commit_oid)?;
+    let branch_hash = branch_proposal_hash(&normalized_branch)?;
+    let target_branch_trailer = sanitize_proposal_trailer_value(&normalized_branch)?;
     let resolver = sanitize_proposal_trailer_value(&request.resolver)?;
     let requested_by = sanitize_proposal_trailer_value(&request.requested_by)?;
 
@@ -1011,7 +1066,7 @@ pub fn create_proposal(
         root_node.write_tree_quarantined(repo, &quarantine, &alternates, &mut created_oids)?;
 
     let message = format!(
-        "gitpulse: proposals for landing {} onto {}\n\nResolver: {resolver}\nRequested-By: {requested_by}\n",
+        "gitpulse: proposals for landing {} onto {}\n\nTarget-Branch: {target_branch_trailer}\nResolver: {resolver}\nRequested-By: {requested_by}\n",
         request.source_commit_oid, request.tip_oid
     );
 
@@ -1089,6 +1144,7 @@ pub fn create_proposal(
     Ok(ProposalSummary {
         ref_name,
         branch_hash,
+        target_branch: Some(normalized_branch),
         source_commit_oid: request.source_commit_oid.clone(),
         proposal_commit_oid,
         tree_oid,
@@ -1141,10 +1197,20 @@ fn parse_proposal_commit(
         .cloned()
         .unwrap_or_else(|| source_commit_oid_from_ref.to_string());
 
+    let mut target_branch: Option<String> = None;
     let mut resolver = String::new();
     let mut requested_by = String::new();
     for line in body.lines() {
-        if let Some(val) = line.strip_prefix("Resolver: ") {
+        if let Some(val) = line.strip_prefix("Target-Branch: ") {
+            if target_branch.is_none() {
+                let candidate = val.trim();
+                if let Ok(normalized) = normalize_branch_name(candidate) {
+                    if branch_proposal_hash(normalized).ok().as_deref() == Some(branch_hash) {
+                        target_branch = Some(normalized.to_string());
+                    }
+                }
+            }
+        } else if let Some(val) = line.strip_prefix("Resolver: ") {
             if resolver.is_empty() {
                 resolver = val.trim().to_string();
             }
@@ -1158,6 +1224,7 @@ fn parse_proposal_commit(
     Ok(ProposalSummary {
         ref_name: ref_name.to_string(),
         branch_hash: branch_hash.to_string(),
+        target_branch,
         source_commit_oid,
         proposal_commit_oid: proposal_commit_oid.to_string(),
         tree_oid,
@@ -2292,5 +2359,71 @@ mod tests {
             verify_required: true,
         });
         assert!(!d.allowed);
+    }
+
+    #[test]
+    fn proposal_persists_target_branch_trailer_and_validates_caller_branch_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "a.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+        let main_oid = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "-b", "feat/x"]);
+        std::fs::write(repo.join("a.txt"), "feat\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "a.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "feat"]);
+        let feat_oid = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "main"]);
+
+        let created = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid,
+                source_commit_oid: feat_oid,
+                resolver: "test-resolver".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "a.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"merged\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+        assert_eq!(created.target_branch.as_deref(), Some("main"));
+
+        let pkg = read_proposal_by_ref(repo, &created.ref_name)
+            .expect("read_proposal_by_ref")
+            .expect("proposal present");
+        assert_eq!(pkg.summary.target_branch.as_deref(), Some("main"));
+        assert_eq!(
+            resolve_proposal_target_branch(&pkg.summary, None).expect("resolve from trailer"),
+            "main"
+        );
+        assert_eq!(
+            resolve_proposal_target_branch(&pkg.summary, Some("refs/heads/main"))
+                .expect("resolve matching caller"),
+            "main"
+        );
+        let mismatch = resolve_proposal_target_branch(&pkg.summary, Some("develop"))
+            .expect_err("mismatched caller branch must be rejected");
+        assert!(
+            mismatch.message().contains("does not match"),
+            "{}",
+            mismatch.message()
+        );
     }
 }

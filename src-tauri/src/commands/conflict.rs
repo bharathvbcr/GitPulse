@@ -125,6 +125,145 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandResolvedProposalInput {
+    pub proposal_ref: String,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub expected_proposal_commit_oid: Option<String>,
+    #[serde(default)]
+    pub expected_tip_oid: Option<String>,
+    #[serde(default)]
+    pub candidate_tree_oid: Option<String>,
+    #[serde(default)]
+    pub verified_tree_oid: Option<String>,
+    #[serde(default)]
+    pub resolutions: Option<Vec<ProposalFileResolutionInput>>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub verify_in_scratch: bool,
+    #[serde(default)]
+    pub commit_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandProposalOutcome {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    pub outcome: crate::engine::land_queue::LandOutcome,
+}
+
+pub(crate) fn land_resolved_proposal_guarded(
+    repo_path: &str,
+    request: LandResolvedProposalInput,
+    judge_command: impl Fn(&[&str]) -> Result<crate::harness::PolicyVerdict, String>,
+) -> Result<Guarded<LandProposalOutcome>, CommandError> {
+    let pkg = crate::engine::land_proposals::read_proposal_by_ref(
+        std::path::Path::new(repo_path),
+        &request.proposal_ref,
+    )?
+    .ok_or_else(|| {
+        CommandError::plain(format!(
+            "proposal ref {} does not exist",
+            request.proposal_ref
+        ))
+    })?;
+    let target_branch = crate::engine::land_proposals::resolve_proposal_target_branch(
+        &pkg.summary,
+        request.target_branch.as_deref(),
+    )?;
+
+    let policy = judge_command(&["git", "merge", "--no-edit", &request.proposal_ref])?;
+
+    let tree_oid = if let Some(tree) = request
+        .candidate_tree_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tree.to_string()
+    } else if let Some(resolutions) = request.resolutions {
+        let engine_req = conflict_session::BuildProposalTreeRequest {
+            proposal_ref: request.proposal_ref.clone(),
+            expected_proposal_commit_oid: request.expected_proposal_commit_oid.clone(),
+            target_tip_oid: request.expected_tip_oid.clone(),
+            resolutions: resolutions
+                .into_iter()
+                .map(|r| conflict_session::ProposalFileResolution {
+                    file_path: r.file_path,
+                    revision: r.revision,
+                    choice: r.choice.into(),
+                })
+                .collect(),
+        };
+        conflict_session::build_resolved_proposal_tree(repo_path, &engine_req)?.tree_oid
+    } else {
+        conflict_session::build_proposal_tree_accepting_all(
+            repo_path,
+            &request.proposal_ref,
+            request.expected_proposal_commit_oid.clone(),
+            request.expected_tip_oid.clone(),
+        )?
+        .tree_oid
+    };
+
+    let origin = match request.origin.as_deref().map(str::trim) {
+        None | Some("") | Some("human") => "human".to_string(),
+        Some("model") => "model".to_string(),
+        Some("cache") => "cache".to_string(),
+        Some(other) => {
+            return Err(CommandError::plain(format!(
+                "invalid resolution origin '{other}'; expected 'human', 'model', or 'cache'"
+            )));
+        }
+    };
+
+    let land_req = crate::engine::land_queue::LandResolvedProposalRequest {
+        repo: std::path::PathBuf::from(repo_path),
+        proposal_ref: request.proposal_ref.clone(),
+        expected_proposal_commit_oid: request
+            .expected_proposal_commit_oid
+            .filter(|s| !s.trim().is_empty()),
+        target_branch: Some(target_branch.clone()),
+        expected_tip_oid: request.expected_tip_oid.filter(|s| !s.trim().is_empty()),
+        candidate_tree_oid: tree_oid.clone(),
+        verified_tree_oid: request.verified_tree_oid.filter(|s| !s.trim().is_empty()),
+        policy_allows_auto_land: origin == "human",
+        origin,
+        held: false,
+        verify_in_scratch: request.verify_in_scratch,
+        commit_message: request.commit_message,
+    };
+
+    let outcome = crate::engine::land_queue::land_resolved_proposal(land_req)
+        .map_err(|e| CommandError::plain(e.to_string()))?;
+
+    Ok(Guarded {
+        policy,
+        output: LandProposalOutcome {
+            proposal_ref: request.proposal_ref,
+            target_branch,
+            tree_oid,
+            outcome,
+        },
+    })
+}
+
+#[tauri::command(async)]
+pub async fn cmd_land_resolved_proposal(
+    repo_path: String,
+    request: LandResolvedProposalInput,
+) -> Result<Guarded<LandProposalOutcome>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        land_resolved_proposal_guarded(&repo_path, request, |argv| guard(&repo_path, argv))
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

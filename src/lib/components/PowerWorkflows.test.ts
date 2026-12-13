@@ -168,17 +168,19 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
+    expect(source).toContain("landResolvedProposal");
     expect(source).toContain("nonStandardRefInventory");
     expect(source).toContain('data-testid="odb-proposal-panel"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');
+    expect(source).toContain('data-testid="proposal-land-btn"');
 
     // Guard against passing serialized `reviewedRepository` instead of raw `$currentRepoPath`.
     const proposalSection = source.slice(
       source.indexOf("async function refreshProposalRefs"),
-      source.indexOf("async function buildProposalTree") + 700,
+      source.indexOf("async function verifyAndLandProposal") + 1200,
     );
     expect(proposalSection).not.toContain("const repo = reviewedRepository;");
-    expect(proposalSection.match(/const repo = \$currentRepoPath;/g)?.length).toBe(3);
+    expect(proposalSection.match(/const repo = \$currentRepoPath;/g)?.length).toBe(4);
 
     const invokeMock = vi.fn();
     vi.stubGlobal("window", {

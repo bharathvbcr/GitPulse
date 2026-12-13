@@ -1078,6 +1078,8 @@ pub struct ProposalSessionSnapshot {
     pub repo_path: String,
     pub proposal_ref: String,
     pub proposal_commit_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
     pub tip_oid: String,
     pub source_commit_oid: String,
     pub resolver: String,
@@ -1305,12 +1307,44 @@ pub fn load_proposal_for_session(
         repo_path: repo.to_string_lossy().into_owned(),
         proposal_ref: pkg.summary.ref_name,
         proposal_commit_oid: pkg.summary.proposal_commit_oid,
+        target_branch: pkg.summary.target_branch,
         tip_oid: pkg.summary.tip_oid,
         source_commit_oid: pkg.summary.source_commit_oid,
         resolver: pkg.summary.resolver,
         requested_by: pkg.summary.requested_by,
         files,
     })
+}
+
+/// Builds a resolved ODB tree from `proposal_ref` by accepting the proposal's
+/// stored resolution for every conflicted file, without touching the working
+/// tree or `.git/index`.
+pub fn build_proposal_tree_accepting_all(
+    repo_path: &str,
+    proposal_ref: &str,
+    expected_proposal_commit_oid: Option<String>,
+    target_tip_oid: Option<String>,
+) -> Result<ResolvedProposalTree, CommandError> {
+    let snap = load_proposal_for_session(repo_path, proposal_ref)?;
+    let resolutions = snap
+        .files
+        .iter()
+        .map(|f| ProposalFileResolution {
+            file_path: f.file_path.clone(),
+            revision: Some(f.snapshot.revision.clone()),
+            choice: ProposalResolutionChoice::AcceptProposal,
+        })
+        .collect();
+    build_resolved_proposal_tree(
+        repo_path,
+        &BuildProposalTreeRequest {
+            proposal_ref: proposal_ref.to_string(),
+            expected_proposal_commit_oid: expected_proposal_commit_oid
+                .or(Some(snap.proposal_commit_oid)),
+            target_tip_oid: target_tip_oid.or(Some(snap.tip_oid)),
+            resolutions,
+        },
+    )
 }
 
 /// Resolves an ODB proposal ref atomically in a private temporary index (never

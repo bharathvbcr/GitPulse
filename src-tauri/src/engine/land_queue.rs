@@ -18,7 +18,7 @@
 //!   `<common>/gitpulse/land_tickets.sqlite` (SQLite WAL, `BEGIN IMMEDIATE`)
 //!   with release-before-upgrade deadlock freedom and PID/TTL expiry.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
@@ -56,6 +57,7 @@ pub const DEFAULT_KEY_STATE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_MAX_REBUILDS: usize = 10;
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(10);
 
 const CAS_BACKOFF_MIN_MS: u64 = 2;
 const CAS_BACKOFF_MAX_MS: u64 = 100;
@@ -65,6 +67,7 @@ const MAX_STREAM_STDERR_BYTES: usize = 64 * 1024;
 
 static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
+static LEADER_SEQ: AtomicU64 = AtomicU64::new(1);
 static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration knobs for [`LandQueueRegistry`].
@@ -76,6 +79,7 @@ pub struct LandQueueConfig {
     pub target_latency: Duration,
     pub key_state_ttl: Duration,
     pub max_rebuilds: usize,
+    pub lease_ttl: Duration,
 }
 
 impl Default for LandQueueConfig {
@@ -87,6 +91,7 @@ impl Default for LandQueueConfig {
             target_latency: DEFAULT_TARGET_LATENCY,
             key_state_ttl: DEFAULT_KEY_STATE_TTL,
             max_rebuilds: DEFAULT_MAX_REBUILDS,
+            lease_ttl: DEFAULT_LEASE_TTL,
         }
     }
 }
@@ -143,7 +148,7 @@ impl LandRequest {
 }
 
 /// Per-submission telemetry describing how a landing was processed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandTelemetry {
     pub quarantine_runs: usize,
     pub cas_attempts: usize,
@@ -154,7 +159,7 @@ pub struct LandTelemetry {
 }
 
 /// Successful outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandOutcome {
     pub branch: String,
     pub target_branch: String,
@@ -174,7 +179,7 @@ pub struct LandOutcome {
 }
 
 /// Failure outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandError {
     Conflict {
         message: String,
@@ -292,70 +297,146 @@ pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(
     Ok(())
 }
 
+/// Request to verify and land a resolved ODB conflict proposal through the
+/// durable per-lane merge queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandResolvedProposalRequest {
+    pub repo: PathBuf,
+    pub proposal_ref: String,
+    pub expected_proposal_commit_oid: Option<String>,
+    pub target_branch: Option<String>,
+    pub expected_tip_oid: Option<String>,
+    pub candidate_tree_oid: String,
+    pub verified_tree_oid: Option<String>,
+    /// `"human"`, `"model"`, or `"cache"`. Unrecognized values default to `"model"` (fail-safe).
+    pub origin: String,
+    pub held: bool,
+    pub policy_allows_auto_land: bool,
+    pub verify_in_scratch: bool,
+    pub commit_message: Option<String>,
+}
+
+/// Serializable payload persisted in `land_queue_entries.request_json` for branch lands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistentLandRequest {
+    repo: PathBuf,
+    branch: String,
+    target_branch: String,
+    source_oid: String,
+    squash: bool,
+    commit_message: Option<String>,
+    allow_solo_hook_fallback: bool,
+    hot_files: Vec<String>,
+    branch_wide_ticket: bool,
+    verify_in_scratch: bool,
+}
+
+impl From<&LandRequest> for PersistentLandRequest {
+    fn from(req: &LandRequest) -> Self {
+        Self {
+            repo: req.repo.clone(),
+            branch: req.branch.clone(),
+            target_branch: req.target_branch.clone(),
+            source_oid: req.source_oid.clone(),
+            squash: req.squash,
+            commit_message: req.commit_message.clone(),
+            allow_solo_hook_fallback: req.allow_solo_hook_fallback,
+            hot_files: req.hot_files.clone(),
+            branch_wide_ticket: req.branch_wide_ticket,
+            verify_in_scratch: req.verify_in_scratch,
+        }
+    }
+}
+
+impl PersistentLandRequest {
+    fn into_land_request(self, cancel: Option<Arc<AtomicBool>>) -> LandRequest {
+        LandRequest {
+            repo: self.repo,
+            branch: self.branch,
+            target_branch: self.target_branch,
+            source_oid: self.source_oid,
+            squash: self.squash,
+            commit_message: self.commit_message,
+            allow_solo_hook_fallback: self.allow_solo_hook_fallback,
+            hot_files: self.hot_files,
+            branch_wide_ticket: self.branch_wide_ticket,
+            verify_in_scratch: self.verify_in_scratch,
+            cancel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandQueueLeaseStatus {
+    pub target_branch: String,
+    pub leader_id: String,
+    pub pid: i64,
+    pub pid_alive: bool,
+    pub acquired_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandQueueLaneStateStatus {
+    pub target_branch: String,
+    pub max_size: usize,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandQueueEntryStatus {
+    pub id: i64,
+    pub target_branch: String,
+    pub kind: String,
+    pub branch: Option<String>,
+    pub proposal_ref: Option<String>,
+    pub source_oid: Option<String>,
+    pub state: String,
+    pub leader_id: Option<String>,
+    pub submitter_pid: i64,
+    pub enqueued_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LandQueueStatusReport {
+    pub db_path: String,
+    pub db_exists: bool,
+    pub leases: Vec<LandQueueLeaseStatus>,
+    pub lane_states: Vec<LandQueueLaneStateStatus>,
+    pub queued: Vec<LandQueueEntryStatus>,
+    pub executing: Vec<LandQueueEntryStatus>,
+    pub failed: Vec<LandQueueEntryStatus>,
+}
+
+/// Shared proposal-landing entrypoint routed through the global durable SQLite
+/// WAL merge queue so resolved proposals serialize cleanly with concurrent
+/// merge-train batches on the same `(repo_common_dir, target_branch)` lane.
+pub fn land_resolved_proposal(
+    request: LandResolvedProposalRequest,
+) -> Result<LandOutcome, LandError> {
+    global_land_queue().submit_proposal_land_static(request)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LaneKey {
     repo_common_dir: PathBuf,
     target_branch: String,
 }
 
-struct KeyState {
-    max_size: usize,
-    idle_since: Instant,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryState {
-    Queued,
-    Executing,
-    Done,
-}
-
-struct QueueEntry {
-    id: u64,
-    req: LandRequest,
-    enqueued: Instant,
-    state: Mutex<EntryState>,
-    outcome: Mutex<Option<Result<LandOutcome, LandError>>>,
-    done_cv: Condvar,
-}
-
-impl QueueEntry {
-    fn is_canceled(&self) -> bool {
-        self.req
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-    }
-
-    fn deliver(&self, res: Result<LandOutcome, LandError>) {
-        let mut out = self
-            .outcome
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if out.is_none() {
-            *out = Some(res);
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *st = EntryState::Done;
-            self.done_cv.notify_all();
-        }
-    }
-}
-
 struct Lane {
     key: LaneKey,
-    queue: Mutex<VecDeque<Arc<QueueEntry>>>,
-    cv: Condvar,
-    max_size: Mutex<usize>,
+    db_path: PathBuf,
+    notify_mu: Mutex<u64>,
+    notify_cv: Condvar,
 }
 
 struct RegistryInner {
     lanes: HashMap<LaneKey, Arc<Lane>>,
-    key_states: HashMap<LaneKey, KeyState>,
+    local_cancels: HashMap<i64, Arc<AtomicBool>>,
     closed: bool,
-    next_entry_id: u64,
 }
 
 /// Process-wide or test-scoped coordinator of per-`(repo_common_dir, target_branch)`
@@ -406,9 +487,8 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
-                key_states: HashMap::new(),
+                local_cancels: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -422,9 +502,8 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
-                key_states: HashMap::new(),
+                local_cancels: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -438,9 +517,8 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
-                key_states: HashMap::new(),
+                local_cancels: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -458,9 +536,8 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
-                key_states: HashMap::new(),
+                local_cancels: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -502,6 +579,24 @@ impl LandQueueRegistry {
         submit_batch_inner(RegistryRef::Static(self), requests)
     }
 
+    /// Submits a resolved conflict proposal landing to the durable lane queue
+    /// for `(repo_common_dir, target_branch)`.
+    pub fn submit_proposal_land(
+        self: &Arc<Self>,
+        req: LandResolvedProposalRequest,
+    ) -> Result<LandOutcome, LandError> {
+        submit_proposal_inner(RegistryRef::Arc(Arc::clone(self)), req)
+    }
+
+    /// Submits a resolved conflict proposal landing to a `'static`
+    /// [`LandQueueRegistry`].
+    pub fn submit_proposal_land_static(
+        &'static self,
+        req: LandResolvedProposalRequest,
+    ) -> Result<LandOutcome, LandError> {
+        submit_proposal_inner(RegistryRef::Static(self), req)
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let lanes: Vec<Arc<Lane>> = {
@@ -513,11 +608,7 @@ impl LandQueueRegistry {
             inner.lanes.values().cloned().collect()
         };
         for lane in lanes {
-            let _q = lane
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            lane.cv.notify_all();
+            notify_lane(&lane);
         }
     }
 
@@ -525,105 +616,352 @@ impl LandQueueRegistry {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn run_lane(registry: RegistryRef, lane: Arc<Lane>) {
-        loop {
-            let Some(batch) = registry.collect_batch(&lane) else {
-                return;
-            };
-            let started = Instant::now();
-            registry.execute_batch(&lane.key, batch);
-            let took = started.elapsed();
-
-            let mut max_size = lane
-                .max_size
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *max_size = adapt_batch_size(
-                *max_size,
-                took,
-                registry.config.target_latency,
-                registry.config.hard_cap,
-            );
-        }
+    fn local_cancel_for(&self, entry_id: i64) -> Option<Arc<AtomicBool>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .local_cancels
+            .get(&entry_id)
+            .cloned()
     }
 
-    fn collect_batch(&self, lane: &Arc<Lane>) -> Option<Vec<Arc<QueueEntry>>> {
-        let max_size = *lane
-            .max_size
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut q = lane
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn run_lane(registry: RegistryRef, lane: Arc<Lane>, leader_id: String) {
+        let heartbeat_stop = Arc::new(AtomicBool::new(false));
+        let hb_stop_clone = Arc::clone(&heartbeat_stop);
+        let hb_db_path = lane.db_path.clone();
+        let hb_repo_key = lane.key.repo_common_dir.to_string_lossy().into_owned();
+        let hb_target = lane.key.target_branch.clone();
+        let hb_leader_id = leader_id.clone();
+        let hb_ttl = registry.config.lease_ttl;
+        let hb_interval = (hb_ttl / 3).clamp(Duration::from_millis(20), Duration::from_secs(2));
+        let heartbeat = std::thread::Builder::new()
+            .name(format!("land-queue-hb-{}", lane.key.target_branch))
+            .spawn(move || {
+                while !hb_stop_clone.load(Ordering::Acquire) {
+                    let mut slept = Duration::ZERO;
+                    while slept < hb_interval && !hb_stop_clone.load(Ordering::Acquire) {
+                        let step = (hb_interval - slept).min(Duration::from_millis(20));
+                        std::thread::sleep(step);
+                        slept += step;
+                    }
+                    if hb_stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = renew_lane_lease(
+                        &hb_db_path,
+                        &hb_repo_key,
+                        &hb_target,
+                        &hb_leader_id,
+                        hb_ttl,
+                    );
+                }
+            })
+            .ok();
+
+        let repo_key = lane.key.repo_common_dir.to_string_lossy().into_owned();
+        loop {
+            let claimed = match registry.collect_sqlite_batch(&lane, &repo_key, &leader_id) {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(err) => {
+                    log::warn!(
+                        target: "land_queue",
+                        "sqlite lane worker {} encountered error: {err}",
+                        lane.key.target_branch
+                    );
+                    break;
+                }
+            };
+
+            let started = Instant::now();
+            let lease_released = match claimed {
+                ClaimedBatch::Branches(entries) => {
+                    registry.execute_sqlite_branch_batch(&lane, &repo_key, &leader_id, entries)
+                }
+                ClaimedBatch::Proposal { id, req } => {
+                    let res = registry.execute_proposal_land(&req);
+                    let released = write_sqlite_outcomes_and_maybe_release_lease(
+                        &lane.db_path,
+                        &repo_key,
+                        &lane.key.target_branch,
+                        &leader_id,
+                        &[(id, res)],
+                    )
+                    .unwrap_or(false);
+                    notify_lane(&lane);
+                    released
+                }
+            };
+            let took = started.elapsed();
+
+            if let Ok(conn) = open_queue_db(&lane.db_path) {
+                let current_max = load_lane_max_size(
+                    &conn,
+                    &repo_key,
+                    &lane.key.target_branch,
+                    registry.config.initial_max_size,
+                    registry.config.hard_cap,
+                    registry.config.key_state_ttl,
+                );
+                let adapted = adapt_batch_size(
+                    current_max,
+                    took,
+                    registry.config.target_latency,
+                    registry.config.hard_cap,
+                );
+                let _ = store_lane_max_size(&conn, &repo_key, &lane.key.target_branch, adapted);
+                let _ = prune_completed_entries(&conn, &repo_key, &lane.key.target_branch);
+            }
+            if lease_released {
+                break;
+            }
+        }
+
+        heartbeat_stop.store(true, Ordering::Release);
+        if let Some(handle) = heartbeat {
+            let _ = handle.join();
+        }
+        let _ = release_lane_lease(
+            &lane.db_path,
+            &repo_key,
+            &lane.key.target_branch,
+            &leader_id,
+        );
+        {
+            let mut inner = registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.lanes.remove(&lane.key);
+        }
+        notify_lane(&lane);
+    }
+
+    fn collect_sqlite_batch(
+        &self,
+        lane: &Arc<Lane>,
+        repo_key: &str,
+        leader_id: &str,
+    ) -> Result<Option<ClaimedBatch>, LandError> {
+        let conn = open_queue_db(&lane.db_path)?;
+        let max_size = load_lane_max_size(
+            &conn,
+            repo_key,
+            &lane.key.target_branch,
+            self.config.initial_max_size,
+            self.config.hard_cap,
+            self.config.key_state_ttl,
+        );
+        let window_ms = self.config.window.as_millis() as i64;
 
         loop {
-            if q.is_empty() {
-                // Retire lane inside the same lock hierarchy check when idle.
-                drop(q);
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let q2 = lane
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q2.is_empty() {
-                    let adapted = *lane
-                        .max_size
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    inner.lanes.remove(&lane.key);
-                    inner.key_states.insert(
-                        lane.key.clone(),
-                        KeyState {
-                            max_size: adapted,
-                            idle_since: Instant::now(),
-                        },
-                    );
-                    return None;
+            // Reconcile any locally canceled entries before counting.
+            let (queued_count, oldest_ms): (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT COUNT(*), MIN(enqueued_at_ms)
+                     FROM land_queue_entries
+                     WHERE repo_key = ?1 AND target_branch = ?2 AND state = 'queued'",
+                    params![repo_key, lane.key.target_branch],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_queue count query failed: {e}"),
+                })?;
+
+            if queued_count == 0 {
+                // Atomically verify empty and release lease under BEGIN IMMEDIATE
+                // so a concurrent enqueue cannot be stranded.
+                let tx = begin_immediate(&conn)?;
+                let recheck: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM land_queue_entries
+                         WHERE repo_key = ?1 AND target_branch = ?2 AND state = 'queued'",
+                        params![repo_key, lane.key.target_branch],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| LandError::Failed {
+                        message: format!("land_queue empty recheck failed: {e}"),
+                    })?;
+                if recheck == 0 {
+                    tx.execute(
+                        "DELETE FROM land_lane_leases
+                         WHERE repo_key = ?1 AND target_branch = ?2 AND leader_id = ?3",
+                        params![repo_key, lane.key.target_branch, leader_id],
+                    )
+                    .map_err(|e| LandError::Failed {
+                        message: format!("land_queue lease release failed: {e}"),
+                    })?;
+                    tx.commit().map_err(|e| LandError::Failed {
+                        message: format!("land_queue lease release commit failed: {e}"),
+                    })?;
+                    return Ok(None);
                 }
-                q = q2;
+                tx.commit().map_err(|e| LandError::Failed {
+                    message: format!("land_queue recheck commit failed: {e}"),
+                })?;
                 continue;
             }
 
-            if self.is_closed() || q.len() >= max_size {
+            if self.is_closed() || (queued_count as usize) >= max_size {
                 break;
             }
-            let first_deadline = q[0].enqueued + self.config.window;
-            let now = Instant::now();
-            if now >= first_deadline {
+            let now_ms = now_epoch_ms();
+            let deadline_ms = oldest_ms.unwrap_or(now_ms).saturating_add(window_ms);
+            if now_ms >= deadline_ms {
                 break;
             }
-            let remaining = first_deadline.saturating_duration_since(now);
-            let (guard, _) = lane
-                .cv
-                .wait_timeout(q, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q = guard;
+            let rem_ms = (deadline_ms - now_ms).clamp(1, 5) as u64;
+            wait_lane_timeout(lane, Duration::from_millis(rem_ms));
         }
 
-        let drain_n = q.len().min(max_size);
-        let mut batch = Vec::with_capacity(drain_n);
-        for _ in 0..drain_n {
-            if let Some(entry) = q.pop_front() {
-                let mut st = entry
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *st == EntryState::Queued {
-                    *st = EntryState::Executing;
-                    batch.push(Arc::clone(&entry));
+        // Claim a batch atomically via BEGIN IMMEDIATE.
+        let now_ms = now_epoch_ms();
+        let tx = begin_immediate(&conn)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, kind, request_json
+                 FROM land_queue_entries
+                 WHERE repo_key = ?1 AND target_branch = ?2 AND state = 'queued'
+                 ORDER BY id ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue claim prepare failed: {e}"),
+            })?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(
+                params![repo_key, lane.key.target_branch, max_size as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue claim query failed: {e}"),
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue claim row failed: {e}"),
+            })?;
+        drop(stmt);
+
+        if rows.is_empty() {
+            tx.commit().map_err(|e| LandError::Failed {
+                message: format!("land_queue empty claim commit failed: {e}"),
+            })?;
+            return Ok(Some(ClaimedBatch::Branches(Vec::new())));
+        }
+
+        if rows[0].1 == "proposal" {
+            let (id, _, ref json_str) = rows[0];
+            tx.execute(
+                "UPDATE land_queue_entries
+                 SET state = 'executing', leader_id = ?1, updated_at_ms = ?2
+                 WHERE id = ?3 AND state = 'queued'",
+                params![leader_id, now_ms, id],
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue mark proposal executing failed: {e}"),
+            })?;
+            tx.commit().map_err(|e| LandError::Failed {
+                message: format!("land_queue proposal claim commit failed: {e}"),
+            })?;
+            let req: LandResolvedProposalRequest =
+                serde_json::from_str(json_str).map_err(|e| LandError::Failed {
+                    message: format!("corrupt proposal queue entry {id}: {e}"),
+                })?;
+            return Ok(Some(ClaimedBatch::Proposal { id, req }));
+        }
+
+        // Take contiguous branch entries up to max_size, stopping before any proposal
+        // to preserve strict FIFO serialization between branch batches and proposals.
+        let mut branch_entries = Vec::new();
+        for (id, kind, json_str) in rows {
+            if kind != "branch" {
+                break;
+            }
+            let persisted: PersistentLandRequest = match serde_json::from_str(&json_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    let outcome_json =
+                        serde_json::to_string(&Err::<LandOutcome, LandError>(LandError::Failed {
+                            message: format!("corrupt queue entry {id}: {e}"),
+                        }))
+                        .unwrap_or_default();
+                    let _ = tx.execute(
+                        "UPDATE land_queue_entries
+                         SET state = 'done', outcome_json = ?1, updated_at_ms = ?2
+                         WHERE id = ?3",
+                        params![outcome_json, now_ms, id],
+                    );
+                    continue;
                 }
+            };
+            let updated = tx
+                .execute(
+                    "UPDATE land_queue_entries
+                     SET state = 'executing', leader_id = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND state = 'queued'",
+                    params![leader_id, now_ms, id],
+                )
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_queue mark executing failed: {e}"),
+                })?;
+            if updated > 0 {
+                let cancel = self.local_cancel_for(id);
+                branch_entries.push(Arc::new(QueueEntry {
+                    id: id as u64,
+                    req: persisted.into_land_request(cancel),
+                }));
             }
         }
-        Some(batch)
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_queue claim commit failed: {e}"),
+        })?;
+        Ok(Some(ClaimedBatch::Branches(branch_entries)))
     }
 
-    fn execute_batch(&self, key: &LaneKey, batch: Vec<Arc<QueueEntry>>) {
+    fn execute_sqlite_branch_batch(
+        &self,
+        lane: &Arc<Lane>,
+        repo_key: &str,
+        leader_id: &str,
+        batch: Vec<Arc<QueueEntry>>,
+    ) -> bool {
         if batch.is_empty() {
-            return;
+            return false;
+        }
+        let outcomes = self.execute_batch_outcomes(&lane.key, &batch);
+        let pairs: Vec<(i64, Result<LandOutcome, LandError>)> = batch
+            .into_iter()
+            .zip(outcomes)
+            .map(|(entry, res)| (entry.id as i64, res))
+            .collect();
+        let released = match write_sqlite_outcomes_and_maybe_release_lease(
+            &lane.db_path,
+            repo_key,
+            &lane.key.target_branch,
+            leader_id,
+            &pairs,
+        ) {
+            Ok(released) => released,
+            Err(err) => {
+                log::warn!(
+                    target: "land_queue",
+                    "failed writing batch outcomes to {}: {err}",
+                    lane.db_path.display()
+                );
+                false
+            }
+        };
+        notify_lane(lane);
+        released
+    }
+
+    fn execute_batch_outcomes(
+        &self,
+        key: &LaneKey,
+        batch: &[Arc<QueueEntry>],
+    ) -> Vec<Result<LandOutcome, LandError>> {
+        if batch.is_empty() {
+            return Vec::new();
         }
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
@@ -648,7 +986,7 @@ impl LandQueueRegistry {
             }
 
             // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
-            let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
+            let ticket_guard = match acquire_batch_ticket(&repo, key, batch, &remaining) {
                 Ok(guard) => guard,
                 Err(LandError::Canceled) => {
                     let mut canceled_any = false;
@@ -692,7 +1030,7 @@ impl LandQueueRegistry {
                 &repo,
                 &key.target_branch,
                 &tip,
-                &batch,
+                batch,
                 &remaining,
                 batch_size,
                 quarantine_runs,
@@ -797,7 +1135,7 @@ impl LandQueueRegistry {
                             &attempt.members,
                             &attempt.steps,
                             &finalized_set,
-                            &batch,
+                            batch,
                             &tip,
                             err,
                             quarantine_runs,
@@ -941,7 +1279,7 @@ impl LandQueueRegistry {
                         &attempt.members,
                         &attempt.steps,
                         &finalized_set,
-                        &batch,
+                        batch,
                         &tip,
                         err,
                         quarantine_runs,
@@ -953,7 +1291,8 @@ impl LandQueueRegistry {
             }
         }
 
-        for (idx, entry) in batch.into_iter().enumerate() {
+        let mut delivered = Vec::with_capacity(batch.len());
+        for (idx, entry) in batch.iter().enumerate() {
             let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
             }));
@@ -971,7 +1310,299 @@ impl LandQueueRegistry {
                 }
                 _ => {}
             }
-            entry.deliver(res);
+            delivered.push(res);
+        }
+        delivered
+    }
+
+    fn execute_proposal_land(
+        &self,
+        req: &LandResolvedProposalRequest,
+    ) -> Result<LandOutcome, LandError> {
+        use crate::engine::land_proposals as lp;
+
+        lp::validate_proposal_ref(&req.proposal_ref).map_err(|e| LandError::InvalidArgument {
+            message: e.into_message(),
+        })?;
+        let pkg = lp::read_proposal_by_ref(&req.repo, &req.proposal_ref)
+            .map_err(|e| LandError::Failed {
+                message: e.into_message(),
+            })?
+            .ok_or_else(|| LandError::InvalidArgument {
+                message: format!("proposal ref {} does not exist", req.proposal_ref),
+            })?;
+
+        if let Some(expected) = req
+            .expected_proposal_commit_oid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if pkg.summary.proposal_commit_oid != expected {
+                return Err(LandError::Rejected {
+                    message: format!(
+                        "proposal ref {} moved from {expected} to {}; reload the proposal",
+                        req.proposal_ref, pkg.summary.proposal_commit_oid
+                    ),
+                });
+            }
+        }
+
+        let target_branch =
+            lp::resolve_proposal_target_branch(&pkg.summary, req.target_branch.as_deref())
+                .map_err(|e| LandError::InvalidArgument {
+                    message: e.into_message(),
+                })?;
+
+        if !lp::is_full_lowercase_oid(&req.candidate_tree_oid) {
+            return Err(LandError::InvalidArgument {
+                message: format!("invalid candidate_tree_oid {:?}", req.candidate_tree_oid),
+            });
+        }
+        let tree_type_run = git_captured(&req.repo, &["cat-file", "-t", &req.candidate_tree_oid])
+            .map_err(|e| LandError::Failed {
+                message: e.into_message(),
+            })?
+            .require_complete("git cat-file -t")
+            .map_err(|e| LandError::Failed {
+                message: e.into_message(),
+            })?;
+        if !tree_type_run.success || String::from_utf8_lossy(&tree_type_run.stdout).trim() != "tree"
+        {
+            return Err(LandError::InvalidArgument {
+                message: format!(
+                    "candidate_tree_oid {} is not a valid tree object in the repository ODB",
+                    req.candidate_tree_oid
+                ),
+            });
+        }
+
+        let dummy_key = lp::ConflictFileKey::new(
+            "proposal",
+            "0".repeat(40),
+            "0".repeat(40),
+            "0".repeat(40),
+            "100644",
+            "100644",
+            "100644",
+        );
+        let verdict = if req.held {
+            let mut v = lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None);
+            v.hold_reason = Some("held for manual review".to_string());
+            v
+        } else if matches!(req.origin.as_str(), "human" | "cache") {
+            lp::FileResolutionVerdict::resolved_by_rule(dummy_key, None, None)
+        } else {
+            lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
+        };
+        let answer = lp::LandAnswer {
+            files: vec![verdict],
+        };
+
+        // Fail fast before creating commits or running scratch verification when
+        // held or when not running scratch verification and decide_land already refuses.
+        if req.held || !req.verify_in_scratch {
+            let pre_decision = lp::decide_land(&lp::LandDecisionInput {
+                answer: Some(&answer),
+                candidate_tree_oid: &req.candidate_tree_oid,
+                verified_tree_oid: req.verified_tree_oid.as_deref(),
+                verify_required: !req.policy_allows_auto_land,
+            });
+            if !pre_decision.allowed {
+                return Err(LandError::Rejected {
+                    message: pre_decision
+                        .reason_message()
+                        .unwrap_or_else(|| "proposal landing blocked by decide_land".to_string()),
+                });
+            }
+        }
+
+        let tip = read_target_tip(&req.repo, &target_branch)?;
+        let target_ref = format!("refs/heads/{target_branch}");
+        if let Some(matched) =
+            check_already_landed(&req.repo, &target_ref, &pkg.summary.source_commit_oid, &tip)
+                .map_err(|e| LandError::Failed {
+                    message: e.into_message(),
+                })?
+        {
+            if matched.reverted_by.is_none() {
+                let _ = lp::drop_proposal_by_ref(&req.repo, &req.proposal_ref);
+            }
+            return Ok(LandOutcome {
+                branch: req.proposal_ref.clone(),
+                target_branch,
+                source_oid: pkg.summary.source_commit_oid,
+                landed_oid: matched.landed_oid,
+                batch_tip: tip,
+                already_landed: true,
+                reverted_by: matched.reverted_by,
+                checkout_advanced: false,
+                checkout_note: None,
+                green_ref_note: None,
+                would_refuse: None,
+                telemetry: LandTelemetry {
+                    quarantine_runs: 0,
+                    cas_attempts: 0,
+                    batch_size: 1,
+                    batch_members: 0,
+                    completed_early: true,
+                    solo_fallback: false,
+                },
+            });
+        }
+
+        let expected_tip = req
+            .expected_tip_oid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&pkg.summary.tip_oid);
+        if tip != expected_tip {
+            return Err(LandError::Rejected {
+                message: format!(
+                    "target branch {target_branch} moved from {expected_tip} to {tip}; rebuild the resolved proposal tree against the current tip"
+                ),
+            });
+        }
+
+        if let Err(err) = GitWriter::require_commit_identity(&req.repo) {
+            return Err(LandError::PermissionDenied {
+                message: err.into_message(),
+            });
+        }
+        {
+            let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+            let hooks =
+                active_commit_hooks(&req.repo, &mut gate).map_err(|e| LandError::Failed {
+                    message: e.into_message(),
+                })?;
+            if !hooks.is_empty() {
+                return Err(LandError::CommitHooks { hooks });
+            }
+        }
+
+        refuse_partial_clone(&req.repo).map_err(|e| LandError::PermissionDenied {
+            message: e.into_message(),
+        })?;
+        let mut quarantine = QuarantineSession::open(&req.repo, Instant::now() + DEFAULT_TIMEOUT)?;
+        let message = req
+            .commit_message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Merge resolved proposal {} into {target_branch}",
+                    pkg.summary.source_commit_oid
+                )
+            });
+        let second_parent = if pkg.summary.source_commit_oid != tip {
+            Some(pkg.summary.source_commit_oid.as_str())
+        } else {
+            None
+        };
+        let candidate_commit =
+            quarantine.commit_tree(&req.candidate_tree_oid, &tip, second_parent, &message)?;
+        quarantine.pack_and_migrate()?;
+        drop(quarantine);
+
+        let mut effective_verified_tree = req.verified_tree_oid.clone();
+        let mut verified_tip: Option<String> = None;
+        let mut scratch_note: Option<String> = None;
+
+        if req.verify_in_scratch {
+            let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+            let mut verifier =
+                |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+            let report =
+                verify_candidate_in_scratch(&req.repo, &candidate_commit, &mut verifier, &mut gate)
+                    .map_err(map_integrate_failure)?;
+            if report.verified {
+                effective_verified_tree = Some(req.candidate_tree_oid.clone());
+                verified_tip = Some(candidate_commit.clone());
+            }
+            scratch_note = scratch_report_note(report);
+        }
+
+        // Authoritative final decide_land check (never allows unverified model trees).
+        let final_decision = lp::decide_land(&lp::LandDecisionInput {
+            answer: Some(&answer),
+            candidate_tree_oid: &req.candidate_tree_oid,
+            verified_tree_oid: effective_verified_tree.as_deref(),
+            verify_required: req.verify_in_scratch || !req.policy_allows_auto_land,
+        });
+        if !final_decision.allowed {
+            return Err(LandError::Rejected {
+                message: final_decision
+                    .reason_message()
+                    .unwrap_or_else(|| "proposal landing blocked by decide_land".to_string()),
+            });
+        }
+
+        let identities = vec![(
+            pkg.summary.source_commit_oid.clone(),
+            candidate_commit.clone(),
+        )];
+        match self.publish_attempt(
+            &req.repo,
+            &target_branch,
+            &tip,
+            &candidate_commit,
+            &identities,
+            1,
+            verified_tip.as_deref(),
+            false,
+        ) {
+            PublishOutcome::Applied {
+                checkout_advanced,
+                checkout_note,
+                green_ref_note,
+            } => {
+                if let Err(err) = lp::drop_proposal_by_ref(&req.repo, &req.proposal_ref) {
+                    log::warn!(
+                        target: "land_queue",
+                        "landed proposal {} as {} but failed to drop proposal ref: {}",
+                        req.proposal_ref,
+                        candidate_commit,
+                        err.message()
+                    );
+                }
+                let mut outcome = LandOutcome {
+                    branch: req.proposal_ref.clone(),
+                    target_branch,
+                    source_oid: pkg.summary.source_commit_oid,
+                    landed_oid: candidate_commit.clone(),
+                    batch_tip: candidate_commit.clone(),
+                    already_landed: false,
+                    reverted_by: None,
+                    checkout_advanced,
+                    checkout_note,
+                    green_ref_note: join_notes(green_ref_note, scratch_note),
+                    would_refuse: None,
+                    telemetry: LandTelemetry {
+                        quarantine_runs: 1,
+                        cas_attempts: 1,
+                        batch_size: 1,
+                        batch_members: 1,
+                        completed_early: false,
+                        solo_fallback: false,
+                    },
+                };
+                flag_unverified(
+                    &req.repo,
+                    &mut outcome,
+                    verified_tip.is_some(),
+                    candidate_commit != tip,
+                );
+                Ok(outcome)
+            }
+            PublishOutcome::LostCas(reason) => Err(LandError::CasExhausted {
+                message: format!(
+                    "target branch {target_branch} changed during proposal landing CAS: {reason}"
+                ),
+            }),
+            PublishOutcome::Rejected(reason) => Err(LandError::Rejected { message: reason }),
+            PublishOutcome::Failed(err) => Err(err),
         }
     }
 
@@ -991,10 +1622,6 @@ impl LandQueueRegistry {
             let solo_entries = [Arc::new(QueueEntry {
                 id: 0,
                 req: req.clone(),
-                enqueued: Instant::now(),
-                state: Mutex::new(EntryState::Executing),
-                outcome: Mutex::new(None),
-                done_cv: Condvar::new(),
             })];
             let mut attempt = self.run_quarantine_attempt(
                 &req.repo,
@@ -3093,6 +3720,1030 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+struct QueueEntry {
+    id: u64,
+    req: LandRequest,
+}
+
+impl QueueEntry {
+    fn is_canceled(&self) -> bool {
+        self.req
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ClaimedBatch {
+    Branches(Vec<Arc<QueueEntry>>),
+    Proposal {
+        id: i64,
+        req: LandResolvedProposalRequest,
+    },
+}
+
+// ============================================================================
+// Cross-Process SQLite WAL Merge Queue Store (<common>/gitpulse/land_queue.sqlite)
+// ============================================================================
+
+const LAND_QUEUE_SCHEMA_VERSION: i64 = 1;
+
+const LAND_QUEUE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS land_queue_entries (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo_key       TEXT NOT NULL,
+  target_branch  TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  request_json   TEXT NOT NULL,
+  state          TEXT NOT NULL,
+  leader_id      TEXT,
+  outcome_json   TEXT,
+  enqueued_at_ms INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL,
+  submitter_pid  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_land_queue_lane_state
+  ON land_queue_entries(repo_key, target_branch, state, id ASC);
+CREATE INDEX IF NOT EXISTS idx_land_queue_leader
+  ON land_queue_entries(leader_id);
+
+CREATE TABLE IF NOT EXISTS land_lane_leases (
+  repo_key       TEXT NOT NULL,
+  target_branch  TEXT NOT NULL,
+  leader_id      TEXT NOT NULL,
+  pid            INTEGER NOT NULL,
+  acquired_at_ms INTEGER NOT NULL,
+  expires_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (repo_key, target_branch)
+);
+
+CREATE TABLE IF NOT EXISTS land_lane_state (
+  repo_key       TEXT NOT NULL,
+  target_branch  TEXT NOT NULL,
+  max_size       INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (repo_key, target_branch)
+);
+"#;
+
+/// Returns `<common>/gitpulse/land_queue.sqlite` for `repo`.
+pub fn land_queue_db_path(repo: &Path) -> Result<PathBuf, LandError> {
+    let common = resolve_git_common_dir(repo).map_err(|e| LandError::Failed {
+        message: e.into_message(),
+    })?;
+    Ok(common.join("gitpulse").join("land_queue.sqlite"))
+}
+
+fn validate_sqlite_db_paths(db_path: &Path, label: &str) -> Result<(), LandError> {
+    if let Some(parent) = db_path.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(LandError::Failed {
+                    message: format!(
+                        "refusing symlinked or non-directory {label} state dir {}",
+                        parent.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LandError::Failed {
+                    message: format!("failed to stat {}: {err}", parent.display()),
+                });
+            }
+        }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let candidate = PathBuf::from(os);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(LandError::Failed {
+                    message: format!(
+                        "refusing symlinked or non-regular {label} file {}",
+                        candidate.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LandError::Failed {
+                    message: format!("failed to stat {}: {err}", candidate.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_queue_db(db_path: &Path) -> Result<Connection, LandError> {
+    validate_sqlite_db_paths(db_path, "land_queue")?;
+    if let Some(parent) = db_path.parent() {
+        crate::fs_entry::ensure_private_dir(parent).map_err(|e| LandError::Failed {
+            message: format!("failed creating {}: {e}", parent.display()),
+        })?;
+    }
+    validate_sqlite_db_paths(db_path, "land_queue")?;
+    let conn = Connection::open(db_path).map_err(|e| LandError::Failed {
+        message: format!("failed opening {}: {e}", db_path.display()),
+    })?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue busy_timeout: {e}"),
+        })?;
+    let stamped: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue user_version pragma: {e}"),
+        })?;
+    if stamped > LAND_QUEUE_SCHEMA_VERSION {
+        return Err(LandError::Failed {
+            message: format!(
+                "{} uses land_queue schema version {stamped}, which is newer than this build supports ({LAND_QUEUE_SCHEMA_VERSION}). Update Waylode before landing.",
+                db_path.display()
+            ),
+        });
+    }
+    enter_wal(&conn, LEDGER_WAL_PATIENCE).map_err(|e| LandError::Failed {
+        message: format!("land_queue WAL setup: {e}"),
+    })?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue synchronous pragma: {e}"),
+        })?;
+    if stamped < LAND_QUEUE_SCHEMA_VERSION {
+        let tx = begin_immediate(&conn)?;
+        let locked_version: i64 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue user_version pragma: {e}"),
+            })?;
+        if locked_version > LAND_QUEUE_SCHEMA_VERSION {
+            return Err(LandError::Failed {
+                message: format!(
+                    "{} uses land_queue schema version {locked_version}, which is newer than this build supports ({LAND_QUEUE_SCHEMA_VERSION}). Update Waylode before landing.",
+                    db_path.display()
+                ),
+            });
+        }
+        if locked_version < LAND_QUEUE_SCHEMA_VERSION {
+            tx.execute_batch(LAND_QUEUE_SCHEMA)
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_queue schema: {e}"),
+                })?;
+            tx.pragma_update(None, "user_version", LAND_QUEUE_SCHEMA_VERSION)
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_queue stamp user_version: {e}"),
+                })?;
+        }
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_queue schema commit: {e}"),
+        })?;
+    }
+    validate_sqlite_db_paths(db_path, "land_queue")?;
+    Ok(conn)
+}
+
+fn notify_lane(lane: &Lane) {
+    let mut seq = lane
+        .notify_mu
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *seq = seq.wrapping_add(1);
+    lane.notify_cv.notify_all();
+}
+
+fn wait_lane_timeout(lane: &Lane, dur: Duration) {
+    let guard = lane
+        .notify_mu
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = lane.notify_cv.wait_timeout(guard, dur);
+}
+
+fn next_leader_id() -> String {
+    format!(
+        "leader-{}-{}",
+        std::process::id(),
+        LEADER_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn load_lane_max_size(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+    initial_max_size: usize,
+    hard_cap: usize,
+    key_state_ttl: Duration,
+) -> usize {
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT max_size, updated_at_ms FROM land_lane_state
+             WHERE repo_key = ?1 AND target_branch = ?2",
+            params![repo_key, target_branch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some((stored_max, updated_ms)) = row {
+        let ttl_ms = key_state_ttl.as_millis() as i64;
+        if now_epoch_ms().saturating_sub(updated_ms) < ttl_ms && stored_max > 0 {
+            return (stored_max as usize).clamp(1, hard_cap);
+        }
+    }
+    initial_max_size.clamp(1, hard_cap)
+}
+
+fn store_lane_max_size(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+    max_size: usize,
+) -> Result<(), LandError> {
+    let now_ms = now_epoch_ms();
+    let tx = begin_immediate(conn)?;
+    tx.execute(
+        "INSERT INTO land_lane_state (repo_key, target_branch, max_size, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(repo_key, target_branch) DO UPDATE SET
+           max_size = excluded.max_size,
+           updated_at_ms = excluded.updated_at_ms",
+        params![repo_key, target_branch, max_size as i64, now_ms],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_lane_state upsert failed: {e}"),
+    })?;
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_lane_state commit failed: {e}"),
+    })
+}
+
+fn renew_lane_lease(
+    db_path: &Path,
+    repo_key: &str,
+    target_branch: &str,
+    leader_id: &str,
+    lease_ttl: Duration,
+) -> Result<(), LandError> {
+    let conn = open_queue_db(db_path)?;
+    let now_ms = now_epoch_ms();
+    let expires_ms = now_ms.saturating_add(lease_ttl.as_millis() as i64);
+    let tx = begin_immediate(&conn)?;
+    tx.execute(
+        "UPDATE land_lane_leases SET expires_at_ms = ?1
+         WHERE repo_key = ?2 AND target_branch = ?3 AND leader_id = ?4",
+        params![expires_ms, repo_key, target_branch, leader_id],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_lane_leases renew failed: {e}"),
+    })?;
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_lane_leases renew commit failed: {e}"),
+    })
+}
+
+fn release_lane_lease(
+    db_path: &Path,
+    repo_key: &str,
+    target_branch: &str,
+    leader_id: &str,
+) -> Result<(), LandError> {
+    let conn = open_queue_db(db_path)?;
+    let tx = begin_immediate(&conn)?;
+    tx.execute(
+        "DELETE FROM land_lane_leases
+         WHERE repo_key = ?1 AND target_branch = ?2 AND leader_id = ?3",
+        params![repo_key, target_branch, leader_id],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_lane_leases release failed: {e}"),
+    })?;
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_lane_leases release commit failed: {e}"),
+    })
+}
+
+fn try_claim_lane_lease(
+    db_path: &Path,
+    repo_hint: &Path,
+    repo_key: &str,
+    target_branch: &str,
+    leader_id: &str,
+    lease_ttl: Duration,
+) -> Result<bool, LandError> {
+    let conn = open_queue_db(db_path)?;
+    let now_ms = now_epoch_ms();
+    let expires_ms = now_ms.saturating_add(lease_ttl.as_millis() as i64);
+    let my_pid = i64::from(std::process::id());
+
+    let orphaned: Vec<(i64, String, String)> = {
+        let tx = begin_immediate(&conn)?;
+        let existing: Option<(String, i64, i64)> = tx
+            .query_row(
+                "SELECT leader_id, pid, expires_at_ms
+                 FROM land_lane_leases
+                 WHERE repo_key = ?1 AND target_branch = ?2",
+                params![repo_key, target_branch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| LandError::Failed {
+                message: format!("land_lane_leases lookup failed: {e}"),
+            })?;
+
+        if let Some((ref cur_leader, cur_pid, cur_exp)) = existing {
+            if cur_leader == leader_id {
+                tx.execute(
+                    "UPDATE land_lane_leases SET expires_at_ms = ?1
+                     WHERE repo_key = ?2 AND target_branch = ?3 AND leader_id = ?4",
+                    params![expires_ms, repo_key, target_branch, leader_id],
+                )
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_lane_leases self-renew failed: {e}"),
+                })?;
+                tx.commit().map_err(|e| LandError::Failed {
+                    message: format!("land_lane_leases self-renew commit failed: {e}"),
+                })?;
+                return Ok(true);
+            }
+            if cur_exp > now_ms && is_pid_alive(cur_pid) {
+                tx.commit().map_err(|e| LandError::Failed {
+                    message: format!("land_lane_leases busy commit failed: {e}"),
+                })?;
+                return Ok(false);
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO land_lane_leases (
+               repo_key, target_branch, leader_id, pid, acquired_at_ms, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo_key, target_branch) DO UPDATE SET
+               leader_id = excluded.leader_id,
+               pid = excluded.pid,
+               acquired_at_ms = excluded.acquired_at_ms,
+               expires_at_ms = excluded.expires_at_ms",
+            params![
+                repo_key,
+                target_branch,
+                leader_id,
+                my_pid,
+                now_ms,
+                expires_ms
+            ],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_lane_leases claim failed: {e}"),
+        })?;
+
+        // Gather any in-flight executing rows left behind by a dead/expired leader.
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, kind, request_json
+                 FROM land_queue_entries
+                 WHERE repo_key = ?1 AND target_branch = ?2 AND state = 'executing'
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue orphan prepare failed: {e}"),
+            })?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(params![repo_key, target_branch], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue orphan query failed: {e}"),
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue orphan row failed: {e}"),
+            })?;
+        drop(stmt);
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_lane_leases claim commit failed: {e}"),
+        })?;
+        rows
+    };
+
+    if !orphaned.is_empty() {
+        reconcile_orphaned_executing(&conn, repo_hint, target_branch, orphaned)?;
+    }
+    Ok(true)
+}
+
+/// Reconciles orphaned `executing` rows left behind by a crashed/expired leader
+/// against `land_identities` (`check_already_landed`): already-landed entries are
+/// marked `done` without re-merging, and unfinished entries are requeued.
+fn reconcile_orphaned_executing(
+    conn: &Connection,
+    repo_hint: &Path,
+    target_branch: &str,
+    orphaned: Vec<(i64, String, String)>,
+) -> Result<(), LandError> {
+    let tip = read_target_tip(repo_hint, target_branch).ok();
+    let target_ref = format!("refs/heads/{target_branch}");
+    let mut resolved_outcomes: Vec<(i64, Result<LandOutcome, LandError>)> = Vec::new();
+    let mut requeue_ids: Vec<i64> = Vec::new();
+
+    for (id, kind, request_json) in orphaned {
+        if kind == "branch" {
+            if let Ok(req) = serde_json::from_str::<PersistentLandRequest>(&request_json) {
+                if let Some(ref cur_tip) = tip {
+                    if let Ok(Some(matched)) =
+                        check_already_landed(&req.repo, &target_ref, &req.source_oid, cur_tip)
+                    {
+                        if matched.reverted_by.is_none() {
+                            drop_proposal_best_effort(&req.repo, target_branch, &req.source_oid);
+                        }
+                        resolved_outcomes.push((
+                            id,
+                            Ok(LandOutcome {
+                                branch: req.branch,
+                                target_branch: req.target_branch,
+                                source_oid: req.source_oid,
+                                landed_oid: matched.landed_oid,
+                                batch_tip: cur_tip.clone(),
+                                already_landed: true,
+                                reverted_by: matched.reverted_by,
+                                checkout_advanced: false,
+                                checkout_note: None,
+                                green_ref_note: None,
+                                would_refuse: None,
+                                telemetry: LandTelemetry {
+                                    quarantine_runs: 0,
+                                    cas_attempts: 0,
+                                    batch_size: 1,
+                                    batch_members: 0,
+                                    completed_early: true,
+                                    solo_fallback: false,
+                                },
+                            }),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            requeue_ids.push(id);
+        } else if kind == "proposal" {
+            if let Ok(req) = serde_json::from_str::<LandResolvedProposalRequest>(&request_json) {
+                let source_oid_opt = req
+                    .proposal_ref
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| crate::engine::land_proposals::is_full_lowercase_oid(s))
+                    .map(str::to_string);
+                if let (Some(ref cur_tip), Some(source_oid)) = (&tip, source_oid_opt) {
+                    if let Ok(Some(matched)) =
+                        check_already_landed(&req.repo, &target_ref, &source_oid, cur_tip)
+                    {
+                        if matched.reverted_by.is_none() {
+                            let _ = crate::engine::land_proposals::drop_proposal_by_ref(
+                                &req.repo,
+                                &req.proposal_ref,
+                            );
+                        }
+                        resolved_outcomes.push((
+                            id,
+                            Ok(LandOutcome {
+                                branch: req.proposal_ref,
+                                target_branch: target_branch.to_string(),
+                                source_oid,
+                                landed_oid: matched.landed_oid,
+                                batch_tip: cur_tip.clone(),
+                                already_landed: true,
+                                reverted_by: matched.reverted_by,
+                                checkout_advanced: false,
+                                checkout_note: None,
+                                green_ref_note: None,
+                                would_refuse: None,
+                                telemetry: LandTelemetry {
+                                    quarantine_runs: 0,
+                                    cas_attempts: 0,
+                                    batch_size: 1,
+                                    batch_members: 0,
+                                    completed_early: true,
+                                    solo_fallback: false,
+                                },
+                            }),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            requeue_ids.push(id);
+        } else {
+            requeue_ids.push(id);
+        }
+    }
+
+    let now_ms = now_epoch_ms();
+    let tx = begin_immediate(conn)?;
+    for (id, outcome) in resolved_outcomes {
+        let outcome_json = serde_json::to_string(&outcome).map_err(|e| LandError::Failed {
+            message: format!("serialize reconciled outcome failed: {e}"),
+        })?;
+        tx.execute(
+            "UPDATE land_queue_entries
+             SET state = 'done', outcome_json = ?1, updated_at_ms = ?2
+             WHERE id = ?3 AND state = 'executing'",
+            params![outcome_json, now_ms, id],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("reconcile done update failed: {e}"),
+        })?;
+    }
+    for id in requeue_ids {
+        tx.execute(
+            "UPDATE land_queue_entries
+             SET state = 'queued', leader_id = NULL, updated_at_ms = ?1
+             WHERE id = ?2 AND state = 'executing'",
+            params![now_ms, id],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("reconcile requeue update failed: {e}"),
+        })?;
+    }
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("reconcile commit failed: {e}"),
+    })
+}
+
+fn write_sqlite_outcomes_and_maybe_release_lease(
+    db_path: &Path,
+    repo_key: &str,
+    target_branch: &str,
+    leader_id: &str,
+    outcomes: &[(i64, Result<LandOutcome, LandError>)],
+) -> Result<bool, LandError> {
+    if outcomes.is_empty() {
+        return Ok(false);
+    }
+    let conn = open_queue_db(db_path)?;
+    let now_ms = now_epoch_ms();
+    let tx = begin_immediate(&conn)?;
+    for (id, res) in outcomes {
+        let json = serde_json::to_string(res).map_err(|e| LandError::Failed {
+            message: format!("failed serializing land outcome for entry {id}: {e}"),
+        })?;
+        tx.execute(
+            "UPDATE land_queue_entries
+             SET state = 'done', outcome_json = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![json, now_ms, id],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("failed updating outcome for entry {id}: {e}"),
+        })?;
+    }
+    let remaining: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM land_queue_entries
+             WHERE repo_key = ?1 AND target_branch = ?2 AND state = 'queued'",
+            params![repo_key, target_branch],
+            |row| row.get(0),
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue remaining count failed: {e}"),
+        })?;
+    let released = if remaining == 0 {
+        tx.execute(
+            "DELETE FROM land_lane_leases
+             WHERE repo_key = ?1 AND target_branch = ?2 AND leader_id = ?3",
+            params![repo_key, target_branch, leader_id],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue lease release failed: {e}"),
+        })?;
+        true
+    } else {
+        false
+    };
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue outcomes commit failed: {e}"),
+    })?;
+    Ok(released)
+}
+
+fn prune_completed_entries(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+) -> Result<(), LandError> {
+    // Keep the most recent 200 completed/canceled rows per lane for queue-status
+    // inspection while bounding database growth.
+    let tx = begin_immediate(conn)?;
+    tx.execute(
+        "DELETE FROM land_queue_entries
+         WHERE repo_key = ?1 AND target_branch = ?2
+           AND state IN ('done', 'canceled')
+           AND id NOT IN (
+             SELECT id FROM land_queue_entries
+             WHERE repo_key = ?1 AND target_branch = ?2
+               AND state IN ('done', 'canceled')
+             ORDER BY id DESC
+             LIMIT 200
+           )",
+        params![repo_key, target_branch],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue prune failed: {e}"),
+    })?;
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue prune commit failed: {e}"),
+    })
+}
+
+/// Inspects the durable SQLite WAL merge queue for `repo`, returning active
+/// leases, persisted AIMD lane limits, queued/executing entries, and recent
+/// failed entries.
+pub fn inspect_queue_status(
+    repo: &Path,
+    target_branch: Option<&str>,
+) -> Result<LandQueueStatusReport, LandError> {
+    let db_path = land_queue_db_path(repo)?;
+    let db_path_str = db_path.to_string_lossy().into_owned();
+    validate_sqlite_db_paths(&db_path, "land_queue")?;
+    if !db_path.exists() {
+        return Ok(LandQueueStatusReport {
+            db_path: db_path_str,
+            db_exists: false,
+            ..Default::default()
+        });
+    }
+    let conn = open_queue_db(&db_path)?;
+    let repo_key = lane_key(repo, target_branch.unwrap_or("main"))
+        .repo_common_dir
+        .to_string_lossy()
+        .into_owned();
+    let now_ms = now_epoch_ms();
+    let filter_branch = target_branch.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut leases = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_branch, leader_id, pid, acquired_at_ms, expires_at_ms
+                 FROM land_lane_leases
+                 WHERE repo_key = ?1
+                 ORDER BY target_branch ASC",
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("queue status leases prepare: {e}"),
+            })?;
+        let rows = stmt
+            .query_map(params![repo_key], |r| {
+                let tb: String = r.get(0)?;
+                let leader_id: String = r.get(1)?;
+                let pid: i64 = r.get(2)?;
+                let acquired_at_ms: i64 = r.get(3)?;
+                let expires_at_ms: i64 = r.get(4)?;
+                Ok((tb, leader_id, pid, acquired_at_ms, expires_at_ms))
+            })
+            .map_err(|e| LandError::Failed {
+                message: format!("queue status leases query: {e}"),
+            })?;
+        for row in rows.flatten() {
+            if filter_branch.is_some_and(|b| b != row.0) {
+                continue;
+            }
+            let pid_alive = is_pid_alive(row.2);
+            leases.push(LandQueueLeaseStatus {
+                target_branch: row.0,
+                leader_id: row.1,
+                pid: row.2,
+                pid_alive,
+                acquired_at_ms: row.3,
+                expires_at_ms: row.4,
+                expired: row.4 <= now_ms || !pid_alive,
+            });
+        }
+    }
+
+    let mut lane_states = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_branch, max_size, updated_at_ms
+                 FROM land_lane_state
+                 WHERE repo_key = ?1
+                 ORDER BY target_branch ASC",
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("queue status lane_state prepare: {e}"),
+            })?;
+        let rows = stmt
+            .query_map(params![repo_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| LandError::Failed {
+                message: format!("queue status lane_state query: {e}"),
+            })?;
+        for row in rows.flatten() {
+            if filter_branch.is_some_and(|b| b != row.0) {
+                continue;
+            }
+            lane_states.push(LandQueueLaneStateStatus {
+                target_branch: row.0,
+                max_size: row.1.max(1) as usize,
+                updated_at_ms: row.2,
+            });
+        }
+    }
+
+    let mut queued = Vec::new();
+    let mut executing = Vec::new();
+    let mut failed = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target_branch, kind, request_json, state, leader_id,
+                        outcome_json, enqueued_at_ms, updated_at_ms, submitter_pid
+                 FROM land_queue_entries
+                 WHERE repo_key = ?1
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("queue status entries prepare: {e}"),
+            })?;
+        let rows = stmt
+            .query_map(params![repo_key], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            })
+            .map_err(|e| LandError::Failed {
+                message: format!("queue status entries query: {e}"),
+            })?;
+        for row in rows.flatten() {
+            let (
+                id,
+                tb,
+                kind,
+                req_json,
+                state,
+                leader_id,
+                outcome_json,
+                enqueued_at_ms,
+                updated_at_ms,
+                submitter_pid,
+            ) = row;
+            if filter_branch.is_some_and(|b| b != tb) {
+                continue;
+            }
+            let (branch, proposal_ref, source_oid) = if kind == "proposal" {
+                match serde_json::from_str::<LandResolvedProposalRequest>(&req_json) {
+                    Ok(p) => (None, Some(p.proposal_ref), None),
+                    Err(_) => (None, None, None),
+                }
+            } else {
+                match serde_json::from_str::<PersistentLandRequest>(&req_json) {
+                    Ok(b) => (Some(b.branch), None, Some(b.source_oid)),
+                    Err(_) => (None, None, None),
+                }
+            };
+            let error = outcome_json.as_deref().and_then(|j| {
+                match serde_json::from_str::<Result<LandOutcome, LandError>>(j) {
+                    Ok(Err(e)) => Some(e.to_string()),
+                    _ => None,
+                }
+            });
+            let entry = LandQueueEntryStatus {
+                id,
+                target_branch: tb,
+                kind,
+                branch,
+                proposal_ref,
+                source_oid,
+                state: state.clone(),
+                leader_id,
+                submitter_pid,
+                enqueued_at_ms,
+                updated_at_ms,
+                error: error.clone(),
+            };
+            match state.as_str() {
+                "queued" => queued.push(entry),
+                "executing" => executing.push(entry),
+                "done" if error.is_some() => failed.push(entry),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(LandQueueStatusReport {
+        db_path: db_path_str,
+        db_exists: true,
+        leases,
+        lane_states,
+        queued,
+        executing,
+        failed,
+    })
+}
+
+fn ensure_leader_worker_with_spawner(
+    registry: &RegistryRef,
+    key: &LaneKey,
+    db_path: &Path,
+    repo_hint: &Path,
+    spawn_worker_fn: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> Result<Option<Arc<Lane>>, LandError> {
+    let repo_key = key.repo_common_dir.to_string_lossy().into_owned();
+    // Fast check if this process already has a running leader for this lane.
+    {
+        let inner = registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = inner.lanes.get(key) {
+            notify_lane(existing);
+            return Ok(Some(Arc::clone(existing)));
+        }
+    }
+
+    let leader_id = next_leader_id();
+    let claimed = try_claim_lane_lease(
+        db_path,
+        repo_hint,
+        &repo_key,
+        &key.target_branch,
+        &leader_id,
+        registry.config.lease_ttl,
+    )?;
+    if !claimed {
+        return Ok(None);
+    }
+
+    let lane = {
+        let mut inner = registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = inner.lanes.get(key) {
+            // Another thread in this process raced and already spawned the leader.
+            let _ = release_lane_lease(db_path, &repo_key, &key.target_branch, &leader_id);
+            notify_lane(existing);
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let created = Arc::new(Lane {
+            key: key.clone(),
+            db_path: db_path.to_path_buf(),
+            notify_mu: Mutex::new(0),
+            notify_cv: Condvar::new(),
+        });
+        inner.lanes.insert(key.clone(), Arc::clone(&created));
+        created
+    };
+
+    let worker_registry = registry.clone();
+    let worker_lane = Arc::clone(&lane);
+    let worker_leader_id = leader_id.clone();
+    if let Err(e) = spawn_worker_fn(
+        format!("land-queue-{}", key.target_branch),
+        Box::new(move || {
+            LandQueueRegistry::run_lane(worker_registry, worker_lane, worker_leader_id)
+        }),
+    ) {
+        let mut inner = registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.lanes.remove(key);
+        drop(inner);
+        let _ = release_lane_lease(db_path, &repo_key, &key.target_branch, &leader_id);
+        return Err(LandError::Failed {
+            message: format!("failed to spawn land queue worker: {e}"),
+        });
+    }
+    Ok(Some(lane))
+}
+
+fn wait_for_sqlite_entry(
+    registry: &RegistryRef,
+    key: &LaneKey,
+    db_path: &Path,
+    repo_hint: &Path,
+    entry_id: i64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<LandOutcome, LandError> {
+    let conn = open_queue_db(db_path)?;
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let now_ms = now_epoch_ms();
+            let tx = begin_immediate(&conn)?;
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, outcome_json FROM land_queue_entries WHERE id = ?1",
+                    params![entry_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_queue cancel lookup failed: {e}"),
+                })?;
+            match row {
+                Some((ref st, _)) if st == "queued" => {
+                    tx.execute(
+                        "UPDATE land_queue_entries
+                         SET state = 'canceled', updated_at_ms = ?1
+                         WHERE id = ?2 AND state = 'queued'",
+                        params![now_ms, entry_id],
+                    )
+                    .map_err(|e| LandError::Failed {
+                        message: format!("land_queue mark canceled failed: {e}"),
+                    })?;
+                    tx.commit().map_err(|e| LandError::Failed {
+                        message: format!("land_queue cancel commit failed: {e}"),
+                    })?;
+                    return Err(LandError::Canceled);
+                }
+                Some((ref st, Some(ref outcome_json))) if st == "done" => {
+                    tx.commit().map_err(|e| LandError::Failed {
+                        message: format!("land_queue done-cancel commit failed: {e}"),
+                    })?;
+                    return serde_json::from_str::<Result<LandOutcome, LandError>>(outcome_json)
+                        .map_err(|e| LandError::Failed {
+                            message: format!("failed deserializing outcome for {entry_id}: {e}"),
+                        })?;
+                }
+                _ => {
+                    tx.commit().map_err(|e| LandError::Failed {
+                        message: format!("land_queue executing-cancel commit failed: {e}"),
+                    })?;
+                    return Err(LandError::Canceled);
+                }
+            }
+        }
+
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT state, outcome_json FROM land_queue_entries WHERE id = ?1",
+                params![entry_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue poll failed: {e}"),
+            })?;
+
+        match row {
+            Some((ref st, Some(ref outcome_json))) if st == "done" => {
+                return serde_json::from_str::<Result<LandOutcome, LandError>>(outcome_json)
+                    .map_err(|e| LandError::Failed {
+                        message: format!("failed deserializing outcome for {entry_id}: {e}"),
+                    })?;
+            }
+            Some((ref st, _)) if st == "canceled" => {
+                return Err(LandError::Canceled);
+            }
+            None => {
+                return Err(LandError::Failed {
+                    message: format!("land_queue entry {entry_id} disappeared"),
+                });
+            }
+            _ => {}
+        }
+
+        // If the previous leader died or its lease expired, take over leadership.
+        let _ =
+            ensure_leader_worker_with_spawner(registry, key, db_path, repo_hint, |name, body| {
+                crate::supervisor::spawn_one_of_many(name, "land-queue", body).map(|_| ())
+            });
+
+        let local_lane = registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lanes
+            .get(key)
+            .cloned();
+        if let Some(lane) = local_lane {
+            wait_lane_timeout(&lane, Duration::from_millis(5));
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, LandError> {
     submit_inner_with_spawner(registry, req, |name, body| {
         crate::supervisor::spawn_one_of_many(name, "land-queue", body).map(|_| ())
@@ -3111,133 +4762,143 @@ fn submit_inner_with_spawner(
     {
         return Err(LandError::Canceled);
     }
+    if registry.is_closed() {
+        return Err(LandError::Canceled);
+    }
+
+    let db_path = land_queue_db_path(&req.repo)?;
     let key = lane_key(&req.repo, &req.target_branch);
-    let (lane, entry) = {
-        let mut inner = registry
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.closed {
-            return Err(LandError::Canceled);
-        }
-        let now = Instant::now();
-        let ttl = registry.config.key_state_ttl;
-        inner
-            .key_states
-            .retain(|_, ks| now.saturating_duration_since(ks.idle_since) < ttl);
+    let repo_key = key.repo_common_dir.to_string_lossy().into_owned();
+    let persisted = PersistentLandRequest::from(&req);
+    let request_json = serde_json::to_string(&persisted).map_err(|e| LandError::Failed {
+        message: format!("failed serializing land request: {e}"),
+    })?;
 
-        let entry_id = inner.next_entry_id;
-        inner.next_entry_id += 1;
-        let entry = Arc::new(QueueEntry {
-            id: entry_id,
-            req,
-            enqueued: now,
-            state: Mutex::new(EntryState::Queued),
-            outcome: Mutex::new(None),
-            done_cv: Condvar::new(),
-        });
-
-        let (lane, prev_key_state, spawn_worker) = if let Some(existing) = inner.lanes.get(&key) {
-            (Arc::clone(existing), None, false)
-        } else {
-            let prev_key_state = inner.key_states.remove(&key);
-            let initial_size = prev_key_state
-                .as_ref()
-                .map(|ks| ks.max_size)
-                .unwrap_or(registry.config.initial_max_size)
-                .clamp(1, registry.config.hard_cap);
-            let created = Arc::new(Lane {
-                key: key.clone(),
-                queue: Mutex::new(VecDeque::new()),
-                cv: Condvar::new(),
-                max_size: Mutex::new(initial_size),
-            });
-            inner.lanes.insert(key.clone(), Arc::clone(&created));
-            (created, prev_key_state, true)
-        };
-
-        {
-            let mut q = lane
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push_back(Arc::clone(&entry));
-            lane.cv.notify_all();
-        }
-
-        if spawn_worker {
-            let worker_registry = registry.clone();
-            let worker_lane = Arc::clone(&lane);
-            if let Err(e) = spawn_worker_fn(
-                format!("land-queue-{}", key.target_branch),
-                Box::new(move || LandQueueRegistry::run_lane(worker_registry, worker_lane)),
-            ) {
-                inner.lanes.remove(&key);
-                if let Some(ks) = prev_key_state {
-                    inner.key_states.insert(key.clone(), ks);
-                }
-                let mut q = lane
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.retain(|item| item.id != entry.id);
-                return Err(LandError::Failed {
-                    message: format!("failed to spawn land queue worker: {e}"),
-                });
-            }
-        }
-        (lane, entry)
+    let conn = open_queue_db(&db_path)?;
+    let now_ms = now_epoch_ms();
+    let pid = i64::from(std::process::id());
+    let entry_id: i64 = {
+        let tx = begin_immediate(&conn)?;
+        tx.execute(
+            "INSERT INTO land_queue_entries (
+               repo_key, target_branch, kind, request_json, state, leader_id, outcome_json,
+               enqueued_at_ms, updated_at_ms, submitter_pid
+             ) VALUES (?1, ?2, 'branch', ?3, 'queued', NULL, NULL, ?4, ?4, ?5)",
+            params![repo_key, key.target_branch, request_json, now_ms, pid],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue insert failed: {e}"),
+        })?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_queue insert commit failed: {e}"),
+        })?;
+        id
     };
 
-    // Wait for delivery or cooperative cancellation.
-    // Lock hierarchy: `self.inner` -> `lane.queue` -> `entry.state` -> `entry.outcome`.
-    loop {
-        if entry.is_canceled() {
-            let mut q = lane
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut st = entry
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match *st {
-                EntryState::Queued => {
-                    q.retain(|item| item.id != entry.id);
-                    *st = EntryState::Done;
-                    return Err(LandError::Canceled);
-                }
-                EntryState::Executing => {
-                    // Batch is already running and may still land.
-                    return Err(LandError::Canceled);
-                }
-                EntryState::Done => {
-                    drop(st);
-                    drop(q);
-                    return entry
-                        .outcome
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                        .unwrap_or(Err(LandError::Canceled));
-                }
-            }
-        }
-
-        let out_guard = entry
-            .outcome
+    if let Some(ref flag) = req.cancel {
+        registry
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(res) = out_guard.as_ref() {
-            return res.clone();
-        }
-        let wait_slice = if entry.req.cancel.is_some() {
-            Duration::from_millis(5)
-        } else {
-            Duration::from_millis(250)
-        };
-        let _ = entry.done_cv.wait_timeout(out_guard, wait_slice);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .local_cancels
+            .insert(entry_id, Arc::clone(flag));
     }
+
+    let spawn_res =
+        ensure_leader_worker_with_spawner(&registry, &key, &db_path, &req.repo, spawn_worker_fn);
+    if let Err(err) = spawn_res {
+        // Roll back the queued row if spawning the local leader worker failed.
+        if let Ok(tx) = begin_immediate(&conn) {
+            let _ = tx.execute(
+                "DELETE FROM land_queue_entries WHERE id = ?1 AND state = 'queued'",
+                params![entry_id],
+            );
+            let _ = tx.commit();
+        }
+        registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .local_cancels
+            .remove(&entry_id);
+        return Err(err);
+    }
+
+    let outcome = wait_for_sqlite_entry(
+        &registry,
+        &key,
+        &db_path,
+        &req.repo,
+        entry_id,
+        req.cancel.as_ref(),
+    );
+    registry
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .local_cancels
+        .remove(&entry_id);
+    outcome
+}
+
+fn submit_proposal_inner(
+    registry: RegistryRef,
+    mut req: LandResolvedProposalRequest,
+) -> Result<LandOutcome, LandError> {
+    if registry.is_closed() {
+        return Err(LandError::Canceled);
+    }
+    let pkg = crate::engine::land_proposals::read_proposal_by_ref(&req.repo, &req.proposal_ref)
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?
+        .ok_or_else(|| LandError::InvalidArgument {
+            message: format!("proposal ref {} does not exist", req.proposal_ref),
+        })?;
+    let target_branch = crate::engine::land_proposals::resolve_proposal_target_branch(
+        &pkg.summary,
+        req.target_branch.as_deref(),
+    )
+    .map_err(|e| LandError::InvalidArgument {
+        message: e.into_message(),
+    })?;
+    req.target_branch = Some(target_branch.clone());
+
+    let db_path = land_queue_db_path(&req.repo)?;
+    let key = lane_key(&req.repo, &target_branch);
+    let repo_key = key.repo_common_dir.to_string_lossy().into_owned();
+    let request_json = serde_json::to_string(&req).map_err(|e| LandError::Failed {
+        message: format!("failed serializing proposal land request: {e}"),
+    })?;
+
+    let conn = open_queue_db(&db_path)?;
+    let now_ms = now_epoch_ms();
+    let pid = i64::from(std::process::id());
+    let entry_id: i64 = {
+        let tx = begin_immediate(&conn)?;
+        tx.execute(
+            "INSERT INTO land_queue_entries (
+               repo_key, target_branch, kind, request_json, state, leader_id, outcome_json,
+               enqueued_at_ms, updated_at_ms, submitter_pid
+             ) VALUES (?1, ?2, 'proposal', ?3, 'queued', NULL, NULL, ?4, ?4, ?5)",
+            params![repo_key, key.target_branch, request_json, now_ms, pid],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue proposal insert failed: {e}"),
+        })?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_queue proposal insert commit failed: {e}"),
+        })?;
+        id
+    };
+
+    ensure_leader_worker_with_spawner(&registry, &key, &db_path, &req.repo, |name, body| {
+        crate::supervisor::spawn_one_of_many(name, "land-queue", body).map(|_| ())
+    })?;
+
+    wait_for_sqlite_entry(&registry, &key, &db_path, &req.repo, entry_id, None)
 }
 
 fn submit_batch_inner(
@@ -4517,5 +6178,235 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn land_queue_db_refuses_symlinked_db_and_wal_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.sqlite");
+        std::fs::write(&real, b"").unwrap();
+
+        let link_db = dir.path().join("land_queue.sqlite");
+        std::os::unix::fs::symlink(&real, &link_db).unwrap();
+        let err = open_queue_db(&link_db).expect_err("symlinked land_queue.sqlite must be refused");
+        assert!(err.to_string().contains("symlink"), "{err:?}");
+        std::fs::remove_file(&link_db).unwrap();
+
+        let real_db = dir.path().join("land_queue.sqlite");
+        let link_wal = dir.path().join("land_queue.sqlite-wal");
+        std::os::unix::fs::symlink(&real, &link_wal).unwrap();
+        let err = open_queue_db(&real_db).expect_err("symlinked -wal must be refused");
+        assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn dead_pid_lease_reclamation_reconciles_already_landed_without_duplicate_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
+        git(repo, &["config", "user.name", "Tester"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(repo, &["add", "base.txt"]);
+        git(repo, &["commit", "-m", "base"]);
+        crate::test_support::trust_repo(repo);
+        let base_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        // Create branch A (already landed before simulated leader crash) and branch B (queued).
+        git(repo, &["checkout", "-b", "feat/already", &base_oid]);
+        std::fs::write(repo.join("already.txt"), "already\n").unwrap();
+        git(repo, &["add", "already.txt"]);
+        git(repo, &["commit", "-m", "already"]);
+        let already_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-b", "feat/next", &base_oid]);
+        std::fs::write(repo.join("next.txt"), "next\n").unwrap();
+        git(repo, &["add", "next.txt"]);
+        git(repo, &["commit", "-m", "next"]);
+        let next_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "main"]);
+
+        // Land feat/already first through a normal queue so land_identities has its record.
+        let reg = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+            lease_ttl: Duration::from_millis(200),
+            ..LandQueueConfig::default()
+        }));
+        let first_outcome = reg
+            .submit(LandRequest::new(repo, "feat/already", "main", &already_oid))
+            .expect("initial land of feat/already");
+        let main_after_first = git(repo, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(first_outcome.landed_oid, main_after_first);
+
+        // Simulate a crashed leader with an expired lease and an orphaned `executing` row
+        // for feat/already.
+        let common_dir = resolve_git_common_dir(repo).unwrap();
+        let db_path = land_queue_db_path(&common_dir).unwrap();
+        let conn = open_queue_db(&db_path).unwrap();
+        let repo_key = common_dir.to_string_lossy().to_string();
+        let past_ms = now_epoch_ms() - 60_000;
+        let orphan_payload = serde_json::to_string(&PersistentLandRequest {
+            repo: repo.to_path_buf(),
+            branch: "feat/already".to_string(),
+            target_branch: "main".to_string(),
+            source_oid: already_oid.clone(),
+            squash: false,
+            commit_message: None,
+            allow_solo_hook_fallback: false,
+            hot_files: Vec::new(),
+            branch_wide_ticket: false,
+            verify_in_scratch: false,
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO land_lane_leases \
+             (repo_key, target_branch, leader_id, pid, acquired_at_ms, expires_at_ms) \
+             VALUES (?1, 'main', 'dead-leader', 99999999, ?2, ?2)",
+            rusqlite::params![repo_key, past_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO land_queue_entries \
+             (repo_key, target_branch, kind, request_json, state, leader_id, enqueued_at_ms, updated_at_ms, submitter_pid) \
+             VALUES (?1, 'main', 'branch', ?2, 'executing', 'dead-leader', ?3, ?3, 99999999)",
+            rusqlite::params![repo_key, orphan_payload, past_ms],
+        )
+        .unwrap();
+        let orphan_id = conn.last_insert_rowid();
+        drop(conn);
+
+        // Submitting feat/next must reclaim the dead lease, reconcile the orphaned executing row
+        // as AlreadyLanded without creating a duplicate commit, and land feat/next.
+        let next_outcome = reg
+            .submit(LandRequest::new(repo, "feat/next", "main", &next_oid))
+            .expect("submit feat/next after crash recovery");
+        assert!(!next_outcome.already_landed);
+        assert_eq!(git(repo, &["show", "main:already.txt"]).trim(), "already");
+        assert_eq!(git(repo, &["show", "main:next.txt"]).trim(), "next");
+
+        // Orphaned row must have been reconciled to 'done' with already_landed=true.
+        let conn = open_queue_db(&db_path).unwrap();
+        let (state, outcome_json): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, outcome_json FROM land_queue_entries WHERE id = ?1",
+                rusqlite::params![orphan_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "done");
+        let parsed: Result<LandOutcome, LandError> =
+            serde_json::from_str(&outcome_json.unwrap()).unwrap();
+        let parsed = parsed.expect("reconciled outcome should be Ok");
+        assert!(parsed.already_landed);
+        assert_eq!(parsed.landed_oid, first_outcome.landed_oid);
+
+        // Verify inspect_queue_status reads persisted state cleanly.
+        let report = inspect_queue_status(repo, Some("main")).expect("inspect_queue_status");
+        assert!(report.db_exists);
+        assert!(!report.lane_states.is_empty());
+    }
+
+    #[test]
+    fn proposal_land_enforces_decide_land_and_serializes_in_durable_queue() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
+        git(repo, &["config", "user.name", "Tester"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "base"]);
+        crate::test_support::trust_repo(repo);
+
+        git(repo, &["checkout", "-b", "feat/prop"]);
+        std::fs::write(repo.join("shared.txt"), "theirs\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "theirs"]);
+        let theirs_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "main"]);
+        std::fs::write(repo.join("shared.txt"), "ours\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "ours"]);
+        let main_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        let summary = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: theirs_oid.clone(),
+                resolver: "model-x".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "shared.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"resolved-content\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+
+        let built = crate::diff::conflict_session::build_proposal_tree_accepting_all(
+            repo.to_str().unwrap(),
+            &summary.ref_name,
+            Some(summary.proposal_commit_oid.clone()),
+            Some(main_oid.clone()),
+        )
+        .expect("build_proposal_tree_accepting_all");
+
+        let reg = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+
+        // 1. Model-originated tree without verified_tree_oid is refused by decide_land.
+        let refused = reg.submit_proposal_land(LandResolvedProposalRequest {
+            repo: repo.to_path_buf(),
+            proposal_ref: summary.ref_name.clone(),
+            expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+            target_branch: Some("main".to_string()),
+            expected_tip_oid: Some(main_oid.clone()),
+            candidate_tree_oid: built.tree_oid.clone(),
+            verified_tree_oid: None,
+            origin: "model".to_string(),
+            held: false,
+            policy_allows_auto_land: true,
+            verify_in_scratch: false,
+            commit_message: None,
+        });
+        assert!(refused.is_err(), "unverified model tree must be refused");
+
+        // 2. Model-originated tree WITH exact matching verified_tree_oid succeeds via CAS.
+        let landed = reg
+            .submit_proposal_land(LandResolvedProposalRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_branch: Some("main".to_string()),
+                expected_tip_oid: Some(main_oid.clone()),
+                candidate_tree_oid: built.tree_oid.clone(),
+                verified_tree_oid: Some(built.tree_oid.clone()),
+                origin: "model".to_string(),
+                held: false,
+                policy_allows_auto_land: false,
+                verify_in_scratch: false,
+                commit_message: Some("Verified model proposal land".to_string()),
+            })
+            .expect("verified model proposal must land");
+        assert!(!landed.already_landed);
+        assert_eq!(
+            git(repo, &["show", "main:shared.txt"]).trim(),
+            "resolved-content"
+        );
+        assert!(
+            crate::engine::land_proposals::read_proposal_by_ref(repo, &summary.ref_name)
+                .unwrap()
+                .is_none(),
+            "proposal ref must be dropped after landing"
+        );
     }
 }

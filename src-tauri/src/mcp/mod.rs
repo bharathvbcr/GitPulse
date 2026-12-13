@@ -2281,28 +2281,28 @@ tool_args! {
     }
 }
 
-const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop"];
+const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop", "land"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
 
 tool_args! {
     struct LandProposalsArgs {
         repo_path: String = repo_spec(),
         action: String = Spec::one_of(
-            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'drop' a proposal ref via CAS, or 'land' a verified proposal through the merge queue",
             LAND_PROPOSAL_ACTIONS,
         ),
         branch: Option<String> = Spec::bytes(
-            "Optional branch filter (for list) or branch name (with source_oid for read/drop)",
+            "Optional branch filter (for list) or target branch name (with source_oid for read/drop/land)",
             1,
             256,
         ),
         source_oid: Option<String> = Spec::bytes(
-            "40-character commit OID for read/drop when ref_name is omitted",
+            "40-character commit OID for read/drop/land when ref_name is omitted",
             1,
             64,
         ),
         ref_name: Option<String> = Spec::bytes(
-            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop",
+            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop/land",
             1,
             256,
         ),
@@ -2310,24 +2310,37 @@ tool_args! {
             "Include UTF-8 file contents (bounded) when action is 'read' (default false)",
         ),
         candidate_tree_oid: Option<String> = Spec::bytes(
-            "Candidate merged tree OID (40-char lowercase hex) for action 'decide'",
+            "Candidate merged tree OID (40-char lowercase hex) for action 'decide' or 'land'",
             1,
             64,
         ),
         verified_tree_oid: Option<String> = Spec::bytes(
-            "Verified tree OID (40-char lowercase hex) for action 'decide'",
+            "Verified tree OID (40-char lowercase hex) for action 'decide' or 'land'",
             1,
             64,
         ),
         origin: Option<String> = Spec::one_of(
-            "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+            "Resolution origin for action 'decide' or 'land': 'human', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
         ),
         held: Option<bool> = Spec::flag(
-            "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+            "Whether any conflicted file has a hold/disagreement for action 'decide' or 'land' (default false)",
         ),
         policy_allows_auto_land: Option<bool> = Spec::flag(
-            "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+            "Whether repository policy permits auto-landing without explicit verification for action 'decide' or 'land' (default false)",
+        ),
+        verify_in_scratch: Option<bool> = Spec::flag(
+            "Run scratch-worktree verification before landing for action 'land' (default false)",
+        ),
+        expected_tip_oid: Option<String> = Spec::bytes(
+            "Expected target branch tip OID (40-char lowercase hex) for action 'land'",
+            1,
+            64,
+        ),
+        commit_message: Option<String> = Spec::bytes(
+            "Optional commit message for the two-parent landing commit in action 'land'",
+            1,
+            4096,
         ),
     }
 }
@@ -4885,22 +4898,23 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_land_proposals",
-            "Inspect, evaluate, or drop ODB conflict resolution proposals",
-            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate, and 'drop' atomically deletes a proposal ref via CAS (policy-gated)",
+            "Inspect, evaluate, drop, or land ODB conflict resolution proposals",
+            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate, 'drop' atomically deletes a proposal ref via CAS (policy-gated), and 'land' verifies and lands a resolved proposal through the durable merge queue (policy-gated, enforces decide_land)",
             LandProposalsArgs::properties(),
             &LandProposalsArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
-                    "action": { "type": "string", "enum": ["list", "read", "decide", "drop"] },
+                    "action": { "type": "string", "enum": ["list", "read", "decide", "drop", "land"] },
                     "repo_path": { "type": "string" },
                     "proposals": { "type": "array" },
                     "total": { "type": "integer", "minimum": 0 },
                     "malformed_refs": { "type": "integer", "minimum": 0 },
                     "proposal": { "type": ["object", "null"] },
                     "decision": { "type": ["object", "null"] },
-                    "dropped": { "type": ["boolean", "null"] }
+                    "dropped": { "type": ["boolean", "null"] },
+                    "landed": { "type": ["object", "null"] }
                 },
                 "required": ["ok", "action", "repo_path"]
             }),
@@ -8360,6 +8374,78 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 "action": "drop",
                 "repo_path": a.repo_path,
                 "dropped": dropped,
+            }))
+        }
+        "land" => {
+            let exact_ref = if let Some(ref ref_name) = a.ref_name {
+                lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                ref_name.clone()
+            } else {
+                let branch = a
+                    .branch
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                let oid = a
+                    .source_oid
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+            };
+            let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+            let target_branch =
+                lp::resolve_proposal_target_branch(&pkg.summary, a.branch.as_deref())
+                    .map_err(CommandError::into_message)?;
+            crate::harness::guard_command(
+                &a.repo_path,
+                &["git", "merge", "--no-edit", &exact_ref],
+            )?;
+
+            let tree_oid = if let Some(tree) = a
+                .candidate_tree_oid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tree.to_string()
+            } else {
+                crate::diff::conflict_session::build_proposal_tree_accepting_all(
+                    &a.repo_path,
+                    &exact_ref,
+                    None,
+                    a.expected_tip_oid.clone(),
+                )
+                .map_err(CommandError::into_message)?
+                .tree_oid
+            };
+
+            let req = crate::engine::land_queue::LandResolvedProposalRequest {
+                repo: repo.clone(),
+                proposal_ref: exact_ref.clone(),
+                expected_proposal_commit_oid: None,
+                target_branch: Some(target_branch.clone()),
+                expected_tip_oid: a.expected_tip_oid.clone(),
+                candidate_tree_oid: tree_oid.clone(),
+                verified_tree_oid: a.verified_tree_oid.clone(),
+                origin: a.origin.unwrap_or_else(|| "model".to_string()),
+                held: a.held.unwrap_or(false),
+                policy_allows_auto_land: a.policy_allows_auto_land.unwrap_or(false),
+                verify_in_scratch: a.verify_in_scratch.unwrap_or(false),
+                commit_message: a.commit_message,
+            };
+            let outcome = crate::engine::land_queue::land_resolved_proposal(req)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "action": "land",
+                "repo_path": a.repo_path,
+                "landed": {
+                    "proposal_ref": exact_ref,
+                    "target_branch": target_branch,
+                    "tree_oid": tree_oid,
+                    "outcome": outcome,
+                },
             }))
         }
         other => Err(format!("unsupported land_proposals action {other:?}")),
@@ -18403,6 +18489,106 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn waylode_land_proposals_action_land_enforces_decide_land_and_lands_via_cas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "conflict.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-b", "feat/mcp-prop"]);
+        std::fs::write(repo.join("conflict.txt"), "theirs\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "conflict.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "theirs"]);
+        let theirs_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "main"]);
+        std::fs::write(repo.join("conflict.txt"), "ours\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "conflict.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "ours"]);
+        let main_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::trust_repo(repo);
+
+        let summary = crate::engine::land_proposals::create_proposal(
+            repo,
+            &crate::engine::land_proposals::CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: theirs_oid,
+                resolver: "mcp-model".to_string(),
+                requested_by: "agent".to_string(),
+                files: vec![crate::engine::land_proposals::ProposedFileInput {
+                    path: "conflict.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"mcp-resolved\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+
+        let repo_path = repo.to_string_lossy().to_string();
+        let built = crate::diff::conflict_session::build_proposal_tree_accepting_all(
+            &repo_path,
+            &summary.ref_name,
+            None,
+            Some(main_oid.clone()),
+        )
+        .expect("build_proposal_tree_accepting_all");
+
+        // Unverified model-originated land must be refused by decide_land.
+        let err = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "land",
+                "ref_name": summary.ref_name,
+                "candidate_tree_oid": built.tree_oid,
+                "origin": "model",
+            }),
+        )
+        .expect_err("unverified model land must be refused");
+        assert!(
+            err.contains("verification")
+                || err.contains("verified")
+                || err.contains("verify")
+                || err.contains("model"),
+            "{err}"
+        );
+
+        // Verified model-originated land succeeds and advances main.
+        let landed = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "land",
+                "ref_name": summary.ref_name,
+                "candidate_tree_oid": built.tree_oid,
+                "verified_tree_oid": built.tree_oid,
+                "origin": "model",
+            }),
+        )
+        .expect("verified model land");
+        assert_eq!(landed["ok"], true, "{landed}");
+        assert_eq!(landed["action"], "land");
+        assert_eq!(landed["landed"]["target_branch"], "main");
+        let content = crate::engine::git_cli::git_text(repo, &["show", "main:conflict.txt"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(content, "mcp-resolved");
     }
 }
 

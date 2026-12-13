@@ -30,6 +30,7 @@ export interface ProposalSessionSnapshot {
   proposal_commit_oid: string;
   tip_oid: string;
   source_commit_oid: string;
+  target_branch?: string;
   resolver: string;
   requested_by: string;
   files: ProposalSessionFile[];
@@ -60,6 +61,41 @@ export interface ResolvedProposalTree {
   keys: ConflictFileKey[];
 }
 
+export interface LandResolvedProposalInput {
+  proposal_ref: string;
+  target_branch?: string | null;
+  expected_proposal_commit_oid?: string | null;
+  expected_tip_oid?: string | null;
+  candidate_tree_oid?: string | null;
+  verified_tree_oid?: string | null;
+  resolutions?: ProposalFileResolutionInput[] | null;
+  origin?: "human" | "model";
+  verify_in_scratch?: boolean;
+  commit_message?: string | null;
+}
+
+export interface ProposalLandOutcome {
+  proposal_ref: string;
+  target_branch: string;
+  tree_oid: string;
+  outcome: {
+    branch: string;
+    target_branch: string;
+    source_oid: string;
+    landed_oid: string;
+    already_landed: boolean;
+    reverted_by?: string | null;
+    telemetry: {
+      queue_wait_ms: number;
+      batch_members: number;
+      bisect_depth: number;
+      verify_ms: number;
+      cas_retries: number;
+      effective_batch_limit: number;
+    };
+  };
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,
@@ -72,6 +108,16 @@ export async function buildResolvedProposalTree(
   request: BuildProposalTreeInput,
 ): Promise<ResolvedProposalTree> {
   return invoke<ResolvedProposalTree>("cmd_build_resolved_proposal_tree", { repoPath, request });
+}
+
+export async function landResolvedProposal(
+  repoPath: string,
+  request: LandResolvedProposalInput,
+): Promise<{ policy: unknown; output: ProposalLandOutcome }> {
+  return invoke<{ policy: unknown; output: ProposalLandOutcome }>("cmd_land_resolved_proposal", {
+    repoPath,
+    request,
+  });
 }
 
 export interface ConflictStage {

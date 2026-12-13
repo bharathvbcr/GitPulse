@@ -188,12 +188,24 @@ SUBCOMMANDS:
       --message <msg>    Explicit commit message for landed commits
       --verify-in-scratch Check the candidate out in pooled scratch before advancing target (runs no command: not verified, green ref not advanced)
 
-    proposals            List or sweep persisted ODB conflict proposals (refs/gitpulse/proposals/)
-      list | sweep       Action (positional or via --action <list|sweep>)
+    proposals            List, sweep, or land persisted ODB conflict proposals (refs/gitpulse/proposals/)
+      list | sweep | land Action (positional or via --action <list|sweep|land>)
       --repo <path>      Repository checkout path (required)
-      --branch <name>    Target branch filter (optional for list; defaults to repo base for sweep)
+      --branch <name>    Target branch filter (optional for list; defaults to repo base for sweep; optional override for land)
+      --ref <refname>    Exact proposal ref for land (refs/gitpulse/proposals/<hash16>/<oid>)
+      --source-oid <oid> Source commit OID for land when --ref is omitted (used with --branch)
+      --candidate-tree <oid> Pre-built resolved tree OID for land (optional; builds accepting proposal if omitted)
+      --verified-tree <oid> Verified tree OID for decide_land check (required for model-originated trees unless --verify-in-scratch)
+      --origin <kind>    Resolution origin for land: human | model | cache (default: human)
+      --verify-in-scratch Run scratch-worktree verification before landing
+      --expected-tip <oid> Expected target branch tip OID for land
+      --message <msg>    Optional commit message for the two-parent landing commit
       --ttl-secs <n>     Retention TTL in seconds for sweep (default: 7 days)
       --max-per-branch <n> Max retained proposals per branch for sweep (default: 20)
+
+    queue-status         Inspect durable SQLite merge-queue leases, AIMD limits, and queued entries
+      --repo <path>      Repository checkout path (required)
+      --branch <name>    Optional target branch filter
 
     checkpoint-restore   Restore a worktree's tracked tree to a refs/gitpulse/turns/ checkpoint
       --repo <path>      Repository checkout path (required)
@@ -242,6 +254,7 @@ impl CliDevmapMode {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum Invocation {
     Help,
     Version,
@@ -360,8 +373,20 @@ enum Subcommand {
         repo: String,
         action: String,
         branch: Option<String>,
+        proposal_ref: Option<String>,
+        source_oid: Option<String>,
+        candidate_tree: Option<String>,
+        verified_tree: Option<String>,
+        origin: Option<String>,
+        verify_in_scratch: bool,
+        expected_tip: Option<String>,
+        message: Option<String>,
         ttl_secs: Option<u64>,
         max_per_branch: Option<usize>,
+    },
+    QueueStatus {
+        repo: String,
+        branch: Option<String>,
     },
     CheckpointRestore {
         repo: String,
@@ -1074,12 +1099,20 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut repo = None;
             let mut action = None;
             let mut branch = None;
+            let mut proposal_ref = None;
+            let mut source_oid = None;
+            let mut candidate_tree = None;
+            let mut verified_tree = None;
+            let mut origin = None;
+            let mut verify_in_scratch = false;
+            let mut expected_tip = None;
+            let mut message = None;
             let mut ttl_secs = None;
             let mut max_per_branch = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "list" | "sweep" if action.is_none() => {
+                    "list" | "sweep" | "land" if action.is_none() => {
                         action = Some(rest[i].clone());
                     }
                     "--action" => {
@@ -1088,6 +1121,31 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
                     "--branch" => {
                         branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
+                    }
+                    "--ref" => {
+                        proposal_ref = Some(take_val(rest, &mut i, "--ref").map_err(map_err)?)
+                    }
+                    "--source-oid" => {
+                        source_oid = Some(take_val(rest, &mut i, "--source-oid").map_err(map_err)?)
+                    }
+                    "--candidate-tree" => {
+                        candidate_tree =
+                            Some(take_val(rest, &mut i, "--candidate-tree").map_err(map_err)?)
+                    }
+                    "--verified-tree" => {
+                        verified_tree =
+                            Some(take_val(rest, &mut i, "--verified-tree").map_err(map_err)?)
+                    }
+                    "--origin" => {
+                        origin = Some(take_val(rest, &mut i, "--origin").map_err(map_err)?)
+                    }
+                    "--verify-in-scratch" => verify_in_scratch = true,
+                    "--expected-tip" => {
+                        expected_tip =
+                            Some(take_val(rest, &mut i, "--expected-tip").map_err(map_err)?)
+                    }
+                    "--message" => {
+                        message = Some(take_val(rest, &mut i, "--message").map_err(map_err)?)
                     }
                     "--ttl-secs" => {
                         let raw = take_val(rest, &mut i, "--ttl-secs").map_err(map_err)?;
@@ -1115,22 +1173,52 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let act = action.ok_or_else(|| {
                 (
                     json_mode,
-                    "proposals requires `list` or `sweep` (positional or via --action)".to_string(),
+                    "proposals requires `list`, `sweep`, or `land` (positional or via --action)"
+                        .to_string(),
                 )
             })?;
             let normalized = act.trim().to_ascii_lowercase();
-            if normalized != "list" && normalized != "sweep" {
+            if normalized != "list" && normalized != "sweep" && normalized != "land" {
                 return Err((
                     json_mode,
-                    format!("unknown proposals action {act:?} (expected list or sweep)"),
+                    format!("unknown proposals action {act:?} (expected list, sweep, or land)"),
                 ));
             }
             Subcommand::Proposals {
                 repo: require_flag(repo, "--repo", "proposals").map_err(map_err)?,
                 action: normalized,
                 branch,
+                proposal_ref,
+                source_oid,
+                candidate_tree,
+                verified_tree,
+                origin,
+                verify_in_scratch,
+                expected_tip,
+                message,
                 ttl_secs,
                 max_per_branch,
+            }
+        }
+        "queue-status" | "land-queue-status" => {
+            let mut repo = None;
+            let mut branch = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--branch" => {
+                        branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
+                    }
+                    other => {
+                        return Err((json_mode, format!("unknown flag for queue-status: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            Subcommand::QueueStatus {
+                repo: require_flag(repo, "--repo", "queue-status").map_err(map_err)?,
+                branch,
             }
         }
         "checkpoint-restore" => {
@@ -1212,6 +1300,7 @@ fn execute_admitted(cmd: Subcommand) -> Result<Value, String> {
             | Subcommand::Switch { .. }
             | Subcommand::Isolate { .. }
             | Subcommand::LandBatch { .. }
+            | Subcommand::Proposals { .. }
             | Subcommand::CheckpointRestore { .. }
     ) {
         waylode_lib::engine::process::run_as_user_action(|| execute_subcommand(cmd))
@@ -2408,6 +2497,14 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             repo,
             action,
             branch,
+            proposal_ref,
+            source_oid,
+            candidate_tree,
+            verified_tree,
+            origin,
+            verify_in_scratch,
+            expected_tip,
+            message,
             ttl_secs,
             max_per_branch,
         } => {
@@ -2460,8 +2557,119 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         "report": report,
                     }))
                 }
+                "land" => {
+                    use waylode_lib::engine::land_proposals as lp;
+                    let exact_ref = if let Some(ref ref_name) = proposal_ref {
+                        lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                        ref_name.clone()
+                    } else {
+                        let b = branch.as_deref().ok_or(
+                            "proposals land requires --ref or both --branch and --source-oid",
+                        )?;
+                        let oid = source_oid.as_deref().ok_or(
+                            "proposals land requires --ref or both --branch and --source-oid",
+                        )?;
+                        lp::proposal_ref_name(b, oid).map_err(CommandError::into_message)?
+                    };
+                    let pkg = lp::read_proposal_by_ref(&anchor, &exact_ref)
+                        .map_err(CommandError::into_message)?
+                        .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+                    let target_branch =
+                        lp::resolve_proposal_target_branch(&pkg.summary, branch.as_deref())
+                            .map_err(CommandError::into_message)?;
+                    waylode_lib::harness::guard_command(
+                        &repo,
+                        &["git", "merge", "--no-edit", &exact_ref],
+                    )?;
+
+                    let target_ref = format!("refs/heads/{target_branch}");
+                    let before_oid = waylode_lib::engine::git_cli::git_text(
+                        &anchor,
+                        &["rev-parse", "--verify", &target_ref],
+                    )
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                    let tree_oid = if let Some(tree) = candidate_tree
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        tree.to_string()
+                    } else {
+                        let anchor_str = anchor.to_string_lossy().to_string();
+                        waylode_lib::diff::conflict_session::build_proposal_tree_accepting_all(
+                            &anchor_str,
+                            &exact_ref,
+                            None,
+                            expected_tip.clone(),
+                        )
+                        .map_err(CommandError::into_message)?
+                        .tree_oid
+                    };
+
+                    let resolved_origin = match origin.as_deref().map(str::trim) {
+                        None | Some("") | Some("human") => "human".to_string(),
+                        Some("model") => "model".to_string(),
+                        Some("cache") => "cache".to_string(),
+                        Some(other) => {
+                            return Err(format!(
+                                "invalid --origin {other:?} (expected human, model, or cache)"
+                            ));
+                        }
+                    };
+                    let req = waylode_lib::engine::land_queue::LandResolvedProposalRequest {
+                        repo: anchor.clone(),
+                        proposal_ref: exact_ref.clone(),
+                        expected_proposal_commit_oid: None,
+                        target_branch: Some(target_branch.clone()),
+                        expected_tip_oid: expected_tip,
+                        candidate_tree_oid: tree_oid.clone(),
+                        verified_tree_oid: verified_tree,
+                        policy_allows_auto_land: resolved_origin == "human",
+                        origin: resolved_origin,
+                        held: false,
+                        verify_in_scratch,
+                        commit_message: message,
+                    };
+                    let outcome = waylode_lib::engine::land_queue::land_resolved_proposal(req)
+                        .map_err(|e| e.to_string())?;
+                    let after_oid = waylode_lib::engine::git_cli::git_text(
+                        &anchor,
+                        &["rev-parse", "--verify", &target_ref],
+                    )
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                    Ok(json!({
+                        "ok": true,
+                        "action": "land",
+                        "proposal_ref": exact_ref,
+                        "target_branch": target_branch,
+                        "before_oid": before_oid,
+                        "after_oid": after_oid,
+                        "tree_oid": tree_oid,
+                        "outcome": outcome,
+                    }))
+                }
                 other => Err(format!("unknown proposals action {other:?}")),
             }
+        }
+        Subcommand::QueueStatus { repo, branch } => {
+            waylode_lib::repository_trust::require(Path::new(&repo))
+                .map_err(CommandError::into_message)?;
+            let family =
+                resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
+            let status = waylode_lib::engine::land_queue::inspect_queue_status(
+                &family.anchor,
+                branch.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "status": status,
+            }))
         }
         Subcommand::CheckpointRestore {
             repo,
@@ -3022,6 +3230,7 @@ mod tests {
         run_git(repo, &["init", "-q", "-b", "main"]);
         run_git(repo, &["config", "user.name", "CLI Tester"]);
         run_git(repo, &["config", "user.email", "cli@example.test"]);
+        run_git(repo, &["config", "core.hooksPath", ".git/hooks"]);
         std::fs::write(repo.join("base.txt"), "base\n").unwrap();
         run_git(repo, &["add", "base.txt"]);
         run_git(repo, &["commit", "-q", "-m", "init"]);
@@ -3082,6 +3291,14 @@ mod tests {
                     repo: "/tmp/repo".to_string(),
                     action: "list".to_string(),
                     branch: Some("main".to_string()),
+                    proposal_ref: None,
+                    source_oid: None,
+                    candidate_tree: None,
+                    verified_tree: None,
+                    origin: None,
+                    verify_in_scratch: false,
+                    expected_tip: None,
+                    message: None,
                     ttl_secs: None,
                     max_per_branch: None,
                 },
@@ -3108,8 +3325,76 @@ mod tests {
                     repo: "/tmp/repo".to_string(),
                     action: "sweep".to_string(),
                     branch: None,
+                    proposal_ref: None,
+                    source_oid: None,
+                    candidate_tree: None,
+                    verified_tree: None,
+                    origin: None,
+                    verify_in_scratch: false,
+                    expected_tip: None,
+                    message: None,
                     ttl_secs: Some(60),
                     max_per_branch: Some(2),
+                },
+            }
+        );
+
+        let prop_land = parse_cli(&vec_str(&[
+            "proposals",
+            "land",
+            "--repo",
+            "/tmp/repo",
+            "--ref",
+            "refs/gitpulse/proposals/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--branch",
+            "main",
+            "--origin",
+            "human",
+            "--verify-in-scratch",
+            "--json",
+        ]))
+        .expect("proposals land");
+        assert_eq!(
+            prop_land,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Proposals {
+                    repo: "/tmp/repo".to_string(),
+                    action: "land".to_string(),
+                    branch: Some("main".to_string()),
+                    proposal_ref: Some(
+                        "refs/gitpulse/proposals/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_string()
+                    ),
+                    source_oid: None,
+                    candidate_tree: None,
+                    verified_tree: None,
+                    origin: Some("human".to_string()),
+                    verify_in_scratch: true,
+                    expected_tip: None,
+                    message: None,
+                    ttl_secs: None,
+                    max_per_branch: None,
+                },
+            }
+        );
+
+        let qstatus = parse_cli(&vec_str(&[
+            "queue-status",
+            "--repo",
+            "/tmp/repo",
+            "--branch",
+            "main",
+            "--json",
+        ]))
+        .expect("queue-status");
+        assert_eq!(
+            qstatus,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::QueueStatus {
+                    repo: "/tmp/repo".to_string(),
+                    branch: Some("main".to_string()),
                 },
             }
         );
@@ -3174,6 +3459,14 @@ mod tests {
             repo: repo_str.clone(),
             action: "list".to_string(),
             branch: None,
+            proposal_ref: None,
+            source_oid: None,
+            candidate_tree: None,
+            verified_tree: None,
+            origin: None,
+            verify_in_scratch: false,
+            expected_tip: None,
+            message: None,
             ttl_secs: None,
             max_per_branch: None,
         })
@@ -3232,6 +3525,14 @@ mod tests {
             repo: repo_str.clone(),
             action: "list".to_string(),
             branch: Some("main".to_string()),
+            proposal_ref: None,
+            source_oid: None,
+            candidate_tree: None,
+            verified_tree: None,
+            origin: None,
+            verify_in_scratch: false,
+            expected_tip: None,
+            message: None,
             ttl_secs: None,
             max_per_branch: None,
         })
@@ -3243,6 +3544,14 @@ mod tests {
             repo: repo_str.clone(),
             action: "sweep".to_string(),
             branch: Some("main".to_string()),
+            proposal_ref: None,
+            source_oid: None,
+            candidate_tree: None,
+            verified_tree: None,
+            origin: None,
+            verify_in_scratch: false,
+            expected_tip: None,
+            message: None,
             ttl_secs: Some(3600),
             max_per_branch: Some(1),
         })
@@ -3250,6 +3559,95 @@ mod tests {
         assert_eq!(swept["ok"], json!(true));
         assert_eq!(swept["report"]["deleted_excess"], json!(1));
         assert_eq!(swept["report"]["kept"], json!(1));
+
+        // 2b. proposals land (create a real conflict proposal on base.txt and land it via durable queue) + queue-status
+        run_git(
+            repo,
+            &["checkout", "-q", "-b", "feat/prop-conflict", &base_oid],
+        );
+        std::fs::write(repo.join("base.txt"), "branch-conflict\n").unwrap();
+        run_git(repo, &["add", "base.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "conflict branch"]);
+        let conflict_branch_oid = run_git(repo, &["rev-parse", "HEAD"]);
+
+        run_git(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("base.txt"), "main-conflict\n").unwrap();
+        run_git(repo, &["add", "base.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "main conflict"]);
+        let main_conflict_oid = run_git(repo, &["rev-parse", "HEAD"]);
+
+        let conflict_prop = waylode_lib::engine::land_proposals::create_proposal(
+            repo,
+            &waylode_lib::engine::land_proposals::CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_conflict_oid.clone(),
+                source_commit_oid: conflict_branch_oid.clone(),
+                resolver: "cli-test".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![waylode_lib::engine::land_proposals::ProposedFileInput {
+                    path: "base.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"resolved\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create conflict proposal");
+        let remaining_ref = conflict_prop.ref_name;
+        // Unverified model origin must be refused by decide_land.
+        let model_refused = execute_subcommand(Subcommand::Proposals {
+            repo: repo_str.clone(),
+            action: "land".to_string(),
+            branch: Some("main".to_string()),
+            proposal_ref: Some(remaining_ref.clone()),
+            source_oid: None,
+            candidate_tree: None,
+            verified_tree: None,
+            origin: Some("model".to_string()),
+            verify_in_scratch: false,
+            expected_tip: None,
+            message: None,
+            ttl_secs: None,
+            max_per_branch: None,
+        });
+        assert!(
+            model_refused.is_err(),
+            "unverified model proposal must be refused"
+        );
+
+        let landed = execute_subcommand(Subcommand::Proposals {
+            repo: repo_str.clone(),
+            action: "land".to_string(),
+            branch: Some("main".to_string()),
+            proposal_ref: Some(remaining_ref.clone()),
+            source_oid: None,
+            candidate_tree: None,
+            verified_tree: None,
+            origin: Some("human".to_string()),
+            verify_in_scratch: false,
+            expected_tip: None,
+            message: Some("CLI land resolved proposal".to_string()),
+            ttl_secs: None,
+            max_per_branch: None,
+        })
+        .expect("proposals land");
+        assert_eq!(landed["ok"], json!(true));
+        assert_eq!(landed["action"], json!("land"));
+        assert_eq!(landed["target_branch"], json!("main"));
+        assert_eq!(run_git(repo, &["show", "main:base.txt"]), "resolved");
+
+        let qstatus = execute_subcommand(Subcommand::QueueStatus {
+            repo: repo_str.clone(),
+            branch: Some("main".to_string()),
+        })
+        .expect("queue-status");
+        assert_eq!(qstatus["ok"], json!(true));
+        assert!(qstatus["status"]["db_exists"].as_bool().unwrap_or(false));
+        assert!(qstatus["status"]["lane_states"].is_array());
+        assert!(qstatus["status"]["leases"].is_array());
+
+        // Reset main back to base_oid before checkpoint-restore and land-batch steps.
+        run_git(repo, &["reset", "--hard", &base_oid]);
 
         // 3. checkpoint-restore
         std::fs::write(repo.join("base.txt"), "checkpoint-state\n").unwrap();
