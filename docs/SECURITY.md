@@ -61,6 +61,7 @@ flowchart TD
   Credential Safety* below.
 - The webview does not load external CDN scripts, styles, or telemetry trackers.
 - **Waylode Primary vs. Labs:** Waylode Primary never opens a relay socket or touches the Keychain for a cloud account. Optional **Waylode Labs** features (currently in active development and testing) only communicate with the hosted relay when you explicitly sign in and opt in.
+- **Unified Primary Opt-In Egress Registry (`edition-boundary.schema.v2.json`):** Every project-directed opt-in Primary egress path — `release_update_check`, `crash_report`, and `referral_confirmation` — is declared in `specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.v2.json` and verified by `scripts/primary-egress-privacy-contract.test.ts`. Opt-in **Referral Confirmation** is off by default, requires explicit user action with `requires_sign_in: false`, opens no relay socket in Primary, never transmits automatically in the background, and enforces a strict four-field payload allowlist (`ref_code`, `ephemeral_pub_key`, `signature`, coarse `app_version`) with zero PII, repository paths/hashes, or hardware IDs.
 - **Lappi (off by default):** when enabled in **Settings → Agents**, Lappi communicates only with a local Lappi process over a local socket on your machine and never uploads patches or commit messages.
 
 ### Explicit Repository Trust

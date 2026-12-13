@@ -1,0 +1,461 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitpulse.vbcr.dev/schemas/edition-boundary.schema.v2.json",
+  "title": "Waylode Primary and Waylode Labs Edition Boundary Contract (v2)",
+  "description": "Public wire tier definitions, boundary invariants, and unified opt-in Primary egress registry separating Waylode Primary (free OSS, MIT OR Apache-2.0, zero sign-in) from Waylode Labs hosted relay tiers (free inbox, pro, team, enterprise). Coexists side by side with edition-boundary.schema.json (v1) until downstream parity tasks migrate.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "primary_edition",
+    "wire_tiers",
+    "invariants",
+    "opt_in_egress_paths"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "primary_edition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "license",
+        "requires_sign_in",
+        "paywalled",
+        "byok_compute_allowed"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "const": "Waylode Primary"
+        },
+        "license": {
+          "type": "string",
+          "const": "MIT OR Apache-2.0"
+        },
+        "requires_sign_in": {
+          "type": "boolean",
+          "const": false
+        },
+        "paywalled": {
+          "type": "boolean",
+          "const": false
+        },
+        "byok_compute_allowed": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "wire_tiers": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tier_id",
+          "display_name",
+          "edition",
+          "requires_sign_in",
+          "paywalled"
+        ],
+        "properties": {
+          "tier_id": {
+            "type": "string",
+            "enum": [
+              "free",
+              "pro",
+              "team",
+              "enterprise"
+            ]
+          },
+          "display_name": {
+            "type": "string",
+            "enum": [
+              "Waylode Primary / Free Inbox",
+              "Labs Geek",
+              "Labs Geek Squad",
+              "Enterprise"
+            ]
+          },
+          "edition": {
+            "type": "string",
+            "enum": [
+              "primary",
+              "labs"
+            ]
+          },
+          "requires_sign_in": {
+            "type": "boolean"
+          },
+          "paywalled": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "invariants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "zero_local_paywalls",
+        "zero_telemetry_in_primary",
+        "relay_auth_required_for_labs",
+        "e2ee_audit_required_before_customer_payloads",
+        "all_primary_egress_declared"
+      ],
+      "properties": {
+        "zero_local_paywalls": {
+          "type": "boolean",
+          "const": true
+        },
+        "zero_telemetry_in_primary": {
+          "type": "boolean",
+          "const": true
+        },
+        "relay_auth_required_for_labs": {
+          "type": "boolean",
+          "const": true
+        },
+        "e2ee_audit_required_before_customer_payloads": {
+          "type": "boolean",
+          "const": true
+        },
+        "all_primary_egress_declared": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "opt_in_egress_paths": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path_id",
+          "default_enabled",
+          "requires_explicit_user_action",
+          "requires_sign_in",
+          "auto_background_send",
+          "destination_kind",
+          "payload_schema",
+          "forbidden_data_classes",
+          "contract_test_file"
+        ],
+        "properties": {
+          "path_id": {
+            "type": "string",
+            "enum": [
+              "release_update_check",
+              "crash_report",
+              "referral_confirmation"
+            ]
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default_enabled": {
+            "type": "boolean",
+            "const": false
+          },
+          "requires_explicit_user_action": {
+            "type": "boolean",
+            "const": true
+          },
+          "requires_sign_in": {
+            "type": "boolean",
+            "const": false
+          },
+          "auto_background_send": {
+            "type": "boolean",
+            "const": false
+          },
+          "opens_relay_socket": {
+            "type": "boolean",
+            "const": false
+          },
+          "destination_kind": {
+            "type": "string",
+            "enum": [
+              "github_public_tags",
+              "github_issue_submission",
+              "referral_confirmation_https"
+            ]
+          },
+          "payload_schema": {
+            "type": "object",
+            "required": [
+              "type",
+              "additionalProperties",
+              "properties"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "object"
+              },
+              "additionalProperties": {
+                "type": "boolean",
+                "const": false
+              },
+              "required": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "properties": {
+                "type": "object"
+              }
+            }
+          },
+          "forbidden_data_classes": {
+            "type": "array",
+            "minItems": 4,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "contract_test_file": {
+            "type": "string",
+            "pattern": "^scripts/.+\\.test\\.ts$"
+          }
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "schema_version": 2,
+      "primary_edition": {
+        "name": "Waylode Primary",
+        "license": "MIT OR Apache-2.0",
+        "requires_sign_in": false,
+        "paywalled": false,
+        "byok_compute_allowed": true
+      },
+      "wire_tiers": [
+        {
+          "tier_id": "free",
+          "display_name": "Waylode Primary / Free Inbox",
+          "edition": "primary",
+          "requires_sign_in": true,
+          "paywalled": false,
+          "capabilities": [
+            "share_receiving_inbox"
+          ]
+        },
+        {
+          "tier_id": "pro",
+          "display_name": "Labs Geek",
+          "edition": "labs",
+          "requires_sign_in": true,
+          "paywalled": true,
+          "capabilities": [
+            "device_sync",
+            "task_sharing_5",
+            "r2_devmap_cache",
+            "mobile_steering",
+            "private_pr_gates"
+          ]
+        },
+        {
+          "tier_id": "team",
+          "display_name": "Labs Geek Squad",
+          "edition": "labs",
+          "requires_sign_in": true,
+          "paywalled": true,
+          "capabilities": [
+            "space_radar",
+            "team_killswitch",
+            "unlimited_private_pr_gates",
+            "team_spend_rollups"
+          ]
+        },
+        {
+          "tier_id": "enterprise",
+          "display_name": "Enterprise",
+          "edition": "labs",
+          "requires_sign_in": true,
+          "paywalled": true,
+          "capabilities": [
+            "org_signed_policy_bundles",
+            "siem_soc2_audit_export",
+            "oidc_scim",
+            "byoc_relay",
+            "mdm"
+          ]
+        }
+      ],
+      "invariants": {
+        "zero_local_paywalls": true,
+        "zero_telemetry_in_primary": true,
+        "relay_auth_required_for_labs": true,
+        "e2ee_audit_required_before_customer_payloads": true,
+        "all_primary_egress_declared": true
+      },
+      "opt_in_egress_paths": [
+        {
+          "path_id": "release_update_check",
+          "description": "Opt-in read-only public Git tag check and release checksum HEAD probe against the build-time repository URL.",
+          "default_enabled": false,
+          "requires_explicit_user_action": true,
+          "requires_sign_in": false,
+          "auto_background_send": false,
+          "opens_relay_socket": false,
+          "destination_kind": "github_public_tags",
+          "payload_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+          },
+          "forbidden_data_classes": [
+            "pii",
+            "repository_paths_or_hashes",
+            "hardware_ids",
+            "auto_background_telemetry",
+            "user_tokens"
+          ],
+          "contract_test_file": "scripts/update-privacy-contract.test.ts"
+        },
+        {
+          "path_id": "crash_report",
+          "description": "User-initiated crash report submission via browser new-issue page or the user's own gh CLI after local review and redaction.",
+          "default_enabled": false,
+          "requires_explicit_user_action": true,
+          "requires_sign_in": false,
+          "auto_background_send": false,
+          "opens_relay_socket": false,
+          "destination_kind": "github_issue_submission",
+          "payload_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "panic_message",
+              "source_location",
+              "trimmed_backtrace",
+              "app_version",
+              "channel",
+              "os",
+              "arch",
+              "build_id",
+              "crash_signature",
+              "crash_report_id"
+            ],
+            "properties": {
+              "panic_message": {
+                "type": "string"
+              },
+              "source_location": {
+                "type": "string"
+              },
+              "trimmed_backtrace": {
+                "type": "string"
+              },
+              "app_version": {
+                "type": "string"
+              },
+              "channel": {
+                "type": "string"
+              },
+              "os": {
+                "type": "string"
+              },
+              "arch": {
+                "type": "string"
+              },
+              "build_id": {
+                "type": "string"
+              },
+              "crash_signature": {
+                "type": "string"
+              },
+              "crash_report_id": {
+                "type": "string"
+              },
+              "redacted_recent_logs": {
+                "type": "array",
+                "maxItems": 200,
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "forbidden_data_classes": [
+            "pii",
+            "repository_paths_or_hashes",
+            "hardware_ids",
+            "auto_background_telemetry",
+            "unredacted_secrets"
+          ],
+          "contract_test_file": "scripts/crash-report-contract.test.ts"
+        },
+        {
+          "path_id": "referral_confirmation",
+          "description": "Opt-in one-shot referral confirmation signed by an ephemeral keypair; requires explicit user action, no sign-in, and opens no relay socket in Primary.",
+          "default_enabled": false,
+          "requires_explicit_user_action": true,
+          "requires_sign_in": false,
+          "auto_background_send": false,
+          "opens_relay_socket": false,
+          "destination_kind": "referral_confirmation_https",
+          "payload_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "ref_code",
+              "ephemeral_pub_key",
+              "signature",
+              "app_version"
+            ],
+            "properties": {
+              "ref_code": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{6,64}$"
+              },
+              "ephemeral_pub_key": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/=_-]{32,128}$"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/=_-]{64,256}$"
+              },
+              "app_version": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+$"
+              }
+            }
+          },
+          "forbidden_data_classes": [
+            "pii",
+            "repository_paths_or_hashes",
+            "hardware_ids",
+            "auto_background_telemetry",
+            "relay_sockets",
+            "account_credentials"
+          ],
+          "contract_test_file": "scripts/primary-egress-privacy-contract.test.ts"
+        }
+      ]
+    }
+  ]
+}

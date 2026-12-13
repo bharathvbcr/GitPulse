@@ -35,6 +35,15 @@ This notice explains both what Waylode **never transmits** off your machine and 
 
 ---
 
+## 2b. Opt-In Referral Confirmation
+
+- **Default:** **Off**. Nothing is sent automatically or in the background (`auto_background_send: false`).
+- **Explicit user action & zero sign-in:** Triggered only when you explicitly confirm a referral in Waylode Primary (`requires_sign_in: false`). It never opens a relay socket or touches the Keychain for a cloud account.
+- **Strict four-field wire allowlist:** Only `ref_code`, `ephemeral_pub_key`, `signature`, and coarse `app_version` (`major.minor`) are permitted on the wire (`additionalProperties: false`). PII, repository paths or hashes, hardware IDs, and account credentials are forbidden.
+- **Verified in CI:** Registered alongside `release_update_check` and `crash_report` in `specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.v2.json` and enforced by `scripts/primary-egress-privacy-contract.test.ts`.
+
+---
+
 ## 3. Local-Only Operational Metrics (On-Device Only)
 
 Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics"* in internal type names. All of these are strictly **on-device** operational signals and are never uploaded or reported to Waylode:
@@ -54,7 +63,8 @@ Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics
 You can verify these contracts locally:
 
 ```bash
-bun test scripts/update-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
+bun run vitest run scripts/primary-egress-privacy-contract.test.ts scripts/update-privacy-contract.test.ts scripts/crash-report-contract.test.ts scripts/terminal-isolation-contract.test.ts
+bun test scripts/primary-egress-privacy-contract.test.ts scripts/update-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
 bun test scripts/dev-port.test.ts
 ```
 

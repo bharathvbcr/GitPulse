@@ -27,9 +27,10 @@
 - **`RelayGateError`**: `FreeOrDisabled` and `CryptoAuditGateActive` (exit `4`), `InvalidEnterpriseBundle` and `InvalidRelayUrl` (exit `1`).
 - **Enterprise bundle**: `{ org_id, tier = enterprise, relay_url?, remote_approval, allow_pty_input, issued_at, expires_at, key_id, sig_ed25519_b64 }`, signed over a `gitpulse-enterprise-policy/v1` domain-separated payload.
 
-## 4. Edition Contract (`contracts/edition-boundary.schema.json`)
+## 4. Edition Contract (`contracts/edition-boundary.schema.json` & `contracts/edition-boundary.schema.v2.json`)
 
-JSON Schema 2020-12 document with `schema_version = 1`, `primary_edition` (`requires_sign_in = false`, `paywalled = false`, `byok_compute_allowed = true`), exactly four `wire_tiers`, and four `invariants` all fixed to true: `zero_local_paywalls`, `zero_telemetry_in_primary`, `relay_auth_required_for_labs`, `e2ee_audit_required_before_customer_payloads`.
+- **v1 (`contracts/edition-boundary.schema.json`)**: JSON Schema 2020-12 document with `schema_version = 1`, `primary_edition` (`requires_sign_in = false`, `paywalled = false`, `byok_compute_allowed = true`), exactly four `wire_tiers`, and four `invariants` all fixed to true: `zero_local_paywalls`, `zero_telemetry_in_primary`, `relay_auth_required_for_labs`, `e2ee_audit_required_before_customer_payloads`. Kept unchanged side by side with v2 until downstream parity tasks (`[T-08]`–`[T-10]`) migrate to v2.
+- **v2 (`contracts/edition-boundary.schema.v2.json`)**: Additive-breaking side-by-side schema (`schema_version = 2`) preserving all v1 `primary_edition`, `wire_tiers`, and `invariants` constraints, adding `invariants.all_primary_egress_declared = true`, and introducing the unified `opt_in_egress_paths` registry (`release_update_check`, `crash_report`, and `referral_confirmation`) enforced in CI by `scripts/primary-egress-privacy-contract.test.ts`. Each registered Primary egress path enforces `default_enabled = false`, `requires_explicit_user_action = true`, `requires_sign_in = false`, `auto_background_send = false`, `opens_relay_socket = false`, a strict `payload_schema` (`additionalProperties: false`), and explicit `forbidden_data_classes` prohibiting PII, repository paths or hashes, hardware IDs, and automatic background telemetry.
 
 ## 5. Primary BYOK Surfaces (no tier)
 
