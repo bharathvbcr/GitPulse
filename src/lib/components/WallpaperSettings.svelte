@@ -1,14 +1,23 @@
 <script lang="ts">
-  import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
+  import { Check, Film, ImagePlus, Trash2 } from "@lucide/svelte";
+  import { isTauri } from "../platform";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
   import {
+    MAX_WALLPAPER_EDGE,
+    MAX_WALLPAPER_VIDEO_BITRATE_MBPS,
     MAX_WALLPAPER_VIDEO_BYTES,
+    MAX_WALLPAPER_VIDEO_DURATION_S,
+    MAX_WALLPAPER_VIDEO_FPS,
     WALLPAPER_ACCEPT,
+    WALLPAPER_IMAGE_ACCEPT,
     clearWallpaper,
     customWallpaper,
+    inspectNativeWallpaperVideo,
+    pickAndSaveNativeVideoWallpaper,
     saveWallpaper,
+    type NativeWallpaperVideoMeta,
   } from "../ui/appearance/wallpaperStore";
   import { BUSY_LOAD, QUIET_LOAD, motionReasonText, wallpaperMotionState } from "../ui/appearance/wallpaperMotion";
   import SettingToggle from "./SettingToggle.svelte";
@@ -33,13 +42,29 @@
   let picker = $state<HTMLInputElement>();
   let busy = $state(false);
   let failure = $state("");
+  let nativeVideoMeta = $state<NativeWallpaperVideoMeta | null>(null);
 
+  const nativeHost = isTauri();
   const prefs = $derived($interfaceStore);
   const custom = $derived($customWallpaper);
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);
   const motionLine = $derived(prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null);
   const isVideo = $derived(custom.status === "ready" && custom.videoUrl !== null);
+
+  $effect(() => {
+    if (!nativeHost || !isVideo) {
+      nativeVideoMeta = null;
+      return;
+    }
+    let cancelled = false;
+    void inspectNativeWallpaperVideo().then((meta) => {
+      if (!cancelled) nativeVideoMeta = meta;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   function choose(id: BackdropId) {
     failure = "";
@@ -58,6 +83,21 @@
       const result = await saveWallpaper(file);
       if (result.ok) interfaceStore.setBackdrop("custom");
       else failure = result.reason;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function onPickNativeVideo() {
+    failure = "";
+    busy = true;
+    try {
+      const result = await pickAndSaveNativeVideoWallpaper();
+      if (result.ok) {
+        if (!result.cancelled) interfaceStore.setBackdrop("custom");
+      } else {
+        failure = result.reason;
+      }
     } finally {
       busy = false;
     }
@@ -151,23 +191,49 @@
     <input
       bind:this={picker}
       type="file"
-      accept={WALLPAPER_ACCEPT}
+      accept={nativeHost ? WALLPAPER_IMAGE_ACCEPT : WALLPAPER_ACCEPT}
       hidden
-      aria-label="Wallpaper image or video"
+      aria-label={nativeHost ? "Wallpaper image" : "Wallpaper image or video"}
       data-wallpaper-input
       onchange={onPick}
     />
-    <button
-      type="button"
-      class="gp-btn"
-      data-variant="secondary"
-      data-size="sm"
-      disabled={busy}
-      onclick={() => picker?.click()}
-    >
-      <ImagePlus size={12} />
-      {busy ? "Preparing…" : custom.status === "ready" ? "Replace image or video…" : "Choose image or video…"}
-    </button>
+    {#if nativeHost}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="secondary"
+        data-size="sm"
+        disabled={busy}
+        onclick={() => picker?.click()}
+      >
+        <ImagePlus size={12} />
+        {busy ? "Preparing…" : custom.status === "ready" ? "Replace image…" : "Choose image…"}
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="secondary"
+        data-size="sm"
+        disabled={busy}
+        data-wallpaper-video-button
+        onclick={onPickNativeVideo}
+      >
+        <Film size={12} />
+        {busy ? "Preparing…" : isVideo ? "Replace video…" : "Choose video…"}
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="secondary"
+        data-size="sm"
+        disabled={busy}
+        onclick={() => picker?.click()}
+      >
+        <ImagePlus size={12} />
+        {busy ? "Preparing…" : custom.status === "ready" ? "Replace image or video…" : "Choose image or video…"}
+      </button>
+    {/if}
     {#if custom.status === "ready"}
       <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={removeImage}>
         <Trash2 size={12} />
@@ -175,6 +241,12 @@
       </button>
     {/if}
   </div>
+
+  {#if nativeVideoMeta}
+    <p class="text-micro text-textMuted" data-wallpaper-video-meta>
+      {nativeVideoMeta.width}×{nativeVideoMeta.height} · {Math.round(nativeVideoMeta.fps)} fps · {nativeVideoMeta.duration_secs.toFixed(1)}s · streamed from local disk
+    </p>
+  {/if}
 
   {#if failure}
     <div class="gp-notice" data-tone="danger" role="alert" data-wallpaper-failure>
@@ -227,8 +299,9 @@
 
   <p class="text-micro text-textMuted">
     Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any
-    desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
-    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are
-    kept on this computer only.
+    desktop. An image is resized to at most {MAX_WALLPAPER_EDGE} pixels; a video (MP4, WebM or MOV, up to
+    {MAX_WALLPAPER_EDGE}px, {MAX_WALLPAPER_VIDEO_FPS} fps, {MAX_WALLPAPER_VIDEO_DURATION_S}s, {MAX_WALLPAPER_VIDEO_BITRATE_MBPS} Mbps,
+    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) streams muted from local disk and shows its first frame whenever it
+    is still. Both are kept on this computer only.
   </p>
 </div>

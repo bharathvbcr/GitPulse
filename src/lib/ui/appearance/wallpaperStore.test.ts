@@ -8,7 +8,9 @@ import {
   WALLPAPER_VIDEO_TYPES,
   checkWallpaperFile,
   fitWithin,
+  isScopedWallpaperVideoUrl,
   isStored,
+  stripLegacyVideoBuffer,
 } from "./wallpaperStore";
 
 const file = (type: string, size = 1024, name = "photo.png") => ({ type, size, name });
@@ -150,6 +152,91 @@ describe("IndexedDB downgrade safety", () => {
       else Reflect.deleteProperty(globalThis, "window");
       if (restoreIdb) Object.defineProperty(globalThis, "indexedDB", restoreIdb);
       else Reflect.deleteProperty(globalThis, "indexedDB");
+      vi.resetModules();
+    }
+  });
+});
+
+describe("native disk wallpaper protocol and legacy migration", () => {
+  const still = new Blob(["jpeg"], { type: "image/jpeg" });
+
+  it("validates only the scoped single-slot wallpaper protocol URL", () => {
+    expect(isScopedWallpaperVideoUrl("waylode-wallpaper://localhost/custom")).toBe(true);
+    expect(isScopedWallpaperVideoUrl("waylode-wallpaper://localhost/custom?v=1700-4096")).toBe(true);
+    expect(isScopedWallpaperVideoUrl("http://waylode-wallpaper.localhost/custom?v=abc_1")).toBe(true);
+    expect(isScopedWallpaperVideoUrl("waylode-wallpaper://localhost/../etc/passwd")).toBe(false);
+    expect(isScopedWallpaperVideoUrl("waylode-wallpaper://localhost/other")).toBe(false);
+    expect(isScopedWallpaperVideoUrl("https://evil.example/custom")).toBe(false);
+    expect(isScopedWallpaperVideoUrl("blob:video")).toBe(false);
+  });
+
+  it("accepts disk-backed video records in isStored and strips legacy video buffers cleanly", () => {
+    expect(
+      isStored({
+        blob: still,
+        name: "clip.mp4",
+        width: 1920,
+        height: 1080,
+        savedAt: 1,
+        videoStreamUrl: "waylode-wallpaper://localhost/custom?v=1-2",
+        videoType: "video/mp4",
+        videoRevision: "1-2",
+      }),
+    ).toBe(true);
+
+    expect(
+      isStored({
+        blob: still,
+        name: "clip.mp4",
+        width: 1920,
+        height: 1080,
+        savedAt: 1,
+        videoStreamUrl: "waylode-wallpaper://localhost/other",
+        videoType: "video/mp4",
+      }),
+    ).toBe(false);
+
+    const legacy = {
+      blob: new ArrayBuffer(16),
+      blobType: "image/jpeg",
+      name: "old.mp4",
+      width: 1280,
+      height: 720,
+      savedAt: 42,
+      video: new ArrayBuffer(1024),
+      videoType: "video/mp4",
+    };
+    const cleaned = stripLegacyVideoBuffer(legacy);
+    expect(cleaned.video).toBeUndefined();
+    expect(cleaned.videoType).toBeUndefined();
+    expect(cleaned.blob).toBe(legacy.blob);
+    expect(cleaned.name).toBe("old.mp4");
+  });
+
+  it("refuses WebView File video save in Tauri without calling file.arrayBuffer()", async () => {
+    const { vi } = await import("vitest");
+    const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: { __TAURI_INTERNALS__: {} },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const mod = await import("./wallpaperStore");
+      const arrayBuffer = vi.fn(() => Promise.resolve(new ArrayBuffer(8)));
+      const fakeFile = {
+        name: "huge.mp4",
+        type: "video/mp4",
+        size: 1024 * 1024,
+        arrayBuffer,
+      } as unknown as File;
+      const res = await mod.saveWallpaper(fakeFile);
+      expect(res.ok).toBe(false);
+      expect(arrayBuffer).not.toHaveBeenCalled();
+    } finally {
+      if (restoreWindow) Object.defineProperty(globalThis, "window", restoreWindow);
+      else Reflect.deleteProperty(globalThis, "window");
       vi.resetModules();
     }
   });

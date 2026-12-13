@@ -18,7 +18,7 @@
  *   `color/guard.ts`) and never around it. A colour the guard moved is reported;
  *   one it refuses is replaced by the nearest preset and reported.
  */
-import { derived, writable, type Readable } from "svelte/store";
+import { writable, type Readable } from "svelte/store";
 import { isDensity, type Density } from "./density";
 import {
   ACCENTS,
@@ -712,8 +712,6 @@ const floorStore = writable<number>(0);
 /** The material floor the last plan measured, for the intensity slider's minimum. */
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
-const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
-
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
   readonly theme: Readable<Appearance>;
@@ -731,25 +729,72 @@ export interface AppearanceSources {
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
-  const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
-      prefs,
-      theme,
-      nativeMaterial: platform.native_material,
-      customBackdrop,
-    }),
-  );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
-    floorStore.set(plan.materialFloor);
-    // Order matters: the override first, so the `applyAccent` below (and the one
-    // App.svelte runs on every accent change) writes the same value.
-    setAccentOverride(plan.accentOverride);
-    writeAppearance(plan, target);
-    applyAccent(prefs.accent, theme, target);
-    setUserTransparencyReduced(plan.transparencyReduced);
-    noteStore.set(plan.notes);
+  let latestPrefs: AppearancePrefs | undefined;
+  let latestTheme: Appearance | undefined;
+  let latestNativeMaterial: boolean | undefined;
+  let latestCustom: CustomBackdrop = { status: "none" };
+  let stopCustom: (() => void) | null = null;
+  let applying = false;
+
+  const syncCustomSubscription = () => {
+    const needsCustom =
+      sources.customBackdrop !== undefined &&
+      latestPrefs?.backdrop === "custom" &&
+      latestNativeMaterial === true;
+    if (needsCustom && stopCustom === null && sources.customBackdrop) {
+      stopCustom = sources.customBackdrop.subscribe((value) => {
+        latestCustom = value;
+        if (!applying) apply();
+      });
+    } else if (!needsCustom && stopCustom !== null) {
+      stopCustom();
+      stopCustom = null;
+      latestCustom = { status: "none" };
+    }
+  };
+
+  const apply = () => {
+    if (latestPrefs === undefined || latestTheme === undefined || latestNativeMaterial === undefined) return;
+    applying = true;
+    try {
+      syncCustomSubscription();
+      const plan = planAppearance(latestPrefs, {
+        theme: latestTheme,
+        nativeMaterial: latestNativeMaterial,
+        customBackdrop: latestCustom,
+      });
+      floorStore.set(plan.materialFloor);
+      // Order matters: the override first, so the `applyAccent` below (and the one
+      // App.svelte runs on every accent change) writes the same value.
+      setAccentOverride(plan.accentOverride);
+      writeAppearance(plan, target);
+      applyAccent(latestPrefs.accent, latestTheme, target);
+      setUserTransparencyReduced(plan.transparencyReduced);
+      noteStore.set(plan.notes);
+    } finally {
+      applying = false;
+    }
+  };
+
+  const stopPrefs = sources.prefs.subscribe((value) => {
+    latestPrefs = value;
+    apply();
   });
+  const stopTheme = sources.theme.subscribe((value) => {
+    latestTheme = value;
+    apply();
+  });
+  const stopPlatform = sources.platform.subscribe((value) => {
+    latestNativeMaterial = value.native_material;
+    apply();
+  });
+
+  return () => {
+    stopPrefs();
+    stopTheme();
+    stopPlatform();
+    stopCustom?.();
+    stopCustom = null;
+  };
 }
 

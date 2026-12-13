@@ -111,6 +111,7 @@ pub mod tool_install;
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
 pub mod updates;
+pub mod wallpaper;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
@@ -336,6 +337,27 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder
+        .register_asynchronous_uri_scheme_protocol(
+            wallpaper::WALLPAPER_SCHEME,
+            |ctx, request, responder| {
+                use tauri::Manager as _;
+                let app_data = ctx.app_handle().path().app_data_dir().ok();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response = match app_data {
+                        Some(dir) => wallpaper::serve_wallpaper_request(
+                            &wallpaper::wallpaper_dir_from_app_data(&dir),
+                            &request,
+                        ),
+                        None => http::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(b"App data directory unavailable".to_vec())
+                            .unwrap_or_else(|_| http::Response::new(Vec::new())),
+                    };
+                    responder.respond(response);
+                });
+            },
+        )
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -1146,6 +1168,9 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            cmd_wallpaper_import_video,
+            cmd_wallpaper_inspect_video,
+            cmd_wallpaper_delete_video,
         ])
         .build(context())
         .expect("error while building Waylode")

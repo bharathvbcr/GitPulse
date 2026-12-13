@@ -609,3 +609,55 @@ describe("brand logo style & palette appearance tokens", () => {
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
   });
 });
+
+describe("installAppearance: lazy customBackdrop gating", () => {
+  it("does not subscribe to customBackdrop when backdrop is none, builtin, or native_material is false", () => {
+    let subscriptions = 0;
+    let activeSubs = 0;
+    const customBackdrop = {
+      subscribe(run: (value: { status: "none" } | { status: "ready"; url: string }) => void) {
+        subscriptions += 1;
+        activeSubs += 1;
+        run({ status: "ready", url: "blob:still" });
+        return () => {
+          activeSubs -= 1;
+        };
+      },
+    };
+    const prefStore = writable(prefs({ backdrop: "none" }));
+    const themeStore = writable<"dark" | "light">("dark");
+    const platformStore = writable({ native_material: true });
+    const root = new FakeRoot();
+
+    const stop = installAppearance({
+      prefs: prefStore,
+      theme: themeStore,
+      platform: platformStore,
+      customBackdrop,
+      target: root,
+    });
+
+    expect(subscriptions).toBe(0);
+    expect(activeSubs).toBe(0);
+
+    // Built-in backdrop still performs zero custom storage queries.
+    prefStore.set(prefs({ backdrop: "neural" }));
+    expect(subscriptions).toBe(0);
+
+    // Switching to custom when native_material is false still performs zero queries.
+    platformStore.set({ native_material: false });
+    prefStore.set(prefs({ backdrop: "custom" }));
+    expect(subscriptions).toBe(0);
+
+    // Enabling native_material with backdrop === "custom" subscribes lazily.
+    platformStore.set({ native_material: true });
+    expect(subscriptions).toBe(1);
+    expect(activeSubs).toBe(1);
+    expect(root.values.get("--gp-backdrop")).toBe('url("blob:still")');
+
+    // Switching away from custom unsubscribes immediately.
+    prefStore.set(prefs({ backdrop: "none" }));
+    expect(activeSubs).toBe(0);
+    stop();
+  });
+});

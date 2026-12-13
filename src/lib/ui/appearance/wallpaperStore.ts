@@ -4,24 +4,27 @@
  * It does NOT live in the interface preferences: that blob is written whole to
  * localStorage on every change and its quota failure is swallowed, so a
  * megabyte data URL there would quietly stop every other preference from
- * saving. The image lives in IndexedDB as a Blob, and the window draws it
- * through an object URL (`img-src blob:` is already in the CSP), so no new
- * native command and no file path is involved.
+ * saving. The small JPEG still frame lives in IndexedDB so settings and idle
+ * windows render without touching the video file on disk.
  *
- * What is stored is never the picked file itself. The file is decoded by the
- * browser's image decoder and re-encoded through a canvas as a bounded JPEG:
- * metadata is gone, the size is capped, and an SVG (which is a document, not a
- * picture) is refused before it is decoded.
+ * What is stored for images is never the picked file itself. The file is
+ * decoded by the browser's image decoder and re-encoded through a canvas as a
+ * bounded JPEG: metadata is gone, the size is capped, and an SVG (which is a
+ * document, not a picture) is refused before it is decoded.
  *
- * A video is kept as picked (a browser cannot re-encode one), bounded by
- * `MAX_WALLPAPER_VIDEO_BYTES`, and accepted only once this window has decoded
- * its first frame: the decoder decides, not the MIME type, since WKWebView and
- * Chrome play different codecs. That frame is re-encoded like any image and
- * stored as the still, so a video wallpaper draws through the same image path
- * whenever it is not allowed to move. It plays from an object URL
- * (`media-src 'self' blob:`), muted, only when wallpaperMotion.ts says so.
+ * In Tauri, custom videos are probed and streamed directly to Waylode's
+ * app-data directory by Rust (`cmd_wallpaper_import_video`) without calling
+ * `file.arrayBuffer()` in the WebView, and played via the scoped
+ * `waylode-wallpaper://localhost/custom` HTTP Range protocol (`206 Partial
+ * Content`) with zero video Blob URLs created. Only the small JPEG still frame
+ * and metadata stay in IndexedDB; any legacy inline `video` ArrayBuffer left in
+ * `gitpulse-wallpaper` from older builds is stripped on first read after
+ * upgrade. Headless browser tests without Tauri IPC preserve the in-browser
+ * fallback.
  */
 import { readable, writable, type Readable } from "svelte/store";
+import { invoke } from "../../ipc/invoke";
+import { isTauri } from "../../platform";
 
 /** Largest file accepted before decoding. Big photos are fine; this bounds the decode. */
 export const MAX_WALLPAPER_SOURCE_BYTES = 40 * 1024 * 1024;
@@ -33,8 +36,12 @@ export const WALLPAPER_QUALITY = 0.86;
 export const WALLPAPER_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"] as const;
 /** Video types offered to the decoder; the decoder still has the last word. */
 export const WALLPAPER_VIDEO_TYPES = ["video/mp4", "video/webm", "video/quicktime"] as const;
-/** Largest video kept. It is stored as picked, so this bounds the IndexedDB entry. */
+/** Largest video kept on disk (and in browser fallback). */
 export const MAX_WALLPAPER_VIDEO_BYTES = 150 * 1024 * 1024;
+/** Native video decode caps enforced on import. */
+export const MAX_WALLPAPER_VIDEO_FPS = 30;
+export const MAX_WALLPAPER_VIDEO_DURATION_S = 60;
+export const MAX_WALLPAPER_VIDEO_BITRATE_MBPS = 12;
 /** Where the still is taken from: a hair past zero, so a decoded frame exists. */
 const FIRST_FRAME_SEEK_S = 0.05;
 /** How long that seek may take before the frame in hand is used. */
@@ -43,11 +50,35 @@ const SEEK_TIMEOUT_MS = 3_000;
 export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 15_000;
 /** What the file picker offers: every image and video type above. */
 export const WALLPAPER_ACCEPT = [...WALLPAPER_TYPES, ...WALLPAPER_VIDEO_TYPES].join(",");
+/** Image-only accept list for the WebView picker when native video import is active. */
+export const WALLPAPER_IMAGE_ACCEPT = WALLPAPER_TYPES.join(",");
+
+/** Scoped Tauri custom protocol URL for the active single-slot custom video. */
+export const SCOPED_WALLPAPER_VIDEO_URL =
+  /^(?:waylode-wallpaper:\/\/localhost|http:\/\/waylode-wallpaper\.localhost)\/custom(?:\?v=[0-9A-Za-z_-]+)?$/;
+
+export function isScopedWallpaperVideoUrl(value: unknown): value is string {
+  return typeof value === "string" && SCOPED_WALLPAPER_VIDEO_URL.test(value);
+}
 
 const DB_NAME = "gitpulse-wallpaper";
 const DB_VERSION = 1;
 const STORE = "images";
 const KEY = "custom";
+
+export interface NativeWallpaperVideoMeta {
+  readonly name: string;
+  readonly mime_type: string;
+  readonly size_bytes: number;
+  readonly width: number;
+  readonly height: number;
+  readonly duration_secs: number;
+  readonly fps: number;
+  readonly bitrate_bps: number;
+  readonly revision: string;
+  readonly saved_at: number;
+  readonly stream_url: string;
+}
 
 export interface StoredWallpaper {
   /**
@@ -65,13 +96,16 @@ export interface StoredWallpaper {
   readonly height: number;
   readonly savedAt: number;
   /**
-   * The video's bytes, when the wallpaper is one; `blob` is then its first
-   * frame. Bytes, like the still. Absent on every record saved before videos
-   * existed, which load as images.
+   * Legacy inline video bytes (used only in non-Tauri browser fallback;
+   * stripped from IndexedDB on first launch after upgrade in Tauri).
    */
   readonly video?: ArrayBuffer;
   /** The video's media type, so the bytes play back as what they are. */
   readonly videoType?: string;
+  /** Scoped Tauri range-streaming URL for a native disk-backed video wallpaper. */
+  readonly videoStreamUrl?: string;
+  /** Revision token matching the active disk-backed video file. */
+  readonly videoRevision?: string;
 }
 
 export type WallpaperState =
@@ -85,7 +119,7 @@ export type WallpaperState =
       readonly name: string;
       readonly width: number;
       readonly height: number;
-      /** The video's object URL, or null for an image. `url` is the still either way. */
+      /** The video's scoped protocol URL (or blob URL in browser fallback), or null for an image. */
       readonly videoUrl: string | null;
     };
 
@@ -152,11 +186,14 @@ async function reencode(file: Blob): Promise<{ blob: Blob; width: number; height
 
 /**
  * Decodes a video far enough to draw its first frame, and re-encodes that frame
- * as the still. Rejects when this window cannot decode the video at all, or
- * cannot within `VIDEO_FIRST_FRAME_TIMEOUT_MS`.
+ * as the still. Accepts either a scoped native stream URL (no Blob URL created)
+ * or a Blob (headless browser fallback).
  */
-async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; height: number }> {
-  const url = URL.createObjectURL(file);
+async function firstFrameFromSource(
+  source: string | Blob,
+): Promise<{ blob: Blob; width: number; height: number }> {
+  const createdBlobUrl = typeof source === "string" ? null : URL.createObjectURL(source);
+  const url = typeof source === "string" ? source : createdBlobUrl!;
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
@@ -180,6 +217,16 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
       video.src = url;
     });
     if (video.videoWidth === 0 || video.videoHeight === 0) throw new Error("it has no picture");
+    if (Math.max(video.videoWidth, video.videoHeight) > MAX_WALLPAPER_EDGE) {
+      throw new Error(
+        `resolution ${video.videoWidth}×${video.videoHeight} exceeds the ${MAX_WALLPAPER_EDGE}px maximum edge`,
+      );
+    }
+    if (Number.isFinite(video.duration) && video.duration > MAX_WALLPAPER_VIDEO_DURATION_S) {
+      throw new Error(
+        `duration (${video.duration.toFixed(1)}s) exceeds the ${MAX_WALLPAPER_VIDEO_DURATION_S}-second maximum`,
+      );
+    }
     // WebKit can report data loaded before any frame is decoded, and draws
     // black from it. A small seek and its `seeked` mean a decoded frame; a seek
     // that never lands within the bound draws whatever there is.
@@ -202,7 +249,7 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
     // Release the decoder before the URL.
     video.removeAttribute("src");
     video.load();
-    URL.revokeObjectURL(url);
+    if (createdBlobUrl !== null) URL.revokeObjectURL(createdBlobUrl);
   }
 }
 
@@ -263,32 +310,62 @@ async function withStore<T>(
   }
 }
 
-/** Whether an IndexedDB value is a wallpaper record, old (image only) or new. */
+/** Whether an IndexedDB value is a wallpaper record (image, native video, or legacy video). */
 export function isStored(value: unknown): value is StoredWallpaper {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Record<string, unknown>;
+  const validStill =
+    record.blob instanceof Blob ||
+    (record.blob instanceof ArrayBuffer && typeof record.blobType === "string" && record.blobType.startsWith("image/"));
+  const validLegacyVideo =
+    record.video === undefined ||
+    (record.video instanceof ArrayBuffer && typeof record.videoType === "string" && record.videoType.startsWith("video/"));
+  const validStreamVideo =
+    record.videoStreamUrl === undefined ||
+    (isScopedWallpaperVideoUrl(record.videoStreamUrl) &&
+      typeof record.videoType === "string" &&
+      record.videoType.startsWith("video/"));
   return (
-    (record.blob instanceof Blob ||
-      (record.blob instanceof ArrayBuffer && typeof record.blobType === "string" && record.blobType.startsWith("image/"))) &&
+    validStill &&
     typeof record.name === "string" &&
     typeof record.width === "number" &&
     typeof record.height === "number" &&
-    (record.video === undefined ||
-      (record.video instanceof ArrayBuffer && typeof record.videoType === "string" && record.videoType.startsWith("video/")))
+    validLegacyVideo &&
+    validStreamVideo
   );
+}
+
+/** Strips legacy inline `video` ArrayBuffer bytes so old IndexedDB buffers do not remain orphaned. */
+export function stripLegacyVideoBuffer(stored: StoredWallpaper): StoredWallpaper {
+  const stripped: StoredWallpaper = {
+    blob: stored.blob,
+    ...(stored.blobType !== undefined ? { blobType: stored.blobType } : {}),
+    name: stored.name,
+    width: stored.width,
+    height: stored.height,
+    savedAt: stored.savedAt,
+    ...(stored.videoStreamUrl !== undefined
+      ? {
+          videoStreamUrl: stored.videoStreamUrl,
+          videoType: stored.videoType,
+          ...(stored.videoRevision !== undefined ? { videoRevision: stored.videoRevision } : {}),
+        }
+      : {}),
+  };
+  return stripped;
 }
 
 // --- the store ---------------------------------------------------------------
 
 const state = writable<WallpaperState>({ status: "loading" });
 let currentUrl: string | null = null;
-let currentVideoUrl: string | null = null;
+let currentVideoBlobUrl: string | null = null;
 
 function publish(stored: StoredWallpaper | null): void {
   if (currentUrl !== null) URL.revokeObjectURL(currentUrl);
-  if (currentVideoUrl !== null) URL.revokeObjectURL(currentVideoUrl);
+  if (currentVideoBlobUrl !== null) URL.revokeObjectURL(currentVideoBlobUrl);
   currentUrl = null;
-  currentVideoUrl = null;
+  currentVideoBlobUrl = null;
   if (stored === null) {
     state.set({ status: "none" });
     return;
@@ -296,14 +373,21 @@ function publish(stored: StoredWallpaper | null): void {
   currentUrl = URL.createObjectURL(
     stored.blob instanceof Blob ? stored.blob : new Blob([stored.blob], { type: stored.blobType }),
   );
-  currentVideoUrl = stored.video ? URL.createObjectURL(new Blob([stored.video], { type: stored.videoType })) : null;
+  let videoUrl: string | null = null;
+  if (isScopedWallpaperVideoUrl(stored.videoStreamUrl)) {
+    videoUrl = stored.videoStreamUrl;
+  } else if (!isTauri() && stored.video instanceof ArrayBuffer) {
+    // Headless browser fallback only: never pin video Blob URLs in Tauri.
+    currentVideoBlobUrl = URL.createObjectURL(new Blob([stored.video], { type: stored.videoType }));
+    videoUrl = currentVideoBlobUrl;
+  }
   state.set({
     status: "ready",
     url: currentUrl,
     name: stored.name,
     width: stored.width,
     height: stored.height,
-    videoUrl: currentVideoUrl,
+    videoUrl,
   });
 }
 
@@ -313,7 +397,7 @@ function message(error: unknown): string {
 
 let loaded: Promise<void> | null = null;
 
-/** Reads the stored image once per page. Safe to call again; it returns the same load. */
+/** Reads the stored still frame and metadata once per page. Safe to call again; returns the same load. */
 export function loadWallpaper(): Promise<void> {
   if (loaded) return loaded;
   if (typeof window === "undefined" || typeof indexedDB === "undefined") {
@@ -322,7 +406,25 @@ export function loadWallpaper(): Promise<void> {
     return loaded;
   }
   loaded = withStore<unknown>("readonly", (store) => store.get(KEY))
-    .then((value) => publish(isStored(value) ? value : null))
+    .then(async (value) => {
+      if (!isStored(value)) {
+        publish(null);
+        return;
+      }
+      // On first launch after upgrade in Tauri, clear any orphaned legacy
+      // inline video ArrayBuffer from IndexedDB while keeping the still frame.
+      if (isTauri() && value.video !== undefined) {
+        const cleaned = stripLegacyVideoBuffer(value);
+        try {
+          await withStore("readwrite", (store) => store.put(cleaned, KEY));
+        } catch {
+          // Non-fatal: publish the cleaned record without pinning a video Blob URL.
+        }
+        publish(cleaned);
+        return;
+      }
+      publish(value);
+    })
     .catch((error: unknown) => state.set({ status: "unavailable", reason: message(error) }));
   return loaded;
 }
@@ -334,16 +436,102 @@ export const customWallpaper: Readable<WallpaperState> = readable<WallpaperState
   return stop;
 });
 
+/** Inspects native disk-backed video wallpaper metadata without reading the video payload. */
+export async function inspectNativeWallpaperVideo(): Promise<NativeWallpaperVideoMeta | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<NativeWallpaperVideoMeta | null>("cmd_wallpaper_inspect_video");
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Re-encodes and stores `file`, then publishes it. Resolves with a refusal the
- * settings row can show; it only throws for a defect, never for a bad file.
+ * Picks (or imports from `sourcePath`) a custom video wallpaper natively on
+ * disk via Tauri, probes its limits in Rust, extracts a small JPEG still frame
+ * via the scoped range protocol, and stores only the still + metadata in
+ * IndexedDB. Never calls `file.arrayBuffer()` in the WebView.
+ */
+export async function pickAndSaveNativeVideoWallpaper(
+  sourcePath?: string,
+): Promise<{ readonly ok: true; readonly cancelled?: boolean } | WallpaperRefusal> {
+  if (!isTauri()) {
+    return { ok: false, reason: "Native disk video import is only available in the Waylode desktop app." };
+  }
+  let meta: NativeWallpaperVideoMeta | null;
+  try {
+    meta = await invoke<NativeWallpaperVideoMeta | null>("cmd_wallpaper_import_video", {
+      sourcePath: sourcePath ?? null,
+    });
+  } catch (error) {
+    return { ok: false, reason: message(error) };
+  }
+  if (meta === null) {
+    return { ok: true, cancelled: true };
+  }
+  if (!isScopedWallpaperVideoUrl(meta.stream_url)) {
+    await invoke("cmd_wallpaper_delete_video").catch(() => {});
+    return { ok: false, reason: "Waylode returned an unexpected wallpaper stream URL." };
+  }
+
+  let encoded: { blob: Blob; width: number; height: number };
+  try {
+    encoded = await firstFrameFromSource(meta.stream_url);
+  } catch (error) {
+    await invoke("cmd_wallpaper_delete_video").catch(() => {});
+    return {
+      ok: false,
+      reason: `Couldn't use “${meta.name}” as a video wallpaper: ${message(error)}.`,
+    };
+  }
+
+  let still: ArrayBuffer;
+  try {
+    still = await encoded.blob.arrayBuffer();
+  } catch (error) {
+    await invoke("cmd_wallpaper_delete_video").catch(() => {});
+    return { ok: false, reason: `Couldn't read the encoded still frame: ${message(error)}` };
+  }
+
+  const stored: StoredWallpaper = {
+    blob: still,
+    blobType: encoded.blob.type || "image/jpeg",
+    name: meta.name.slice(0, 120),
+    width: encoded.width,
+    height: encoded.height,
+    savedAt: meta.saved_at || Date.now(),
+    videoStreamUrl: meta.stream_url,
+    videoType: meta.mime_type,
+    videoRevision: meta.revision,
+  };
+
+  try {
+    await withStore("readwrite", (store) => store.put(stored, KEY));
+  } catch (error) {
+    await invoke("cmd_wallpaper_delete_video").catch(() => {});
+    return { ok: false, reason: `Couldn't save the wallpaper: ${message(error)}` };
+  }
+  publish(stored);
+  return { ok: true };
+}
+
+/**
+ * Re-encodes and stores an image `file` (or a video in non-Tauri browser
+ * fallback), then publishes it. Resolves with a refusal the settings row can
+ * show; it only throws for a defect, never for a bad file.
  */
 export async function saveWallpaper(file: File): Promise<{ readonly ok: true } | WallpaperRefusal> {
   const allowed = checkWallpaperFile(file);
   if (!allowed.ok) return allowed;
+  if (allowed.kind === "video" && isTauri()) {
+    return {
+      ok: false,
+      reason: "Use “Choose video…” to import a custom video wallpaper directly on disk.",
+    };
+  }
   let encoded: { blob: Blob; width: number; height: number };
   try {
-    encoded = allowed.kind === "video" ? await firstFrame(file) : await reencode(file);
+    encoded = allowed.kind === "video" ? await firstFrameFromSource(file) : await reencode(file);
   } catch (error) {
     return {
       ok: false,
@@ -368,6 +556,7 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
     savedAt: Date.now(),
   };
   if (allowed.kind === "video") {
+    // Non-Tauri browser fallback only.
     try {
       stored = { ...stored, video: await file.arrayBuffer(), videoType: file.type };
     } catch (error) {
@@ -379,16 +568,27 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
   } catch (error) {
     return { ok: false, reason: `Couldn't save the wallpaper: ${message(error)}` };
   }
+  // Replacing a native video with a still image removes the old video file from app-data.
+  if (allowed.kind === "image" && isTauri()) {
+    await invoke("cmd_wallpaper_delete_video").catch(() => {});
+  }
   publish(stored);
   return { ok: true };
 }
 
-/** Forgets the stored image. */
+/** Forgets the stored image and deletes any native disk-backed video wallpaper. */
 export async function clearWallpaper(): Promise<{ readonly ok: true } | WallpaperRefusal> {
   try {
     await withStore("readwrite", (store) => store.delete(KEY));
   } catch (error) {
     return { ok: false, reason: `Couldn't remove the wallpaper: ${message(error)}` };
+  }
+  if (isTauri()) {
+    try {
+      await invoke("cmd_wallpaper_delete_video");
+    } catch (error) {
+      return { ok: false, reason: `Couldn't remove the wallpaper video: ${message(error)}` };
+    }
   }
   publish(null);
   return { ok: true };

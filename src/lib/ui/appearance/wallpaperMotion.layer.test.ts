@@ -211,13 +211,41 @@ describe("renderMotion", () => {
     expect(video.playCalls).toBe(1);
   });
 
-  it("never gives a style or a src a URL that is not our own data: or blob:", () => {
+  it("never gives a style or a src a URL that is not our own data:, blob:, or scoped waylode-wallpaper custom slot", () => {
     const doc = new FakeDocument();
     const hostile: MotionPlan = { kind: "video", key: "x", src: "https://evil.example/a.mp4", poster: 'blob:a"b' };
     renderMotion(asDoc(doc), hostile);
     const video = doc.layer()?.querySelector("video") as FakeElement;
     expect(video.src).toBe("");
     expect(video.poster).toBe("");
+    const traversal: MotionPlan = {
+      kind: "video",
+      key: "t",
+      src: "waylode-wallpaper://localhost/../etc/passwd",
+      poster: "blob:still",
+    };
+    renderMotion(asDoc(doc), traversal);
+    expect((doc.layer()?.querySelector("video") as FakeElement).src).toBe("");
+    const scoped: MotionPlan = {
+      kind: "video",
+      key: "s",
+      src: "waylode-wallpaper://localhost/custom?v=1700-4096",
+      poster: "blob:still",
+    };
+    renderMotion(asDoc(doc), scoped);
+    expect((doc.layer()?.querySelector("video") as FakeElement).src).toBe(
+      "waylode-wallpaper://localhost/custom?v=1700-4096",
+    );
+    const scopedWin: MotionPlan = {
+      kind: "video",
+      key: "sw",
+      src: "http://waylode-wallpaper.localhost/custom?v=1700-4096",
+      poster: "blob:still",
+    };
+    renderMotion(asDoc(doc), scopedWin);
+    expect((doc.layer()?.querySelector("video") as FakeElement).src).toBe(
+      "http://waylode-wallpaper.localhost/custom?v=1700-4096",
+    );
     const layers: MotionPlan = { kind: "builtin", key: "k", layers: [{ kind: "fade", url: "javascript:alert(1)", seconds: 1, delay: 0 }] };
     renderMotion(asDoc(doc), layers);
     expect(doc.layer()?.children).toHaveLength(0);
@@ -412,6 +440,62 @@ describe("installWallpaperMotion", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("does not subscribe to custom wallpaper when backdrop is none, motion is off, or window draws no wallpaper", () => {
+    let subscriptions = 0;
+    let activeSubs = 0;
+    const custom = {
+      subscribe(run: (value: WallpaperState) => void) {
+        subscriptions += 1;
+        activeSubs += 1;
+        run({
+          status: "ready",
+          url: "blob:still",
+          name: "clip.mp4",
+          width: 1920,
+          height: 1080,
+          videoUrl: "waylode-wallpaper://localhost/custom?v=1",
+        });
+        return () => {
+          activeSubs -= 1;
+        };
+      },
+    };
+    const doc = new FakeDocument();
+    const prefs = writable({ backdrop: "none", wallpaperMotion: false, reduceMotion: false });
+    const platform = writable({ native_material: true });
+    const pulses = writable<HostLoadPulse | null>(null);
+    const stop = installWallpaperMotion({
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      startPulse: vi.fn(),
+      doc: asDoc(doc),
+    } as unknown as MotionSources);
+
+    // Idle launch (backdrop none, motion off, no macos class): zero subscriptions.
+    expect(subscriptions).toBe(0);
+
+    // Even with custom + motion on, a non-drawing window (no html.macos) performs zero subscriptions.
+    prefs.set({ backdrop: "custom", wallpaperMotion: true, reduceMotion: false });
+    expect(subscriptions).toBe(0);
+
+    // Main window (html.macos) with motion off still performs zero subscriptions.
+    doc.documentElement.classes.add("macos");
+    prefs.set({ backdrop: "custom", wallpaperMotion: false, reduceMotion: false });
+    expect(subscriptions).toBe(0);
+
+    // Turning motion on for custom backdrop subscribes lazily.
+    prefs.set({ backdrop: "custom", wallpaperMotion: true, reduceMotion: false });
+    expect(subscriptions).toBe(1);
+    expect(activeSubs).toBe(1);
+
+    // Turning motion off unsubscribes immediately.
+    prefs.set({ backdrop: "custom", wallpaperMotion: false, reduceMotion: false });
+    expect(activeSubs).toBe(0);
+    stop();
   });
 
   it("calls a listener with the current state at once and stops calling it after it unsubscribes", () => {

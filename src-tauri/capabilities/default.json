@@ -496,6 +496,9 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-wallpaper-import-video",
+    "allow-cmd-wallpaper-inspect-video",
+    "allow-cmd-wallpaper-delete-video"
   ]
 }

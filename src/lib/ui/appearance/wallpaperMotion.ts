@@ -221,8 +221,9 @@ export function motionPlan(backdrop: BackdropId, custom: WallpaperState): Motion
 export const MOTION_ATTRIBUTE = "data-backdrop-motion";
 export const MOTION_LAYER_CLASS = "gp-wallpaper-motion";
 
-/** Only our own data: and blob: URLs reach a style or a src. */
-const SAFE_URL = /^(?:data:image\/svg\+xml,|blob:)[^"\\\s]*$/;
+/** Only our own data:, blob:, and scoped waylode-wallpaper custom slot URLs reach a style or a src. */
+const SAFE_URL =
+  /^(?:data:image\/svg\+xml,[^"\\\s]*|blob:[^"\\\s]*|(?:waylode-wallpaper:\/\/localhost|http:\/\/waylode-wallpaper\.localhost)\/custom(?:\?v=[0-9A-Za-z_-]+)?)$/;
 
 function releaseVideo(layer: Element): void {
   for (const video of layer.querySelectorAll("video")) {
@@ -367,49 +368,69 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   /** The video src this window refused to play; cleared when another is chosen. */
   let refusedSrc: string | null = null;
   let state = MOTION_IDLE;
+  let latestCustom: WallpaperState = { status: "none" };
+  let stopCustom: (() => void) | null = null;
+  let evaluating = false;
+
+  const syncCustomSubscription = (needsCustom: boolean) => {
+    if (needsCustom && stopCustom === null) {
+      stopCustom = sources.custom.subscribe((value) => {
+        latestCustom = value;
+        if (!evaluating) evaluate();
+      });
+    } else if (!needsCustom && stopCustom !== null) {
+      stopCustom();
+      stopCustom = null;
+      latestCustom = { status: "none" };
+    }
+  };
 
   const evaluate = () => {
-    const prefs = get(sources.prefs);
-    const custom = get(sources.custom);
-    const plan = motionPlan(prefs.backdrop, custom);
-    const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
-    // Only a window that draws the wallpaper moves it: the main window carries
-    // `html.macos` (main.ts); the menu-bar popover loads these stores but never
-    // draws a wallpaper, and must not decode a video nobody can see.
-    const drawsHere = get(sources.platform).native_material && root.classList.contains("macos");
-    if (wanted && plan !== null && drawsHere) sources.startPulse();
-    state = decideMotion(state, {
-      wanted,
-      moves: plan !== null,
-      nativeMaterial: drawsHere,
-      reduceMotion:
-        prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
-      reduceTransparency:
-        root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
-      visible: doc.visibilityState !== "hidden",
-      refused: plan?.kind === "video" && plan.src === refusedSrc,
-      pulse: get(sources.pulse),
-      pulseAgeMs: pulseAt === null ? null : Math.max(0, now() - pulseAt),
-      pulseSeq,
-    });
-    renderMotion(doc, state.play ? plan : null, (src) => {
-      refusedSrc = src;
-      evaluate();
-    });
-    setState(state);
-    // Expiry needs a clock only while movement is wanted.
-    if (wanted && plan !== null && drawsHere && stopTimer === null) {
-      stopTimer = createAdaptiveTimer(evaluate, EXPIRY_CHECK_MS, expiryHost(), { maxMs: EXPIRY_CHECK_MAX_MS });
-    } else if (!(wanted && plan !== null && drawsHere) && stopTimer !== null) {
-      stopTimer();
-      stopTimer = null;
+    evaluating = true;
+    try {
+      const prefs = get(sources.prefs);
+      const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
+      // Only a window that draws the wallpaper moves it: the main window carries
+      // `html.macos` (main.ts); the menu-bar popover loads these stores but never
+      // draws a wallpaper, and must not decode a video nobody can see.
+      const drawsHere = get(sources.platform).native_material && root.classList.contains("macos");
+      syncCustomSubscription(drawsHere && wanted && prefs.backdrop === "custom");
+      const plan = motionPlan(prefs.backdrop, latestCustom);
+      if (wanted && plan !== null && drawsHere) sources.startPulse();
+      state = decideMotion(state, {
+        wanted,
+        moves: plan !== null,
+        nativeMaterial: drawsHere,
+        reduceMotion:
+          prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
+        reduceTransparency:
+          root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
+        visible: doc.visibilityState !== "hidden",
+        refused: plan?.kind === "video" && plan.src === refusedSrc,
+        pulse: get(sources.pulse),
+        pulseAgeMs: pulseAt === null ? null : Math.max(0, now() - pulseAt),
+        pulseSeq,
+      });
+      renderMotion(doc, state.play ? plan : null, (src) => {
+        refusedSrc = src;
+        evaluate();
+      });
+      setState(state);
+      // Expiry needs a clock only while movement is wanted.
+      if (wanted && plan !== null && drawsHere && stopTimer === null) {
+        stopTimer = createAdaptiveTimer(evaluate, EXPIRY_CHECK_MS, expiryHost(), { maxMs: EXPIRY_CHECK_MAX_MS });
+      } else if (!(wanted && plan !== null && drawsHere) && stopTimer !== null) {
+        stopTimer();
+        stopTimer = null;
+      }
+    } finally {
+      evaluating = false;
     }
   };
 
   const stops: (() => void)[] = [];
   stops.push(sources.prefs.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
-  stops.push(sources.custom.subscribe(() => evaluate()));
   stops.push(
     sources.pulse.subscribe((pulse) => {
       if (pulse !== null) {
@@ -434,6 +455,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   }
   return () => {
     for (const stop of stops) stop();
+    stopCustom?.();
+    stopCustom = null;
     stopTimer?.();
     renderMotion(doc, null);
   };
