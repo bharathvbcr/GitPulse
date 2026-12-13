@@ -204,6 +204,37 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PrStatusCheck` in src-tauri/src/github/mod.rs. */
+export interface PrStatusCheck {
+  context: string;
+  state: string;
+  conclusion: string;
+  description: string;
+  target_url: string;
+}
+
+/** Mirrors `PrGateSummary` in src-tauri/src/github/mod.rs. */
+export interface PrGateSummary {
+  outcome: string;
+  blocking_count: number;
+  advisory_count: number;
+  changed_files: number;
+  affected_tests: number;
+  degraded_count: number;
+  sensitive_paths: number;
+  blast_radius_summary: string;
+  comment_url: string;
+}
+
+/** Mirrors `PrGateCheck` in src-tauri/src/github/mod.rs. */
+export interface PrGateCheck {
+  context: string;
+  state: string;
+  conclusion: string;
+  description: string;
+  target_url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +256,12 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Structured status checks extracted from `statusCheckRollup`. */
+  status_checks?: PrStatusCheck[];
+  /** Present only when `statusCheckRollup` contains `devcouncil/pr-gate`. */
+  pr_gate_check?: PrGateCheck | null;
+  /** Parsed sticky DevCouncil PR Gate Markdown summary comment, when present. */
+  pr_gate_summary?: PrGateSummary | null;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

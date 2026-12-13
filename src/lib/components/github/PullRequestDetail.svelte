@@ -23,6 +23,8 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { resolvePrGateView } from "../../github/prGate";
+  import { openExternal } from "../../desktop/openExternal";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -110,6 +112,16 @@
   });
 
   const open = $derived(detail?.state === "OPEN");
+  const prGate = $derived(resolvePrGateView(detail));
+
+  async function openGateLink(url: string | null) {
+    if (!url) return;
+    try {
+      await openExternal(url);
+    } catch (error) {
+      actionError = failure("open", "the PR Gate link", error);
+    }
+  }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -374,6 +386,55 @@
         />
       {/if}
     {:else}
+      <div
+        class="rounded-lg border border-edge bg-surface/60 px-2.5 py-2 space-y-1.5"
+        data-testid="pr-gate-card"
+        data-pr-gate-tone={prGate.tone}
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <span class="font-medium text-textPrimary">PR Gate</span>
+            <span class="gp-chip" data-tone={prGate.chipTone} data-testid="pr-gate-badge">
+              {prGate.label}
+            </span>
+          </div>
+          {#if prGate.linkUrl}
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-variant="ghost"
+              data-size="sm"
+              data-testid="pr-gate-link"
+              onclick={() => void openGateLink(prGate.linkUrl)}
+            >
+              {prGate.linkLabel} ↗
+            </button>
+          {/if}
+        </div>
+        {#if prGate.description}
+          <p class="text-meta text-textMuted leading-snug" data-testid="pr-gate-description">
+            {prGate.description}
+          </p>
+        {/if}
+        {#if prGate.summary}
+          <div
+            class="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-micro font-mono text-textMuted"
+            data-testid="pr-gate-summary"
+          >
+            {#if prGate.summary.outcome}
+              <span>outcome: {prGate.summary.outcome}</span>
+            {/if}
+            <span class={prGate.summary.blocking_count > 0 ? "text-danger" : ""}>
+              {prGate.summary.blocking_count} blocking
+            </span>
+            <span>{prGate.summary.advisory_count} advisory</span>
+            {#if prGate.summary.blast_radius_summary}
+              <span>{prGate.summary.blast_radius_summary}</span>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}

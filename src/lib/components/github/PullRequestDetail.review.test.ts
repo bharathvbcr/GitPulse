@@ -84,4 +84,14 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("renders a read-only PR Gate card in the Overview tab without altering Merge confirmation", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('data-testid="pr-gate-card"');
+    expect(prSource).toContain('data-testid="pr-gate-badge"');
+    expect(prSource).toContain('data-testid="pr-gate-link"');
+    expect(prSource).toContain('data-testid="pr-gate-summary"');
+    expect(prSource).toContain("resolvePrGateView(detail)");
+    expect(prSource).toContain("confirmAndRunPrAction");
+  });
 });

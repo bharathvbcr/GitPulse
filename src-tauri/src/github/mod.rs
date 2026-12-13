@@ -2797,6 +2797,42 @@ pub fn execute_outbox_update_issue(
 
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
+/// A single check entry extracted from `gh pr view --json statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrStatusCheck {
+    pub context: String,
+    pub state: String,
+    pub conclusion: String,
+    pub description: String,
+    pub target_url: String,
+}
+
+/// Sanitized metrics parsed from the sticky DevCouncil PR Gate Markdown comment
+/// (`<!-- devcouncil:pr-gate -->`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrGateSummary {
+    pub outcome: String,
+    pub blocking_count: u64,
+    pub advisory_count: u64,
+    pub changed_files: u64,
+    pub affected_tests: u64,
+    pub degraded_count: u64,
+    pub sensitive_paths: u64,
+    pub blast_radius_summary: String,
+    pub comment_url: String,
+}
+
+/// Remote `devcouncil/pr-gate` status check surfaced in `PullRequestDetail`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrGateCheck {
+    pub context: String,
+    /// Normalized verdict tone: `"success"`, `"failure"`, `"pending"`, or `"error"`.
+    pub state: String,
+    pub conclusion: String,
+    pub description: String,
+    pub target_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDetail {
     pub number: u64,
@@ -2823,10 +2859,22 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Structured status checks extracted from `statusCheckRollup`.
+    #[serde(default)]
+    pub status_checks: Vec<PrStatusCheck>,
+    /// Present only when `statusCheckRollup` contains a `devcouncil/pr-gate` entry.
+    #[serde(default)]
+    pub pr_gate_check: Option<PrGateCheck>,
+    /// Parsed sticky DevCouncil PR Gate Markdown summary comment, when present.
+    #[serde(default)]
+    pub pr_gate_summary: Option<PrGateSummary>,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+
+const DEVCOUNCIL_PR_GATE_CONTEXT: &str = "devcouncil/pr-gate";
+const DEVCOUNCIL_PR_GATE_STICKY_MARKER: &str = "<!-- devcouncil:pr-gate -->";
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2907,8 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    comments: Option<Value>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,8 +2920,257 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments",
     ]
+}
+
+fn sanitize_pr_external_url(raw: &str) -> String {
+    let cleaned = sanitize_gh_body(raw).trim().to_string();
+    if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+        cleaned
+    } else {
+        String::new()
+    }
+}
+
+fn extract_status_checks(value: &Option<Value>) -> Vec<PrStatusCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![v],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let context = obj
+            .get("context")
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_gh_body(s).trim().to_string())
+            .unwrap_or_default();
+        let state = obj
+            .get("state")
+            .or_else(|| obj.get("status"))
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_gh_body(s).trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let conclusion = obj
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_gh_body(s).trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_gh_body(s).trim().to_string())
+            .unwrap_or_default();
+        let target_url = obj
+            .get("targetUrl")
+            .or_else(|| obj.get("detailsUrl"))
+            .and_then(|v| v.as_str())
+            .map(sanitize_pr_external_url)
+            .unwrap_or_default();
+        if context.is_empty() && state.is_empty() && conclusion.is_empty() {
+            continue;
+        }
+        out.push(PrStatusCheck {
+            context,
+            state,
+            conclusion,
+            description,
+            target_url,
+        });
+    }
+    out
+}
+
+fn normalize_pr_gate_state(state: &str, conclusion: &str) -> &'static str {
+    let primary = if !conclusion.is_empty() {
+        conclusion
+    } else {
+        state
+    };
+    match primary {
+        "SUCCESS" => "success",
+        "FAILURE" | "ACTION_REQUIRED" | "TIMED_OUT" | "STARTUP_FAILURE" | "CANCELLED"
+        | "STALE" => "failure",
+        "ERROR" => "error",
+        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" => "pending",
+        // Never infer a passing gate from empty, neutral, skipped, or unknown states.
+        _ => "error",
+    }
+}
+
+fn extract_pr_gate_check(checks: &[PrStatusCheck]) -> Option<PrGateCheck> {
+    let entry = checks
+        .iter()
+        .rev()
+        .find(|c| c.context.eq_ignore_ascii_case(DEVCOUNCIL_PR_GATE_CONTEXT))?;
+    let normalized = normalize_pr_gate_state(&entry.state, &entry.conclusion);
+    Some(PrGateCheck {
+        context: entry.context.clone(),
+        state: normalized.to_string(),
+        conclusion: if !entry.conclusion.is_empty() {
+            entry.conclusion.clone()
+        } else {
+            entry.state.clone()
+        },
+        description: entry.description.clone(),
+        target_url: entry.target_url.clone(),
+    })
+}
+
+fn comment_is_trusted_pr_gate_bot(comment: &serde_json::Map<String, Value>) -> bool {
+    let Some(author) = comment.get("author").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if author
+        .get("is_bot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let login = author
+        .get("login")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        login.as_str(),
+        "github-actions" | "github-actions[bot]" | "devcouncil" | "devcouncil[bot]"
+    ) || login.ends_with("[bot]")
+}
+
+fn parse_markdown_metric_u64(line: &str, label: &str) -> Option<u64> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.trim_matches('|').split('|').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if parts[0].trim().eq_ignore_ascii_case(label) {
+        return parts[1].trim().parse::<u64>().ok();
+    }
+    None
+}
+
+fn parse_pr_gate_outcome_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("- **Outcome:**")?;
+    let first_tick = rest.find('`')?;
+    let after_first = &rest[first_tick + 1..];
+    let second_tick = after_first.find('`')?;
+    let outcome = after_first[..second_tick].trim();
+    if outcome.is_empty() {
+        None
+    } else {
+        Some(outcome.to_ascii_lowercase())
+    }
+}
+
+fn extract_pr_gate_summary(comments: &Option<Value>) -> Option<PrGateSummary> {
+    let raw = comments.as_ref()?;
+    let list: Vec<&Value> = match raw {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(map) => map
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_default(),
+        _ => return None,
+    };
+
+    for item in list.into_iter().rev() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if !comment_is_trusted_pr_gate_bot(obj) {
+            continue;
+        }
+        let Some(raw_body) = obj.get("body").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !raw_body.contains(DEVCOUNCIL_PR_GATE_STICKY_MARKER) {
+            continue;
+        }
+        let clean = sanitize_gh_body(raw_body);
+        let mut outcome = String::new();
+        let mut changed_files = 0u64;
+        let mut blocking_count = 0u64;
+        let mut advisory_count = 0u64;
+        let mut degraded_count = 0u64;
+        let mut sensitive_paths = 0u64;
+        let mut affected_tests = 0u64;
+
+        for line in clean.lines() {
+            if outcome.is_empty() {
+                if let Some(parsed) = parse_pr_gate_outcome_line(line) {
+                    outcome = parsed;
+                    continue;
+                }
+            }
+            if let Some(v) = parse_markdown_metric_u64(line, "Changed files") {
+                changed_files = v;
+            } else if let Some(v) = parse_markdown_metric_u64(line, "Blocking findings") {
+                blocking_count = v;
+            } else if let Some(v) = parse_markdown_metric_u64(line, "Advisory findings") {
+                advisory_count = v;
+            } else if let Some(v) = parse_markdown_metric_u64(line, "Degraded checks") {
+                degraded_count = v;
+            } else if let Some(v) =
+                parse_markdown_metric_u64(line, "Sensitive config/workflow paths")
+            {
+                sensitive_paths = v;
+            } else if let Some(v) =
+                parse_markdown_metric_u64(line, "Affected test files (DevMap)")
+            {
+                affected_tests = v;
+            }
+        }
+
+        let mut blast_parts = vec![
+            format!(
+                "{changed_files} changed {}",
+                if changed_files == 1 { "file" } else { "files" }
+            ),
+            format!(
+                "{affected_tests} affected {}",
+                if affected_tests == 1 { "test" } else { "tests" }
+            ),
+        ];
+        if sensitive_paths > 0 {
+            blast_parts.push(format!(
+                "{sensitive_paths} sensitive {}",
+                if sensitive_paths == 1 { "path" } else { "paths" }
+            ));
+        }
+        let comment_url = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(sanitize_pr_external_url)
+            .unwrap_or_default();
+
+        return Some(PrGateSummary {
+            outcome,
+            blocking_count,
+            advisory_count,
+            changed_files,
+            affected_tests,
+            degraded_count,
+            sensitive_paths,
+            blast_radius_summary: blast_parts.join(" · "),
+            comment_url,
+        });
+    }
+    None
 }
 
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
@@ -2888,6 +3187,9 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let status_checks = extract_status_checks(&pr.status_check_rollup);
+    let pr_gate_check = extract_pr_gate_check(&status_checks);
+    let pr_gate_summary = extract_pr_gate_summary(&pr.comments);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2907,6 +3209,9 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        status_checks,
+        pr_gate_check,
+        pr_gate_summary,
     })
 }
 
@@ -4343,7 +4648,202 @@ mod tests {
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+        assert!(detail.pr_gate_check.is_none());
+        assert!(detail.pr_gate_summary.is_none());
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_devcouncil_pr_gate_states() {
+        let base_pr = |rollup: serde_json::Value| {
+            serde_json::json!({
+                "number": 42,
+                "title": "Add PR Gate card",
+                "state": "OPEN",
+                "url": "https://github.com/acme/repo/pull/42",
+                "isDraft": false,
+                "author": {"login": "ada"},
+                "headRefName": "feat/pr-gate",
+                "baseRefName": "main",
+                "headRefOid": "a".repeat(40),
+                "body": "Body",
+                "additions": 10,
+                "deletions": 2,
+                "changedFiles": 3,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": null,
+                "statusCheckRollup": rollup,
+                "comments": []
+            })
+        };
+
+        // 1. Passing status context
+        let pass = parse_pr_view(
+            base_pr(serde_json::json!([
+                {
+                    "context": "devcouncil/pr-gate",
+                    "state": "SUCCESS",
+                    "description": "Passed (0 blocking, 1 advisory)\u{202E}",
+                    "targetUrl": "https://github.com/acme/repo/actions/runs/100"
+                }
+            ]))
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let gate = pass.pr_gate_check.expect("expected passing pr_gate_check");
+        assert_eq!(gate.context, "devcouncil/pr-gate");
+        assert_eq!(gate.state, "success");
+        assert_eq!(gate.description, "Passed (0 blocking, 1 advisory)");
+        assert_eq!(
+            gate.target_url,
+            "https://github.com/acme/repo/actions/runs/100"
+        );
+
+        // 2. Failing check run (uses name/status/conclusion/detailsUrl)
+        let fail = parse_pr_view(
+            base_pr(serde_json::json!([
+                {
+                    "name": "devcouncil/pr-gate",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "description": "Blocked: 2 blocking findings",
+                    "detailsUrl": "https://github.com/acme/repo/runs/101"
+                }
+            ]))
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let gate = fail.pr_gate_check.expect("expected failing pr_gate_check");
+        assert_eq!(gate.state, "failure");
+        assert_eq!(gate.conclusion, "FAILURE");
+        assert_eq!(gate.target_url, "https://github.com/acme/repo/runs/101");
+
+        // 3. Error state and unsafe URL rejection
+        let err = parse_pr_view(
+            base_pr(serde_json::json!([
+                {
+                    "context": "devcouncil/pr-gate",
+                    "state": "ERROR",
+                    "description": "Degraded: devmap timed out",
+                    "targetUrl": "javascript:alert(1)"
+                }
+            ]))
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let gate = err.pr_gate_check.expect("expected error pr_gate_check");
+        assert_eq!(gate.state, "error");
+        assert_eq!(gate.target_url, "");
+
+        // 4. Pending state
+        let pending = parse_pr_view(
+            base_pr(serde_json::json!([
+                {
+                    "context": "devcouncil/pr-gate",
+                    "state": "PENDING",
+                    "description": "Running static verification"
+                }
+            ]))
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pending.pr_gate_check.unwrap().state, "pending");
+
+        // 5. Missing / null / empty rollup never infers a pass
+        let missing = parse_pr_view(base_pr(serde_json::Value::Null).to_string().as_bytes()).unwrap();
+        assert!(missing.pr_gate_check.is_none());
+        let empty = parse_pr_view(base_pr(serde_json::json!([])).to_string().as_bytes()).unwrap();
+        assert!(empty.pr_gate_check.is_none());
+        let other_only = parse_pr_view(
+            base_pr(serde_json::json!([
+                {"context": "ci/build", "state": "SUCCESS"}
+            ]))
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(other_only.pr_gate_check.is_none());
+        assert_eq!(other_only.status_checks.len(), 1);
+    }
+
+    #[test]
+    fn parse_pr_view_parses_sticky_pr_gate_comment_and_ignores_spoofed_user_comments() {
+        let sticky_md = concat!(
+            "<!-- devcouncil:pr-gate -->\n",
+            "### DevCouncil PR Gate: Blocked\n\n",
+            "- **Outcome:** `failure` (`devcouncil/pr-gate`)\n",
+            "- **Commit:** `abcdef123456`\n",
+            "- **Mode:** `enforce`\n\n",
+            "| Metric | Count |\n",
+            "| --- | ---: |\n",
+            "| Changed files | 4 |\n",
+            "| Blocking findings | 2 |\n",
+            "| Advisory findings | 3 |\n",
+            "| Author `allow-stub` markers | 0 |\n",
+            "| Degraded checks | 1 |\n",
+            "| Sensitive config/workflow paths | 1 |\n",
+            "| Affected test files (DevMap) | 5 |\n"
+        );
+        let spoof_md = concat!(
+            "<!-- devcouncil:pr-gate -->\n",
+            "- **Outcome:** `success` (`devcouncil/pr-gate`)\n",
+            "| Blocking findings | 0 |\n"
+        );
+        let json = serde_json::json!({
+            "number": 7,
+            "title": "Test sticky comment",
+            "state": "OPEN",
+            "url": "https://github.com/acme/repo/pull/7",
+            "isDraft": false,
+            "author": {"login": "mallory"},
+            "headRefName": "feat",
+            "baseRefName": "main",
+            "headRefOid": "c".repeat(40),
+            "body": "",
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 4,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "reviewDecision": null,
+            "statusCheckRollup": [],
+            "comments": [
+                {
+                    "author": {"login": "github-actions"},
+                    "body": sticky_md,
+                    "url": "https://github.com/acme/repo/pull/7#issuecomment-123"
+                },
+                {
+                    "author": {"login": "mallory"},
+                    "body": spoof_md,
+                    "url": "https://github.com/acme/repo/pull/7#issuecomment-999"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        let summary = detail
+            .pr_gate_summary
+            .expect("expected trusted bot sticky PR Gate summary");
+        assert_eq!(summary.outcome, "failure");
+        assert_eq!(summary.changed_files, 4);
+        assert_eq!(summary.blocking_count, 2);
+        assert_eq!(summary.advisory_count, 3);
+        assert_eq!(summary.degraded_count, 1);
+        assert_eq!(summary.sensitive_paths, 1);
+        assert_eq!(summary.affected_tests, 5);
+        assert_eq!(
+            summary.blast_radius_summary,
+            "4 changed files · 5 affected tests · 1 sensitive path"
+        );
+        assert_eq!(
+            summary.comment_url,
+            "https://github.com/acme/repo/pull/7#issuecomment-123"
+        );
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.
