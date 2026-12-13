@@ -425,6 +425,49 @@ describe("installAppearance", () => {
     store.set(prefs({ density: "compact" }));
     expect(root.attributes.get("data-density")).toBe("comfortable");
   });
+
+  it("does not subscribe to customBackdrop when backdrop is not custom or native_material is false", () => {
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ backdrop: "none" }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    let subscriptions = 0;
+    let activeSubscriptions = 0;
+    const customBackdrop = {
+      subscribe(run: (value: { status: "ready"; url: string }) => void) {
+        subscriptions += 1;
+        activeSubscriptions += 1;
+        run({ status: "ready", url: "blob:still" });
+        return () => {
+          activeSubscriptions -= 1;
+        };
+      },
+    };
+    const stop = installAppearance({ prefs: store, theme, platform, customBackdrop, target: root });
+    expect(subscriptions).toBe(0);
+    expect(activeSubscriptions).toBe(0);
+
+    // Built-in backdrop does not subscribe either.
+    store.set(prefs({ backdrop: "neural" }));
+    expect(subscriptions).toBe(0);
+
+    // Custom backdrop without native_material does not subscribe.
+    platform.set({ native_material: false });
+    store.set(prefs({ backdrop: "custom" }));
+    expect(subscriptions).toBe(0);
+
+    // Enabling native_material with custom backdrop subscribes and applies the still.
+    platform.set({ native_material: true });
+    expect(subscriptions).toBe(1);
+    expect(activeSubscriptions).toBe(1);
+    expect(root.values.get("--gp-backdrop")).toBe('url("blob:still")');
+
+    // Switching back to none unsubscribes from customBackdrop.
+    store.set(prefs({ backdrop: "none" }));
+    expect(activeSubscriptions).toBe(0);
+
+    stop();
+  });
 });
 
 describe("the wallpaper", () => {

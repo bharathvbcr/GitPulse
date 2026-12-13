@@ -156,6 +156,7 @@ describe("decideMotion: the reader and the window win over the host", () => {
     ["Reduce Motion", { reduceMotion: true }, "reduce-motion"],
     ["a hidden window", { visible: false }, "hidden"],
     ["a video this window refused to play", { refused: true }, "refused"],
+    ["a compact host under elevated memory pressure", { videoLeaseDenied: true }, "compact-pressure"],
   ];
   for (const [label, change, reason] of cases) {
     it(`${label} stops it on a quiet, plugged-in host`, () => {
@@ -185,7 +186,7 @@ describe("motionReasonText", () => {
   });
 
   it("has a line for every reason a reader can see", () => {
-    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
+    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "compact-pressure", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
       expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
     }
   });
@@ -201,15 +202,16 @@ describe("motionPlan", () => {
     if (base !== -1) expect(plan.layers[base].url).toBe(builtinBackdropUrl(id));
   });
 
-  it("plays a custom video over its still, and has nothing for a custom image or none", () => {
+  it("plays a custom video over its still when leased, and has nothing for a custom image or none", () => {
     const ready = { status: "ready" as const, url: "blob:still", name: "loop.mp4", width: 10, height: 10 };
-    expect(motionPlan("custom", { ...ready, videoUrl: "blob:video" })).toEqual({
+    expect(motionPlan("custom", { ...ready, hasVideo: true }, "blob:video")).toEqual({
       kind: "video",
       key: "blob:video",
       src: "blob:video",
       poster: "blob:still",
     });
-    expect(motionPlan("custom", { ...ready, videoUrl: null })).toBeNull();
+    expect(motionPlan("custom", { ...ready, hasVideo: true }, null)).toBeNull();
+    expect(motionPlan("custom", { ...ready, hasVideo: false }, "blob:video")).toBeNull();
     expect(motionPlan("none", { status: "none" })).toBeNull();
     expect(motionPlan("custom", { status: "loading" })).toBeNull();
   });

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
 import {
+  allowWallpaperVideoLease,
   applyResourceBudgets,
   bindResourceBudgets,
   COMPACT_BUDGETS,
@@ -171,5 +172,21 @@ describe("prewarmTabLimit", () => {
     expect(prewarmTabLimit({ tier: "roomy" }, "warn")).toBe(0);
     expect(prewarmTabLimit({ tier: "roomy" }, "critical")).toBe(0);
     expect(prewarmTabLimit({ tier: "roomy" }, "unavailable")).toBe(1);
+  });
+});
+
+describe("allowWallpaperVideoLease", () => {
+  it("rejects video leases on compact (or unknown) hosts under elevated memory pressure", () => {
+    expect(allowWallpaperVideoLease({ tier: "compact" }, "warn")).toBe(false);
+    expect(allowWallpaperVideoLease({ tier: "compact" }, "critical")).toBe(false);
+    expect(allowWallpaperVideoLease(null, "warn")).toBe(false);
+    expect(allowWallpaperVideoLease(null, "critical")).toBe(false);
+  });
+
+  it("allows video leases on compact hosts when pressure is normal or unavailable, and on standard/roomy hosts", () => {
+    expect(allowWallpaperVideoLease({ tier: "compact" }, "normal")).toBe(true);
+    expect(allowWallpaperVideoLease({ tier: "compact" }, "unavailable")).toBe(true);
+    expect(allowWallpaperVideoLease({ tier: "standard" }, "warn")).toBe(true);
+    expect(allowWallpaperVideoLease({ tier: "roomy" }, "critical")).toBe(true);
   });
 });

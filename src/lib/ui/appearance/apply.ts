@@ -18,7 +18,7 @@
  *   `color/guard.ts`) and never around it. A colour the guard moved is reported;
  *   one it refuses is replaced by the nearest preset and reported.
  */
-import { derived, writable, type Readable } from "svelte/store";
+import { writable, type Readable } from "svelte/store";
 import { isDensity, type Density } from "./density";
 import {
   ACCENTS,
@@ -712,8 +712,6 @@ const floorStore = writable<number>(0);
 /** The material floor the last plan measured, for the intensity slider's minimum. */
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
-const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
-
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
   readonly theme: Readable<Appearance>;
@@ -731,25 +729,80 @@ export interface AppearanceSources {
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
-  const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
-      prefs,
-      theme,
-      nativeMaterial: platform.native_material,
-      customBackdrop,
-    }),
-  );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+
+  let currentPrefs: AppearancePrefs | null = null;
+  let currentTheme: Appearance | null = null;
+  let currentPlatform: { readonly native_material: boolean } | null = null;
+  let currentCustom: CustomBackdrop = { status: "none" };
+  let customStop: (() => void) | null = null;
+  let ready = false;
+
+  const applyCurrent = () => {
+    if (!ready || !currentPrefs || !currentTheme || !currentPlatform) return;
+    const plan = planAppearance(currentPrefs, {
+      theme: currentTheme,
+      nativeMaterial: currentPlatform.native_material,
+      customBackdrop: currentCustom,
+    });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
     setAccentOverride(plan.accentOverride);
     writeAppearance(plan, target);
-    applyAccent(prefs.accent, theme, target);
+    applyAccent(currentPrefs.accent, currentTheme, target);
     setUserTransparencyReduced(plan.transparencyReduced);
     noteStore.set(plan.notes);
-  });
+  };
+
+  const syncCustomSubscription = () => {
+    const wantsCustom = Boolean(
+      sources.customBackdrop &&
+      currentPrefs?.backdrop === "custom" &&
+      currentPlatform?.native_material,
+    );
+    if (wantsCustom && customStop === null && sources.customBackdrop) {
+      let syncing = true;
+      customStop = sources.customBackdrop.subscribe((value) => {
+        currentCustom = value;
+        if (!syncing) applyCurrent();
+      });
+      syncing = false;
+    } else if (!wantsCustom && customStop !== null) {
+      customStop();
+      customStop = null;
+      currentCustom = { status: "none" };
+    }
+  };
+
+  const stops: (() => void)[] = [];
+  stops.push(
+    sources.prefs.subscribe((value) => {
+      currentPrefs = value;
+      syncCustomSubscription();
+      applyCurrent();
+    }),
+  );
+  stops.push(
+    sources.theme.subscribe((value) => {
+      currentTheme = value;
+      applyCurrent();
+    }),
+  );
+  stops.push(
+    sources.platform.subscribe((value) => {
+      currentPlatform = value;
+      syncCustomSubscription();
+      applyCurrent();
+    }),
+  );
+  ready = true;
+  syncCustomSubscription();
+  applyCurrent();
+
+  return () => {
+    customStop?.();
+    customStop = null;
+    for (const stop of stops) stop();
+  };
 }
 

@@ -70,6 +70,21 @@ export function prewarmTabLimit(
   return PREWARM_TABS[profile.tier] ?? 0;
 }
 
+/**
+ * Whether this host may lease a custom video wallpaper for playback.
+ * On a `compact` host (8 GiB or less, or an unknown profile treated as compact),
+ * elevated memory pressure (`warn` or `critical`) rejects the video lease so the
+ * still frame stays up and zero video bytes are allocated in RAM.
+ */
+export function allowWallpaperVideoLease(
+  profile: { tier: keyof typeof PREWARM_TABS } | null,
+  pressure: "normal" | "warn" | "critical" | "unavailable",
+): boolean {
+  const tier = profile?.tier ?? "compact";
+  if (tier === "compact" && (pressure === "warn" || pressure === "critical")) return false;
+  return true;
+}
+
 /** The consumers a profile sizes, each through the one bound it already has. */
 export interface ResourceBudgetTargets {
   slots: { setCap(cap: number): void };

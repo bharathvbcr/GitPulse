@@ -1,10 +1,15 @@
 <script lang="ts">
   import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
+  import { allowWallpaperVideoLease } from "../resourceBudgets";
+  import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
   import {
+    MAX_WALLPAPER_EDGE,
+    MAX_WALLPAPER_VIDEO_BITRATE_BPS,
     MAX_WALLPAPER_VIDEO_BYTES,
+    MAX_WALLPAPER_VIDEO_DURATION_S,
     WALLPAPER_ACCEPT,
     clearWallpaper,
     customWallpaper,
@@ -39,7 +44,12 @@
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);
   const motionLine = $derived(prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null);
-  const isVideo = $derived(custom.status === "ready" && custom.videoUrl !== null);
+  const isVideo = $derived(custom.status === "ready" && custom.hasVideo);
+  const compactVideoBlocked = $derived(
+    isVideo &&
+      prefs.backdrop === "custom" &&
+      !allowWallpaperVideoLease($resourceProfile, $hostPressure),
+  );
 
   function choose(id: BackdropId) {
     failure = "";
@@ -222,13 +232,22 @@
       >
         {motionLine}
       </p>
+    {:else if compactVideoBlocked}
+      <p
+        class="text-meta text-textMuted"
+        role="status"
+        data-wallpaper-motion-status="compact-pressure"
+      >
+        Still: custom video playback is paused on this compact memory profile while memory pressure is elevated.
+      </p>
     {/if}
   </div>
 
   <p class="text-micro text-textMuted">
     Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any
-    desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
-    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are
-    kept on this computer only.
+    desktop. An image is resized to at most {MAX_WALLPAPER_EDGE} pixels; a video (MP4, WebM or MOV, up to
+    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB, {MAX_WALLPAPER_EDGE}px, {MAX_WALLPAPER_VIDEO_DURATION_S}s,
+    {MAX_WALLPAPER_VIDEO_BITRATE_BPS / 1_000_000} Mbps) plays muted and shows its first frame whenever it is still. Both
+    are kept on this computer only.
   </p>
 </div>

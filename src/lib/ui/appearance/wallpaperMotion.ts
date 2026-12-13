@@ -22,15 +22,23 @@
  * app.css moves with transform and opacity only, or the reader's video,
  * muted and looping, whose poster is the stored still. `data-backdrop-motion`
  * on the root hands the picture from `body` to the layer; the layer's first
- * frame is the still, so the hand-over is not visible. When movement stops the
- * video is paused and its decoder released, and the layer is removed.
+ * frame is the still, so the hand-over is not visible. Custom video bytes are
+ * leased lazily via `acquireWallpaperVideoUrl` only once playback is permitted;
+ * when movement stops the video is paused, its decoder is released, and the
+ * video object URL is revoked immediately via `releaseWallpaperVideoUrl`.
  */
 import { get, type Readable } from "svelte/store";
+import { allowWallpaperVideoLease } from "../../resourceBudgets";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
-import type { WallpaperState } from "./wallpaperStore";
+import {
+  acquireWallpaperVideoUrl,
+  releaseWallpaperVideoUrl,
+  type VideoLeaseOptions,
+  type WallpaperState,
+} from "./wallpaperStore";
 
 /** Load per logical core at or under which the host counts as quiet. */
 export const QUIET_LOAD = 0.5;
@@ -65,6 +73,7 @@ export type MotionReason =
   | "reduce-motion"
   | "hidden"
   | "refused"
+  | "compact-pressure"
   | "unknown"
   | "sensing-off"
   | "battery"
@@ -84,6 +93,8 @@ export interface MotionInputs {
   readonly visible: boolean;
   /** This window refused to play the chosen video (an autoplay policy, an unplayable file). */
   readonly refused: boolean;
+  /** Compact resource-profile host with elevated memory pressure rejected custom video playback. */
+  readonly videoLeaseDenied?: boolean;
   readonly pulse: HostLoadPulse | null;
   /** Milliseconds since the last pulse arrived, or null when none has. */
   readonly pulseAgeMs: number | null;
@@ -146,6 +157,7 @@ export function decideMotion(prev: MotionState, input: MotionInputs): MotionStat
   if (input.reduceMotion) return held("reduce-motion");
   if (!input.visible) return held("hidden");
   if (input.refused) return held("refused");
+  if (input.videoLeaseDenied) return held("compact-pressure");
   return host.room ? { ...base, play: true, reason: "playing" } : held(host.reason);
 }
 
@@ -170,6 +182,8 @@ export function motionReasonText(state: MotionState): string | null {
       return "Still while the window is hidden.";
     case "refused":
       return "Still: this window wouldn't play the video, so its first frame is shown instead.";
+    case "compact-pressure":
+      return "Still: custom video playback is paused on this compact memory profile while memory pressure is elevated.";
     case "unknown":
       return "Still: the power source or system load can't be read right now, so it doesn't move.";
     case "sensing-off":
@@ -198,8 +212,18 @@ export interface MotionLayerPlan {
   readonly delay: number;
 }
 
-/** What the layer draws for a wallpaper choice, or null when it has no motion. */
-export function motionPlan(backdrop: BackdropId, custom: WallpaperState): MotionPlan | null {
+/** Whether a wallpaper selection has motion capability (without requiring a video lease). */
+export function hasMotionWallpaper(backdrop: BackdropId, custom: WallpaperState): boolean {
+  if (isBuiltinBackdrop(backdrop)) return true;
+  return backdrop === "custom" && custom.status === "ready" && custom.hasVideo;
+}
+
+/** What the layer draws for a wallpaper choice, or null when it has no motion or no leased video URL yet. */
+export function motionPlan(
+  backdrop: BackdropId,
+  custom: WallpaperState,
+  videoUrl: string | null = null,
+): MotionPlan | null {
   if (isBuiltinBackdrop(backdrop)) {
     return {
       kind: "builtin",
@@ -212,8 +236,8 @@ export function motionPlan(backdrop: BackdropId, custom: WallpaperState): Motion
       })),
     };
   }
-  if (backdrop === "custom" && custom.status === "ready" && custom.videoUrl !== null) {
-    return { kind: "video", key: custom.videoUrl, src: custom.videoUrl, poster: custom.url };
+  if (backdrop === "custom" && custom.status === "ready" && custom.hasVideo && videoUrl !== null) {
+    return { kind: "video", key: videoUrl, src: videoUrl, poster: custom.url };
   }
   return null;
 }
@@ -224,11 +248,13 @@ export const MOTION_LAYER_CLASS = "gp-wallpaper-motion";
 /** Only our own data: and blob: URLs reach a style or a src. */
 const SAFE_URL = /^(?:data:image\/svg\+xml,|blob:)[^"\\\s]*$/;
 
-function releaseVideo(layer: Element): void {
+function releaseVideo(layer: Element, onRelease: (src: string) => void = releaseWallpaperVideoUrl): void {
   for (const video of layer.querySelectorAll("video")) {
+    const src = video.getAttribute("src");
     video.pause();
     video.removeAttribute("src");
     video.load();
+    if (src) onRelease(src);
   }
 }
 
@@ -274,13 +300,14 @@ export function renderMotion(
   doc: Document,
   plan: MotionPlan | null,
   onRefused: (src: string) => void = () => {},
+  onReleaseVideo: (src: string) => void = releaseWallpaperVideoUrl,
 ): void {
   const root = doc.documentElement;
   const existing = doc.querySelector(`body > .${MOTION_LAYER_CLASS}`);
   if (plan === null) {
     root.removeAttribute(MOTION_ATTRIBUTE);
     if (existing) {
-      releaseVideo(existing);
+      releaseVideo(existing, onReleaseVideo);
       existing.remove();
     }
     return;
@@ -288,7 +315,7 @@ export function renderMotion(
   const key = plan.kind === "video" ? "video" : plan.key;
   let layer = existing as HTMLElement | null;
   if (layer && (layer.dataset.wallpaperMotion !== key || (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))) {
-    releaseVideo(layer);
+    releaseVideo(layer, onReleaseVideo);
     layer.remove();
     layer = null;
   }
@@ -323,8 +350,14 @@ export interface MotionSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
+  /** Optional host resource profile for compact-tier memory pressure gating. */
+  readonly profile?: Readable<{ readonly tier: "compact" | "standard" | "roomy" } | null>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
   readonly startPulse: () => void;
+  /** Leases a custom video Blob URL on demand. Defaults to `acquireWallpaperVideoUrl`. */
+  readonly acquireVideoUrl?: (options?: VideoLeaseOptions) => Promise<string | null>;
+  /** Releases a leased custom video Blob URL. Defaults to `releaseWallpaperVideoUrl`. */
+  readonly releaseVideoUrl?: (url?: string | null) => void;
   readonly doc?: Document | null;
   readonly now?: () => number;
 }
@@ -355,6 +388,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   // No document, or a stand-in without a real root (a unit test's stub): nothing to draw on.
   if (!doc || typeof doc.documentElement?.getAttribute !== "function") return () => {};
   const now = sources.now ?? (() => Date.now());
+  const acquireVideo = sources.acquireVideoUrl ?? acquireWallpaperVideoUrl;
+  const releaseVideoLease = sources.releaseVideoUrl ?? releaseWallpaperVideoUrl;
   const root = doc.documentElement;
   const view = doc.defaultView;
   const media = (query: string) => (view && typeof view.matchMedia === "function" ? view.matchMedia(query) : null);
@@ -364,43 +399,129 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   let pulseAt: number | null = null;
   let pulseSeq = 0;
   let stopTimer: (() => void) | null = null;
-  /** The video src this window refused to play; cleared when another is chosen. */
-  let refusedSrc: string | null = null;
+  /** The still URL of the custom video this window refused to play; cleared when another is chosen. */
+  let refusedStillUrl: string | null = null;
   let state = MOTION_IDLE;
+  let customState: WallpaperState = { status: "none" };
+  let customStop: (() => void) | null = null;
+  let leasedUrl: string | null = null;
+  let leasedStillUrl: string | null = null;
+  let acquiringLease = false;
+  let leaseToken = 0;
+  let disposed = false;
+
+  const onReleaseVideo = (src: string) => {
+    if (leasedUrl === src) {
+      leasedUrl = null;
+      leasedStillUrl = null;
+    }
+    releaseVideoLease(src);
+  };
+
+  const releaseActiveLease = () => {
+    leaseToken += 1;
+    acquiringLease = false;
+    if (leasedUrl !== null) {
+      const url = leasedUrl;
+      leasedUrl = null;
+      leasedStillUrl = null;
+      releaseVideoLease(url);
+    }
+  };
 
   const evaluate = () => {
+    if (disposed) return;
     const prefs = get(sources.prefs);
-    const custom = get(sources.custom);
-    const plan = motionPlan(prefs.backdrop, custom);
-    const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
+    const platform = get(sources.platform);
     // Only a window that draws the wallpaper moves it: the main window carries
     // `html.macos` (main.ts); the menu-bar popover loads these stores but never
     // draws a wallpaper, and must not decode a video nobody can see.
-    const drawsHere = get(sources.platform).native_material && root.classList.contains("macos");
-    if (wanted && plan !== null && drawsHere) sources.startPulse();
+    const drawsHere = platform.native_material && root.classList.contains("macos");
+    const needsCustom = prefs.backdrop === "custom" && drawsHere;
+    if (needsCustom && customStop === null) {
+      let syncing = true;
+      customStop = sources.custom.subscribe((val) => {
+        customState = val;
+        if (!syncing) evaluate();
+      });
+      syncing = false;
+    } else if (!needsCustom && customStop !== null) {
+      customStop();
+      customStop = null;
+      customState = { status: "none" };
+    }
+
+    const isCustomVideo = prefs.backdrop === "custom" && customState.status === "ready" && customState.hasVideo;
+    // If the underlying custom wallpaper changed while a video lease was active, drop the stale lease.
+    if (leasedUrl !== null && (!isCustomVideo || (customState.status === "ready" && customState.url !== leasedStillUrl))) {
+      renderMotion(doc, null, () => {}, onReleaseVideo);
+      releaseActiveLease();
+    }
+
+    const moves = hasMotionWallpaper(prefs.backdrop, customState);
+    const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
+    const pulse = get(sources.pulse);
+    const profile = sources.profile ? get(sources.profile) : null;
+    const videoLeaseDenied = isCustomVideo && pulse !== null && !allowWallpaperVideoLease(profile, pulse.pressure);
+    if (wanted && moves && drawsHere) sources.startPulse();
+
     state = decideMotion(state, {
       wanted,
-      moves: plan !== null,
+      moves,
       nativeMaterial: drawsHere,
       reduceMotion:
         prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
       reduceTransparency:
         root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
       visible: doc.visibilityState !== "hidden",
-      refused: plan?.kind === "video" && plan.src === refusedSrc,
-      pulse: get(sources.pulse),
+      refused: isCustomVideo && customState.status === "ready" && customState.url === refusedStillUrl,
+      videoLeaseDenied,
+      pulse,
       pulseAgeMs: pulseAt === null ? null : Math.max(0, now() - pulseAt),
       pulseSeq,
     });
-    renderMotion(doc, state.play ? plan : null, (src) => {
-      refusedSrc = src;
+
+    const onRefused = () => {
+      if (customState.status === "ready") refusedStillUrl = customState.url;
       evaluate();
-    });
+    };
+
+    if (!state.play) {
+      leaseToken += 1;
+      acquiringLease = false;
+      renderMotion(doc, null, onRefused, onReleaseVideo);
+      // If a lease existed without a mounted <video> (e.g. before doc.body existed), release it too.
+      if (leasedUrl !== null) releaseActiveLease();
+    } else if (isCustomVideo && customState.status === "ready") {
+      if (leasedUrl !== null) {
+        renderMotion(doc, motionPlan(prefs.backdrop, customState, leasedUrl), onRefused, onReleaseVideo);
+      } else if (!acquiringLease) {
+        acquiringLease = true;
+        const token = ++leaseToken;
+        const stillUrl = customState.url;
+        void acquireVideo({ profile, pressure: pulse?.pressure }).then((url) => {
+          if (token === leaseToken) acquiringLease = false;
+          if (url === null) return;
+          if (disposed || token !== leaseToken || !state.play) {
+            releaseVideoLease(url);
+            return;
+          }
+          leasedUrl = url;
+          leasedStillUrl = stillUrl;
+          renderMotion(doc, motionPlan(prefs.backdrop, customState, url), onRefused, onReleaseVideo);
+        });
+      }
+    } else {
+      // Built-in backdrop.
+      if (leasedUrl !== null) releaseActiveLease();
+      renderMotion(doc, motionPlan(prefs.backdrop, customState), onRefused, onReleaseVideo);
+    }
+
     setState(state);
     // Expiry needs a clock only while movement is wanted.
-    if (wanted && plan !== null && drawsHere && stopTimer === null) {
+    if (wanted && moves && drawsHere && stopTimer === null) {
       stopTimer = createAdaptiveTimer(evaluate, EXPIRY_CHECK_MS, expiryHost(), { maxMs: EXPIRY_CHECK_MAX_MS });
-    } else if (!(wanted && plan !== null && drawsHere) && stopTimer !== null) {
+    } else if (!(wanted && moves && drawsHere) && stopTimer !== null) {
       stopTimer();
       stopTimer = null;
     }
@@ -409,7 +530,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const stops: (() => void)[] = [];
   stops.push(sources.prefs.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
-  stops.push(sources.custom.subscribe(() => evaluate()));
+  if (sources.profile) {
+    stops.push(sources.profile.subscribe(() => evaluate()));
+  }
   stops.push(
     sources.pulse.subscribe((pulse) => {
       if (pulse !== null) {
@@ -433,8 +556,12 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     stops.push(() => observer.disconnect());
   }
   return () => {
+    disposed = true;
+    customStop?.();
+    customStop = null;
     for (const stop of stops) stop();
     stopTimer?.();
-    renderMotion(doc, null);
+    renderMotion(doc, null, () => {}, onReleaseVideo);
+    releaseActiveLease();
   };
 }

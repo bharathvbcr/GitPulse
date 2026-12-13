@@ -146,7 +146,7 @@ const asDoc = (doc: FakeDocument) => doc as unknown as Document;
 
 const NONE: WallpaperState = { status: "none" };
 const READY_VIDEO: WallpaperState = {
-  status: "ready", url: "blob:still", name: "clip.mp4", width: 10, height: 10, videoUrl: "blob:video",
+  status: "ready", url: "blob:still", name: "clip.mp4", width: 10, height: 10, hasVideo: true, videoType: "video/mp4",
 };
 
 describe("renderMotion", () => {
@@ -198,7 +198,7 @@ describe("renderMotion", () => {
 
   it("builds a muted looping video with its poster and source, and starts it", () => {
     const doc = new FakeDocument();
-    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO));
+    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO, "blob:video"));
     const layer = doc.layer();
     expect(layer?.dataset.wallpaperMotion).toBe("video");
     const video = layer?.querySelector("video") as FakeElement;
@@ -207,7 +207,7 @@ describe("renderMotion", () => {
     expect(video.src).toBe("blob:video");
     expect(video.playCalls).toBe(1);
     // A running video is not started again by the next evaluation.
-    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO));
+    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO, "blob:video"));
     expect(video.playCalls).toBe(1);
   });
 
@@ -223,19 +223,22 @@ describe("renderMotion", () => {
     expect(doc.layer()?.children).toHaveLength(0);
   });
 
-  it("releases the video's decoder when its layer goes, and rebuilds for a different source", () => {
+  it("releases the video's decoder and revokes its lease when its layer goes, and rebuilds for a different source", () => {
     const doc = new FakeDocument();
-    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO));
+    const released: string[] = [];
+    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO, "blob:video"), undefined, (src) => released.push(src));
     const first = doc.layer()?.querySelector("video") as FakeElement;
-    renderMotion(asDoc(doc), motionPlan("custom", { ...READY_VIDEO, videoUrl: "blob:other" }));
+    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO, "blob:other"), undefined, (src) => released.push(src));
     expect(first.pauses).toBe(1);
     expect(first.loads).toBe(1);
     expect(first.getAttribute("src")).toBeNull();
+    expect(released).toEqual(["blob:video"]);
     const second = doc.layer()?.querySelector("video") as FakeElement;
     expect(second).not.toBe(first);
-    renderMotion(asDoc(doc), null);
+    renderMotion(asDoc(doc), null, undefined, (src) => released.push(src));
     expect(second.pauses).toBe(1);
     expect(second.loads).toBe(1);
+    expect(released).toEqual(["blob:video", "blob:other"]);
   });
 
   it("reports a refused play by its source, and ignores an aborted one", async () => {
@@ -247,7 +250,7 @@ describe("renderMotion", () => {
       el.playRejection = new DOMException("no", "NotAllowedError");
       return el;
     };
-    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO), refused);
+    renderMotion(asDoc(doc), motionPlan("custom", READY_VIDEO, "blob:video"), refused);
     await Promise.resolve();
     await Promise.resolve();
     expect(refused).toHaveBeenCalledExactlyOnceWith("blob:video");
@@ -260,7 +263,7 @@ describe("renderMotion", () => {
       el.playRejection = new DOMException("removed", "AbortError");
       return el;
     };
-    renderMotion(asDoc(doc2), motionPlan("custom", READY_VIDEO), aborted);
+    renderMotion(asDoc(doc2), motionPlan("custom", READY_VIDEO, "blob:video"), aborted);
     await Promise.resolve();
     await Promise.resolve();
     expect(aborted).not.toHaveBeenCalled();
@@ -271,18 +274,58 @@ describe("installWallpaperMotion", () => {
   const pulse = (over: Partial<HostLoadPulse> = {}) =>
     ({ enabled: true, state: "fresh", power: "ac", thermal: "nominal", pressure: "normal", compressor_thrash: false, load_per_core: 0.1, ...over }) as unknown as HostLoadPulse;
 
-  function setup(over: { backdrop?: string; custom?: WallpaperState } = {}) {
+  function setup(over: {
+    backdrop?: string;
+    wallpaperMotion?: boolean;
+    nativeMaterial?: boolean;
+    custom?: WallpaperState;
+    profile?: { tier: "compact" | "standard" | "roomy" } | null;
+  } = {}) {
     const doc = new FakeDocument();
     doc.documentElement.classes.add("macos");
-    const prefs = writable({ backdrop: over.backdrop ?? "neural", wallpaperMotion: true, reduceMotion: false });
-    const platform = writable({ native_material: true });
+    const prefs = writable({
+      backdrop: over.backdrop ?? "neural",
+      wallpaperMotion: over.wallpaperMotion ?? true,
+      reduceMotion: false,
+    });
+    const platform = writable({ native_material: over.nativeMaterial ?? true });
     const custom = writable<WallpaperState>(over.custom ?? NONE);
     const pulses = writable<HostLoadPulse | null>(null);
+    const profile = writable<{ tier: "compact" | "standard" | "roomy" } | null>(over.profile ?? { tier: "roomy" });
     let time = 1_000;
     const startPulse = vi.fn();
-    const sources = { prefs, platform, custom, pulse: pulses, startPulse, doc: asDoc(doc), now: () => time } as unknown as MotionSources;
+    let leaseSeq = 0;
+    const acquireVideoUrl = vi.fn(async () => {
+      leaseSeq += 1;
+      return `blob:leased-${leaseSeq}`;
+    });
+    const releaseVideoUrl = vi.fn();
+    const sources = {
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      profile,
+      startPulse,
+      acquireVideoUrl,
+      releaseVideoUrl,
+      doc: asDoc(doc),
+      now: () => time,
+    } as unknown as MotionSources;
     const stop = installWallpaperMotion(sources);
-    return { doc, prefs, platform, custom, pulses, startPulse, stop, advance: (ms: number) => { time += ms; } };
+    return {
+      doc,
+      prefs,
+      platform,
+      custom,
+      pulses,
+      profile,
+      startPulse,
+      acquireVideoUrl,
+      releaseVideoUrl,
+      stop,
+      advance: (ms: number) => { time += ms; },
+    };
   }
 
   beforeEach(() => vi.useFakeTimers());
@@ -424,6 +467,74 @@ describe("installWallpaperMotion", () => {
     const count = seen.length;
     t.prefs.update((p) => ({ ...p, wallpaperMotion: false }));
     expect(seen).toHaveLength(count);
+    t.stop();
+  });
+
+  it("does not subscribe to customWallpaper when backdrop is not custom or native_material is false", () => {
+    const doc = new FakeDocument();
+    doc.documentElement.classes.add("macos");
+    const prefs = writable({ backdrop: "none", wallpaperMotion: false, reduceMotion: false });
+    const platform = writable({ native_material: true });
+    const pulses = writable<HostLoadPulse | null>(null);
+    let subscriptions = 0;
+    const custom = {
+      subscribe(run: (val: WallpaperState) => void) {
+        subscriptions += 1;
+        run(READY_VIDEO);
+        return () => {};
+      },
+    };
+    const stop = installWallpaperMotion({
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      startPulse: vi.fn(),
+      doc: asDoc(doc),
+    } as unknown as MotionSources);
+    expect(subscriptions).toBe(0);
+
+    // Switching to custom while native_material is false still skips subscribing.
+    platform.set({ native_material: false });
+    prefs.set({ backdrop: "custom", wallpaperMotion: true, reduceMotion: false });
+    expect(subscriptions).toBe(0);
+
+    // Enabling native_material with custom backdrop subscribes once.
+    platform.set({ native_material: true });
+    expect(subscriptions).toBe(1);
+    stop();
+  });
+
+  it("leases custom video URL only once playback starts and revokes it synchronously on the same tick when stopping", async () => {
+    const t = setup({ backdrop: "custom", wallpaperMotion: true, custom: READY_VIDEO });
+    // Before QUIET_PULSES, no lease is acquired.
+    for (let i = 0; i < QUIET_PULSES - 1; i += 1) t.pulses.set(pulse());
+    expect(t.acquireVideoUrl).not.toHaveBeenCalled();
+
+    // Final quiet pulse permits playback -> mints one lease.
+    t.pulses.set(pulse());
+    expect(t.acquireVideoUrl).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.doc.layer()?.querySelector("video")?.getAttribute("src")).toBe("blob:leased-1");
+
+    // Switching to battery stops motion and releases the URL on the exact same tick (no microtask wait).
+    t.pulses.set(pulse({ power: "battery" }));
+    expect(t.doc.layer()).toBeNull();
+    expect(t.releaseVideoUrl).toHaveBeenCalledExactlyOnceWith("blob:leased-1");
+    t.stop();
+  });
+
+  it("rejects custom video playback on compact hosts under elevated memory pressure", () => {
+    const t = setup({
+      backdrop: "custom",
+      wallpaperMotion: true,
+      custom: READY_VIDEO,
+      profile: { tier: "compact" },
+    });
+    t.pulses.set(pulse({ pressure: "warn" }));
+    expect(get(wallpaperMotionState).play).toBe(false);
+    expect(get(wallpaperMotionState).reason).toBe("compact-pressure");
+    expect(t.acquireVideoUrl).not.toHaveBeenCalled();
     t.stop();
   });
 });
