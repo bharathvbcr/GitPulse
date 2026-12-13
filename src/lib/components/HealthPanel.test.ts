@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { withoutHtmlComments } from "../testing/markup";
 import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
 import { HEALTH_SECTIONS } from "../health/sections";
 
@@ -171,9 +172,9 @@ describe("HealthPanel missing-code-map notice", () => {
 describe("HealthPanel status consolidation", () => {
   it("keeps only the compact summary tone chip in PageHeader without duplicate GitHub alert counts", () => {
     const headerStart = source.indexOf('<PageHeader title="Health">');
-    const headerMeta = source
-      .slice(headerStart, source.indexOf("{#snippet actions()}", headerStart))
-      .replace(/<!--[\s\S]*?-->/g, "");
+    const headerMeta = withoutHtmlComments(
+      source.slice(headerStart, source.indexOf("{#snippet actions()}", headerStart)),
+    );
     expect(headerMeta).toContain("{toneLabel(summary.tone)}");
     expect(headerMeta).not.toContain("openDependabotCount");
     expect(headerMeta).not.toContain("openCodeScanningCount");

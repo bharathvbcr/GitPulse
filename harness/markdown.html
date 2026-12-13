@@ -227,11 +227,11 @@
           cards[0].getAttribute("type") === "button" &&
           cards[0].getAttribute("data-media-kind") === "audio" &&
           cards[0].getAttribute("data-withheld-media-src") === "https://media.example.com/clip.mp3" &&
-          cards[0].textContent.includes("media.example.com") &&
+          cards[0].querySelector(".gp-md-media-name")?.textContent === "media.example.com" &&
           cards[0].textContent.includes("Load") &&
           cards[1].getAttribute("data-media-kind") === "video" &&
           cards[1].getAttribute("data-withheld-media-src") === "https://video.example.com/demo.mp4" &&
-          cards[1].textContent.includes("video.example.com") &&
+          cards[1].querySelector(".gp-md-media-name")?.textContent === "video.example.com" &&
           cards[1].textContent.includes("Load");
       });
       check("a local repository media file renders as a click-to-play card", () => {

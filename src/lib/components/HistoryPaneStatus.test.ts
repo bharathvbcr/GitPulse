@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { withoutHtmlComments } from "../testing/markup";
 import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
 
 describe("HistoryPaneStatus", () => {
@@ -59,6 +60,6 @@ describe("HistoryPaneStatus", () => {
     const { body } = render(HistoryPaneStatus, {
       props: { state: { kind: "ready" } },
     });
-    expect(body.replace(/<!--[\s\S]*?-->/g, "").trim()).toBe("");
+    expect(withoutHtmlComments(body).trim()).toBe("");
   });
 });

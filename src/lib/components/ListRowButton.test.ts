@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createRawSnippet } from "svelte";
 import { render } from "svelte/server";
+import { withoutHtmlComments } from "../testing/markup";
 import ListRowButton from "./ListRowButton.svelte";
 
 const labelSnippet = (text: string) =>
@@ -16,7 +17,7 @@ describe("ListRowButton", () => {
         children: labelSnippet("src/app.ts"),
       },
     });
-    const trimmed = body.replace(/<!--[\s\S]*?-->/g, "").trim();
+    const trimmed = withoutHtmlComments(body).trim();
     expect(trimmed).toMatch(/^<button\b[^>]*type="button"[^>]*>/);
     expect(trimmed).toMatch(/<\/button>$/);
     expect(trimmed).toContain("gp-row");

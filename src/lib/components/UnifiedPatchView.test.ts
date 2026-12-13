@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { renderedText } from "../testing/markup";
 import UnifiedPatchView from "./UnifiedPatchView.svelte";
 import { splitUnifiedPatch, unifiedPatchFileFromPrEntry } from "../diff/unifiedPatch";
 import {
@@ -228,7 +229,7 @@ describe("UnifiedPatchView", () => {
     // Viewed file starts collapsed while unviewed file starts expanded.
     // Rows are syntax-highlighted, so a line is spread over token spans:
     // compare the text a reader sees, not the markup.
-    const text = body.replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]+>/g, "");
+    const text = renderedText(body);
     expect(text).not.toContain("const b = 3;");
     expect(text).toContain("return 42;");
   });
