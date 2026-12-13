@@ -35,6 +35,16 @@ This notice explains both what Waylode **never transmits** off your machine and 
 
 ---
 
+## 2b. Opt-In Referral Installation Confirmation
+
+- **Default:** **Off**. Never runs automatically in the background or on startup, and requires no sign-in or cloud account.
+- **When explicitly triggered by the user:** Waylode sends a single confirmation payload to the fixed build-time HTTPS referral confirmation endpoint without opening a relay socket.
+- **Wire allowlist (strictly 4 fields):** `ref_code` (opaque referral token), `ephemeral_pub_key` (single-use cryptographic public key generated per claim, never derived from hardware IDs or OS keychain identity), `signature` (detached cryptographic signature over canonical claim bytes), and coarse `app_version` (`MAJOR.MINOR.PATCH` only, with no prerelease tag, commit SHA, dirty flag, username, or path).
+- **Zero-PII safeguards:** `specs/003-primary-and-labs-editions/contracts/referral-signal.schema.json` sets `additionalProperties: false` and locks `default_enabled: false`, `requires_sign_in: false`, and `auto_background_send: false`, rejecting unknown keys, PII, email addresses, usernames, repository paths or hashes, hardware IDs, and credential tokens.
+- **Verified in CI:** `scripts/referral-privacy-contract.test.ts` verifies the wire allowlist schema, `edition-boundary.schema.json` privacy locks, and adversarial payload rejections.
+
+---
+
 ## 3. Local-Only Operational Metrics (On-Device Only)
 
 Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics"* in internal type names. All of these are strictly **on-device** operational signals and are never uploaded or reported to Waylode:
@@ -54,7 +64,7 @@ Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics
 You can verify these contracts locally:
 
 ```bash
-bun test scripts/update-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
+bun test scripts/update-privacy-contract.test.ts scripts/referral-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
 bun test scripts/dev-port.test.ts
 ```
 

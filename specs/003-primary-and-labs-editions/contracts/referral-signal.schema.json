@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitpulse.vbcr.dev/schemas/referral-signal.schema.json",
+  "title": "Waylode Primary Opt-In Referral Signal Contract",
+  "description": "Strict wire allowlist and privacy invariants for opt-in referral installation confirmation in Waylode Primary. Confirmation is off by default, requires explicit user action, needs no sign-in or cloud account, opens no relay socket, and carries zero PII, repository paths, hardware IDs, or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "payload",
+    "invariants"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "payload": {
+      "$ref": "#/$defs/referral_wire_payload"
+    },
+    "invariants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "default_enabled",
+        "requires_sign_in",
+        "auto_background_send"
+      ],
+      "properties": {
+        "default_enabled": {
+          "type": "boolean",
+          "const": false,
+          "description": "Referral installation confirmation is strictly off by default."
+        },
+        "requires_sign_in": {
+          "type": "boolean",
+          "const": false,
+          "description": "Waylode Primary referral confirmation never requires a cloud account or sign-in."
+        },
+        "auto_background_send": {
+          "type": "boolean",
+          "const": false,
+          "description": "Referral confirmation never runs automatically in the background or on startup."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "referral_wire_payload": {
+      "title": "Referral Confirmation Wire Payload",
+      "description": "Allowlisted wire payload for a single user-initiated referral installation confirmation. Unknown properties are rejected.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref_code",
+        "ephemeral_pub_key",
+        "signature",
+        "app_version"
+      ],
+      "properties": {
+        "ref_code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{5,31}$",
+          "description": "Opaque referral token string with strict length and URL-safe character limits."
+        },
+        "ephemeral_pub_key": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 43,
+          "pattern": "^[A-Za-z0-9_-]{43}$",
+          "description": "Single-use unpadded base64url-encoded 32-byte Ed25519 public key generated per claim; never derived from hardware IDs or OS keychain identity."
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 86,
+          "maxLength": 86,
+          "pattern": "^[A-Za-z0-9_-]{86}$",
+          "description": "Detached unpadded base64url-encoded 64-byte Ed25519 signature over the canonical claim bytes."
+        },
+        "app_version": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 24,
+          "pattern": "^(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})$",
+          "description": "Coarse MAJOR.MINOR.PATCH release version with no prerelease tag, commit SHA, dirty flag, OS username, or path."
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "schema_version": 1,
+      "payload": {
+        "ref_code": "wyl_9a8b7c6d5e4f",
+        "ephemeral_pub_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signature": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "app_version": "0.2.0"
+      },
+      "invariants": {
+        "default_enabled": false,
+        "requires_sign_in": false,
+        "auto_background_send": false
+      }
+    }
+  ]
+}
