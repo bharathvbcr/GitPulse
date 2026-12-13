@@ -21,3 +21,29 @@ Before you ask, these answer most questions:
 A bug report that names the Waylode version, the platform, what you did, what
 you expected and what happened gets a fix sooner. Waylode is maintained by one
 person, so replies can take a few days; see [GOVERNANCE.md](GOVERNANCE.md).
+
+## Pseudonymous support bundles & opaque Support ID
+
+You do not need to expose a personal GitHub login, email address, or cloud
+account ID to share diagnostics or crash artifacts:
+
+- **Opaque Support ID (`sup_…`):** Waylode Primary generates a random local
+  pseudonymous `support_id` and stores it on disk with `0600` permissions —
+  completely offline with zero network requests. When signed into opt-in
+  Waylode Labs, the same opaque `support_id` is bound to your local Labs
+  account state snapshot (`account-state.json`).
+- **View, copy, or rotate in Settings:** Open **Settings → Diagnostics** to
+  view your `support_id`, copy it in one click, or click **Rotate ID** to
+  generate a fresh local token offline and unlink future exports from earlier
+  support threads.
+- **Export a redacted bundle locally:** Click **Export Redacted Diagnostics
+  Bundle** in Settings, or **Export local crash bundle** in the crash dialog
+  (no `gh` CLI authentication required). Every exported JSON/ZIP bundle embeds
+  your opaque `support_id` and automatically scrubs secrets/credentials, home
+  directories and OS usernames, email addresses, and provider-prefixed account
+  IDs (`gh:`, `g:`, `oidc:`).
+- **Sharing with `gh` CLI is opt-in:** If you choose **Post with my GitHub
+  account** in the crash dialog, Waylode warns you that posting through `gh`
+  reveals your personal GitHub login. To stay pseudonymous, export the local
+  redacted bundle instead and reference only your `support_id`.
+
