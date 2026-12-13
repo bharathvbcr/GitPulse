@@ -2,18 +2,23 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { get } from "svelte/store";
 import { render } from "svelte/server";
 import TerminalIncidentsSection from "../components/health/TerminalIncidentsSection.svelte";
 import {
   MAX_INCIDENTS_SHOWN,
   describeSender,
   mergeIncident,
+  resetTerminalIncidentsForTest,
+  setTerminalIncidentsStateForTest,
+  terminalIncidentsStore,
 } from "./terminalIncidents";
 import { setSessionLedgerViewForTest, type SessionLedgerOffer } from "../terminal/sessionLedger";
 import type { TerminalIncident } from "../terminal/incident";
 
 afterEach(() => {
   setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0 });
+  resetTerminalIncidentsForTest();
 });
 
 const incident = (id: string, at_ms: number, over: Partial<TerminalIncident> = {}): TerminalIncident => ({
@@ -131,5 +136,22 @@ describe("terminal incidents", () => {
     expect(body).toContain("unreadable");
     expect(body).toContain('data-testid="health-ledger-row-error"');
     expect(body).toContain("Recorded working directory /missing/cwd no longer exists.");
+  });
+
+  it("shares incidents and load errors through terminalIncidentsStore so HealthPanel and TerminalIncidentsSection stay in sync", () => {
+    setTerminalIncidentsStateForTest({
+      incidents: [incident("inc-shared", 1_700_000_000_000, { sender: { pid: 4321, name: "killall" } })],
+      loadError: "Couldn't watch terminal incidents. listener failed",
+      loaded: true,
+    });
+
+    const snapshot = get(terminalIncidentsStore);
+    expect(snapshot.incidents).toHaveLength(1);
+    expect(snapshot.loadError).toBe("Couldn't watch terminal incidents. listener failed");
+    expect(snapshot.loaded).toBe(true);
+
+    const { body } = render(TerminalIncidentsSection);
+    expect(body).toContain("killall[4321]");
+    expect(body).toContain("Couldn't watch terminal incidents. listener failed");
   });
 });

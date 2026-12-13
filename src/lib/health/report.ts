@@ -177,12 +177,22 @@ export function coverageGap(report: DepsHealthReport): string | null {
  * terminal control inside an advisory title or a path cannot start a new
  * line of the report.
  */
+export interface FormatHealthReportOptions {
+  /**
+   * When true, omit the trailing dependency-only all-clear/incomplete
+   * conclusion so a composite full-page report can emit a single verdict
+   * covering every Health domain.
+   */
+  omitConclusion?: boolean;
+}
+
 export function formatHealthReport(
   report: DepsHealthReport,
   repoPath?: string | null,
   dependabot?: DependabotReport | null,
   codeScanning?: CodeScanningReport | null,
   deadCode?: DeadCodeReport | null,
+  options?: FormatHealthReportOptions,
 ): string {
   const out: string[] = [];
   out.push("# Dependency health report");
@@ -398,17 +408,19 @@ export function formatHealthReport(
     }
   }
 
-  const nothingReported =
-    report.issues.length === 0 &&
-    report.vulnerabilities.length === 0 &&
-    report.outdated.length === 0 &&
-    (!dependabot?.available || dependabot.alerts.length === 0) &&
-    (!codeScanning?.available || codeScanning.alerts.length === 0) &&
-    deadItems.length === 0;
-  if (nothingReported && skipped.length === 0 && auditComplete) {
-    out.push("", "No issues, vulnerabilities or outdated packages were reported.");
-  } else if (nothingReported && !auditComplete) {
-    out.push("", "No reportable findings were collected; local audit coverage is incomplete.");
+  if (!options?.omitConclusion) {
+    const nothingReported =
+      report.issues.length === 0 &&
+      report.vulnerabilities.length === 0 &&
+      report.outdated.length === 0 &&
+      (!dependabot?.available || dependabot.alerts.length === 0) &&
+      (!codeScanning?.available || codeScanning.alerts.length === 0) &&
+      deadItems.length === 0;
+    if (nothingReported && skipped.length === 0 && auditComplete) {
+      out.push("", "No issues, vulnerabilities or outdated packages were reported.");
+    } else if (nothingReported && !auditComplete) {
+      out.push("", "No reportable findings were collected; local audit coverage is incomplete.");
+    }
   }
 
   return out.join("\n");

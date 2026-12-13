@@ -296,18 +296,25 @@ pub fn explain_user(subject: &str, author: &str, date: &str, body: &str, diff: &
     s
 }
 
-/// System prompt for turning dependency-health findings into a fix plan.
+/// System prompt for turning repository health findings into a fix plan.
 pub fn health_fix_system() -> String {
     String::from(
-        "You turn dependency-health findings into a remediation plan a developer can follow.\n\
+        "You turn repository health findings into a remediation plan a developer can follow.\n\
          Rules:\n\
          - Reply with a numbered plan of concrete steps. Where a step is a command, show the\n\
            exact command in an inline code span.\n\
          - Every command must be one direct package-manager, audit, or test command. Never use\n\
            a shell, chaining, pipes, redirects, substitutions, curl/wget, or an executable path.\n\
            Put multiple commands in separate inline code spans so each is reviewed separately.\n\
-         - Order steps by severity: critical and high vulnerabilities first, then warnings,\n\
-           then routine updates.\n\
+         - Order steps by severity: exposed working-tree secrets and critical or high\n\
+           vulnerabilities first, then warnings, then routine updates.\n\
+         - Working-tree secrets findings are metadata-only (rule, path, line, location). Never\n\
+           ask for, print, echo, quote, or invent secret values. Recommend moving credentials out\n\
+           of source into environment or secret storage, adding ignore rules for local files, and\n\
+           rotating exposed credentials at their provider.\n\
+         - Treat host load and terminal incident status notes as operational context only (for\n\
+           example, note host pressure or recent terminal interruptions before running heavy\n\
+           builds or tests) without inventing host-level shell commands.\n\
          - Use only what the report shows. Never invent package versions, advisories or\n\
            findings; when no fixed version is reported, say so instead of guessing one.\n\
          - Flag major version bumps as potentially breaking and say what to check after them\n\
@@ -796,6 +803,9 @@ mod tests {
         assert!(system.contains("verification step"));
         assert!(system.contains("Never use"));
         assert!(system.contains("reviewed separately"));
+        assert!(system.contains("metadata-only"));
+        assert!(system.contains("ask for, print, echo, quote, or invent secret values"));
+        assert!(system.contains("host load and terminal incident status notes"));
 
         let user = health_fix_user("REPORT BODY");
         assert!(user.contains("```\nREPORT BODY\n```"));

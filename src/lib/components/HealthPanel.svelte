@@ -83,6 +83,13 @@
   import { copyText, createCopyFlash } from "../desktop/clipboard";
   import { coverageGap, formatHealthReport, formatDeadCodeStatus, observedTotal } from "../health/report";
   import {
+    formatFullHealthReport,
+    formatManviHealthReport,
+    type FullHealthReportInput,
+  } from "../health/fullReport";
+  import { terminalIncidentsStore } from "../health/terminalIncidents";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import {
     githubAlertsCache,
     loadGithubAlerts,
   } from "../health/githubAlerts";
@@ -763,7 +770,10 @@
     }
   }
 
-  /** The rendered text behind both "Copy report" and "Fix with MANVI". */
+  /**
+   * Dependency-scoped report text used by the "Fix dependencies" coding-agent
+   * action so its prompt stays compact and focused strictly on dependencies.
+   */
   function renderedReport(): string | null {
     const current = report;
     const repoPath = $repoStore.currentPath;
@@ -795,22 +805,54 @@
     return `${text}\n${stamps.join("\n")}`;
   }
 
+  /** Assembles all currently displayed Health signals from existing state and stores. */
+  function fullReportInput(): FullHealthReportInput | null {
+    const current = report;
+    const repoPath = $repoStore.currentPath;
+    if (!current || !repoPath) return null;
+    const deadCode =
+      deadSymbolsAvailable || deadSymbolsReason != null
+        ? {
+            available: deadSymbolsAvailable,
+            reason: deadSymbolsReason,
+            items: deadSymbols,
+            total: Math.max(deadSymbolsTotal, deadSymbols.length),
+            truncated: deadSymbolsTruncated,
+            walk_incomplete: deadSymbolsIncomplete,
+          }
+        : null;
+    return {
+      report: current,
+      repoPath,
+      dependabot,
+      dependabotCheckedAt,
+      codeScanning,
+      codeScanningCheckedAt,
+      codegraph,
+      deadCode,
+      secrets: secretsReport,
+      terminalIncidents: $terminalIncidentsStore,
+      hostLoad: $hostLoadStatus,
+    };
+  }
+
   const copyFlash = createCopyFlash((value) => (copied = value));
   const planCopyFlash = createCopyFlash((value) => (planCopied = value));
 
   async function copyReport() {
-    const text = renderedReport();
-    if (!text) return;
-    await copyFlash.copy(text);
+    const input = fullReportInput();
+    if (!input) return;
+    await copyFlash.copy(formatFullHealthReport(input));
   }
 
   /**
-   * Sends the health report through the harness's local-AI plane for a
-   * remediation plan.
+   * Sends the repository-focused health report through the harness's local-AI
+   * plane for a remediation plan.
    */
   async function fixWithManvi() {
-    const text = renderedReport();
-    if (!text || fixing) return;
+    const input = fullReportInput();
+    if (!input || fixing) return;
+    const text = formatManviHealthReport(input);
     fixInflight?.cancel();
     const guard = createAsyncGuard();
     fixInflight = guard;
