@@ -84,7 +84,9 @@ function mockIo(overrides: Record<string, unknown> = {}) {
     processCommand: async () => "",
     processCwd: async () => "",
     processElapsedMs: async () => null,
-    selfPids: () => new Set([process.pid]),
+    // Use a synthetic self PID rather than process.pid so hardcoded fixture
+    // PIDs (e.g. 4242) never collide with the Vitest worker's real OS PID.
+    selfPids: () => new Set([100]),
     kill: async () => {},
     killVerified: async () => {},
     isFree: async () => true,
