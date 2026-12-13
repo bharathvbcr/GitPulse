@@ -10,6 +10,7 @@
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
 pub(crate) mod anthropic_account;
+pub mod budget_rpc;
 pub(crate) mod claude_key;
 pub mod hosted;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
@@ -36,7 +37,9 @@ pub use policy::{
     PolicyVerdict,
 };
 pub use protocol::{
-    HelloResult, PrepareResult, ProbeResult, ScanModel, ScanResult, ScanServer, SettleResult,
+    BudgetGroupStatus, GovernanceSummary, HelloResult, PolicyBundleApplyResult,
+    PolicyBundleVerifyAndApplyParams, PrepareResult, ProbeResult, ScanModel, ScanResult,
+    ScanServer, SettleResult,
 };
 pub(crate) use sidecar::Lane;
 pub use sidecar::{HarnessError, DEFAULT_CALL_TIMEOUT};

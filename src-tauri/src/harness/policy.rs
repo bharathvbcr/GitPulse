@@ -383,6 +383,9 @@ pub(crate) fn check_command_on(
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    if sidecar::has_active_policy_bundle() {
+        params["enforce_allowlist"] = serde_json::Value::Bool(true);
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);

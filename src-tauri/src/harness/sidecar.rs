@@ -279,13 +279,24 @@ struct HostedPeer {
     conn_id: u64,
 }
 
+/// Shared write handle to the child's stdin (or hosted socket) so forward RPC
+/// requests and reverse RPC responses serialize line-by-line without interleaving.
+type SharedStdin = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+/// Bounded queue depth for incoming reverse RPC requests from `manvi serve`
+/// before treating the peer as flooding.
+const MAX_QUEUED_REVERSE_RPCS: usize = 32;
+
+/// Upper bound on `work.mavi.poll` wait_ms matching `Manvi/manvi/serve/mavi_session.go`.
+pub const MAX_MAVI_POLL_WAIT_MS: u64 = 100;
+
 /// A running sidecar and the handshake it answered with.
 struct Sidecar {
     peer: Peer,
     /// The write end of the wire. `None` once closed for shutdown. An `Option`
     /// is what lets [`Drop`] hand the pipe back to the OS without moving out
     /// of `&mut self`.
-    stdin: Mutex<Option<Box<dyn Write + Send>>>,
+    stdin: SharedStdin,
     inbox: Inbox,
     stderr: std::sync::Arc<Mutex<VecDeque<String>>>,
     hello: HelloResult,
@@ -492,8 +503,16 @@ fn spawn_stdout_pump(
     child: std::sync::Arc<Mutex<Child>>,
     guard: std::sync::Arc<crate::procguard::Registration>,
     shutting_down: std::sync::Arc<AtomicBool>,
+    stdin: SharedStdin,
+    write_deadline: Duration,
 ) -> Receiver<String> {
-    spawn_pump(stdout, PumpEnd::Child { child, guard }, shutting_down)
+    spawn_pump(
+        stdout,
+        PumpEnd::Child { child, guard },
+        shutting_down,
+        stdin,
+        write_deadline,
+    )
 }
 
 /// What a pump does when its stream ends or faults: for a child, reap or kill
@@ -548,12 +567,107 @@ impl PumpEnd {
     }
 }
 
+/// Recognizes an incoming reverse RPC request from `manvi serve` (a JSON object
+/// carrying both a non-empty string `id` and a non-empty string `op`). Forward
+/// responses carry `id` and `ok` without `op`, so they return `None`.
+fn parse_incoming_reverse_rpc(line: &str) -> Option<(String, String, Option<Value>)> {
+    let val: Value = serde_json::from_str(line).ok()?;
+    let obj = val.as_object()?;
+    let op = obj.get("op").and_then(Value::as_str)?.trim();
+    let id = obj.get("id").and_then(Value::as_str)?.trim();
+    if op.is_empty() || id.is_empty() {
+        return None;
+    }
+    let params = obj.get("params").cloned();
+    Some((id.to_string(), op.to_string(), params))
+}
+
+/// Writes one NDJSON frame line to `stdin` under `deadline` without interleaving.
+fn write_frame_line(
+    stdin_slot: &SharedStdin,
+    line: &str,
+    deadline: Duration,
+    op: &str,
+    hint: &str,
+) -> Result<(), HarnessError> {
+    // Held for the whole write: two callers (or a reverse-RPC response) must
+    // not interleave one line, and a stalled write is bounded by `deadline`.
+    let mut slot = relock(stdin_slot);
+    let mut stdin = slot
+        .take()
+        .ok_or_else(|| HarnessError::Unavailable("sidecar stdin closed".into()))?;
+    let mut payload = line.as_bytes().to_vec();
+    payload.push(b'\n');
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = stdin
+            .write_all(&payload)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| e.to_string());
+        let _ = tx.send((stdin, outcome));
+    });
+    match rx.recv_timeout(deadline) {
+        Ok((returned, Ok(()))) => {
+            *slot = Some(returned);
+            Ok(())
+        }
+        Ok((_, Err(e))) => Err(HarnessError::Unavailable(format!(
+            "sidecar stdin closed during {}: {}{}",
+            op, e, hint
+        ))),
+        Err(RecvTimeoutError::Timeout) => Err(HarnessError::Unavailable(format!(
+            "sidecar did not accept {} within {:?}; its stdin write stalled \
+             and the connection is dropped{}",
+            op, deadline, hint
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(HarnessError::Unavailable(format!(
+            "sidecar stdin writer stopped during {}{}",
+            op, hint
+        ))),
+    }
+}
+
 fn spawn_pump<R: std::io::Read + Send + 'static>(
     stream: R,
     end: PumpEnd,
     shutting_down: std::sync::Arc<AtomicBool>,
+    stdin: SharedStdin,
+    write_deadline: Duration,
 ) -> Receiver<String> {
     let (tx, rx) = mpsc::sync_channel::<String>(MAX_QUEUED_STDOUT_FRAMES);
+    let (rev_tx, rev_rx) =
+        mpsc::sync_channel::<(String, String, Option<Value>)>(MAX_QUEUED_REVERSE_RPCS);
+    let rev_shutting_down = shutting_down.clone();
+    let _ = crate::supervisor::spawn_once(
+        "sidecar-reverse-rpc",
+        "sidecar reverse rpc responder",
+        move || {
+            for (id, op, params) in rev_rx {
+                if rev_shutting_down.load(Ordering::Acquire) {
+                    continue;
+                }
+                let response = super::budget_rpc::handle_reverse_rpc(id, &op, params);
+                match serde_json::to_string(&response) {
+                    Ok(encoded) => {
+                        if let Err(err) =
+                            write_frame_line(&stdin, &encoded, write_deadline, &op, "")
+                        {
+                            log::debug!(
+                                target: "harness",
+                                "reverse rpc response for {op} not written: {err}"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            target: "harness",
+                            "failed to serialize reverse rpc response for {op}: {err}"
+                        );
+                    }
+                }
+            }
+        },
+    );
     let _ = crate::supervisor::spawn_once("sidecar-stdout", "sidecar stdout pump", move || {
         let mut reader = BufReader::new(stream);
         loop {
@@ -561,6 +675,21 @@ fn spawn_pump<R: std::io::Read + Send + 'static>(
                 Ok(Some(line)) => {
                     if line.trim().is_empty() {
                         continue;
+                    }
+                    if let Some(req) = parse_incoming_reverse_rpc(&line) {
+                        match rev_tx.try_send(req) {
+                            Ok(()) => continue,
+                            Err(TrySendError::Disconnected(_)) => return,
+                            Err(TrySendError::Full(_)) => {
+                                if shutting_down.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                if end.overflow() {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
                     }
                     match tx.try_send(line) {
                         Ok(()) => {}
@@ -984,44 +1113,7 @@ impl Sidecar {
     /// sidecar so a fresh one respawns.
     fn write_request_line(&self, line: &str, op: &str) -> Result<(), HarnessError> {
         let hint = self.stderr_hint();
-        // Held for the whole write: two callers must not interleave one line,
-        // and a stalled write is bounded by `write_deadline` below.
-        let mut slot = relock(&self.stdin);
-        let mut stdin = slot
-            .take()
-            .ok_or_else(|| HarnessError::Unavailable("sidecar stdin closed".into()))?;
-        let mut payload = line.as_bytes().to_vec();
-        payload.push(b'\n');
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let outcome = stdin
-                .write_all(&payload)
-                .and_then(|()| stdin.flush())
-                .map_err(|e| e.to_string());
-            // After a timeout nobody is left receiving; sending anyway is what
-            // lets the worker drop the pipe handle and finish once the child's
-            // death unblocks the write.
-            let _ = tx.send((stdin, outcome));
-        });
-        match rx.recv_timeout(self.write_deadline) {
-            Ok((returned, Ok(()))) => {
-                *slot = Some(returned);
-                Ok(())
-            }
-            Ok((_, Err(e))) => Err(HarnessError::Unavailable(format!(
-                "sidecar stdin closed during {}: {}{}",
-                op, e, hint
-            ))),
-            Err(RecvTimeoutError::Timeout) => Err(HarnessError::Unavailable(format!(
-                "sidecar did not accept {} within {:?}; its stdin write stalled \
-                 and the connection is dropped{}",
-                op, self.write_deadline, hint
-            ))),
-            Err(RecvTimeoutError::Disconnected) => Err(HarnessError::Unavailable(format!(
-                "sidecar stdin writer stopped during {}{}",
-                op, hint
-            ))),
-        }
+        write_frame_line(&self.stdin, line, self.write_deadline, op, &hint)
     }
 
     fn stderr_hint(&self) -> String {
@@ -1925,6 +2017,7 @@ fn sidecar_command(
         // out of whatever directory it did start in.
         .env("MANVI_HARNESS_INIT_ENABLED", "false")
         .env("MANVI_STATE_DIR", dir.join("state"))
+        .env("MANVI_HOST_BUDGET_RPC", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2072,7 +2165,15 @@ fn spawn_with_profile(
     let child = std::sync::Arc::new(Mutex::new(child));
     let guard = std::sync::Arc::new(guard);
     let shutting_down = std::sync::Arc::new(AtomicBool::new(false));
-    let rx = spawn_stdout_pump(stdout, child.clone(), guard.clone(), shutting_down.clone());
+    let stdin_shared: SharedStdin = Arc::new(Mutex::new(Some(Box::new(stdin))));
+    let rx = spawn_stdout_pump(
+        stdout,
+        child.clone(),
+        guard.clone(),
+        shutting_down.clone(),
+        stdin_shared.clone(),
+        WRITE_DEADLINE,
+    );
 
     let tail = std::sync::Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
     let tail_writer = tail.clone();
@@ -2105,7 +2206,7 @@ fn spawn_with_profile(
 
     let sidecar = Sidecar {
         peer: Peer::Child { child, guard },
-        stdin: Mutex::new(Some(Box::new(stdin))),
+        stdin: stdin_shared,
         inbox: Inbox::new(rx),
         stderr: tail,
         hello: HelloResult::default(),
@@ -2154,7 +2255,11 @@ fn handshake_sidecar(
 ) -> Result<Sidecar, HarnessError> {
     let raw = sidecar.call(
         OP_HELLO,
-        Some(serde_json::json!({"protocol": PROTOCOL_VERSION, "host": "gitpulse"})),
+        Some(serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "host": "gitpulse",
+            "budget_authority": true
+        })),
         hello_timeout(),
     )?;
     let hello: HelloResult = serde_json::from_value(raw)
@@ -2276,13 +2381,16 @@ fn socket_sidecar(
     binary: &str,
 ) -> std::io::Result<Sidecar> {
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let stdin_shared: SharedStdin = Arc::new(Mutex::new(Some(Box::new(stream.try_clone()?))));
     let rx = spawn_pump(
         stream.try_clone()?,
         PumpEnd::Socket(stream.try_clone()?),
         shutting_down.clone(),
+        stdin_shared.clone(),
+        WRITE_DEADLINE,
     );
     Ok(Sidecar {
-        stdin: Mutex::new(Some(Box::new(stream.try_clone()?))),
+        stdin: stdin_shared,
         peer: Peer::Hosted(HostedPeer {
             stream,
             log: paths.log.clone(),
@@ -2827,6 +2935,94 @@ fn slot() -> &'static Mutex<Slot> {
     })
 }
 
+/// Dedicated sidecar slot for supervised `work.mavi.*` sessions and
+/// `work.budget.*` budget pools. Isolating Mavi long-poll loops here ensures
+/// `work.mavi.poll` never starves `slot()` or `hook_slot()` policy checks.
+fn mavi_slot() -> &'static Mutex<Slot> {
+    static SLOT: OnceLock<Mutex<Slot>> = OnceLock::new();
+    SLOT.get_or_init(|| {
+        Mutex::new(Slot {
+            sidecar: None,
+            last_error: None,
+            backoff_until: None,
+            profile: None,
+            selection: None,
+            closed: false,
+            hosting: None,
+            runs_lost: None,
+        })
+    })
+}
+
+/// Active signed policy bundle retained in memory so a sidecar restart
+/// automatically re-verifies and re-applies it via `policy.bundle.verify_and_apply`.
+fn active_policy_bundle_store() -> &'static Mutex<Option<PolicyBundleVerifyAndApplyParams>> {
+    static STORE: OnceLock<Mutex<Option<PolicyBundleVerifyAndApplyParams>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(None))
+}
+
+/// Active budget groups (`group_id -> max_budget_usd`) retained in memory so a
+/// sidecar crash/restart automatically re-registers them on `mavi_slot()`.
+fn active_budget_groups_store() -> &'static Mutex<HashMap<String, f64>> {
+    static STORE: OnceLock<Mutex<HashMap<String, f64>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns whether a signed policy bundle has been verified and applied to the
+/// sidecar in this process.
+pub fn has_active_policy_bundle() -> bool {
+    relock(active_policy_bundle_store()).is_some()
+}
+
+/// Clears the cached active policy bundle (primarily for tests or deactivation).
+pub fn clear_active_policy_bundle() {
+    *relock(active_policy_bundle_store()) = None;
+}
+
+/// Re-applies any active signed policy bundle and active budget groups onto a
+/// freshly spawned `Sidecar` (sidecar crash recovery).
+fn reapply_state_after_spawn(sidecar: &Sidecar, reapply_budget_groups: bool) {
+    if let Some(bundle) = relock(active_policy_bundle_store()).clone() {
+        if sidecar
+            .hello
+            .ops
+            .iter()
+            .any(|op| op == OP_POLICY_BUNDLE_VERIFY_AND_APPLY)
+        {
+            if let Ok(params) = serde_json::to_value(&bundle) {
+                if let Err(err) = sidecar.call(
+                    OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+                    Some(params),
+                    DEFAULT_CALL_TIMEOUT,
+                ) {
+                    log::warn!(
+                        target: "harness",
+                        "failed to re-apply active signed policy bundle after sidecar restart: {err}"
+                    );
+                }
+            }
+        }
+    }
+    if reapply_budget_groups && sidecar.hello.ops.iter().any(|op| op == OP_BUDGET_REGISTER) {
+        let groups: Vec<(String, f64)> = relock(active_budget_groups_store())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (group_id, max_budget_usd) in groups {
+            let params = serde_json::json!({
+                "group_id": group_id,
+                "max_budget_usd": max_budget_usd,
+            });
+            if let Err(err) = sidecar.call(OP_BUDGET_REGISTER, Some(params), DEFAULT_CALL_TIMEOUT) {
+                log::warn!(
+                    target: "harness",
+                    "failed to re-register budget group '{group_id}' after sidecar restart: {err}"
+                );
+            }
+        }
+    }
+}
+
 /// The sidecar that answers the agent hook's command gate, over the app's
 /// mailbox (`hooks::serve_gate`).
 ///
@@ -2949,6 +3145,13 @@ impl Slot {
     }
 
     fn ensure(&mut self) -> Result<Arc<Sidecar>, HarnessError> {
+        self.ensure_with_recovery(false)
+    }
+
+    fn ensure_with_recovery(
+        &mut self,
+        reapply_budget_groups: bool,
+    ) -> Result<Arc<Sidecar>, HarnessError> {
         if self.closed {
             return Err(HarnessError::Unavailable(
                 "this harness session has been closed".into(),
@@ -2970,6 +3173,7 @@ impl Slot {
             };
             match started {
                 Ok(s) => {
+                    reapply_state_after_spawn(&s, reapply_budget_groups);
                     self.install(s);
                     self.last_error = None;
                     self.backoff_until = None;
@@ -3040,6 +3244,238 @@ pub fn call(op: &str, params: Option<Value>, timeout: Duration) -> Result<Value,
     call_in_slot(slot(), op, params, Budget::Fixed(timeout), None)
 }
 
+/// Calls an operation on the dedicated Mavi supervisor slot (`mavi_slot()`),
+/// keeping `work.mavi.*` and `work.budget.*` isolated from policy-check lanes.
+fn call_mavi_typed<T: serde::de::DeserializeOwned>(
+    op: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<T, HarnessError> {
+    let raw = call_in_slot(mavi_slot(), op, Some(params), Budget::Fixed(timeout), None)?;
+    serde_json::from_value(raw)
+        .map_err(|e| HarnessError::Protocol(format!("could not decode {op} result: {e}")))
+}
+
+/// Returns whether the `mavi_slot()` sidecar advertises `work.mavi.start` and
+/// supports supervised execution for `provider` (`"claude"`, `"codex"`, or `"manvi"`).
+pub fn supports_mavi_supervision(provider: &str) -> bool {
+    let Some(mut guard) = acquire_slot_for(mavi_slot(), Instant::now() + DEFAULT_CALL_TIMEOUT)
+    else {
+        return false;
+    };
+    let Ok(sidecar) = guard.ensure_with_recovery(true) else {
+        return false;
+    };
+    if !sidecar.hello.ops.iter().any(|op| op == OP_MAVI_START) {
+        return false;
+    }
+    match sidecar.hello.managed_adapter(provider) {
+        ManagedAdapter::Present | ManagedAdapter::Unknown { .. } => true,
+        ManagedAdapter::Absent { .. } => false,
+    }
+}
+
+/// Starts a supervised local Mavi session via `work.mavi.start`.
+pub fn mavi_start(params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.start: {e}")))?;
+    call_mavi_typed(OP_MAVI_START, val, MANAGED_PREPARE_TIMEOUT)
+}
+
+/// Sends a user turn to a supervised Mavi session via `work.mavi.send`.
+pub fn mavi_send(params: &MaviSendParams) -> Result<(), HarnessError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.send: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_SEND,
+        Some(val),
+        Budget::Fixed(MANAGED_CONTINUE_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Polls buffered events from a supervised Mavi session via `work.mavi.poll`.
+/// `wait_ms` is strictly clamped to `1..=MAX_MAVI_POLL_WAIT_MS` (100 ms).
+pub fn mavi_poll(session_id: &str, wait_ms: u64) -> Result<MaviPollResult, HarnessError> {
+    let clamped = wait_ms.clamp(1, MAX_MAVI_POLL_WAIT_MS);
+    let params = MaviPollParams {
+        session_id: session_id.to_string(),
+        wait_ms: Some(clamped),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.poll: {e}")))?;
+    call_mavi_typed(OP_MAVI_POLL, val, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Answers an inline approval prompt via `work.mavi.answer`.
+pub fn mavi_answer(params: &MaviAnswerParams) -> Result<(), HarnessError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.answer: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_ANSWER,
+        Some(val),
+        Budget::Fixed(DEFAULT_CALL_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Interrupts a running turn via `work.mavi.interrupt`.
+pub fn mavi_interrupt(session_id: &str) -> Result<(), HarnessError> {
+    let params = MaviControlParams {
+        session_id: session_id.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.interrupt: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_INTERRUPT,
+        Some(val),
+        Budget::Fixed(DEFAULT_CALL_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Stops a supervised Mavi session via `work.mavi.stop`.
+pub fn mavi_stop(session_id: &str) -> Result<(), HarnessError> {
+    let params = MaviControlParams {
+        session_id: session_id.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.stop: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_STOP,
+        Some(val),
+        Budget::Fixed(MANAGED_STOP_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Registers or updates a shared spend budget group via `work.budget.register`
+/// and records it for crash-recovery re-registration.
+pub fn budget_register(
+    group_id: &str,
+    max_budget_usd: f64,
+) -> Result<BudgetGroupStatus, HarnessError> {
+    let params = BudgetRegisterParams {
+        group_id: group_id.to_string(),
+        max_budget_usd,
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.budget.register: {e}")))?;
+    let status: BudgetGroupStatus = call_mavi_typed(OP_BUDGET_REGISTER, val, DEFAULT_CALL_TIMEOUT)?;
+    relock(active_budget_groups_store()).insert(group_id.to_string(), max_budget_usd);
+    Ok(status)
+}
+
+/// Reads spend and exhaustion status for a budget group via `work.budget.status`.
+pub fn budget_status(group_id: &str) -> Result<BudgetGroupStatus, HarnessError> {
+    let params = BudgetStatusParams {
+        group_id: group_id.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.budget.status: {e}")))?;
+    call_mavi_typed(OP_BUDGET_STATUS, val, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Records spend against a budget group via `work.budget.record`.
+pub fn budget_record(
+    group_id: &str,
+    run_id: Option<&str>,
+    cost_usd: f64,
+) -> Result<BudgetGroupStatus, HarnessError> {
+    let params = BudgetRecordParams {
+        group_id: group_id.to_string(),
+        run_id: run_id.map(str::to_string),
+        cost_usd,
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.budget.record: {e}")))?;
+    call_mavi_typed(OP_BUDGET_RECORD, val, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Releases a budget group via `work.budget.release` and removes it from
+/// crash-recovery state.
+pub fn budget_release(group_id: &str) -> Result<(), HarnessError> {
+    let params = BudgetReleaseParams {
+        group_id: group_id.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.budget.release: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_BUDGET_RELEASE,
+        Some(val),
+        Budget::Fixed(DEFAULT_CALL_TIMEOUT),
+        None,
+    )?;
+    relock(active_budget_groups_store()).remove(group_id);
+    Ok(())
+}
+
+/// Queries authoritative server governance status via `governance.status`.
+pub fn governance_status(root: Option<&str>) -> Result<GovernanceSummary, HarnessError> {
+    let params = GovernanceStatusParams {
+        root: root.map(str::to_string),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode governance.status: {e}")))?;
+    let raw = call(OP_GOVERNANCE_STATUS, Some(val), DEFAULT_CALL_TIMEOUT)?;
+    serde_json::from_value(raw)
+        .map_err(|e| HarnessError::Protocol(format!("could not decode governance.status: {e}")))
+}
+
+/// Verifies and applies a signed policy bundle via `policy.bundle.verify_and_apply`,
+/// caching it for crash-recovery re-application and propagating it to any live
+/// hook or Mavi sidecar slot.
+pub fn policy_bundle_verify_and_apply(
+    params: &PolicyBundleVerifyAndApplyParams,
+) -> Result<PolicyBundleApplyResult, HarnessError> {
+    let val = serde_json::to_value(params).map_err(|e| {
+        HarnessError::Protocol(format!("encode policy.bundle.verify_and_apply: {e}"))
+    })?;
+    let raw = call(
+        OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+        Some(val.clone()),
+        DEFAULT_CALL_TIMEOUT,
+    )?;
+    let result: PolicyBundleApplyResult = serde_json::from_value(raw).map_err(|e| {
+        HarnessError::Protocol(format!(
+            "could not decode policy.bundle.verify_and_apply: {e}"
+        ))
+    })?;
+    if result.applied {
+        *relock(active_policy_bundle_store()) = Some(params.clone());
+        // Best-effort propagation to any already-running hook or Mavi slot.
+        for secondary in [hook_slot(), mavi_slot()] {
+            if let Some(guard) = acquire_slot_for(secondary, Instant::now() + SLOT_PEEK) {
+                if let Some(live) = guard.sidecar.as_ref().cloned() {
+                    drop(guard);
+                    if live
+                        .hello
+                        .ops
+                        .iter()
+                        .any(|op| op == OP_POLICY_BUNDLE_VERIFY_AND_APPLY)
+                    {
+                        let _ = live.call(
+                            OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+                            Some(val.clone()),
+                            DEFAULT_CALL_TIMEOUT,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// What to tell a person when the running Manvi does not advertise `op`: the
 /// feature the op belongs to, so a missing `work.tasks.suggest` does not read
 /// as a task-enhancement problem.
@@ -3084,11 +3520,12 @@ fn call_in_slot(
             ));
         }
         let requires_capability = guard.profile.is_some();
+        let is_mavi_slot = std::ptr::eq(owner, mavi_slot());
         // Reassigned only where a hosted server can be replaced (below).
         #[cfg(unix)]
-        let mut sidecar = guard.ensure()?;
+        let mut sidecar = guard.ensure_with_recovery(is_mavi_slot)?;
         #[cfg(not(unix))]
-        let sidecar = guard.ensure()?;
+        let sidecar = guard.ensure_with_recovery(is_mavi_slot)?;
         // A hosted server keeps the model it was started with. When runs keep
         // it from being replaced, a call that depends on the model waits for
         // them rather than quietly running on the wrong one; once they have
@@ -4051,7 +4488,15 @@ mod tests {
         let child = std::sync::Arc::new(Mutex::new(child));
         let guard = std::sync::Arc::new(guard);
         let shutting_down = std::sync::Arc::new(AtomicBool::new(false));
-        let rx = spawn_stdout_pump(stdout, child.clone(), guard.clone(), shutting_down.clone());
+        let stdin_shared: SharedStdin = Arc::new(Mutex::new(Some(Box::new(stdin))));
+        let rx = spawn_stdout_pump(
+            stdout,
+            child.clone(),
+            guard.clone(),
+            shutting_down.clone(),
+            stdin_shared.clone(),
+            write_deadline,
+        );
 
         let tail = std::sync::Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let tail_writer = tail.clone();
@@ -4068,7 +4513,7 @@ mod tests {
 
         Sidecar {
             peer: Peer::Child { child, guard },
-            stdin: Mutex::new(Some(Box::new(stdin))),
+            stdin: stdin_shared,
             inbox: Inbox::new(rx),
             stderr: tail,
             hello: HelloResult::default(),
@@ -7325,6 +7770,239 @@ done
         sidecar.terminate();
         drop(sidecar);
         assert!(live.is_dir());
+    }
+
+    #[test]
+    fn sidecar_command_sets_manvi_host_budget_rpc_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = sidecar_command("/usr/bin/manvi", dir.path(), None, None);
+        let has_budget_rpc = cmd
+            .get_envs()
+            .any(|(k, v)| k == "MANVI_HOST_BUDGET_RPC" && v.and_then(|s| s.to_str()) == Some("1"));
+        assert!(
+            has_budget_rpc,
+            "sidecar_command must set MANVI_HOST_BUDGET_RPC=1"
+        );
+    }
+
+    #[test]
+    fn full_duplex_reverse_rpc_budget_and_crash_reapply() {
+        let serial = test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("ops.log");
+        let fake = dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(entry + "\n")
+
+def read_frame():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+def send_frame(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+assert os.environ.get("MANVI_HOST_BUDGET_RPC") == "1", "missing MANVI_HOST_BUDGET_RPC=1"
+
+while True:
+    req = read_frame()
+    if req is None:
+        break
+    op = req.get("op")
+    rid = req.get("id")
+    params = req.get("params") or {{}}
+    record(op)
+    if op == "hello":
+        assert params.get("budget_authority") is True, f"expected budget_authority=true, got {{params}}"
+        send_frame({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "protocol": 1,
+                "posture": "host",
+                "budget_rpc": True,
+                "managed_providers": ["claude", "codex", "manvi"],
+                "ops": [
+                    "hello",
+                    "policy.check.command",
+                    "policy.bundle.verify_and_apply",
+                    "governance.status",
+                    "work.mavi.start",
+                    "work.mavi.send",
+                    "work.mavi.poll",
+                    "work.mavi.answer",
+                    "work.mavi.interrupt",
+                    "work.mavi.stop",
+                    "work.budget.register",
+                    "work.budget.status",
+                    "work.budget.record",
+                    "work.budget.release"
+                ]
+            }}
+        }})
+    elif op == "policy.bundle.verify_and_apply":
+        send_frame({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "applied": True,
+                "space_id": params.get("space_id", ""),
+                "version": params.get("version", 1),
+                "bundle_id": "b1",
+                "bundle_name": "Org Bundle",
+                "bundle_version": "1.0",
+                "sha256": "abc123",
+                "allowed_commands_count": 2,
+                "forbidden_changes_count": 1
+            }}
+        }})
+    elif op == "governance.status":
+        send_frame({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "serve_posture": "host",
+                "posture_tier": "strict",
+                "strict_run": True,
+                "active_grant_count": 0,
+                "degraded_checks": [],
+                "weakened_flags": [],
+                "non_strict_reasons": []
+            }}
+        }})
+    elif op == "work.budget.register":
+        send_frame({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "group_id": params.get("group_id", ""),
+                "max_budget_usd": params.get("max_budget_usd", 0.0),
+                "spent_usd": 0.0,
+                "remaining_usd": params.get("max_budget_usd", 0.0),
+                "active_runs": 0,
+                "exhausted": False
+            }}
+        }})
+    elif op == "work.mavi.start":
+        # Exercise full-duplex reverse RPC nested INSIDE a forward RPC!
+        send_frame({{
+            "id": "rev-reserve-1",
+            "op": "budget.reserve",
+            "params": {{
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "prompt_tokens": 1000,
+                "output_tokens": 500,
+                "amount_nano_usd": 500000,
+                "session_id": params.get("session_id", "s1")
+            }}
+        }})
+        rev_resp = read_frame()
+        assert rev_resp and rev_resp.get("id") == "rev-reserve-1" and rev_resp.get("ok") is True, f"bad reserve resp: {{rev_resp}}"
+        attempt_id = rev_resp["result"]["attempt_id"]
+        send_frame({{
+            "id": "rev-settle-1",
+            "op": "budget.settle",
+            "params": {{
+                "attempt_id": attempt_id,
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "usage": {{"input": 1000, "output": 200}},
+                "charge_nano_usd": 250000,
+                "session_id": params.get("session_id", "s1")
+            }}
+        }})
+        settle_resp = read_frame()
+        assert settle_resp and settle_resp.get("id") == "rev-settle-1" and settle_resp.get("ok") is True, f"bad settle resp: {{settle_resp}}"
+        record("reverse_rpc_ok")
+        send_frame({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "session_id": params.get("session_id", "s1"),
+                "process_id": 4242,
+                "provider_thread_id": "thr-4242",
+                "model": "claude-sonnet-4-5"
+            }}
+        }})
+    else:
+        send_frame({{"id": rid, "ok": True, "result": {{}}}})
+"#,
+            log_path = log_path.to_string_lossy()
+        );
+        std::fs::write(&fake, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).unwrap();
+        }
+        let _guard = bind_test_binary(&serial, fake.to_string_lossy().into_owned());
+        clear_active_policy_bundle();
+
+        // 1. Apply signed policy bundle on shared slot + verify active flag.
+        let bundle = PolicyBundleVerifyAndApplyParams {
+            space_id: "space-1".into(),
+            version: 1,
+            bundle_json: r#"{"id":"b1","name":"Org Bundle","version":"1.0"}"#.into(),
+            signed_payload: None,
+            signature_b64: "sig".into(),
+            pinned_public_key_b64: "pk".into(),
+            sha256: Some("abc123".into()),
+            signer_device_id: Some("dev-1".into()),
+        };
+        let applied = policy_bundle_verify_and_apply(&bundle).expect("apply bundle");
+        assert!(applied.applied);
+        assert!(has_active_policy_bundle());
+
+        // 2. Register budget group + run work.mavi.start on mavi_slot() which
+        //    triggers nested budget.reserve + budget.settle reverse RPCs!
+        let grp = budget_register("grp-1", 5.0).expect("budget register");
+        assert_eq!(grp.group_id, "grp-1");
+        assert!(supports_mavi_supervision("manvi"));
+        assert!(supports_mavi_supervision("claude"));
+
+        let started = mavi_start(&MaviStartParams {
+            session_id: "mavi-test-1".into(),
+            provider: "manvi".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            mode: "ask".into(),
+            ..Default::default()
+        })
+        .expect("mavi start with nested reverse RPC");
+        assert_eq!(started.session_id, "mavi-test-1");
+        assert_eq!(started.provider_thread_id, "thr-4242");
+
+        // 3. Simulate sidecar crash by dropping the shared slot, then call
+        //    governance_status and verify policy.bundle.verify_and_apply was
+        //    re-applied automatically on respawn!
+        shutdown();
+        let gov = governance_status(None).expect("governance status after respawn");
+        assert!(gov.strict_run);
+
+        let ops = std::fs::read_to_string(&log_path).unwrap();
+        assert!(ops.contains("reverse_rpc_ok"));
+        let bundle_apply_count = ops
+            .lines()
+            .filter(|l| *l == "policy.bundle.verify_and_apply")
+            .count();
+        assert!(
+            bundle_apply_count >= 2,
+            "expected policy bundle to be re-applied after sidecar restart, got {bundle_apply_count} in:\n{ops}"
+        );
+
+        clear_active_policy_bundle();
+        let _ = budget_release("grp-1");
+        shutdown();
     }
 }
 

@@ -9,7 +9,7 @@ export type MaviTarget =
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
@@ -35,6 +35,14 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Whether this thread is supervised by Manvi (`work.mavi.*`). */
+  readonly supervised?: boolean;
+  /** True when the supervisor flagged the thread as stalled. */
+  readonly stalled?: boolean;
+  /** True when the supervisor stopped the thread due to budget exhaustion. */
+  readonly budget_exceeded?: boolean;
+  /** True when the supervisor truncated the run at its step/turn limit. */
+  readonly truncated_by_steps?: boolean;
 }
 
 export interface MaviEntry {

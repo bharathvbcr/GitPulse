@@ -70,6 +70,8 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    /// Manvi's built-in local/cloud tool-loop agent supervised via `work.mavi.*`.
+    Manvi,
 }
 
 /// Where the agent runs.
@@ -121,6 +123,18 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Whether this thread is supervised by Manvi (`work.mavi.*`).
+    #[serde(default)]
+    pub supervised: bool,
+    /// True when the supervisor flagged the thread as stalled without progress.
+    #[serde(default)]
+    pub stalled: bool,
+    /// True when the supervisor stopped the run due to budget exhaustion.
+    #[serde(default)]
+    pub budget_exceeded: bool,
+    /// True when the supervisor truncated the run at its step/turn limit.
+    #[serde(default)]
+    pub truncated_by_steps: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +203,10 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Supervisor diagnostics surfaced from `work.mavi.poll`.
+    stalled: bool,
+    budget_exceeded: bool,
+    truncated_by_steps: bool,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -212,6 +230,11 @@ pub(crate) struct Session {
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
+    /// Whether this session is supervised by Manvi (`work.mavi.*`).
+    supervised: bool,
+    /// True when this session routes control messages through `backend_ctrl`
+    /// rather than raw child stdin (Codex, ACP, and Manvi-supervised sessions).
+    uses_backend_ctrl: bool,
     /// The agent while it is unreaped. The waiter takes it out when it reaps
     /// it; until then a stop or a kill reaches it through `registration`,
     /// never through a pid that could already name another process.
@@ -255,6 +278,13 @@ pub(crate) enum Msg {
     /// Answered on its sender once the processor has taken everything sent
     /// before it.
     Drained(mpsc::Sender<()>),
+    /// Incremental supervisor metadata from `work.mavi.poll`.
+    SupervisorMeta {
+        stalled: bool,
+        budget_exceeded: bool,
+        truncated_by_steps: bool,
+        cost_usd: Option<f64>,
+    },
     /// How the process ended, and whether it exited with code 0.
     Exit((String, bool)),
 }
@@ -321,6 +351,8 @@ impl Session {
             target,
             model,
             started_at_ms: now,
+            supervised: false,
+            uses_backend_ctrl: false,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -356,6 +388,9 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                stalled: false,
+                budget_exceeded: false,
+                truncated_by_steps: false,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -413,6 +448,7 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            false,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -439,8 +475,38 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            false,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    /// Starts a Mavi session supervised by Manvi's `work.mavi.*` RPCs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_supervised(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        start_params: crate::harness::protocol::MaviStartParams,
+        emit: Emit,
+        history: super::history::History,
+    ) -> Result<Arc<Session>, String> {
+        let resumed = history.resumed.clone();
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id, backend, target, mode, model, emit, resumed, ctrl_tx, true,
+        )?;
+        if !history.lines.is_empty() || history.turns > 0 {
+            let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.turns = history.turns;
+            for line in history.lines {
+                Self::push(&mut core, line, true);
+            }
+        }
+        super::supervised::spawn_supervised_driver(start_params, backend, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -454,6 +520,7 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        supervised: bool,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -462,6 +529,8 @@ impl Session {
             target,
             model,
             started_at_ms: now,
+            supervised,
+            uses_backend_ctrl: true,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -497,6 +566,9 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                stalled: false,
+                budget_exceeded: false,
+                truncated_by_steps: false,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -729,6 +801,10 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            supervised: self.supervised,
+            stalled: core.stalled,
+            budget_exceeded: core.budget_exceeded,
+            truncated_by_steps: core.truncated_by_steps,
         }
     }
 
@@ -835,7 +911,7 @@ impl Session {
     }
 
     fn has_backend_ctrl(&self) -> bool {
-        self.backend != MaviBackend::Claude
+        self.uses_backend_ctrl
     }
 
     fn send_backend(&self, cmd: super::codex::BackendControl) -> Result<(), String> {
@@ -1356,6 +1432,32 @@ impl Session {
                 }
                 Some(Msg::Drained(taken)) => {
                     let _ = taken.send(());
+                }
+                Some(Msg::SupervisorMeta {
+                    stalled,
+                    budget_exceeded,
+                    truncated_by_steps,
+                    cost_usd,
+                }) => {
+                    let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    if stalled != core.stalled {
+                        core.stalled = stalled;
+                        status_dirty = true;
+                    }
+                    if budget_exceeded != core.budget_exceeded {
+                        core.budget_exceeded = budget_exceeded;
+                        status_dirty = true;
+                    }
+                    if truncated_by_steps != core.truncated_by_steps {
+                        core.truncated_by_steps = truncated_by_steps;
+                        status_dirty = true;
+                    }
+                    if let Some(cost) = cost_usd {
+                        if cost > core.cost_usd {
+                            core.cost_usd = cost;
+                            status_dirty = true;
+                        }
+                    }
                 }
                 None => {}
             }

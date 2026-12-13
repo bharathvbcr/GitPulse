@@ -297,8 +297,7 @@ describe("repository reads are bound to a root the request names", () => {
   // Manvi refuses these with E_BAD_ROOT when the root is missing, so a host
   // that builds one of these requests must send it; the contract pins which.
   it.each([
-    ["DevmapStatusParams", "root"],
-    ["DevmapQueryParams", "root"],
+    ["MaviStartParams", "cwd"],
     ["RefineParams", "repo_root"],
     ["GapScanParams", "repo_root"],
   ])("%s requires %s", (type, field) => {

@@ -14,16 +14,40 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
 pub const OP_POLICY_CHECK_COMMAND: &str = "policy.check.command";
+pub const OP_POLICY_BUNDLE_VERIFY_AND_APPLY: &str = "policy.bundle.verify_and_apply";
+pub const OP_GOVERNANCE_STATUS: &str = "governance.status";
 pub const OP_CAPABILITY_PROBE: &str = "capability.probe";
 pub const OP_LOCAL_SCAN: &str = "local.scan";
 pub const OP_CHAT_PREPARE: &str = "chat.prepare";
 pub const OP_CHAT_SETTLE: &str = "chat.settle";
 pub const OP_CHAT_FORGET: &str = "chat.forget";
+/// Supervised Mavi session lifecycle operations (`work.mavi.*`).
+pub const OP_MAVI_START: &str = "work.mavi.start";
+pub const OP_MAVI_SEND: &str = "work.mavi.send";
+pub const OP_MAVI_POLL: &str = "work.mavi.poll";
+pub const OP_MAVI_ANSWER: &str = "work.mavi.answer";
+pub const OP_MAVI_INTERRUPT: &str = "work.mavi.interrupt";
+pub const OP_MAVI_STOP: &str = "work.mavi.stop";
+/// Shared budget pool operations (`work.budget.*`).
+pub const OP_BUDGET_REGISTER: &str = "work.budget.register";
+pub const OP_BUDGET_STATUS: &str = "work.budget.status";
+pub const OP_BUDGET_RECORD: &str = "work.budget.record";
+pub const OP_BUDGET_RELEASE: &str = "work.budget.release";
 /// The hosted server's own account of itself and its jobs. Answered to a
 /// connection that does not control the server.
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+
+/// Reverse RPC operations initiated by `manvi serve` toward this host on the
+/// full-duplex NDJSON channel (see `Manvi/manvi/llm/budget/host_authorizer.go`).
+pub const HOST_RPC_OP_BUDGET_RESERVE: &str = "budget.reserve";
+pub const HOST_RPC_OP_BUDGET_TRANSPORT_RESULT: &str = "budget.transport_result";
+pub const HOST_RPC_OP_BUDGET_SETTLE: &str = "budget.settle";
+pub const HOST_RPC_OP_BUDGET_RETAIN: &str = "budget.retain";
+/// Wire error code returned by this host when a pre-flight budget reservation
+/// would exceed a local daily or per-session spend cap.
+pub const ERR_CODE_BUDGET_EXHAUSTED: &str = "E_BUDGET_EXHAUSTED";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -33,13 +57,13 @@ pub struct Request {
     pub params: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub id: String,
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<WireError>,
 }
 
@@ -85,6 +109,16 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Whether this `manvi serve` build routes hosted provider budget checks
+    /// over the host RPC channel (`MANVI_HOST_BUDGET_RPC=1` / `budget_authority`).
+    #[serde(default)]
+    pub budget_rpc: Option<bool>,
+    /// Authoritative cross-surface governance summary from `manvi serve`.
+    #[serde(default)]
+    pub governance: Option<GovernanceSummary>,
+    /// Optional supervisor / budget-pool capabilities advertised by the managed runner.
+    #[serde(default)]
+    pub managed_capabilities: Option<Vec<String>>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -490,4 +524,366 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+/// Authoritative cross-surface governance summary from `hello` and `governance.status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceSummary {
+    #[serde(default)]
+    pub posture_tier: String,
+    #[serde(default)]
+    pub serve_posture: String,
+    #[serde(default)]
+    pub strict_run: bool,
+    #[serde(default)]
+    pub non_strict_reasons: Vec<String>,
+    #[serde(default)]
+    pub weakened_flags: Vec<String>,
+    #[serde(default)]
+    pub degraded_checks: Vec<String>,
+    #[serde(default)]
+    pub active_grant_count: i64,
+}
+
+/// Request for `governance.status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// Request for `policy.bundle.verify_and_apply`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyBundleVerifyAndApplyParams {
+    pub space_id: String,
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_device_id: Option<String>,
+    pub pinned_public_key_b64: String,
+    pub signature_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub bundle_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_payload: Option<String>,
+}
+
+/// Response for `policy.bundle.verify_and_apply`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyBundleApplyResult {
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub space_id: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub bundle_name: String,
+    #[serde(default)]
+    pub bundle_version: String,
+    #[serde(default)]
+    pub signer_device_id: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub allowed_commands_count: usize,
+    #[serde(default)]
+    pub forbidden_changes_count: usize,
+}
+
+/// Request for `work.mavi.start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviStartParams {
+    pub session_id: String,
+    pub provider: String,
+    pub cwd: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_bypass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_group: Option<String>,
+}
+
+/// Response for `work.mavi.start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviStartResult {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub process_id: i64,
+    #[serde(default)]
+    pub provider_thread_id: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Request for `work.mavi.send`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviSendParams {
+    pub session_id: String,
+    pub message: String,
+}
+
+/// Request for `work.mavi.poll` (bounded wait_ms <= 100).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviPollParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// Wire projection of `codingagent.Tool` inside `MaviEvent`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviTool {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub parent_id: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Wire projection of an inline permission prompt from `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviApprovalRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub digest: String,
+}
+
+/// One event returned by `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviEvent {
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub resolved_id: String,
+    #[serde(default)]
+    pub cancelled_id: String,
+    #[serde(default)]
+    pub tools: Vec<MaviTool>,
+    #[serde(default)]
+    pub request: Option<MaviApprovalRequest>,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub truncated_by_steps: bool,
+}
+
+/// Response for `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviPollResult {
+    #[serde(default)]
+    pub events: Vec<MaviEvent>,
+    #[serde(default)]
+    pub pending: Vec<MaviApprovalRequest>,
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default)]
+    pub exit_error: String,
+    #[serde(default)]
+    pub stalled: bool,
+    #[serde(default)]
+    pub no_progress_steps: i64,
+    #[serde(default)]
+    pub repeated: bool,
+    #[serde(default)]
+    pub truncated_by_steps: bool,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub budget_exceeded: bool,
+}
+
+/// Request for `work.mavi.answer`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviAnswerParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<std::collections::HashMap<String, Vec<String>>>,
+}
+
+/// Request for `work.mavi.interrupt` and `work.mavi.stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviControlParams {
+    pub session_id: String,
+}
+
+/// Request for `work.budget.register`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BudgetRegisterParams {
+    pub group_id: String,
+    pub max_budget_usd: f64,
+}
+
+/// Request for `work.budget.status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BudgetStatusParams {
+    pub group_id: String,
+}
+
+/// Request for `work.budget.record`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BudgetRecordParams {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub cost_usd: f64,
+}
+
+/// Request for `work.budget.release`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BudgetReleaseParams {
+    pub group_id: String,
+}
+
+/// Response for `work.budget.{register,status,record}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BudgetGroupStatus {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub max_budget_usd: f64,
+    #[serde(default)]
+    pub spent_usd: f64,
+    #[serde(default)]
+    pub remaining_usd: f64,
+    #[serde(default)]
+    pub active_runs: i64,
+    #[serde(default)]
+    pub exhausted: bool,
+}
+
+/// Wire token usage carried in `budget.settle` and `budget.retain` reverse RPCs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetTokenUsage {
+    #[serde(default)]
+    pub input: i64,
+    #[serde(default)]
+    pub output: i64,
+    #[serde(default)]
+    pub cache_read: i64,
+    #[serde(default)]
+    pub cache_creation: i64,
+    #[serde(default)]
+    pub reasoning: i64,
+    #[serde(default)]
+    pub web_search_requests: i64,
+}
+
+/// Incoming params for `budget.reserve` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetReserveParams {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompt_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub max_searches: i64,
+    #[serde(default)]
+    pub amount_nano_usd: i64,
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// Result for `budget.reserve` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetReserveResult {
+    pub attempt_id: u64,
+    pub reserved_nano_usd: i64,
+}
+
+/// Incoming params for `budget.transport_result` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetTransportResultParams {
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub status: i64,
+    #[serde(default)]
+    pub refund: bool,
+}
+
+/// Incoming params for `budget.settle` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetSettleParams {
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub usage: HostBudgetTokenUsage,
+    #[serde(default)]
+    pub charge_nano_usd: i64,
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// Result for `budget.settle` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetSettleResult {
+    pub cost_nano_usd: i64,
+}
+
+/// Incoming params for `budget.retain` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetRetainParams {
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub bound_nano_usd: i64,
+    #[serde(default)]
+    pub partial_usage: Option<HostBudgetTokenUsage>,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub max_searches: i64,
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// Result for `budget.retain` reverse RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetRetainResult {
+    pub retained_nano_usd: i64,
 }

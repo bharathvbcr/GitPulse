@@ -199,6 +199,10 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            supervised: false,
+            stalled: false,
+            budget_exceeded: false,
+            truncated_by_steps: false,
         }
     }
 
