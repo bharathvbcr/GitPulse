@@ -10,6 +10,7 @@
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
 pub(crate) mod anthropic_account;
+pub mod budget_envelope;
 pub(crate) mod claude_key;
 pub mod hosted;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.

@@ -34,6 +34,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::budget_envelope::{
+    self, BudgetEnvelopeClaims, BUDGET_ENVELOPE_ENV, BUDGET_KEY_PATH_ENV,
+    MANVI_BUDGET_DAILY_USD_ENV, MANVI_BUDGET_RUN_USD_ENV,
+};
 use super::claude_key::CLAUDE_KEY_ENV;
 use super::hosted;
 use super::protocol::*;
@@ -83,11 +87,12 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
 }
 /// The ops that start, drive or end a managed run, whose deadlines are the
 /// longest a child that hosts runs can be busy for.
-const MANAGED_OPS: [&str; 4] = [
+const MANAGED_OPS: [&str; 5] = [
     "work.runs.managed.prepare",
     "work.runs.managed.activate",
     "work.runs.managed.stop",
     "work.runs.managed.continue",
+    OP_MANAGED_FOLLOW,
 ];
 /// How long a read of the live connection's bookkeeping waits for the slot. The
 /// slot is held across no round trip, so a longer wait means a spawn is under
@@ -211,14 +216,15 @@ pub enum HarnessError {
 
 impl HarnessError {
     pub fn message(&self) -> String {
-        match self {
+        let raw = match self {
             HarnessError::NotInstalled(m) => m.clone(),
             HarnessError::Unavailable(m) => m.clone(),
             HarnessError::Timeout(m) => m.clone(),
             HarnessError::Refused(e) => e.to_string(),
             HarnessError::Protocol(m) => m.clone(),
             HarnessError::Busy(m) => m.clone(),
-        }
+        };
+        budget_envelope::scrub_budget_envelopes(&raw)
     }
 
     pub fn code(&self) -> &'static str {
@@ -1869,6 +1875,8 @@ fn sidecar_ambient_env(
         "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "ANTIGRAVITY_HOME",
         "CODEX_HOME",
+        BUDGET_ENVELOPE_ENV,
+        BUDGET_KEY_PATH_ENV,
     ];
     const SECRET_SUFFIXES: &[&str] = &["_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSPHRASE"];
     vars.filter(|(name, _)| {
@@ -1902,6 +1910,34 @@ fn sidecar_command(
     selection: Option<&ModelSelection>,
     claude: Option<&ClaudeCredential>,
 ) -> Command {
+    let config_dir = crate::insights::spend::effective_config_dir();
+    let breaker_cfg = config_dir.as_deref().and_then(|d| {
+        if d.join(crate::insights::spend::SPEND_BREAKERS_FILE)
+            .is_file()
+        {
+            Some(crate::insights::spend::load_breaker_config_in_dir(Some(d)))
+        } else {
+            None
+        }
+    });
+    sidecar_command_with_budget(
+        binary,
+        dir,
+        selection,
+        claude,
+        config_dir.as_deref(),
+        breaker_cfg.as_ref(),
+    )
+}
+
+fn sidecar_command_with_budget(
+    binary: &str,
+    dir: &Path,
+    selection: Option<&ModelSelection>,
+    claude: Option<&ClaudeCredential>,
+    config_dir: Option<&Path>,
+    breaker_cfg: Option<&crate::insights::spend::SpendBreakerConfig>,
+) -> Command {
     let mut command = match (selection, claude) {
         (
             Some(ModelSelection::Claude { .. }),
@@ -1914,8 +1950,48 @@ fn sidecar_command(
         _ => Command::new(binary),
     };
     command.env_clear();
+    let mut has_ambient_envelope = false;
+    let mut ambient_key_path: Option<PathBuf> = None;
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
+        if let Some(s) = name.to_str() {
+            if s.eq_ignore_ascii_case(BUDGET_ENVELOPE_ENV) && !value.is_empty() {
+                has_ambient_envelope = true;
+            } else if s.eq_ignore_ascii_case(BUDGET_KEY_PATH_ENV) && !value.is_empty() {
+                ambient_key_path = Some(PathBuf::from(&value));
+            }
+        }
         command.env(name, value);
+    }
+    if let Some(cfg) = breaker_cfg.filter(|c| c.enabled) {
+        if let Some(daily_str) = cfg
+            .daily_cap_usd
+            .and_then(budget_envelope::format_plain_usd)
+        {
+            command.env(MANVI_BUDGET_DAILY_USD_ENV, daily_str);
+        }
+        if let Some(run_str) = cfg
+            .session_cap_usd
+            .and_then(budget_envelope::format_plain_usd)
+        {
+            command.env(MANVI_BUDGET_RUN_USD_ENV, run_str);
+        }
+    }
+    if !has_ambient_envelope {
+        if let Some((key, key_path)) =
+            budget_envelope::resolve_existing_budget_key(ambient_key_path.as_deref(), config_dir)
+        {
+            let usd_ceiling = breaker_cfg
+                .filter(|c| c.enabled)
+                .and_then(|c| c.session_cap_usd.or(c.daily_cap_usd));
+            let now_ms = budget_envelope::now_unix_ms();
+            let root_task_id = format!("sidecar-{}-{now_ms}", std::process::id());
+            let claims =
+                BudgetEnvelopeClaims::for_sidecar_launch(root_task_id, usd_ceiling, now_ms);
+            if let Ok(token) = budget_envelope::sign_budget_envelope(&claims, &key) {
+                command.env(BUDGET_ENVELOPE_ENV, token);
+                command.env(BUDGET_KEY_PATH_ENV, key_path);
+            }
+        }
     }
     command
         .args(["serve", "--posture", "host"])
@@ -2182,7 +2258,102 @@ fn handshake_sidecar(
         )));
     }
     sidecar.hello = hello;
+    activate_startup_policy_bundle(&sidecar)?;
     Ok(sidecar)
+}
+
+/// Environment variable overriding the signed policy bundle path checked on
+/// sidecar startup (primarily for tests and enterprise MDM deployments).
+pub const SIGNED_POLICY_BUNDLE_PATH_ENV: &str = "WAYLODE_SIGNED_POLICY_BUNDLE_PATH";
+const SIGNED_POLICY_BUNDLE_FILE: &str = "signed-policy-bundle.json";
+const MAX_SIGNED_POLICY_BUNDLE_BYTES: u64 = 256 * 1024;
+
+fn load_startup_signed_policy_bundle_from_path(
+    path: &Path,
+) -> Result<Option<PolicyBundleVerifyAndApplyParams>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not stat signed policy bundle: {e}")),
+    };
+    if !meta.is_file() || meta.len() > MAX_SIGNED_POLICY_BUNDLE_BYTES {
+        return Err("signed policy bundle is not a regular file under 256 KiB".into());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("could not read signed policy bundle: {e}"))?;
+    let params: PolicyBundleVerifyAndApplyParams = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("signed policy bundle JSON is malformed: {e}"))?;
+    Ok(Some(params))
+}
+
+fn load_startup_signed_policy_bundle() -> Result<Option<PolicyBundleVerifyAndApplyParams>, String> {
+    if let Some(override_path) = std::env::var_os(SIGNED_POLICY_BUNDLE_PATH_ENV) {
+        if !override_path.is_empty() {
+            return load_startup_signed_policy_bundle_from_path(Path::new(&override_path));
+        }
+    }
+    if let Some(dir) = crate::insights::spend::effective_config_dir() {
+        let candidate = dir.join(SIGNED_POLICY_BUNDLE_FILE);
+        if let Some(params) = load_startup_signed_policy_bundle_from_path(&candidate)? {
+            return Ok(Some(params));
+        }
+    }
+    Ok(None)
+}
+
+/// Verifies and activates any signed org policy bundle present on disk before
+/// any managed run or policy check starts. Fails closed if verification fails
+/// (including `E_SIGNATURE_INVALID`) or if a signed bundle is present on disk
+/// while the sidecar does not advertise `policy.bundle.verify_and_apply`.
+fn activate_startup_policy_bundle(sidecar: &Sidecar) -> Result<(), HarnessError> {
+    let params = match load_startup_signed_policy_bundle() {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(()),
+        Err(reason) => {
+            return Err(HarnessError::Refused(WireError {
+                code: ERR_SIGNATURE_INVALID.to_string(),
+                message: reason,
+                retryable: false,
+            }));
+        }
+    };
+    apply_policy_bundle_on_sidecar(sidecar, &params).map(|_| ())
+}
+
+fn apply_policy_bundle_on_sidecar(
+    sidecar: &Sidecar,
+    params: &PolicyBundleVerifyAndApplyParams,
+) -> Result<PolicyBundleApplyResult, HarnessError> {
+    if !serves(&sidecar.hello, OP_POLICY_BUNDLE_VERIFY_AND_APPLY) {
+        return Err(HarnessError::Unavailable(
+            "A signed organization policy bundle is present on disk, but this Manvi binary \
+             does not advertise policy.bundle.verify_and_apply. Refusing to start unverified."
+                .into(),
+        ));
+    }
+    let payload = serde_json::to_value(params).map_err(|e| {
+        HarnessError::Protocol(format!(
+            "could not serialize policy.bundle.verify_and_apply params: {e}"
+        ))
+    })?;
+    let raw = sidecar.call(
+        OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+        Some(payload),
+        DEFAULT_CALL_TIMEOUT,
+    )?;
+    let result: PolicyBundleApplyResult = serde_json::from_value(raw).map_err(|e| {
+        HarnessError::Protocol(format!(
+            "could not decode policy.bundle.verify_and_apply result: {e}"
+        ))
+    })?;
+    if !result.applied {
+        return Err(HarnessError::Refused(WireError {
+            code: ERR_SIGNATURE_INVALID.to_string(),
+            message: "Manvi did not confirm policy bundle activation".into(),
+            retryable: false,
+        }));
+    }
+    Ok(result)
 }
 
 // ----- the hosted server --------------------------------------------------------
@@ -3053,6 +3224,13 @@ fn missing_op_message(op: &str) -> String {
             "managed runs"
         }
         "work.runs.managed.continue" => "follow-ups to a managed run",
+        OP_MANAGED_FOLLOW => "live managed run streaming",
+        OP_BUDGET_REGISTER | OP_BUDGET_STATUS | OP_BUDGET_RECORD | OP_BUDGET_RELEASE => {
+            "shared spend budget pools"
+        }
+        OP_MAVI_START | OP_MAVI_SEND | OP_MAVI_POLL | OP_MAVI_ANSWER | OP_MAVI_INTERRUPT
+        | OP_MAVI_STOP | OP_MAVI_FINGERPRINT => "supervised Mavi sessions",
+        OP_POLICY_BUNDLE_VERIFY_AND_APPLY => "signed organization policy bundles",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
         _ => "task enhancements",
     };
@@ -3345,6 +3523,19 @@ impl ProfileConnection {
                 | "work.runs.managed.activate"
                 | "work.runs.managed.stop"
                 | "work.runs.managed.continue"
+                | OP_MANAGED_FOLLOW
+                | OP_BUDGET_REGISTER
+                | OP_BUDGET_STATUS
+                | OP_BUDGET_RECORD
+                | OP_BUDGET_RELEASE
+                | OP_MAVI_START
+                | OP_MAVI_SEND
+                | OP_MAVI_POLL
+                | OP_MAVI_ANSWER
+                | OP_MAVI_INTERRUPT
+                | OP_MAVI_STOP
+                | OP_MAVI_FINGERPRINT
+                | OP_POLICY_BUNDLE_VERIFY_AND_APPLY
                 | "work.verify.task"
                 | "work.verify.get"
                 | "work.enhancements.refine"
@@ -3694,6 +3885,251 @@ pub fn reset() {
 /// serves it.
 pub fn serves(hello: &HelloResult, op: &str) -> bool {
     hello.ops.iter().any(|o| o == op)
+}
+
+/// Verifies and activates a signed org policy bundle on the live sidecar.
+/// Fails closed if Manvi returns `E_SIGNATURE_INVALID` or any error.
+pub fn verify_and_apply_policy_bundle(
+    params: &PolicyBundleVerifyAndApplyParams,
+) -> Result<PolicyBundleApplyResult, HarnessError> {
+    let payload = serde_json::to_value(params).map_err(|e| {
+        HarnessError::Protocol(format!(
+            "could not serialize {OP_POLICY_BUNDLE_VERIFY_AND_APPLY} params: {e}"
+        ))
+    })?;
+    let result: PolicyBundleApplyResult = call_typed(
+        OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+        Some(payload),
+        DEFAULT_CALL_TIMEOUT,
+    )?;
+    if !result.applied {
+        return Err(HarnessError::Refused(WireError {
+            code: ERR_SIGNATURE_INVALID.to_string(),
+            message: "Manvi did not confirm policy bundle activation".into(),
+            retryable: false,
+        }));
+    }
+    Ok(result)
+}
+
+/// Calls an optional Manvi op only when `HelloResult.ops` advertises it.
+/// Returns `Ok(None)` when the running sidecar predates the op so older Manvi
+/// binaries keep working without protocol faults.
+pub fn call_optional_typed<T: serde::de::DeserializeOwned>(
+    op: &str,
+    params: Option<Value>,
+    timeout: Duration,
+) -> Result<Option<T>, HarnessError> {
+    let (_, hello) = handshake()?;
+    if !serves(&hello, op) {
+        return Ok(None);
+    }
+    call_typed(op, params, timeout).map(Some)
+}
+
+/// Registers or updates a shared spend budget group via `work.budget.register`.
+pub fn budget_register(
+    group_id: &str,
+    max_budget_usd: f64,
+) -> Result<Option<BudgetGroupStatus>, HarnessError> {
+    let params = BudgetRegisterParams {
+        group_id: group_id.to_string(),
+        max_budget_usd,
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_BUDGET_REGISTER}: {e}")))?;
+    call_optional_typed(OP_BUDGET_REGISTER, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Queries the spend and exhaustion status of a budget group via `work.budget.status`.
+pub fn budget_status(group_id: &str) -> Result<Option<BudgetGroupStatus>, HarnessError> {
+    let params = BudgetStatusParams {
+        group_id: group_id.to_string(),
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_BUDGET_STATUS}: {e}")))?;
+    call_optional_typed(OP_BUDGET_STATUS, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Records host-side spend against a budget group via `work.budget.record`.
+pub fn budget_record(
+    group_id: &str,
+    run_id: Option<&str>,
+    cost_usd: f64,
+) -> Result<Option<BudgetGroupStatus>, HarnessError> {
+    let params = BudgetRecordParams {
+        group_id: group_id.to_string(),
+        run_id: run_id.map(str::to_owned),
+        cost_usd,
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_BUDGET_RECORD}: {e}")))?;
+    call_optional_typed(OP_BUDGET_RECORD, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Releases a completed budget group via `work.budget.release`.
+pub fn budget_release(group_id: &str) -> Result<bool, HarnessError> {
+    let params = BudgetReleaseParams {
+        group_id: group_id.to_string(),
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_BUDGET_RELEASE}: {e}")))?;
+    let res: Option<OkResult> =
+        call_optional_typed(OP_BUDGET_RELEASE, Some(payload), DEFAULT_CALL_TIMEOUT)?;
+    Ok(res.is_some_and(|r| r.ok))
+}
+
+/// Starts a supervised local Mavi session via `work.mavi.start`.
+pub fn mavi_start(params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_START}: {e}")))?;
+    call_typed(OP_MAVI_START, Some(payload), MANAGED_PREPARE_TIMEOUT)
+}
+
+/// Sends a user turn into a supervised Mavi session via `work.mavi.send`.
+pub fn mavi_send(session_id: &str, message: &str) -> Result<OkResult, HarnessError> {
+    let params = MaviSendParams {
+        session_id: session_id.to_string(),
+        message: message.to_string(),
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_SEND}: {e}")))?;
+    call_typed(OP_MAVI_SEND, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Polls buffered events from a supervised Mavi session via `work.mavi.poll`.
+pub fn mavi_poll(session_id: &str, wait_ms: Option<i64>) -> Result<MaviPollResult, HarnessError> {
+    let params = MaviPollParams {
+        session_id: session_id.to_string(),
+        wait_ms,
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_POLL}: {e}")))?;
+    call_typed(OP_MAVI_POLL, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Answers an inline approval prompt on a supervised Mavi session via `work.mavi.answer`.
+pub fn mavi_answer(params: &MaviAnswerParams) -> Result<OkResult, HarnessError> {
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_ANSWER}: {e}")))?;
+    call_typed(OP_MAVI_ANSWER, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Interrupts the active turn on a supervised Mavi session via `work.mavi.interrupt`.
+pub fn mavi_interrupt(session_id: &str) -> Result<OkResult, HarnessError> {
+    let params = MaviControlParams {
+        session_id: session_id.to_string(),
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_INTERRUPT}: {e}")))?;
+    call_typed(OP_MAVI_INTERRUPT, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Stops a supervised Mavi session via `work.mavi.stop`.
+pub fn mavi_stop(session_id: &str) -> Result<OkResult, HarnessError> {
+    let params = MaviControlParams {
+        session_id: session_id.to_string(),
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_STOP}: {e}")))?;
+    call_typed(OP_MAVI_STOP, Some(payload), MANAGED_STOP_TIMEOUT)
+}
+
+/// Computes a read-only worktree fingerprint via `work.mavi.fingerprint`.
+pub fn mavi_fingerprint(dir: &str) -> Result<Option<MaviFingerprintResult>, HarnessError> {
+    let params = MaviFingerprintParams {
+        dir: dir.to_string(),
+    };
+    let payload = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MAVI_FINGERPRINT}: {e}")))?;
+    call_optional_typed(OP_MAVI_FINGERPRINT, Some(payload), DEFAULT_CALL_TIMEOUT)
+}
+
+/// Cursor for incremental event streaming over `work.runs.managed.follow`
+/// (`after_seq`), ensuring no events are dropped or duplicated across polls.
+#[derive(Debug, Clone)]
+pub struct ManagedFollowCursor {
+    pub run_id: String,
+    pub after_seq: i64,
+    pub wait_ms: i64,
+    pub ended: bool,
+}
+
+impl ManagedFollowCursor {
+    pub fn new(run_id: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            after_seq: 0,
+            wait_ms: 50,
+            ended: false,
+        }
+    }
+
+    /// Advances the cursor by one bounded `work.runs.managed.follow` poll using
+    /// the provided transport function (e.g., `ProfileWorker::call` or `sidecar::call`).
+    pub fn poll_with<F>(&mut self, mut invoke: F) -> Result<ManagedFollowResult, HarnessError>
+    where
+        F: FnMut(&str, Value) -> Result<Value, HarnessError>,
+    {
+        let params = ManagedFollowParams {
+            id: self.run_id.clone(),
+            message: None,
+            after_seq: Some(self.after_seq),
+            wait_ms: Some(self.wait_ms),
+        };
+        let payload = serde_json::to_value(params)
+            .map_err(|e| HarnessError::Protocol(format!("serialize {OP_MANAGED_FOLLOW}: {e}")))?;
+        let raw = invoke(OP_MANAGED_FOLLOW, payload)?;
+        let result: ManagedFollowResult = serde_json::from_value(raw)
+            .map_err(|e| HarnessError::Protocol(format!("decode {OP_MANAGED_FOLLOW}: {e}")))?;
+        let mut max_seq = self.after_seq.max(result.next_seq);
+        for ev in &result.events {
+            if ev.seq > max_seq {
+                max_seq = ev.seq;
+            }
+        }
+        self.after_seq = max_seq;
+        if result.ended {
+            self.ended = true;
+        }
+        Ok(result)
+    }
+
+    /// Advances the cursor against the shared sidecar, returning `Ok(None)` if
+    /// the running Manvi binary does not advertise `work.runs.managed.follow`.
+    pub fn poll_next(&mut self) -> Result<Option<ManagedFollowResult>, HarnessError> {
+        let (_, hello) = handshake()?;
+        if !serves(&hello, OP_MANAGED_FOLLOW) {
+            return Ok(None);
+        }
+        self.poll_with(|op, params| call(op, Some(params), DEFAULT_CALL_TIMEOUT))
+            .map(Some)
+    }
+}
+
+/// Streams incremental [`ManagedStreamEvent`] records from a managed run via
+/// cursor-based `work.runs.managed.follow` until `ended == true` or `on_event`
+/// returns `false`.
+pub fn follow_managed_run_with<F, E>(
+    cursor: &mut ManagedFollowCursor,
+    mut invoke: F,
+    mut on_event: E,
+) -> Result<ManagedFollowResult, HarnessError>
+where
+    F: FnMut(&str, Value) -> Result<Value, HarnessError>,
+    E: FnMut(&ManagedStreamEvent) -> bool,
+{
+    loop {
+        let page = cursor.poll_with(&mut invoke)?;
+        for ev in &page.events {
+            if !on_event(ev) {
+                return Ok(page);
+            }
+        }
+        if page.ended {
+            return Ok(page);
+        }
+    }
 }
 
 /// Kills any live sidecar child, for application exit, and for a hook process
@@ -7335,3 +7771,452 @@ mod sidecar_attack_tests;
 #[cfg(all(test, unix))]
 #[path = "hosted_flow_tests.rs"]
 mod hosted_flow_tests;
+
+#[cfg(all(test, unix))]
+mod budget_policy_mavi_bridge_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn install_fake_sidecar(
+        serial: &SidecarTestGuard,
+        script: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        TestBinaryBinding,
+        TestScratchRoot,
+    ) {
+        let bin_dir = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let binary = bin_dir.path().join("fake-manvi-bridge");
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bound = bind_test_binary(serial, binary.to_str().unwrap());
+        let scratch = bind_test_scratch_root(serial, root.path());
+        (bin_dir, root, bound, scratch)
+    }
+
+    fn cmd_envs(cmd: &Command) -> HashMap<OsString, Option<OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|val| val.to_owned())))
+            .collect()
+    }
+
+    #[test]
+    fn sidecar_command_preserves_budget_envelope_and_injects_spend_caps() {
+        let serial = test_serial();
+        let work = tempfile::TempDir::new().unwrap();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+
+        // 1. Allowlist keeps WAYLODE_BUDGET_ENVELOPE and WAYLODE_BUDGET_KEY_PATH.
+        let filtered = sidecar_ambient_env(
+            [
+                (
+                    OsString::from(BUDGET_ENVELOPE_ENV),
+                    OsString::from("gpbe_explicit_token"),
+                ),
+                (
+                    OsString::from(BUDGET_KEY_PATH_ENV),
+                    OsString::from("/tmp/key"),
+                ),
+                (OsString::from("UNRELATED_SECRET"), OsString::from("nope")),
+            ]
+            .into_iter(),
+        );
+        let filtered_map: HashMap<_, _> = filtered.into_iter().collect();
+        assert_eq!(
+            filtered_map.get(OsStr::new(BUDGET_ENVELOPE_ENV)),
+            Some(&OsString::from("gpbe_explicit_token"))
+        );
+        assert_eq!(
+            filtered_map.get(OsStr::new(BUDGET_KEY_PATH_ENV)),
+            Some(&OsString::from("/tmp/key"))
+        );
+        assert!(!filtered_map.contains_key(OsStr::new("UNRELATED_SECRET")));
+
+        // 2. When a profile HMAC key exists and breaker caps are enabled,
+        // sidecar_command_with_budget injects MANVI_BUDGET_DAILY_USD,
+        // MANVI_BUDGET_RUN_USD, WAYLODE_BUDGET_KEY_PATH, and a verifiable
+        // gpbe_ WAYLODE_BUDGET_ENVELOPE token.
+        let _clear = crate::test_support::env::bind_env(&serial)
+            .remove(BUDGET_ENVELOPE_ENV)
+            .remove(BUDGET_KEY_PATH_ENV);
+        let (key, key_path) =
+            super::super::budget_envelope::ensure_budget_key_in_dir(cfg_dir.path())
+                .expect("create profile budget key");
+        let breaker = crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(25.0),
+            session_cap_usd: Some(4.5),
+            ..Default::default()
+        };
+        let cmd = sidecar_command_with_budget(
+            "manvi",
+            work.path(),
+            None,
+            None,
+            Some(cfg_dir.path()),
+            Some(&breaker),
+        );
+        let envs = cmd_envs(&cmd);
+        assert_eq!(
+            envs.get(OsStr::new(MANVI_BUDGET_DAILY_USD_ENV))
+                .and_then(|v| v.as_ref()),
+            Some(&OsString::from("25"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new(MANVI_BUDGET_RUN_USD_ENV))
+                .and_then(|v| v.as_ref()),
+            Some(&OsString::from("4.5"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new(BUDGET_KEY_PATH_ENV))
+                .and_then(|v| v.as_ref()),
+            Some(&key_path.into_os_string())
+        );
+        let token = envs
+            .get(OsStr::new(BUDGET_ENVELOPE_ENV))
+            .and_then(|v| v.as_ref())
+            .and_then(|v| v.to_str())
+            .expect("signed WAYLODE_BUDGET_ENVELOPE must be injected");
+        assert!(token.starts_with("gpbe_"), "unexpected token: {token}");
+        let claims = super::super::budget_envelope::verify_budget_envelope_at(
+            token,
+            &key,
+            super::super::budget_envelope::now_unix_ms(),
+        )
+        .expect("injected envelope must verify against profile key");
+        assert_eq!(claims.usd_ceiling_nano, 4_500_000_000);
+
+        // 3. Explicit ambient WAYLODE_BUDGET_ENVELOPE is preserved verbatim.
+        let _explicit = crate::test_support::env::bind_env(&serial)
+            .set(BUDGET_ENVELOPE_ENV, "gpbe_pre_signed_ambient_token");
+        let preserved = sidecar_command_with_budget(
+            "manvi",
+            work.path(),
+            None,
+            None,
+            Some(cfg_dir.path()),
+            Some(&breaker),
+        );
+        let preserved_envs = cmd_envs(&preserved);
+        assert_eq!(
+            preserved_envs
+                .get(OsStr::new(BUDGET_ENVELOPE_ENV))
+                .and_then(|v| v.as_ref()),
+            Some(&OsString::from("gpbe_pre_signed_ambient_token"))
+        );
+
+        // 4. HarnessError::message scrubs gpbe_ tokens.
+        let err = HarnessError::Protocol(format!("envelope rejected: {token}"));
+        let msg = err.message();
+        assert!(!msg.contains(token), "token leaked into error: {msg}");
+        assert!(msg.contains("<redacted>"), "expected <redacted> in: {msg}");
+    }
+
+    #[test]
+    fn startup_policy_bundle_activates_and_rejects_invalid_signature_fail_closed() {
+        let serial = test_serial();
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","policy.bundle.verify_and_apply"],"posture":"host"}}\n' "$id"
+      ;;
+    *'"op":"policy.bundle.verify_and_apply"'*)
+      case "$line" in
+        *'"signature_b64":"BAD_SIG"'*)
+          printf '{"id":"%s","ok":false,"error":{"code":"E_SIGNATURE_INVALID","message":"ed25519 signature verification failed","retryable":false}}\n' "$id"
+          ;;
+        *)
+          printf '{"id":"%s","ok":true,"result":{"applied":true,"space_id":"acme","version":3,"bundle_id":"org-bundle","bundle_name":"Acme Policy","bundle_version":"1.0","sha256":"abc","allowed_commands_count":4,"forbidden_changes_count":1}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{"id":"%s","ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let _fixture = install_fake_sidecar(&serial, script);
+        let sidecar = spawn().expect("spawn fake sidecar");
+
+        let valid = PolicyBundleVerifyAndApplyParams {
+            space_id: "acme".into(),
+            version: 3,
+            signer_device_id: Some("dev-1".into()),
+            pinned_public_key_b64: "PUBKEY".into(),
+            signature_b64: "GOOD_SIG".into(),
+            sha256: Some("abc".into()),
+            bundle_json: r#"{"id":"org-bundle"}"#.into(),
+            signed_payload: None,
+        };
+        let applied = apply_policy_bundle_on_sidecar(&sidecar, &valid)
+            .expect("valid signed bundle must activate");
+        assert!(applied.applied);
+        assert_eq!(applied.space_id, "acme");
+        assert_eq!(applied.version, 3);
+
+        let invalid = PolicyBundleVerifyAndApplyParams {
+            signature_b64: "BAD_SIG".into(),
+            ..valid
+        };
+        let err = apply_policy_bundle_on_sidecar(&sidecar, &invalid)
+            .expect_err("invalid signature must fail closed");
+        match err {
+            HarnessError::Refused(wire) => assert_eq!(wire.code, ERR_SIGNATURE_INVALID),
+            other => panic!("expected E_SIGNATURE_INVALID Refused error, got {other:?}"),
+        }
+        sidecar.terminate();
+        shutdown_for_hook_exit();
+    }
+
+    #[test]
+    fn budget_pool_register_record_exceeded_and_release_flow() {
+        let serial = test_serial();
+        let state_dir = tempfile::TempDir::new().unwrap();
+        let state_file = state_dir.path().join("spent.txt");
+        let script = format!(
+            r#"#!/bin/sh
+STATE="{}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{{"id":"%s","ok":true,"result":{{"protocol":1,"ops":["hello","work.budget.register","work.budget.status","work.budget.record","work.budget.release"],"posture":"host"}}}}\n' "$id"
+      ;;
+    *'"op":"work.budget.register"'*)
+      printf '0' > "$STATE"
+      printf '{{"id":"%s","ok":true,"result":{{"group_id":"grp-1","max_budget_usd":5.0,"spent_usd":0.0,"remaining_usd":5.0,"exhausted":false,"active_runs":1}}}}\n' "$id"
+      ;;
+    *'"op":"work.budget.record"'*)
+      cur=$(cat "$STATE" 2>/dev/null || echo 0)
+      if [ "$cur" = "0" ]; then
+        printf '2.5' > "$STATE"
+        printf '{{"id":"%s","ok":true,"result":{{"group_id":"grp-1","max_budget_usd":5.0,"spent_usd":2.5,"remaining_usd":2.5,"exhausted":false,"active_runs":1}}}}\n' "$id"
+      else
+        printf '5.5' > "$STATE"
+        printf '{{"id":"%s","ok":true,"result":{{"group_id":"grp-1","max_budget_usd":5.0,"spent_usd":5.5,"remaining_usd":0.0,"exhausted":true,"active_runs":0}}}}\n' "$id"
+      fi
+      ;;
+    *'"op":"work.budget.status"'*)
+      cur=$(cat "$STATE" 2>/dev/null || echo 0)
+      if [ "$cur" = "5.5" ]; then
+        printf '{{"id":"%s","ok":true,"result":{{"group_id":"grp-1","max_budget_usd":5.0,"spent_usd":5.5,"remaining_usd":0.0,"exhausted":true,"active_runs":0}}}}\n' "$id"
+      else
+        printf '{{"id":"%s","ok":true,"result":{{"group_id":"grp-1","max_budget_usd":5.0,"spent_usd":0.0,"remaining_usd":5.0,"exhausted":false,"active_runs":1}}}}\n' "$id"
+      fi
+      ;;
+    *'"op":"work.budget.release"'*)
+      rm -f "$STATE"
+      printf '{{"id":"%s","ok":true,"result":{{"ok":true}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"id":"%s","ok":true,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            state_file.display()
+        );
+        let _fixture = install_fake_sidecar(&serial, &script);
+        shutdown_for_hook_exit();
+
+        let reg = budget_register("grp-1", 5.0)
+            .expect("register")
+            .expect("op supported");
+        assert!(!reg.exhausted);
+        assert_eq!(reg.remaining_usd, 5.0);
+
+        let initial = budget_status("grp-1")
+            .expect("status")
+            .expect("op supported");
+        assert!(!initial.exhausted);
+
+        let first = budget_record("grp-1", Some("run-active-1"), 2.5)
+            .expect("first record")
+            .expect("op supported");
+        assert!(!first.exhausted);
+        assert_eq!(first.spent_usd, 2.5);
+
+        let second = budget_record("grp-1", Some("run-active-1"), 3.0)
+            .expect("second record")
+            .expect("op supported");
+        assert!(second.exhausted);
+        assert_eq!(second.active_runs, 0);
+
+        // Pre-flight check for SSH/ACP now refuses because the group is exhausted.
+        #[cfg(feature = "gui")]
+        {
+            let preflight = crate::mavi::manvi_bridge::preflight_budget_check(Some("grp-1"));
+            assert!(
+                preflight.is_err(),
+                "exhausted budget group must block pre-flight"
+            );
+        }
+
+        let released = budget_release("grp-1").expect("release");
+        assert!(released);
+        shutdown_for_hook_exit();
+    }
+
+    #[test]
+    fn mavi_supervised_session_start_send_poll_answer_stop_flow() {
+        let serial = test_serial();
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","work.mavi.start","work.mavi.send","work.mavi.poll","work.mavi.answer","work.mavi.interrupt","work.mavi.stop","work.mavi.fingerprint"],"posture":"host","managed_providers":["claude","codex"]}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.start"'*)
+      printf '{"id":"%s","ok":true,"result":{"session_id":"sess-42","process_id":1234,"provider_thread_id":"prov-99","model":"claude-sonnet"}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.send"'*)
+      printf '{"id":"%s","ok":true,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.poll"'*)
+      printf '{"id":"%s","ok":true,"result":{"events":[{"text":"hello from manvi","status":"running"},{"request":{"id":"req-7","kind":"command","payload":"ls"}}],"pending":[{"id":"req-7","kind":"command","payload":"ls"}],"ended":false}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.answer"'*)
+      printf '{"id":"%s","ok":true,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.interrupt"'*)
+      printf '{"id":"%s","ok":true,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.stop"'*)
+      printf '{"id":"%s","ok":true,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"op":"work.mavi.fingerprint"'*)
+      printf '{"id":"%s","ok":true,"result":{"in_repo":true,"root":"/tmp/repo","partial":false,"entries":[{"path":"README.md","code":"M"}]}}\n' "$id"
+      ;;
+    *)
+      printf '{"id":"%s","ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let _fixture = install_fake_sidecar(&serial, script);
+        shutdown_for_hook_exit();
+
+        let (_, hello) = handshake().expect("handshake");
+        #[cfg(feature = "gui")]
+        {
+            let local = crate::mavi::session::MaviTarget::Local {
+                root: "/tmp/repo".into(),
+            };
+            assert!(crate::mavi::manvi_bridge::should_use_manvi_bridge(
+                crate::mavi::MaviBackend::Claude,
+                &local,
+                &hello,
+            ));
+            assert!(!crate::mavi::manvi_bridge::should_use_manvi_bridge(
+                crate::mavi::MaviBackend::Acp,
+                &local,
+                &hello,
+            ));
+        }
+        #[cfg(not(feature = "gui"))]
+        let _ = hello;
+
+        let started = mavi_start(&MaviStartParams {
+            session_id: "sess-42".into(),
+            provider: "claude".into(),
+            cwd: "/tmp/repo".into(),
+            mode: "default".into(),
+            acknowledge_bypass: false,
+            resume: None,
+            max_turns: None,
+            max_budget_usd: Some(5.0),
+            stall_limit: None,
+            budget_group: Some("grp-1".into()),
+        })
+        .expect("mavi_start");
+        assert_eq!(started.session_id, "sess-42");
+
+        assert!(mavi_send("sess-42", "summarize").expect("mavi_send").ok);
+
+        let polled = mavi_poll("sess-42", Some(50)).expect("mavi_poll");
+        assert_eq!(polled.events.len(), 2);
+        assert_eq!(polled.pending.len(), 1);
+        assert_eq!(polled.pending[0].id, "req-7");
+
+        assert!(
+            mavi_answer(&MaviAnswerParams {
+                session_id: "sess-42".into(),
+                request_id: "req-7".into(),
+                decision: "allow".into(),
+                answers: None,
+            })
+            .expect("mavi_answer")
+            .ok
+        );
+        assert!(mavi_interrupt("sess-42").expect("mavi_interrupt").ok);
+        let fp = mavi_fingerprint("/tmp/repo")
+            .expect("mavi_fingerprint")
+            .expect("op supported");
+        assert!(fp.in_repo);
+        assert_eq!(fp.entries.len(), 1);
+        assert!(mavi_stop("sess-42").expect("mavi_stop").ok);
+        shutdown_for_hook_exit();
+    }
+
+    #[test]
+    fn managed_follow_cursor_streams_incremental_events_without_drops() {
+        let serial = test_serial();
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*)
+      printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","work.runs.managed.follow"],"posture":"host"}}\n' "$id"
+      ;;
+    *'"op":"work.runs.managed.follow"'*)
+      case "$line" in
+        *'"after_seq":0'*)
+          printf '{"id":"%s","ok":true,"result":{"id":"run-1","state":"running","events":[{"seq":1,"kind":"status","text":"starting"},{"seq":2,"kind":"text_delta","text":"part 1"}],"next_seq":2,"ended":false}}\n' "$id"
+          ;;
+        *'"after_seq":2'*)
+          printf '{"id":"%s","ok":true,"result":{"id":"run-1","state":"running","events":[{"seq":3,"kind":"tool_start","tool":"Bash"},{"seq":4,"kind":"text_delta","text":"part 2"}],"next_seq":4,"ended":false}}\n' "$id"
+          ;;
+        *'"after_seq":4'*)
+          printf '{"id":"%s","ok":true,"result":{"id":"run-1","state":"completed","events":[{"seq":5,"kind":"done","text":"finished"}],"next_seq":5,"ended":true}}\n' "$id"
+          ;;
+        *)
+          printf '{"id":"%s","ok":true,"result":{"id":"run-1","state":"completed","events":[],"next_seq":5,"ended":true}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{"id":"%s","ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let _fixture = install_fake_sidecar(&serial, script);
+        shutdown_for_hook_exit();
+
+        let mut cursor = ManagedFollowCursor::new("run-1");
+        let mut seen_seqs = Vec::new();
+        let final_page = follow_managed_run_with(
+            &mut cursor,
+            |op, params| call(op, Some(params), DEFAULT_CALL_TIMEOUT),
+            |ev| {
+                seen_seqs.push(ev.seq);
+                true
+            },
+        )
+        .expect("follow_managed_run_with");
+
+        assert_eq!(seen_seqs, vec![1, 2, 3, 4, 5]);
+        assert!(final_page.ended);
+        assert_eq!(cursor.after_seq, 5);
+        assert!(cursor.ended);
+        shutdown_for_hook_exit();
+    }
+}

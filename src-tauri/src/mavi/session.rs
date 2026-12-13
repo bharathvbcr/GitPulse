@@ -418,6 +418,35 @@ impl Session {
         Ok(session)
     }
 
+    /// Starts a Mavi session backed by Manvi's `work.mavi.*` supervisor for
+    /// local Claude or Codex threads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_manvi(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        start_params: crate::harness::protocol::MaviStartParams,
+        emit: Emit,
+        resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id,
+            backend,
+            target,
+            mode,
+            model.clone(),
+            emit,
+            resumed,
+            ctrl_tx,
+        )?;
+        super::manvi_bridge::spawn_manvi_driver(start_params, backend, model, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
     pub(crate) fn spawn_acp(
         id: String,

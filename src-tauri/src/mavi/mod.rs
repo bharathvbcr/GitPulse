@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod manvi_bridge;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -170,6 +171,9 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Optional shared Manvi spend budget group id (`work.budget.*`).
+    #[serde(default)]
+    budget_group: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -510,87 +514,145 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
-    let session = match request.backend {
-        MaviBackend::Claude => {
-            let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
-            let mut history = earlier_turns(&request, &target)?;
-            history.resumed = resume_id;
-            let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
-                MaviTarget::Ssh { host, dir } => {
-                    let host = host.clone();
-                    let dir = dir.clone();
-                    let base_request = request.clone();
-                    let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
-                            let (program, path) = resolve("ssh")?;
-                            let mut command = ssh_command(&program, path);
-                            command.args(ssh::ssh_args(
-                                &host,
-                                &ssh::remote_command(&dir, "claude", &args),
-                            ));
-                            Ok(command)
-                        });
-                    Some(session::ReconnectPolicy {
-                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
-                        factory,
-                    })
-                }
-            };
-            Session::spawn_with_reconnect(
-                id.clone(),
-                target,
-                mode,
-                model,
-                command,
-                emit,
-                history,
-                reconnect,
-            )?
-        }
-        MaviBackend::Codex => {
-            let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("Codex requires a local worktree."));
-            };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
-        }
-        MaviBackend::Acp => {
-            let launcher_id = request
-                .launcher_id
+    let use_manvi_bridge = matches!(target, MaviTarget::Local { .. })
+        && matches!(request.backend, MaviBackend::Claude | MaviBackend::Codex)
+        && crate::harness::sidecar::handshake().is_ok_and(|(_, hello)| {
+            manvi_bridge::should_use_manvi_bridge(request.backend, &target, &hello)
+        });
+
+    let session = if use_manvi_bridge {
+        let MaviTarget::Local { root } = &target else {
+            unreachable!("manvi bridge only routes local targets");
+        };
+        let provider = manvi_bridge::managed_provider_name(request.backend)
+            .expect("claude or codex")
+            .to_string();
+        let max_budget_usd = {
+            let cfg_dir = crate::insights::spend::effective_config_dir();
+            let cfg = crate::insights::spend::load_breaker_config_in_dir(cfg_dir.as_deref());
+            if cfg.enabled {
+                cfg.session_cap_usd
+            } else {
+                None
+            }
+        };
+        let start_params = crate::harness::protocol::MaviStartParams {
+            session_id: id.clone(),
+            provider,
+            cwd: root.clone(),
+            mode: mode.clone(),
+            acknowledge_bypass: request.acknowledged,
+            resume: resume_id.clone(),
+            max_turns: None,
+            max_budget_usd,
+            stall_limit: None,
+            budget_group: request
+                .budget_group
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CommandError::plain("Select an ACP custom launcher profile first.")
-                })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
+                .map(str::to_owned),
+        };
+        Session::spawn_manvi(
+            id.clone(),
+            request.backend,
+            target,
+            mode,
+            model,
+            start_params,
+            emit,
+            resume_id,
+        )?
+    } else {
+        // SSH and ACP sessions bypass work.mavi.start; run a pre-flight budget
+        // check through work.budget.status before direct spawning.
+        if matches!(target, MaviTarget::Ssh { .. }) || matches!(request.backend, MaviBackend::Acp) {
+            manvi_bridge::preflight_budget_check(request.budget_group.as_deref())
+                .map_err(CommandError::plain)?;
+        }
+        match request.backend {
+            MaviBackend::Claude => {
+                let args = claude_command_args.expect("claude args built");
+                let command = claude_command.expect("claude command built");
+                let mut history = earlier_turns(&request, &target)?;
+                history.resumed = resume_id;
+                let reconnect = match &target {
+                    MaviTarget::Local { .. } => None,
+                    MaviTarget::Ssh { host, dir } => {
+                        let host = host.clone();
+                        let dir = dir.clone();
+                        let base_request = request.clone();
+                        let _ = args;
+                        let factory: session::ReconnectFactory =
+                            Arc::new(move |observed_conv_id, current_mode| {
+                                let args =
+                                    reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                                let (program, path) = resolve("ssh")?;
+                                let mut command = ssh_command(&program, path);
+                                command.args(ssh::ssh_args(
+                                    &host,
+                                    &ssh::remote_command(&dir, "claude", &args),
+                                ));
+                                Ok(command)
+                            });
+                        Some(session::ReconnectPolicy {
+                            delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                            factory,
+                        })
+                    }
+                };
+                Session::spawn_with_reconnect(
+                    id.clone(),
+                    target,
+                    mode,
+                    model,
+                    command,
+                    emit,
+                    history,
+                    reconnect,
+                )?
             }
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("ACP requires a local worktree."));
-            };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            MaviBackend::Codex => {
+                let (approval_policy, sandbox_mode) =
+                    codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+                let (program, _) = resolve("codex")?;
+                let MaviTarget::Local { root } = &target else {
+                    return Err(CommandError::plain("Codex requires a local worktree."));
+                };
+                let mut cfg =
+                    crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                cfg.program = PathBuf::from(program);
+                cfg.approval_policy = approval_policy;
+                cfg.sandbox_mode = sandbox_mode;
+                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            }
+            MaviBackend::Acp => {
+                let launcher_id = request
+                    .launcher_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::plain("Select an ACP custom launcher profile first.")
+                    })?;
+                let profile =
+                    crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
+                        CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
+                    })?;
+                if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+                    return Err(CommandError::plain(format!(
+                        "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
+                    )));
+                }
+                let MaviTarget::Local { root } = &target else {
+                    return Err(CommandError::plain("ACP requires a local worktree."));
+                };
+                let cwd = root.clone();
+                let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                cfg.args = profile.args;
+                cfg.env = profile.env;
+                Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            }
         }
     };
     let summary = session.summary();
@@ -952,6 +1014,7 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            budget_group: None,
         }
     }
 

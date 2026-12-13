@@ -774,7 +774,12 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
         }
     }
     let arrays = redact_embedded_cli_arrays_at_depth(value, depth);
-    redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)))
+    let redacted = redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)));
+    if redacted.contains(crate::harness::budget_envelope::BUDGET_ENVELOPE_PREFIX) {
+        crate::harness::budget_envelope::scrub_budget_envelopes(&redacted)
+    } else {
+        redacted
+    }
 }
 
 /// Redacts every credential-shaped token or contextual secret in `text`.
