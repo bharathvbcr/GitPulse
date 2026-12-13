@@ -92,17 +92,18 @@ fn a_fingerprint_tells_selections_apart_and_carries_no_credential() {
 
 #[test]
 fn a_status_must_name_a_manvi_whose_process_is_the_one_answering() {
-    let ok = status("manvi-42-9-ab", 42, 1);
+    let ok = status("manvi-42-9-ab", 42, PROTOCOL_VERSION);
     assert_eq!(ok.verify_identity(), Ok((42, 9)));
-    assert!(status("manvi-42-9-ab", 42, 2)
+    let wrong = PROTOCOL_VERSION + 1;
+    assert!(status("manvi-42-9-ab", 42, wrong)
         .verify_identity()
         .unwrap_err()
-        .contains("protocol 2"));
-    assert!(status("someone", 42, 1)
+        .contains(&format!("protocol {wrong}")));
+    assert!(status("someone", 42, PROTOCOL_VERSION)
         .verify_identity()
         .unwrap_err()
         .contains("not a Manvi owner id"));
-    assert!(status("manvi-42-9-ab", 43, 1)
+    assert!(status("manvi-42-9-ab", 43, PROTOCOL_VERSION)
         .verify_identity()
         .unwrap_err()
         .contains("reports process 43"));

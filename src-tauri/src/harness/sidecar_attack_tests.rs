@@ -10,7 +10,7 @@ reply() { printf '{"id":"%s","ok":true,"result":%s}\n' "$1" "$2"; }
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) reply "$id" '{"protocol":1,"ops":["hello","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host"}' ;;
+    *'"op":"hello"'*) reply "$id" '{"protocol":2,"ops":["hello","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host"}' ;;
     *) reply "$id" '{}' ;;
   esac
 done
