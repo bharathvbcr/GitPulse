@@ -178,6 +178,7 @@
     "allow-cmd-github-pr-action",
     "allow-cmd-github-pr-diff",
     "allow-cmd-github-pr-view",
+    "allow-cmd-pr-gate-local",
     "allow-cmd-github-rerun-run",
     "allow-cmd-github-runs",
     "allow-cmd-github-trigger-workflow",

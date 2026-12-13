@@ -21,6 +21,7 @@ const pr: PullRequestDetail = {
   head_ref: "feat/search",
   base_ref: "main",
   head_oid: "c".repeat(40),
+  base_oid: "b".repeat(40),
   body: "",
   body_truncated: false,
   additions: 1,
@@ -30,6 +31,7 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  pr_gate_checks: [],
 };
 
 describe("describePrAction", () => {

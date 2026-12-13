@@ -22,9 +22,29 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrGateLocalReport,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PrGateTab from "./PrGateTab.svelte";
+  import { splitUnifiedPatch } from "../../diff/unifiedPatch";
+  import {
+    cancelCodeintelQuery,
+    getImpactLayeredMany,
+    newCodeintelCancelToken,
+  } from "../../codeintel/client";
+  import {
+    composeLayeredImpacts,
+    emptyComposedBlast,
+    type ComposedBlastRadius,
+  } from "../../codeintel/blastCompose";
+  import { capFanout, omittedLayeredImpact } from "../../codeintel/fanout";
+  import { untrack } from "svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,13 +191,70 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "gate">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+
+  // Local DevMap blast radius over changed PR files (zero sign-in).
+  let blast = $state<ComposedBlastRadius | null>(null);
+  let blastLoading = $state(false);
+  let blastGuard: AsyncGuard | null = null;
+
+  // Local `devcouncil pr-gate` execution state.
+  let gateReport = $state<PrGateLocalReport | null>(null);
+  let gateRunning = $state(false);
+  let gateError = $state<string | null>(null);
+  let gateGuard: AsyncGuard | null = null;
+
+  const changedFilePaths = $derived.by(() => {
+    if (!diff) return [];
+    const seen = new Set<string>();
+    const paths: string[] = [];
+    for (const file of splitUnifiedPatch(diff.patch)) {
+      if (file.path && file.path !== "/dev/null" && !seen.has(file.path)) {
+        seen.add(file.path);
+        paths.push(file.path);
+      }
+    }
+    return paths;
+  });
+  const changedFilePathsKey = $derived(changedFilePaths.slice().sort().join("\0"));
+
+  const remoteGateCheck = $derived(detail?.pr_gate_checks?.[0] ?? null);
+  const gateChip = $derived.by((): { label: string; tone: string } | null => {
+    if (gateReport) {
+      const degraded =
+        gateReport.exit_code === 2 ||
+        gateReport.outcome === "error" ||
+        !gateReport.binary_available ||
+        gateReport.degraded.length > 0 ||
+        gateReport.blast.degraded.length > 0;
+      if (degraded) return { label: "degraded", tone: "warn" };
+      if (gateReport.outcome === "success" && gateReport.exit_code === 0) {
+        return { label: "pass", tone: "ok" };
+      }
+      if (gateReport.outcome === "failure" || gateReport.exit_code === 1) {
+        return { label: "blocked", tone: "danger" };
+      }
+      return { label: gateReport.outcome || "unknown", tone: "neutral" };
+    }
+    if (remoteGateCheck) {
+      const tone =
+        remoteGateCheck.state === "success"
+          ? "ok"
+          : remoteGateCheck.state === "failure"
+            ? "danger"
+            : remoteGateCheck.state === "error" || remoteGateCheck.state === "unknown"
+              ? "warn"
+              : "neutral";
+      return { label: remoteGateCheck.state, tone };
+    }
+    return null;
+  });
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,29 +312,99 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function runLocalPrGate() {
+    if (!detail || gateRunning) return;
+    gateGuard?.cancel();
+    const guard = createAsyncGuard();
+    gateGuard = guard;
+    gateRunning = true;
+    gateError = null;
+    try {
+      const next = await invoke<PrGateLocalReport>("cmd_pr_gate_local", {
+        repoPath,
+        baseSha: detail.base_oid,
+        headSha: detail.head_oid,
+      });
+      if (guard.isLive()) gateReport = next;
+    } catch (error) {
+      if (guard.isLive()) gateError = failure("run", `PR Gate for #${number}`, error);
+    } finally {
+      if (guard.isLive()) gateRunning = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "files" | "gate") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files" || tab === "gate") void loadDiff();
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    blastGuard?.cancel();
+    gateGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    blast = null;
+    blastLoading = false;
+    gateReport = null;
+    gateRunning = false;
+    gateError = null;
     return () => {
       diffGuard?.cancel();
+      blastGuard?.cancel();
+      gateGuard?.cancel();
     };
   });
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
+    if ((activeTab === "files" || activeTab === "gate") && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
     }
+  });
+
+  $effect(() => {
+    const tab = activeTab;
+    const repo = repoPath;
+    void changedFilePathsKey;
+    untrack(() => {
+      blastGuard?.cancel();
+      if (tab !== "gate" || !repo || changedFilePaths.length === 0) {
+        if (changedFilePaths.length === 0) blast = null;
+        blastLoading = false;
+        return;
+      }
+      const paths = changedFilePaths;
+      const guard = createAsyncGuard();
+      const cancelToken = newCodeintelCancelToken();
+      blastGuard = {
+        isLive: () => guard.isLive(),
+        cancel: () => {
+          guard.cancel();
+          void cancelCodeintelQuery(cancelToken);
+        },
+      };
+      blastLoading = true;
+      const { kept, omitted } = capFanout(paths);
+      void getImpactLayeredMany(repo, kept, 800, cancelToken)
+        .then((results) => {
+          if (!guard.isLive()) return;
+          blast = composeLayeredImpacts(
+            [...results, ...omitted.map(omittedLayeredImpact)],
+            paths,
+          );
+          blastLoading = false;
+        })
+        .catch(() => {
+          if (!guard.isLive()) return;
+          blast = emptyComposedBlast("layered impact request failed");
+          blastLoading = false;
+        });
+    });
   });
 </script>
 
@@ -275,6 +422,16 @@
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
       <span>CI {detail.ci_status}</span>
+      {#if remoteGateCheck}
+        <span
+          class="gp-chip"
+          data-tone={remoteGateCheck.state === "success" ? "ok" : remoteGateCheck.state === "failure" ? "danger" : remoteGateCheck.state === "pending" ? "neutral" : "warn"}
+          data-testid="pr-header-gate-chip"
+          title={remoteGateCheck.description || remoteGateCheck.context}
+        >
+          PR Gate: {remoteGateCheck.state}
+        </span>
+      {/if}
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
@@ -316,8 +473,85 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro inline-flex items-center gap-1"
+        aria-selected={activeTab === "gate"}
+        data-active={activeTab === "gate" ? "true" : "false"}
+        data-testid="pr-tab-gate"
+        onclick={() => selectTab("gate")}
+      >
+        {#if macos && activeTab === "gate"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Gate</span>
+        {#if gateChip}
+          <span class="gp-chip" data-tone={gateChip.tone} data-testid="pr-tab-gate-chip">{gateChip.label}</span>
+        {/if}
+      </button>
     </div>
-    {#if activeTab === "files"}
+    {#if (activeTab === "files" || activeTab === "gate") && prComments.length > 0}
+      <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+        <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+          {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={sendingComments}
+          data-testid="pr-send-review-comments"
+          onclick={() => void sendPrCommentsToAgent("terminal")}
+        >
+          Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={sendingComments}
+          data-testid="pr-send-review-comments-mavi"
+          onclick={() => void sendPrCommentsToAgent("mavi")}
+        >
+          Send to Mavi
+        </button>
+        <button
+          type="button"
+          class="gp-btn ml-auto"
+          data-variant="ghost"
+          data-size="sm"
+          onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+        >
+          Clear
+        </button>
+      </div>
+    {/if}
+    {#if activeTab === "gate"}
+      <PrGateTab
+        baseOid={detail.base_oid}
+        headOid={detail.head_oid}
+        remoteChecks={detail.pr_gate_checks ?? []}
+        {blast}
+        {blastLoading}
+        changedFileCount={changedFilePaths.length || detail.changed_files}
+        report={gateReport}
+        running={gateRunning}
+        runError={gateError}
+        {busy}
+        {locked}
+        onRunGate={() => void runLocalPrGate()}
+        onOpenWorktree={() => void openInWorktree()}
+        onCheckoutInPlace={() => void checkoutInPlace()}
+        onAddComment={addPrComment}
+      />
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -326,43 +560,6 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
-        {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
-          </div>
-        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}

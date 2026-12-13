@@ -204,6 +204,15 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PrGateRemoteCheck` in src-tauri/src/github/mod.rs. */
+export interface PrGateRemoteCheck {
+  context: string;
+  state: string;
+  raw_state: string;
+  description: string;
+  target_url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -216,6 +225,8 @@ export interface PullRequestDetail {
   base_ref: string;
   /** The head a merge is pinned to with `--match-head-commit`. */
   head_oid: string;
+  /** The base commit as gh saw it (`baseRefOid`), used by local `pr-gate`. */
+  base_oid: string;
   body: string;
   body_truncated: boolean;
   additions: number;
@@ -225,6 +236,104 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Structured `devcouncil/pr-gate` entries preserved from `statusCheckRollup`. */
+  pr_gate_checks: PrGateRemoteCheck[];
+}
+
+/** Mirrors `PrGateSummaryCounts` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateSummaryCounts {
+  changed_files: number;
+  blocking_findings: number;
+  advisory_findings: number;
+  hard_safety: number;
+  stub_allowed: number;
+  degraded: number;
+  notices: number;
+  sensitive_paths: number;
+  dependency_paths: number;
+  affected_tests: number;
+}
+
+/** Mirrors `PrGateCoverageSummary` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateCoverageSummary {
+  measured: boolean;
+  status: string;
+}
+
+/** Mirrors `PrGateDegradedItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateDegradedItem {
+  code: string;
+  path: string;
+  message: string;
+}
+
+/** Mirrors `PrGateNoticeItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateNoticeItem {
+  code: string;
+  path: string;
+  message: string;
+}
+
+/** Mirrors `PrGateBlastQualification` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateBlastQualification {
+  available: boolean;
+  complete: boolean;
+  head_sha: string;
+  error: boolean;
+  error_code: string;
+  changed_files_count: number;
+  seeds_count: number;
+  impacted_count: number;
+  affected_tests: string[];
+  unattributed_count: number;
+  degraded: PrGateDegradedItem[];
+  notices: PrGateNoticeItem[];
+}
+
+/** Mirrors `PrGateFindingItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateFindingItem {
+  id: string;
+  gap_type: string;
+  severity: string;
+  blocking: boolean;
+  hard_safety: boolean;
+  path: string;
+  line: number;
+  message: string;
+  evidence_redacted: string;
+}
+
+/** Mirrors `PrGateStubAllowedItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateStubAllowedItem {
+  path: string;
+  line: number;
+}
+
+/** Mirrors `PrGateLocalReport` (`devcouncil.pr_gate/v1`) in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateLocalReport {
+  schema: string;
+  outcome: string;
+  exit_code: number;
+  should_post: boolean;
+  status_context: string;
+  status_state: string;
+  status_description: string;
+  mode: string;
+  base_sha: string;
+  head_sha: string;
+  merge_base_sha: string;
+  error_code: string;
+  summary: PrGateSummaryCounts;
+  gates_run: string[];
+  coverage: PrGateCoverageSummary;
+  blast: PrGateBlastQualification;
+  findings: PrGateFindingItem[];
+  stub_allowed: PrGateStubAllowedItem[];
+  degraded: PrGateDegradedItem[];
+  notices: PrGateNoticeItem[];
+  sensitive_paths: string[];
+  dependency_paths: string[];
+  binary_available: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
