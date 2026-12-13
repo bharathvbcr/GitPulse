@@ -4,6 +4,8 @@
 //! - Offline local audit export in JSON, CSV, NDJSON, OCSF, and CEF with redaction
 //! - `waylode audit export` and `waylode audit verify` CLI subcommands
 
+mod common;
+
 use std::ffi::OsString;
 use waylode_lib::procguard::LockedSpawn;
 
@@ -39,6 +41,7 @@ fn init_trusted_repo() -> (tempfile::TempDir, String) {
 
 #[test]
 fn on_disk_hash_chain_is_monotonic_and_tamper_fails_cli_verify() {
+    common::unmetered_spawns();
     let (_repo_dir, repo_str) = init_trusted_repo();
 
     for action in ["git.commit", "git.checkout", "git.push"] {
@@ -130,6 +133,7 @@ fn on_disk_hash_chain_is_monotonic_and_tamper_fails_cli_verify() {
 
 #[test]
 fn legacy_v2_database_migrates_to_v3_with_genesis_boundary() {
+    common::unmetered_spawns();
     let (_repo_dir, repo_str) = init_trusted_repo();
     let db_path = ledger_path(&repo_str);
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
@@ -187,6 +191,7 @@ fn legacy_v2_database_migrates_to_v3_with_genesis_boundary() {
 
 #[test]
 fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
+    common::unmetered_spawns();
     let (repo_dir, repo_str) = init_trusted_repo();
     let fake_token = ["ghp_", "123456789012345678901234567890123456"].concat();
     let argv = serde_json::to_string(&["git", "push", fake_token.as_str()]).unwrap();
@@ -301,6 +306,7 @@ fn local_audit_export_supports_all_five_formats_offline_with_redaction() {
 
 #[test]
 fn damaged_v3_ledger_missing_chain_columns_fails_verification() {
+    common::unmetered_spawns();
     let (_repo_dir, repo_str) = init_trusted_repo();
     let db_path = ledger_path(&repo_str);
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();

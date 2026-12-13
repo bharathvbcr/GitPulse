@@ -242,7 +242,7 @@ impl WaylodedSupervisor {
             state.binary_missing = false;
             if let Some(managed) = state.managed.as_mut() {
                 if managed.is_alive() && managed.repos == desired_repos {
-                    return self.status_locked(&mut state);
+                    return self.status_under_lock(&mut state);
                 }
                 // Either exited or target repo changed: take it out to stop
                 // outside the lock before re-probing `wayloded.lock`.
@@ -261,7 +261,7 @@ impl WaylodedSupervisor {
         let Some(lock_dir) = self.config.lock_dir.as_deref() else {
             let mut state = self.lock_state();
             state.last_error = Some("Application config directory unavailable".into());
-            return self.status_locked(&mut state);
+            return self.status_under_lock(&mut state);
         };
 
         let lock_status = daemon_lock::status_with_legacy(
@@ -272,7 +272,7 @@ impl WaylodedSupervisor {
         if lock_status.running || lock_status.error.is_some() {
             let mut state = self.lock_state();
             state.last_error = lock_status.error.clone();
-            return self.status_locked(&mut state);
+            return self.status_under_lock(&mut state);
         }
 
         // Lock is free: locate the bundled `wayloded` binary and spawn it.
@@ -280,7 +280,7 @@ impl WaylodedSupervisor {
             let mut state = self.lock_state();
             state.binary_missing = true;
             state.last_error = Some("Bundled wayloded binary not found beside application".into());
-            return self.status_locked(&mut state);
+            return self.status_under_lock(&mut state);
         };
 
         match self.spawn_managed(&binary, &desired_repos) {
@@ -316,10 +316,10 @@ impl WaylodedSupervisor {
     /// Returns the current supervision status without spawning or stopping.
     pub fn status(&self) -> WaylodedStatus {
         let mut state = self.lock_state();
-        self.status_locked(&mut state)
+        self.status_under_lock(&mut state)
     }
 
-    fn status_locked(&self, state: &mut SupervisorState) -> WaylodedStatus {
+    fn status_under_lock(&self, state: &mut SupervisorState) -> WaylodedStatus {
         let app_version = env!("CARGO_PKG_VERSION");
 
         // Reap a managed child that exited on its own so status stays honest.

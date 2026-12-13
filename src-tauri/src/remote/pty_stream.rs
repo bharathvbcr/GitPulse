@@ -19,7 +19,10 @@
 //!   fails closed and is never sent ([`range_from_read`]).
 //! * Audit events name device and terminal only, never bytes.
 
+#[cfg(unix)]
 use crate::terminal::host::proto::TranscriptRangeRead;
+// Only the Unix-gated range reader and the tests encode or decode.
+#[cfg_attr(not(unix), allow(unused_imports))]
 use base64::Engine as _;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +34,6 @@ pub(crate) const LEASE_MS: i64 = 60_000;
 pub(crate) const MAX_WATCHES_PER_DEVICE: usize = 4;
 /// Maximum redacted bytes fetched per `TranscriptRange` request (and initial
 /// seed window).
-#[cfg_attr(not(unix), allow(dead_code))]
 #[allow(dead_code)]
 pub(crate) const RANGE_MAX_BYTES: usize = 64 * 1024;
 /// Raw bytes per `PtyOutput`. The 16 KiB `FrameClass::Pty` ceiling applies to
@@ -62,7 +64,7 @@ pub struct PtyRangeChunk {
 
 /// Decodes a `TranscriptRangeRead` reply, failing closed if the host did not
 /// mark the chunk as redacted or reported an unreadable/unavailable store.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 pub(crate) fn range_from_read(read: TranscriptRangeRead) -> Result<PtyRangeChunk, String> {
     match read {
         TranscriptRangeRead::Found(chunk) => {
@@ -368,6 +370,7 @@ impl PtyStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::terminal::host::proto::TranscriptRangeChunk;
 
     const T0: i64 = 1_000_000;
@@ -482,6 +485,8 @@ mod tests {
         assert!(inc.iter().all(|e| e.data == b" world"));
     }
 
+    // The range reply types live in the host protocol, which only Unix builds.
+    #[cfg(unix)]
     #[test]
     fn range_from_read_fails_closed_when_not_redacted_or_unreadable() {
         let mk = |redacted: bool| {

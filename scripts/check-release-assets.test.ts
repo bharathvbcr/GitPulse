@@ -611,14 +611,19 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
   const extract = (archive: string, outDir: string) => {
     const layout = extracted.get(archive);
     if (!layout) throw new Error(`unexpected archive ${archive}`);
+    // Reported as well as written: Windows keeps no permission bits on disk.
+    const modes = new Map<string, number>();
     for (const [name, content] of Object.entries(layout)) {
       const dest = path.join(outDir, name);
       mkdirSync(path.dirname(dest), { recursive: true });
       if (Buffer.isBuffer(content)) writeFileSync(dest, content);
-      else if ("data" in content) writeFileSync(dest, content.data, content.mode === undefined ? undefined : { mode: content.mode });
-      else if ("symlink" in content) symlinkSync(content.symlink, dest);
+      else if ("data" in content) {
+        writeFileSync(dest, content.data, content.mode === undefined ? undefined : { mode: content.mode });
+        if (content.mode !== undefined) modes.set(name, content.mode);
+      } else if ("symlink" in content) symlinkSync(content.symlink, dest);
       else linkSync(path.join(outDir, content.hardlink), dest);
     }
+    return { modes };
   };
   return { files, extract, dir };
 }
@@ -668,7 +673,7 @@ describe("7z listing", () => {
     const outside = await bundles();
     const link = inspectBundleContents({
       version: VERSION, binaries: BINS, files: outside.files,
-      extract: (archive, outDir) => { outside.extract(archive, outDir); symlinkSync("/etc", path.join(outDir, "escape")); },
+      extract: (archive, outDir) => { const unpacked = outside.extract(archive, outDir); symlinkSync("/etc", path.join(outDir, "escape")); return unpacked; },
     });
     expect(link.invalid).toBe(true);
     expect(link.violations.some((violation) => violation.includes("outside its directory"))).toBe(true);
@@ -792,7 +797,7 @@ describe("one time budget for the bundle check", () => {
       extract: (archive, outDir, options) => {
         granted.push(options.budget?.callTimeout(120_000) ?? -1);
         now += 300;
-        made.extract(archive, outDir);
+        return made.extract(archive, outDir);
       },
     });
     // The app.tar.gz runs in-process (1), then RPM x64 takes 300ms (2), deb x64
@@ -1345,7 +1350,8 @@ describe("bundle contents: adversarial bundles", () => {
         mkdirSync(path.dirname(dest), { recursive: true });
         writeFileSync(dest, elf(machine), { mode: 0o755 });
       }
-      return;
+      // Reported as well as written: Windows keeps no permission bits on disk.
+      return { modes: new Map(BINS.map((bin) => [`usr/bin/${bin}`, 0o755])) };
     }
     const msi = archive.endsWith(".msi");
     const machine = archive.includes("arm64") ? 0xaa64 : 0x8664;
@@ -1357,7 +1363,7 @@ describe("bundle contents: adversarial bundles", () => {
     }
     extraFile?.(outDir);
   };
-  const runWindows = async (extract: (archive: string, outDir: string) => void, extra: Record<string, unknown> = {}) =>
+  const runWindows = async (extract: (archive: string, outDir: string) => void | { modes?: Map<string, number> }, extra: Record<string, unknown> = {}) =>
     inspectBundleContents({ version: VERSION, binaries: BINS, files: (await bundles()).files, extract, ...extra });
 
   /** A header with a ustar `prefix`, the way GNU tar splits a path longer than 100 bytes. */

@@ -5454,7 +5454,7 @@ esac
     let sessions = svc.sessions(None).unwrap();
     let elapsed = start.elapsed();
     assert!(
-        elapsed < std::time::Duration::from_millis(950),
+        elapsed < crate::test_support::coverage_relaxed(std::time::Duration::from_millis(950)),
         "expected parallel polling within one timeout bound (<950ms), took {elapsed:?}"
     );
     assert_eq!(sessions.len(), 3);

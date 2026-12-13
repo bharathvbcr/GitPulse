@@ -919,6 +919,7 @@ pub fn app_bin_dir() -> Result<PathBuf, String> {
 /// is packaged. The tar flag is explicit per format (no auto-detection), so an
 /// asset that is not what its pin declares fails instead of being guessed at.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 fn unpack_asset(
     archive: &Path,
     format: AssetFormat,

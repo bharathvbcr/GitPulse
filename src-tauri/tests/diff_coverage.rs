@@ -1,6 +1,8 @@
 //! Integration tests for Git-aware working-tree and branch diff coverage in
 //! `waylode_lib::analyzer::coverage::CoverageScanner`.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -14,6 +16,9 @@ fn init_git_repo() -> tempfile::TempDir {
     run_git(dir.path(), &["init"]);
     run_git(dir.path(), &["config", "user.name", "Test"]);
     run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+    // The coverage scan writes Waylode's own state, which needs the
+    // repository approved.
+    common::trust_repo(dir.path());
     dir
 }
 
@@ -45,6 +50,7 @@ fn write_file(repo: &Path, rel: &str, content: &str) {
 
 #[test]
 fn working_tree_diff_coverage_and_uninstrumented_files() {
+    common::unmetered_spawns();
     let repo = init_git_repo();
     write_file(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
     write_file(
@@ -147,6 +153,7 @@ fn working_tree_diff_coverage_and_uninstrumented_files() {
 
 #[test]
 fn branch_comparison_includes_committed_feature_lines() {
+    common::unmetered_spawns();
     let repo = init_git_repo();
     run_git(repo.path(), &["checkout", "-b", "main"]);
     write_file(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
@@ -192,6 +199,7 @@ fn branch_comparison_includes_committed_feature_lines() {
 
 #[test]
 fn cache_invalidates_on_git_status_and_head_changes() {
+    common::unmetered_spawns();
     let repo = init_git_repo();
     write_file(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
     write_file(repo.path(), "src/lib.rs", "fn a() {}\n");
@@ -220,6 +228,7 @@ fn cache_invalidates_on_git_status_and_head_changes() {
 
 #[test]
 fn legacy_coverage_report_deserializes_without_diff_coverage() {
+    common::unmetered_spawns();
     let json = r#"{
         "families": [],
         "languages": [],
@@ -236,6 +245,7 @@ fn legacy_coverage_report_deserializes_without_diff_coverage() {
 
 #[test]
 fn diff_coverage_respects_file_cap() {
+    common::unmetered_spawns();
     let repo = init_git_repo();
     write_file(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
     write_file(repo.path(), "src/a.rs", "fn a() {}\n");

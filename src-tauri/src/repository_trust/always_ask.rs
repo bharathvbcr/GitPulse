@@ -65,7 +65,8 @@ pub(crate) fn record_path_for_test(root: &Path, repository: &Path) -> PathBuf {
 ///
 /// A record that cannot be read answers yes. Not knowing whether someone said
 /// "ask me" is not a reason to stop asking.
-#[cfg_attr(not(test), allow(dead_code))]
+// Outside tests nothing calls this, and its test callers are Unix-only.
+#[cfg_attr(any(not(test), not(unix)), allow(dead_code))]
 pub(super) fn recorded(root: &Path, current: &Identity) -> Result<bool, CommandError> {
     recorded_cached(root, super::dir_stamp_if_aged(root), current)
 }

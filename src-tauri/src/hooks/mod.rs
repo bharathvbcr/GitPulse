@@ -81,7 +81,10 @@ mod notify_input;
 mod notify_outcome;
 use notify_drops::{DropSnapshot, NotifyDrops};
 pub use notify_input::SESSION_END_HOST_TIMEOUT;
+// The tests that take this sender by name are Unix-gated; the alias keeps the
+// non-Unix test build naming the same function they do.
 #[cfg(all(not(unix), test))]
+#[allow(unused_imports)]
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
 pub mod signal_guard;
@@ -2301,6 +2304,7 @@ fn record_let_through(
 /// hook, longer only for tests that judge what the scan finds rather than how
 /// long it may take.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 fn collision_guard_with(
     input: &HookInput,
     budget: Duration,
@@ -2317,6 +2321,7 @@ fn collision_guard_with(
 /// [`collision_guard_with`] with an explicit [`SharedCheckoutGuardMode`]
 /// (tests inject `Off`/`Ask`/`Enforce` directly or via `WAYLODE_TOOL_CONFIG`).
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 fn collision_guard_with_mode(
     input: &HookInput,
     budget: Duration,
@@ -3434,6 +3439,7 @@ mod worktree_command_guard {
 /// [`run_command_gate`] with the harness's runner injected, for the same reason
 /// [`command_gate_with`] takes one.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 fn command_gate_call(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,

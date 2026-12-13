@@ -7,6 +7,7 @@ use waylode_lib::analyzer::HistoryFilterSpec;
 use waylode_lib::engine::git_reader::GitReader;
 
 /// A history filter that only restricts the walk to `path`.
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 fn path_filter(path: &str) -> HistoryFilterSpec {
     HistoryFilterSpec {
         path: Some(path.to_string()),

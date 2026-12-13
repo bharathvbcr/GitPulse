@@ -1726,7 +1726,7 @@ fn run_captured_observed_terminates_child_and_retains_tails_on_cancel() {
     .unwrap();
     handle.join().unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(5)),
         "cancellation must terminate the child well before its 10s deadline"
     );
     match outcome {
@@ -2302,7 +2302,7 @@ fn run_captured_observed_cancels_active_process_and_keeps_partial_output() {
     .expect("cancellation must return ObservedRunOutcome::Cancelled");
 
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(10)),
         "cancellation must terminate child well before 30s sleep"
     );
     match outcome {

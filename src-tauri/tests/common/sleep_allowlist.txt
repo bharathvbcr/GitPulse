@@ -20,9 +20,13 @@
 # Files another lane still holds are covered by a prefix with an exact count.
 # That is temporary: replace each with per-site entries once the owner lands.
 prefix | src/engine/worktree.rs | owned-elsewhere:b1108w2 | 4
-prefix | src/insights/ | owned-elsewhere:b1108w2 | 1
+# 2: the observation cache test in live_sessions.rs holds its scan open for
+# 30 ms so eight concurrent callers overlap (the collision memo test does the same).
+prefix | src/insights/ | owned-elsewhere:b1108w2 | 2
 prefix | src/engine/git_reader.rs | owned-elsewhere:b1108w2 | 2
-prefix | src/watcher/mod.rs | owned-elsewhere:ft-ade6e999 | 2
+# 3: the callback-drop test waits 80 ms for the watch loop to block before
+# it releases the backend callback; the loop must exit either way.
+prefix | src/watcher/mod.rs | owned-elsewhere:ft-ade6e999 | 3
 
 # src/adv_w3l2_tests.rs
 site | src/adv_w3l2_tests.rs | BandWatch::start | 0 | unbounded-poll
@@ -35,6 +39,9 @@ site | src/agent_mailbox/tests.rs | a_waiter_displaced_by_a_later_stop_leaves_wi
 site | src/agent_mailbox/tests.rs | a_waiter_displaced_by_a_later_stop_leaves_without_taking_the_message | 1 | mtime-gap
 site | src/agent_mailbox/tests.rs | register_next | 0 | mtime-gap
 site | src/agent_mailbox/tests.rs | waiting_takes_a_message_that_arrives_while_it_waits_and_then_leaves_no_trace | 0 | bounded-poll
+site | src/agent_mailbox/tests.rs | deposit_with_provenance_wakes_idle_waiter_under_100ms | 0 | race-widen   # lets the registered waiter finish its first scan and block; a deposit it sees during the scan is delivered as fast
+site | src/agent_mailbox/tests.rs | bump_turn_epoch_displaces_idle_waiter_under_100ms | 0 | race-widen   # lets the registered waiter block before the epoch is bumped; it is displaced either way
+site | src/agent_mailbox/tests.rs | watcher_init_failure_falls_back_to_timed_polling_and_delivers | 0 | race-widen   # lets the registered waiter enter its timed poll before the deposit; it is delivered either way
 
 # src/ai/http.rs
 site | src/ai/http.rs | overall_deadline_bounds_a_dribbling_server | 0 | fixture-delay
@@ -168,6 +175,7 @@ site | src/engine/git_writer.rs | a_running_hook_is_cancelled_on_request | 0 | b
 site | src/engine/git_writer.rs | repo_mutation_lock_hold_child | 0 | bounded-poll
 site | src/engine/git_writer.rs | repo_mutation_lock_serializes_across_processes_and_respects_asker_deadline | 0 | bounded-poll
 site | src/engine/git_writer.rs | stage_retries_while_index_lock_is_held_then_released | 0 | hold
+site | src/engine/git_writer.rs | rebase_cancel_mid_sequence_terminates_hook_and_restores_branch_and_head | 0 | bounded-poll   # polls for the post-commit hook's marker until the deadline
 
 # src/engine/land_queue.rs
 site | src/engine/land_queue.rs | branch_wide_and_file_level_tickets_are_mutually_exclusive_both_ways | 0 | linger
@@ -226,6 +234,7 @@ site | src/ingest/event_time_tests.rs | pause | 0 | mtime-gap
 # src/ingest/flight.rs
 site | src/ingest/flight.rs | a_caller_arriving_mid_flight_joins_it | 0 | race-widen
 site | src/ingest/flight.rs | an_abandoned_pass_still_records_its_result | 0 | bounded-poll
+site | src/ingest/flight.rs | trigger_schedules_non_blocking_pass_and_coalesces_duplicates | 0 | bounded-poll   # polls the gate for the triggered pass's result until the deadline
 
 # src/ingest/mod.rs
 site | src/ingest/mod.rs | serialize_single_flight_and_condvar_wakeup | 0 | race-widen
@@ -299,9 +308,9 @@ site | src/runner/runner_tests.rs | RunningTabs::finish | 0 | bounded-poll   # p
 site | src/runner/tunnel.rs | MockDaemonTransport::open | 0 | fixture-delay   # the mock daemon answers ping late by the configured delay_ping_ms
 site | src/runner/tunnel.rs | MockDaemonTransport::open | 1 | fixture-delay   # the mock daemon answers the "slow" ping late so replies arrive out of order
 site | src/runner/tunnel.rs | mock_transport_multiplexes_out_of_order_requests_by_id | 0 | race-widen   # lets the slow call reach the pipe first; each reply is matched by id whatever the order
+site | src/runner/tunnel.rs | tunnel_observers_receive_rx_bytes_and_classified_stderr_on_disconnect | 0 | clock-seam-needed   # the disconnect cause is asserted a fixed time after the ping; the reader thread gives nothing to wait on
 
 # src/storage/hygiene/global/tests.rs
-site | src/remote/tests.rs | ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds | 1 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept; it ends when the test drops the socket
 site | src/storage/hygiene/global/tests.rs | wait | 0 | bounded-poll
 
 # src/supervisor.rs
@@ -381,6 +390,8 @@ site | src/terminal/mod.rs | wait_until | 0 | bounded-poll
 
 # src/terminal/port_probe.rs
 site | src/terminal/port_probe.rs | start_listener_named | 0 | bounded-poll
+site | src/terminal/port_probe.rs | snapshot_cache_coalesces_concurrent_singleflight_and_refreshes_after_ttl | 0 | hold   # keeps the one scan in progress so the other three callers coalesce onto it
+site | src/terminal/port_probe.rs | snapshot_cache_coalesces_concurrent_singleflight_and_refreshes_after_ttl | 1 | mtime-gap   # puts the next read past the cache's time to live; a longer gap only helps
 
 # src/terminal/tests/ack_cost.rs
 # The pause between a measurement's sets (ACKCOST_GAP_MS, 3000 ms unless set, 0 to skip it): it spaces
@@ -617,3 +628,93 @@ site | tests/terminal_session_survival.rs | wait_until | 0 | bounded-poll
 # The kernel applies SIGSTOP/SIGCONT to a real child asynchronously and offers no
 # event for it short of consuming the wait statuses `Child::wait` owns, so `ps` is polled.
 site | src/sysload/relief_tests.rs | Sleeper::wait_for | 0 | bounded-poll
+
+# src/browser/proxy.rs
+site | src/browser/proxy.rs | proxy_forwards_loopback_http_and_blocks_external_hosts | 0 | clock-seam-needed   # the refused connect is asserted a fixed time after shutdown(); the proxy has no closed signal to wait on
+
+# src/commands/terminals.rs
+site | src/commands/terminals.rs | peer_inbox_commands_run_on_terminal_control_pool_when_blocking_pool_is_saturated | 0 | spacing   # the 5 ms heartbeat whose lag is measured; the lag bound holds for any tick
+
+# src/desktop/hibernate.rs
+site | src/desktop/hibernate.rs | complete_hibernated_transition_retires_watchers_off_main_thread_and_records_count | 0 | bounded-poll   # polls for the idle-trim report until report_deadline
+
+# src/desktop/peer_wake.rs
+site | src/desktop/peer_wake.rs | peer_inbox_commands_do_not_block_current_thread_tokio_runtime | 0 | hold   # keeps the mutex held for a while before the releaser lets go
+site | src/desktop/peer_wake.rs | peer_inbox_commands_do_not_block_current_thread_tokio_runtime | 1 | fixture-delay   # the 5 ms timer task that must fire while the command runs; its delay is the input
+
+# src/mavi/cache.rs
+site | src/mavi/cache.rs | enforces_per_thread_size_cap_and_lru_eviction | 0 | mtime-gap   # separates the three snapshots' timestamps so least-recently-used has an order
+
+# src/remote/tests.rs
+site | src/remote/tests.rs | ptyd_desktop_controller_and_daemon_observer_connect_concurrently_without_takeover | 0 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept; it ends when the test drops the socket
+
+# src/singleflight.rs
+site | src/singleflight.rs | async_singleflight_cleans_up_after_error_and_does_not_cache | 0 | hold   # keeps the flight in progress so the other callers join it
+site | src/singleflight.rs | async_singleflight_cleans_up_after_leader_panic | 0 | hold   # keeps the leader's flight in progress before it panics
+site | src/singleflight.rs | async_singleflight_cleans_up_after_leader_cancellation | 0 | race-widen   # lets the follower subscribe before the leader is aborted; it gets its value either way
+
+# src/sysload/launch_queue.rs
+site | src/sysload/launch_queue.rs | priority_orders_interactive_before_orchestrated_and_fifo_within_priority | 0 | unbounded-poll   # waits for the ticket just enqueued by its thread to appear in the queue
+site | src/sysload/launch_queue.rs | paced_multi_ticket_wakeup_respects_cadence | 0 | unbounded-poll   # waits for the ticket just enqueued by its thread to appear in the queue
+site | src/sysload/launch_queue.rs | cancel_removes_ticket_immediately_via_id_and_via_token | 0 | unbounded-poll   # waits for both waiter threads to be queued
+site | src/sysload/launch_queue.rs | timeout_cleans_up_ticket_and_bounded_depth_rejects_overflow | 0 | unbounded-poll   # waits for both waiter threads to be queued
+
+# src/terminal/host/client_upgrade_tests.rs
+site | src/terminal/host/client_upgrade_tests.rs | retire_slow_flush_completes_via_eof_handoff_without_occupied | 0 | bounded-poll   # polls for the host's socket until bound_by
+
+# src/terminal/orchestrate.rs
+site | src/terminal/orchestrate.rs | wait_for_quiet_shell | 0 | bounded-poll   # samples the ring until it has been quiet for 250 ms or the deadline passes
+site | src/terminal/orchestrate.rs | exec_and_send_block_out_of_bounds_live_cwd_while_allowing_pure_interrupt | 0 | bounded-poll   # polls the child's live cwd until the deadline
+site | src/terminal/orchestrate.rs | wait_for_ledger_events | 0 | bounded-poll   # polls the ledger until the predicate holds or the deadline passes
+site | src/terminal/orchestrate.rs | ledger_write_failure_surfaces_in_status_without_blocking_pty_operations | 0 | bounded-poll   # polls LedgerStatus until the deadline
+
+# src/terminal/session_ledger.rs
+site | src/terminal/session_ledger.rs | rapid_set_title_burst_coalesces_into_at_most_two_atomic_disk_writes | 0 | bounded-poll   # polls the disk write count until the deadline
+site | src/terminal/session_ledger.rs | emit_coalescer_coalesces_burst_into_bounded_runs_without_blocking | 0 | linger   # waits for a third run NOT to happen after the coalesced follow-up
+
+# src/terminal/snapshots.rs
+site | src/terminal/snapshots.rs | enforces_total_disk_budget_by_evicting_oldest_snapshots | 0 | mtime-gap   # separates the snapshots' saved times so oldest-first eviction has an order
+site | src/terminal/snapshots.rs | enforces_total_disk_budget_by_evicting_oldest_snapshots | 1 | mtime-gap   # separates the snapshots' saved times so oldest-first eviction has an order
+site | src/terminal/snapshots.rs | prunes_expired_and_corrupt_snapshots | 0 | mtime-gap   # puts the load past the 10 ms maximum age; a longer gap only helps
+
+# src/watcher/scan_watch.rs
+site | src/watcher/scan_watch.rs | scan_watch_loop_blocks_without_waking_when_empty_and_wakes_at_deadline | 0 | linger   # waits for the empty loop NOT to step
+site | src/watcher/scan_watch.rs | scan_watch_loop_blocks_without_waking_when_empty_and_wakes_at_deadline | 1 | bounded-poll   # polls for the first step until give_up
+
+# src/watcher/transcript_watch.rs
+site | src/watcher/transcript_watch.rs | rapid_append_burst_is_debounced_and_storm_coalesced | 0 | clock-seam-needed   # the native watcher must be registered before the burst is written and reports nothing to wait on
+site | src/watcher/transcript_watch.rs | rapid_append_burst_is_debounced_and_storm_coalesced | 1 | bounded-poll   # polls for the first flush until the deadline
+site | src/watcher/transcript_watch.rs | appending_to_all_four_agent_transcripts_triggers_catch_up | 0 | clock-seam-needed   # the native watcher must be registered before the transcripts are written and reports nothing to wait on
+site | src/watcher/transcript_watch.rs | appending_to_all_four_agent_transcripts_triggers_catch_up | 1 | bounded-poll   # polls the ledger for all four actors until the deadline
+
+# src/workbench/conversation.rs
+site | src/workbench/conversation.rs | transcript_cache_reuses_projects_listing_and_invalidates_on_mtime_change | 0 | mtime-gap   # makes the directory's mtime advance on a coarse filesystem
+
+# src/workbench/resume_scheduler.rs
+site | src/workbench/resume_scheduler.rs | cancel_prevents_callback_and_resume_now_executes_immediately_with_permit | 1 | bounded-poll   # polls for the immediate callback until the deadline
+site | src/workbench/resume_scheduler.rs | timer_fires_automatically_and_acquires_governor_permit | 0 | hold   # keeps the governor permit held inside the callback so in-flight overlap can be observed
+site | src/workbench/resume_scheduler.rs | timer_fires_automatically_and_acquires_governor_permit | 1 | bounded-poll   # polls for all three callbacks until the deadline
+
+# tests/guard_shim_process.rs
+site | tests/guard_shim_process.rs | signal_guard_blocks_dangerous_pkill_before_real_binary_executes | 0 | clock-seam-needed   # the decoy's argv must be visible to the process scan before pkill is judged; a spawned child gives nothing to wait on
+
+# tests/hook_lazy_startup.rs
+site | tests/hook_lazy_startup.rs | lazily_armed_hook_reaps_child_process_group_on_sigterm | 0 | bounded-poll   # polls for the recorded child pids until wait_deadline
+site | tests/hook_lazy_startup.rs | lazily_armed_hook_reaps_child_process_group_on_sigterm | 1 | bounded-poll   # polls try_wait until exit_deadline
+site | tests/hook_lazy_startup.rs | lazily_armed_hook_reaps_child_process_group_on_sigterm | 2 | bounded-poll   # polls for the children to be gone until reap_deadline
+site | tests/hook_lazy_startup.rs | stalled_stdin_pipe_times_out_and_fails_open | 0 | bounded-poll   # polls try_wait until the deadline
+site | tests/hook_lazy_startup.rs | undrained_full_stdout_pipe_times_out_and_fails_open | 0 | bounded-poll   # polls try_wait until the deadline
+
+# tests/launch_queue.rs
+site | tests/launch_queue.rs | interactive_launches_precede_orchestrated_children_and_preserve_fifo | 0 | unbounded-poll   # waits for the ticket just enqueued by its thread to appear in the queue
+site | tests/launch_queue.rs | paced_multi_ticket_wakeup_spaces_admissions_by_cadence_ms | 0 | unbounded-poll   # waits for the ticket just enqueued by its thread to appear in the queue
+site | tests/launch_queue.rs | cancellation_removes_ticket_immediately_and_timeout_cleans_up | 0 | unbounded-poll   # waits for both waiter threads to be queued
+
+# tests/stacked_bases_gc.rs
+site | tests/stacked_bases_gc.rs | gc_policy_reclaims_stale_stages_and_preserves_fresh_stages | 0 | mtime-gap   # separates the stale stage's mtime from the fresh one's
+site | tests/stacked_bases_gc.rs | remove_worktree_with_triggers_async_orphaned_donor_gc | 0 | bounded-poll   # polls for the donor snapshot to be evicted until the deadline
+site | tests/stacked_bases_gc.rs | remove_worktree_with_does_not_block_or_fail_when_bases_lock_is_held | 0 | linger   # waits past the background lock wait for the snapshot NOT to be touched while the lock is held
+
+# tests/terminal_integration.rs
+site | tests/terminal_integration.rs | cancel_manvi_action_terminates_active_process_group_and_retains_tails | 0 | bounded-poll   # polls for the child's ready.flag until the deadline
+site | tests/terminal_integration.rs | cancel_manvi_action_terminates_active_process_group_and_retains_tails | 1 | clock-seam-needed   # the retained tails are asserted after a fixed pause for the runner to drain the pipes; the runner reports no drained state

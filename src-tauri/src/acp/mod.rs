@@ -1297,6 +1297,11 @@ done
 
     #[test]
     fn contained_acp_wraps_with_os_sandbox_and_strips_host_credential_sockets() {
+        // Named only by the macOS and Linux arms below.
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "linux")),
+            allow(unused_imports)
+        )]
         use crate::isolation::os_sandbox::{
             LINUX_BWRAP, MACOS_SANDBOX_EXEC, SANDBOX_STRIPPED_ENV_VARS,
         };

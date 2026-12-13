@@ -262,7 +262,7 @@ fn exec_probe_parks_with_zero_spawns_when_disabled_or_idle_and_wakes_immediately
         "exec-probe did not wake on foreground resume"
     );
     assert!(
-        wake_start.elapsed() < Duration::from_secs(1),
+        wake_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
         "exec-probe wake took {:?}",
         wake_start.elapsed()
     );
@@ -272,7 +272,7 @@ fn exec_probe_parks_with_zero_spawns_when_disabled_or_idle_and_wakes_immediately
     let stop_start = Instant::now();
     probe.stop();
     assert!(
-        stop_start.elapsed() < Duration::from_millis(500),
+        stop_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(500)),
         "exec-probe stop took {:?}",
         stop_start.elapsed()
     );

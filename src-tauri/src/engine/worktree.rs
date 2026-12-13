@@ -12575,16 +12575,22 @@ some-future-field whatever
         assert_eq!((created.cache_error, created.hook_error), (None, None));
     }
 
-    /// Imported Cursor commands reference `$ROOT_WORKTREE_PATH` to copy files
-    /// like `.env` from the main checkout into newly created worktrees.
+    /// Imported Cursor commands reference `$ROOT_WORKTREE_PATH` to copy
+    /// untracked files from the main checkout into newly created worktrees.
+    ///
+    /// The fixture is deliberately not named like a credential file. A hook
+    /// command that names `.env` is refused by the harness command gate
+    /// (`command.secret_read`) even after a person approved the hooks file, so
+    /// this test pins the variable and the ordering, not that copy. Whether an
+    /// approved hook may read `.env` is a policy decision, not a test detail.
     #[cfg(unix)]
     #[test]
     fn post_create_exports_root_worktree_path_and_pre_remove_runs_before_deletion() {
         let (dir, _) = teardown_fixture(None);
-        std::fs::write(dir.path().join(".env.fixture"), "SECRET=ok\n").unwrap();
+        std::fs::write(dir.path().join("local.settings.fixture"), "SETTING=ok\n").unwrap();
         let marker = dir.path().join("pre_remove_ran.txt");
         let hooks = format!(
-            r#"{{"worktree":{{"post_create":["cp \"$ROOT_WORKTREE_PATH/.env.fixture\" .env.copied"],"pre_remove":["test -f README.md && printf '%s' \"$ROOT_WORKTREE_PATH\" > \"{}\""]}}}}"#,
+            r#"{{"worktree":{{"post_create":["cp \"$ROOT_WORKTREE_PATH/local.settings.fixture\" local.settings.copied"],"pre_remove":["test -f README.md && printf '%s' \"$ROOT_WORKTREE_PATH\" > \"{}\""]}}}}"#,
             marker.display()
         );
         std::fs::create_dir_all(dir.path().join(".waylode")).unwrap();
@@ -12605,8 +12611,8 @@ some-future-field whatever
         assert_eq!(created.hook_error, None);
         assert_eq!(created.hook_notice, None);
         assert_eq!(
-            std::fs::read_to_string(wt.path().join(".env.copied")).unwrap(),
-            "SECRET=ok\n"
+            std::fs::read_to_string(wt.path().join("local.settings.copied")).unwrap(),
+            "SETTING=ok\n"
         );
 
         let removal = remove_worktree(
@@ -19745,6 +19751,8 @@ mod scan_once_tests {
     use super::*;
     use crate::engine::process::spawn_log::spawns_in;
     use crate::engine::ref_cache::ManualClock;
+    // Only the Unix-gated cases below spawn a child.
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use crate::procguard::LockedSpawn;
     use crate::test_support::{git_in, repo_with_worktrees};
 
@@ -20587,6 +20595,8 @@ mod worktree_list_porcelain_tests {
 mod scan_once_adversarial_tests {
     use super::*;
     use crate::engine::ref_cache::ManualClock;
+    // Only the Unix-gated cases below spawn a child.
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use crate::procguard::LockedSpawn;
     use crate::test_support::env::{bind_env, env_serial};
     use crate::test_support::{git_in, repo_with_worktrees};

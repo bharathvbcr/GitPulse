@@ -610,6 +610,8 @@ impl Transcripts {
     }
 
     /// Current monotonic byte offset recorded for `session` in this host's life.
+    // Asked by the terminal host server, which is Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(in crate::terminal) fn current_offset(&self, session: &str) -> u64 {
         lock(&self.inner.written).get(session).copied().unwrap_or(0)
     }
@@ -2516,6 +2518,8 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
 /// returned bytes start at the longest common UTF-8 char boundary between the
 /// redacted prefix and redacted combined text so no unredacted secret bytes
 /// ever escape.
+// Its one caller, the range reader, is Unix-only.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn redacted_delta(combined: &[u8], prefix_len: usize) -> Vec<u8> {
     let prefix_len = prefix_len.min(combined.len());
     if prefix_len == 0 {

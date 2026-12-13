@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +29,9 @@ struct ShimFixture {
     guard_bin: PathBuf,
     real_bin: PathBuf,
     marker: PathBuf,
+    /// Where the hook under test logs (`logging::LOG_DIR_ENV`), so it never
+    /// writes into the user's real log.
+    logs: PathBuf,
 }
 
 impl ShimFixture {
@@ -35,7 +40,9 @@ impl ShimFixture {
         let config = dir.path().join("config");
         let real_bin = dir.path().join("real-bin");
         let marker = dir.path().join("real-ran.txt");
+        let logs = dir.path().join("logs");
         std::fs::create_dir_all(&real_bin).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
 
         ensure_links(&config, Path::new(HOOK)).expect("ensure_links against compiled waylode-hook");
         let guard_bin = bin_dir(&config);
@@ -55,6 +62,7 @@ impl ShimFixture {
             guard_bin,
             real_bin,
             marker,
+            logs,
         }
     }
 
@@ -65,7 +73,12 @@ impl ShimFixture {
 
 #[test]
 fn version_advertises_guard_shim_and_ensure_links_populates_guard_bin() {
-    let out = Command::new(HOOK).arg("--version").output_locked().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let out = Command::new(HOOK)
+        .arg("--version")
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
+        .output_locked()
+        .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -87,6 +100,7 @@ fn permitted_git_command_execs_real_binary_with_reentry_guard_and_stripped_path(
         .args(["status", "--short"])
         .env_clear()
         .env("HOME", fx.config.parent().unwrap())
+        .env(waylode_lib::logging::LOG_DIR_ENV, &fx.logs)
         .env("PATH", fx.shimmed_path())
         .env(BIN_ENV, &fx.guard_bin)
         .env("WAYLODE_TERMINAL_SESSION", "term-test-1")
@@ -123,6 +137,7 @@ fn reentry_guard_bypasses_policy_and_execs_real_binary() {
         .args(["-f", ".*"])
         .env_clear()
         .env("HOME", fx.config.parent().unwrap())
+        .env(waylode_lib::logging::LOG_DIR_ENV, &fx.logs)
         .env("PATH", fx.shimmed_path())
         .env(BIN_ENV, &fx.guard_bin)
         .env("WAYLODE_TERMINAL_SESSION", "term-test-2")
@@ -148,6 +163,7 @@ fn standalone_terminal_without_waylode_env_bypasses_shim_transparently() {
         .args(["-f", ".*"])
         .env_clear()
         .env("HOME", fx.config.parent().unwrap())
+        .env(waylode_lib::logging::LOG_DIR_ENV, &fx.logs)
         .env("PATH", fx.shimmed_path())
         .output_locked()
         .unwrap();
@@ -186,6 +202,7 @@ fn signal_guard_blocks_dangerous_pkill_before_real_binary_executes() {
         .args(["-f", "guard-shim-decoy-token"])
         .env_clear()
         .env("HOME", fx.config.parent().unwrap())
+        .env(waylode_lib::logging::LOG_DIR_ENV, &fx.logs)
         .env("PATH", fx.shimmed_path())
         .env(BIN_ENV, &fx.guard_bin)
         .env("WAYLODE_TERMINAL_SESSION", "term-test-3")
@@ -375,7 +392,14 @@ fn pure_helpers_and_peer_capabilities_cover_all_guard_shim_contracts() {
             .as_deref(),
         Some("hook_gated")
     );
-    for provider in ["codex", "agy", "grok"] {
+    // Codex started by Waylode gets PreToolUse hooks injected at launch, so
+    // it reads hook_gated like Claude (the shim applies to it as well); see
+    // `default_capabilities_distinguish_shim_gated_from_ungated_and_hook_gated`
+    // in engine::agent_bus.
+    let codex = default_capabilities_for_peer(&make_peer("codex", "terminal", Some("t2")));
+    assert!(!codex.ungated);
+    assert_eq!(codex.gating_label.as_deref(), Some("hook_gated"));
+    for provider in ["agy", "grok"] {
         let caps = default_capabilities_for_peer(&make_peer(provider, "terminal", Some("t2")));
         assert!(!caps.ungated);
         assert_eq!(caps.gating_label.as_deref(), Some("shim_gated"));
@@ -384,7 +408,10 @@ fn pure_helpers_and_peer_capabilities_cover_all_guard_shim_contracts() {
     assert!(agy_ide.ungated);
     assert_eq!(agy_ide.gating_label.as_deref(), Some("ungated"));
 
+    // Cursor is gated wherever it runs, without the shim: its PreToolUse
+    // guards are installed in cursor-hooks.json, so an IDE peer reads
+    // hook_gated (the same expectation as engine::agent_bus's own test).
     let cursor_ide = default_capabilities_for_peer(&make_peer("cursor", "ide", None));
-    assert!(cursor_ide.ungated);
-    assert_eq!(cursor_ide.gating_label.as_deref(), Some("ungated"));
+    assert!(!cursor_ide.ungated);
+    assert_eq!(cursor_ide.gating_label.as_deref(), Some("hook_gated"));
 }

@@ -41,6 +41,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("terminal/ring.rs", 1, "slice of a `&[u8]` ring chunk, not a str"),
     ("terminal/orchestrate.rs", 1, "slice of the base64-decoded `Vec<u8>` tail (`raw`), not a str; `delta <= raw.len()` is checked just above"),
     ("storage/mod.rs", 1, "slice of a Vec<Component> (`parts`), not a str"),
+    ("github/mod.rs", 1, "slice of the `Vec<u8>` that `run_gh` returns (`stdout`), not a str; `stdout.len() > MAX_RAW_FAILED_LOG_BYTES` is checked on the same line, and the tail is decoded lossily afterwards"),
 ];
 
 /// file (relative to `vendored/`) -> (matches, "upstream DevCouncil" verdict).
@@ -62,6 +63,8 @@ const VENDORED_ALLOWED: &[(&str, usize, &str)] = &[
     ("dc-store/src/workbench/vacuum.rs", 1, "upstream DevCouncil: guarded, `parse_df` slices `word[..word.len() - 1]` only after `word.ends_with('%')` (short-circuit &&), and '%' is one ASCII byte, so the cut is a boundary"),
     ("devmap-resolve/src/lsp.rs", 1, "upstream DevCouncil: slice of a Vec<&str> of stderr lines (`all[all.len().saturating_sub(N)..]`), not a str"),
     ("devmap-resolve/src/resolver/cpp_using.rs", 2, "upstream DevCouncil: both slice a Vec<String> of namespace segments (`clean[..clean.len() - 1]` inside `if !clean.is_empty()`, `cur[..cur.len() - 1]` inside `while !cur.is_empty()`), not a str, so there is no char boundary and the guard rules out underflow"),
+    ("markdev-html/src/mermaid/flowchart.rs", 1, "upstream DevCouncil: guarded, `rest.starts_with(open) && rest.ends_with(close) && rest.len() >= open.len() + close.len()` on the line above, so both cuts are the ends of matched delimiters (boundaries) and cannot cross"),
+    ("markdev-html/src/mermaid/svg.rs", 1, "upstream DevCouncil: guarded, `trimmed.len() >= 2` and a matching ASCII quote at each end, so `[1..len - 1]` cuts on boundaries"),
     ("devmap-resolve/src/resolver/rust_site_scope.rs", 4, "upstream DevCouncil: all four slice a Vec of path segments (`decl_path`, `inst.path`, `target_inline_chain`, `t_full`), not a str, so there is no char boundary; each is guarded against underflow (`hops > decl_path.len()` returns first, `!inst.path.is_empty()`, `target_inline_chain.is_empty()` and `t_full.is_empty()` are checked before the cut)"),
 ];
 

@@ -302,8 +302,15 @@ fn a_list_returning_command_serializes_as_an_array_of_the_expected_shape() {
         json!({ "repoPath": repo.path().to_string_lossy() }),
     )
     .expect("branches list");
-    let branches = value.as_array().expect("an array, not an object");
+    // The command returns a page (`BranchPage`): the rows under `branches`,
+    // with the paging fields beside them. The rows themselves are an array.
+    let branches = value["branches"]
+        .as_array()
+        .expect("the page's rows are an array");
     assert!(!branches.is_empty());
+    for field in ["total", "has_more", "next_offset"] {
+        assert!(value.get(field).is_some(), "missing {field} in {value}");
+    }
     // Field names the TypeScript BranchInfo interface reads.
     for field in [
         "name",
@@ -1041,11 +1048,16 @@ fn an_optional_numeric_argument_is_honoured_and_bounded() {
     let repo = repo_with_change();
     let root = repo.path().to_string_lossy().into_owned();
 
-    let defaulted =
-        invoke("cmd_get_reflog", json!({ "repoPath": root })).expect("reflog with the default cap");
+    // Asked from a popout window: the main window's reflog view pages through
+    // `cmd_get_reflog_page` and is no longer granted this unpaged command,
+    // which stays registered and granted to popouts.
+    let popout = "waylode-popout-reflog";
+    let defaulted = invoke_from(popout, "cmd_get_reflog", json!({ "repoPath": root }))
+        .expect("reflog with the default cap");
     assert!(defaulted.is_array(), "got: {defaulted}");
 
-    let capped = invoke(
+    let capped = invoke_from(
+        popout,
         "cmd_get_reflog",
         json!({ "repoPath": root, "maxEntries": 1 }),
     )
@@ -1059,8 +1071,10 @@ fn an_optional_numeric_argument_is_honoured_and_bounded() {
 #[test]
 fn global_cleaner_state_crosses_ipc_without_an_open_repository() {
     let state = invoke("cmd_cleaner_state", json!({})).unwrap();
-    // Cleaner policy version 2: the default reclaim scopes changed.
-    assert_eq!(state["config"]["version"], 2);
+    // Cleaner policy version 4: version 3 added the shared build caches and
+    // their size limit, version 4 the scope that is on by default after them
+    // (see `storage::hygiene::global::VERSION`).
+    assert_eq!(state["config"]["version"], 4);
     assert!(state["config"]["roots"].is_array());
     assert!(state["history"].is_array());
     assert!(state["background_supported"].is_boolean());

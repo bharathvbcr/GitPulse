@@ -430,6 +430,7 @@ pub(crate) fn resolve_helper_with_config(
 
 /// [`resolve_helper_with_config`] without a configured `helper_path` fallback.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(crate) fn resolve_helper(env: Option<OsString>, exe: Option<&Path>) -> Option<PathBuf> {
     resolve_helper_with_config(env, exe, None)
 }

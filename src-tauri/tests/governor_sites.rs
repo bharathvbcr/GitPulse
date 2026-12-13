@@ -86,21 +86,31 @@ fn call_sites(needles: &[&str]) -> Vec<String> {
     sites
 }
 
+/// Every spelling a production admission is asked by: the governor's direct
+/// answer, the launch queue's entry (it asks the governor and holds the launch
+/// when it must wait), and the workbench helper over it.
+const ADMIT_CALLS: &[&str] = &[
+    "sysload::admit(",
+    "sysload::admit_or_queue(",
+    "admit_launch(",
+    "admit_launch_with_options(",
+];
+
 #[test]
 fn admit_is_asked_only_where_a_launch_starts() {
-    let sites = call_sites(&["sysload::admit(", "admit_launch("]);
+    let sites = call_sites(ADMIT_CALLS);
     assert_eq!(
         sites,
         [
             // Local Mavi agent threads (Claude, Codex, ACP) before spawning.
-            "src/mavi/mod.rs:start",
+            "src/mavi/mod.rs:start_with_policy",
             // The PTY of an agent CLI: the app's side of every spawn, whichever
             // backend holds the PTY, because the governor's "Admit anyway"
             // override lives in the app (docs/TERMINAL_HOST.md, row 9).
             "src/terminal/mod.rs:spawn_at_with_isolation",
             // The helper, and its two launch steps: before the checkout
             // probes, and before the capacity check and worktree build.
-            "src/workbench/terminal_launch.rs:admit_launch",
+            "src/workbench/terminal_launch.rs:admit_launch_with_options",
             "src/workbench/terminal_launch.rs:ensure_room",
             "src/workbench/terminal_launch.rs:prepare_in",
         ],
@@ -123,7 +133,7 @@ fn shed_is_read_only_by_the_spawn_gate() {
 
 #[test]
 fn the_never_gated_verbs_hold_no_admit_call() {
-    for site in call_sites(&["sysload::admit(", "admit_launch("]) {
+    for site in call_sites(ADMIT_CALLS) {
         let function = site.rsplit(':').next().unwrap();
         for verb in [
             "stop",

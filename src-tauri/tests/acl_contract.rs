@@ -638,6 +638,11 @@ fn the_status_popover_is_granted_only_the_commands_it_calls() {
         [
             "cmd_get_accessibility_display",
             "cmd_get_status_state",
+            // Compile-time facts about this binary (operating system, which
+            // desktop features exist). The popover's path helpers reach
+            // `stores/platformStore` through `ipc/invoke`, so the name is in
+            // its import closure; it carries no repository or user data.
+            "cmd_host_platform",
             "cmd_resize_status",
             "cmd_status_action"
         ]

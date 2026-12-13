@@ -759,11 +759,23 @@ pub fn stop_relay_sidecar_in_dir(config_dir: &Path) -> Result<RemoteControlStatu
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         if let Ok(Some(owner)) = relay_running(&lock_dir) {
-            if let Some(pid) = owner.pid {
-                // SAFETY: `kill(pid, SIGTERM)` only signals the recorded relay daemon PID.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                }
+            // Through the one guarded primitive: it refuses an id that is not
+            // an ordinary pid or is this process, signals only while the
+            // process still has the start time read here, and logs the signal.
+            let start_of = |pid: i32| {
+                u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::sysload::procscan::process_start_us)
+            };
+            let pid = owner.pid.and_then(|pid| i32::try_from(pid).ok());
+            if let Some((pid, started_us)) = pid.and_then(|pid| Some((pid, start_of(pid)?))) {
+                let _ = crate::procguard::signal::signal_process(
+                    pid,
+                    started_us,
+                    &start_of,
+                    libc::SIGTERM,
+                    "Remote Control relay stop",
+                );
             }
         }
     }

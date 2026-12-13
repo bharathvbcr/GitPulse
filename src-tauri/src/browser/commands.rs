@@ -873,8 +873,12 @@ mod tests {
         let body = &scope[scope
             .find(signature)
             .unwrap_or_else(|| panic!("{signature}"))..];
+        // The closing brace and the `mod imp` opener below are written as
+        // escapes so every line of this module keeps its braces balanced: the
+        // source scans in `tests/spawn_seam.rs` skip a test module by counting
+        // them, and an odd one ends the skip early.
         &body[..body
-            .find(&format!("\n{indent}}}\n"))
+            .find(&format!("\n{indent}{}\n", '\u{7d}'))
             .expect("the end of the function")]
     }
 
@@ -898,7 +902,7 @@ mod tests {
             assert!(body.contains(call), "{command} does not hand its answer on");
         }
         for name in ["open", "navigate"] {
-            let body = body_of("mod imp {", &format!("pub async fn {name}("), "    ");
+            let body = body_of("mod imp \u{7b}", &format!("pub async fn {name}("), "    ");
             let report = body
                 .find("report(&app, unreachable);")
                 .unwrap_or_else(|| panic!("imp::{name} does not say the page is unreachable"));

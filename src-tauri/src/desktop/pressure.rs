@@ -1084,7 +1084,8 @@ mod tests {
         handle.stop();
         thread.join().unwrap();
         assert!(
-            stop_start.elapsed() < Duration::from_millis(100),
+            stop_start.elapsed()
+                < crate::test_support::coverage_relaxed(Duration::from_millis(100)),
             "PressureHandle::stop() took {:?}, expected < 100 ms",
             stop_start.elapsed()
         );
@@ -1099,7 +1100,8 @@ mod tests {
         let stop_start = Instant::now();
         looped.stop();
         assert!(
-            stop_start.elapsed() < Duration::from_millis(100),
+            stop_start.elapsed()
+                < crate::test_support::coverage_relaxed(Duration::from_millis(100)),
             "bench_seam::IdleLoop::stop() took {:?}, expected < 100 ms",
             stop_start.elapsed()
         );

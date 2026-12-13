@@ -808,11 +808,13 @@ static STORE_JSON_READ_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(crate) fn store_json_read_count() -> usize {
     STORE_JSON_READ_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(crate) fn inert_assess_count() -> usize {
     inert::assess_count()
 }
@@ -1400,6 +1402,7 @@ static ADMISSION_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static ADMISSION_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(crate) fn admission_cache_stats_for_test() -> (u64, u64) {
     (
         ADMISSION_CACHE_HITS.load(Ordering::Relaxed),

@@ -32,8 +32,19 @@ fn decode_hex_key(raw: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn main() {
+    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // The switch above opens `main` before the runtime below starts a thread
+    // or anything spawns, so every child this process starts spends the
+    // per-user spawn budget.
+    if let Err(error) = run() {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // A webhook service runs unattended: without a durable log and a panic
     // hook, a crash leaves nothing behind to diagnose.
     waylode_lib::logging::init();

@@ -83,7 +83,13 @@ fn child_main(store: &Path) {
     let torn = std::env::var("W9R4_TORN").is_ok();
     let mut failed = 0;
     for k in 0..APPENDS {
-        let ts = T0 + 1_000_000 + (id * 10_000 + k) as u64;
+        // One second apart per process, so the six writers' clocks stay inside
+        // `lease_clock::WALL_CLOCK_SKEW_TOLERANCE_MS` (30 s) of each other.
+        // These rows carry no boot id, so they are judged by wall clock, and a
+        // row stamped further than that ahead of the process compacting the
+        // store is expired by design; ten seconds apart put the last writer
+        // 50 s ahead of the first, which measured that rule instead of loss.
+        let ts = T0 + 1_000_000 + (id * 1_000 + k) as u64;
         if k == BATCH_AT {
             let batch: Vec<FileClaim> = (0..BATCH_ROWS)
                 .map(|j| declared(id, k, j, pad, ts))

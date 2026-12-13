@@ -22,17 +22,34 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("hooks/mod.rs", 1, "per-call budget worker in a short-lived hook process that exits right after"),
     ("ai/discovery.rs", 1, "per-call model listing joined by its caller, which reports a panic as an error"),
     ("engine/process/thread_io.rs", 1, "per-command pipe drain joined by the command runner"),
-    ("engine/git_reader.rs", 2, "scoped language-scan helpers (Builder::new + spawn_scoped, the only fallible named scoped spawn) joined by the caller, where a panic resumes; bounded by the scan, not long-lived"),
+    ("engine/git_reader.rs", 4, "scoped language-scan and blame-scan helpers (Builder::new + spawn_scoped, the only fallible named scoped spawn, two lines each) joined by the caller, where a panic resumes; bounded by the scan, not long-lived"),
     ("harness/sidecar.rs", 1, "per-write stdin helper bounded by a deadline; its failure is the call's error"),
     ("commands/mod.rs", 1, "per-IPC-call off-thread work whose JoinError reaches the caller"),
     ("desktop/mod.rs", 1, "per-call off-thread work whose JoinError reaches the caller"),
     ("desktop/awake/commands.rs", 1, "run_blocking: per-IPC-call Keep Awake work (the cmd_awake_* commands and the tray popover's actions) whose JoinError reaches the caller"),
     ("desktop/awake/sleep_guard.rs", 2, "wait_privileged_child's stdout and stderr drains of one sudo pmset child, each capped at 64 KiB and ending at the pipe's EOF: stderr is joined for the verdict when the child exits, stdout never is, and on the timeout path (SIGTERM, never SIGKILL) neither is, so they last only as long as that child"),
     ("logging.rs", 1, "per-call log read whose JoinError reaches the caller"),
-    ("workbench.rs", 6, "per-IPC-call off-thread work, and admit's wait for a storage slot, whose JoinError reaches the caller"),
+    ("workbench.rs", 7, "per-IPC-call off-thread work, and admit's wait for a storage slot, whose JoinError reaches the caller"),
     ("terminal/executor.rs", 1, "an on-demand lane worker that runs every job under catch_unwind; a job that panics drops its reply, which its caller reports as an error, and the next submission starts a replacement if the pool is short"),
     ("terminal/mod.rs", 1, "hold_master, a #[doc(hidden)] hook for tests that holds a master lock until its MasterHold is released and joins the thread"),
     ("mavi/codex.rs", 4, "tokio tasks on a Mavi session's own current_thread runtime, which runs inside that session's supervised driver thread (supervisor::spawn_one_of_many, mavi-codex / mavi-acp): the Codex notification and approval pumps and the ACP event pump, aborted when the driver's control loop ends, and one ACP prompt task per turn, bounded by the agent's prompt timeout. The runtime is dropped when the driver returns, which cancels any task still running, so none outlives its session"),
+    ("bin/waylode-github-app.rs", 1, "the webhook server binary's Ctrl-C watcher: one task on the binary's own runtime that flips the shutdown channel `serve` waits on, in a process with no Diagnostics surface; it ends with the process"),
+    ("bin/wayloded.rs", 2, "the daemon binary, a process of its own with no Diagnostics surface: the one-shot DevMap refresh (one per repository at a time, held by InFlightRefreshGuard, logs its own outcome) and the stdin watcher that ends the daemon when the desktop's pipe closes"),
+    ("browser/daemon/cdp.rs", 2, "the browser daemon's Chrome child: the stderr reader, which ends at the pipe's EOF, and the CDP WebSocket pump on the backend's own runtime, which ends when its command channel or the socket closes"),
+    ("browser/daemon/server.rs", 4, "the browser daemon's session reaper and accept loop, written twice (`start_in_process`, joined by RunningServer's stop, and `serve`, which runs the accept loop itself and joins the reaper); both end on the shutdown flag. The fourth is one thread per accepted connection, which ends when that client hangs up"),
+    ("browser/proxy.rs", 2, "the pane proxy's accept loop and one task per accepted connection, on the shared runtime; both end on the proxy's shutdown channel"),
+    ("commands/repo.rs", 1, "cmd_resolve_repos_batch's per-call workers, awaited by the command, whose JoinError reaches the caller"),
+    ("desktop/wayloded.rs", 2, "the supervised wayloded child's stdout reader, which ends at the pipe's EOF when the child stops, and the ledger watcher, which ends on the supervisor's shutdown flag. Neither records a panic as a degraded subsystem: review debt from the pull request that added them, not a pass"),
+    ("engine/worktree.rs", 1, "spawn_devmap_bases_teardown_gc: a one-shot, best-effort sweep of DevMap base snapshots after a worktree is removed, bounded by BACKGROUND_GC_LOCK_WAIT; if it does not run, the next sweep reclaims the same snapshots"),
+    ("github/mod.rs", 1, "get_or_index_pr_diff's capped stderr drain of one `gh pr diff` child, joined by the caller"),
+    ("github/webhook_service.rs", 1, "one task per accepted webhook connection on the service's own runtime; `serve` owns the accept loop and ends on its shutdown channel"),
+    ("mcp/mod.rs", 1, "schedule_stale_devmap_refresh: a one-shot DevMap refresh in the MCP server process (one per repository at a time, held by InFlightRefreshGuard), which logs its own outcome"),
+    ("remote/control_socket.rs", 1, "the relay control socket's accept loop in the daemon; it ends on its stop flag and is joined when the server is dropped"),
+    ("remote/mod.rs", 3, "tasks on the relay's own runtime, each ended by the shutdown channel: the shutdown forwarder, the revocation refresh timer and the signal watcher"),
+    ("remote/ptyd_handoff.rs", 1, "the transcript observer's frame reader; it ends at the socket's EOF and is joined when the observer is dropped"),
+    ("terminal/session_ledger.rs", 1, "the session ledger's writer thread, joined when the ledger shuts down; when it cannot start the ledger falls back to inline writes. A panic in it is not recorded as a degraded subsystem: review debt from the pull request that added it, not a pass"),
+    ("terminal/supervision.rs", 1, "the orchestration audit ledger's worker, which ends when its channel closes; a job it cannot take is counted in LedgerStatus.dropped. A panic in it is not recorded as a degraded subsystem: review debt from the pull request that added it, not a pass"),
+    ("workbench/resume_scheduler.rs", 2, "one timer thread per scheduled rate-limit resume, which ends when its entry fires, is cancelled or is replaced, and the one-shot thread that runs `resume_now`'s callback"),
 ];
 
 /// Modules compiled only under `#[cfg(test)]`; each must say so where declared.
@@ -135,12 +152,18 @@ fn strip_visibility(trimmed: &str) -> &str {
 /// Whether a trimmed line opens an inline test module, with any visibility.
 fn opens_test_module(trimmed: &str) -> bool {
     let rest = strip_visibility(trimmed);
-    ["mod tests", "mod verification_note_tests"]
-        .iter()
-        .any(|name| {
-            rest.strip_prefix(name)
-                .is_some_and(|after| after.trim_start().starts_with('{'))
-        })
+    [
+        "mod tests",
+        "mod verification_note_tests",
+        // Inline `#[cfg(test)]` modules that sit above their file's `mod tests`.
+        "mod coverage_flight_tests",
+        "mod peer_inbox_control_pool_tests",
+    ]
+    .iter()
+    .any(|name| {
+        rest.strip_prefix(name)
+            .is_some_and(|after| after.trim_start().starts_with('{'))
+    })
 }
 
 /// Raw starts in the production part of a file: up to its top-level test

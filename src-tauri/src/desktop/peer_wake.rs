@@ -706,7 +706,7 @@ mod tests {
         let push_elapsed = start.elapsed();
         assert!(fresh);
         assert!(
-            push_elapsed < Duration::from_secs(1),
+            push_elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
             "push should not block on still_pending (took {push_elapsed:?})"
         );
 

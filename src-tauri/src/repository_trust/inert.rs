@@ -118,6 +118,7 @@ static CONFIG_EVAL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 static HOOKS_SCAN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(crate) fn assess_count() -> usize {
     ASSESS_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }

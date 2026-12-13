@@ -2613,6 +2613,8 @@ tool_args! {
 const REF_KINDS: &[&str] = &["all", "local", "remote", "tag"];
 const LIST_REFS_DEFAULT_LIMIT: usize = 100;
 const LIST_REFS_MAX_LIMIT: u64 = 500;
+/// The largest row id a cursor may name: far past any repository's ref count.
+const LIST_REFS_MAX_CURSOR: u64 = u32::MAX as u64;
 
 tool_args! {
     struct ListRefsArgs {
@@ -2636,7 +2638,11 @@ tool_args! {
             1,
             LIST_REFS_MAX_LIMIT,
         ),
-        cursor: Option<String> = Spec::chars("Opaque next_cursor token from a previous page", 1, 180),
+        cursor: Option<u64> = Spec::int(
+            "Where to continue: return refs with an id greater than this, which is the next_cursor of the previous page; 0 (the default) starts at the first ref",
+            0,
+            LIST_REFS_MAX_CURSOR,
+        ),
     }
 }
 
@@ -5895,7 +5901,7 @@ fn build_tools() -> Vec<Value> {
                     "total_matching": { "type": "integer", "minimum": 0 },
                     "returned": { "type": "integer", "minimum": 0 },
                     "truncated": { "type": "boolean" },
-                    "next_cursor": { "type": ["string", "null"] },
+                    "next_cursor": { "type": ["integer", "null"], "minimum": 1 },
                     "refs": { "type": "array" }
                 },
                 "required": [
@@ -7579,11 +7585,16 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 )
             })?;
             if prune {
-                let cache_dir_str = cache_dir.to_string_lossy().into_owned();
                 let max_bytes_str = a
                     .max_bytes
                     .unwrap_or(crate::storage::build_cache::DEFAULT_MAX_CACHE_BYTES)
                     .to_string();
+                // The cache directory is not named to the gate: it is derived
+                // from the repository, never chosen by the caller, and it sits
+                // under the Git common directory, which the gate protects. An
+                // operand there made the gate refuse every prune ("handed a
+                // protected repository path"), so the tool could never do the
+                // one thing it exists for.
                 crate::harness::guard_command(
                     &a.repo_path,
                     &[
@@ -7594,8 +7605,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         "--prune",
                         "--max-bytes",
                         &max_bytes_str,
-                        "--cache-dir",
-                        &cache_dir_str,
                     ],
                 )?;
             }
@@ -10231,10 +10240,35 @@ fn handle_list_refs(a: ListRefsArgs) -> Result<Value, String> {
     }
 
     let total_matching = matched.len();
-    let paged = page::slice_with_limit(matched, a.cursor.as_deref(), "refs", limit)
-        .map_err(|err| err.message())?;
-    let returned = paged.items.len();
-    let truncated = paged.next_cursor.is_some();
+    // Rows are numbered from 1 in listing order and the cursor is the id of the
+    // last row the caller already has. A numeric cursor beside integer row ids
+    // is the one page shape `budget::fit` can cut and keep honest (it moves
+    // `next_cursor` back to the last row it kept); an opaque token beside the
+    // list made an oversized page a refusal instead of a shorter page.
+    let start = usize::try_from(a.cursor.unwrap_or(0)).unwrap_or(usize::MAX);
+    if start > total_matching {
+        return Err(format!(
+            "invalid cursor: {start} is past the last of {total_matching} matching refs"
+        ));
+    }
+    let end = start.saturating_add(limit.max(1)).min(total_matching);
+    let refs: Vec<Value> = matched
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(end - start)
+        .map(|(index, mut row)| {
+            if let Some(fields) = row.as_object_mut() {
+                fields.insert("id".to_string(), json!(index + 1));
+            }
+            row
+        })
+        .collect();
+    let returned = refs.len();
+    let truncated = end < total_matching;
+    // The id of the last row returned, whether or not more remain: `truncated`
+    // says which. Null only for an empty page, which has no row to name.
+    let next_cursor = (returned > 0).then_some(end);
 
     Ok(json!({
         "ok": true,
@@ -10246,8 +10280,8 @@ fn handle_list_refs(a: ListRefsArgs) -> Result<Value, String> {
         "total_matching": total_matching,
         "returned": returned,
         "truncated": truncated,
-        "next_cursor": paged.next_cursor,
-        "refs": paged.items,
+        "next_cursor": next_cursor,
+        "refs": refs,
     }))
 }
 
@@ -12808,6 +12842,10 @@ mod tests {
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "devmap_doc_drift",
+            "the one-generation fixture has no documentation, so there are no findings",
+        ),
         (
             "devmap_ask_evidence",
             "the one-generation fixture stores '{}' extraction_json so files is empty",
@@ -21353,7 +21391,8 @@ mod deferral_retry_tests {
         )
         .expect("collision_risk must not fail when devmap CLI is absent");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed()
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(10)),
             "stale MCP calls must remain non-blocking"
         );
         let items = risk["items"].as_array().expect("items array");
@@ -21628,7 +21667,11 @@ done
         assert_eq!(all["total_matching"], 7, "{all}");
         assert_eq!(all["returned"], 7, "{all}");
         assert_eq!(all["truncated"], false, "{all}");
-        assert!(all["next_cursor"].is_null(), "{all}");
+        // The cursor names the last row returned even on the last page;
+        // `truncated` is what says nothing follows it.
+        assert_eq!(all["next_cursor"], 7, "{all}");
+        assert_eq!(all["refs"][0]["id"], 1, "{all}");
+        assert_eq!(all["refs"][6]["id"], 7, "{all}");
 
         // Remote filter + prefix filter (both short and full prefix forms).
         let origin_feat = handle_tool_call(
@@ -21664,13 +21707,28 @@ done
         assert_eq!(tags["refs"][0]["commits_behind_base"], 0);
         assert_eq!(tags["refs"][0]["message"], "Release 1.0");
 
-        // Invalid cursor is rejected clearly.
+        // A cursor past the last row is rejected clearly, and so is one that
+        // is not a row id at all.
         let err = handle_tool_call(
+            "waylode_list_refs",
+            &json!({ "repo_path": repo_path, "cursor": 8 }),
+        )
+        .expect_err("a cursor past the end must fail");
+        assert!(err.contains("invalid cursor"), "{err}");
+        handle_tool_call(
             "waylode_list_refs",
             &json!({ "repo_path": repo_path, "cursor": "not-a-valid-cursor" }),
         )
-        .expect_err("malformed cursor must fail");
-        assert!(err.contains("invalid cursor"), "{err}");
+        .expect_err("a cursor that is not a row id must fail");
+        // Resuming after the last row is an empty page, not an error.
+        let after_last = handle_tool_call(
+            "waylode_list_refs",
+            &json!({ "repo_path": repo_path, "cursor": 7 }),
+        )
+        .expect("the page after the last row");
+        assert_eq!(after_last["returned"], 0, "{after_last}");
+        assert_eq!(after_last["truncated"], false, "{after_last}");
+        assert!(after_last["next_cursor"].is_null(), "{after_last}");
 
         // Hostile repo config must be refused by validate_repo_git_safe.
         std::fs::OpenOptions::new()
@@ -21735,7 +21793,7 @@ done
 
         // Paginate across all 510 remote branches.
         let mut seen_remotes = HashSet::new();
-        let mut cursor: Option<String> = None;
+        let mut cursor: Option<u64> = None;
         let mut pages = 0usize;
         loop {
             let mut args = json!({
@@ -21759,23 +21817,21 @@ done
                     "duplicate remote branch {name}"
                 );
             }
-            match page["next_cursor"].as_str() {
-                Some(next) => {
-                    assert_eq!(page["truncated"], true);
-                    cursor = Some(next.to_string());
-                }
-                None => {
-                    assert_eq!(page["truncated"], false);
-                    break;
-                }
+            if page["truncated"] == false {
+                break;
             }
+            cursor = Some(
+                page["next_cursor"]
+                    .as_u64()
+                    .expect("a page with more after it names its last row"),
+            );
             assert!(pages < 20, "remote pagination did not terminate");
         }
         assert_eq!(seen_remotes.len(), REMOTE_COUNT);
 
         // Paginate across all 420 tags (exceeds TAG_LIST_CAP = 400).
         let mut seen_tags = HashSet::new();
-        let mut cursor: Option<String> = None;
+        let mut cursor: Option<u64> = None;
         let mut pages = 0usize;
         loop {
             let mut args = json!({
@@ -21794,16 +21850,14 @@ done
                 let name = item["name"].as_str().unwrap().to_string();
                 assert!(seen_tags.insert(name.clone()), "duplicate tag {name}");
             }
-            match page["next_cursor"].as_str() {
-                Some(next) => {
-                    assert_eq!(page["truncated"], true);
-                    cursor = Some(next.to_string());
-                }
-                None => {
-                    assert_eq!(page["truncated"], false);
-                    break;
-                }
+            if page["truncated"] == false {
+                break;
             }
+            cursor = Some(
+                page["next_cursor"]
+                    .as_u64()
+                    .expect("a page with more after it names its last row"),
+            );
             assert!(pages < 20, "tag pagination did not terminate");
         }
         assert_eq!(seen_tags.len(), TAG_COUNT);

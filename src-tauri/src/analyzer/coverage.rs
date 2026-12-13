@@ -7160,8 +7160,8 @@ fn parse_pyproject_pytest(text: &str, cfg: &mut PythonTestConfig) {
             }
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let header = header.trim();
             in_ini_options = header == "tool.pytest.ini_options";
             continue;
         }
@@ -7203,8 +7203,8 @@ fn parse_setup_cfg_pytest(text: &str, cfg: &mut PythonTestConfig) {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header = trimmed[1..trimmed.len() - 1].trim();
+        if let Some(header) = trimmed.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let header = header.trim();
             in_section =
                 header.eq_ignore_ascii_case("tool:pytest") || header.eq_ignore_ascii_case("pytest");
             current_key = None;

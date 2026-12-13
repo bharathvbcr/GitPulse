@@ -8060,6 +8060,9 @@ pub(in crate::terminal) fn engine_try_reap_idle_shell(
     Ok(true)
 }
 
+/// Internal PTY engine entry points used directly by `host::server` (Unix)
+/// and by [`TerminalSessions`] on non-Unix platforms.
+#[cfg_attr(not(unix), allow(unused_imports))]
 pub(in crate::terminal) mod engine {
     #[cfg(any(not(unix), test))]
     pub(in crate::terminal) use super::engine_start_session as start_session;
@@ -17807,6 +17810,7 @@ mod tests {
     #[test]
     fn validate_manvi_paths_rejects_escaping_directory_scoping_flags() {
         let repo = TempDir::new().unwrap();
+        #[cfg(unix)]
         let outside = TempDir::new().unwrap();
         std::fs::create_dir_all(repo.path().join("packages/web")).unwrap();
 
@@ -18018,7 +18022,7 @@ mod tests {
                 .expect("live cancel run must return cancelled result");
 
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(10)),
             "cancelled run should terminate promptly"
         );
         assert!(res.cancelled, "expected cancelled=true, got {res:?}");

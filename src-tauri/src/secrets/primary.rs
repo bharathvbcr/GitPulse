@@ -158,6 +158,7 @@ pub(super) fn merge_second_opinion(primary: &mut SecretsReport, second: SecretsR
 /// walk. The command path calls [`scan_primary_with_history`]; the tests pin
 /// the working-tree-only form through this.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(super) fn scan_primary(
     repo: &Path,
     limits: WorktreeLimits,

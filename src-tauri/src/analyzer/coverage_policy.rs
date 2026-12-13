@@ -487,8 +487,8 @@ fn parse_pyproject_fail_under(source: &str) -> Option<f64> {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let header = header.trim();
             in_section = header == "tool.coverage.report";
             continue;
         }

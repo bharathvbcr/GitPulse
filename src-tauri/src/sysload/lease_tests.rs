@@ -1,4 +1,6 @@
 use super::*;
+// Only the Unix-gated cases below spawn a child.
+#[cfg_attr(not(unix), allow(unused_imports))]
 use crate::procguard::LockedSpawn;
 use crate::sysload::Binding;
 

@@ -255,8 +255,12 @@ fn parse_conductor_toml(content: &str) -> Result<(WorktreeHooksConfig, Vec<Strin
         if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=') {
-            current_section = trimmed[1..trimmed.len() - 1].trim();
+        if let Some(section) = trimmed
+            .strip_prefix('[')
+            .and_then(|l| l.strip_suffix(']'))
+            .filter(|_| !trimmed.contains('='))
+        {
+            current_section = section.trim();
             continue;
         }
         if current_section != "scripts" && !current_section.is_empty() {

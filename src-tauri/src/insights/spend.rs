@@ -1900,12 +1900,10 @@ pub fn hook_refusal_in_dir(
     if !breakers.enabled {
         return None;
     }
-    let Some(repo_root) = resolve_git_root_from_path(cwd) else {
-        return Some(
-            "spend_breaker_tripped: Could not resolve git repository root to verify AI spend limits. Raise or disable the solo spend circuit breaker in Settings to resume."
-                .to_string(),
-        );
-    };
+    // Spend is recorded per repository. Outside one there is no ledger that
+    // could have reached a cap, so there is nothing to refuse on: refusing
+    // here stopped every tool call an agent made from a plain directory.
+    let repo_root = resolve_git_root_from_path(cwd)?;
     hook_refusal_for_repo_root(&repo_root, session_id, &breakers, config_dir)
 }
 
@@ -1953,10 +1951,9 @@ pub fn hook_refusal_for_target_in_dir(
         (None, Some(f_root)) => {
             hook_refusal_for_repo_root(&f_root, session_id, &breakers, config_dir)
         }
-        (None, None) => Some(
-            "spend_breaker_tripped: Could not resolve git repository root to verify AI spend limits. Raise or disable the solo spend circuit breaker in Settings to resume."
-                .to_string(),
-        ),
+        // Neither path is inside a repository: no ledger, nothing to refuse on
+        // (see `hook_refusal_in_dir`).
+        (None, None) => None,
     }
 }
 
@@ -2384,7 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_refusal_fails_closed_on_missing_git_root_and_ledger_read_error() {
+    fn hook_refusal_fails_closed_on_ledger_read_error_and_does_not_refuse_outside_a_repository() {
         let cfg_dir = tempfile::tempdir().unwrap();
         save_breaker_config_in_dir(
             cfg_dir.path(),
@@ -2397,14 +2394,25 @@ mod tests {
         )
         .unwrap();
 
-        // Missing git root while armed must fail closed.
+        // Outside a repository there is no ledger to have reached a cap, so an
+        // armed breaker has nothing to refuse on. This used to refuse, which
+        // stopped every hooked tool call made from a plain directory (the
+        // `hook_load_gate` and `signal_guard_hook` suites run from one).
         let non_git = tempfile::tempdir().unwrap();
         let non_git_str = non_git.path().to_string_lossy().into_owned();
-        let root_refusal = hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path()))
-            .expect("armed breaker must fail closed when git root cannot be resolved");
         assert!(
-            root_refusal.contains("spend_breaker_tripped"),
-            "{root_refusal}"
+            hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path())).is_none(),
+            "no repository, no ledger: nothing to refuse on"
+        );
+        assert!(
+            hook_refusal_for_target_in_dir(
+                &non_git_str,
+                "notes.txt",
+                "sess-1",
+                Some(cfg_dir.path())
+            )
+            .is_none(),
+            "a target outside any repository is not refused either"
         );
 
         // Corrupt ledger while armed must fail closed rather than returning None.

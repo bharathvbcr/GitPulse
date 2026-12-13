@@ -250,7 +250,7 @@ fn remove_worktree_with_does_not_block_or_fail_when_bases_lock_is_held() {
     .expect("remove_worktree_with must succeed even when bases lock is held");
     assert!(removal.cleanup_error.is_none());
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < common::env::coverage_relaxed(Duration::from_secs(5)),
         "remove_worktree_with must not block on held bases lock"
     );
 

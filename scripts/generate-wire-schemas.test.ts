@@ -13,6 +13,11 @@ const GENERATED_DIR = path.resolve(
   "../packages/waylode-core/src/protocol/generated",
 );
 
+// `loadWireSchemaBundleFromCargo` runs `cargo run` on the protocol crate. On a
+// cold target directory that is a build (about half a minute on the hosted
+// runners), which the default five-second test timeout cannot hold.
+const CARGO_EXPORT_TIMEOUT_MS = 300_000;
+
 describe("generate-wire-schemas.mjs", () => {
   it("matches checked-in generated files deterministically with zero drift", () => {
     const bundle = loadWireSchemaBundleFromCargo();
@@ -23,7 +28,7 @@ describe("generate-wire-schemas.mjs", () => {
     const check = runGenerateWireSchemas({ check: true, bundle });
     expect(check.ok).toBe(true);
     expect(check.drifted).toEqual([]);
-  });
+  }, CARGO_EXPORT_TIMEOUT_MS);
 
   it("emits pure TypeScript with zero DOM, Svelte, React Native, or Tauri imports", () => {
     const wireTs = readFileSync(path.join(GENERATED_DIR, "wire.ts"), "utf8");
@@ -74,5 +79,5 @@ describe("generate-wire-schemas.mjs", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, CARGO_EXPORT_TIMEOUT_MS);
 });

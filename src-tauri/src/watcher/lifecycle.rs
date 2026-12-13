@@ -313,7 +313,7 @@ mod tests {
             timed_out.errors
         );
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
             "timeout exceeded bounded budget: {elapsed:?}"
         );
     }

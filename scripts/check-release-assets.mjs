@@ -1415,11 +1415,16 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
 function inspectLinuxExtractedInstaller(archive, format, arch, binaries, workDir, extract, maxBytes, budget) {
   const outDir = mkdtempSync(path.join(workDir, "unpack-"));
   try {
-    extract(archive, outDir, { format, maxBytes, budget });
+    const recorded = extract(archive, outDir, { format, maxBytes, budget });
     const entries = walkExtracted(outDir);
     const root = path.resolve(outDir);
     checkExtractedBoundsAndLinks(entries, root, maxBytes, `${format} extraction`);
     const byRel = new Map(entries.map((entry) => [path.relative(root, entry.full).split(path.sep).join("/"), entry]));
+    // The mode the archive recorded wins over the one on disk: a filesystem
+    // without permission bits (Windows) reports no executable bit for any
+    // file, so the unpacked copy alone cannot say what the installer ships.
+    /** @param {string} rel @param {WalkedEntry} entry */
+    const modeOf = (rel, entry) => recorded?.modes?.get(rel) ?? entry.mode;
     /** @type {string[]} */
     const violations = [];
     for (const parentRel of ["usr", "usr/bin"]) {
@@ -1436,7 +1441,7 @@ function inspectLinuxExtractedInstaller(archive, format, arch, binaries, workDir
       else if (entry.hardlink) violations.push(`hardlink: ${binary}`);
       else if (!entry.regular) violations.push(`not-regular: ${binary}`);
       else if (entry.size === 0) violations.push(`empty: ${binary}`);
-      else if ((entry.mode & 0o111) === 0) violations.push(`not-executable: ${binary}`);
+      else if ((modeOf(`usr/bin/${binary}`, entry) & 0o111) === 0) violations.push(`not-executable: ${binary}`);
       else {
         const problem = judgeElfFile(entry.full, arch);
         if (problem) violations.push(`${problem}: ${binary}`);
@@ -1450,7 +1455,12 @@ function inspectLinuxExtractedInstaller(archive, format, arch, binaries, workDir
 }
 
 /**
- * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis" | "rpm" | "appimage", maxBytes: number, budget?: Budget }) => void} Extractor
+ * Unpacks `archive` into `outDir`. An extractor that knows the permission
+ * bits the archive recorded may return them, keyed by the `/`-separated path
+ * under `outDir`; they are then believed over the unpacked file's own mode,
+ * which says nothing on a filesystem that keeps no such bits.
+ *
+ * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis" | "rpm" | "appimage", maxBytes: number, budget?: Budget }) => void | { modes?: Map<string, number> }} Extractor
  */
 
 /**

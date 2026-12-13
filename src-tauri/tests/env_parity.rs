@@ -1,10 +1,16 @@
+mod common;
+
 use std::fs;
 use std::process::Command;
-use waylode_lib::env_parity::{gitignore, io, parser};
+// Only the symlink test below, which is Unix-only, reads and writes through `io`.
+#[cfg(unix)]
+use waylode_lib::env_parity::io;
+use waylode_lib::env_parity::{gitignore, parser};
 use waylode_lib::procguard::LockedSpawn;
 
 #[test]
 fn dotenv_parser_preserves_comments_blank_lines_and_export() {
+    common::unmetered_spawns();
     let input = "# App config\nexport PORT=8080\n\nSECRET_TOKEN=\"abc def\"\n# end\n";
     let parsed = parser::parse_dotenv(input);
     assert_eq!(parsed.len(), 2);
@@ -29,6 +35,7 @@ fn dotenv_parser_preserves_comments_blank_lines_and_export() {
 
 #[test]
 fn gitignore_verifier_classifies_tracked_ignored_and_unignored() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
 
@@ -77,6 +84,7 @@ fn gitignore_verifier_classifies_tracked_ignored_and_unignored() {
 #[cfg(unix)]
 #[test]
 fn io_refuses_symlinks_and_path_traversal_and_writes_atomically() {
+    common::unmetered_spawns();
     use std::os::unix::fs::symlink;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

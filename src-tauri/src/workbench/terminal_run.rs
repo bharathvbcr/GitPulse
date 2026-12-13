@@ -393,6 +393,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 fn start<R: tauri::Runtime>(
     app: &AppHandle<R>,
     terminals: &TerminalSessions,

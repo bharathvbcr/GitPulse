@@ -1081,10 +1081,7 @@ pub(crate) fn confine_env(command: &mut std::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Only the local `sh -c` round trips use these, and they run on Unix.
-    #[cfg(unix)]
     use crate::procguard::LockedSpawn;
-    #[cfg(unix)]
     use std::process::Command;
 
     #[test]

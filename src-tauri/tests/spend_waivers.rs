@@ -32,6 +32,7 @@ fn init_temp_repo() -> (tempfile::TempDir, String) {
 
 #[test]
 fn waivers_unblock_hooks_log_ledger_events_revoke_and_prune_expired() {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().unwrap();
     let (_repo, repo_str) = init_temp_repo();
 
@@ -174,6 +175,7 @@ fn waivers_unblock_hooks_log_ledger_events_revoke_and_prune_expired() {
 
 #[test]
 fn daily_temp_cap_delta_raises_effective_cap_and_validation_enforces_bounds() {
+    common::unmetered_spawns();
     let now = now_millis();
     let cfg = SpendBreakerConfig {
         enabled: true,

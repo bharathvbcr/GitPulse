@@ -2087,34 +2087,23 @@ fn build_forge_http_client() -> Result<reqwest::Client, CommandError> {
 
 #[cfg(test)]
 pub(crate) mod test_env {
-    use std::sync::{Mutex, MutexGuard};
+    //! Environment overrides for the forge tests. They go through the one
+    //! owner (`test_support::env`), so they share its lock with every other
+    //! test that touches the environment and are put back on drop.
+    use crate::test_support::env::{bind_env_owned, env_serial, EnvBinding, EnvGuard};
 
-    pub(crate) static FORGE_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    pub(crate) fn lock() -> MutexGuard<'static, ()> {
-        FORGE_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub(crate) fn lock() -> EnvGuard {
+        env_serial()
     }
 
     pub(crate) struct ScopedEnvVar {
-        key: &'static str,
-        previous: Option<String>,
+        _binding: EnvBinding<'static>,
     }
 
     impl ScopedEnvVar {
         pub(crate) fn set(key: &'static str, value: &str) -> Self {
-            let previous = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for ScopedEnvVar {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(val) => std::env::set_var(self.key, val),
-                None => std::env::remove_var(self.key),
+            Self {
+                _binding: bind_env_owned(env_serial()).set(key, value),
             }
         }
     }

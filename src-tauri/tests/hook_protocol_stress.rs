@@ -532,9 +532,22 @@ fn a_harness_that_cannot_answer_is_never_rendered_as_an_allow() {
         // Asserted rather than merely allowed: without it this case passes on
         // any machine where a harness is still reachable, which is the way a
         // test of an absence quietly stops testing anything.
+        //
+        // One decision needs no harness: the in-process secret scan
+        // (`leak_scan`) judges every push itself, and refuses one whose range
+        // it cannot read, which is what a detached CI checkout gives it. That
+        // refusal is the scan's, so it is told apart by its own wording; any
+        // other decision here still means a harness was reachable.
         if name == "missing" {
+            let reason = value
+                .get("hookSpecificOutput")
+                .and_then(|o| o.get("permissionDecisionReason"))
+                .and_then(|r| r.as_str())
+                .unwrap_or_default();
+            let scan_refusal =
+                decided == Some("deny") && reason.contains("Push blocked by the secret scan");
             assert!(
-                decided.is_none(),
+                decided.is_none() || scan_refusal,
                 "{name}: a decision appeared with no harness installed: {value}"
             );
         }

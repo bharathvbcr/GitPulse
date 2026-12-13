@@ -316,6 +316,13 @@ pub fn prepare_isolated_shallow_clone(
                 "--depth",
                 "1",
                 "--no-hardlinks",
+                // The clone is created with pushing disabled, so even a
+                // script-wrapped `git push` inside it fails locally without
+                // reaching any remote. Set as the clone is made: there is no
+                // moment at which the clone exists and can push, and no
+                // separate write to a repository's configuration.
+                "--config",
+                "remote.origin.pushurl=no_push",
                 &file_url,
                 &clone_arg,
             ],
@@ -340,18 +347,6 @@ pub fn prepare_isolated_shallow_clone(
         ),
         "git checkout -B",
         |err| format!("failed to create lane branch '{lane_branch}': {err}"),
-    )?;
-
-    // Disable pushing from inside the isolated clone so even script-wrapped
-    // `git push` invocations fail locally without reaching any remote.
-    finished(
-        git_in_clone(
-            clone_dir,
-            &["config", "remote.origin.pushurl", "no_push"],
-            DEFAULT_TIMEOUT,
-        ),
-        "git config remote.origin.pushurl",
-        |err| format!("failed to disable pushurl on isolated clone: {err}"),
     )?;
 
     Ok(IsolatedGitLane {

@@ -3148,10 +3148,10 @@
     "additionalProperties": false,
     "properties": {
       "cursor": {
-        "description": "Opaque next_cursor token from a previous page (at most 180 characters)",
-        "maxLength": 180,
-        "minLength": 1,
-        "type": "string"
+        "description": "Where to continue: return refs with an id greater than this, which is the next_cursor of the previous page; 0 (the default) starts at the first ref",
+        "maximum": 4294967295,
+        "minimum": 0,
+        "type": "integer"
       },
       "kind": {
         "description": "Which ref kinds to return ('all', 'local', 'remote', or 'tag'; default 'all')",

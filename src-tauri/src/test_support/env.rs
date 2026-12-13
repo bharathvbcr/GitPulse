@@ -461,6 +461,11 @@ pub(crate) mod hermetic {
         // prefers: a test would otherwise resolve to whatever their shell names.
         "VISUAL",
         "EDITOR",
+        // Where the developer's `gh` keeps its accounts (`hosts.yml`). The
+        // GitHub host lookup prefers it over `XDG_CONFIG_HOME/gh`, so an
+        // inherited value would have a test read their real sign-ins instead
+        // of the rewritten home.
+        "GH_CONFIG_DIR",
     ];
 
     /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's

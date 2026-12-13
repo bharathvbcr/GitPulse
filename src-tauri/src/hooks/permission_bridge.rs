@@ -284,7 +284,7 @@ fn run_against_socket_with_trust_check(
     }
     #[cfg(not(unix))]
     {
-        let _ = (socket_path, request);
+        let _ = (socket_path, request, host);
         None
     }
 }

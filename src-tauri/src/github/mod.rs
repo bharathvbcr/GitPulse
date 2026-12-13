@@ -5919,10 +5919,12 @@ pub fn fetch_pull_request_files(
 
 fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !trimmed.starts_with('"') || !trimmed.ends_with('"') || trimmed.len() < 2 {
+    let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
         return trimmed.to_string();
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
+    };
     let bytes = inner.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

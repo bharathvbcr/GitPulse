@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +30,9 @@ impl TempRepo {
             .status_locked()
             .expect("git init");
         assert!(status.success());
+        // The coverage scan writes Waylode's own state, which needs the
+        // repository approved.
+        common::trust_repo(&dir);
         Self { dir }
     }
 
@@ -113,6 +118,7 @@ fn setup_multi_lang_repo(tag: &str) -> TempRepo {
 
 #[test]
 fn policy_file_evaluates_typescript_rust_and_path_gates_with_exact_deltas() {
+    common::unmetered_spawns();
     let repo = setup_multi_lang_repo("policy");
     repo.write(
         ".waylode/coverage-policy.json",
@@ -197,6 +203,7 @@ fn policy_file_evaluates_typescript_rust_and_path_gates_with_exact_deltas() {
 
 #[test]
 fn malformed_policy_surfaces_non_fatal_notice_and_falls_back() {
+    common::unmetered_spawns();
     let repo = setup_multi_lang_repo("malformed");
     repo.write(".waylode/coverage-policy.json", "{ broken json");
 
@@ -215,6 +222,7 @@ fn malformed_policy_surfaces_non_fatal_notice_and_falls_back() {
 
 #[test]
 fn discovers_floor_script_and_vitest_and_pyproject_without_policy_file() {
+    common::unmetered_spawns();
     let repo = setup_multi_lang_repo("discover-floor");
     repo.write(
         "scripts/check-coverage-floor.mjs",
@@ -283,6 +291,7 @@ fn discovers_floor_script_and_vitest_and_pyproject_without_policy_file() {
 
 #[test]
 fn glob_matching_handles_nested_paths_and_single_segment_wildcards() {
+    common::unmetered_spawns();
     assert!(glob_matches("src/**/*.ts", "src/lib/coverage/format.ts"));
     assert!(!glob_matches("src/*.ts", "src/lib/coverage/format.ts"));
     assert!(glob_matches("src/lib/?.ts", "src/lib/a.ts"));

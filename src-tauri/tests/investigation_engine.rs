@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -41,6 +43,7 @@ fn init_repo() -> TempDir {
 
 #[test]
 fn investigation_engine_end_to_end() {
+    common::unmetered_spawns();
     let dir = init_repo();
     let repo = dir.path().to_str().unwrap();
 

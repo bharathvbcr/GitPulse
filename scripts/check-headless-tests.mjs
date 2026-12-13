@@ -108,14 +108,19 @@ export function headlessTargetDir(env = process.env) {
  * Explicit paths to the compiled headless binaries under `targetDir[/<triple>]/debug`,
  * passed via environment variables to `crates/waylode-headless-tests`.
  *
+ * The `.exe` suffix follows what is being built, not where: with
+ * `CARGO_BUILD_TARGET` set the triple decides, so a Linux target named on a
+ * Windows host gets no suffix and a Windows target named elsewhere gets one.
+ *
  * @param {string} targetDir
  * @param {NodeJS.Platform} [platform]
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {Record<string, string>}
  */
 export function headlessBinaryPaths(targetDir, platform = process.platform, env = process.env) {
-  const ext = platform === "win32" ? ".exe" : "";
   const target = env.CARGO_BUILD_TARGET?.trim();
+  const windows = target ? /(^|-)windows(-|$)/.test(target) : platform === "win32";
+  const ext = windows ? ".exe" : "";
   const binDir = target ? path.join(targetDir, target, "debug") : path.join(targetDir, "debug");
   return {
     WAYLODE_TEST_MCP_BIN: path.join(binDir, `waylode-mcp${ext}`),

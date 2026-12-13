@@ -967,7 +967,7 @@ mod tests {
             broker.enqueue_ledger(&repo, "session.command", ev);
         }
         assert!(
-            started.elapsed() < Duration::from_millis(250),
+            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(250)),
             "broker enqueue must never block on saturated queue"
         );
         assert!(

@@ -1139,6 +1139,7 @@ impl Session {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     pub(crate) fn persist_cache_in(&self, dir: &std::path::Path) -> Result<(), String> {
         let Some(key) = self
             .thread_key

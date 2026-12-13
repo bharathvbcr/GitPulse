@@ -1293,6 +1293,8 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
 }
 
+// `read_range` and its reply types are Unix only (the host protocol).
+#[cfg(unix)]
 #[test]
 fn read_range_tracks_monotonic_offsets_notifies_observer_and_reads_incrementally() {
     use crate::terminal::host::proto::TranscriptRangeRead;
@@ -1371,6 +1373,7 @@ fn read_range_tracks_monotonic_offsets_notifies_observer_and_reads_incrementally
     drop(tap);
 }
 
+#[cfg(unix)]
 #[test]
 fn read_range_redacts_secrets_and_resets_when_offset_rotates_out() {
     use crate::terminal::host::proto::TranscriptRangeRead;

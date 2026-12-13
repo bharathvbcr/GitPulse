@@ -5,6 +5,8 @@
 //! immediate cancellation (by ticket id and by token), timeout cleanup, and
 //! bounded queue depth.
 
+mod common;
+
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};

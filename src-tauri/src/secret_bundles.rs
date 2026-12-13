@@ -434,16 +434,15 @@ pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, SecretBun
 }
 
 fn unquote_dotenv_value(raw: &str) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        let inner = &raw[1..raw.len() - 1];
+    if let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
         inner
             .replace("\\n", "\n")
             .replace("\\r", "\r")
             .replace("\\t", "\t")
             .replace("\\\"", "\"")
             .replace("\\\\", "\\")
-    } else if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        raw[1..raw.len() - 1].to_string()
+    } else if let Some(inner) = raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        inner.to_string()
     } else {
         raw.to_string()
     }
@@ -720,6 +719,8 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), SecretBundleError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the Unix-gated cases below spawn a child.
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use crate::procguard::LockedSpawn;
     use crate::secitem::MemGenericPasswords;
 

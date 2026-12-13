@@ -981,7 +981,6 @@ fn host_scanner() -> crate::alerts::scan::Scanner {
     scanner
 }
 
-#[cfg(unix)]
 fn apply_scanner_telemetry(
     scanner: &mut crate::alerts::scan::Scanner,
     telemetry: &SharedSessionTelemetry,
@@ -12106,6 +12105,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     fn wait_for_ledger_events(
         repo: &str,
         predicate: impl Fn(&[crate::ledger::LedgerEvent]) -> bool,

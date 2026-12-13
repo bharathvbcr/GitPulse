@@ -557,7 +557,8 @@ pub(super) enum Cover {
 /// a `debug_assert!` on a read the caller had made earlier, which a rename
 /// between the two tripped in debug and a release build walked past to admit on
 /// the stale answer.
-#[cfg_attr(not(test), allow(dead_code))]
+// Outside tests nothing calls this, and its test callers are Unix-only.
+#[cfg_attr(any(not(test), not(unix)), allow(dead_code))]
 pub(super) fn covering(
     root: &Path,
     current: &Identity,

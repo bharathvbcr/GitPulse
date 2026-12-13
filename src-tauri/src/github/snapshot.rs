@@ -17,7 +17,7 @@ use crate::github::{
     GitHubContext, GitHubRunsReport, IssueInfo, PullRequestInfo, ReleaseInfo, WorkflowRunInfo,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current on-disk schema version for `forge-snapshot.json`.
@@ -328,7 +328,7 @@ fn sanitize_and_bound(mut snapshot: ForgeSnapshot) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn write_snapshot_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+fn write_snapshot_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create forge snapshot directory {}: {e}", parent.display()))?;

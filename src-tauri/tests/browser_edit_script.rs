@@ -2,6 +2,8 @@
 //! `WKContentWorld.defaultClientWorld` script generation, and worktree-scoped
 //! JSON edit manifest / scratch PNG persistence.
 
+mod common;
+
 use std::fs;
 use waylode_lib::browser::{
     apply_edit_batch_script, is_allowed_edit_attribute, is_allowed_style_property,

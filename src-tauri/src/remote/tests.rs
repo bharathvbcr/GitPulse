@@ -1102,7 +1102,7 @@ async fn tunnel_heartbeat_timeout_exits_with_transport_error_and_releases_to_nat
         "expected heartbeat timeout TransportError, got {end:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
         "watchdog took too long to exit: {elapsed:?}"
     );
     assert!(

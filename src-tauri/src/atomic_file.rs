@@ -261,6 +261,7 @@ fn finish_atomic_write(
 mod tests {
     use super::*;
 
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     fn write_with_fixed_temp(
         target: &Path,
         tmp_path: &Path,

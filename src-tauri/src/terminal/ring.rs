@@ -261,6 +261,8 @@ impl Ring {
     /// Compacts `VecDeque` capacity back toward [`RING_IDLE_TARGET_BYTES`] when
     /// an attached session stays quiet, keeping the newest bytes for replay.
     /// Does nothing while detached so unseen output is never discarded.
+    // Called from the Unix reader thread only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn shrink_if_idle(&mut self) -> bool {
         if self.detached_at.is_some() {
             return false;

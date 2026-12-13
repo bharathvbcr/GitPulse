@@ -74,6 +74,7 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
     let owner = manifest("src/test_support/env.rs");
     let this = manifest("tests/hermetic_contract.rs");
     let mut offenders = Vec::new();
+    let mut production_seen = vec![false; PRODUCTION_ENV_WRITES.len()];
     for path in files {
         if path == owner || path == this {
             continue;
@@ -85,6 +86,13 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
                 continue;
             }
             if code.contains("set_var(") || code.contains("remove_var(") {
+                let listed = PRODUCTION_ENV_WRITES
+                    .iter()
+                    .position(|(file, write, _)| path == manifest(file) && code.trim() == *write);
+                if let Some(listed) = listed {
+                    production_seen[listed] = true;
+                    continue;
+                }
                 offenders.push(format!("{}:{}: {}", path.display(), index + 1, code.trim()));
             }
         }
@@ -95,7 +103,37 @@ fn no_test_mutates_the_environment_outside_the_env_owner() {
          `env_serial()` + `bind_env(..).set(..)` so it is serialized and restored:\n{}",
         offenders.join("\n")
     );
+    let stale: Vec<_> = PRODUCTION_ENV_WRITES
+        .iter()
+        .zip(&production_seen)
+        .filter(|(_, seen)| !**seen)
+        .map(|((file, write, _), _)| format!("{file}: {write}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "PRODUCTION_ENV_WRITES lists writes that no longer exist; remove them: {stale:?}"
+    );
 }
+
+/// The writes shipped code makes to its own process environment: file, the
+/// exact statement, and why it is not a test mutation. Each runs in a shipped
+/// binary's own startup path while that process still has one thread, and no
+/// test calls it in process. A write in test code never belongs here.
+const PRODUCTION_ENV_WRITES: &[(&str, &str, &str)] = &[
+    (
+        "src/desktop/linux_graphics.rs",
+        "std::env::set_var(key, value);",
+        "the WebKitGTK fallback profile, applied from the app's main() before the runtime \
+         starts a thread: GTK and WebKit read these from the process environment, so there \
+         is no child to hand them to",
+    ),
+    (
+        "src/hooks/guard_shim.rs",
+        "std::env::set_var(HELD_ENV, \"1\");",
+        "the guard shim's re-entry marker, set in the shim's own process before it starts a \
+         worker thread, so no child it starts while judging the command runs the shim again",
+    ),
+];
 
 /// The integration-test side of `src/test_support.rs::hermetic_canary`: the two
 /// state directories the library exposes resolve under this process's root, and
@@ -184,6 +222,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
         "PATH",
         "kept on purpose: tests spawn git, cargo and the fixture tools through it",
+    ),
+    (
+        "SHELL",
+        "the name of the login shell, not a state location: the agent-connect PATH probe reads it to choose which profile file to name and which shell to ask, and that shell starts under the rewritten HOME",
     ),
     (
         "USER",
@@ -1048,10 +1090,16 @@ fn every_test_that_assigns_git_config_global_goes_through_the_pinning_helper() {
 /// test-owned config; a shipped command that isolates git from the user's
 /// configuration points it at the null device, and pointing it at a maintenance
 /// pin would load a config the user never wrote.
-const PRODUCTION_GIT_CONFIG_ISOLATION: &[(&str, &str)] = &[(
-    "src/updates/mod.rs",
-    "build_isolated_git_command_in nulls the user's global git config for the update check's ls-remote",
-)];
+const PRODUCTION_GIT_CONFIG_ISOLATION: &[(&str, &str)] = &[
+    (
+        "src/updates/mod.rs",
+        "build_isolated_git_command_in nulls the user's global git config for the update check's ls-remote",
+    ),
+    (
+        "src/bin/waylode-hook.rs",
+        "run_demo_git nulls the user's global git config for the throwaway repository the hook's demo builds",
+    ),
+];
 
 /// Whether the text assigns `GIT_CONFIG_GLOBAL` (as an `.env(..)`, `.set(..)` or
 /// `set_var(..)` argument, possibly broken onto the next line by rustfmt), as

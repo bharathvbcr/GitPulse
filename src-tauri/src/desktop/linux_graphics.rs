@@ -13,11 +13,14 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+#[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The validated Linux WebKitGTK SHM + CPU fallback profile.
@@ -35,6 +38,7 @@ const CRASH_LOOP_LAUNCHES: usize = 3;
 const CRASH_LOOP_WINDOW_SECS: u64 = 5 * 60;
 const LAUNCHES_FILE: &str = "launches.json";
 const SESSION_FILE: &str = "session.json";
+#[cfg(target_os = "linux")]
 const DEFAULT_DRI_DIR: &str = "/dev/dri";
 
 /// High-level rendering mode selected before GTK/WebKit initialization.

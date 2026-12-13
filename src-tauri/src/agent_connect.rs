@@ -42,6 +42,8 @@ pub const CLAUDE_PLUGIN_MARKETPLACE_ADD: &str =
 pub const CLAUDE_PLUGIN_INSTALL: &str = "claude plugin install waylode@waylode";
 
 const CLI_DEADLINE: Duration = Duration::from_secs(30);
+// The login-shell probe that uses it is Unix-only.
+#[cfg(unix)]
 const PATH_PROBE_DEADLINE: Duration = Duration::from_secs(2);
 const CLI_OUTPUT_CAP: usize = 64 * 1024;
 const MESSAGE_CAP: usize = 600;

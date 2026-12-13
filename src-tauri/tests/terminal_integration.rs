@@ -296,7 +296,7 @@ fn cancel_manvi_action_terminates_active_process_group_and_retains_tails() {
         "active run should have been found in cancel registry"
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
+        started.elapsed() < common::env::coverage_relaxed(std::time::Duration::from_secs(10)),
         "cancellation must terminate the child before its 15s timeout (elapsed {:?})",
         started.elapsed()
     );

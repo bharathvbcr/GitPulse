@@ -2,6 +2,8 @@
 //! Check Runs publishing, installation-isolated bare mirrors, cross-machine
 //! zero-knowledge relay presence matching, and affected PR re-evaluation.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -306,6 +308,7 @@ fn setup_origin_repo() -> (TempDir, PathBuf, String, String, String, String) {
 
 #[tokio::test]
 async fn end_to_end_webhook_signature_check_runs_presence_and_close_refresh() {
+    common::unmetered_spawns();
     let (tmp, origin, base_oid, pr1_oid, pr2_oid, pr3_oid) = setup_origin_repo();
     let clone_url = format!("file://{}", origin.display());
     let mirrors_dir = tmp.path().join("mirrors");
@@ -517,6 +520,7 @@ async fn end_to_end_webhook_signature_check_runs_presence_and_close_refresh() {
 
 #[tokio::test]
 async fn check_run_degrades_explicitly_when_relay_presence_is_unavailable() {
+    common::unmetered_spawns();
     let (tmp, origin, base_oid, pr1_oid, _, _) = setup_origin_repo();
     let clone_url = format!("file://{}", origin.display());
     let recorded_github = Arc::new(Mutex::new(Vec::<RecordedGitHubCall>::new()));

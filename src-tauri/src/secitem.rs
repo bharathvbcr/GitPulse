@@ -51,6 +51,7 @@ pub(crate) struct MemGenericPasswords {
 
 #[cfg(test)]
 impl MemGenericPasswords {
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     pub(crate) fn put(&self, service: &str, account: &str, value: &str) {
         self.items.lock().unwrap().insert(
             (service.to_string(), account.to_string()),
@@ -63,6 +64,7 @@ impl MemGenericPasswords {
             .unwrap()
             .insert((service.to_string(), account.to_string()), value.to_vec());
     }
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     pub(crate) fn get(&self, service: &str, account: &str) -> Option<String> {
         self.items
             .lock()
@@ -70,6 +72,7 @@ impl MemGenericPasswords {
             .get(&(service.to_string(), account.to_string()))
             .map(|v| String::from_utf8(v.clone()).unwrap())
     }
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     pub(crate) fn ops(&self) -> Vec<String> {
         self.ops.lock().unwrap().clone()
     }

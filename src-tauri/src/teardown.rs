@@ -186,7 +186,7 @@ mod tests {
         assert!(stop.is_stopped(), "wedged watcher must still be signalled");
         assert_eq!(tab_pool.watch_count().unwrap(), 0);
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
             "teardown exceeded configured deadline: {elapsed:?}"
         );
     }

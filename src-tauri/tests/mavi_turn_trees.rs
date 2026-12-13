@@ -2,6 +2,8 @@
 //! turn-to-turn diffs, live-turn diffs, `<end_tree_oid>:<path>` context reads,
 //! and index/HEAD/secret-scan guardrails.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -52,6 +54,7 @@ fn init_temp_repo(name: &str) -> tempfile::TempDir {
 
 #[test]
 fn multi_turn_odb_diff_preserves_turn1_after_turn2_overwrites_and_reverts() {
+    common::unmetered_spawns();
     let dir = init_temp_repo("multi-turn");
     let repo = dir.path();
     let cfg = CaptureConfig::production();
@@ -140,6 +143,7 @@ fn multi_turn_odb_diff_preserves_turn1_after_turn2_overwrites_and_reverts() {
 
 #[test]
 fn live_turn_diff_reads_tracked_and_new_untracked_changes_against_start_tree() {
+    common::unmetered_spawns();
     let dir = init_temp_repo("live-turn");
     let repo = dir.path();
     let cfg = CaptureConfig::production();
@@ -171,6 +175,7 @@ fn live_turn_diff_reads_tracked_and_new_untracked_changes_against_start_tree() {
 
 #[test]
 fn capture_leaves_real_index_head_and_refs_untouched_and_excludes_secrets() {
+    common::unmetered_spawns();
     let dir = init_temp_repo("guardrails");
     let repo = dir.path();
     let cfg = CaptureConfig::production();

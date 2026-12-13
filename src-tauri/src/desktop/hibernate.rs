@@ -1583,7 +1583,7 @@ mod tests {
         let started = Instant::now();
         complete_hibernated_transition(app.handle());
         assert!(
-            started.elapsed() < Duration::from_millis(250),
+            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(250)),
             "complete_hibernated_transition blocked the calling thread"
         );
 

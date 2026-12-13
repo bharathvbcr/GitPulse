@@ -1018,6 +1018,8 @@ mod tests {
 #[cfg(test)]
 mod pinned_fingerprint_tests {
     use super::*;
+    // Only the Unix-gated cases below spawn a child.
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use crate::procguard::LockedSpawn;
 
     /// Not real keys: a well-formed `ssh-ed25519` blob around 32 filler bytes.

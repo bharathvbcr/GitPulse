@@ -147,6 +147,7 @@ pub enum ToolLookup {
 static TEST_BUNDLED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
 pub(crate) fn set_test_bundled_dir(dir: Option<PathBuf>) {
     *TEST_BUNDLED_DIR
         .lock()
@@ -3731,6 +3732,7 @@ esac"#,
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))] // called by Unix-only tests
     struct BundledDirGuard;
     impl Drop for BundledDirGuard {
         fn drop(&mut self) {

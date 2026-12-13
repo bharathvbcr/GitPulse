@@ -428,10 +428,16 @@ fn no_production_code_signals_a_process_outside_the_guarded_primitive() {
     // Files that must name the pattern killers to judge them, and run none.
     // Only the tool names are excused there: a `libc::kill` or `killpg` in
     // one is still an offender.
-    const NAMES_THE_KILLERS: &[(&str, &str)] = &[(
-        "src/hooks/signal_guard.rs",
-        "parses agents' pkill/killall/kill command lines to refuse them; spawns nothing",
-    )];
+    const NAMES_THE_KILLERS: &[(&str, &str)] = &[
+        (
+            "src/hooks/signal_guard.rs",
+            "parses agents' pkill/killall/kill command lines to refuse them; spawns nothing",
+        ),
+        (
+            "src/hooks/guard_env.rs",
+            "`PROGRAMS` names the binaries the guard-bin shim wraps; the file holds constants and spawns nothing",
+        ),
+    ];
     const TOOL_NAMES: &[&str] = &["pkill", "killall", "taskkill"];
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
