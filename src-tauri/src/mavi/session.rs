@@ -391,8 +391,76 @@ impl Session {
         Ok(session)
     }
 
-    /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    /// Starts a local Mavi session supervised by Manvi via `work.mavi.*`.
+    ///
+    /// All local Claude, Codex, and ACP Mavi sessions route through this entry
+    /// point so every turn, tool approval, and model call executes under
+    /// Manvi's supervisor, policy bundle, and host budget authority.
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_supervised(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        params: crate::harness::protocol::MaviStartParams,
+        emit: Emit,
+        history: super::history::History,
+    ) -> Result<Arc<Session>, String> {
+        let started = crate::harness::sidecar::mavi_start(&params).map_err(|e| e.to_string())?;
+        let effective_model = started
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(model);
+        let resumed = history.resumed.clone();
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id.clone(),
+            backend,
+            target,
+            mode,
+            effective_model,
+            emit,
+            resumed,
+            ctrl_tx,
+        )?;
+        {
+            let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.turns = history.turns;
+            for line in history.lines {
+                Self::push(&mut core, line, true);
+            }
+        }
+        if let Some(thread_id) = started
+            .provider_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let init_line = json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": thread_id,
+                "model": started.model,
+            })
+            .to_string();
+            let _ = msg_tx.send(Msg::Line(init_line));
+        }
+        let session_id = started.session_id;
+        let stopped_flag = Arc::clone(&session.stopped);
+        crate::supervisor::spawn_one_of_many("mavi-supervised", SUBSYSTEM, move || {
+            supervised_mavi_loop(session_id, backend, msg_tx, ctrl_rx, stopped_flag);
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(session)
+    }
+
+    /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
         id: String,
         target: MaviTarget,
@@ -419,6 +487,7 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(dead_code)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -1819,6 +1888,218 @@ fn reap(
         }
         std::thread::sleep(WAIT_POLL);
     }
+}
+
+/// Drives a local Mavi session over Manvi's `work.mavi.*` RPC surface.
+///
+/// Consumes `BackendControl` commands (`SendTurn`, `Answer`, `Interrupt`, `Stop`)
+/// and long-polls `work.mavi.poll` (bounded 50ms wait) so every local Claude,
+/// Codex, and ACP session runs under Manvi's supervisor and host budget RPC.
+fn supervised_mavi_loop(
+    session_id: String,
+    backend: MaviBackend,
+    msg_tx: mpsc::Sender<Msg>,
+    mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<super::codex::BackendControl>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use crate::harness::protocol::{
+        MaviAnswerParams, MaviControlParams, MaviPollParams, MaviSendParams,
+    };
+    use crate::harness::sidecar;
+
+    loop {
+        while let Ok(cmd) = ctrl_rx.try_recv() {
+            match cmd {
+                super::codex::BackendControl::SendTurn { text } => {
+                    let params = MaviSendParams {
+                        session_id: session_id.clone(),
+                        message: text,
+                    };
+                    if let Err(err) = sidecar::mavi_send(&params) {
+                        let _ = msg_tx.send(Msg::Stderr(err.to_string()));
+                        let _ = msg_tx.send(Msg::Line(
+                            json!({
+                                "type": "result",
+                                "subtype": "error",
+                                "is_error": true,
+                                "result": err.to_string(),
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                super::codex::BackendControl::Answer {
+                    request_id,
+                    decision,
+                } => {
+                    let params = MaviAnswerParams {
+                        session_id: session_id.clone(),
+                        request_id,
+                        decision: match decision {
+                            wire::Decision::Allow => "allow".to_string(),
+                            wire::Decision::Deny => "deny".to_string(),
+                        },
+                        answers: None,
+                    };
+                    if let Err(err) = sidecar::mavi_answer(&params) {
+                        let _ = msg_tx.send(Msg::Stderr(err.to_string()));
+                    }
+                }
+                super::codex::BackendControl::Interrupt => {
+                    let params = MaviControlParams {
+                        session_id: session_id.clone(),
+                    };
+                    if let Err(err) = sidecar::mavi_interrupt(&params) {
+                        let _ = msg_tx.send(Msg::Stderr(err.to_string()));
+                    }
+                }
+                super::codex::BackendControl::Stop => {
+                    let params = MaviControlParams {
+                        session_id: session_id.clone(),
+                    };
+                    let _ = sidecar::mavi_stop(&params);
+                    let _ = msg_tx.send(Msg::Exit(("Stopped.".to_string(), true)));
+                    return;
+                }
+            }
+        }
+
+        if stopped.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = sidecar::mavi_stop(&MaviControlParams {
+                session_id: session_id.clone(),
+            });
+            let _ = msg_tx.send(Msg::Exit(("Stopped.".to_string(), true)));
+            return;
+        }
+
+        let poll = match sidecar::mavi_poll(&MaviPollParams {
+            session_id: session_id.clone(),
+            wait_ms: Some(50),
+        }) {
+            Ok(poll) => poll,
+            Err(err) => {
+                let reason = err.to_string();
+                let _ = msg_tx.send(Msg::Stderr(reason.clone()));
+                let _ = msg_tx.send(Msg::Exit((reason, false)));
+                return;
+            }
+        };
+
+        for ev in &poll.events {
+            for line in translate_supervised_mavi_event(backend, ev) {
+                if msg_tx.send(Msg::Line(line)).is_err() {
+                    let _ = sidecar::mavi_stop(&MaviControlParams {
+                        session_id: session_id.clone(),
+                    });
+                    return;
+                }
+            }
+        }
+
+        if poll.ended {
+            let exit_err = poll
+                .exit_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let clean = exit_err.is_none();
+            let reason = if let Some(err) = exit_err {
+                err.to_string()
+            } else if poll.budget_exceeded {
+                "Session stopped: budget exhausted.".to_string()
+            } else if poll.stalled {
+                "Session stopped: supervisor detected stall.".to_string()
+            } else {
+                "Exited.".to_string()
+            };
+            let _ = msg_tx.send(Msg::Exit((reason, clean && !poll.budget_exceeded)));
+            return;
+        }
+    }
+}
+
+/// Translates one Manvi `work.mavi.poll` event into Mavi's standard NDJSON
+/// timeline lines understood by `wire::prepare` and `Session::process`.
+fn translate_supervised_mavi_event(
+    backend: MaviBackend,
+    ev: &crate::harness::protocol::MaviEvent,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let backend_name = match backend {
+        MaviBackend::Claude => "claude",
+        MaviBackend::Codex => "codex",
+        MaviBackend::Acp => "acp",
+    };
+
+    if let Some(text) = ev.text.as_deref().filter(|t| !t.is_empty()) {
+        lines.push(
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": text }
+                }
+            })
+            .to_string(),
+        );
+    }
+
+    if let Some(req) = &ev.request {
+        let input: Value = serde_json::from_str(&req.payload)
+            .unwrap_or_else(|_| json!({ "payload": req.payload }));
+        let tool_name = if req.kind.trim().is_empty() {
+            "Tool"
+        } else {
+            req.kind.as_str()
+        };
+        lines.push(
+            json!({
+                "type": "control_request",
+                "request_id": req.id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": tool_name,
+                    "input": input,
+                    "tool_use_id": req.id,
+                }
+            })
+            .to_string(),
+        );
+    }
+
+    for tool in &ev.tools {
+        lines.push(wire::synthetic(
+            "mavi_tool",
+            json!({
+                "backend": backend_name,
+                "name": tool.get("name").and_then(Value::as_str).unwrap_or(""),
+                "command": tool.get("command").and_then(Value::as_str).unwrap_or(""),
+                "path": tool.get("path").and_then(Value::as_str).unwrap_or(""),
+                "output": tool.get("output").and_then(Value::as_str).unwrap_or(""),
+            }),
+        ));
+    }
+
+    let status = ev.status.as_deref().map(str::trim).unwrap_or("");
+    if matches!(
+        status,
+        "completed" | "failed" | "interrupted" | "cancelled" | "error" | "stopped"
+    ) {
+        let is_error = status != "completed";
+        let subtype = if is_error { status } else { "success" };
+        let mut result_obj = json!({
+            "type": "result",
+            "subtype": subtype,
+            "is_error": is_error,
+            "backend": backend_name,
+        });
+        if ev.cost_usd > 0.0 {
+            result_obj["total_cost_usd"] = json!(ev.cost_usd);
+        }
+        lines.push(result_obj.to_string());
+    }
+
+    lines
 }
 
 #[cfg(test)]

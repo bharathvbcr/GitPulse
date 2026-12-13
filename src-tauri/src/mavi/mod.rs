@@ -377,7 +377,7 @@ fn start(
     } else {
         None
     };
-    let (target, claude_command) = match (&request.repo_path, &request.host) {
+    let (target, ssh_claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
             crate::repository_trust::require(&root)?;
@@ -385,18 +385,7 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
-                let (program, path) = resolve("claude")?;
-                let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
-                if let Some(owner) = owner_key_for(&request) {
-                    command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
-                }
-                Some(command)
-            } else {
-                None
-            };
-            (MaviTarget::Local { root: root_text }, cmd)
+            (MaviTarget::Local { root: root_text }, None)
         }
         (None, Some(host)) => {
             let args = claude_command_args.as_ref().ok_or_else(|| {
@@ -512,17 +501,45 @@ fn start(
 
     let session = match request.backend {
         MaviBackend::Claude => {
-            let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
             let mut history = earlier_turns(&request, &target)?;
-            history.resumed = resume_id;
-            let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
+            history.resumed = resume_id.clone();
+            match &target {
+                MaviTarget::Local { root } => {
+                    let env = owner_key_for(&request).map(|owner| {
+                        let mut map = std::collections::HashMap::new();
+                        map.insert(
+                            crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.to_string(),
+                            owner,
+                        );
+                        map
+                    });
+                    let params = crate::harness::protocol::MaviStartParams {
+                        session_id: id.clone(),
+                        provider: "claude".to_string(),
+                        cwd: root.clone(),
+                        mode: mode.clone(),
+                        acknowledge_bypass: request.acknowledged,
+                        resume: resume_id,
+                        env,
+                        model: model.clone(),
+                        ..Default::default()
+                    };
+                    Session::spawn_supervised(
+                        id.clone(),
+                        MaviBackend::Claude,
+                        target,
+                        mode,
+                        model,
+                        params,
+                        emit,
+                        history,
+                    )?
+                }
                 MaviTarget::Ssh { host, dir } => {
+                    let command = ssh_claude_command.expect("ssh claude command built");
                     let host = host.clone();
                     let dir = dir.clone();
                     let base_request = request.clone();
-                    let _ = args;
                     let factory: session::ReconnectFactory =
                         Arc::new(move |observed_conv_id, current_mode| {
                             let args =
@@ -535,36 +552,50 @@ fn start(
                             ));
                             Ok(command)
                         });
-                    Some(session::ReconnectPolicy {
+                    let reconnect = Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         factory,
-                    })
+                    });
+                    Session::spawn_with_reconnect(
+                        id.clone(),
+                        target,
+                        mode,
+                        model,
+                        command,
+                        emit,
+                        history,
+                        reconnect,
+                    )?
                 }
-            };
-            Session::spawn_with_reconnect(
-                id.clone(),
-                target,
-                mode,
-                model,
-                command,
-                emit,
-                history,
-                reconnect,
-            )?
+            }
         }
         MaviBackend::Codex => {
-            let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
+            let _ = codex::codex_policy_for_mode(&mode, request.acknowledged)?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            let params = crate::harness::protocol::MaviStartParams {
+                session_id: id.clone(),
+                provider: "codex".to_string(),
+                cwd: root.clone(),
+                mode: mode.clone(),
+                acknowledge_bypass: request.acknowledged,
+                resume: resume_id.clone(),
+                model: model.clone(),
+                ..Default::default()
+            };
+            let mut history = history::History::default();
+            history.resumed = resume_id;
+            Session::spawn_supervised(
+                id.clone(),
+                MaviBackend::Codex,
+                target,
+                mode,
+                model,
+                params,
+                emit,
+                history,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -586,11 +617,35 @@ fn start(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            let env = (!profile.env.is_empty()).then(|| {
+                profile
+                    .env
+                    .into_iter()
+                    .collect::<std::collections::HashMap<String, String>>()
+            });
+            let args = (!profile.args.is_empty()).then_some(profile.args);
+            let params = crate::harness::protocol::MaviStartParams {
+                session_id: id.clone(),
+                provider: "acp".to_string(),
+                cwd: root.clone(),
+                mode: mode.clone(),
+                acknowledge_bypass: request.acknowledged,
+                program: Some(profile.binary),
+                args,
+                env,
+                model: model.clone(),
+                ..Default::default()
+            };
+            Session::spawn_supervised(
+                id.clone(),
+                MaviBackend::Acp,
+                target,
+                mode,
+                model,
+                params,
+                emit,
+                history::History::default(),
+            )?
         }
     };
     let summary = session.summary();

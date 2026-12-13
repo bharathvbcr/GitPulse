@@ -35,6 +35,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::claude_key::CLAUDE_KEY_ENV;
+use super::host_budget::{
+    self, HostBudgetAuthority, BUDGET_DAILY_USD_ENV, BUDGET_ENVELOPE_ENV, BUDGET_KEY_PATH_ENV,
+    BUDGET_RUN_USD_ENV, HOST_BUDGET_RPC_ENV, HOST_BUDGET_RPC_TIMEOUT,
+};
 use super::hosted;
 use super::protocol::*;
 use super::scratch::{self, ScratchDir};
@@ -75,6 +79,16 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
         "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
         "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
+        OP_WORK_RUNS_MANAGED_FOLLOW => MANAGED_CONTINUE_TIMEOUT,
+        OP_WORK_MAVI_START => MANAGED_PREPARE_TIMEOUT,
+        OP_WORK_MAVI_STOP => MANAGED_STOP_TIMEOUT,
+        OP_WORK_MAVI_SEND | OP_WORK_MAVI_ANSWER | OP_WORK_MAVI_INTERRUPT => DEFAULT_CALL_TIMEOUT,
+        OP_WORK_MAVI_POLL | OP_WORK_MAVI_FINGERPRINT => DEFAULT_CALL_TIMEOUT,
+        OP_WORK_BUDGET_REGISTER
+        | OP_WORK_BUDGET_STATUS
+        | OP_WORK_BUDGET_RECORD
+        | OP_WORK_BUDGET_RELEASE
+        | OP_POLICY_BUNDLE_VERIFY_AND_APPLY => DEFAULT_CALL_TIMEOUT,
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
@@ -83,11 +97,12 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
 }
 /// The ops that start, drive or end a managed run, whose deadlines are the
 /// longest a child that hosts runs can be busy for.
-const MANAGED_OPS: [&str; 4] = [
+const MANAGED_OPS: [&str; 5] = [
     "work.runs.managed.prepare",
     "work.runs.managed.activate",
     "work.runs.managed.stop",
     "work.runs.managed.continue",
+    OP_WORK_RUNS_MANAGED_FOLLOW,
 ];
 /// How long a read of the live connection's bookkeeping waits for the slot. The
 /// slot is held across no round trip, so a longer wait means a spawn is under
@@ -282,10 +297,11 @@ struct HostedPeer {
 /// A running sidecar and the handshake it answered with.
 struct Sidecar {
     peer: Peer,
-    /// The write end of the wire. `None` once closed for shutdown. An `Option`
-    /// is what lets [`Drop`] hand the pipe back to the OS without moving out
-    /// of `&mut self`.
-    stdin: Mutex<Option<Box<dyn Write + Send>>>,
+    /// The write end of the wire. `None` once closed for shutdown. Shared with
+    /// the dedicated reverse-RPC worker pool so outbound host requests and
+    /// outbound `host-<seq>` budget RPC responses serialize cleanly per line
+    /// without interleaving or blocking the stdout reader thread.
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     inbox: Inbox,
     stderr: std::sync::Arc<Mutex<VecDeque<String>>>,
     hello: HelloResult,
@@ -487,13 +503,69 @@ fn reap_after_eof(child: &Mutex<Child>, guard: &crate::procguard::Registration) 
 /// on a full pipe until the grace ends in SIGKILL. During shutdown the pump
 /// therefore keeps reading and drops what it cannot queue. An oversized frame
 /// or a read error still kills, in either state.
+/// Maximum number of concurrent Manvi-initiated `host-<seq>` reverse-RPC
+/// worker threads and queued reverse-RPC requests per sidecar connection.
+const HOST_RPC_WORKER_THREADS: usize = 4;
+const HOST_RPC_QUEUE_CAPACITY: usize = 64;
+
+/// Dedicated worker pool that handles Manvi-initiated `host-<seq>` reverse-RPC
+/// requests (`budget.*`) completely off the stdout reader thread, preventing
+/// NDJSON read-write deadlocks when host calls and Manvi reverse-RPCs overlap.
+fn spawn_host_rpc_dispatcher(
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    write_deadline: Duration,
+    authority: Arc<HostBudgetAuthority>,
+) -> mpsc::SyncSender<Request> {
+    let (tx, rx) = mpsc::sync_channel::<Request>(HOST_RPC_QUEUE_CAPACITY);
+    let rx = Arc::new(Mutex::new(rx));
+    for worker_idx in 0..HOST_RPC_WORKER_THREADS {
+        let rx = Arc::clone(&rx);
+        let stdin = Arc::clone(&stdin);
+        let authority = Arc::clone(&authority);
+        let label = format!("sidecar-host-rpc-{worker_idx}");
+        let _ = crate::supervisor::spawn_once(&label, "sidecar reverse-RPC worker", move || loop {
+            let req = {
+                let guard = relock(&rx);
+                match guard.recv() {
+                    Ok(req) => req,
+                    Err(_) => return,
+                }
+            };
+            let auth = Arc::clone(&authority);
+            let resp =
+                host_budget::dispatch_host_rpc_bounded(req, HOST_BUDGET_RPC_TIMEOUT, move |r| {
+                    auth.handle_request(r)
+                });
+            if let Ok(line) = serde_json::to_string(&resp) {
+                let _ = write_ndjson_line(&stdin, &line, "host-rpc-response", write_deadline, "");
+            }
+        });
+    }
+    tx
+}
+
 fn spawn_stdout_pump(
     stdout: std::process::ChildStdout,
     child: std::sync::Arc<Mutex<Child>>,
     guard: std::sync::Arc<crate::procguard::Registration>,
     shutting_down: std::sync::Arc<AtomicBool>,
 ) -> Receiver<String> {
-    spawn_pump(stdout, PumpEnd::Child { child, guard }, shutting_down)
+    spawn_pump_with_host_rpc(stdout, PumpEnd::Child { child, guard }, shutting_down, None)
+}
+
+fn spawn_stdout_pump_with_host_rpc(
+    stdout: std::process::ChildStdout,
+    child: std::sync::Arc<Mutex<Child>>,
+    guard: std::sync::Arc<crate::procguard::Registration>,
+    shutting_down: std::sync::Arc<AtomicBool>,
+    host_rpc_tx: mpsc::SyncSender<Request>,
+) -> Receiver<String> {
+    spawn_pump_with_host_rpc(
+        stdout,
+        PumpEnd::Child { child, guard },
+        shutting_down,
+        Some(host_rpc_tx),
+    )
 }
 
 /// What a pump does when its stream ends or faults: for a child, reap or kill
@@ -548,10 +620,21 @@ impl PumpEnd {
     }
 }
 
+#[cfg(unix)]
+#[allow(dead_code)]
 fn spawn_pump<R: std::io::Read + Send + 'static>(
     stream: R,
     end: PumpEnd,
     shutting_down: std::sync::Arc<AtomicBool>,
+) -> Receiver<String> {
+    spawn_pump_with_host_rpc(stream, end, shutting_down, None)
+}
+
+fn spawn_pump_with_host_rpc<R: std::io::Read + Send + 'static>(
+    stream: R,
+    end: PumpEnd,
+    shutting_down: std::sync::Arc<AtomicBool>,
+    host_rpc_tx: Option<mpsc::SyncSender<Request>>,
 ) -> Receiver<String> {
     let (tx, rx) = mpsc::sync_channel::<String>(MAX_QUEUED_STDOUT_FRAMES);
     let _ = crate::supervisor::spawn_once("sidecar-stdout", "sidecar stdout pump", move || {
@@ -561,6 +644,28 @@ fn spawn_pump<R: std::io::Read + Send + 'static>(
                 Ok(Some(line)) => {
                     if line.trim().is_empty() {
                         continue;
+                    }
+                    // Full-duplex NDJSON multiplexer: separate Manvi-initiated
+                    // `host-<seq>` reverse-RPC requests from host-bound
+                    // Response frames before queuing. Reverse-RPC requests are
+                    // dispatched immediately to the dedicated worker pool so
+                    // this reader thread never blocks on ledger I/O or stdin.
+                    if let Some(ref rpc_tx) = host_rpc_tx {
+                        if let InboundFrame::HostRequest(req) = classify_inbound_frame(&line) {
+                            match rpc_tx.try_send(req) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(dropped)) => {
+                                    log::warn!(
+                                        target: "harness",
+                                        "host reverse-RPC queue full; dropping {} ({})",
+                                        dropped.op,
+                                        dropped.id
+                                    );
+                                }
+                                Err(TrySendError::Disconnected(_)) => {}
+                            }
+                            continue;
+                        }
                     }
                     match tx.try_send(line) {
                         Ok(()) => {}
@@ -984,44 +1089,7 @@ impl Sidecar {
     /// sidecar so a fresh one respawns.
     fn write_request_line(&self, line: &str, op: &str) -> Result<(), HarnessError> {
         let hint = self.stderr_hint();
-        // Held for the whole write: two callers must not interleave one line,
-        // and a stalled write is bounded by `write_deadline` below.
-        let mut slot = relock(&self.stdin);
-        let mut stdin = slot
-            .take()
-            .ok_or_else(|| HarnessError::Unavailable("sidecar stdin closed".into()))?;
-        let mut payload = line.as_bytes().to_vec();
-        payload.push(b'\n');
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let outcome = stdin
-                .write_all(&payload)
-                .and_then(|()| stdin.flush())
-                .map_err(|e| e.to_string());
-            // After a timeout nobody is left receiving; sending anyway is what
-            // lets the worker drop the pipe handle and finish once the child's
-            // death unblocks the write.
-            let _ = tx.send((stdin, outcome));
-        });
-        match rx.recv_timeout(self.write_deadline) {
-            Ok((returned, Ok(()))) => {
-                *slot = Some(returned);
-                Ok(())
-            }
-            Ok((_, Err(e))) => Err(HarnessError::Unavailable(format!(
-                "sidecar stdin closed during {}: {}{}",
-                op, e, hint
-            ))),
-            Err(RecvTimeoutError::Timeout) => Err(HarnessError::Unavailable(format!(
-                "sidecar did not accept {} within {:?}; its stdin write stalled \
-                 and the connection is dropped{}",
-                op, self.write_deadline, hint
-            ))),
-            Err(RecvTimeoutError::Disconnected) => Err(HarnessError::Unavailable(format!(
-                "sidecar stdin writer stopped during {}{}",
-                op, hint
-            ))),
-        }
+        write_ndjson_line(&self.stdin, line, op, self.write_deadline, &hint)
     }
 
     fn stderr_hint(&self) -> String {
@@ -1054,12 +1122,96 @@ impl Sidecar {
     }
 }
 
+/// Writes one NDJSON line to the shared sidecar write handle under a strict
+/// deadline, serializing concurrent host requests and reverse-RPC responses.
+fn write_ndjson_line(
+    stdin_slot: &Mutex<Option<Box<dyn Write + Send>>>,
+    line: &str,
+    op: &str,
+    write_deadline: Duration,
+    hint: &str,
+) -> Result<(), HarnessError> {
+    let mut slot = relock(stdin_slot);
+    let mut stdin = slot
+        .take()
+        .ok_or_else(|| HarnessError::Unavailable("sidecar stdin closed".into()))?;
+    let mut payload = line.as_bytes().to_vec();
+    payload.push(b'\n');
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = stdin
+            .write_all(&payload)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| e.to_string());
+        let _ = tx.send((stdin, outcome));
+    });
+    match rx.recv_timeout(write_deadline) {
+        Ok((returned, Ok(()))) => {
+            *slot = Some(returned);
+            Ok(())
+        }
+        Ok((_, Err(e))) => Err(HarnessError::Unavailable(format!(
+            "sidecar stdin closed during {}: {}{}",
+            op, e, hint
+        ))),
+        Err(RecvTimeoutError::Timeout) => Err(HarnessError::Unavailable(format!(
+            "sidecar did not accept {} within {:?}; its stdin write stalled \
+             and the connection is dropped{}",
+            op, write_deadline, hint
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(HarnessError::Unavailable(format!(
+            "sidecar stdin writer stopped during {}{}",
+            op, hint
+        ))),
+    }
+}
+
+/// Top-level classification of one NDJSON frame read from `manvi serve`'s
+/// stdout/socket stream in full-duplex mode.
+#[derive(Debug)]
+enum InboundFrame {
+    /// A Manvi-initiated reverse-RPC request (`id` starts with `"host-"` and
+    /// carries an `"op"` field), e.g. `budget.reserve` or `budget.settle`.
+    HostRequest(Request),
+    /// A host-bound response to one of Waylode's outbound requests.
+    Response(Response),
+    /// Log chatter or undecodable output.
+    Other,
+}
+
+/// Separates Manvi-initiated `host-<seq>` reverse-RPC `Request` frames from
+/// host-bound `Response` frames.
+fn classify_inbound_frame(raw: &str) -> InboundFrame {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return InboundFrame::Other;
+    };
+    let Some(obj) = val.as_object() else {
+        return InboundFrame::Other;
+    };
+    let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    if id.starts_with(HOST_RPC_ID_PREFIX)
+        && obj
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        if let Ok(req) = serde_json::from_value::<Request>(val) {
+            return InboundFrame::HostRequest(req);
+        }
+        return InboundFrame::Other;
+    }
+    if let Ok(resp) = serde_json::from_value::<Response>(val) {
+        return InboundFrame::Response(resp);
+    }
+    InboundFrame::Other
+}
+
 /// What one raw sidecar stdout line means for the call waiting on it.
 #[derive(Debug)]
 enum LineOutcome {
-    /// Log chatter, an undecodable line, or a response to some other call:
-    /// none of these implicate the protocol, so the caller keeps waiting
-    /// within its deadline instead of faulting a healthy sidecar.
+    /// Log chatter, an undecodable line, a `host-<seq>` reverse-RPC frame, or
+    /// a response to some other call: none of these implicate the protocol, so
+    /// the caller keeps waiting within its deadline.
     Ignore,
     /// The answer to this call.
     Answer(Response),
@@ -1071,29 +1223,29 @@ enum LineOutcome {
 /// Pure decision core of the read loop, so the ignore-vs-fault policy is
 /// unit-testable without spawning a child.
 fn classify_line(raw: &str, expected_id: &str) -> LineOutcome {
-    match serde_json::from_str::<Response>(raw) {
-        Ok(response) => {
+    match classify_inbound_frame(raw) {
+        InboundFrame::HostRequest(_) => LineOutcome::Ignore,
+        InboundFrame::Response(response) => {
             if response.id == expected_id {
                 LineOutcome::Answer(response)
             } else {
-                // Serial dispatch means a foreign id is either a leftover from
-                // an earlier call or harness noise; it is not ours to act on.
                 LineOutcome::Ignore
             }
         }
-        Err(e) => {
-            // Only treat the line as a breach when it carries OUR id: that is
-            // the harness answering us in a shape we cannot read. Anything
-            // else (plain text, partial JSON, other ids) stays noise.
+        InboundFrame::Other => {
             let addressed_to_us = serde_json::from_str::<Value>(raw)
                 .ok()
                 .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
                 .is_some_and(|id| id == expected_id);
             if addressed_to_us {
+                let err_detail = serde_json::from_str::<Response>(raw)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "invalid response frame".into());
                 LineOutcome::Fault(format!(
                     "sidecar answered {} with an undecodable response ({}): {}",
                     expected_id,
-                    e,
+                    err_detail,
                     crate::engine::budget::truncate_chars_ellipsis(raw, 200)
                 ))
             } else {
@@ -1926,9 +2078,29 @@ fn sidecar_command(
         .env("MANVI_HARNESS_INIT_ENABLED", "false")
         .env("MANVI_STATE_DIR", dir.join("state"))
         .env("NO_COLOR", "1")
+        // Enable bidirectional host budget RPC so Manvi authorizes every LLM
+        // spend increment in real time against Waylode's unified ledger.
+        .env(HOST_BUDGET_RPC_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let budget_env = host_budget::build_sidecar_budget_env();
+    if let Some(envelope) = budget_env.envelope {
+        command.env(BUDGET_ENVELOPE_ENV, envelope);
+    }
+    if let Some(key_path) = budget_env.key_path {
+        command.env(BUDGET_KEY_PATH_ENV, key_path);
+    }
+    if let Some(daily) = budget_env.daily_usd {
+        command.env(BUDGET_DAILY_USD_ENV, daily);
+    } else {
+        command.env_remove(BUDGET_DAILY_USD_ENV);
+    }
+    if let Some(run_cap) = budget_env.run_usd {
+        command.env(BUDGET_RUN_USD_ENV, run_cap);
+    } else {
+        command.env_remove(BUDGET_RUN_USD_ENV);
+    }
     // Resolving `manvi` itself is not enough: it shells out to `git` and to
     // whatever the repository's own tooling needs, and a GUI launch would
     // hand all of that the minimal `/usr/bin:/bin:/usr/sbin:/sbin`. Same
@@ -2072,7 +2244,20 @@ fn spawn_with_profile(
     let child = std::sync::Arc::new(Mutex::new(child));
     let guard = std::sync::Arc::new(guard);
     let shutting_down = std::sync::Arc::new(AtomicBool::new(false));
-    let rx = spawn_stdout_pump(stdout, child.clone(), guard.clone(), shutting_down.clone());
+    let stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>> =
+        Arc::new(Mutex::new(Some(Box::new(stdin))));
+    let host_rpc_tx = spawn_host_rpc_dispatcher(
+        Arc::clone(&stdin),
+        WRITE_DEADLINE,
+        host_budget::global_host_budget_authority(),
+    );
+    let rx = spawn_stdout_pump_with_host_rpc(
+        stdout,
+        child.clone(),
+        guard.clone(),
+        shutting_down.clone(),
+        host_rpc_tx,
+    );
 
     let tail = std::sync::Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
     let tail_writer = tail.clone();
@@ -2105,7 +2290,7 @@ fn spawn_with_profile(
 
     let sidecar = Sidecar {
         peer: Peer::Child { child, guard },
-        stdin: Mutex::new(Some(Box::new(stdin))),
+        stdin,
         inbox: Inbox::new(rx),
         stderr: tail,
         hello: HelloResult::default(),
@@ -2154,7 +2339,11 @@ fn handshake_sidecar(
 ) -> Result<Sidecar, HarnessError> {
     let raw = sidecar.call(
         OP_HELLO,
-        Some(serde_json::json!({"protocol": PROTOCOL_VERSION, "host": "gitpulse"})),
+        Some(serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "host": "gitpulse",
+            "budget_authority": true
+        })),
         hello_timeout(),
     )?;
     let hello: HelloResult = serde_json::from_value(raw)
@@ -2182,7 +2371,64 @@ fn handshake_sidecar(
         )));
     }
     sidecar.hello = hello;
+    // Fail-closed org policy bundle activation: when a signed org policy
+    // bundle is configured in this profile, activate it inside `manvi serve`
+    // before any `work.mavi.start` or managed run can execute.
+    if let Some(bundle_params) = load_active_policy_bundle_params()? {
+        let encoded = serde_json::to_value(&bundle_params).map_err(|e| {
+            HarnessError::Protocol(format!("could not encode org policy bundle params: {e}"))
+        })?;
+        let applied_raw = sidecar.call(
+            OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+            Some(encoded),
+            DEFAULT_CALL_TIMEOUT,
+        )?;
+        let applied: PolicyBundleApplyResult =
+            serde_json::from_value(applied_raw).map_err(|e| {
+                HarnessError::Protocol(format!(
+                    "could not decode policy.bundle.verify_and_apply result: {e}"
+                ))
+            })?;
+        if !applied.applied {
+            return Err(HarnessError::Unavailable(
+                "manvi serve did not activate the signed org policy bundle; failing closed".into(),
+            ));
+        }
+    }
     Ok(sidecar)
+}
+
+/// Filename inside the Waylode config directory holding an active signed org
+/// policy bundle request (`PolicyBundleVerifyAndApplyParams`) to activate
+/// fail-closed on every `manvi serve` startup.
+pub const ACTIVE_POLICY_BUNDLE_FILE: &str = "active-policy-bundle.json";
+
+/// Loads an active signed org policy bundle from the config directory if one is
+/// present. A malformed file fails closed (`Err`) rather than silently skipping
+/// org policy enforcement.
+fn load_active_policy_bundle_params(
+) -> Result<Option<PolicyBundleVerifyAndApplyParams>, HarnessError> {
+    let Some(dir) = crate::insights::spend::effective_config_dir() else {
+        return Ok(None);
+    };
+    let path = dir.join(ACTIVE_POLICY_BUNDLE_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(HarnessError::Unavailable(format!(
+                "could not read signed org policy bundle at {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let parsed: PolicyBundleVerifyAndApplyParams = serde_json::from_str(&raw).map_err(|e| {
+        HarnessError::Protocol(format!(
+            "signed org policy bundle at {} is malformed: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(parsed))
 }
 
 // ----- the hosted server --------------------------------------------------------
@@ -2276,13 +2522,21 @@ fn socket_sidecar(
     binary: &str,
 ) -> std::io::Result<Sidecar> {
     let shutting_down = Arc::new(AtomicBool::new(false));
-    let rx = spawn_pump(
+    let stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>> =
+        Arc::new(Mutex::new(Some(Box::new(stream.try_clone()?))));
+    let host_rpc_tx = spawn_host_rpc_dispatcher(
+        Arc::clone(&stdin),
+        WRITE_DEADLINE,
+        host_budget::global_host_budget_authority(),
+    );
+    let rx = spawn_pump_with_host_rpc(
         stream.try_clone()?,
         PumpEnd::Socket(stream.try_clone()?),
         shutting_down.clone(),
+        Some(host_rpc_tx),
     );
     Ok(Sidecar {
-        stdin: Mutex::new(Some(Box::new(stream.try_clone()?))),
+        stdin,
         peer: Peer::Hosted(HostedPeer {
             stream,
             log: paths.log.clone(),
@@ -3765,6 +4019,119 @@ fn drop_on_exit(owner: &Mutex<Slot>, deadline: Instant) {
     }
 }
 
+// ----- Wired Manvi serve operations ------------------------------------------
+
+/// Verifies and activates a signed org policy bundle inside the running
+/// `manvi serve` sidecar (`policy.bundle.verify_and_apply`).
+pub fn policy_bundle_verify_and_apply(
+    params: &PolicyBundleVerifyAndApplyParams,
+) -> Result<PolicyBundleApplyResult, HarnessError> {
+    call_typed(
+        OP_POLICY_BUNDLE_VERIFY_AND_APPLY,
+        params,
+        op_deadline(OP_POLICY_BUNDLE_VERIFY_AND_APPLY),
+    )
+}
+
+/// Registers or updates a shared spend budget group (`work.budget.register`).
+pub fn budget_register(params: &BudgetRegisterParams) -> Result<BudgetGroupStatus, HarnessError> {
+    call_typed(
+        OP_WORK_BUDGET_REGISTER,
+        params,
+        op_deadline(OP_WORK_BUDGET_REGISTER),
+    )
+}
+
+/// Reads the current status of a shared spend budget group (`work.budget.status`).
+pub fn budget_status(params: &BudgetStatusParams) -> Result<BudgetGroupStatus, HarnessError> {
+    call_typed(
+        OP_WORK_BUDGET_STATUS,
+        params,
+        op_deadline(OP_WORK_BUDGET_STATUS),
+    )
+}
+
+/// Records spend against a shared budget group (`work.budget.record`).
+pub fn budget_record(params: &BudgetRecordParams) -> Result<BudgetGroupStatus, HarnessError> {
+    call_typed(
+        OP_WORK_BUDGET_RECORD,
+        params,
+        op_deadline(OP_WORK_BUDGET_RECORD),
+    )
+}
+
+/// Releases a shared budget group (`work.budget.release`).
+pub fn budget_release(params: &BudgetReleaseParams) -> Result<(), HarnessError> {
+    let _: Value = call_typed(
+        OP_WORK_BUDGET_RELEASE,
+        params,
+        op_deadline(OP_WORK_BUDGET_RELEASE),
+    )?;
+    Ok(())
+}
+
+/// Starts a supervised local Mavi session (`work.mavi.start`).
+pub fn mavi_start(params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+    call_typed(OP_WORK_MAVI_START, params, op_deadline(OP_WORK_MAVI_START))
+}
+
+/// Sends a user turn into a supervised Mavi session (`work.mavi.send`).
+pub fn mavi_send(params: &MaviSendParams) -> Result<(), HarnessError> {
+    let _: Value = call_typed(OP_WORK_MAVI_SEND, params, op_deadline(OP_WORK_MAVI_SEND))?;
+    Ok(())
+}
+
+/// Polls buffered events and telemetry from a supervised Mavi session (`work.mavi.poll`).
+pub fn mavi_poll(params: &MaviPollParams) -> Result<MaviPollResult, HarnessError> {
+    call_typed(OP_WORK_MAVI_POLL, params, op_deadline(OP_WORK_MAVI_POLL))
+}
+
+/// Answers an inline approval prompt on a supervised Mavi session (`work.mavi.answer`).
+pub fn mavi_answer(params: &MaviAnswerParams) -> Result<(), HarnessError> {
+    let _: Value = call_typed(
+        OP_WORK_MAVI_ANSWER,
+        params,
+        op_deadline(OP_WORK_MAVI_ANSWER),
+    )?;
+    Ok(())
+}
+
+/// Interrupts an in-flight turn on a supervised Mavi session (`work.mavi.interrupt`).
+pub fn mavi_interrupt(params: &MaviControlParams) -> Result<(), HarnessError> {
+    let _: Value = call_typed(
+        OP_WORK_MAVI_INTERRUPT,
+        params,
+        op_deadline(OP_WORK_MAVI_INTERRUPT),
+    )?;
+    Ok(())
+}
+
+/// Stops and removes a supervised Mavi session (`work.mavi.stop`).
+pub fn mavi_stop(params: &MaviControlParams) -> Result<(), HarnessError> {
+    let _: Value = call_typed(OP_WORK_MAVI_STOP, params, op_deadline(OP_WORK_MAVI_STOP))?;
+    Ok(())
+}
+
+/// Reads a worktree fingerprint through Manvi (`work.mavi.fingerprint`).
+pub fn mavi_fingerprint(
+    params: &MaviFingerprintParams,
+) -> Result<MaviFingerprintResult, HarnessError> {
+    call_typed(
+        OP_WORK_MAVI_FINGERPRINT,
+        params,
+        op_deadline(OP_WORK_MAVI_FINGERPRINT),
+    )
+}
+
+/// Follows an active managed run (`work.runs.managed.follow`).
+pub fn managed_follow(params: &ManagedFollowParams) -> Result<ManagedFollowResult, HarnessError> {
+    call_typed(
+        OP_WORK_RUNS_MANAGED_FOLLOW,
+        params,
+        op_deadline(OP_WORK_RUNS_MANAGED_FOLLOW),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4068,7 +4435,7 @@ mod tests {
 
         Sidecar {
             peer: Peer::Child { child, guard },
-            stdin: Mutex::new(Some(Box::new(stdin))),
+            stdin: Arc::new(Mutex::new(Some(Box::new(stdin)))),
             inbox: Inbox::new(rx),
             stderr: tail,
             hello: HelloResult::default(),
@@ -7325,6 +7692,404 @@ done
         sidecar.terminate();
         drop(sidecar);
         assert!(live.is_dir());
+    }
+
+    #[test]
+    fn sidecar_command_injects_host_budget_rpc_and_signed_envelope() {
+        let serial = test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let tools_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let cmd = sidecar_command("/bin/echo", cfg_dir.path(), None, None);
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get(super::host_budget::HOST_BUDGET_RPC_ENV)
+                .and_then(|v| v.as_deref()),
+            Some("1"),
+            "sidecar_command must set MANVI_HOST_BUDGET_RPC=1"
+        );
+        let envelope = envs
+            .get(super::host_budget::BUDGET_ENVELOPE_ENV)
+            .and_then(|v| v.as_deref())
+            .expect("sidecar_command must inject signed WAYLODE_BUDGET_ENVELOPE");
+        assert!(
+            envelope.starts_with("gpbe_"),
+            "envelope must use gpbe_ wire prefix: {envelope}"
+        );
+        let key_path = envs
+            .get(super::host_budget::BUDGET_KEY_PATH_ENV)
+            .and_then(|v| v.as_deref())
+            .expect("sidecar_command must inject WAYLODE_BUDGET_KEY_PATH");
+        assert!(
+            key_path.ends_with("budget-envelope.key"),
+            "key path must end with budget-envelope.key: {key_path}"
+        );
+    }
+
+    #[test]
+    fn full_duplex_ndjson_dispatcher_handles_simultaneous_host_calls_and_reverse_budget_rpcs_without_deadlock(
+    ) {
+        let serial = test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let tools_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("duplex-fake-manvi.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+out_lock = threading.Lock()
+host_responses = {}
+host_cond = threading.Condition()
+
+def write_frame(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def rpc_to_host(rid, op, params):
+    write_frame({"id": rid, "op": op, "params": params})
+    deadline = time.monotonic() + 5.0
+    with host_cond:
+        while rid not in host_responses:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return {"id": rid, "ok": False, "error": {"code": "E_TIMEOUT", "message": f"missing {rid}"}}
+            host_cond.wait(timeout=rem)
+        return host_responses[rid]
+
+def handle_host_call(req):
+    req_id = req["id"]
+    op = req["op"]
+    if op == "hello":
+        params = req.get("params") or {}
+        assert params.get("budget_authority") is True, f"expected budget_authority=true, got {params}"
+        assert os.environ.get("MANVI_HOST_BUDGET_RPC") == "1", "expected MANVI_HOST_BUDGET_RPC=1"
+        write_frame({"id": req_id, "ok": True, "result": {"protocol": 1, "version": "test", "budget_rpc": True}})
+        return
+    # Before answering the host call, initiate a reverse-RPC budget.reserve -> budget.transport_result -> budget.settle
+    # on the same stdio pipe. A serial reader would deadlock here.
+    seq_base = int(req_id) * 10
+    r1 = rpc_to_host(
+        f"host-{seq_base}",
+        "budget.reserve",
+        {"provider": "anthropic", "model": "claude-sonnet-4-6", "prompt_tokens": 100, "output_tokens": 50, "amount_nano_usd": 1000, "session_id": f"s-{req_id}"},
+    )
+    attempt_id = (r1.get("result") or {}).get("attempt_id", 0)
+    r2 = rpc_to_host(
+        f"host-{seq_base + 1}",
+        "budget.transport_result",
+        {"attempt_id": attempt_id, "state": "ok", "status": 200, "refund": False},
+    )
+    r3 = rpc_to_host(
+        f"host-{seq_base + 2}",
+        "budget.settle",
+        {"attempt_id": attempt_id, "provider": "anthropic", "model": "claude-sonnet-4-6", "charge_nano_usd": 1000, "session_id": f"s-{req_id}"},
+    )
+    all_ok = r1.get("ok") is True and r2.get("ok") is True and r3.get("ok") is True
+    write_frame({"id": req_id, "ok": all_ok, "result": {"group_id": "g1", "max_budget_usd": 10.0, "spent_usd": 0.0, "remaining_usd": 10.0, "active_runs": 0, "exhausted": False}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "op" in msg:
+        t = threading.Thread(target=handle_host_call, args=(msg,), daemon=True)
+        t.start()
+    elif "id" in msg and str(msg["id"]).startswith("host-"):
+        with host_cond:
+            host_responses[str(msg["id"])] = msg
+            host_cond.notify_all()
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let _bin = bind_test_binary(&serial, script.to_str().unwrap());
+        let sidecar = std::sync::Arc::new(spawn().expect("spawn duplex fake sidecar"));
+
+        // Fire 4 concurrent host-to-sidecar calls while the sidecar simultaneously
+        // issues 3 reverse-RPC budget.* calls per host call (12 reverse-RPCs total).
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let sc = std::sync::Arc::clone(&sidecar);
+            handles.push(std::thread::spawn(move || {
+                sc.call(
+                    OP_WORK_BUDGET_STATUS,
+                    Some(serde_json::json!({ "group_id": format!("g-{idx}") })),
+                    Duration::from_secs(10),
+                )
+            }));
+        }
+        for h in handles {
+            let res = h.join().expect("caller thread panicked");
+            assert!(
+                res.is_ok(),
+                "concurrent duplex call must succeed without deadlock: {res:?}"
+            );
+        }
+        sidecar.terminate();
+    }
+
+    #[test]
+    fn host_budget_rpc_blocks_llm_calls_fail_closed_on_exhaustion() {
+        struct ResetBreakerOverride;
+        impl Drop for ResetBreakerOverride {
+            fn drop(&mut self) {
+                super::host_budget::global_host_budget_authority().set_breaker_override(None);
+            }
+        }
+
+        let serial = test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let tools_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let authority = super::host_budget::global_host_budget_authority();
+        let _reset = ResetBreakerOverride;
+        authority.set_breaker_override(Some(crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(0.05),
+            session_cap_usd: Some(0.05),
+            ..Default::default()
+        }));
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("budget-exhaust-manvi.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+out_lock = threading.Lock()
+host_responses = {}
+host_cond = threading.Condition()
+
+def write_frame(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def rpc_to_host(rid, op, params):
+    write_frame({"id": rid, "op": op, "params": params})
+    with host_cond:
+        while rid not in host_responses:
+            host_cond.wait(timeout=5.0)
+            if rid not in host_responses:
+                return {"id": rid, "ok": False, "error": {"code": "E_TIMEOUT", "message": "timeout"}}
+        return host_responses[rid]
+
+def handle_host_call(req):
+    req_id = req["id"]
+    op = req["op"]
+    if op == "hello":
+        assert os.environ.get("MANVI_HOST_BUDGET_RPC") == "1"
+        write_frame({"id": req_id, "ok": True, "result": {"protocol": 1, "version": "test", "budget_rpc": True}})
+        return
+    # First reserve + settle consumes $0.04 (within $0.05 cap)
+    r1 = rpc_to_host("host-1", "budget.reserve", {"provider": "anthropic", "model": "claude-sonnet-4-6", "amount_nano_usd": 40000000, "session_id": "s-exhaust"})
+    if not r1.get("ok"):
+        write_frame({"id": req_id, "ok": False, "error": r1.get("error")})
+        return
+    attempt_id = (r1.get("result") or {}).get("attempt_id", 0)
+    rpc_to_host("host-2", "budget.settle", {"attempt_id": attempt_id, "provider": "anthropic", "model": "claude-sonnet-4-6", "charge_nano_usd": 40000000, "session_id": "s-exhaust"})
+    # Second reserve requests another $0.04, exceeding the $0.05 cap -> host must reject with E_BUDGET_EXHAUSTED
+    r2 = rpc_to_host("host-3", "budget.reserve", {"provider": "anthropic", "model": "claude-sonnet-4-6", "amount_nano_usd": 40000000, "session_id": "s-exhaust"})
+    write_frame({
+        "id": req_id,
+        "ok": True,
+        "result": {
+            "first_ok": r1.get("ok"),
+            "second_ok": r2.get("ok"),
+            "second_error_code": (r2.get("error") or {}).get("code"),
+        }
+    })
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "op" in msg:
+        threading.Thread(target=handle_host_call, args=(msg,), daemon=True).start()
+    elif "id" in msg and str(msg["id"]).startswith("host-"):
+        with host_cond:
+            host_responses[str(msg["id"])] = msg
+            host_cond.notify_all()
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let _bin = bind_test_binary(&serial, script.to_str().unwrap());
+        let sidecar = spawn().expect("spawn budget exhaust fake");
+        let outcome = sidecar
+            .call(
+                OP_WORK_BUDGET_STATUS,
+                Some(serde_json::json!({})),
+                Duration::from_secs(10),
+            )
+            .expect("call");
+        assert_eq!(outcome["first_ok"], serde_json::json!(true));
+        assert_eq!(outcome["second_ok"], serde_json::json!(false));
+        assert_eq!(
+            outcome["second_error_code"],
+            serde_json::json!(ERR_BUDGET_EXHAUSTED)
+        );
+        sidecar.terminate();
+    }
+
+    #[test]
+    fn policy_bundle_verify_and_apply_activates_before_mavi_start_and_fails_closed() {
+        let serial = test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let tools_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let bundle_file = cfg_dir.path().join(ACTIVE_POLICY_BUNDLE_FILE);
+        let bundle_params = PolicyBundleVerifyAndApplyParams {
+            space_id: "sp_org".to_string(),
+            version: 1,
+            signer_device_id: Some("dev_admin".to_string()),
+            pinned_public_key_b64: "AAAA".to_string(),
+            signature_b64: "BBBB".to_string(),
+            sha256: None,
+            bundle_json: r#"{"id":"b1","name":"Org","version":"1","allowed_commands":["git status"],"forbidden_changes":[".env"]}"#.to_string(),
+            signed_payload: None,
+        };
+        std::fs::write(&bundle_file, serde_json::to_vec(&bundle_params).unwrap()).unwrap();
+
+        let log_dir = tempfile::tempdir().unwrap();
+        let ops_log = log_dir.path().join("ops.log");
+        let reject_flag = log_dir.path().join("reject.flag");
+        let script = log_dir.path().join("policy-order-manvi.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = {log_path:?}
+reject_path = {reject_path:?}
+reject_bundle = os.path.exists(reject_path)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op", "")
+    with open(log_path, "a") as f:
+        f.write(op + "\n")
+    if op == "hello":
+        resp = {{"id": req["id"], "ok": True, "result": {{"protocol": 1, "version": "test"}}}}
+    elif op == "policy.bundle.verify_and_apply":
+        if reject_bundle:
+            resp = {{"id": req["id"], "ok": False, "error": {{"code": "E_BAD_SIGNATURE", "message": "signature verification failed"}}}}
+        else:
+            resp = {{"id": req["id"], "ok": True, "result": {{"applied": True, "space_id": "sp_org", "version": 1, "bundle_id": "b1", "bundle_name": "Org", "bundle_version": "1", "sha256": "abc", "allowed_commands_count": 1, "forbidden_changes_count": 1}}}}
+    elif op == "work.mavi.start":
+        resp = {{"id": req["id"], "ok": True, "result": {{"session_id": "m1", "process_id": 42}}}}
+    else:
+        resp = {{"id": req["id"], "ok": True, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                log_path = ops_log.to_str().unwrap(),
+                reject_path = reject_flag.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        // Part A: valid bundle activates BEFORE work.mavi.start executes.
+        let _bin = bind_test_binary(&serial, script.to_str().unwrap());
+        let sidecar = spawn().expect("spawn with valid org policy bundle");
+        let _started = sidecar
+            .call(
+                OP_WORK_MAVI_START,
+                Some(serde_json::json!({"session_id": "m1", "provider": "claude", "cwd": "/tmp", "mode": "ask"})),
+                Duration::from_secs(5),
+            )
+            .expect("work.mavi.start after policy bundle apply");
+        sidecar.terminate();
+
+        let recorded: Vec<String> = std::fs::read_to_string(&ops_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "hello".to_string(),
+                "policy.bundle.verify_and_apply".to_string(),
+                "work.mavi.start".to_string()
+            ],
+            "policy.bundle.verify_and_apply must run immediately after hello and before work.mavi.start"
+        );
+
+        // Part B: tampered/rejected bundle fails closed on startup and never permits work.mavi.start.
+        std::fs::write(&ops_log, "").unwrap();
+        std::fs::write(&reject_flag, "1").unwrap();
+        let failed = spawn();
+        assert!(
+            failed.is_err(),
+            "sidecar startup must fail closed when policy.bundle.verify_and_apply rejects the bundle"
+        );
+        let recorded_fail: Vec<String> = std::fs::read_to_string(&ops_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded_fail,
+            vec![
+                "hello".to_string(),
+                "policy.bundle.verify_and_apply".to_string()
+            ],
+            "startup must abort immediately on rejected policy bundle before any work.mavi.start"
+        );
     }
 }
 
