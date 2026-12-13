@@ -321,7 +321,7 @@ struct Sidecar {
     shutdown_grace: Duration,
     /// Set by [`Sidecar::terminate`] before it takes the child lock, and read by
     /// the stdout pump: from then on frames nobody will read are discarded
-    /// instead of faulting a full queue (see [`spawn_stdout_pump`]).
+    /// instead of faulting a full queue (see [`spawn_stdout_pump_with_host_rpc`]).
     shutting_down: std::sync::Arc<AtomicBool>,
     /// The state directory this child was started in, which only a stdio child
     /// has. Removed by [`Sidecar::terminate`] once the child is reaped.
@@ -544,6 +544,7 @@ fn spawn_host_rpc_dispatcher(
     tx
 }
 
+#[cfg(test)]
 fn spawn_stdout_pump(
     stdout: std::process::ChildStdout,
     child: std::sync::Arc<Mutex<Child>>,
