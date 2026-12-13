@@ -437,6 +437,17 @@ mod apple {
     }
 }
 
+/// Prefix shared by every detached popout window (`waylode-popout-diff-*`,
+/// `waylode-popout-terminal-*`).
+pub(crate) const POPOUT_WINDOW_PREFIX: &str = "waylode-popout-";
+
+/// Whether a window label should receive `nativeGlass` / standard vibrancy
+/// updates when `nativeGlass` is toggled.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_glass_target_window(label: &str) -> bool {
+    label == "main" || label.starts_with(POPOUT_WINDOW_PREFIX)
+}
+
 /// Applies both switches on the main thread. Never panics on a missing piece:
 /// every absence becomes a refusal with its reason.
 #[cfg(target_os = "macos")]
@@ -445,19 +456,58 @@ fn apply_on_main(
     liquid_glass: bool,
     high_refresh: bool,
 ) -> NativeRenderingStatus {
+    use tauri::Manager;
     NativeRenderingStatus {
-        liquid_glass: apply_glass(window, liquid_glass),
+        liquid_glass: apply_glass_to_windows(window.app_handle(), Some(window), liquid_glass),
         high_refresh: apply_refresh(window, high_refresh),
     }
 }
 
+/// Applies `liquid_glass` across `main` and every open `waylode-popout-*`
+/// window in lockstep, returning the observed status for `primary` (or `main`).
 #[cfg(target_os = "macos")]
-fn ns_window_pointer(window: &tauri::WebviewWindow) -> Option<*mut std::ffi::c_void> {
+pub(crate) fn apply_glass_to_windows<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    primary: Option<&tauri::WebviewWindow<R>>,
+    liquid_glass: bool,
+) -> FlagStatus {
+    use tauri::Manager;
+    let primary_label = primary.map(|w| w.label().to_string());
+    let mut primary_status: Option<FlagStatus> = None;
+
+    for (label, win) in app.webview_windows() {
+        if !is_glass_target_window(&label) {
+            continue;
+        }
+        let status = apply_glass(&win, liquid_glass);
+        if primary_label.as_deref() == Some(label.as_str())
+            || (primary_label.is_none() && label == "main")
+        {
+            primary_status = Some(status);
+        }
+    }
+
+    if let Some(status) = primary_status {
+        return status;
+    }
+    if let Some(window) = primary {
+        return apply_glass(window, liquid_glass);
+    }
+    glass_outcome(
+        &glass_plan(liquid_glass, LIQUID_GLASS, Some(apple::appkit_version())),
+        None,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn ns_window_pointer<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Option<*mut std::ffi::c_void> {
     window.ns_window().ok()
 }
 
 #[cfg(target_os = "macos")]
-fn present(window: &tauri::WebviewWindow) -> Option<bool> {
+fn present<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Option<bool> {
     let pointer = ns_window_pointer(window)?;
     // SAFETY: `ns_window` is the live window and this runs on the main thread
     // (`desktop::on_main_thread`).
@@ -466,7 +516,7 @@ fn present(window: &tauri::WebviewWindow) -> Option<bool> {
 
 /// Today's window material: what `tauri.macos.conf.json` configures.
 #[cfg(target_os = "macos")]
-fn material_effects(with_glass: bool) -> tauri::utils::config::WindowEffectsConfig {
+pub(crate) fn material_effects(with_glass: bool) -> tauri::utils::config::WindowEffectsConfig {
     use tauri::window::{Effect, EffectState, EffectsBuilder};
     let builder = EffectsBuilder::new();
     let builder = if with_glass {
@@ -486,7 +536,7 @@ fn material_effects(with_glass: bool) -> tauri::utils::config::WindowEffectsConf
 const WINDOW_MATERIAL_RADIUS: f64 = 12.0;
 
 #[cfg(target_os = "macos")]
-fn apply_glass(window: &tauri::WebviewWindow, requested: bool) -> FlagStatus {
+fn apply_glass<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, requested: bool) -> FlagStatus {
     let plan = glass_plan(requested, LIQUID_GLASS, Some(apple::appkit_version()));
     let before = present(window);
     match &plan {
@@ -876,5 +926,14 @@ mod tests {
             FRAME_RATE_FEATURE_KEY,
             "PreferPageRenderingUpdatesNear60FPSEnabled"
         );
+    }
+
+    #[test]
+    fn glass_targets_main_and_popout_windows_only() {
+        assert!(is_glass_target_window("main"));
+        assert!(is_glass_target_window("waylode-popout-diff-1"));
+        assert!(is_glass_target_window("waylode-popout-terminal-42"));
+        assert!(!is_glass_target_window("status-popover"));
+        assert!(!is_glass_target_window("other"));
     }
 }

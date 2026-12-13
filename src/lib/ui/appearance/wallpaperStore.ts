@@ -22,6 +22,9 @@
  * (`media-src 'self' blob:`), muted, only when wallpaperMotion.ts says so.
  */
 import { readable, writable, type Readable } from "svelte/store";
+import { isTauri } from "../../platform";
+import { getAppearanceState, listenAppearanceChanged } from "./appearanceState";
+import { setAppearanceState } from "./appearanceSync";
 
 /** Largest file accepted before decoding. Big photos are fine; this bounds the decode. */
 export const MAX_WALLPAPER_SOURCE_BYTES = 40 * 1024 * 1024;
@@ -312,10 +315,13 @@ function message(error: unknown): string {
 }
 
 let loaded: Promise<void> | null = null;
+let knownRevision = 0;
+let syncInstalled = false;
 
-/** Reads the stored image once per page. Safe to call again; it returns the same load. */
-export function loadWallpaper(): Promise<void> {
-  if (loaded) return loaded;
+export const WALLPAPER_REVISION_KEY = "gitpulse_wallpaper_revision";
+
+/** Re-reads the stored wallpaper from IndexedDB, replacing any cached load. */
+export function reloadWallpaper(): Promise<void> {
   if (typeof window === "undefined" || typeof indexedDB === "undefined") {
     state.set({ status: "unavailable", reason: "This window has no IndexedDB." });
     loaded = Promise.resolve();
@@ -325,6 +331,102 @@ export function loadWallpaper(): Promise<void> {
     .then((value) => publish(isStored(value) ? value : null))
     .catch((error: unknown) => state.set({ status: "unavailable", reason: message(error) }));
   return loaded;
+}
+
+export interface WallpaperSyncDeps {
+  readonly tauri?: boolean;
+  readonly getState?: () => Promise<{ readonly wallpaperRevision: number } | null>;
+  readonly subscribe?: (
+    handler: (snapshot: { readonly wallpaperRevision: number }) => void,
+  ) => Promise<() => void>;
+  readonly reload?: () => Promise<void>;
+}
+
+/**
+ * Keeps custom wallpapers synchronized across open windows.
+ * In Tauri, listens to `waylode:appearance-changed` and reloads IndexedDB when
+ * Rust's `wallpaperRevision` advances. Outside Tauri, listens to `window`
+ * `storage` events on `WALLPAPER_REVISION_KEY`.
+ */
+export function installWallpaperSync(deps: WallpaperSyncDeps = {}): () => void {
+  const inTauri = deps.tauri ?? isTauri();
+  const reload = deps.reload ?? reloadWallpaper;
+  let stopped = false;
+
+  if (inTauri) {
+    let unlisten: (() => void) | null = null;
+    const handleRevision = (revision: number) => {
+      if (stopped || revision <= 0 || revision === knownRevision) return;
+      knownRevision = revision;
+      void reload();
+    };
+    const subscribeFn = deps.subscribe ?? listenAppearanceChanged;
+    const getStateFn = deps.getState ?? getAppearanceState;
+    void subscribeFn((snapshot) => handleRevision(snapshot.wallpaperRevision))
+      .then((stop) => {
+        if (stopped) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    void getStateFn()
+      .then((snapshot) => {
+        if (!stopped && snapshot && snapshot.wallpaperRevision > knownRevision) {
+          knownRevision = snapshot.wallpaperRevision;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      stopped = true;
+      unlisten?.();
+    };
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== WALLPAPER_REVISION_KEY) return;
+      void reload();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      stopped = true;
+      window.removeEventListener("storage", onStorage);
+    };
+  }
+
+  return () => {
+    stopped = true;
+  };
+}
+
+function notifyWallpaperRevision(): void {
+  if (isTauri()) {
+    void setAppearanceState({ bumpWallpaperRevision: true })
+      .then((snapshot) => {
+        if (snapshot && snapshot.wallpaperRevision > knownRevision) {
+          knownRevision = snapshot.wallpaperRevision;
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      knownRevision += 1;
+      localStorage.setItem(WALLPAPER_REVISION_KEY, `${Date.now()}:${knownRevision}`);
+    } catch {
+      /* ignore quota / private-mode failures */
+    }
+  }
+}
+
+/** Reads the stored image once per page. Safe to call again; it returns the same load. */
+export function loadWallpaper(): Promise<void> {
+  if (!syncInstalled) {
+    syncInstalled = true;
+    installWallpaperSync();
+  }
+  if (loaded) return loaded;
+  return reloadWallpaper();
 }
 
 /** The custom wallpaper as it stands. Starts the load on first subscription. */
@@ -380,6 +482,7 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
     return { ok: false, reason: `Couldn't save the wallpaper: ${message(error)}` };
   }
   publish(stored);
+  notifyWallpaperRevision();
   return { ok: true };
 }
 
@@ -391,5 +494,6 @@ export async function clearWallpaper(): Promise<{ readonly ok: true } | Wallpape
     return { ok: false, reason: `Couldn't remove the wallpaper: ${message(error)}` };
   }
   publish(null);
+  notifyWallpaperRevision();
   return { ok: true };
 }

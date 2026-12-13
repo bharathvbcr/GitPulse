@@ -547,7 +547,7 @@
     /* app.css's preflight puts line-height:1.5 on html; this window was laid out
        at the browser default, and the native window is sized to its content. */
     line-height:normal;
-    padding:8px; color:rgb(var(--text)); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:var(--text-xs); -webkit-font-smoothing:antialiased;
+    padding:8px; color:rgb(var(--text)); font-family:var(--gp-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); font-size:var(--text-xs); -webkit-font-smoothing:antialiased;
   }
   .panel { max-height:620px; display:flex; flex-direction:column; background:var(--bg); border:1px solid var(--line); border-radius: var(--gp-r-xl); overflow:hidden; box-shadow:0 6px 20px rgb(var(--c-pop-shadow) / .07),0 1px 3px rgb(var(--c-pop-shadow) / .03); }
   /* ── Liquid blur glass ──
@@ -605,16 +605,8 @@
      gutter around it. The fixture keeps the shell's 8px so the simulated
      backdrop stays visible around the panel. */
   .status-shell[data-material="native"] { padding:0; }
-  :global(:where(.dark)) .status-shell[data-material="native"],
-  :global(:where(.dark)) .status-shell[data-material="preview"],
-  :global(:where(html:not(.light))) .status-shell[data-material="native"],
-  :global(:where(html:not(.light))) .status-shell[data-material="preview"] {
-    --glass-sheen-top:rgb(var(--c-pop-white) / .05);
-    --glass-shade-bottom:rgb(var(--c-pop-shade) / .22);
-    --glass-tint:rgb(var(--c-pop-tint) / .07);
-  }
-  .status-shell[data-material="native"]:not(:global(:where(.dark)) *, :global(:where(html:not(.light))) *),
-  .status-shell[data-material="preview"]:not(:global(:where(.dark)) *, :global(:where(html:not(.light))) *) {
+  .status-shell[data-material="native"]:not(:global(:where(.dark)) *),
+  .status-shell[data-material="preview"]:not(:global(:where(.dark)) *) {
     --hue-gain:.5;
     /* Same floor as the dark arm above; light solves to .787. */
     --bg:rgb(var(--base) / .8);
@@ -625,6 +617,32 @@
     --glass-shade-bottom:rgb(var(--c-pop-shade) / .07);
     --glass-tint:rgb(var(--c-pop-tint) / .05);
     --line:var(--glass-edge);
+  }
+  :global(:where(.dark)) .status-shell[data-material="native"],
+  :global(:where(.dark)) .status-shell[data-material="preview"] {
+    --hue-gain:1;
+    --bg:rgb(var(--base) / .8);
+    --surface:rgb(var(--card-base) / .4);
+    --soft:rgb(var(--card-base) / .28);
+    --glass-edge:rgb(var(--c-pop-white) / .14);
+    --glass-sheen-top:rgb(var(--c-pop-white) / .05);
+    --glass-shade-bottom:rgb(var(--c-pop-shade) / .22);
+    --glass-tint:rgb(var(--c-pop-tint) / .07);
+    --line:var(--glass-edge);
+  }
+  @media (prefers-color-scheme: dark) {
+    :global(:where(html:not(.light))) .status-shell[data-material="native"],
+    :global(:where(html:not(.light))) .status-shell[data-material="preview"] {
+      --hue-gain:1;
+      --bg:rgb(var(--base) / .8);
+      --surface:rgb(var(--card-base) / .4);
+      --soft:rgb(var(--card-base) / .28);
+      --glass-edge:rgb(var(--c-pop-white) / .14);
+      --glass-sheen-top:rgb(var(--c-pop-white) / .05);
+      --glass-shade-bottom:rgb(var(--c-pop-shade) / .22);
+      --glass-tint:rgb(var(--c-pop-tint) / .07);
+      --line:var(--glass-edge);
+    }
   }
   .status-shell[data-material="native"] .panel,
   .status-shell[data-material="preview"] .panel {

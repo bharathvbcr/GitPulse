@@ -1,10 +1,19 @@
 import { writable } from "svelte/store";
 import { prefersReducedMotion } from "../motion/easing";
+import { isTauri } from "../platform";
+import {
+  getAppearanceState,
+  listenAppearanceChanged,
+  type AppearanceSnapshot,
+  type AppearanceStatePatch,
+} from "../ui/appearance/appearanceState";
+import { setAppearanceState } from "../ui/appearance/appearanceSync";
 
 export type Theme = "dark" | "light";
 export type ThemePreference = "system" | Theme;
 
-const STORAGE_KEY = "gitpulse_theme_preference";
+export const THEME_STORAGE_KEY = "gitpulse_theme_preference";
+const STORAGE_KEY = THEME_STORAGE_KEY;
 
 function systemTheme(): Theme {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -70,7 +79,14 @@ function applyWithTransition(theme: Theme) {
   void transition.ready.catch(() => {});
 }
 
-export function createThemeStore() {
+export interface ThemeStoreDeps {
+  readonly tauri?: boolean;
+  readonly getState?: () => Promise<AppearanceSnapshot | null>;
+  readonly setState?: (patch: AppearanceStatePatch) => Promise<AppearanceSnapshot | null>;
+  readonly subscribe?: (handler: (snapshot: AppearanceSnapshot) => void) => Promise<() => void>;
+}
+
+export function createThemeStore(deps: ThemeStoreDeps = {}) {
   let preference = readPreference();
   const preferenceState = writable<ThemePreference>(preference);
   const initial = preference === "system" ? systemTheme() : preference;
@@ -78,10 +94,38 @@ export function createThemeStore() {
   applyResolved(initial);
   const { subscribe, set } = writable<Theme>(initial);
 
+  const inTauri = deps.tauri ?? isTauri();
+  const getStateFn = deps.getState ?? getAppearanceState;
+  const setStateFn = deps.setState ?? setAppearanceState;
+  const subscribeFn = deps.subscribe ?? listenAppearanceChanged;
+  let lastSeq = 0;
+
   /** Re-renders the runtime theme without touching stored preference state. */
   function resolveTo(resolved: Theme) {
     applyWithTransition(resolved);
     set(resolved);
+  }
+
+  function pushToBackend(nextPreference: ThemePreference, resolved: Theme) {
+    if (!inTauri) return;
+    void setStateFn({ themePreference: nextPreference, resolvedTheme: resolved })
+      .then((snapshot) => {
+        if (snapshot && snapshot.seq > lastSeq) {
+          lastSeq = snapshot.seq;
+        }
+      })
+      .catch(() => {});
+  }
+
+  function applyRemote(nextPreference: ThemePreference, fallbackResolved?: Theme) {
+    const resolved = nextPreference === "system" ? systemTheme() : nextPreference;
+    const target = nextPreference === "system" ? resolved : (fallbackResolved ?? resolved);
+    if (nextPreference !== preference) {
+      preference = nextPreference;
+      preferenceState.set(preference);
+      persist(preference);
+    }
+    resolveTo(target);
   }
 
   function apply(nextPreference: ThemePreference) {
@@ -91,7 +135,9 @@ export function createThemeStore() {
     // runtime through the listener below instead of rewriting "system" on
     // every event.
     persist(preference);
-    resolveTo(preference === "system" ? systemTheme() : preference);
+    const resolved = preference === "system" ? systemTheme() : preference;
+    resolveTo(resolved);
+    pushToBackend(preference, resolved);
   }
 
   // A module-singleton store lives as long as the webview, so this listener
@@ -100,13 +146,47 @@ export function createThemeStore() {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = () => {
-      if (preference === "system") resolveTo(systemTheme());
+      if (preference === "system") {
+        const resolved = systemTheme();
+        resolveTo(resolved);
+        pushToBackend(preference, resolved);
+      }
     };
     if (typeof media.addEventListener === "function") {
       media.addEventListener("change", onChange);
     } else if (typeof media.addListener === "function") {
       media.addListener(onChange);
     }
+  }
+
+  if (inTauri) {
+    const acceptSnapshot = (snapshot: AppearanceSnapshot) => {
+      if (snapshot.seq <= lastSeq) return;
+      lastSeq = snapshot.seq;
+      applyRemote(snapshot.themePreference, snapshot.resolvedTheme);
+    };
+    void subscribeFn(acceptSnapshot).catch(() => {});
+    void getStateFn()
+      .then((snapshot) => {
+        if (snapshot && snapshot.seq > 0) {
+          acceptSnapshot(snapshot);
+        } else {
+          // Rust has not been initialized yet (first window boot); seed it
+          // with this window's persisted preference.
+          pushToBackend(preference, preference === "system" ? systemTheme() : preference);
+        }
+      })
+      .catch(() => {});
+  } else if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const refreshed = readPreference();
+      if (refreshed !== preference) {
+        preference = refreshed;
+        preferenceState.set(preference);
+      }
+      resolveTo(preference === "system" ? systemTheme() : preference);
+    });
   }
 
   return {

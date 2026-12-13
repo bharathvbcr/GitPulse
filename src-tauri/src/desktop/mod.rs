@@ -1,5 +1,6 @@
 pub mod accessibility;
 pub mod actions;
+pub mod appearance;
 pub mod awake;
 pub mod confirm;
 pub mod diagnostics;
@@ -59,6 +60,7 @@ pub struct DesktopState {
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
+    pub appearance: appearance::AppearanceState,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
 }

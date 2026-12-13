@@ -53,6 +53,14 @@ import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
+import { isTauri } from "../platform";
+import {
+  appearancePrefsFromSnapshot,
+  getAppearanceState,
+  listenAppearanceChanged,
+  type AppearanceSnapshot,
+} from "../ui/appearance/appearanceState";
+import { setAppearanceState, tokensFromAppearancePrefs } from "../ui/appearance/appearanceSync";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
@@ -1097,6 +1105,62 @@ function createInterfaceStore() {
   const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
+  let lastAppearanceSeq = 0;
+  let lastPushedAppearanceKey = "";
+
+  function appearancePayload(prefs: InterfacePrefs) {
+    return {
+      tokens: tokensFromAppearancePrefs(prefs),
+      nativeGlass: prefs.nativeGlass,
+      reduceTransparency: prefs.reduceTransparency,
+    };
+  }
+
+  function pushAppearanceIfChanged(prefs: InterfacePrefs, force = false) {
+    if (!isTauri()) return;
+    const payload = appearancePayload(prefs);
+    const key = JSON.stringify(payload);
+    if (!force && key === lastPushedAppearanceKey) return;
+    lastPushedAppearanceKey = key;
+    void setAppearanceState(payload)
+      .then((snapshot) => {
+        if (snapshot && snapshot.seq > lastAppearanceSeq) {
+          lastAppearanceSeq = snapshot.seq;
+        }
+      })
+      .catch(() => {});
+  }
+
+  function applyRemoteAppearance(snapshot: AppearanceSnapshot) {
+    if (snapshot.seq <= lastAppearanceSeq) return;
+    lastAppearanceSeq = snapshot.seq;
+    const synced = appearancePrefsFromSnapshot(snapshot);
+    const next: InterfacePrefs = {
+      ...current,
+      ...synced,
+      savedThemes: current.savedThemes,
+      nativeGlass: snapshot.nativeGlass,
+      reduceTransparency: snapshot.reduceTransparency,
+    };
+    lastPushedAppearanceKey = JSON.stringify(appearancePayload(next));
+    current = next;
+    syncBrandLogoStore(next.logoStyle, next.logoPalette);
+    set(next);
+  }
+
+  if (isTauri()) {
+    void listenAppearanceChanged(applyRemoteAppearance).catch(() => {});
+    void getAppearanceState()
+      .then((snapshot) => {
+        if (snapshot && snapshot.seq > 0) {
+          applyRemoteAppearance(snapshot);
+        } else {
+          pushAppearanceIfChanged(current, true);
+        }
+      })
+      .catch(() => {});
+  }
+
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (event) => {
       if (event.key !== STORAGE_KEY || !event.newValue) return;
@@ -1115,6 +1179,7 @@ function createInterfaceStore() {
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
+    pushAppearanceIfChanged(next);
   }
 
   /**
@@ -1139,6 +1204,7 @@ function createInterfaceStore() {
     setSignalledAsksForReader(current.bellAsksForReader);
     syncBrandLogoStore(current.logoStyle, current.logoPalette);
     set(current);
+    pushAppearanceIfChanged(current);
     pendingSave.schedule();
   }
 

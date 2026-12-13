@@ -954,6 +954,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
       const grantedCommands = cap.permissions.filter((p) => p.startsWith("allow-cmd-"));
       expect(grantedCommands.sort()).toEqual([
         "allow-cmd-get-accessibility-display",
+        "allow-cmd-get-appearance-state",
         "allow-cmd-get-status-state",
         "allow-cmd-resize-status",
         "allow-cmd-status-action",

@@ -301,7 +301,7 @@ fn emit_state<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), S
 /// (`HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`). The popover shares main's data
 /// folder, so it is created with main's arguments rather than wry's defaults.
 /// Other platforms ignore the value.
-fn main_browser_args<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+pub(crate) fn main_browser_args<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     app.config()
         .app
         .windows
