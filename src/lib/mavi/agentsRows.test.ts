@@ -63,6 +63,44 @@ describe("maviAgentRows", () => {
     });
     expect(row!.presence).toBe("In a terminal tab");
   });
+
+  it("exposes live budget and classified overlaps and includes overlapping threads in the parallel filter", () => {
+    const overlap = {
+      path: "src-tauri/src/insights/spend.rs",
+      worktrees: [
+        { path: "/code/app", branch: "feature-spend", agent_kind: "claude" },
+        { path: "/code/app-wt", branch: "feature-collision", agent_kind: "codex" },
+      ],
+      verdict: {
+        path: "src-tauri/src/insights/spend.rs",
+        kind: "shared_symbol" as const,
+        reason: "Both edits touch evaluate_breakers",
+        shared_symbols: ["evaluate_breakers"],
+      },
+    };
+    const budget = {
+      gate_active: true,
+      daily_spent_usd: 14.2,
+      daily_cap_usd: 20.0,
+      session_spent_usd: 7.4,
+      session_cap_usd: 10.0,
+      exhausted: false,
+      hook_available: true,
+    };
+    const parallelRows = maviAgentRows(
+      [record("a"), record("b")],
+      (r) =>
+        r.key === "a"
+          ? { phase: "working", touched: [overlap.path], cost_usd: 7.4, budget, overlaps: [overlap] }
+          : { phase: "working", touched: [], cost_usd: 0, budget: null, overlaps: [] },
+      () => "working",
+      { filter: "parallel", scope: null, sameRepo: same },
+    );
+    expect(parallelRows.map((r) => r.key)).toEqual(["a"]);
+    expect(parallelRows[0]!.budget).toEqual(budget);
+    expect(parallelRows[0]!.overlaps).toEqual([overlap]);
+    expect(parallelRows[0]!.costUsd).toBe(7.4);
+  });
 });
 
 describe("maviHeadline", () => {

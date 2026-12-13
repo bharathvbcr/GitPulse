@@ -14,6 +14,43 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** How the symbol join classified one overlapping path (`EntityCollisionKind` in entity_collision.rs). */
+export type EntityCollisionKind = "shared_symbol" | "contended_line" | "disjoint_symbols" | "file_level";
+
+/** Symbol-level collision verdict for an overlapping path (`EntityCollisionVerdict` in entity_collision.rs). */
+export interface EntityCollisionVerdict {
+  readonly path: string;
+  readonly kind: EntityCollisionKind;
+  readonly reason: string;
+  readonly shared_symbols: readonly string[];
+  readonly contended_lines?: readonly [number, number][];
+}
+
+/** Live pre-flight budget status surfaced on `MaviSummary` (`MaviBudgetSummary` in supervision.rs). */
+export interface MaviBudgetSummary {
+  readonly gate_active: boolean;
+  readonly daily_spent_usd: number;
+  readonly daily_cap_usd: number | null;
+  readonly session_spent_usd: number;
+  readonly session_cap_usd: number | null;
+  readonly exhausted: boolean;
+  readonly hook_available: boolean;
+}
+
+/** One worktree participating in a cross-worktree overlap (`MaviOverlapParty` in supervision.rs). */
+export interface MaviOverlapParty {
+  readonly path: string;
+  readonly branch: string | null;
+  readonly agent_kind: string;
+}
+
+/** Classified cross-worktree overlap for a file touched by this Mavi session (`MaviOverlapItem` in supervision.rs). */
+export interface MaviOverlapItem {
+  readonly path: string;
+  readonly worktrees: readonly MaviOverlapParty[];
+  readonly verdict: EntityCollisionVerdict;
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -35,6 +72,10 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Live pre-flight budget status from HostBudgetAuthority (local threads). */
+  readonly budget?: MaviBudgetSummary;
+  /** Classified cross-worktree overlaps for files touched by this thread. */
+  readonly overlaps?: MaviOverlapItem[];
 }
 
 export interface MaviEntry {

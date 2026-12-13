@@ -31,6 +31,7 @@ pub mod history;
 pub mod session;
 pub mod ssh;
 pub mod summary;
+pub mod supervision;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
@@ -509,11 +510,23 @@ fn start(
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
+    let supervision = match &target {
+        MaviTarget::Local { root } => Some(supervision::MaviSupervisionAdapter::for_local_session(
+            &id,
+            request.backend,
+            root,
+            model.as_deref(),
+        )),
+        MaviTarget::Ssh { .. } => None,
+    };
 
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
+            let mut command = claude_command.expect("claude command built");
+            if let Some(sup) = &supervision {
+                sup.apply_to_command(&mut command);
+            }
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let reconnect = match &target {
@@ -564,6 +577,9 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
+            if let Some(sup) = &supervision {
+                sup.apply_to_env_map(&mut cfg.env);
+            }
             Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
         }
         MaviBackend::Acp => {
@@ -590,9 +606,15 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
+            if let Some(sup) = &supervision {
+                sup.apply_to_env_map(&mut cfg.env);
+            }
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
+    if let Some(sup) = supervision {
+        session.attach_supervision(sup);
+    }
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -1091,6 +1113,61 @@ mod tests {
             .iter()
             .any(|(name, value)| *name == "PATH"
                 && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
+        // Local Mavi broker tokens and session IDs must never reach SSH.
+        assert!(!envs
+            .iter()
+            .any(|(name, _)| *name == supervision::MAVI_BROKER_TOKEN_ENV
+                || *name == supervision::MAVI_SESSION_ENV));
+    }
+
+    #[test]
+    fn local_supervision_injects_scoped_mavi_identity_without_leaking_to_ssh() {
+        let sup = supervision::MaviSupervisionAdapter::for_local_session(
+            "sess-42",
+            MaviBackend::Claude,
+            "/tmp/repo",
+            Some("claude-sonnet-4-6"),
+        );
+        let mut local_cmd = command_for("claude", None);
+        sup.apply_to_command(&mut local_cmd);
+
+        let local_envs: HashMap<String, Option<String>> = local_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            local_envs.get(supervision::MAVI_SESSION_ENV),
+            Some(&Some("mavi-sess-42".to_string()))
+        );
+        assert!(
+            local_envs
+                .get(supervision::MAVI_BROKER_TOKEN_ENV)
+                .and_then(|v| v.as_deref())
+                .is_some_and(|tok| tok.starts_with("mavi_tok_")),
+            "broker token must be injected for local Mavi spawns"
+        );
+        assert_eq!(
+            local_envs.get(crate::terminal::TERMINAL_SESSION_ENV),
+            Some(&Some("mavi-sess-42".to_string()))
+        );
+        // Inherited parent caller/token vars remain stripped.
+        assert_eq!(
+            local_envs.get(crate::terminal::orchestrate::SESSION_TOKEN_ENV),
+            Some(&None)
+        );
+
+        // Even if ssh::confine_env runs after apply_to_command, broker tokens are cleared.
+        let mut remote_cmd = command_for("ssh", Some("/usr/bin:/bin".into()));
+        sup.apply_to_command(&mut remote_cmd);
+        ssh::confine_env(&mut remote_cmd);
+        assert!(!remote_cmd.get_envs().any(|(k, _)| {
+            k == supervision::MAVI_BROKER_TOKEN_ENV || k == supervision::MAVI_SESSION_ENV
+        }));
     }
 
     #[test]

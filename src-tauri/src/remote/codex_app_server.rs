@@ -120,6 +120,7 @@ pub struct CodexLaunchConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub env: std::collections::BTreeMap<String, String>,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
@@ -131,6 +132,7 @@ impl CodexLaunchConfig {
             program: PathBuf::from("codex"),
             args: vec!["app-server".to_string()],
             cwd: cwd.into(),
+            env: std::collections::BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
@@ -335,6 +337,9 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.

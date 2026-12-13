@@ -121,6 +121,12 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Live pre-flight spend utilization and breaker state for local threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<super::supervision::MaviBudgetSummary>,
+    /// Classified cross-worktree file overlaps for this thread's worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<super::supervision::MaviOverlapItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,12 +149,20 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+struct SettlePayload {
+    model: Option<String>,
+    usage: Option<crate::harness::protocol::HostBudgetTokenUsage>,
+    cumulative_cost_usd: Option<f64>,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    settle: Option<SettlePayload>,
+    newly_touched: Vec<String>,
 }
 
 struct Core {
@@ -189,6 +203,10 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Cached live budget summary updated on reserve/settle/retain.
+    budget: Option<super::supervision::MaviBudgetSummary>,
+    /// Cached cross-worktree overlap verdicts refreshed off-thread on edits.
+    overlaps: Vec<super::supervision::MaviOverlapItem>,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -234,6 +252,8 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Host budget authority & claim broker adapter bound to local sessions.
+    supervision: std::sync::OnceLock<Arc<super::supervision::MaviSupervisionAdapter>>,
     emit: Emit,
 }
 
@@ -356,7 +376,10 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                budget: None,
+                overlaps: Vec::new(),
             }),
+            supervision: std::sync::OnceLock::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -497,7 +520,10 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                budget: None,
+                overlaps: Vec::new(),
             }),
+            supervision: std::sync::OnceLock::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -710,6 +736,53 @@ impl Session {
         self.summary_of(&core)
     }
 
+    /// Attaches the local host supervision adapter and seeds the cached budget
+    /// summary for this session.
+    pub(crate) fn attach_supervision(
+        self: &Arc<Self>,
+        supervision: Arc<super::supervision::MaviSupervisionAdapter>,
+    ) {
+        let initial_budget = supervision.budget_summary();
+        let _ = self.supervision.set(supervision);
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.budget = Some(initial_budget);
+        }
+    }
+
+    fn refresh_budget_cache(&self) {
+        if let Some(sup) = self.supervision.get() {
+            let snap = sup.budget_summary();
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.budget = Some(snap);
+        }
+    }
+
+    fn refresh_overlaps_async(self: &Arc<Self>, newly_touched: Vec<String>) {
+        let Some(sup) = self.supervision.get().cloned() else {
+            return;
+        };
+        let me = Arc::clone(self);
+        let _ = crate::supervisor::spawn_one_of_many("mavi-supervision", SUBSYSTEM, move || {
+            for path in &newly_touched {
+                sup.record_host_observed_claim(path);
+            }
+            let overlaps = sup.classify_worktree_overlaps();
+            let changed = {
+                let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                if core.overlaps != overlaps {
+                    core.overlaps = overlaps;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                me.emit_status();
+            }
+        });
+    }
+
     fn summary_of(&self, core: &Core) -> MaviSummary {
         MaviSummary {
             id: self.id.clone(),
@@ -729,6 +802,8 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            budget: core.budget.clone(),
+            overlaps: core.overlaps.clone(),
         }
     }
 
@@ -899,6 +974,16 @@ impl Session {
             drop(core);
             std::thread::sleep(Duration::from_millis(50));
         }
+        // Pre-flight spend admission via HostBudgetAuthority before provider egress.
+        if let Some(sup) = self.supervision.get() {
+            if let Err(err) = sup.pre_flight_reserve(text, self.model.as_deref()) {
+                self.refresh_budget_cache();
+                self.note("mavi_budget_exhausted", json!({ "error": err }));
+                self.emit_status();
+                return Err(err);
+            }
+            self.refresh_budget_cache();
+        }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -906,6 +991,11 @@ impl Session {
                 core.phase,
                 MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
             ) {
+                drop(core);
+                if let Some(sup) = self.supervision.get() {
+                    sup.refund_active_attempt();
+                    self.refresh_budget_cache();
+                }
                 return Err("The thread changed state; try again.".into());
             }
             core.turns += 1;
@@ -934,6 +1024,10 @@ impl Session {
             self.write(line)
         };
         if let Err(e) = deliver {
+            if let Some(sup) = self.supervision.get() {
+                sup.refund_active_attempt();
+                self.refresh_budget_cache();
+            }
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             // Only a turn this call started goes back to idle; an exit that
             // landed meanwhile stays ended.
@@ -1210,6 +1304,20 @@ impl Session {
                     if let Some((tx, reply)) = outcome.mode_reply {
                         let _ = tx.send(reply);
                     }
+                    if let Some(settle) = outcome.settle {
+                        if let Some(sup) = self.supervision.get() {
+                            sup.settle_turn(
+                                settle.model.as_deref(),
+                                settle.usage,
+                                settle.cumulative_cost_usd,
+                            );
+                            self.refresh_budget_cache();
+                            status_dirty = true;
+                        }
+                    }
+                    if !outcome.newly_touched.is_empty() {
+                        self.refresh_overlaps_async(outcome.newly_touched);
+                    }
                 }
                 Some(Msg::Note(line)) => {
                     let entry = {
@@ -1294,6 +1402,10 @@ impl Session {
                     continue;
                 }
                 Some(Msg::Exit((exit, success))) => {
+                    if let Some(sup) = self.supervision.get() {
+                        sup.retain_active_attempt();
+                        self.refresh_budget_cache();
+                    }
                     let unfinished = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = false;
@@ -1419,6 +1531,7 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut settle: Option<SettlePayload> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1461,13 +1574,54 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
-                if let Some(cost) = prepared
+                let cost_opt = prepared
                     .value
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
-                    .and_then(Value::as_f64)
-                {
+                    .and_then(Value::as_f64);
+                if let Some(cost) = cost_opt {
                     core.cost_usd = cost;
+                }
+                let usage_opt = prepared
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("usage"))
+                    .map(|u| crate::harness::protocol::HostBudgetTokenUsage {
+                        input: u
+                            .get("input_tokens")
+                            .or_else(|| u.get("input"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        output: u
+                            .get("output_tokens")
+                            .or_else(|| u.get("output"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        cache_read: u
+                            .get("cache_read_input_tokens")
+                            .or_else(|| u.get("cache_read"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        cache_creation: u
+                            .get("cache_creation_input_tokens")
+                            .or_else(|| u.get("cache_creation"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        reasoning: 0,
+                        web_search_requests: 0,
+                    });
+                let model_opt = prepared
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if cost_opt.is_some() || usage_opt.is_some() {
+                    settle = Some(SettlePayload {
+                        model: model_opt,
+                        usage: usage_opt,
+                        cumulative_cost_usd: cost_opt,
+                    });
                 }
                 dirty = true;
             }
@@ -1547,8 +1701,14 @@ impl Session {
             }
             Signal::None => {}
         }
+        let mut newly_touched = Vec::new();
         if let Some(value) = &prepared.value {
-            dirty |= self.track(&mut core, value);
+            let (track_dirty, touched_now, codex_settle) = self.track(&mut core, value);
+            dirty |= track_dirty;
+            newly_touched = touched_now;
+            if settle.is_none() {
+                settle = codex_settle;
+            }
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
@@ -1567,12 +1727,16 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            settle,
+            newly_touched,
         }
     }
 
     /// Updates touched files and background tasks from one line.
-    fn track(&self, core: &mut Core, value: &Value) -> bool {
+    fn track(&self, core: &mut Core, value: &Value) -> (bool, Vec<String>, Option<SettlePayload>) {
         let mut dirty = false;
+        let mut newly_touched = Vec::new();
+        let mut codex_settle = None;
         match value.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
@@ -1594,7 +1758,8 @@ impl Session {
                     if let Some(path) = path {
                         let shown = self.relative(path);
                         if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
-                            core.touched.push(shown);
+                            core.touched.push(shown.clone());
+                            newly_touched.push(shown);
                             dirty = true;
                         }
                     }
@@ -1630,7 +1795,8 @@ impl Session {
                 {
                     let shown = self.relative(path);
                     if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
-                        core.touched.push(shown);
+                        core.touched.push(shown.clone());
+                        newly_touched.push(shown);
                         dirty = true;
                     }
                 }
@@ -1638,12 +1804,17 @@ impl Session {
             Some("mavi_codex_usage") => {
                 if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
                     core.cost_usd = cost;
+                    codex_settle = Some(SettlePayload {
+                        model: None,
+                        usage: None,
+                        cumulative_cost_usd: Some(cost),
+                    });
                     dirty = true;
                 }
             }
             _ => {}
         }
-        dirty
+        (dirty, newly_touched, codex_settle)
     }
 
     /// A path relative to the local worktree root when it lies inside it.
@@ -3259,6 +3430,7 @@ done
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
+            env: std::collections::BTreeMap::new(),
         };
         let (emit, seen) = collector();
         let session = Session::spawn_codex(

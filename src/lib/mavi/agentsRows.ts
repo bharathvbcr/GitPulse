@@ -10,11 +10,11 @@
  * Filter meanings, matched to the plane's:
  * - **Needs action**: waiting for an answer, failed, or ready for review.
  * - **Live**: its agent process is running.
- * - **Parallel**: never. One live thread per worktree is the host's rule, and
- *   a thread on an SSH host shares no checkout here.
+ * - **Parallel**: threads with active cross-worktree overlaps reported by the
+ *   claim broker / collision radar.
  */
 import type { AgentFilter } from "../agents/plane";
-import type { MaviSummary } from "./types";
+import type { MaviBudgetSummary, MaviOverlapItem, MaviSummary } from "./types";
 import { STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
 
 export interface MaviAgentRow {
@@ -33,6 +33,12 @@ export interface MaviAgentRow {
   readonly needsAction: boolean;
   /** Files the agent edited with its own tools; null when no host session is known. */
   readonly edited: number | null;
+  /** Cumulative session cost in USD when known. */
+  readonly costUsd?: number | null;
+  /** Live pre-flight budget status from HostBudgetAuthority, when available. */
+  readonly budget?: MaviBudgetSummary | null;
+  /** Classified cross-worktree overlaps for files touched by this thread. */
+  readonly overlaps?: readonly MaviOverlapItem[];
   readonly lastActivityAt: number;
 }
 
@@ -55,7 +61,9 @@ function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | 
 
 export function maviAgentRows(
   records: readonly ThreadRecord[],
-  summaryOf: (record: ThreadRecord) => Pick<MaviSummary, "phase" | "touched"> | null,
+  summaryOf: (
+    record: ThreadRecord,
+  ) => (Pick<MaviSummary, "phase" | "touched"> & Partial<Pick<MaviSummary, "cost_usd" | "budget" | "overlaps">>) | null,
   statusOf: (record: ThreadRecord) => ThreadStatus,
   options: { filter: AgentFilter; scope: string | null; sameRepo: (a: string, b: string) => boolean },
 ): MaviAgentRow[] {
@@ -67,7 +75,8 @@ export function maviAgentRows(
     const status = statusOf(record);
     const live = !!summary && summary.phase !== "ended";
     const needsAction = ACTION.has(status);
-    if (options.filter === "parallel") continue;
+    const overlaps = summary?.overlaps ?? [];
+    if (options.filter === "parallel" && overlaps.length === 0) continue;
     if (options.filter === "live" && !live) continue;
     if (options.filter === "attention" && !needsAction) continue;
     rows.push({
@@ -82,6 +91,9 @@ export function maviAgentRows(
       attention: needsAction ? STATUS_LABEL[status] : "",
       needsAction,
       edited: summary ? summary.touched.length : null,
+      costUsd: typeof summary?.cost_usd === "number" ? summary.cost_usd : null,
+      budget: summary?.budget ?? null,
+      overlaps,
       lastActivityAt: record.lastActivityAt,
     });
   }

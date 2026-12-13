@@ -443,28 +443,43 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
+/// Strict breaker config reader for fail-closed paths (e.g. `HostBudgetAuthority::reserve`).
+///
+/// Returns `Ok(SpendBreakerConfig::default())` when no config file exists yet,
+/// and `Err(...)` if the file exists but cannot be read, parsed, or validated.
+pub fn load_breaker_config_strict_in_dir(
+    config_dir: Option<&Path>,
+) -> Result<SpendBreakerConfig, String> {
     let Some(dir) = config_dir else {
-        return SpendBreakerConfig::default();
+        return Ok(SpendBreakerConfig::default());
     };
     let path = dir.join(SPEND_BREAKERS_FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return SpendBreakerConfig::default();
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SpendBreakerConfig::default());
+        }
+        Err(e) => {
+            return Err(format!(
+                "Could not stat {SPEND_BREAKERS_FILE} for spend breaker check: {e}"
+            ));
+        }
     };
     if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return SpendBreakerConfig::default();
+        return Err(format!(
+            "{SPEND_BREAKERS_FILE} is not a valid regular file within {MAX_CONFIG_BYTES} bytes."
+        ));
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return SpendBreakerConfig::default();
-    };
-    let Ok(cfg) = serde_json::from_slice::<SpendBreakerConfig>(&bytes) else {
-        return SpendBreakerConfig::default();
-    };
-    if validate_breaker_config(&cfg).is_ok() {
-        cfg
-    } else {
-        SpendBreakerConfig::default()
-    }
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("Could not read {SPEND_BREAKERS_FILE}: {e}"))?;
+    let cfg = serde_json::from_slice::<SpendBreakerConfig>(&bytes)
+        .map_err(|e| format!("Could not parse {SPEND_BREAKERS_FILE}: {e}"))?;
+    validate_breaker_config(&cfg)?;
+    Ok(cfg)
+}
+
+pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
+    load_breaker_config_strict_in_dir(config_dir).unwrap_or_default()
 }
 
 pub fn save_breaker_config_in_dir(
@@ -581,17 +596,34 @@ fn json_token_u64(v: &serde_json::Value) -> u64 {
     0
 }
 
-fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
+fn parse_usage_detail(
+    detail_json: Option<&str>,
+) -> Option<(TokenUsage, Option<String>, Option<u64>)> {
     let raw = detail_json?;
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let u = val.get("usage")?;
-    let usage = TokenUsage {
-        input: u.get("input").map(json_token_u64).unwrap_or(0),
-        output: u.get("output").map(json_token_u64).unwrap_or(0),
-        cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
-        cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+    let usage = if let Some(u) = val.get("usage") {
+        TokenUsage {
+            input: u.get("input").map(json_token_u64).unwrap_or(0),
+            output: u.get("output").map(json_token_u64).unwrap_or(0),
+            cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
+            cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+        }
+    } else {
+        TokenUsage::default()
     };
-    if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
+    let explicit_cost_nano = val
+        .get("cost_nano_usd")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            val.get("cost_usd")
+                .and_then(|v| v.as_f64())
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .map(|c| (c * NANO_PER_USD).round().clamp(0.0, u64::MAX as f64) as u64)
+        });
+    let has_tokens =
+        usage.input > 0 || usage.output > 0 || usage.cache_read > 0 || usage.cache_creation > 0;
+    if !has_tokens && explicit_cost_nano.is_none() {
         return None;
     }
     let model = val
@@ -600,7 +632,7 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((usage, model))
+    Some((usage, model, explicit_cost_nano))
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -721,12 +753,22 @@ pub fn spend_summary_in_dir(
             if !ev.ts_utc.starts_with(&period_ym) {
                 continue;
             }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            let Some((usage, model_opt, explicit_cost_nano)) =
+                parse_usage_detail(ev.detail_json.as_deref())
+            else {
                 continue;
             };
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-            let nano = compute_cost_nano_usd(usage, pricing);
+            let has_tokens = usage.input > 0
+                || usage.output > 0
+                || usage.cache_read > 0
+                || usage.cache_creation > 0;
+            let nano = if has_tokens {
+                compute_cost_nano_usd(usage, pricing)
+            } else {
+                explicit_cost_nano.unwrap_or(0)
+            };
 
             month_nano = month_nano.saturating_add(nano);
             if ev.ts_utc.starts_with(today_prefix) {

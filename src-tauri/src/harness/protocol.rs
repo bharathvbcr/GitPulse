@@ -25,6 +25,17 @@ pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
 
+/// Reverse RPC operations initiated by `manvi serve` toward this host on the
+/// full-duplex NDJSON channel (see `Manvi/manvi/llm/budget/host_authorizer.go`).
+pub const HOST_RPC_OP_BUDGET_RESERVE: &str = "budget.reserve";
+pub const HOST_RPC_OP_BUDGET_TRANSPORT_RESULT: &str = "budget.transport_result";
+pub const HOST_RPC_OP_BUDGET_SETTLE: &str = "budget.settle";
+pub const HOST_RPC_OP_BUDGET_RETAIN: &str = "budget.retain";
+/// Wire error code returned by this host when a pre-flight budget reservation
+/// would exceed a local daily or per-session spend cap, or when fail-closed
+/// breaker/ledger verification cannot read local state.
+pub const ERR_CODE_BUDGET_EXHAUSTED: &str = "E_BUDGET_EXHAUSTED";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
     pub id: String,
@@ -33,13 +44,13 @@ pub struct Request {
     pub params: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub id: String,
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<WireError>,
 }
 
@@ -490,4 +501,113 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+/// Wire token usage carried in `budget.settle` and `budget.retain` RPCs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetTokenUsage {
+    #[serde(default)]
+    pub input: i64,
+    #[serde(default)]
+    pub output: i64,
+    #[serde(default)]
+    pub cache_read: i64,
+    #[serde(default)]
+    pub cache_creation: i64,
+    #[serde(default)]
+    pub reasoning: i64,
+    #[serde(default)]
+    pub web_search_requests: i64,
+}
+
+/// Incoming params for `budget.reserve` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetReserveParams {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompt_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub max_searches: i64,
+    #[serde(default)]
+    pub amount_nano_usd: i64,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+}
+
+/// Result for `budget.reserve` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetReserveResult {
+    pub attempt_id: u64,
+    pub reserved_nano_usd: i64,
+}
+
+/// Incoming params for `budget.transport_result` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetTransportResultParams {
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub status: i64,
+    #[serde(default)]
+    pub refund: bool,
+}
+
+/// Incoming params for `budget.settle` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetSettleParams {
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub usage: HostBudgetTokenUsage,
+    #[serde(default)]
+    pub charge_nano_usd: i64,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+}
+
+/// Result for `budget.settle` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetSettleResult {
+    pub cost_nano_usd: i64,
+}
+
+/// Incoming params for `budget.retain` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetRetainParams {
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub bound_nano_usd: i64,
+    #[serde(default)]
+    pub partial_usage: Option<HostBudgetTokenUsage>,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub max_searches: i64,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+}
+
+/// Result for `budget.retain` RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBudgetRetainResult {
+    pub retained_nano_usd: i64,
 }

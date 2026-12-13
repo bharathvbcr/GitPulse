@@ -1981,11 +1981,11 @@
                             {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
                               <div class="text-warn text-micro mt-1" data-testid="path-status">
                                 {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
-                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
+                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them. Mavi will fall back to host-side turn-boundary spend and claim checks.
                                 {:else if !mcpInfo.binary_on_path}
                                   <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
                                 {:else}
-                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
+                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the per-edit collision guard and command gate are off. Mavi falls back to host-side turn-boundary spend and claim checks.
                                 {/if}
                                 Copy the manifests below instead: they name the binaries by absolute path.
                               </div>

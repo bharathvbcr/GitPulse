@@ -467,6 +467,10 @@ impl HookInput {
             // Cursor names the conversation `conversation_id` on every hook;
             // only `sessionStart` also carries `session_id`.
             string_at(Some(value), "conversation_id"),
+            std::env::var(crate::mavi::supervision::MAVI_SESSION_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
         ]);
         let tool_name = first_non_empty([
             string_at(Some(value), "tool_name"),
@@ -2034,7 +2038,18 @@ fn collision_guard_with_mode(
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
-    let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
+    collision_guard_with_mode_and_spend_dir(input, budget, shared_mode, None, run)
+}
+
+fn collision_guard_with_mode_and_spend_dir(
+    input: &HookInput,
+    budget: Duration,
+    shared_mode: crate::tool_config::SharedCheckoutGuardMode,
+    spend_config_dir: Option<&Path>,
+    run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
+) -> HookOutput {
+    let (waivable, enforced, pending) =
+        collision_guard_evaluated_in_dir(input, budget, shared_mode, spend_config_dir, run);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
         Some(deny) => merge_outputs(after_bypass, deny),
@@ -2048,13 +2063,46 @@ fn collision_guard_with_mode(
 /// The pending claim is `Some` only when this call has a repo-relative path
 /// and did not refuse the write on scope. The caller records it after bypass,
 /// and only if the final answer still lets the write through.
+#[allow(dead_code)]
 fn collision_guard_evaluated(
     input: &HookInput,
     budget: Duration,
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> (HookOutput, Option<HookOutput>, Option<PendingClaim>) {
+    collision_guard_evaluated_in_dir(input, budget, shared_mode, None, run)
+}
+
+fn collision_guard_evaluated_in_dir(
+    input: &HookInput,
+    budget: Duration,
+    shared_mode: crate::tool_config::SharedCheckoutGuardMode,
+    spend_config_dir: Option<&Path>,
+    run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
+) -> (HookOutput, Option<HookOutput>, Option<PendingClaim>) {
     let started = std::time::Instant::now();
+    // Enforce solo spend circuit breakers before any write reaches disk.
+    // Returned in the `enforced` slot so bypassPermissions cannot waive it,
+    // and with `pending = None` so blocked edits never record a claim.
+    if let Some(refusal) = crate::insights::spend::hook_refusal_for_target_in_dir(
+        &input.cwd,
+        &input.file_path,
+        &input.session_id,
+        spend_config_dir,
+    ) {
+        return (
+            HookOutput::silent(),
+            Some(HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    refusal,
+                )),
+                system_message: None,
+            }),
+            None,
+        );
+    }
     if input.file_path.is_empty() {
         return (
             HookOutput::notice(
@@ -16758,5 +16806,121 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod mavi_spend_and_claim_hook_tests {
+    use super::*;
+
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        crate::test_support::trust_repo(dir.path());
+        dir
+    }
+
+    #[test]
+    fn pre_tool_use_enforces_spend_breaker_even_in_bypass_mode_and_records_claim_when_within_budget(
+    ) {
+        let dir = init_temp_repo();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let target_file = repo.join("src/lib.rs");
+        std::fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+        std::fs::write(&target_file, "pub fn ok() {}\n").unwrap();
+
+        let session_id = "mavi-session-hook-test";
+        let input = HookInput {
+            host: HostKind::Claude,
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            session_id: session_id.to_string(),
+            cwd: repo.to_string_lossy().into_owned(),
+            file_path: target_file.to_string_lossy().into_owned(),
+            permission_mode: "bypassPermissions".to_string(),
+            ..Default::default()
+        };
+
+        // 1. Within budget: write is allowed and an observed claim is recorded.
+        let allowed = collision_guard_with_mode_and_spend_dir(
+            &input,
+            Duration::from_secs(5),
+            crate::tool_config::SharedCheckoutGuardMode::Off,
+            Some(cfg_dir.path()),
+            |_| None,
+        );
+        let decision_when_allowed = allowed
+            .hook_specific_output
+            .as_ref()
+            .and_then(|o| o.permission_decision);
+        assert_ne!(decision_when_allowed, Some(PermissionDecision::Deny));
+        let claims_path = repo.join(".git/gitpulse/file-claims.jsonl");
+        let claims_content = std::fs::read_to_string(&claims_path).unwrap_or_default();
+        assert!(
+            claims_content.contains(session_id) && claims_content.contains("src/lib.rs"),
+            "expected observed claim for {session_id} in {claims_content:?} (allowed={allowed:?})"
+        );
+
+        // 2. Configure a $1.00 session spend cap and record $1.50 usage in the ledger.
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(10.0),
+                session_cap_usd: Some(1.0),
+            },
+        )
+        .unwrap();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo.to_string_lossy().into_owned(),
+            action: "session.usage".to_string(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("anthropic".to_string()),
+            session_id: Some(session_id.to_string()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "session_id": session_id,
+                    "cost_nano_usd": 1_500_000_000u64,
+                    "cost_usd": 1.50,
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Remove previous claims file so we can verify a denied edit does NOT record a claim.
+        let _ = std::fs::remove_file(&claims_path);
+
+        let denied = collision_guard_with_mode_and_spend_dir(
+            &input,
+            Duration::from_secs(5),
+            crate::tool_config::SharedCheckoutGuardMode::Off,
+            Some(cfg_dir.path()),
+            |_| None,
+        );
+        let spec = denied
+            .hook_specific_output
+            .expect("spend refusal must emit hookSpecificOutput");
+        assert_eq!(spec.permission_decision, Some(PermissionDecision::Deny));
+        assert!(
+            spec.permission_decision_reason
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains("cap"),
+            "unexpected refusal reason: {:?}",
+            spec.permission_decision_reason
+        );
+        assert!(
+            !claims_path.exists(),
+            "denied edit must not record an observed claim"
+        );
     }
 }
