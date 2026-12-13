@@ -466,7 +466,7 @@ fn present(window: &tauri::WebviewWindow) -> Option<bool> {
 
 /// Today's window material: what `tauri.macos.conf.json` configures.
 #[cfg(target_os = "macos")]
-fn material_effects(with_glass: bool) -> tauri::utils::config::WindowEffectsConfig {
+pub(crate) fn material_effects(with_glass: bool) -> tauri::utils::config::WindowEffectsConfig {
     use tauri::window::{Effect, EffectState, EffectsBuilder};
     let builder = EffectsBuilder::new();
     let builder = if with_glass {

@@ -154,3 +154,153 @@ describe("IndexedDB downgrade safety", () => {
     }
   });
 });
+
+describe("cross-window wallpaper sync", () => {
+  it("reloads IndexedDB on BroadcastChannel and storage events and revokes prior object URLs", async () => {
+    const { vi } = await import("vitest");
+    const { get } = await import("svelte/store");
+    const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const restoreIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+    const restoreBc = Object.getOwnPropertyDescriptor(globalThis, "BroadcastChannel");
+    const restoreCreate = URL.createObjectURL;
+    const restoreRevoke = URL.revokeObjectURL;
+
+    let storedRecord: unknown = {
+      blob: new ArrayBuffer(4),
+      blobType: "image/jpeg",
+      name: "first.jpg",
+      width: 100,
+      height: 100,
+      savedAt: 1,
+    };
+    const storageListeners: Array<(event: StorageEvent) => void> = [];
+    const channels: Array<{ onmessage: ((ev: MessageEvent) => void) | null; postMessage: (msg: unknown) => void }> = [];
+    let urlCounter = 0;
+    const revoked: string[] = [];
+
+    try {
+      URL.createObjectURL = vi.fn(() => `blob:wallpaper-${++urlCounter}`);
+      URL.revokeObjectURL = vi.fn((url: string) => {
+        revoked.push(url);
+      });
+
+      Object.defineProperty(globalThis, "BroadcastChannel", {
+        value: class FakeBroadcastChannel {
+          onmessage: ((ev: MessageEvent) => void) | null = null;
+          constructor() {
+            channels.push(this);
+          }
+          postMessage() {}
+          close() {}
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          addEventListener: (type: string, cb: (event: StorageEvent) => void) => {
+            if (type === "storage") storageListeners.push(cb);
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      Object.defineProperty(globalThis, "indexedDB", {
+        value: {
+          open: () => {
+            const db = {
+              objectStoreNames: { contains: () => true },
+              close: () => {},
+              transaction: () => {
+                const tx: Record<string, unknown> = {
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  error: null,
+                  objectStore: () => ({
+                    get: () => {
+                      const req: Record<string, unknown> = { result: undefined, onsuccess: null, error: null };
+                      queueMicrotask(() => {
+                        req.result = storedRecord;
+                        if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+                        if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                      });
+                      return req;
+                    },
+                  }),
+                };
+                return tx;
+              },
+            };
+            const openReq: Record<string, unknown> = {
+              result: db,
+              onsuccess: null,
+              onerror: null,
+              onupgradeneeded: null,
+              onblocked: null,
+            };
+            queueMicrotask(() => {
+              if (typeof openReq.onsuccess === "function") (openReq.onsuccess as () => void)();
+            });
+            return openReq;
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      vi.resetModules();
+      const mod = await import("./wallpaperStore");
+      await mod.loadWallpaper();
+      const initial = get(mod.customWallpaper);
+      expect(initial.status).toBe("ready");
+      if (initial.status === "ready") {
+        expect(initial.name).toBe("first.jpg");
+        expect(initial.url).toBe("blob:wallpaper-1");
+      }
+
+      // BroadcastChannel notification from another window triggers a clean reload and revokes old URL.
+      storedRecord = {
+        blob: new ArrayBuffer(8),
+        blobType: "image/jpeg",
+        name: "second.jpg",
+        width: 200,
+        height: 200,
+        savedAt: 2,
+      };
+      expect(channels.length).toBeGreaterThanOrEqual(1);
+      channels[0].onmessage?.({ data: { type: "updated", token: "tok-2" } } as MessageEvent);
+      await vi.waitFor(() => {
+        const s = get(mod.customWallpaper);
+        expect(s.status === "ready" && s.name === "second.jpg").toBe(true);
+      });
+      expect(revoked).toContain("blob:wallpaper-1");
+
+      // Duplicate storage event with the same token is ignored (no redundant revoke/reload).
+      const revokeCountBeforeDup = revoked.length;
+      storageListeners[0]?.({ key: "gitpulse_wallpaper_updated_at", newValue: "tok-2" } as StorageEvent);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(revoked.length).toBe(revokeCountBeforeDup);
+
+      // Storage fallback with a new token clears wallpaper and revokes prior URL.
+      storedRecord = undefined;
+      storageListeners[0]?.({ key: "gitpulse_wallpaper_updated_at", newValue: "tok-3" } as StorageEvent);
+      await vi.waitFor(() => {
+        expect(get(mod.customWallpaper).status).toBe("none");
+      });
+      expect(revoked).toContain("blob:wallpaper-2");
+    } finally {
+      URL.createObjectURL = restoreCreate;
+      URL.revokeObjectURL = restoreRevoke;
+      if (restoreWindow) Object.defineProperty(globalThis, "window", restoreWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      if (restoreIdb) Object.defineProperty(globalThis, "indexedDB", restoreIdb);
+      else Reflect.deleteProperty(globalThis, "indexedDB");
+      if (restoreBc) Object.defineProperty(globalThis, "BroadcastChannel", restoreBc);
+      else Reflect.deleteProperty(globalThis, "BroadcastChannel");
+      vi.resetModules();
+    }
+  });
+});

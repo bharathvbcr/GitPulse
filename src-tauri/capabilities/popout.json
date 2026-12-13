@@ -257,6 +257,7 @@
     "allow-cmd-note-tab-activated",
     "allow-cmd-onboarding-clone-source",
     "allow-cmd-open-in-editor",
+    "allow-cmd-open-popout-window",
     "allow-cmd-open-worktree-path",
     "allow-cmd-pick-folder",
     "allow-cmd-preview-conflict",

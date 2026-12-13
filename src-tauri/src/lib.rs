@@ -949,6 +949,7 @@ pub fn run() {
             desktop::popover::cmd_get_status_state,
             desktop::popover::cmd_status_action,
             desktop::popover::cmd_resize_status,
+            desktop::cmd_open_popout_window,
             cmd_resolve_git_root,
             cmd_open_worktree_path,
             cmd_reveal_worktree_path,

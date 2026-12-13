@@ -120,4 +120,31 @@ describe("themeStore view transitions", () => {
       env.restore();
     }
   });
+
+  it("skips startViewTransition when the document is hidden", () => {
+    let transitionCalls = 0;
+    const env = installTransitionGlobals((update) => {
+      transitionCalls += 1;
+      update();
+      return {
+        ready: Promise.resolve(),
+        finished: Promise.resolve(),
+        updateCallbackDone: Promise.resolve(),
+        skipTransition: () => {},
+      };
+    });
+    Object.defineProperty(globalThis.document, "visibilityState", {
+      value: "hidden",
+      configurable: true,
+    });
+    try {
+      const store = createThemeStore();
+      store.setTheme("light");
+      expect(transitionCalls).toBe(0);
+      expect(get(store)).toBe("light");
+      expect([...env.classes]).toEqual(["light"]);
+    } finally {
+      env.restore();
+    }
+  });
 });

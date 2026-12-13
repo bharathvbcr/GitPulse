@@ -7,6 +7,7 @@
   import { createStatusConnection } from "./statusConnection";
   import { mountStatusResize } from "./statusResize";
   import { isMacOS, isTauri } from "../platform";
+  import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { formatError } from "../ui/formatError";
   import { installTransparencyPreference } from "../ui/transparencyPreference";
   let snapshot = $state<MenuState | null>(null);
@@ -16,8 +17,14 @@
   let disposed = false;
   function apply(next: MenuState) {
     snapshot = next; error = null;
-    document.documentElement.classList.toggle("dark", next.checked.includes("theme-dark"));
-    document.documentElement.classList.toggle("light", next.checked.includes("theme-light"));
+    const pref: ThemePreference = next.checked.includes("theme-dark")
+      ? "dark"
+      : next.checked.includes("theme-light")
+        ? "light"
+        : "system";
+    if (themeStore.preference() !== pref) {
+      themeStore.setPreference(pref);
+    }
   }
   const connection = createStatusConnection({
     read: () => invoke<MenuState>("cmd_get_status_state"),
@@ -39,10 +46,6 @@
     // WKWebView lacks `prefers-reduced-transparency`; the native bridge stamps
     // `data-transparency` on <html> for StatusPopover to key off.
     const stopTransparency = installTransparencyPreference();
-    const stopThemeSync = listen<string>("waylode:theme-changed", ({ payload }) => {
-      document.documentElement.classList.toggle("dark", payload === "dark");
-      document.documentElement.classList.toggle("light", payload === "light");
-    });
     const stopResize = mountStatusResize(host, {
       send: (height) => invoke("cmd_resize_status", { height }),
       failed: (cause) => { if (!disposed) error = formatError(cause); },
@@ -52,7 +55,6 @@
       disposed = true;
       connection.dispose();
       void stopTransparency.then((stop) => stop());
-      void stopThemeSync.then((unlisten) => unlisten());
       stopResize();
     };
   });

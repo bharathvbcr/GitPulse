@@ -1919,9 +1919,111 @@ pub fn cmd_exit_request_answer(app: AppHandle, answer: exit::ExitAnswer) {
     exit::answer(&app, answer);
 }
 
+const POPOUT_LABEL_PREFIX: &str = "waylode-popout-";
+const MIN_POPOUT_DIMENSION: f64 = 200.0;
+const MAX_POPOUT_DIMENSION: f64 = 10_000.0;
+
+fn validate_popout_label(label: &str) -> Result<(), String> {
+    if !label.starts_with(POPOUT_LABEL_PREFIX)
+        || label.len() <= POPOUT_LABEL_PREFIX.len()
+        || label.len() > 128
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid popout window label".into());
+    }
+    Ok(())
+}
+
+/// Extracts only the query string from a popout URL and resolves it against the
+/// bundled `index.html`, ensuring a popout window never navigates to an
+/// external origin or arbitrary path.
+fn popout_app_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("Popout URL is required".into());
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let query = without_fragment
+        .split_once('?')
+        .map(|(_, q)| q)
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| "Popout URL must include a popout query".to_string())?;
+    if !query
+        .split('&')
+        .any(|pair| pair == "popout=diff" || pair == "popout=terminal")
+    {
+        return Err("Popout URL must target diff or terminal".into());
+    }
+    Ok(format!("index.html?{query}"))
+}
+
+/// Opens a detached Diff or Terminal popout window with transparent native
+/// macOS `UnderWindowBackground` vibrancy matching the main window.
+#[tauri::command]
+pub async fn cmd_open_popout_window(
+    app: AppHandle,
+    label: String,
+    url: String,
+    title: String,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    validate_popout_label(&label)?;
+    if !width.is_finite()
+        || !height.is_finite()
+        || !(MIN_POPOUT_DIMENSION..=MAX_POPOUT_DIMENSION).contains(&width)
+        || !(MIN_POPOUT_DIMENSION..=MAX_POPOUT_DIMENSION).contains(&height)
+    {
+        return Err("Invalid popout window dimensions".into());
+    }
+    let app_url = popout_app_url(&url)?;
+    on_main_thread(app, move |app| {
+        let builder =
+            tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App(app_url.into()))
+                .title(&title)
+                .inner_size(width, height)
+                .transparent(true);
+        #[cfg(all(target_os = "macos", not(test)))]
+        let builder = {
+            use tauri::window::Color;
+            builder
+                .background_color(Color(0, 0, 0, 0))
+                .effects(crate::native_rendering::material_effects(false))
+        };
+        builder
+            .build()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popout_label_and_url_validation_reject_invalid_inputs() {
+        assert!(validate_popout_label("waylode-popout-diff-1").is_ok());
+        assert!(validate_popout_label("waylode-popout-terminal-42").is_ok());
+        assert!(validate_popout_label("main").is_err());
+        assert!(validate_popout_label("waylode-popout-").is_err());
+        assert!(validate_popout_label("waylode-popout-diff/evil").is_err());
+
+        assert_eq!(
+            popout_app_url("http://localhost:1420/?popout=diff&repo=%2Fwork%2Fapp").unwrap(),
+            "index.html?popout=diff&repo=%2Fwork%2Fapp"
+        );
+        assert_eq!(
+            popout_app_url("tauri://localhost/?popout=terminal#frag").unwrap(),
+            "index.html?popout=terminal"
+        );
+        assert!(popout_app_url("https://evil.example/").is_err());
+        assert!(popout_app_url("http://localhost:1420/?popout=settings").is_err());
+        assert!(popout_app_url("").is_err());
+    }
 
     #[test]
     fn a_managed_delivery_names_the_recipient_peer() {

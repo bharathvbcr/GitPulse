@@ -55,7 +55,7 @@ function applyWithTransition(theme: Theme) {
   // in-app "reduce motion" preference silences the crossfade too. A private
   // media check here would have honoured the system and ignored the setting.
   const reduceMotion = prefersReducedMotion();
-  if (typeof doc.startViewTransition !== "function" || reduceMotion) {
+  if (typeof doc.startViewTransition !== "function" || reduceMotion || doc.visibilityState === "hidden") {
     applyResolved(theme);
     return;
   }
@@ -107,6 +107,19 @@ export function createThemeStore() {
     } else if (typeof media.addListener === "function") {
       media.addListener(onChange);
     }
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const raw = event.newValue;
+      const next: ThemePreference =
+        raw === "light" || raw === "dark" || raw === "system" ? raw : readPreference();
+      if (next === preference) return;
+      preference = next;
+      preferenceState.set(preference);
+      resolveTo(preference === "system" ? systemTheme() : preference);
+    });
   }
 
   return {

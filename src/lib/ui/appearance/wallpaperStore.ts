@@ -48,6 +48,8 @@ const DB_NAME = "gitpulse-wallpaper";
 const DB_VERSION = 1;
 const STORE = "images";
 const KEY = "custom";
+const SYNC_CHANNEL_NAME = "gitpulse-wallpaper-sync";
+const SYNC_STORAGE_KEY = "gitpulse_wallpaper_updated_at";
 
 export interface StoredWallpaper {
   /**
@@ -312,6 +314,61 @@ function message(error: unknown): string {
 }
 
 let loaded: Promise<void> | null = null;
+let loadGeneration = 0;
+let notifySeq = 0;
+let lastSyncToken: string | null = null;
+let syncChannel: BroadcastChannel | null = null;
+
+function openSyncChannel(): BroadcastChannel | null {
+  if (syncChannel) return syncChannel;
+  if (typeof BroadcastChannel !== "function") return null;
+  try {
+    syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    syncChannel.onmessage = (event: MessageEvent) => {
+      const token =
+        event.data && typeof event.data === "object" && typeof (event.data as { token?: unknown }).token === "string"
+          ? (event.data as { token: string }).token
+          : null;
+      handleRemoteWallpaperChange(token);
+    };
+  } catch {
+    syncChannel = null;
+  }
+  return syncChannel;
+}
+
+function handleRemoteWallpaperChange(token: string | null): void {
+  if (token !== null && token === lastSyncToken) return;
+  lastSyncToken = token;
+  void reloadWallpaper();
+}
+
+function notifyWallpaperChanged(): void {
+  const token = `${Date.now()}-${++notifySeq}`;
+  lastSyncToken = token;
+  try {
+    openSyncChannel()?.postMessage({ type: "updated", token });
+  } catch {
+    /* ignore BroadcastChannel failures */
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(SYNC_STORAGE_KEY, token);
+    } catch {
+      /* ignore quota / private-mode failures */
+    }
+  }
+}
+
+if (typeof window !== "undefined") {
+  openSyncChannel();
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== SYNC_STORAGE_KEY) return;
+      handleRemoteWallpaperChange(event.newValue);
+    });
+  }
+}
 
 /** Reads the stored image once per page. Safe to call again; it returns the same load. */
 export function loadWallpaper(): Promise<void> {
@@ -321,10 +378,23 @@ export function loadWallpaper(): Promise<void> {
     loaded = Promise.resolve();
     return loaded;
   }
+  const generation = ++loadGeneration;
   loaded = withStore<unknown>("readonly", (store) => store.get(KEY))
-    .then((value) => publish(isStored(value) ? value : null))
-    .catch((error: unknown) => state.set({ status: "unavailable", reason: message(error) }));
+    .then((value) => {
+      if (generation !== loadGeneration) return;
+      publish(isStored(value) ? value : null);
+    })
+    .catch((error: unknown) => {
+      if (generation !== loadGeneration) return;
+      state.set({ status: "unavailable", reason: message(error) });
+    });
   return loaded;
+}
+
+/** Invalidates the cached load and re-reads IndexedDB, revoking any previous object URLs. */
+export function reloadWallpaper(): Promise<void> {
+  loaded = null;
+  return loadWallpaper();
 }
 
 /** The custom wallpaper as it stands. Starts the load on first subscription. */
@@ -379,7 +449,10 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
   } catch (error) {
     return { ok: false, reason: `Couldn't save the wallpaper: ${message(error)}` };
   }
+  loadGeneration += 1;
+  loaded = Promise.resolve();
   publish(stored);
+  notifyWallpaperChanged();
   return { ok: true };
 }
 
@@ -390,6 +463,9 @@ export async function clearWallpaper(): Promise<{ readonly ok: true } | Wallpape
   } catch (error) {
     return { ok: false, reason: `Couldn't remove the wallpaper: ${message(error)}` };
   }
+  loadGeneration += 1;
+  loaded = Promise.resolve();
   publish(null);
+  notifyWallpaperChanged();
   return { ok: true };
 }

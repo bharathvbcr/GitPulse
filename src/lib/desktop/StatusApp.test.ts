@@ -1,4 +1,8 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createThemeStore } from "../stores/themeStore";
 import { mountStatusResize, statusPanelHeight } from "./statusResize";
 
 type FakeEntry = { target: Element };
@@ -155,5 +159,73 @@ describe("StatusApp resize", () => {
     queued[0](48);
     await Promise.resolve();
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("StatusApp theme-system resolution", () => {
+  it("stamps .light on light desktops under theme-system and switches cleanly via themeStore", () => {
+    const classes = new Set<string>();
+    const fakeWindow = {
+      matchMedia: (query: string) => ({
+        matches: query.includes("prefers-color-scheme: dark") ? false : false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+      addEventListener: () => {},
+    };
+    const fakeDocument = {
+      documentElement: {
+        classList: {
+          toggle: (name: string, force: boolean) => {
+            if (force) classes.add(name);
+            else classes.delete(name);
+          },
+        },
+      },
+    };
+    const origWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const origDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true, writable: true });
+    try {
+      const store = createThemeStore();
+      const applyChecked = (checked: string[]) => {
+        const pref = checked.includes("theme-dark")
+          ? "dark"
+          : checked.includes("theme-light")
+            ? "light"
+            : "system";
+        if (store.preference() !== pref) store.setPreference(pref);
+      };
+
+      applyChecked(["theme-system"]);
+      expect([...classes]).toEqual(["light"]);
+
+      applyChecked(["theme-dark"]);
+      expect([...classes]).toEqual(["dark"]);
+
+      applyChecked(["theme-light"]);
+      expect([...classes]).toEqual(["light"]);
+
+      applyChecked(["theme-system"]);
+      expect([...classes]).toEqual(["light"]);
+    } finally {
+      if (origWindow) Object.defineProperty(globalThis, "window", origWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      if (origDocument) Object.defineProperty(globalThis, "document", origDocument);
+      else Reflect.deleteProperty(globalThis, "document");
+    }
+  });
+
+  it("removes the dead waylode:theme-changed listener and wires appearance in status.ts without cmd_host_platform", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const appSource = readFileSync(join(here, "StatusApp.svelte"), "utf8");
+    const entrySource = readFileSync(join(here, "../../status.ts"), "utf8");
+    expect(appSource).not.toContain("waylode:theme-changed");
+    expect(appSource).toContain("themeStore");
+    const entryCode = entrySource.replace(/\/\/.*$/gm, "");
+    expect(entrySource).toContain("installAppearance");
+    expect(entryCode).not.toContain("loadHostPlatform");
+    expect(entryCode).not.toContain("cmd_host_platform");
   });
 });
