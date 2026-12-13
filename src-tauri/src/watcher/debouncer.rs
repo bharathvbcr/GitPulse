@@ -226,6 +226,13 @@ impl Drop for CommonBackendGuard {
     }
 }
 
+struct BuiltCommonWatcher {
+    watcher: RecommendedWatcher,
+    retired: Receiver<()>,
+    effective_paths: Vec<(PathBuf, RecursiveMode)>,
+    degradation: Option<WatchDegradation>,
+}
+
 pub(crate) struct SharedCommonWatcher {
     common_dir: PathBuf,
     subscribers: Arc<Mutex<SharedSubscribers>>,
@@ -296,7 +303,12 @@ impl SharedCommonWatcher {
 
         let paths = selective_common_dir_paths(&self.common_dir);
         match self.build_with_fallback(&paths) {
-            Ok((watcher, retired, effective_paths, degradation)) => {
+            Ok(BuiltCommonWatcher {
+                watcher,
+                retired,
+                effective_paths,
+                degradation,
+            }) => {
                 *lock_or_recover(&self.registered) = effective_paths;
                 if degradation.is_some() {
                     *lock_or_recover(&self.degradation) = degradation;
@@ -314,18 +326,15 @@ impl SharedCommonWatcher {
     fn build_with_fallback(
         &self,
         paths: &[(PathBuf, RecursiveMode)],
-    ) -> Result<
-        (
-            RecommendedWatcher,
-            Receiver<()>,
-            Vec<(PathBuf, RecursiveMode)>,
-            Option<WatchDegradation>,
-        ),
-        String,
-    > {
+    ) -> Result<BuiltCommonWatcher, String> {
         let mut effective = paths.to_vec();
         match self.try_build_exact(&effective) {
-            Ok((watcher, retired)) => Ok((watcher, retired, effective, None)),
+            Ok((watcher, retired)) => Ok(BuiltCommonWatcher {
+                watcher,
+                retired,
+                effective_paths: effective,
+                degradation: None,
+            }),
             Err((err, detail)) => {
                 let has_recursive = effective
                     .iter()
@@ -346,7 +355,12 @@ impl SharedCommonWatcher {
                         diag.message
                     );
                     match self.try_build_exact(&effective) {
-                        Ok((watcher, retired)) => Ok((watcher, retired, effective, Some(diag))),
+                        Ok((watcher, retired)) => Ok(BuiltCommonWatcher {
+                            watcher,
+                            retired,
+                            effective_paths: effective,
+                            degradation: Some(diag),
+                        }),
                         Err((fallback_err, fallback_detail)) => {
                             if is_inotify_watch_limit_error(&fallback_err) {
                                 Err(format!(
