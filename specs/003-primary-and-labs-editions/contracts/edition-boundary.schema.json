@@ -165,7 +165,9 @@
             "task_sharing_5",
             "r2_devmap_cache",
             "mobile_steering",
-            "private_pr_gates"
+            "private_pr_gates",
+            "pr_gate_agentic_reviews",
+            "pr_gate_autofix_commits"
           ]
         },
         {
