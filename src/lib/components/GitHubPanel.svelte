@@ -1327,6 +1327,7 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  <!-- Justified: the group container only manages the passive hover/focus preview popover and Escape dismissal bubbling from its inner controls; the container itself is not an interactive control. -->
                   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                   <div
                     role="group"
