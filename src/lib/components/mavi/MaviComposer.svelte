@@ -15,20 +15,33 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import {
+    listWorkspaceFiles,
+    peekWorkspaceFiles,
+    workspaceFileIndexRevision,
+    workspaceTargetKey,
+    type WorkspaceFileTarget,
+  } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviCommandEntry } from "../../mavi/types";
+  import {
+    loadMaviCommands,
+    mergeLiveSessionCommands,
+    peekMaviCommands,
+  } from "../../mavi/commandRegistry";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
     detectTrigger,
     filterAgentModels,
-    filterRepoFiles,
+    filterRepoFilesWithMatches,
     filterSlashCommands,
+    SLASH_COMMANDS,
     type AgentModelOption,
+    type SlashCategoryFilter,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -57,6 +70,10 @@
     sendKey = "enter",
     textSize = "md",
     repoPath = null,
+    fileTarget = null,
+    liveSlashCommands = [],
+    liveSkills = [],
+    liveAgents = [],
     touchedFiles = [],
     pendingHandoff = null,
     onSend,
@@ -90,6 +107,10 @@
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
+    fileTarget?: WorkspaceFileTarget | null;
+    liveSlashCommands?: readonly string[];
+    liveSkills?: readonly string[];
+    liveAgents?: readonly string[];
     touchedFiles?: readonly string[];
     pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
@@ -119,8 +140,22 @@
 
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
-  let loadedRepoPath = "";
+  let loadedTargetSig = "";
+  let remoteIndexState = $state<"idle" | "syncing" | "synced" | "error">("idle");
+  let registryCommands = $state<readonly (SlashCommandItem | MaviCommandEntry)[]>(SLASH_COMMANDS);
+  let commandsLoading = $state(false);
+  let loadedCommandsKey = "";
+  let selectedCategory = $state<SlashCategoryFilter>("all");
   let modelsRequested = false;
+
+  let resolvedFileTarget = $derived<WorkspaceFileTarget | null>(
+    fileTarget ?? (!remote && repoPath ? { kind: "local", root: repoPath } : null),
+  );
+  let sshTargetLabel = $derived(
+    resolvedFileTarget?.kind === "ssh"
+      ? `${resolvedFileTarget.host}:${resolvedFileTarget.dir}`
+      : null,
+  );
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
@@ -157,11 +192,22 @@
     return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
   });
 
+  let allSlashCommands = $derived(
+    mergeLiveSessionCommands(registryCommands, {
+      slashCommands: liveSlashCommands,
+      skills: liveSkills,
+      agents: liveAgents,
+    }),
+  );
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: true, working }, allSlashCommands, selectedCategory)
+      : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
+    activeTrigger?.kind === "@"
+      ? filterRepoFilesWithMatches(repoFiles, activeTrigger.query, touchedFiles)
+      : [],
   );
   let matchedModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(agentModelOptions, activeTrigger.query) : [],
@@ -181,7 +227,9 @@
 
   let lastTriggerSignature = "";
   $effect(() => {
-    const sig = activeTrigger ? `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}` : "";
+    const sig = activeTrigger
+      ? `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}:${selectedCategory}`
+      : "";
     if (sig !== lastTriggerSignature) {
       lastTriggerSignature = sig;
       selectedIndex = 0;
@@ -189,27 +237,86 @@
   });
 
   $effect(() => {
-    if (!rawTrigger) dismissedKey = null;
+    if (!rawTrigger) {
+      dismissedKey = null;
+      selectedCategory = "all";
+    }
   });
 
   $effect(() => {
-    const path = repoPath;
-    if (path !== loadedRepoPath) {
-      loadedRepoPath = "";
-      repoFiles = path ? (peekRepoListing(path) ?? []) : [];
+    const target = resolvedFileTarget;
+    const key = target ? workspaceTargetKey(target) : "none";
+    if (key !== loadedCommandsKey) {
+      const cached = peekMaviCommands(target);
+      registryCommands = cached ?? SLASH_COMMANDS;
+      if (cached) loadedCommandsKey = key;
     }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
-      filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
+    if (activeTrigger?.kind === "/" && loadedCommandsKey !== key) {
+      loadedCommandsKey = key;
+      commandsLoading = true;
+      void loadMaviCommands(target)
+        .then((entries) => {
+          const curKey = resolvedFileTarget ? workspaceTargetKey(resolvedFileTarget) : "none";
+          if (curKey === key) registryCommands = entries;
         })
         .catch(() => {
-          /* keep whatever listing is already held */
+          /* keep fallback commands */
         })
         .finally(() => {
-          if (repoPath === path) filesLoading = false;
+          const curKey = resolvedFileTarget ? workspaceTargetKey(resolvedFileTarget) : "none";
+          if (curKey === key) commandsLoading = false;
+        });
+    }
+  });
+
+  $effect(() => {
+    const target = resolvedFileTarget;
+    const rev = $workspaceFileIndexRevision;
+    const targetKey = target ? workspaceTargetKey(target) : "";
+    const sig = target ? `${targetKey}#${rev}` : "";
+
+    if (!target) {
+      loadedTargetSig = "";
+      repoFiles = [];
+      remoteIndexState = "idle";
+      return;
+    }
+
+    const cached = peekWorkspaceFiles(target);
+    if (sig !== loadedTargetSig) {
+      if (cached) {
+        repoFiles = cached;
+        if (target.kind === "ssh") remoteIndexState = "synced";
+      } else if (!loadedTargetSig.startsWith(`${targetKey}#`)) {
+        repoFiles = [];
+        if (target.kind === "ssh") remoteIndexState = "idle";
+      }
+    }
+
+    // Eagerly warm SSH remote index when target changes or is invalidated after a turn,
+    // and lazily load local listings on `@`.
+    const shouldFetch =
+      (activeTrigger?.kind === "@" || target.kind === "ssh") && loadedTargetSig !== sig;
+    if (shouldFetch) {
+      loadedTargetSig = sig;
+      filesLoading = true;
+      if (target.kind === "ssh") remoteIndexState = "syncing";
+      void listWorkspaceFiles(target)
+        .then((files) => {
+          if (resolvedFileTarget && workspaceTargetKey(resolvedFileTarget) === targetKey) {
+            repoFiles = files;
+            if (target.kind === "ssh") remoteIndexState = "synced";
+          }
+        })
+        .catch(() => {
+          if (resolvedFileTarget && workspaceTargetKey(resolvedFileTarget) === targetKey && target.kind === "ssh") {
+            remoteIndexState = "error";
+          }
+        })
+        .finally(() => {
+          if (resolvedFileTarget && workspaceTargetKey(resolvedFileTarget) === targetKey) {
+            filesLoading = false;
+          }
         });
     }
   });
@@ -271,6 +378,22 @@
       onSlashAction?.(cmd.id);
       return;
     }
+    if (cmd.kind === "native") {
+      if (cmd.id === "compact" && activeTrigger) {
+        const surrounding = `${text.slice(0, activeTrigger.start)}${text.slice(activeTrigger.end)}`.trim();
+        if (!surrounding && attachments.length === 0) {
+          text = "";
+          caret = 0;
+          dismissedKey = null;
+          onDraft?.("");
+          void tick().then(() => fit());
+          void onSend(cmd.command);
+          return;
+        }
+      }
+      void applyReplacement(`${cmd.command} `);
+      return;
+    }
     void applyReplacement(cmd.insertText ?? "");
   }
 
@@ -294,8 +417,8 @@
       const cmd = slashCommands[effectiveSelectedIndex];
       if (cmd) handleSelectCommand(cmd);
     } else if (activeTrigger.kind === "@") {
-      const path = matchedFiles[effectiveSelectedIndex];
-      if (path) handleSelectFile(path);
+      const hit = matchedFiles[effectiveSelectedIndex];
+      if (hit) handleSelectFile(hit.path);
     } else {
       const opt = matchedModels[effectiveSelectedIndex];
       if (opt) handleSelectAgentModel(opt);
@@ -575,6 +698,12 @@
       <MaviTriggerMenu
         trigger={activeTrigger}
         commands={slashCommands}
+        {commandsLoading}
+        {selectedCategory}
+        onSelectCategory={(cat) => {
+          selectedCategory = cat;
+          selectedIndex = 0;
+        }}
         files={matchedFiles}
         {filesLoading}
         agentModels={matchedModels}
@@ -703,7 +832,31 @@
               <span class="font-mono text-xs font-medium" aria-hidden="true">&amp;</span>
             </button>
           </div>
-          <span class="text-micro text-textMuted truncate">{hintText}</span>
+          {#if sshTargetLabel}
+            <span
+              class="inline-flex items-center gap-1.5 text-micro font-mono text-textMuted truncate"
+              data-testid="mavi-ssh-index-status"
+              title={`Remote workspace index for ${sshTargetLabel}`}
+            >
+              <span
+                class="w-1.5 h-1.5 rounded-full shrink-0"
+                class:bg-success={remoteIndexState === "synced"}
+                class:bg-accent={remoteIndexState === "syncing"}
+                class:bg-warn={remoteIndexState === "error"}
+                class:bg-textMuted={remoteIndexState === "idle"}
+                aria-hidden="true"
+              ></span>
+              <span class="truncate">
+                {remoteIndexState === "syncing"
+                  ? `Indexing SSH files… · ${sshTargetLabel}`
+                  : remoteIndexState === "error"
+                    ? `SSH index unavailable · ${sshTargetLabel}`
+                    : `SSH index synced · ${sshTargetLabel}`}
+              </span>
+            </span>
+          {:else}
+            <span class="text-micro text-textMuted truncate">{hintText}</span>
+          {/if}
           <span class="ml-auto"></span>
           {#if working}
             <button class="gp-btn shrink-0" data-variant="secondary" onclick={stop} title="Stop this turn">

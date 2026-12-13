@@ -33,15 +33,22 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviCommandEntry } from "../../mavi/types";
+  import {
+    loadMaviCommands,
+    mergeLiveSessionCommands,
+    peekMaviCommands,
+  } from "../../mavi/commandRegistry";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
     detectTrigger,
     filterAgentModels,
-    filterRepoFiles,
+    filterRepoFilesWithMatches,
     filterSlashCommands,
+    SLASH_COMMANDS,
     type AgentModelOption,
+    type SlashCategoryFilter,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -52,7 +59,12 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import {
+    listWorkspaceFiles,
+    peekWorkspaceFiles,
+    workspaceTargetKey,
+    type WorkspaceFileTarget,
+  } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -198,21 +210,73 @@
   let repoFilesLoading = $state(false);
   let loadedRepoFor = "";
 
-  function ensureRepoFiles() {
-    const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
-    repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
+  let workspaceFileTarget = $derived<WorkspaceFileTarget | null>(
+    where === "local"
+      ? $currentRepoPath
+        ? { kind: "local", root: $currentRepoPath }
+        : null
+      : host.trim() && dir.trim() && (probe?.kind === "ok" || probe?.kind === "not_a_repo")
+        ? { kind: "ssh", host: host.trim(), dir: dir.trim() }
+        : null,
+  );
+  let registryCommands = $state<readonly (SlashCommandItem | MaviCommandEntry)[]>(SLASH_COMMANDS);
+  let commandsLoading = $state(false);
+  let loadedCommandsKey = "";
+  let selectedCategory = $state<SlashCategoryFilter>("all");
+
+  function ensureCommands() {
+    const target = workspaceFileTarget;
+    const key = target ? workspaceTargetKey(target) : "none";
+    if (loadedCommandsKey === key) return;
+    const cached = peekMaviCommands(target);
+    if (cached) {
+      registryCommands = cached;
+      loadedCommandsKey = key;
+      return;
+    }
+    loadedCommandsKey = key;
+    commandsLoading = true;
+    void loadMaviCommands(target)
+      .then((entries) => {
+        const curKey = workspaceFileTarget ? workspaceTargetKey(workspaceFileTarget) : "none";
+        if (curKey === key) registryCommands = entries;
       })
       .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
+        /* keep fallback commands */
       })
       .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
+        const curKey = workspaceFileTarget ? workspaceTargetKey(workspaceFileTarget) : "none";
+        if (curKey === key) commandsLoading = false;
+      });
+  }
+
+  function ensureRepoFiles() {
+    const target = workspaceFileTarget;
+    if (!target) {
+      repoFiles = [];
+      loadedRepoFor = "";
+      return;
+    }
+    const key = workspaceTargetKey(target);
+    if (loadedRepoFor === key && repoFiles.length > 0) return;
+    if (repoFilesLoading && loadedRepoFor === key) return;
+    const cached = peekWorkspaceFiles(target);
+    if (cached) {
+      loadedRepoFor = key;
+      repoFiles = cached;
+      return;
+    }
+    loadedRepoFor = key;
+    repoFilesLoading = true;
+    void listWorkspaceFiles(target)
+      .then((list) => {
+        if (loadedRepoFor === key) repoFiles = list;
+      })
+      .catch(() => {
+        if (loadedRepoFor === key) repoFiles = [];
+      })
+      .finally(() => {
+        if (loadedRepoFor === key) repoFilesLoading = false;
       });
   }
 
@@ -247,26 +311,40 @@
 
   let rawTrigger = $derived(detectTrigger(message, caret));
   $effect(() => {
-    const sig = rawTrigger ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}` : "";
+    const sig = rawTrigger
+      ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}:${selectedCategory}`
+      : "";
     if (sig !== lastTriggerSignature) {
       lastTriggerSignature = sig;
       triggerSuppressed = false;
       selectedIndex = 0;
     }
   });
+  $effect(() => {
+    if (!rawTrigger) selectedCategory = "all";
+  });
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
     if (!activeTrigger) return;
-    if (activeTrigger.kind === "@") ensureRepoFiles();
+    if (activeTrigger.kind === "/") ensureCommands();
+    else if (activeTrigger.kind === "@") ensureRepoFiles();
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
   });
 
+  let allSlashCommands = $derived(mergeLiveSessionCommands(registryCommands));
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(
+          activeTrigger.query,
+          { inThread: false, working: false },
+          allSlashCommands,
+          selectedCategory,
+        )
+      : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
+    activeTrigger?.kind === "@" ? filterRepoFilesWithMatches(repoFiles, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
     buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
@@ -399,6 +477,10 @@
       } else {
         newWorktree = !newWorktree;
       }
+      return;
+    }
+    if (cmd.kind === "native") {
+      await applyReplacement(`${cmd.command} `);
       return;
     }
     if (cmd.kind === "prompt") {
@@ -726,8 +808,8 @@
           const cmd = slashCommands[activeMenuIndex];
           if (cmd) void selectCommand(cmd);
         } else if (activeTrigger.kind === "@") {
-          const file = matchedFiles[activeMenuIndex];
-          if (file) void selectFile(file);
+          const hit = matchedFiles[activeMenuIndex];
+          if (hit) void selectFile(hit.path);
         } else {
           const opt = matchedAgentModels[activeMenuIndex];
           if (opt) void selectAgentModel(opt);
@@ -774,6 +856,12 @@
       trigger={activeTrigger}
       placement="below"
       commands={slashCommands}
+      {commandsLoading}
+      {selectedCategory}
+      onSelectCategory={(cat) => {
+        selectedCategory = cat;
+        selectedIndex = 0;
+      }}
       files={matchedFiles}
       filesLoading={repoFilesLoading}
       agentModels={matchedAgentModels}

@@ -233,6 +233,12 @@ const SKILLS: [(&str, &str); 12] = [
     ("waylode-wrap-up", SKILL_WRAP_UP),
 ];
 
+/// Returns all bundled Waylode `(antigravity_name, skill_md)` entries so Mavi
+/// and other hosts can surface them directly from the binary without touching disk.
+pub(crate) fn bundled_waylode_skills() -> &'static [(&'static str, &'static str)] {
+    &SKILLS
+}
+
 const SKILL_SUBFILES: [(&str, &str, &str); 3] = [
     (
         "waylode-merge-train",

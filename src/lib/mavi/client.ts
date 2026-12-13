@@ -5,8 +5,10 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  ListCommandsRequest,
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviCommandEntry,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -82,6 +84,10 @@ export const maviClient = {
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
+  listCommands: (request: ListCommandsRequest) =>
+    invoke<MaviCommandEntry[]>("cmd_mavi_list_commands", { request }),
+  listRemoteFiles: (host: string, dir: string) =>
+    invoke<string[]>("cmd_mavi_list_remote_files", { host, dir }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),

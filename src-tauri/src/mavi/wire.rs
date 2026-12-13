@@ -1200,13 +1200,47 @@ fn cut_text(text: &str, max: usize) -> Option<String> {
     ))
 }
 
+/// The most entries kept per dynamic `system/init` catalogue array
+/// (`slash_commands`, `skills`, `agents`).
+pub(crate) const MAX_INIT_LIST_ITEMS: usize = 256;
+
+/// The longest single entry name kept from `system/init` catalogue arrays.
+pub(crate) const MAX_INIT_ITEM_BYTES: usize = 128;
+
+fn bounded_string_list(value: Option<&Value>) -> Option<Vec<Value>> {
+    let arr = value?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len().min(MAX_INIT_LIST_ITEMS));
+    for item in arr {
+        if out.len() >= MAX_INIT_LIST_ITEMS {
+            break;
+        }
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let capped = if trimmed.len() <= MAX_INIT_ITEM_BYTES {
+                trimmed
+            } else {
+                let mut end = MAX_INIT_ITEM_BYTES;
+                while !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &trimmed[..end]
+            };
+            out.push(Value::String(capped.to_owned()));
+        }
+    }
+    Some(out)
+}
+
 /// Removes what the page never reads and what would make one line enormous,
 /// in place. The agent's own record of a turn is in its transcript; this is
 /// the timeline's copy.
 ///
-/// - `system/init` repeats every turn with the whole tool, skill and plugin
-///   catalogue (~35 KB). The page needs the model, mode, cwd, version and
-///   conversation id.
+/// - `system/init` repeats every turn with the whole tool, MCP, and plugin
+///   catalogue (~35 KB). The page needs the model, mode, cwd, version,
+///   conversation id, and bounded `slash_commands`, `skills`, and `agents`.
 /// - An edit's `tool_use_result` carries `originalFile` (the whole file before
 ///   the edit); the exact hunks are in `structuredPatch`, which is kept.
 /// - A `Read` result carries the file's content twice (in `tool_result` and in
@@ -1225,9 +1259,21 @@ pub(crate) fn slim(value: &mut Value) {
             ];
             if let Some(object) = value.as_object_mut() {
                 let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
+                let slash_commands = bounded_string_list(object.get("slash_commands"));
+                let skills = bounded_string_list(object.get("skills"));
+                let agents = bounded_string_list(object.get("agents"));
                 object.retain(|key, _| key == "type" || keep.contains(&key.as_str()));
                 if let Some(count) = tools {
                     object.insert("tool_count".into(), json!(count));
+                }
+                if let Some(list) = slash_commands {
+                    object.insert("slash_commands".into(), Value::Array(list));
+                }
+                if let Some(list) = skills {
+                    object.insert("skills".into(), Value::Array(list));
+                }
+                if let Some(list) = agents {
+                    object.insert("agents".into(), Value::Array(list));
                 }
             }
         }
@@ -1561,11 +1607,33 @@ mod tests {
 
     #[test]
     fn slim_keeps_what_the_page_reads_and_drops_the_bulk() {
-        let mut init = json!({"type":"system","subtype":"init","session_id":"s","model":"m","tools":["a","b"],"skills":["x"],"cwd":"/r"});
+        let mut init = json!({
+            "type":"system",
+            "subtype":"init",
+            "session_id":"s",
+            "model":"m",
+            "tools":["a","b"],
+            "slash_commands":["compact","deep-research"],
+            "skills":["x"],
+            "agents":["reviewer"],
+            "mcp_servers":[{"name":"big"}],
+            "plugins":[{"name":"p"}],
+            "cwd":"/r"
+        });
         slim(&mut init);
         assert_eq!(
             init,
-            json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/r","tool_count":2})
+            json!({
+                "type":"system",
+                "subtype":"init",
+                "session_id":"s",
+                "model":"m",
+                "cwd":"/r",
+                "tool_count":2,
+                "slash_commands":["compact","deep-research"],
+                "skills":["x"],
+                "agents":["reviewer"]
+            })
         );
 
         let big = "x".repeat(MAX_RESULT_TEXT * 2);
@@ -1578,6 +1646,29 @@ mod tests {
         assert_eq!(result["structuredPatch"][0]["lines"][1], "+b");
         let text = edit["message"]["content"][0]["content"].as_str().unwrap();
         assert!(text.len() < MAX_RESULT_TEXT + 100 && text.ends_with("more bytes not shown]"));
+    }
+
+    #[test]
+    fn slim_bounds_init_command_skill_and_agent_arrays() {
+        let many_cmds: Vec<Value> = (0..(MAX_INIT_LIST_ITEMS + 20))
+            .map(|i| Value::String(format!("cmd-{i}")))
+            .collect();
+        let long_name = "a".repeat(MAX_INIT_ITEM_BYTES + 40);
+        let mut init = json!({
+            "type": "system",
+            "subtype": "init",
+            "slash_commands": many_cmds,
+            "skills": ["", "   ", 42, long_name],
+            "agents": ["agent-a", "agent-b"]
+        });
+        slim(&mut init);
+        let cmds = init["slash_commands"].as_array().unwrap();
+        assert_eq!(cmds.len(), MAX_INIT_LIST_ITEMS);
+        assert_eq!(cmds[0], "cmd-0");
+        let skills = init["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].as_str().unwrap().len(), MAX_INIT_ITEM_BYTES);
+        assert_eq!(init["agents"], json!(["agent-a", "agent-b"]));
     }
 
     #[test]

@@ -43,6 +43,9 @@ export function emptyThread(): ThreadState {
     permissionMode: null,
     cwd: null,
     agentVersion: null,
+    slashCommands: [],
+    skills: [],
+    agents: [],
     activity: null,
     costUsd: 0,
     backgroundTasks: [],
@@ -67,6 +70,25 @@ function num(value: unknown): number | null {
 }
 function arr(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+function strList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (out.length >= 256) break;
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed) {
+        const bounded = trimmed.slice(0, 128);
+        if (!seen.has(bounded)) {
+          seen.add(bounded);
+          out.push(bounded);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /** Per-thread scratch the reducer needs but components never read. */
@@ -453,13 +475,20 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
 
 function onSystem(state: ThreadState, line: Json, s: Scratch): void {
   switch (line.subtype) {
-    case "init":
+    case "init": {
       state.conversationId = str(line.session_id) ?? state.conversationId;
       state.model = str(line.model) ?? state.model;
       state.permissionMode = str(line.permissionMode) ?? state.permissionMode;
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
+      const slashCommands = strList(line.slash_commands);
+      if (slashCommands !== null) state.slashCommands = slashCommands;
+      const skills = strList(line.skills);
+      if (skills !== null) state.skills = skills;
+      const agents = strList(line.agents);
+      if (agents !== null) state.agents = agents;
       break;
+    }
     case "task_summary":
       state.activity = str(line.detail);
       break;

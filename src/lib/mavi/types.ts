@@ -268,6 +268,12 @@ export interface ThreadState {
   permissionMode: string | null;
   cwd: string | null;
   agentVersion: string | null;
+  /** Dynamic slash commands advertised by Claude Code in `system/init`. */
+  slashCommands: string[];
+  /** Dynamic skills advertised by Claude Code in `system/init`. */
+  skills: string[];
+  /** Dynamic subagents advertised by Claude Code in `system/init`. */
+  agents: string[];
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
   /** Cumulative cost the agent last reported. */
@@ -311,4 +317,31 @@ export interface ThreadWorkSummary {
   readonly createdAt: number;
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
+}
+
+export type MaviCommandCategory = "agent" | "skills" | "mavi";
+export type MaviCommandSource = "Waylode" | "Workspace" | "Session" | "Agent" | "Mavi";
+
+export interface MaviCommandEntry {
+  readonly id: string;
+  readonly command: string;
+  readonly label: string;
+  readonly description: string;
+  readonly argumentHint?: string;
+  readonly category: MaviCommandCategory;
+  readonly source: MaviCommandSource;
+  readonly kind: "action" | "prompt" | "native";
+  readonly insertText?: string;
+  readonly requiresThread?: boolean;
+  readonly requiresWorking?: boolean;
+  readonly requiresStartPage?: boolean;
+}
+
+export interface ListCommandsRequest {
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+  readonly liveSlashCommands?: readonly string[];
+  readonly liveSkills?: readonly string[];
+  readonly liveAgents?: readonly string[];
 }

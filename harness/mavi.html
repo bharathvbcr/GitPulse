@@ -153,10 +153,12 @@
     return [...head, ...extra, ...tail].map(l => JSON.stringify(l));
   }
 
+  const SSH_SESSION = "mavi-1795400000000-2";
+  const isSshScenario = scenario === "ssh";
   localStorage.setItem("gitpulse.mavi.threads.v1", JSON.stringify(scenario === "empty" ? [] : [
     { key: "k-main", sessionId: MAIN_SESSION, title: "Back off retries when the gateway times out", target: { kind: "local", root: ROOT }, mode: "ask", model: null, conversationId: scenario === "moved" ? "7c0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b21" : null, createdAt: 1, lastActivityAt: Date.now() - 20_000, seenAt: 0, movedToTerminalAt: scenario === "moved" ? Date.now() - 5_000 : null },
     { key: "k-done", sessionId: DONE_SESSION, title: "Why is the nightly build slow?", target: { kind: "local", root: ROOT }, mode: "inspect", model: null, conversationId: null, createdAt: 1, lastActivityAt: Date.now() - 3_500_000, seenAt: 0 },
-    { key: "k-ssh", sessionId: null, title: "Profile the ingest worker", target: { kind: "ssh", host: "gpu-box", dir: "~/ingest" }, mode: "edit", model: null, conversationId: "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99", createdAt: 1, lastActivityAt: Date.now() - 86_400_000, seenAt: Date.now() },
+    { key: "k-ssh", sessionId: isSshScenario ? SSH_SESSION : null, title: "Profile the ingest worker", target: { kind: "ssh", host: "gpu-box", dir: "~/ingest" }, mode: "edit", model: null, conversationId: "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99", createdAt: 1, lastActivityAt: Date.now() - 86_400_000, seenAt: Date.now() },
   ]));
   if (noRepo) {
     localStorage.removeItem("gitpulse_workspace_v1");
@@ -167,6 +169,7 @@
   const sessionStates = new Map([
     [MAIN_SESSION, { phase: scenario === "moved" ? "ended" : "approval", extra: scenario === "moved" ? { exit_ok: true } : {} }],
     [DONE_SESSION, { phase: "idle", extra: { mode: "inspect", touched: [], cost_usd: 0.08 } }],
+    ...(isSshScenario ? [[SSH_SESSION, { phase: "idle", extra: { mode: "edit", target: { kind: "ssh", host: "gpu-box", dir: "~/ingest" }, conversation_id: "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99", touched: [], cost_usd: 0.14 } }]] : []),
   ]);
   const sessionSummary = (id) => {
     const state = sessionStates.get(id) ?? { phase: "idle", extra: {} };
@@ -215,7 +218,7 @@
       case "cmd_devmap_maybe_refresh":
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
       case "cmd_mavi_list":
-        return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION)];
+        return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION), ...(isSshScenario ? [sessionSummary(SSH_SESSION)] : [])];
       case "cmd_mavi_events": {
         if (args.id === MAIN_SESSION && scenario === "history") {
           const history = historyText.split("\n").filter(Boolean);
@@ -223,6 +226,30 @@
         }
         const rawMain = isLong ? longMainLines() : mainLines();
         if (args.id === MAIN_SESSION) return { entries: entries(scenario === "moved" ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })] : rawMain), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
+        if (args.id === SSH_SESSION) {
+          const sshLines = [
+            JSON.stringify({
+              type: "system",
+              subtype: "init",
+              session_id: "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99",
+              model: "claude-opus-5-5",
+              slash_commands: ["compact", "cost", "context"],
+              skills: ["profile-worker"],
+              agents: ["perf-auditor"],
+            }),
+            JSON.stringify({ type: "mavi_user", text: "Profile the ingest worker batch throughput on gpu-box.", turn: 1, at: Date.now() - 45_000 }),
+            JSON.stringify({
+              type: "assistant",
+              message: {
+                id: "ssh-a1",
+                role: "assistant",
+                content: [{ type: "text", text: "Connected to `gpu-box:~/ingest`. I inspected `workers/ingest/pipeline.rs` and `workers/ingest/batch_writer.rs` — ready for your next command or file reference." }],
+              },
+            }),
+            JSON.stringify({ type: "result", subtype: "success", duration_ms: 8200, total_cost_usd: 0.14, usage: {} }),
+          ];
+          return { entries: entries(sshLines), next_seq: 10, summary: sessionSummary(SSH_SESSION) };
+        }
         return { entries: entries(doneLines()), next_seq: 99, summary: sessionSummary(DONE_SESSION) };
       }
       case "cmd_mavi_stop": {
@@ -262,6 +289,88 @@
         return ["devbox", "gpu-box", "build-01"];
       case "cmd_mavi_ssh_probe":
         return { kind: "ok", message: "Ready.", root: "/home/me/ingest", millis: 182 };
+      case "cmd_mavi_list_commands":
+        return [
+          {
+            id: "waylode:waylode-plan",
+            command: "/waylode-plan",
+            label: "Waylode Plan",
+            description: "Decompose a task into a verified implementation plan",
+            category: "skills",
+            source: "Waylode",
+            argumentHint: "<task or objective>",
+            kind: "native",
+          },
+          {
+            id: "waylode:waylode-review",
+            command: "/waylode-review",
+            label: "Waylode Review",
+            description: "Run a structured code review against staged or branch diffs",
+            category: "skills",
+            source: "Waylode",
+            argumentHint: "[branch | commit]",
+            kind: "native",
+          },
+          {
+            id: "waylode:waylode-debug",
+            command: "/waylode-debug",
+            label: "Waylode Debug",
+            description: "Isolate root cause with hypothesis-driven diagnostics",
+            category: "skills",
+            source: "Waylode",
+            argumentHint: "<symptom or error>",
+            kind: "native",
+          },
+          {
+            id: "workspace:inspect-ssh",
+            command: "/inspect-ssh",
+            label: "Inspect Ssh",
+            description: "Inspect remote SSH workspace environment, git state, and worker logs",
+            category: "skills",
+            source: "Workspace",
+            argumentHint: "[host]",
+            kind: "native",
+          },
+          {
+            id: "builtin:compact",
+            command: "/compact",
+            label: "Compact",
+            description: "Compact conversation history natively via Claude Code",
+            category: "agent",
+            source: "Agent",
+            argumentHint: "[instructions]",
+            kind: "native",
+          },
+          {
+            id: "action:clear",
+            command: "/clear",
+            label: "Clear",
+            description: "Clear the composer input",
+            category: "mavi",
+            source: "Mavi",
+            kind: "action",
+          },
+          {
+            id: "action:new",
+            command: "/new",
+            label: "New Thread",
+            description: "Start a fresh Mavi thread",
+            category: "mavi",
+            source: "Mavi",
+            kind: "action",
+          },
+        ];
+      case "cmd_mavi_list_remote_files":
+        return [
+          "workers/ingest/pipeline.rs",
+          "workers/ingest/batch_writer.rs",
+          "workers/ingest/ssh_sync.rs",
+          "workers/ingest/metrics.rs",
+          "configs/gpu-box.toml",
+          "scripts/profile_ingest.sh",
+          "Cargo.toml",
+          "README.md",
+        ];
       case "cmd_mavi_file_diff":
         calls.diffs.push(args.path); show();
         return { patch: SNAPSHOT_PATCH, truncated: false };
@@ -382,8 +491,21 @@
   if (scenario !== "empty" && scenario !== "new") {
     const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
     await maviStore.init();
-    await maviStore.open("k-main");
+    await maviStore.open(params.get("thread") || (isSshScenario ? "k-ssh" : "k-main"));
     if (params.get("file")) setTimeout(() => document.querySelector(`[data-path="${params.get("file")}"]`)?.click(), 50);
+    const draftParam = params.get("draft");
+    if (draftParam) {
+      setTimeout(() => {
+        const ta = document.querySelector("textarea");
+        if (ta) {
+          ta.focus();
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+          setter?.call(ta, draftParam);
+          ta.selectionStart = ta.selectionEnd = draftParam.length;
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }, 250);
+    }
   }
 </script>
 </body></html>

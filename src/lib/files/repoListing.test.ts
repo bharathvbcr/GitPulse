@@ -10,9 +10,11 @@ import { invoke } from "../ipc/invoke";
 import { filesUnder } from "../stores/sourceScan";
 import {
   createRepoListing,
+  createWorkspaceFileIndex,
   listFolderFiles,
   MAX_CACHED_LISTINGS,
   releaseListingsOfClosedTabs,
+  workspaceTargetKey,
 } from "./repoListing";
 
 const invokeMock = vi.mocked(invoke);
@@ -157,3 +159,77 @@ describe("listFolderFiles", () => {
     });
   });
 });
+
+describe("workspaceTargetKey", () => {
+  it("produces distinct canonical keys for local and ssh targets", () => {
+    expect(workspaceTargetKey({ kind: "local", root: "/repo/a" })).toBe("local:/repo/a");
+    expect(workspaceTargetKey({ kind: "ssh", host: "gpu-box", dir: "~/work/app" })).toBe("ssh:gpu-box:~/work/app");
+    expect(workspaceTargetKey({ kind: "ssh", host: "gpu-box", dir: "~" })).toBe("ssh:gpu-box:~");
+  });
+});
+
+describe("createWorkspaceFileIndex", () => {
+  it("caches ssh:<host>:<dir> independently of local targets and deduplicates concurrent reads", async () => {
+    const localCalls: string[] = [];
+    const sshCalls: Array<[string, string]> = [];
+    const localIndex = rig().listing;
+    const index = createWorkspaceFileIndex({
+      listLocal: async (root, opts) => {
+        localCalls.push(root);
+        return localIndex.list(root, opts);
+      },
+      peekLocal: (root) => localIndex.peek(root),
+      invalidateLocal: (root) => localIndex.invalidate(root),
+      fetchRemote: async (host, dir) => {
+        sshCalls.push([host, dir]);
+        return ["remote/main.py", "remote/train.py"];
+      },
+    });
+
+    const sshTarget = { kind: "ssh" as const, host: "gpu-1", dir: "~/proj" };
+    const localTarget = { kind: "local" as const, root: "/local/repo" };
+
+    const [a, b] = await Promise.all([index.list(sshTarget), index.list(sshTarget)]);
+    expect(a).toEqual(["remote/main.py", "remote/train.py"]);
+    expect(b).toBe(a);
+    expect(sshCalls).toHaveLength(1);
+    expect(localCalls).toHaveLength(0);
+    expect(index.peek(sshTarget)).toEqual(["remote/main.py", "remote/train.py"]);
+    expect(index.peek(localTarget)).toBeNull();
+  });
+
+  it("does not cache failed SSH reads and bumps revision on invalidation", async () => {
+    let fail = true;
+    let reads = 0;
+    const localIndex = rig().listing;
+    const index = createWorkspaceFileIndex({
+      listLocal: (root, opts) => localIndex.list(root, opts),
+      peekLocal: (root) => localIndex.peek(root),
+      invalidateLocal: (root) => localIndex.invalidate(root),
+      fetchRemote: async () => {
+        reads++;
+        if (fail) throw new Error("ssh timeout");
+        return ["src/app.rs"];
+      },
+    });
+
+    const sshTarget = { kind: "ssh" as const, host: "gpu-1", dir: "~/proj" };
+    await expect(index.list(sshTarget)).rejects.toThrow("ssh timeout");
+    expect(index.peek(sshTarget)).toBeNull();
+
+    fail = false;
+    expect(await index.list(sshTarget)).toEqual(["src/app.rs"]);
+    expect(reads).toBe(2);
+
+    let rev = 0;
+    const unsub = index.revision.subscribe((n) => {
+      rev = n;
+    });
+    const beforeRev = rev;
+    index.invalidate(sshTarget);
+    expect(index.peek(sshTarget)).toBeNull();
+    expect(rev).toBe(beforeRev + 1);
+    unsub();
+  });
+});
+

@@ -795,7 +795,13 @@
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
-            repoPath={root ?? $currentRepoPath}
+            repoPath={root}
+            fileTarget={record.target.kind === "local"
+              ? { kind: "local", root: record.target.root }
+              : { kind: "ssh", host: record.target.host, dir: record.target.dir }}
+            liveSlashCommands={thread?.slashCommands ?? []}
+            liveSkills={thread?.skills ?? []}
+            liveAgents={thread?.agents ?? []}
             touchedFiles={summary?.touched ?? []}
             {pendingHandoff}
             onConfirmHandoff={confirmHandoff}

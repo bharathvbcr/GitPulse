@@ -684,6 +684,8 @@ pub fn run() {
             mavi::cmd_mavi_file_diff,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
+            mavi::cmd_mavi_list_commands,
+            mavi::cmd_mavi_list_remote_files,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
             workbench::cmd_workbench_request,

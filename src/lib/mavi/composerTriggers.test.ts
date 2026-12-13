@@ -5,7 +5,10 @@ import {
   detectTrigger,
   filterAgentModels,
   filterRepoFiles,
+  filterRepoFilesWithMatches,
   filterSlashCommands,
+  fuzzyMatch,
+  type SlashCommandItem,
 } from "./composerTriggers";
 
 describe("detectTrigger", () => {
@@ -160,11 +163,13 @@ describe("filterSlashCommands", () => {
     const byIdThread = new Map(threadItems.map((c) => [c.id, c]));
     expect(byIdThread.get("compact")).toMatchObject({
       command: "/compact",
-      kind: "prompt",
-      label: "Compact summary",
+      kind: "native",
+      category: "agent",
+      source: "Agent",
+      label: "Compact context",
       requiresThread: true,
-      insertText: "Summarize our progress so far, key decisions made, and what remains.",
     });
+    expect(byIdThread.get("compact")?.insertText).toBeUndefined();
     expect(byIdThread.get("end")).toMatchObject({
       command: "/end",
       kind: "action",
@@ -189,6 +194,75 @@ describe("filterSlashCommands", () => {
 
   it("returns empty for non-matching queries like a double slash", () => {
     expect(filterSlashCommands("/", { inThread: true, working: true })).toEqual([]);
+  });
+
+  it("filters by category tab and returns character match indices for fuzzy queries", () => {
+    const custom: SlashCommandItem[] = [
+      {
+        id: "waylode:insights",
+        command: "/waylode:insights",
+        label: "Insights",
+        description: "Read repository insights",
+        argumentHint: "[status | sessions]",
+        category: "skills",
+        source: "Waylode",
+        kind: "native",
+      },
+      {
+        id: "workspace:cmd:inspect-ssh",
+        command: "/inspect-ssh",
+        label: "Inspect Ssh",
+        description: "Custom command from .claude/commands/inspect-ssh.md",
+        category: "agent",
+        source: "Workspace",
+        kind: "native",
+      },
+      {
+        id: "new",
+        command: "/new",
+        label: "New thread",
+        description: "Start a fresh conversation",
+        category: "mavi",
+        source: "Mavi",
+        kind: "action",
+      },
+    ];
+
+    expect(filterSlashCommands("", { inThread: true, working: false }, custom, "skills").map((c) => c.id)).toEqual([
+      "waylode:insights",
+    ]);
+    expect(filterSlashCommands("", { inThread: true, working: false }, custom, "agent").map((c) => c.id)).toEqual([
+      "workspace:cmd:inspect-ssh",
+    ]);
+    expect(filterSlashCommands("", { inThread: true, working: false }, custom, "mavi").map((c) => c.id)).toEqual([
+      "new",
+    ]);
+
+    const hits = filterSlashCommands("ins", { inThread: true, working: false }, custom, "all");
+    expect(hits.map((c) => c.id)).toEqual(["workspace:cmd:inspect-ssh", "waylode:insights"]);
+    // "/inspect-ssh" -> 'i','n','s' at indices 1,2,3
+    expect(hits[0]?.matchIndices).toEqual([1, 2, 3]);
+    // "/waylode:insights" -> 'i','n','s' at indices 9,10,11
+    expect(hits[1]?.matchIndices).toEqual([9, 10, 11]);
+  });
+});
+
+describe("fuzzyMatch & filterRepoFilesWithMatches", () => {
+  it("matches non-contiguous subsequences and ranks boundary hits higher", () => {
+    const m = fuzzyMatch("src-tauri/src/mavi/wire.rs", "mvi/wrs");
+    expect(m).not.toBeNull();
+    expect(m!.indices.length).toBe("mvi/wrs".length);
+    const chars = m!.indices.map((i) => "src-tauri/src/mavi/wire.rs"[i].toLowerCase()).join("");
+    expect(chars).toBe("mvi/wrs");
+
+    const paths = [
+      "src/lib/components/mavi/MaviComposer.svelte",
+      "src-tauri/src/mavi/wire.rs",
+      "docs/random/m-v-i-w-r-s.txt",
+    ];
+    const ranked = filterRepoFilesWithMatches(paths, "mvi/wrs");
+    expect(ranked[0]?.path).toBe("src-tauri/src/mavi/wire.rs");
+    expect(ranked[0]?.indices.length).toBe("mvi/wrs".length);
   });
 });
 

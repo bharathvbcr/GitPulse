@@ -1,9 +1,10 @@
-import { get, type Readable } from "svelte/store";
+import { get, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { currentHeadTip } from "../stores/headTip";
 import { currentRepoPath, repoStore } from "../stores/repoStore";
 import type { FolderFileListing } from "./explorerFolder";
 import { statusPathKey } from "./fileStatus";
+import { maviClient } from "../mavi/client";
 
 /**
  * The repository file listing (`cmd_list_repo_files`), asked once and shared.
@@ -133,6 +134,112 @@ releaseListingsOfClosedTabs(repoListing, repoStore);
 export const listRepoFiles = repoListing.list;
 export const peekRepoListing = repoListing.peek;
 export const invalidateRepoListing = repoListing.invalidate;
+
+/** Identifies a local checkout or a remote SSH directory for workspace file indexing. */
+export type WorkspaceFileTarget =
+  | { readonly kind: "local"; readonly root: string }
+  | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
+
+/** Canonical cache key (`local:<root>` or `ssh:<host>:<dir>`) with zero cross-target aliasing. */
+export function workspaceTargetKey(target: WorkspaceFileTarget): string {
+  return target.kind === "local"
+    ? `local:${target.root}`
+    : `ssh:${target.host}:${target.dir}`;
+}
+
+export interface WorkspaceFileIndexDeps {
+  listLocal: (root: string, options?: { force?: boolean }) => Promise<readonly string[]>;
+  peekLocal: (root: string) => readonly string[] | null;
+  invalidateLocal: (root?: string) => void;
+  fetchRemote: (host: string, dir: string) => Promise<readonly string[]>;
+}
+
+interface RemoteEntry {
+  promise: Promise<readonly string[]>;
+  list: readonly string[] | null;
+}
+
+/**
+ * Target-aware workspace file index supporting `local:<root>` and `ssh:<host>:<dir>` keys.
+ *
+ * Local targets delegate to the reactive `repoListing` cache. Remote SSH targets
+ * are cached independently under `ssh:<host>:<dir>` (never falling back to local
+ * repo paths), deduplicate concurrent reads, drop failed reads, and bump
+ * `revision` on invalidation so active composers refresh automatically after a
+ * turn modifies remote files.
+ */
+export function createWorkspaceFileIndex(deps: WorkspaceFileIndexDeps) {
+  const remoteEntries = new Map<string, RemoteEntry>();
+  const revisionStore = writable(0);
+
+  return {
+    /** Monotonic counter incremented whenever a target is invalidated. */
+    revision: { subscribe: revisionStore.subscribe } as Readable<number>,
+
+    peek(target: WorkspaceFileTarget): readonly string[] | null {
+      if (target.kind === "local") return deps.peekLocal(target.root);
+      return remoteEntries.get(workspaceTargetKey(target))?.list ?? null;
+    },
+
+    list(target: WorkspaceFileTarget, options: { force?: boolean } = {}): Promise<readonly string[]> {
+      if (target.kind === "local") return deps.listLocal(target.root, options);
+      const key = workspaceTargetKey(target);
+      if (!options.force) {
+        const held = remoteEntries.get(key);
+        if (held) return held.promise;
+      }
+      const entry: RemoteEntry = {
+        list: null,
+        promise: deps.fetchRemote(target.host, target.dir),
+      };
+      entry.promise = entry.promise.then(
+        (list) => {
+          entry.list = list;
+          return list;
+        },
+        (error: unknown) => {
+          if (remoteEntries.get(key) === entry) remoteEntries.delete(key);
+          throw error;
+        },
+      );
+      remoteEntries.delete(key);
+      remoteEntries.set(key, entry);
+      while (remoteEntries.size > MAX_CACHED_LISTINGS) {
+        const oldest = remoteEntries.keys().next();
+        if (oldest.done) break;
+        remoteEntries.delete(oldest.value);
+      }
+      return entry.promise;
+    },
+
+    invalidate(target?: WorkspaceFileTarget): void {
+      if (!target) {
+        deps.invalidateLocal();
+        remoteEntries.clear();
+        revisionStore.update((n) => n + 1);
+        return;
+      }
+      if (target.kind === "local") {
+        deps.invalidateLocal(target.root);
+      } else {
+        remoteEntries.delete(workspaceTargetKey(target));
+      }
+      revisionStore.update((n) => n + 1);
+    },
+  };
+}
+
+const workspaceFileIndex = createWorkspaceFileIndex({
+  listLocal: repoListing.list,
+  peekLocal: repoListing.peek,
+  invalidateLocal: repoListing.invalidate,
+  fetchRemote: (host, dir) => maviClient.listRemoteFiles(host, dir),
+});
+
+export const listWorkspaceFiles = workspaceFileIndex.list;
+export const peekWorkspaceFiles = workspaceFileIndex.peek;
+export const invalidateWorkspaceFiles = workspaceFileIndex.invalidate;
+export const workspaceFileIndexRevision = workspaceFileIndex.revision;
 
 /** Lists files inside a non-git folder through the bounded read-only backend command. */
 export function listFolderFiles(folderPath: string): Promise<FolderFileListing> {

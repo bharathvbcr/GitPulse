@@ -147,6 +147,78 @@ fn quoted_dir(dir: &str) -> String {
     }
 }
 
+/// Crate-visible alias of [`quoted_dir`] for sibling Mavi SSH scripts.
+pub(crate) fn quoted_dir_pub(dir: &str) -> String {
+    quoted_dir(dir)
+}
+
+/// Maximum number of file paths returned by [`list_remote_files`].
+pub(crate) const MAX_REMOTE_FILES: usize = 20_000;
+
+/// Timeout for listing files over SSH.
+const REMOTE_FILES_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Byte cap on stdout read from [`remote_list_files_command`] (4 MiB).
+const MAX_REMOTE_FILES_BYTES: usize = 4 * 1024 * 1024;
+
+/// Builds the bounded POSIX shell command that lists workspace files on an SSH
+/// host as NUL-delimited relative paths. Prefers `git ls-files` inside a Git
+/// repository and falls back to a bounded `find` outside Git.
+pub(crate) fn remote_list_files_command(dir: &str) -> String {
+    in_sh(&format!(
+        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then cd "$top" || exit 97; git --no-optional-locks ls-files --cached --others --exclude-standard -z 2>/dev/null; else find . -maxdepth 8 \( -name .git -o -name node_modules -o -name target \) -prune -o -type f -print0 2>/dev/null; fi; exit 0"#,
+        quoted_dir(dir)
+    ))
+}
+
+/// Parses NUL-delimited relative paths from [`remote_list_files_command`],
+/// rejecting unsafe paths and capping the list at `limit`.
+pub(crate) fn parse_remote_file_list(bytes: &[u8], limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in bytes.split(|b| *b == 0) {
+        if out.len() >= limit {
+            break;
+        }
+        if entry.is_empty() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(entry);
+        let trimmed = raw.strip_prefix("./").unwrap_or(&raw).trim();
+        if trimmed.is_empty() || !super::worktree::safe_relative(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Lists workspace files on an SSH host under `dir` using [`SSH_OPTIONS`],
+/// [`valid_host`], [`valid_remote_dir`], and [`in_sh`] with an explicit timeout
+/// and output cap.
+pub(crate) fn list_remote_files(host: &str, dir: &str) -> Result<Vec<String>, String> {
+    let host = host.trim();
+    let dir = dir.trim();
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_remote_dir(dir) {
+        return Err("That is not a remote directory Mavi accepts here.".into());
+    }
+    let (ok, bytes, _truncated) = run_remote(
+        host,
+        &remote_list_files_command(dir),
+        REMOTE_FILES_DEADLINE,
+        MAX_REMOTE_FILES_BYTES,
+    )?;
+    if !ok && bytes.is_empty() {
+        return Err("Couldn't list files in the remote workspace.".into());
+    }
+    Ok(parse_remote_file_list(&bytes, MAX_REMOTE_FILES))
+}
+
 /// Wraps a POSIX script so the remote login shell (which may be fish or
 /// csh, whose quoting differs) only ever sees `exec sh -c '<script>'`.
 pub(crate) fn in_sh(script: &str) -> String {
@@ -1335,6 +1407,25 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         );
         let out = run_script(&remote_tail_script("/nonexistent/x.jsonl", 10), None);
         assert_eq!(out.status.code(), Some(96));
+    }
+
+    #[test]
+    fn remote_list_files_command_quotes_and_parses_bounded_nul_output() {
+        let cmd = remote_list_files_command("~/my'repo;rm -rf /");
+        assert!(cmd.starts_with("exec sh -c '"));
+        assert!(cmd.contains("git --no-optional-locks ls-files"));
+        assert!(cmd.contains("find . -maxdepth 8"));
+
+        // Rejects invalid host or dir before spawning ssh.
+        assert!(list_remote_files("-oProxyCommand=evil", "/srv/repo").is_err());
+        assert!(list_remote_files("devbox", "relative/dir").is_err());
+
+        let raw = b"./src/main.rs\0src/lib.rs\0../escape.rs\0/abs/path.rs\0src/main.rs\0\0";
+        let parsed = parse_remote_file_list(raw, 10);
+        assert_eq!(parsed, vec!["src/main.rs", "src/lib.rs"]);
+
+        let capped = parse_remote_file_list(b"a.rs\0b.rs\0c.rs\0", 2);
+        assert_eq!(capped, vec!["a.rs", "b.rs"]);
     }
 
     /// Against a real sshd: set `WAYLODE_TEST_MAVI_SSH_HOST` to an ssh alias that

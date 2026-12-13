@@ -8,6 +8,7 @@
  * showing.
  */
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { invalidateWorkspaceFiles } from "../files/repoListing";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
 import {
@@ -497,10 +498,27 @@ class MaviStore {
     }
   }
 
+  #invalidateRemoteIndexIfChanged(record: ThreadRecord, entries: readonly MaviEntry[]): void {
+    if (record.target.kind !== "ssh") return;
+    for (const entry of entries) {
+      if (!entry.line.includes('"mavi_turn_files"')) continue;
+      try {
+        const parsed = JSON.parse(entry.line) as { type?: unknown; moved?: unknown };
+        if (parsed.type === "mavi_turn_files" && Array.isArray(parsed.moved) && parsed.moved.length > 0) {
+          invalidateWorkspaceFiles({ kind: "ssh", host: record.target.host, dir: record.target.dir });
+          return;
+        }
+      } catch {
+        /* ignore malformed lines */
+      }
+    }
+  }
+
   #onEntries(sessionId: string, entries: MaviEntry[]): void {
     const record = this.recordFor(sessionId);
     if (!record) return;
     this.#announceFiles(record, entries);
+    this.#invalidateRemoteIndexIfChanged(record, entries);
     if (this.#loading.has(record.key)) {
       const pending = this.#buffer.get(record.key) ?? [];
       pending.push(...entries);

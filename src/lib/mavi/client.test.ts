@@ -44,6 +44,8 @@ describe("maviClient", () => {
     await maviClient.fileDiff("s", "a.ts");
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
+    await maviClient.listCommands({ repoPath: "/r" });
+    await maviClient.listRemoteFiles("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
@@ -64,6 +66,8 @@ describe("maviClient", () => {
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
+      ["cmd_mavi_list_commands", { request: { repoPath: "/r" } }],
+      ["cmd_mavi_list_remote_files", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
     ]);
   });

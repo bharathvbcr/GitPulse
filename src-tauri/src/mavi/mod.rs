@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub(crate) mod commands;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -922,6 +923,24 @@ pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_probe(host: String, dir: String) -> Result<ssh::MaviProbe, IpcError> {
     off_thread(move || Ok(ssh::probe(&host, &dir))).await
+}
+
+/// Lists unified slash commands and skills across bundled Waylode skills,
+/// local/remote `.claude/` directories, live `system/init` arrays, and Mavi actions.
+#[tauri::command(async)]
+pub async fn cmd_mavi_list_commands(
+    request: commands::ListCommandsRequest,
+) -> Result<Vec<commands::MaviCommandEntry>, IpcError> {
+    off_thread(move || Ok(commands::list_commands(request))).await
+}
+
+/// Lists workspace-relative file paths on a remote SSH host with bounded output.
+#[tauri::command(async)]
+pub async fn cmd_mavi_list_remote_files(
+    host: String,
+    dir: String,
+) -> Result<Vec<String>, IpcError> {
+    off_thread(move || ssh::list_remote_files(&host, &dir).map_err(CommandError::plain)).await
 }
 
 /// Summarizes a Mavi thread's session work with a small model.

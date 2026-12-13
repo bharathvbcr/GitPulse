@@ -463,3 +463,36 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("system/init command, skill, and agent discovery", () => {
+  it("stores bounded slash_commands, skills, and agents from system/init on ThreadState", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        session_id: "sess-1",
+        model: "claude-opus-4-6",
+        slash_commands: ["/compact", "review", "/compact", "  "],
+        skills: ["audit", "explain-code", "audit"],
+        agents: ["reviewer", "debugger"],
+      }),
+    );
+
+    expect(state.slashCommands).toEqual(["/compact", "review"]);
+    expect(state.skills).toEqual(["audit", "explain-code"]);
+    expect(state.agents).toEqual(["reviewer", "debugger"]);
+  });
+
+  it("emits a notice when compact_boundary arrives", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "system", subtype: "compact_boundary" }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "The agent compacted its context.",
+    });
+  });
+});
+
