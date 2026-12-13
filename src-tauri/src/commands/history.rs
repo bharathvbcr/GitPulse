@@ -196,8 +196,7 @@ pub async fn cmd_restack_stack(
             }
             other => Err(CommandError::from(format!(
                 "Unsupported stack restack action '{other}'; expected 'restack', 'resume', or 'abort'"
-            ))
-            .into()),
+            ))),
         }
     })
     .await
