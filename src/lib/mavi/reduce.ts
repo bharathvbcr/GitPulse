@@ -552,6 +552,21 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
+    case "mavi_steer": {
+      const sent = num(line.turn);
+      const turn = sent === null ? Math.max(1, state.turn) : sent + scratchOf(state).turnBase;
+      const attachments = parseUserAttachments(line.attachments);
+      push(state, {
+        kind: "user",
+        id: `steer:${turn}:${uid(state)}`,
+        turn,
+        text: str(line.text) ?? "",
+        at: num(line.at),
+        steered: true,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
+      break;
+    }
     case "mavi_answered": {
       const requestId = str(line.request_id);
       for (const item of state.items) {

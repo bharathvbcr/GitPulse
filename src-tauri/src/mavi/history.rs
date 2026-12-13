@@ -118,6 +118,24 @@ pub(crate) fn load(root: &Path, conversation: &str) -> Result<History, String> {
     Ok(convert(&text, cut))
 }
 
+/// Reads and converts a transcript for a forked thread. Unlike [`load`], a
+/// fork into a new worktree may read a parent transcript saved under another
+/// checkout's project directory.
+pub(crate) fn load_for_fork(root: &Path, conversation: &str) -> Result<History, String> {
+    let path = match locate_claude_transcript_in(&claude_config_dirs(), conversation, Some(root)) {
+        ClaudeTranscriptLocation::Found { path, .. } => path,
+        ClaudeTranscriptLocation::Absent => {
+            return Err("Claude Code saved no conversation with this id.".into())
+        }
+        ClaudeTranscriptLocation::Unknown(why) => {
+            return Err(format!("Couldn't look for the transcript: {why}"))
+        }
+    };
+    let (text, cut) = read_tail(&path, MAX_READ_BYTES)
+        .map_err(|e| format!("Couldn't read the transcript: {e}"))?;
+    Ok(convert(&text, cut))
+}
+
 /// The last `max` bytes of `path`, starting at a line boundary when cut.
 fn read_tail(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
     let mut file = std::fs::File::open(path)?;

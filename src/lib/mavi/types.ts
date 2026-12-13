@@ -14,6 +14,25 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** How queued follow-up prompts flush when the active turn completes. */
+export type MaviQueueMode = "one_by_one" | "merge";
+
+/** Backend-owned queued prompt summary (`MaviQueuedItemSummary` in session.rs). */
+export interface MaviQueuedItemSummary {
+  readonly id: string;
+  readonly text: string;
+  readonly attachment_count: number;
+  readonly attachment_names: readonly string[];
+  readonly queued_at_ms: number;
+}
+
+/** Result of a live steer or queue-promote call (`MaviSteerOutcome` in session.rs). */
+export interface MaviSteerOutcome {
+  readonly mode: "live_steer" | "interrupt_and_send" | "direct_send";
+  readonly seq: number | null;
+  readonly summary: MaviSummary;
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -35,6 +54,12 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Whether the running backend/CLI supports mid-turn live steering over the wire. */
+  readonly supports_live_steer?: boolean;
+  /** Backend-owned queued follow-up turns waiting for the current turn to end. */
+  readonly queue?: readonly MaviQueuedItemSummary[];
+  /** How queued turns are dispatched when the session becomes idle. */
+  readonly queue_mode?: MaviQueueMode;
 }
 
 export interface MaviEntry {
@@ -150,6 +175,8 @@ export interface UserItem {
   text: string;
   at: number | null;
   attachments?: readonly MaviAttachmentInfo[];
+  /** True when injected mid-turn via live wire steering. */
+  steered?: boolean;
 }
 
 export interface AssistantItem {

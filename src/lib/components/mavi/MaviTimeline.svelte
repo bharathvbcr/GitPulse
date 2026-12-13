@@ -19,9 +19,11 @@
     CircleCheck,
     CircleStop,
     CircleX,
+    GitBranch,
     Info,
     LoaderCircle,
     TriangleAlert,
+    Zap,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
@@ -65,10 +67,13 @@
     workSummary = null,
     summarizing = false,
     summaryError = null,
+    canFork = false,
+    forking = false,
     onAnswer,
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
+    onForkTurn,
     onRegenerateSummary,
     onDismissSummary,
   }: {
@@ -84,10 +89,13 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
+    canFork?: boolean;
+    forking?: boolean;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
+    onForkTurn?: (turn: number, mode: "new_worktree" | "same_worktree") => Promise<void> | void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
   } = $props();
@@ -96,6 +104,29 @@
   let lane: HTMLDivElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let openForkTurn = $state<number | null>(null);
+
+  function toggleForkMenu(turn: number) {
+    openForkTurn = openForkTurn === turn ? null : turn;
+  }
+
+  function chooseFork(turn: number, mode: "new_worktree" | "same_worktree") {
+    openForkTurn = null;
+    void onForkTurn?.(turn, mode);
+  }
+
+  function onWindowKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && openForkTurn !== null) {
+      openForkTurn = null;
+    }
+  }
+
+  function onWindowPointerdown(event: PointerEvent) {
+    if (openForkTurn === null) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.(".mavi-fork-wrap")) return;
+    openForkTurn = null;
+  }
 
   let rows = $derived(toRows(thread.items, root));
   /** Every turn's footer totals, in one pass. */
@@ -288,7 +319,13 @@
   }
 </script>
 
-<svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
+<svelte:window
+  onpointerup={onPointerRelease}
+  onpointercancel={onPointerRelease}
+  ontouchend={onPointerRelease}
+  onpointerdown={onWindowPointerdown}
+  onkeydown={onWindowKeydown}
+/>
 
 <div class="mavi-timeline-wrap relative flex-1 min-h-0">
   <!-- Justified: the wheel, touch, pointer and key listeners only observe the
@@ -358,6 +395,11 @@
           {/snippet}
           {#if messageStyle === "editorial"}
             <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
+              {#if row.item.steered}
+                <span class="gp-chip self-start" data-tone="accent">
+                  <Zap size={10} aria-hidden="true" /> Steered live
+                </span>
+              {/if}
               {#if row.item.attachments?.length}
                 <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
               {/if}
@@ -369,6 +411,11 @@
           {:else}
             <div class="mavi-row mavi-user-row">
               <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
+                {#if row.item.steered}
+                  <span class="gp-chip self-start" data-tone="accent">
+                    <Zap size={10} aria-hidden="true" /> Steered live
+                  </span>
+                {/if}
                 {#if row.item.attachments?.length}
                   <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
                 {/if}
@@ -447,6 +494,54 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if canFork && onForkTurn && end.turn >= 1}
+              <span class="mavi-fork-wrap relative ml-auto">
+                <button
+                  type="button"
+                  class="gp-btn mavi-fork-trigger"
+                  data-variant="ghost"
+                  data-size="sm"
+                  data-testid="mavi-fork-turn-btn"
+                  data-turn={end.turn}
+                  disabled={forking}
+                  aria-expanded={openForkTurn === end.turn}
+                  aria-haspopup="menu"
+                  title={`Branch a new thread from Turn ${end.turn}`}
+                  onclick={() => toggleForkMenu(end.turn)}
+                >
+                  <GitBranch size={11} aria-hidden="true" /> Fork from here
+                </button>
+                {#if openForkTurn === end.turn}
+                  <div
+                    class="mavi-fork-popover gp-card shadow-float"
+                    role="menu"
+                    aria-label={`Fork from Turn ${end.turn}`}
+                    style:z-index={LAYERS.MENU}
+                  >
+                    <button
+                      type="button"
+                      class="mavi-fork-option"
+                      role="menuitem"
+                      data-testid="mavi-fork-new-worktree"
+                      onclick={() => chooseFork(end.turn, "new_worktree")}
+                    >
+                      <span class="text-xs font-medium text-textPrimary">Fork in new worktree (keep parent running)</span>
+                      <span class="text-micro text-textMuted">Creates a sibling worktree so both branches run in parallel.</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="mavi-fork-option"
+                      role="menuitem"
+                      data-testid="mavi-fork-same-worktree"
+                      onclick={() => chooseFork(end.turn, "same_worktree")}
+                    >
+                      <span class="text-xs font-medium text-textPrimary">Pause parent and fork here</span>
+                      <span class="text-micro text-textMuted">Stops the parent agent in this worktree, then continues on the branch.</span>
+                    </button>
+                  </div>
+                {/if}
+              </span>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">
@@ -578,5 +673,32 @@
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
+  }
+  .mavi-fork-popover {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    width: 18rem;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background: rgb(var(--c-surface));
+    border: 1px solid var(--gp-edge);
+  }
+  .mavi-fork-option {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    padding: 7px 9px;
+    text-align: left;
+    border-radius: var(--gp-r-sm);
+    transition: background-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-fork-option:hover,
+  .mavi-fork-option:focus-visible {
+    background: rgb(var(--c-surface-hover) / 0.85);
   }
 </style>

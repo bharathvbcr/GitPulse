@@ -673,6 +673,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_send,
+            mavi::cmd_mavi_steer,
+            mavi::cmd_mavi_queue_add,
+            mavi::cmd_mavi_queue_edit,
+            mavi::cmd_mavi_queue_reorder,
+            mavi::cmd_mavi_queue_remove,
+            mavi::cmd_mavi_queue_promote,
+            mavi::cmd_mavi_queue_set_mode,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,

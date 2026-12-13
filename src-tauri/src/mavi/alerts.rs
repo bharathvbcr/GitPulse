@@ -199,6 +199,9 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            supports_live_steer: false,
+            queue: Vec::new(),
+            queue_mode: super::session::MaviQueueMode::OneByOne,
         }
     }
 

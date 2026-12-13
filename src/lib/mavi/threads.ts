@@ -34,6 +34,12 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Parent thread key when this thread was forked from another Mavi thread. */
+  parentThreadKey?: string | null;
+  /** Parent Claude conversation UUID this thread was forked from. */
+  forkedFromConversationId?: string | null;
+  /** 1-based turn number in the parent thread where this branch diverged. */
+  forkedFromTurn?: number | null;
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -81,6 +87,18 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const parentThreadKey =
+        typeof r.parentThreadKey === "string" && r.parentThreadKey.trim().length > 0
+          ? r.parentThreadKey.slice(0, 128)
+          : undefined;
+      const forkedFromConversationId =
+        typeof r.forkedFromConversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.forkedFromConversationId)
+          ? r.forkedFromConversationId
+          : undefined;
+      const forkedFromTurn =
+        typeof r.forkedFromTurn === "number" && Number.isInteger(r.forkedFromTurn) && r.forkedFromTurn >= 1
+          ? r.forkedFromTurn
+          : undefined;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -97,6 +115,9 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(parentThreadKey ? { parentThreadKey } : {}),
+        ...(forkedFromConversationId ? { forkedFromConversationId } : {}),
+        ...(forkedFromTurn !== undefined ? { forkedFromTurn } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }

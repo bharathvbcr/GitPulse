@@ -85,8 +85,11 @@ pub(crate) enum Signal {
     },
     /// The agent's `system/status`, carrying an updated `permissionMode`.
     StatusPermissionMode(String),
-    /// The agent's `system/init`, carrying its conversation id.
-    Init { session_id: String },
+    /// The agent's `system/init`, carrying its conversation id and live-steering capability.
+    Init {
+        session_id: String,
+        supports_live_steer: bool,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -180,9 +183,11 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 value.get("backend").and_then(Value::as_str),
                 Some("codex" | "acp")
             );
+            let supports_live_steer = init_supports_live_steer(&value, is_structured_backend);
             match value.get("session_id").and_then(Value::as_str) {
                 Some(id) if super::ssh::is_uuid(id) => Signal::Init {
                     session_id: id.to_ascii_lowercase(),
+                    supports_live_steer,
                 },
                 Some(id)
                     if is_structured_backend
@@ -194,6 +199,7 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 {
                     Signal::Init {
                         session_id: id.to_owned(),
+                        supports_live_steer: false,
                     }
                 }
                 _ => Signal::None,
@@ -911,6 +917,46 @@ pub(crate) fn interrupt(request_id: &str) -> String {
         .to_string()
 }
 
+/// Probes a Claude Code `system/init` event for live mid-turn wire steering support.
+/// Codex, ACP, and older Claude CLI versions that do not advertise steering degrade cleanly to `false`.
+pub(crate) fn init_supports_live_steer(value: &Value, is_structured_backend: bool) -> bool {
+    if is_structured_backend {
+        return false;
+    }
+    if value
+        .pointer("/capabilities/live_steer")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || value
+            .pointer("/capabilities/mid_turn_steer")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || value
+            .pointer("/capabilities/steer")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || value.get("live_steering").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    for pointer in [
+        "/supported_control_requests",
+        "/control_requests",
+        "/capabilities/control_requests",
+    ] {
+        if let Some(list) = value.pointer(pointer).and_then(Value::as_array) {
+            if list
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| matches!(s, "steer" | "live_steer" | "inject_user_message"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A live permission-mode update sent over the control channel.
 pub(crate) fn set_permission_mode(request_id: &str, mode: &str) -> String {
     json!({
@@ -919,6 +965,46 @@ pub(crate) fn set_permission_mode(request_id: &str, mode: &str) -> String {
         "request": { "subtype": "set_permission_mode", "mode": mode }
     })
     .to_string()
+}
+
+/// A live mid-turn steering guidance message sent over the control channel.
+pub(crate) fn steer(request_id: &str, message: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "steer",
+            "message": { "role": "user", "content": message }
+        }
+    })
+    .to_string()
+}
+
+/// Builds a validated live steering control request with optional attachments,
+/// reusing the same attachment validation and redaction rules as user turns.
+pub(crate) fn steer_with_attachments(
+    request_id: &str,
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    let (user_line, timeline) = user_message_with_attachments(text, attachments, local_root)?;
+    let parsed: Value = serde_json::from_str(&user_line)
+        .map_err(|e| format!("Failed to build steer payload: {e}"))?;
+    let message = parsed
+        .get("message")
+        .cloned()
+        .unwrap_or_else(|| json!({"role": "user", "content": text}));
+    let control = json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "steer",
+            "message": message
+        }
+    })
+    .to_string();
+    Ok((control, timeline))
 }
 
 /// How the person answered a permission request.
@@ -1420,7 +1506,17 @@ mod tests {
         );
         assert_eq!(
             classify(r#"{"type":"system","subtype":"init","session_id":"0D235A3D-03CF-44A9-AD04-EFFB59321456"}"#).0,
-            Signal::Init { session_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into() }
+            Signal::Init {
+                session_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+                supports_live_steer: false,
+            }
+        );
+        assert_eq!(
+            classify(r#"{"type":"system","subtype":"init","session_id":"0D235A3D-03CF-44A9-AD04-EFFB59321456","capabilities":{"live_steer":true}}"#).0,
+            Signal::Init {
+                session_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+                supports_live_steer: true,
+            }
         );
         assert_eq!(
             classify(r#"{"type":"system","subtype":"init","session_id":"../x"}"#).0,

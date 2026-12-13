@@ -35,6 +35,40 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
+  it("round-trips parent-child fork lineage and drops invalid lineage fields", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("parent", { lastActivityAt: 10 }),
+      record("child", {
+        lastActivityAt: 20,
+        parentThreadKey: "parent",
+        forkedFromConversationId: UUID,
+        forkedFromTurn: 3,
+      }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    const child = loaded.find((r) => r.key === "child");
+    expect(child?.parentThreadKey).toBe("parent");
+    expect(child?.forkedFromConversationId).toBe(UUID);
+    expect(child?.forkedFromTurn).toBe(3);
+
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          ...record("bad-lineage"),
+          parentThreadKey: 123,
+          forkedFromConversationId: "not-a-uuid",
+          forkedFromTurn: 0,
+        },
+      ]),
+    );
+    const sanitized = readThreadRecords(storage)[0];
+    expect(sanitized?.parentThreadKey).toBeUndefined();
+    expect(sanitized?.forkedFromConversationId).toBeUndefined();
+    expect(sanitized?.forkedFromTurn).toBeUndefined();
+  });
+
   it("drops unusable records and fields rather than repairing them", () => {
     const storage = new MemoryStorage();
     storage.setItem(

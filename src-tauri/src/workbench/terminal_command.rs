@@ -1106,6 +1106,357 @@ pub fn fork_resume_for_checkout(
     )
 }
 
+/// Where to stop when slicing a parent Claude `.jsonl` transcript for a turn-level fork.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptSliceTarget {
+    /// Keep turns `1..=turn` (1-based, matching Mavi's timeline turn numbering).
+    TurnNumber(u32),
+    /// Keep everything up through the turn identified by `uuid` (matching an entry's
+    /// `uuid` or `message.id`).
+    TurnUuid(String),
+}
+
+/// Returns true when a Claude Code `.jsonl` transcript entry opens a new user turn.
+/// Mirrors `mavi::history::extract_prompt` so turn numbers match the Mavi timeline.
+fn is_transcript_user_turn(entry: &serde_json::Value) -> bool {
+    if entry.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+        return false;
+    }
+    if entry
+        .get("isSidechain")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || entry.get("isMeta").and_then(serde_json::Value::as_bool) == Some(true)
+        || entry
+            .get("isCompactSummary")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        return false;
+    }
+    let Some(content) = entry.pointer("/message/content") else {
+        return false;
+    };
+    let (text, has_image) = match content {
+        serde_json::Value::String(s) => (s.clone(), false),
+        serde_json::Value::Array(blocks) => {
+            if blocks
+                .iter()
+                .any(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result"))
+            {
+                return false;
+            }
+            let mut texts = Vec::new();
+            let mut saw_image = false;
+            for block in blocks {
+                match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(serde_json::Value::as_str) {
+                            texts.push(t);
+                        }
+                    }
+                    Some("image") => saw_image = true,
+                    _ => {}
+                }
+            }
+            (texts.join("\n"), saw_image)
+        }
+        _ => return false,
+    };
+    let trimmed = text.trim();
+    if trimmed.starts_with("<command-")
+        || trimmed.starts_with("<local-command")
+        || trimmed.starts_with("<bash-")
+        || trimmed.starts_with("Caveat:")
+        || trimmed.starts_with("[Request interrupted")
+    {
+        return false;
+    }
+    !trimmed.is_empty() || has_image
+}
+
+/// Validates that a sliced `.jsonl` transcript exists, is non-empty, and every
+/// non-empty line parses as a JSON object.
+pub fn validate_sliced_claude_transcript(path: &Path) -> Result<usize, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Could not read sliced Claude transcript {}: {e}",
+            path.display()
+        )
+    })?;
+    let mut count = 0usize;
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "Sliced Claude transcript {} failed validation at line {}: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        if !parsed.is_object() {
+            return Err(format!(
+                "Sliced Claude transcript {} line {} is not a JSON object.",
+                path.display(),
+                idx + 1
+            ));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!(
+            "Sliced Claude transcript {} is empty.",
+            path.display()
+        ));
+    }
+    Ok(count)
+}
+
+/// Copies a parent Claude `.jsonl` transcript up to `target` (a 1-based turn number
+/// or a turn UUID) into a new unused session UUID, without ever mutating the parent
+/// transcript file in place.
+///
+/// The sliced file is written into `checkout`'s Claude project directory (or the
+/// parent's project directory when `checkout` is `None`) and validated before returning.
+pub(crate) fn slice_claude_transcript_with(
+    dirs: &crate::workbench::conversation::ClaudeConfigDirs,
+    source_session_id: &str,
+    target_session_id: &str,
+    target: &TranscriptSliceTarget,
+    checkout: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    let source = source_session_id.trim();
+    if !is_canonical_uuid(source) {
+        return Err(format!(
+            "Transcript slicing requires a canonical source session UUID, got {source:?}."
+        ));
+    }
+    let dest_id = target_session_id.trim();
+    if !is_canonical_uuid(dest_id) {
+        return Err(format!(
+            "Transcript slicing requires a canonical target session UUID, got {dest_id:?}."
+        ));
+    }
+    let source = source.to_ascii_lowercase();
+    let dest_id = dest_id.to_ascii_lowercase();
+    if source == dest_id {
+        return Err("Sliced target session_id must differ from the source session_id.".into());
+    }
+    match target {
+        TranscriptSliceTarget::TurnNumber(0) => {
+            return Err("Target fork turn must be at least 1.".into());
+        }
+        TranscriptSliceTarget::TurnUuid(uuid) => {
+            let trimmed = uuid.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err("Target turn UUID must be a non-empty identifier.".into());
+            }
+        }
+        TranscriptSliceTarget::TurnNumber(_) => {}
+    }
+
+    let source_path = match crate::workbench::conversation::locate_claude_transcript_in(
+        dirs, &source, checkout,
+    ) {
+        crate::workbench::conversation::ClaudeTranscriptLocation::Found { path, .. } => path,
+        crate::workbench::conversation::ClaudeTranscriptLocation::Absent => {
+            return Err(format!(
+                "Cannot fork conversation: no saved Claude Code transcript found for {source}."
+            ));
+        }
+        crate::workbench::conversation::ClaudeTranscriptLocation::Unknown(why) => {
+            return Err(format!(
+                "Could not locate saved Claude Code transcript for {source}: {why}"
+            ));
+        }
+    };
+
+    crate::workbench::conversation::verify_unused_claude_session_in(dirs, &dest_id)?;
+
+    let raw = std::fs::read_to_string(&source_path).map_err(|e| {
+        format!(
+            "Could not read parent Claude transcript {}: {e}",
+            source_path.display()
+        )
+    })?;
+
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut turns_seen: u32 = 0;
+    let mut matched_target = false;
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut entry: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "Parent Claude transcript contains invalid JSON at line {}: {e}",
+                idx + 1
+            )
+        })?;
+        if !entry.is_object() {
+            return Err(format!(
+                "Parent Claude transcript line {} is not a JSON object.",
+                idx + 1
+            ));
+        }
+
+        let opens_turn = is_transcript_user_turn(&entry);
+
+        match target {
+            TranscriptSliceTarget::TurnNumber(max_turn) => {
+                if opens_turn {
+                    if turns_seen >= *max_turn {
+                        break;
+                    }
+                    turns_seen += 1;
+                    if turns_seen == *max_turn {
+                        matched_target = true;
+                    }
+                }
+            }
+            TranscriptSliceTarget::TurnUuid(want_uuid) => {
+                let want = want_uuid.trim();
+                if matched_target && opens_turn {
+                    break;
+                }
+                let entry_uuid = entry.get("uuid").and_then(serde_json::Value::as_str);
+                let msg_id = entry
+                    .pointer("/message/id")
+                    .and_then(serde_json::Value::as_str);
+                if entry_uuid.is_some_and(|u| u.eq_ignore_ascii_case(want))
+                    || msg_id.is_some_and(|id| id.eq_ignore_ascii_case(want))
+                {
+                    matched_target = true;
+                }
+            }
+        }
+
+        if let Some(obj) = entry.as_object_mut() {
+            if obj.contains_key("sessionId") {
+                obj.insert(
+                    "sessionId".to_owned(),
+                    serde_json::Value::String(dest_id.clone()),
+                );
+            }
+        }
+        let serialized = serde_json::to_string(&entry).map_err(|e| {
+            format!(
+                "Could not serialize sliced transcript line {}: {e}",
+                idx + 1
+            )
+        })?;
+        kept_lines.push(serialized);
+    }
+
+    if !matched_target {
+        return Err(match target {
+            TranscriptSliceTarget::TurnNumber(n) => format!(
+                "Cannot fork from turn {n}: parent transcript only contains {turns_seen} turns."
+            ),
+            TranscriptSliceTarget::TurnUuid(u) => {
+                format!("Cannot fork: turn UUID {u:?} was not found in the parent transcript.")
+            }
+        });
+    }
+    if kept_lines.is_empty() {
+        return Err("Cannot fork: sliced transcript contained no entries.".into());
+    }
+
+    let dest_dir = match checkout {
+        Some(co) => {
+            let config_root = source_path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .or_else(|| dirs.dirs.first().cloned())
+                .ok_or_else(|| {
+                    "Could not determine Claude Code config directory for sliced transcript."
+                        .to_string()
+                })?;
+            let canon = co.canonicalize().unwrap_or_else(|_| co.to_path_buf());
+            let project_name = crate::workbench::conversation::claude_project_dir_name(&canon);
+            config_root.join("projects").join(project_name)
+        }
+        None => source_path
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Parent transcript path has no parent directory.".to_string())?,
+    };
+
+    std::fs::create_dir_all(&dest_dir).map_err(|e| {
+        format!(
+            "Could not create Claude project directory {}: {e}",
+            dest_dir.display()
+        )
+    })?;
+
+    let dest_path = dest_dir.join(format!("{dest_id}.jsonl"));
+    let tmp_path = dest_dir.join(format!(".{dest_id}.jsonl.tmp"));
+    let mut payload = kept_lines.join("\n");
+    payload.push('\n');
+
+    std::fs::write(&tmp_path, payload.as_bytes()).map_err(|e| {
+        format!(
+            "Could not write sliced transcript {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(err) = validate_sliced_claude_transcript(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, &dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "Could not finalize sliced transcript {}: {e}",
+            dest_path.display()
+        )
+    })?;
+    Ok(dest_path)
+}
+
+/// Copies a parent Claude `.jsonl` transcript up to `target_turn_uuid` into a new
+/// unused `target_session_id` before invoking [`fork_resume_for_checkout`].
+pub fn slice_claude_transcript_to_turn_uuid(
+    source_session_id: &str,
+    target_session_id: &str,
+    target_turn_uuid: &str,
+    checkout: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    let dirs = crate::workbench::conversation::claude_config_dirs();
+    slice_claude_transcript_with(
+        &dirs,
+        source_session_id,
+        target_session_id,
+        &TranscriptSliceTarget::TurnUuid(target_turn_uuid.to_owned()),
+        checkout,
+    )
+}
+
+/// Copies a parent Claude `.jsonl` transcript through 1-based `max_turn` into a new
+/// unused `target_session_id` before invoking [`fork_resume_for_checkout`].
+pub fn slice_claude_transcript_up_to_turn(
+    source_session_id: &str,
+    target_session_id: &str,
+    max_turn: u32,
+    checkout: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    let dirs = crate::workbench::conversation::claude_config_dirs();
+    slice_claude_transcript_with(
+        &dirs,
+        source_session_id,
+        target_session_id,
+        &TranscriptSliceTarget::TurnNumber(max_turn),
+        checkout,
+    )
+}
+
 fn is_shell_program(program: Option<&str>) -> bool {
     let trimmed = program.map(str::trim).unwrap_or_default();
     if trimmed.is_empty() {
@@ -4491,5 +4842,104 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn slice_claude_transcript_by_turn_number_and_uuid_preserves_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".claude");
+        let checkout = dir.path().join("repo-worktree");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let project_name = crate::workbench::conversation::claude_project_dir_name(&checkout);
+        let project_dir = config_dir.join("projects").join(&project_name);
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let source_id = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let target_turn1_id = "11111111-2222-4333-8444-555555555555";
+        let target_uuid_id = "22222222-3333-4444-8555-666666666666";
+
+        let original_lines = [
+            serde_json::json!({"type": "user", "uuid": "u-1", "sessionId": source_id, "message": {"role": "user", "content": "Turn 1 prompt"}}),
+            serde_json::json!({"type": "assistant", "uuid": "a-1", "sessionId": source_id, "message": {"id": "m-1", "content": [{"type": "text", "text": "Turn 1 answer"}]}}),
+            serde_json::json!({"type": "user", "uuid": "u-2", "sessionId": source_id, "message": {"role": "user", "content": "Turn 2 prompt"}}),
+            serde_json::json!({"type": "assistant", "uuid": "a-2", "sessionId": source_id, "message": {"id": "m-2", "content": [{"type": "text", "text": "Turn 2 answer"}]}}),
+            serde_json::json!({"type": "user", "uuid": "u-3", "sessionId": source_id, "message": {"role": "user", "content": "Turn 3 prompt"}}),
+            serde_json::json!({"type": "assistant", "uuid": "a-3", "sessionId": source_id, "message": {"id": "m-3", "content": [{"type": "text", "text": "Turn 3 answer"}]}}),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+
+        let source_path = project_dir.join(format!("{source_id}.jsonl"));
+        std::fs::write(&source_path, &original_lines).unwrap();
+
+        let dirs = crate::workbench::conversation::ClaudeConfigDirs {
+            candidates: vec![config_dir.clone()],
+            home_known: true,
+        };
+
+        // Slice up to turn 1
+        let sliced_path = super::slice_claude_transcript_with(
+            &dirs,
+            source_id,
+            target_turn1_id,
+            &super::TranscriptSliceTarget::TurnNumber(1),
+            Some(&checkout),
+        )
+        .expect("turn 1 slice succeeds");
+        assert_eq!(
+            super::validate_sliced_claude_transcript(&sliced_path).unwrap(),
+            2
+        );
+        let sliced_text = std::fs::read_to_string(&sliced_path).unwrap();
+        assert!(sliced_text.contains("Turn 1 prompt"));
+        assert!(sliced_text.contains("Turn 1 answer"));
+        assert!(!sliced_text.contains("Turn 2 prompt"));
+        assert!(sliced_text.contains(target_turn1_id));
+
+        // Parent transcript must be completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(&source_path).unwrap(),
+            original_lines
+        );
+
+        // Slice by turn UUID ("u-2") keeps turns 1 and 2, drops turn 3.
+        let sliced_uuid_path = super::slice_claude_transcript_with(
+            &dirs,
+            source_id,
+            target_uuid_id,
+            &super::TranscriptSliceTarget::TurnUuid("u-2".into()),
+            Some(&checkout),
+        )
+        .expect("uuid slice succeeds");
+        assert_eq!(
+            super::validate_sliced_claude_transcript(&sliced_uuid_path).unwrap(),
+            4
+        );
+        let uuid_text = std::fs::read_to_string(&sliced_uuid_path).unwrap();
+        assert!(uuid_text.contains("Turn 2 answer"));
+        assert!(!uuid_text.contains("Turn 3 prompt"));
+
+        // Reusing an existing target session UUID is refused.
+        assert!(super::slice_claude_transcript_with(
+            &dirs,
+            source_id,
+            target_turn1_id,
+            &super::TranscriptSliceTarget::TurnNumber(1),
+            Some(&checkout),
+        )
+        .is_err());
+
+        // Out-of-range turn is refused.
+        assert!(super::slice_claude_transcript_with(
+            &dirs,
+            source_id,
+            "33333333-4444-4555-8666-777777777777",
+            &super::TranscriptSliceTarget::TurnNumber(9),
+            Some(&checkout),
+        )
+        .is_err());
     }
 }

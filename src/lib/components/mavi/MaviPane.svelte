@@ -23,6 +23,8 @@
   import {
     ArrowRightLeft,
     Columns2,
+    CornerUpLeft,
+    GitBranch,
     Laptop,
     MessagesSquare,
     PanelLeftClose,
@@ -38,6 +40,8 @@
     X,
   } from "@lucide/svelte";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
+  import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
+  import { reportFailure } from "../../stores/mutationOutcome";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
@@ -52,7 +56,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviQueueMode } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
@@ -116,6 +120,8 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let forking = $state(false);
+  let headerForkMenuOpen = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
@@ -178,6 +184,7 @@
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
+    headerForkMenuOpen = false;
   }
 
   // A different thread in this pane (the rail, a toast's "Open") starts clean.
@@ -448,6 +455,19 @@
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
+  let parentRecord = $derived(record?.parentThreadKey ? maviStore.record(record.parentThreadKey) : undefined);
+  let activeQueueMode = $derived<MaviQueueMode>(
+    (record ? maviStore.queueModes[record.key] : undefined) ?? summary?.queue_mode ?? "one_by_one",
+  );
+  let canFork = $derived(
+    Boolean(
+      record &&
+        record.target.kind === "local" &&
+        !moved &&
+        (!summary || summary.backend === "claude") &&
+        (record.conversationId || summary?.conversation_id || thread?.conversationId),
+    ),
+  );
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
@@ -536,6 +556,72 @@
     target?.focus({ preventScroll: true });
   }
 
+  async function handleFork(turn: number | null, mode: "new_worktree" | "same_worktree") {
+    if (!record || !root || forking) return;
+    headerForkMenuOpen = false;
+    forking = true;
+    try {
+      let targetRepoPath = root;
+      if (mode === "new_worktree") {
+        const slug = slugFromMessage(`${record.title}${turn ? ` turn ${turn}` : " branch"}`);
+        const plan = planWorktree(root, slug);
+        if (!plan) {
+          toastStore.warning("Couldn't work out where to put a sibling worktree for this repository.");
+          return;
+        }
+        const outcome = await repoStore.addWorktree(
+          {
+            targetPath: plan.path,
+            newBranch: plan.branch,
+            startPoint: null,
+            detach: false,
+            cowCaches: true,
+            runHooks: false,
+            zeroCopyDevmap: false,
+            seedDevmap: true,
+            sparsePaths: null,
+          },
+          repoStore.captureTarget() ?? undefined,
+          true,
+        );
+        if (!outcome.ok) {
+          reportFailure(outcome, "Couldn't create a sibling worktree for the forked branch.");
+          return;
+        }
+        targetRepoPath = outcome.output?.path ?? plan.path;
+      }
+      await maviStore.forkThread({
+        parentKey: record.key,
+        repoPath: targetRepoPath,
+        forkAtTurn: turn,
+        pauseParentForSameWorktree: mode === "same_worktree",
+        ...(mode === "same_worktree" ? { paneId } : {}),
+      });
+    } catch (e) {
+      toastStore.warning(`Couldn't fork thread: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      forking = false;
+    }
+  }
+
+  $effect(() => {
+    if (!headerForkMenuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") headerForkMenuOpen = false;
+    };
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(".mavi-head-fork-wrap")) return;
+      headerForkMenuOpen = false;
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointer);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointer);
+    };
+  });
+
   async function resume() {
     if (!record || resuming) return;
     resuming = true;
@@ -617,11 +703,72 @@
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            {#if parentRecord}
+              <button
+                type="button"
+                class="mavi-parent-link inline-flex items-center gap-1 text-accent hover:underline shrink-0"
+                data-testid="mavi-parent-link"
+                title={`Jump to parent thread: ${parentRecord.title}`}
+                onclick={() => void open(parentRecord.key)}
+              >
+                <CornerUpLeft size={10} aria-hidden="true" />
+                <span class="truncate max-w-[14rem]">
+                  from {parentRecord.title}{record.forkedFromTurn ? ` · Turn ${record.forkedFromTurn}` : ""}
+                </span>
+              </button>
+            {:else if record.forkedFromTurn}
+              <span>· forked from Turn {record.forkedFromTurn}</span>
+            {/if}
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          {#if canFork}
+            <span class="mavi-head-fork-wrap relative">
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-fork-thread-btn"
+                disabled={forking}
+                aria-expanded={headerForkMenuOpen}
+                aria-haspopup="menu"
+                title="Fork this thread into a new branch"
+                onclick={() => (headerForkMenuOpen = !headerForkMenuOpen)}
+              >
+                <GitBranch size={11} aria-hidden="true" /> <span class="mavi-head-label">Fork thread</span>
+              </button>
+              {#if headerForkMenuOpen}
+                <div
+                  class="mavi-head-fork-popover gp-card shadow-float"
+                  role="menu"
+                  aria-label="Fork thread"
+                  style:z-index={LAYERS.MENU}
+                >
+                  <button
+                    type="button"
+                    class="mavi-head-fork-option"
+                    role="menuitem"
+                    onclick={() => void handleFork(null, "new_worktree")}
+                  >
+                    <span class="text-xs font-medium text-textPrimary">Fork in new worktree (keep parent running)</span>
+                    <span class="text-micro text-textMuted">Creates a sibling worktree so both branches run in parallel.</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="mavi-head-fork-option"
+                    role="menuitem"
+                    onclick={() => void handleFork(null, "same_worktree")}
+                  >
+                    <span class="text-xs font-medium text-textPrimary">Pause parent and fork here</span>
+                    <span class="text-micro text-textMuted">Stops the parent agent in this worktree, then continues on the branch.</span>
+                  </button>
+                </div>
+              {/if}
+            </span>
+          {/if}
           {#if record.target.kind === "local"}
             <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />
@@ -764,6 +911,9 @@
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
+          {canFork}
+          {forking}
+          onForkTurn={(turn, mode) => handleFork(turn, mode)}
         />
       {/key}
       {#if maviStore.errors[record.key]}
@@ -781,6 +931,9 @@
             {working}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
+            queuedItems={maviStore.queuedItems[record.key] ?? []}
+            queueMode={activeQueueMode}
+            supportsLiveSteer={summary?.supports_live_steer ?? false}
             pendingApprovals={offScreenApprovals}
             draft={maviStore.drafts[record.key] ?? ""}
             attachments={maviStore.draftAttachments[record.key] ?? []}
@@ -803,8 +956,14 @@
             onSlashAction={handleSlashAction}
             onPickAgentModel={handlePickAgentModel}
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
+            onSteer={(text, attachments) => maviStore.steer(record.key, text, attachments).then(() => {})}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+            onQueueEdit={(itemId, text) => maviStore.editQueued(record.key, itemId, text)}
+            onQueueReorder={(itemId, toIndex) => maviStore.reorderQueued(record.key, itemId, toIndex)}
+            onQueueRemove={(itemId) => maviStore.removeQueued(record.key, itemId)}
+            onQueuePromote={(itemId) => maviStore.promoteQueued(record.key, itemId).then(() => {})}
+            onQueueModeChange={(mode) => maviStore.setQueueMode(record.key, mode)}
             onReviewApproval={reviewApproval}
           />
         {/key}
@@ -943,5 +1102,32 @@
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-head-fork-popover {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    width: 18rem;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background: rgb(var(--c-surface));
+    border: 1px solid var(--gp-edge);
+  }
+  .mavi-head-fork-option {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    padding: 7px 9px;
+    text-align: left;
+    border-radius: var(--gp-r-sm);
+    transition: background-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-head-fork-option:hover,
+  .mavi-head-fork-option:focus-visible {
+    background: rgb(var(--c-surface-hover) / 0.85);
   }
 </style>

@@ -33,6 +33,9 @@ import {
 import type {
   MaviAttachmentDraft,
   MaviEntry,
+  MaviQueueMode,
+  MaviQueuedItemSummary,
+  MaviSteerOutcome,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -196,13 +199,33 @@ export interface NewThreadOptions {
   paneId?: string;
 }
 
+export interface ForkThreadOptions {
+  parentKey: string;
+  /** Target local repo/worktree path where the forked child will run. */
+  repoPath: string;
+  /** Optional 1-based turn number to slice the parent transcript at. */
+  forkAtTurn?: number | null;
+  /** When true, stop the live parent in the same worktree and wait for exit first. */
+  pauseParentForSameWorktree?: boolean;
+  /** Optional explicit title for the forked branch. */
+  title?: string;
+  /** Optional pane id; when omitted and keeping parent running, opens in a split pane when room exists. */
+  paneId?: string;
+  /** Whether bypass mode was already acknowledged on the parent thread. */
+  acknowledged?: boolean;
+}
+
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
-  /** Messages written while a turn runs, sent in order when it ends. */
+  /** Backend-synced queued turn summaries per thread. */
+  queuedItems = $state<Record<string, MaviQueuedItemSummary[]>>({});
+  /** Backend-synced queue flush mode (`one_by_one` or `merge`) per thread. */
+  queueModes = $state<Record<string, MaviQueueMode>>({});
+  /** Messages written while a turn runs (synced from backend queue for draft recovery & compatibility). */
   queues = $state<Record<string, string[]>>({});
-  /** Attachments queued in strict index lockstep with `queues`. */
+  /** Attachments queued in lockstep with `queues`. */
   queuedAttachments = $state<Record<string, MaviAttachmentDraft[][]>>({});
   /** Unsent composer text per thread, so switching threads never moves it. */
   drafts = $state<Record<string, string>>({});
@@ -228,7 +251,6 @@ class MaviStore {
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
-  #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
 
@@ -446,9 +468,31 @@ class MaviStore {
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
-      if (summary.phase === "ended") this.#returnQueue(record.key);
+      if (summary.queue_mode) {
+        this.queueModes[record.key] = summary.queue_mode;
+      }
+      if (summary.phase === "ended") {
+        if (summary.queue && summary.queue.length > 0 && !(this.queues[record.key]?.length)) {
+          this.queues[record.key] = summary.queue.map((item) => item.text);
+        }
+        delete this.queuedItems[record.key];
+        this.#returnQueue(record.key);
+      } else if (summary.queue !== undefined) {
+        this.#syncQueueFromSummary(record.key, summary.queue);
+      }
     }
+  }
+
+  #syncQueueFromSummary(key: string, items: readonly MaviQueuedItemSummary[]): void {
+    if (items.length > 0) {
+      this.queuedItems[key] = [...items];
+      this.queues[key] = items.map((item) => item.text);
+    } else {
+      delete this.queuedItems[key];
+      delete this.queues[key];
+      delete this.queuedAttachments[key];
+    }
+    this.#saveUnsent();
   }
 
   /**
@@ -475,6 +519,7 @@ class MaviStore {
     }
     delete this.queues[key];
     delete this.queuedAttachments[key];
+    delete this.queuedItems[key];
     this.#saveUnsent();
   }
 
@@ -738,24 +783,160 @@ class MaviStore {
     return key;
   }
 
-  /** Sends now when the agent is between turns, otherwise queues. */
+  /**
+   * Forks an existing local Claude thread from a specific completed turn (or
+   * the whole conversation when `forkAtTurn` is omitted) into a new thread
+   * record. Preserves parent-child lineage and replays the forked history.
+   */
+  async forkThread(options: ForkThreadOptions): Promise<string> {
+    const parent = this.record(options.parentKey);
+    if (!parent) throw new Error("Parent thread no longer exists.");
+    if (parent.target.kind !== "local") {
+      throw new Error("Turn branching is currently supported only for local Claude threads.");
+    }
+    const parentSummary = this.summaryOf(parent);
+    const parentConvId =
+      parent.conversationId ??
+      parentSummary?.conversation_id ??
+      this.timelines[parent.key]?.conversationId ??
+      null;
+    if (!parentConvId) {
+      throw new Error("Wait for the parent thread to establish a Claude conversation before forking.");
+    }
+
+    const threadKey = newKey();
+    const forkAtTurn =
+      typeof options.forkAtTurn === "number" && Number.isInteger(options.forkAtTurn) && options.forkAtTurn >= 1
+        ? options.forkAtTurn
+        : undefined;
+    const request: StartRequest = {
+      repoPath: options.repoPath,
+      mode: parent.mode as MaviModeId,
+      threadKey,
+      forkFromConversationId: parentConvId,
+      ...(forkAtTurn !== undefined ? { forkAtTurn } : {}),
+      ...(options.pauseParentForSameWorktree ? { pauseParentForSameWorktree: true } : {}),
+      ...(parent.model ? { model: parent.model } : {}),
+      ...(options.acknowledged || parent.mode === "bypass" ? { acknowledged: true } : {}),
+    };
+
+    const summary = await maviClient.start(request);
+    const now = Date.now();
+    const defaultTitle = forkAtTurn
+      ? `${parent.title} (from Turn ${forkAtTurn})`
+      : `${parent.title} (branch)`;
+    const record: ThreadRecord = {
+      key: threadKey,
+      sessionId: summary.id,
+      title: (options.title?.trim() || defaultTitle).slice(0, 200),
+      target: summary.target,
+      mode: summary.mode || parent.mode,
+      model: summary.model ?? parent.model,
+      conversationId: summary.conversation_id,
+      createdAt: now,
+      lastActivityAt: now,
+      seenAt: now,
+      movedToTerminalAt: null,
+      parentThreadKey: parent.key,
+      forkedFromConversationId: parentConvId,
+      ...(forkAtTurn !== undefined ? { forkedFromTurn: forkAtTurn } : {}),
+    };
+    this.records = [record, ...this.records];
+    this.summaries[summary.id] = summary;
+    this.timelines[record.key] = emptyThread();
+    this.#persist();
+
+    if (options.paneId) {
+      this.#place(record.key, options.paneId);
+    } else if (!options.pauseParentForSameWorktree && this.panes.length < MAX_MAVI_PANES) {
+      const splitId = await this.split(null);
+      this.#place(record.key, splitId ?? undefined);
+    } else {
+      this.#place(record.key, this.focusedPaneId);
+    }
+
+    await this.#load(record);
+    return record.key;
+  }
+
+  /** Sends now when the agent is between turns, otherwise enqueues on the backend session. */
   async send(key: string, text: string, attachments?: readonly MaviAttachmentDraft[]): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
-    const summary = this.summaries[record.sessionId];
-    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
-      this.queues[key] = [...(this.queues[key] ?? []), text];
-      this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
-      this.#saveUnsent();
-      return;
-    }
     const shared = this.sharedContext[key] ?? [];
     const outgoing = composeWithSharedContext(text, shared);
     const inputs = toAttachmentInputs(items);
+    const summary = this.summaries[record.sessionId];
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      const updated = inputs.length > 0
+        ? await maviClient.queueAdd(record.sessionId, outgoing, inputs)
+        : await maviClient.queueAdd(record.sessionId, outgoing);
+      this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
+      this.#dropDelivered(key, shared);
+      this.#onSummary(updated);
+      return;
+    }
     if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
     else await maviClient.send(record.sessionId, outgoing);
     this.#dropDelivered(key, shared);
+  }
+
+  /** Steers a running turn live over the wire, or falls back to interrupt-and-send. */
+  async steer(
+    key: string,
+    text: string,
+    attachments?: readonly MaviAttachmentDraft[],
+  ): Promise<MaviSteerOutcome> {
+    const record = this.record(key);
+    if (!record?.sessionId) throw new Error("Resume this thread before steering.");
+    const items = [...(attachments ?? [])];
+    const shared = this.sharedContext[key] ?? [];
+    const outgoing = composeWithSharedContext(text, shared);
+    const inputs = toAttachmentInputs(items);
+    const outcome = inputs.length > 0
+      ? await maviClient.steer(record.sessionId, outgoing, inputs)
+      : await maviClient.steer(record.sessionId, outgoing);
+    this.#dropDelivered(key, shared);
+    this.#onSummary(outcome.summary);
+    return outcome;
+  }
+
+  async editQueued(key: string, itemId: string, text: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.queueEdit(record.sessionId, itemId, text);
+    this.#onSummary(updated);
+  }
+
+  async reorderQueued(key: string, itemId: string, toIndex: number): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.queueReorder(record.sessionId, itemId, toIndex);
+    this.#onSummary(updated);
+  }
+
+  async removeQueued(key: string, itemId: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.queueRemove(record.sessionId, itemId);
+    this.#onSummary(updated);
+  }
+
+  async promoteQueued(key: string, itemId: string): Promise<MaviSteerOutcome | null> {
+    const record = this.record(key);
+    if (!record?.sessionId) return null;
+    const outcome = await maviClient.queuePromote(record.sessionId, itemId);
+    this.#onSummary(outcome.summary);
+    return outcome;
+  }
+
+  async setQueueMode(key: string, mode: MaviQueueMode): Promise<void> {
+    const record = this.record(key);
+    this.queueModes[key] = mode;
+    if (!record?.sessionId) return;
+    const updated = await maviClient.queueSetMode(record.sessionId, mode);
+    this.#onSummary(updated);
   }
 
   /**
@@ -824,6 +1005,14 @@ class MaviStore {
   }
 
   unqueue(key: string, index: number): void {
+    const backendItems = this.queuedItems[key];
+    const item = backendItems?.[index];
+    if (item) {
+      void this.removeQueued(key, item.id).catch((error) => {
+        this.errors[key] = error instanceof Error ? error.message : String(error);
+      });
+      return;
+    }
     const queue = this.queues[key];
     if (!queue) return;
     this.queues[key] = queue.filter((_, i) => i !== index);
@@ -832,40 +1021,6 @@ class MaviStore {
       this.queuedAttachments[key] = queuedAtts.filter((_, i) => i !== index);
     }
     this.#saveUnsent();
-  }
-
-  async #flushQueue(key: string): Promise<void> {
-    if (this.#flushing.has(key)) return;
-    const queue = this.queues[key];
-    const record = this.record(key);
-    if (!queue?.length || !record?.sessionId) return;
-    const queuedAtts = this.queuedAttachments[key] ?? [];
-    this.#flushing.add(key);
-    try {
-      // All queued messages go as one turn, in the order they were written.
-      const text = queue.filter((q) => q.trim().length > 0).join("\n\n");
-      const mergedAtts = mergeAttachments([], queuedAtts.flat()).items;
-      this.queues[key] = [];
-      this.queuedAttachments[key] = [];
-      const shared = this.sharedContext[key] ?? [];
-      const outgoing = composeWithSharedContext(text, shared);
-      const inputs = toAttachmentInputs(mergedAtts);
-      if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
-      else await maviClient.send(record.sessionId, outgoing);
-      this.#dropDelivered(key, shared);
-      delete this.errors[key];
-      this.#saveUnsent();
-    } catch (error) {
-      // Not sent (a turn the agent started itself, say): the messages go back
-      // to the front of the queue, ahead of anything written since.
-      this.queues[key] = [...queue, ...(this.queues[key] ?? [])];
-      const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
-      this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
-      this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
-    } finally {
-      this.#flushing.delete(key);
-    }
   }
 
   async answer(key: string, requestId: string, decision: "allow" | "deny", message?: string): Promise<void> {
@@ -982,6 +1137,8 @@ class MaviStore {
     delete this.timelines[key];
     delete this.queues[key];
     delete this.queuedAttachments[key];
+    delete this.queuedItems[key];
+    delete this.queueModes[key];
     delete this.drafts[key];
     delete this.draftAttachments[key];
     delete this.sharedContext[key];

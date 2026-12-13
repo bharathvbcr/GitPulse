@@ -8,7 +8,7 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, GitBranch, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
@@ -28,26 +28,85 @@
 
   let query = $state("");
 
+  interface RailEntry {
+    record: ThreadRecord;
+    depth: number;
+    parentLabel: string | null;
+  }
+
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
+    const matched: ThreadRecord[] = [];
     for (const record of maviStore.records) {
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const forkText = record.forkedFromTurn ? `turn ${record.forkedFromTurn} branch fork` : "";
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${forkText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
-      const key = `${record.target.kind}:${label}`;
-      const group = byTarget.get(key) ?? { label, ssh: record.target.kind === "ssh", records: [] };
-      group.records.push(record);
-      byTarget.set(key, group);
+      matched.push(record);
     }
-    // Each status once, not once per comparison.
+
     const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
-    for (const group of byTarget.values()) {
-      group.records.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
+    const sortRecords = (list: ThreadRecord[]) =>
+      list.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
+
+    const visibleByKey = new Map(matched.map((r) => [r.key, r]));
+    const childrenByParent = new Map<string, ThreadRecord[]>();
+    const roots: ThreadRecord[] = [];
+
+    for (const record of matched) {
+      const parentKey = record.parentThreadKey;
+      if (parentKey && parentKey !== record.key && visibleByKey.has(parentKey)) {
+        const siblings = childrenByParent.get(parentKey) ?? [];
+        siblings.push(record);
+        childrenByParent.set(parentKey, siblings);
+      } else {
+        roots.push(record);
+      }
     }
+
+    for (const siblings of childrenByParent.values()) sortRecords(siblings);
+
+    const byTarget = new Map<string, { label: string; ssh: boolean; entries: RailEntry[] }>();
+    const appendTree = (
+      targetEntries: RailEntry[],
+      record: ThreadRecord,
+      depth: number,
+      parentLabel: string | null,
+      visited: Set<string>,
+    ) => {
+      if (visited.has(record.key)) return;
+      visited.add(record.key);
+      targetEntries.push({ record, depth, parentLabel });
+      const children = childrenByParent.get(record.key);
+      if (!children) return;
+      const myLabel = targetLabel(record.target);
+      for (const child of children) {
+        appendTree(targetEntries, child, Math.min(depth + 1, 3), myLabel, visited);
+      }
+    };
+
+    const rootsByTarget = new Map<string, { label: string; ssh: boolean; roots: ThreadRecord[] }>();
+    for (const root of roots) {
+      const label = targetLabel(root.target);
+      const key = `${root.target.kind}:${label}`;
+      const bucket = rootsByTarget.get(key) ?? { label, ssh: root.target.kind === "ssh", roots: [] };
+      bucket.roots.push(root);
+      rootsByTarget.set(key, bucket);
+    }
+
+    const visited = new Set<string>();
+    for (const [key, bucket] of rootsByTarget.entries()) {
+      sortRecords(bucket.roots);
+      const entries: RailEntry[] = [];
+      for (const root of bucket.roots) {
+        appendTree(entries, root, 0, null, visited);
+      }
+      byTarget.set(key, { label: bucket.label, ssh: bucket.ssh, entries });
+    }
+
     return [...byTarget.values()];
   });
 
@@ -56,7 +115,7 @@
   let renameField: HTMLInputElement | undefined = $state();
   let navEl: HTMLElement | undefined = $state();
   let focusedKey = $state<string | null>(null);
-  const flatKeys = $derived(groups.flatMap((group) => group.records.map((r) => r.key)));
+  const flatKeys = $derived(groups.flatMap((group) => group.entries.map((e) => e.record.key)));
 
   function focusThreadButton(key: string | null) {
     if (!key || !navEl) return;
@@ -203,13 +262,18 @@
         <span class="truncate" title={group.label}>{group.label}</span>
       </div>
       <ul>
-        {#each group.records as record (record.key)}
+        {#each group.entries as entry (entry.record.key)}
+          {@const record = entry.record}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const childLabel = entry.depth > 0 ? targetLabel(record.target) : null}
           <li
             class="mavi-thread"
+            class:mavi-thread-child={entry.depth > 0}
             class:mavi-thread-open={maviStore.openKey === record.key}
             class:mavi-thread-shown={maviStore.openKey !== record.key && !!maviStore.paneShowing(record.key)}
+            style:padding-left={entry.depth > 0 ? `${entry.depth * 14}px` : undefined}
+            data-depth={entry.depth}
           >
             {#if renaming === record.key}
               <form
@@ -246,11 +310,21 @@
                 }}
                 ondblclick={() => void startRename(record)}
               >
+                {#if entry.depth > 0}
+                  <GitBranch size={11} class="mt-1 shrink-0 text-textMuted" aria-hidden="true" />
+                {/if}
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <span class="truncate text-xs text-textPrimary">{record.title}</span>
+                    {#if record.forkedFromTurn}
+                      <span class="gp-chip shrink-0" data-tone="neutral">from Turn {record.forkedFromTurn}</span>
+                    {:else if record.parentThreadKey}
+                      <span class="gp-chip shrink-0" data-tone="neutral">Branch</span>
+                    {/if}
+                  </span>
+                  <span class="block text-micro truncate" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}{childLabel && entry.parentLabel && childLabel !== entry.parentLabel ? ` · ${childLabel}` : ""}
                   </span>
                 </span>
               </button>
@@ -325,6 +399,15 @@
   .mavi-thread {
     position: relative;
     margin: 2px 6px;
+  }
+  .mavi-thread-child::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--gp-edge-soft);
   }
   .mavi-thread-row {
     padding: 8px 10px;

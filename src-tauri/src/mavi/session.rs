@@ -57,6 +57,15 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a live mid-turn steer `control_request` waits before falling back to
+/// interrupt-and-send.
+const STEER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum number of queued follow-up turns retained per session.
+pub(crate) const MAX_QUEUED_ITEMS: usize = 32;
+/// Maximum cumulative UTF-8 text bytes across all queued turns in one session.
+pub(crate) const MAX_QUEUE_TOTAL_TEXT_BYTES: usize = 512 * 1024;
+/// Maximum cumulative attachment payload bytes across all queued turns in one session.
+pub(crate) const MAX_QUEUE_TOTAL_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -93,6 +102,39 @@ pub enum MaviPhase {
     Ended,
 }
 
+/// How queued follow-up prompts are flushed when a running turn ends.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviQueueMode {
+    /// Deliver one queued prompt per turn, in order.
+    #[default]
+    OneByOne,
+    /// Merge all queued prompts into a single follow-up turn.
+    Merge,
+}
+
+/// Lightweight summary of one queued follow-up item broadcast over `mavi-status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviQueuedItemSummary {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<wire::MaviAttachmentInfo>,
+    pub created_at_ms: u64,
+}
+
+/// Outcome of a mid-turn steering request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviSteerOutcome {
+    /// Delivered directly over the live control channel without aborting active tool work.
+    Live,
+    /// Fell back to interrupting the running turn and dispatching the guidance next.
+    InterruptAndSend,
+    /// Session was idle, so the message was sent immediately as a normal turn.
+    SentImmediately,
+}
+
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +163,15 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Whether the running Claude CLI advertised live mid-turn steering support.
+    #[serde(default)]
+    pub supports_live_steer: bool,
+    /// Backend-owned queued follow-up turns waiting to run after the active turn.
+    #[serde(default)]
+    pub queue: Vec<MaviQueuedItemSummary>,
+    /// Delivery mode for queued follow-up turns (`one_by_one` or `merge`).
+    #[serde(default)]
+    pub queue_mode: MaviQueueMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,12 +194,52 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+type SteerReply = mpsc::SyncSender<Result<(), String>>;
+
+struct PendingLiveSteer {
+    request_id: String,
+    tx: SteerReply,
+}
+
+#[derive(Clone)]
+struct QueuedTurn {
+    id: String,
+    text: String,
+    attachments: Vec<wire::MaviAttachmentInput>,
+    attachment_bytes: usize,
+    created_at_ms: u64,
+}
+
+impl QueuedTurn {
+    fn summary(&self) -> MaviQueuedItemSummary {
+        MaviQueuedItemSummary {
+            id: self.id.clone(),
+            text: self.text.clone(),
+            attachments: self
+                .attachments
+                .iter()
+                .map(|a| wire::MaviAttachmentInfo {
+                    path: a.path.clone(),
+                    name: a.name.clone(),
+                    kind: a.kind.clone(),
+                    mime_type: a.mime_type.clone(),
+                    size_bytes: a.size_bytes,
+                    preview_data_url: None,
+                    warning: None,
+                })
+                .collect(),
+            created_at_ms: self.created_at_ms,
+        }
+    }
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    steer_reply: Option<(SteerReply, Result<(), String>)>,
 }
 
 struct Core {
@@ -189,6 +280,16 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// True once `system/init` advertised live mid-turn steering support on Claude.
+    supports_live_steer: bool,
+    steer_requests: u64,
+    pending_live_steer: Option<PendingLiveSteer>,
+    /// Steering guidance waiting for an interrupted turn to finish before dispatching.
+    pending_steer: Option<QueuedTurn>,
+    /// Backend-owned follow-up queue, bounded by item count and byte budgets.
+    queue: Vec<QueuedTurn>,
+    queue_mode: MaviQueueMode,
+    queue_seq: u64,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -356,6 +457,13 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                supports_live_steer: false,
+                steer_requests: 0,
+                pending_live_steer: None,
+                pending_steer: None,
+                queue: Vec::new(),
+                queue_mode: MaviQueueMode::OneByOne,
+                queue_seq: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -497,6 +605,13 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                supports_live_steer: false,
+                steer_requests: 0,
+                pending_live_steer: None,
+                pending_steer: None,
+                queue: Vec::new(),
+                queue_mode: MaviQueueMode::OneByOne,
+                queue_seq: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -729,6 +844,9 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            supports_live_steer: core.supports_live_steer,
+            queue: core.queue.iter().map(QueuedTurn::summary).collect(),
+            queue_mode: core.queue_mode,
         }
     }
 
@@ -1028,6 +1146,358 @@ impl Session {
         Ok(())
     }
 
+    /// Steers a running turn. When the running Claude CLI advertises live
+    /// steering support, writes a `steer` control_request directly to the live
+    /// control stream; otherwise (or if rejected) transparently falls back to
+    /// interrupt-and-send.
+    pub(crate) fn steer(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+    ) -> Result<MaviSteerOutcome, String> {
+        if self.has_backend_ctrl() && !attachments.is_empty() {
+            return Err(
+                "Attachments reach only Claude threads; this thread's agent cannot receive them."
+                    .into(),
+            );
+        }
+        let local_root = match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        };
+        let phase_and_cap = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            (core.phase, core.supports_live_steer, core.reconnecting)
+        };
+        match phase_and_cap.0 {
+            MaviPhase::Ended => {
+                return Err("The agent has ended. Start or resume the thread.".into())
+            }
+            MaviPhase::Ready | MaviPhase::Idle => {
+                if phase_and_cap.2 {
+                    return Err("Reconnecting SSH session; try again in a moment.".into());
+                }
+                self.send_with_attachments(text, attachments)?;
+                return Ok(MaviSteerOutcome::SentImmediately);
+            }
+            MaviPhase::Working | MaviPhase::Approval => {}
+        }
+
+        // Try live mid-turn wire steering when Claude advertised support.
+        if !self.has_backend_ctrl() && phase_and_cap.1 {
+            let (request_id, rx, turn) = {
+                let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.steer_requests += 1;
+                let request_id = format!("mavi-steer-{}", core.steer_requests);
+                let (tx, rx) = mpsc::sync_channel(1);
+                core.pending_live_steer = Some(PendingLiveSteer {
+                    request_id: request_id.clone(),
+                    tx,
+                });
+                (request_id, rx, core.turns)
+            };
+            let clear_pending = || {
+                let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                if core
+                    .pending_live_steer
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    core.pending_live_steer = None;
+                }
+            };
+            let (wire_line, timeline_attachments) =
+                wire::steer_with_attachments(&request_id, text, attachments, local_root)?;
+            if self.write(wire_line).is_ok() {
+                match rx.recv_timeout(STEER_TIMEOUT) {
+                    Ok(Ok(())) => {
+                        let mut note = json!({
+                            "text": text.trim_end(),
+                            "turn": turn,
+                            "mode": "live",
+                            "at": now_ms(),
+                        });
+                        if !timeline_attachments.is_empty() {
+                            note["attachments"] = json!(timeline_attachments);
+                        }
+                        self.note("mavi_steer", note);
+                        self.emit_status();
+                        return Ok(MaviSteerOutcome::Live);
+                    }
+                    Ok(Err(_)) | Err(RecvTimeoutError::Timeout) => {
+                        clear_pending();
+                        // CLI refused or did not answer live steer: degrade cleanly.
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.supports_live_steer = false;
+                        drop(core);
+                        self.emit_status();
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        clear_pending();
+                        return Err("The agent ended before receiving the steer guidance.".into());
+                    }
+                }
+            } else {
+                clear_pending();
+                return Err("The agent is no longer reading input.".into());
+            }
+        }
+
+        // Fallback: interrupt-and-send. Validate payload before interrupting.
+        let (_, timeline_attachments) =
+            wire::user_message_with_attachments(text, attachments, local_root)?;
+        let attachment_bytes = estimate_attachment_bytes(attachments);
+        let turn = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Start or resume the thread.".into());
+            }
+            core.queue_seq += 1;
+            core.pending_steer = Some(QueuedTurn {
+                id: format!("steer-{}", core.queue_seq),
+                text: text.to_owned(),
+                attachments: attachments.to_vec(),
+                attachment_bytes,
+                created_at_ms: now_ms(),
+            });
+            core.turns
+        };
+        let mut note = json!({
+            "text": text.trim_end(),
+            "turn": turn,
+            "mode": "interrupt_and_send",
+            "at": now_ms(),
+        });
+        if !timeline_attachments.is_empty() {
+            note["attachments"] = json!(timeline_attachments);
+        }
+        self.note("mavi_steer", note);
+        if let Err(err) = self.interrupt() {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.pending_steer = None;
+            return Err(err);
+        }
+        self.emit_status();
+        Ok(MaviSteerOutcome::InterruptAndSend)
+    }
+
+    /// Appends a follow-up prompt to the session's bounded backend queue.
+    pub(crate) fn queue_add(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+    ) -> Result<MaviSummary, String> {
+        if self.has_backend_ctrl() && !attachments.is_empty() {
+            return Err(
+                "Attachments reach only Claude threads; this thread's agent cannot receive them."
+                    .into(),
+            );
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("Queued message cannot be empty.".into());
+        }
+        if text.len() > wire::MAX_TEXT_BYTES {
+            return Err("The queued message exceeds 256 KiB.".into());
+        }
+        if attachments.len() > wire::MAX_ATTACHMENTS {
+            return Err(format!(
+                "At most {} attachments can be queued per message.",
+                wire::MAX_ATTACHMENTS
+            ));
+        }
+        let att_bytes = estimate_attachment_bytes(attachments);
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Start or resume the thread.".into());
+            }
+            if core.queue.len() >= MAX_QUEUED_ITEMS {
+                return Err(format!(
+                    "At most {MAX_QUEUED_ITEMS} follow-up messages can be queued at once."
+                ));
+            }
+            let total_text: usize =
+                core.queue.iter().map(|q| q.text.len()).sum::<usize>() + text.len();
+            if total_text > MAX_QUEUE_TOTAL_TEXT_BYTES {
+                return Err("Queued messages exceed the 512 KiB session text budget.".into());
+            }
+            let total_atts: usize =
+                core.queue.iter().map(|q| q.attachment_bytes).sum::<usize>() + att_bytes;
+            if total_atts > MAX_QUEUE_TOTAL_ATTACHMENT_BYTES {
+                return Err("Queued attachments exceed the 32 MiB session budget.".into());
+            }
+            core.queue_seq += 1;
+            core.queue.push(QueuedTurn {
+                id: format!("q-{}", core.queue_seq),
+                text: text.to_owned(),
+                attachments: attachments.to_vec(),
+                attachment_bytes: att_bytes,
+                created_at_ms: now_ms(),
+            });
+            self.summary_of(&core)
+        };
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Edits the text of a queued follow-up item in place.
+    pub(crate) fn queue_edit(&self, item_id: &str, text: &str) -> Result<MaviSummary, String> {
+        if text.len() > wire::MAX_TEXT_BYTES {
+            return Err("The queued message exceeds 256 KiB.".into());
+        }
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(pos) = core.queue.iter().position(|q| q.id == item_id) else {
+                return Err("That queued message is no longer in the queue.".into());
+            };
+            if text.trim().is_empty() && core.queue[pos].attachments.is_empty() {
+                return Err("Queued message cannot be empty.".into());
+            }
+            let other_text: usize = core
+                .queue
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != pos)
+                .map(|(_, q)| q.text.len())
+                .sum();
+            if other_text + text.len() > MAX_QUEUE_TOTAL_TEXT_BYTES {
+                return Err("Queued messages exceed the 512 KiB session text budget.".into());
+            }
+            core.queue[pos].text = text.to_owned();
+            self.summary_of(&core)
+        };
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Moves a queued item to `to_index` (clamped to queue bounds).
+    pub(crate) fn queue_reorder(
+        &self,
+        item_id: &str,
+        to_index: usize,
+    ) -> Result<MaviSummary, String> {
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(from_index) = core.queue.iter().position(|q| q.id == item_id) else {
+                return Err("That queued message is no longer in the queue.".into());
+            };
+            let item = core.queue.remove(from_index);
+            let clamped = to_index.min(core.queue.len());
+            core.queue.insert(clamped, item);
+            self.summary_of(&core)
+        };
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Removes a queued item by id.
+    pub(crate) fn queue_remove(&self, item_id: &str) -> Result<MaviSummary, String> {
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(pos) = core.queue.iter().position(|q| q.id == item_id) else {
+                return Err("That queued message is no longer in the queue.".into());
+            };
+            core.queue.remove(pos);
+            self.summary_of(&core)
+        };
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Promotes a queued item out of the queue and steers the running turn with it.
+    pub(crate) fn queue_promote(&self, item_id: &str) -> Result<MaviSummary, String> {
+        let (pos, item) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(pos) = core.queue.iter().position(|q| q.id == item_id) else {
+                return Err("That queued message is no longer in the queue.".into());
+            };
+            let item = core.queue.remove(pos);
+            (pos, item)
+        };
+        if let Err(err) = self.steer(&item.text, &item.attachments) {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let at = pos.min(core.queue.len());
+            core.queue.insert(at, item);
+            drop(core);
+            self.emit_status();
+            return Err(err);
+        }
+        let summary = self.summary();
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Toggles the queue delivery mode (`one_by_one` vs `merge`).
+    pub(crate) fn queue_set_mode(&self, mode: MaviQueueMode) -> Result<MaviSummary, String> {
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended.".into());
+            }
+            core.queue_mode = mode;
+            self.summary_of(&core)
+        };
+        self.emit_status();
+        Ok(summary)
+    }
+
+    /// Dispatches either `pending_steer` or the next queued turn(s) once the
+    /// session is `Idle` and not finishing a turn fingerprint.
+    fn dispatch_next_queued(self: &Arc<Self>) {
+        let next: Option<(Vec<QueuedTurn>, bool)> = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase != MaviPhase::Idle || core.finishing || core.reconnecting {
+                return;
+            }
+            if let Some(steer) = core.pending_steer.take() {
+                Some((vec![steer], true))
+            } else if !core.queue.is_empty() {
+                let items = match core.queue_mode {
+                    MaviQueueMode::OneByOne => vec![core.queue.remove(0)],
+                    MaviQueueMode::Merge => std::mem::take(&mut core.queue),
+                };
+                Some((items, false))
+            } else {
+                None
+            }
+        };
+        let Some((items, was_steer)) = next else {
+            return;
+        };
+        let text = items
+            .iter()
+            .map(|q| q.text.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut attachments: Vec<wire::MaviAttachmentInput> = Vec::new();
+        for item in &items {
+            for att in &item.attachments {
+                if attachments.len() < wire::MAX_ATTACHMENTS {
+                    attachments.push(att.clone());
+                }
+            }
+        }
+        if let Err(err) = self.send_with_attachments(&text, &attachments) {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if was_steer {
+                if let Some(first) = items.into_iter().next() {
+                    core.queue.insert(0, first);
+                }
+            } else {
+                let mut restored = items;
+                restored.append(&mut core.queue);
+                core.queue = restored;
+            }
+            drop(core);
+            self.note(
+                "mavi_notice",
+                json!({"tone": "warn", "text": format!("Could not send queued message: {err}")}),
+            );
+            self.emit_status();
+        }
+    }
+
     /// Changes the running agent's permission mode via `control_request`
     /// `set_permission_mode`, waiting for the processor thread to apply Claude
     /// Code's `control_response` before returning the updated `MaviSummary`.
@@ -1195,7 +1665,9 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.steer_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
@@ -1208,6 +1680,9 @@ impl Session {
                         window_opened = None;
                     }
                     if let Some((tx, reply)) = outcome.mode_reply {
+                        let _ = tx.send(reply);
+                    }
+                    if let Some((tx, reply)) = outcome.steer_reply {
                         let _ = tx.send(reply);
                     }
                 }
@@ -1320,6 +1795,12 @@ impl Session {
                                     .into(),
                             ));
                         }
+                        if let Some(pending) = core.pending_live_steer.take() {
+                            let _ = pending.tx.send(Err(
+                                "The agent ended before receiving the steer guidance.".into(),
+                            ));
+                        }
+                        core.pending_steer = None;
                         core.exit = Some(exit.clone());
                         core.exit_ok = success || core.stopped;
                         let ok = core.exit_ok;
@@ -1378,6 +1859,11 @@ impl Session {
                     "The agent ended before confirming the permission mode change.".into(),
                 ));
             }
+            if let Some(pending) = core.pending_live_steer.take() {
+                let _ = pending.tx.send(Err(
+                    "The agent ended before receiving the steer guidance.".into(),
+                ));
+            }
         }
         self.flush(&mut batch, &mut status_dirty);
     }
@@ -1419,6 +1905,7 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut steer_reply: Option<(SteerReply, Result<(), String>)> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1471,9 +1958,17 @@ impl Session {
                 }
                 dirty = true;
             }
-            Signal::Init { session_id } => {
+            Signal::Init {
+                session_id,
+                supports_live_steer,
+            } => {
                 if core.conversation_id.as_deref() != Some(session_id) {
                     core.conversation_id = Some(session_id.clone());
+                    dirty = true;
+                }
+                let live_cap = self.backend == MaviBackend::Claude && *supports_live_steer;
+                if core.supports_live_steer != live_cap {
+                    core.supports_live_steer = live_cap;
                     dirty = true;
                 }
             }
@@ -1484,58 +1979,76 @@ impl Session {
                 error,
                 ..
             } => {
-                let waiter = if core
-                    .pending_mode_switch
+                if core
+                    .pending_live_steer
                     .as_ref()
                     .is_some_and(|pending| pending.request_id == *request_id)
                 {
-                    core.pending_mode_switch.take()
-                } else {
-                    None
-                };
-                if *ok {
-                    match mode.as_deref() {
-                        Some(raw_wire) => {
-                            if let Some(mapped) =
-                                crate::workbench::terminal_command::mavi_mode_from_claude_wire(
-                                    raw_wire,
-                                )
-                            {
-                                confirmed_mode = Some(mapped.to_owned());
-                                if let Some(pending) = waiter {
-                                    let outcome = if mapped != pending.requested_mode {
-                                        Err(format!(
-                                            "Claude kept permission mode at {mapped} instead of {}.",
-                                            pending.requested_mode
-                                        ))
-                                    } else {
-                                        Ok(())
-                                    };
-                                    pending_reply = Some((pending.tx, outcome));
-                                }
-                            } else if let Some(pending) = waiter {
-                                mode_reply = Some((
-                                    pending.tx,
-                                    Err(format!(
-                                        "Claude returned unexpected permission mode {raw_wire:?} instead of {}.",
-                                        pending.requested_wire
-                                    )),
-                                ));
-                            }
-                        }
-                        None => {
-                            if let Some(pending) = waiter {
-                                confirmed_mode = Some(pending.requested_mode);
-                                pending_reply = Some((pending.tx, Ok(())));
-                            }
-                        }
+                    if let Some(pending) = core.pending_live_steer.take() {
+                        let outcome = if *ok {
+                            Ok(())
+                        } else {
+                            Err(error
+                                .clone()
+                                .filter(|e| !e.trim().is_empty())
+                                .unwrap_or_else(|| "Live steering is not supported.".into()))
+                        };
+                        steer_reply = Some((pending.tx, outcome));
                     }
-                } else if let Some(pending) = waiter {
-                    let reason = error
-                        .clone()
-                        .filter(|e| !e.trim().is_empty())
-                        .unwrap_or_else(|| "Claude refused the permission mode change.".into());
-                    mode_reply = Some((pending.tx, Err(reason)));
+                } else {
+                    let waiter = if core
+                        .pending_mode_switch
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == *request_id)
+                    {
+                        core.pending_mode_switch.take()
+                    } else {
+                        None
+                    };
+                    if *ok {
+                        match mode.as_deref() {
+                            Some(raw_wire) => {
+                                if let Some(mapped) =
+                                    crate::workbench::terminal_command::mavi_mode_from_claude_wire(
+                                        raw_wire,
+                                    )
+                                {
+                                    confirmed_mode = Some(mapped.to_owned());
+                                    if let Some(pending) = waiter {
+                                        let outcome = if mapped != pending.requested_mode {
+                                            Err(format!(
+                                                "Claude kept permission mode at {mapped} instead of {}.",
+                                                pending.requested_mode
+                                            ))
+                                        } else {
+                                            Ok(())
+                                        };
+                                        pending_reply = Some((pending.tx, outcome));
+                                    }
+                                } else if let Some(pending) = waiter {
+                                    mode_reply = Some((
+                                        pending.tx,
+                                        Err(format!(
+                                            "Claude returned unexpected permission mode {raw_wire:?} instead of {}.",
+                                            pending.requested_wire
+                                        )),
+                                    ));
+                                }
+                            }
+                            None => {
+                                if let Some(pending) = waiter {
+                                    confirmed_mode = Some(pending.requested_mode);
+                                    pending_reply = Some((pending.tx, Ok(())));
+                                }
+                            }
+                        }
+                    } else if let Some(pending) = waiter {
+                        let reason = error
+                            .clone()
+                            .filter(|e| !e.trim().is_empty())
+                            .unwrap_or_else(|| "Claude refused the permission mode change.".into());
+                        mode_reply = Some((pending.tx, Err(reason)));
+                    }
                 }
             }
             Signal::StatusPermissionMode(wire_mode) => {
@@ -1567,6 +2080,7 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            steer_reply,
         }
     }
 
@@ -1664,6 +2178,11 @@ impl Session {
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
             }
+            let me = Arc::clone(self);
+            let _ =
+                crate::supervisor::spawn_one_of_many("mavi-queue-flush", SUBSYSTEM, move || {
+                    me.dispatch_next_queued();
+                });
             return;
         };
         let target = self.target.clone();
@@ -1687,8 +2206,26 @@ impl Session {
                 }
             }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
+            me.dispatch_next_queued();
         });
     }
+}
+
+fn estimate_attachment_bytes(attachments: &[wire::MaviAttachmentInput]) -> usize {
+    attachments
+        .iter()
+        .map(|a| {
+            let b64_bytes = a
+                .data_base64
+                .as_deref()
+                .map(|s| (s.len() * 3) / 4)
+                .unwrap_or(0);
+            let declared = a.size_bytes.unwrap_or(0) as usize;
+            b64_bytes
+                .max(declared)
+                .max(a.name.len() + a.path.as_deref().map_or(0, str::len))
+        })
+        .sum()
 }
 
 /// What a turn starts from, given the fingerprint read before it: the

@@ -12,7 +12,9 @@ import type {
   MaviEventPayload,
   MaviFileDiff,
   MaviProbe,
+  MaviQueueMode,
   MaviReplay,
+  MaviSteerOutcome,
   MaviSummary,
   MaviWorkSummary,
   SummarizeRequest,
@@ -59,6 +61,14 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Parent Claude conversation UUID to fork from. */
+  forkFromConversationId?: string;
+  /** Optional explicit child session UUID for the fork. */
+  forkSessionId?: string;
+  /** Optional 1-based turn number to slice the parent transcript at before forking. */
+  forkAtTurn?: number;
+  /** Stop any live parent session in the same worktree and wait for exit before starting. */
+  pauseParentForSameWorktree?: boolean;
 }
 
 export type Probe = MaviProbe;
@@ -67,6 +77,26 @@ export const maviClient = {
   start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+  steer: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<MaviSteerOutcome>(
+      "cmd_mavi_steer",
+      attachments?.length ? { id, text, attachments } : { id, text },
+    ),
+  queueAdd: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<MaviSummary>(
+      "cmd_mavi_queue_add",
+      attachments?.length ? { id, text, attachments } : { id, text },
+    ),
+  queueEdit: (id: string, itemId: string, text: string) =>
+    invoke<MaviSummary>("cmd_mavi_queue_edit", { id, itemId, text }),
+  queueReorder: (id: string, itemId: string, toIndex: number) =>
+    invoke<MaviSummary>("cmd_mavi_queue_reorder", { id, itemId, toIndex }),
+  queueRemove: (id: string, itemId: string) =>
+    invoke<MaviSummary>("cmd_mavi_queue_remove", { id, itemId }),
+  queuePromote: (id: string, itemId: string) =>
+    invoke<MaviSteerOutcome>("cmd_mavi_queue_promote", { id, itemId }),
+  queueSetMode: (id: string, mode: MaviQueueMode) =>
+    invoke<MaviSummary>("cmd_mavi_queue_set_mode", { id, mode }),
   pickFiles: (defaultDir?: string | null) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>

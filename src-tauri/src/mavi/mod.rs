@@ -170,6 +170,19 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Parent Claude conversation UUID to fork from.
+    #[serde(default)]
+    fork_from_conversation_id: Option<String>,
+    /// Optional explicit UUID for the forked child session (generated when omitted).
+    #[serde(default)]
+    fork_session_id: Option<String>,
+    /// Optional 1-based turn number to slice the parent transcript at before forking.
+    #[serde(default)]
+    fork_at_turn: Option<u32>,
+    /// When forking in the same worktree, stop the live parent session and confirm
+    /// it exited before claiming `root:{root}`.
+    #[serde(default)]
+    pause_parent_for_same_worktree: bool,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -235,6 +248,13 @@ fn reconnect_args(
 }
 
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+    claude_args_with_fork(request, None)
+}
+
+fn claude_args_with_fork(
+    request: &StartRequest,
+    fork_flags: Option<&[String]>,
+) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
         return Err("Unsupported provider permission mode.".into());
@@ -255,7 +275,9 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
             .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
             .map(|s| (*s).to_owned()),
     );
-    if let Some(id) = request
+    if let Some(flags) = fork_flags {
+        args.extend(flags.iter().cloned());
+    } else if let Some(id) = request
         .resume
         .as_deref()
         .map(str::trim)
@@ -285,6 +307,107 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         Some(args),
     )?;
     Ok(expanded.unwrap_or_default())
+}
+
+struct PreparedFork {
+    flags: Vec<String>,
+    /// Session id whose transcript holds the forked earlier turns (either the
+    /// sliced staging UUID or the parent conversation UUID).
+    history_source_id: String,
+    /// The new child conversation UUID passed to `--session-id`.
+    fork_session_id: String,
+}
+
+fn prepare_claude_fork(
+    request: &StartRequest,
+    root: &Path,
+) -> Result<Option<PreparedFork>, String> {
+    let Some(source_raw) = request
+        .fork_from_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    if request
+        .resume
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err("Cannot both resume and fork a conversation.".into());
+    }
+    if request.fork_at_turn == Some(0) {
+        return Err("Target fork turn must be at least 1.".into());
+    }
+    let fork_id = request
+        .fork_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let history_source_id = if let Some(turn) = request.fork_at_turn {
+        let slice_id = uuid::Uuid::new_v4().to_string();
+        crate::workbench::terminal_command::slice_claude_transcript_up_to_turn(
+            source_raw, &slice_id, turn, root,
+        )?;
+        slice_id
+    } else {
+        source_raw.to_ascii_lowercase()
+    };
+
+    let flags = crate::workbench::terminal_command::fork_resume_for_checkout(
+        "claude",
+        &history_source_id,
+        &fork_id,
+        root,
+    )?;
+
+    Ok(Some(PreparedFork {
+        flags,
+        history_source_id,
+        fork_session_id: fork_id,
+    }))
+}
+
+/// Stops any live Mavi sessions running in `root` and waits until they have
+/// exited before returning, so a same-worktree fork can safely claim `root`.
+fn stop_live_sessions_for_root(state: &MaviState, root: &str) -> Result<(), String> {
+    let live: Vec<Arc<Session>> = state
+        .all()
+        .into_iter()
+        .filter(|s| {
+            s.is_live() && matches!(&s.target, MaviTarget::Local { root: other } if other == root)
+        })
+        .collect();
+    if live.is_empty() {
+        return Ok(());
+    }
+    for session in &live {
+        session.stop();
+    }
+    let deadline = std::time::Instant::now() + session::STOP_GRACE;
+    while std::time::Instant::now() < deadline && live.iter().any(|s| !s.has_exited()) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if live.iter().any(|s| !s.has_exited()) {
+        for session in &live {
+            session.kill_now();
+        }
+        let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < kill_deadline && live.iter().any(|s| !s.has_exited()) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    if live.iter().any(|s| !s.has_exited()) {
+        return Err(
+            "Timed out waiting for the parent Mavi thread in this worktree to exit.".into(),
+        );
+    }
+    Ok(())
 }
 
 /// `program` resolved on the PATH a GUI launch can see, as an absolute path.
@@ -369,14 +492,41 @@ fn start(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
         ));
     }
+    let is_fork = request
+        .fork_from_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if is_fork {
+        if request.host.is_some() {
+            return Err(CommandError::plain(
+                "Turn branching is supported only for local Claude Mavi threads.",
+            ));
+        }
+        if request.backend != MaviBackend::Claude {
+            return Err(CommandError::plain(
+                "Turn branching is supported only for Claude Mavi threads.",
+            ));
+        }
+        if request
+            .resume
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CommandError::plain(
+                "Cannot both resume and fork a conversation.",
+            ));
+        }
+        if request.fork_at_turn == Some(0) {
+            return Err(CommandError::plain("Target fork turn must be at least 1."));
+        }
+    }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
-    let claude_command_args = if request.backend == MaviBackend::Claude {
-        Some(claude_args(&request)?)
-    } else {
-        None
-    };
+    let mut prepared_fork: Option<PreparedFork> = None;
+    let mut claude_command_args: Option<Vec<String>> = None;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -385,23 +535,28 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
+            if request.backend == MaviBackend::Claude {
+                if is_fork {
+                    prepared_fork = prepare_claude_fork(&request, &root)?;
+                }
+                let args = claude_args_with_fork(
+                    &request,
+                    prepared_fork.as_ref().map(|f| f.flags.as_slice()),
+                )?;
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
+                command.args(&args).current_dir(&root_text);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
-                Some(command)
+                claude_command_args = Some(args);
+                (MaviTarget::Local { root: root_text }, Some(command))
             } else {
-                None
-            };
-            (MaviTarget::Local { root: root_text }, cmd)
+                (MaviTarget::Local { root: root_text }, None)
+            }
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
+            let args = claude_args(&request)?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -417,8 +572,9 @@ fn start(
             let mut command = ssh_command(&program, path);
             command.args(ssh::ssh_args(
                 host,
-                &ssh::remote_command(&dir, "claude", args),
+                &ssh::remote_command(&dir, "claude", &args),
             ));
+            claude_command_args = Some(args);
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
@@ -433,6 +589,11 @@ fn start(
             ))
         }
     };
+    if request.pause_parent_for_same_worktree {
+        if let MaviTarget::Local { root } = &target {
+            stop_live_sessions_for_root(state, root)?;
+        }
+    }
     let resume_id = request
         .resume
         .as_deref()
@@ -445,6 +606,9 @@ fn start(
     }
     if let Some(id) = &resume_id {
         keys.push(format!("conv:{id}"));
+    }
+    if let Some(fork) = &prepared_fork {
+        keys.push(format!("conv:{}", fork.fork_session_id));
     }
     // The checks and the claim happen under one lock, and the claim is held
     // until the session is registered, so two quick starts cannot both pass.
@@ -514,8 +678,15 @@ fn start(
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
             let command = claude_command.expect("claude command built");
-            let mut history = earlier_turns(&request, &target)?;
-            history.resumed = resume_id;
+            let mut history = earlier_turns(
+                &request,
+                &target,
+                prepared_fork.as_ref().map(|f| f.history_source_id.as_str()),
+            )?;
+            history.resumed = prepared_fork
+                .as_ref()
+                .map(|f| f.fork_session_id.clone())
+                .or(resume_id);
             let reconnect = match &target {
                 MaviTarget::Local { .. } => None,
                 MaviTarget::Ssh { host, dir } => {
@@ -619,7 +790,15 @@ fn start(
 fn earlier_turns(
     request: &StartRequest,
     target: &MaviTarget,
+    fork_history_source_id: Option<&str>,
 ) -> Result<history::History, CommandError> {
+    if let Some(fork_source) = fork_history_source_id {
+        return match target {
+            MaviTarget::Local { root } => Ok(history::load_for_fork(Path::new(root), fork_source)
+                .unwrap_or_else(|reason| history::unavailable(&reason))),
+            MaviTarget::Ssh { .. } => Ok(history::History::default()),
+        };
+    }
     let Some(id) = request
         .resume
         .as_deref()
@@ -684,6 +863,90 @@ pub async fn cmd_mavi_send(
     let state = state.inner().clone();
     let attachments = attachments.unwrap_or_default();
     off_thread(move || Ok(state.get(&id)?.send_with_attachments(&text, &attachments)?)).await
+}
+
+/// Steers a busy thread mid-turn over the live stream-json wire, falling back
+/// to interrupt-and-send when the backend or CLI does not support live steering.
+#[tauri::command(async)]
+pub async fn cmd_mavi_steer(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
+) -> Result<session::MaviSteerOutcome, IpcError> {
+    let state = state.inner().clone();
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || Ok(state.get(&id)?.steer(&text, &attachments)?)).await
+}
+
+/// Enqueues a follow-up prompt in the session's backend-owned turn queue.
+#[tauri::command(async)]
+pub async fn cmd_mavi_queue_add(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || Ok(state.get(&id)?.queue_add(&text, &attachments)?)).await
+}
+
+/// Edits the text of a queued turn by id.
+#[tauri::command(async)]
+pub async fn cmd_mavi_queue_edit(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    item_id: String,
+    text: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.queue_edit(&item_id, &text)?)).await
+}
+
+/// Moves a queued turn to `to_index`.
+#[tauri::command(async)]
+pub async fn cmd_mavi_queue_reorder(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    item_id: String,
+    to_index: usize,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.queue_reorder(&item_id, to_index)?)).await
+}
+
+/// Removes a queued turn by id.
+#[tauri::command(async)]
+pub async fn cmd_mavi_queue_remove(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    item_id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.queue_remove(&item_id)?)).await
+}
+
+/// Promotes a queued turn immediately via live steer (or interrupt-and-send fallback).
+#[tauri::command(async)]
+pub async fn cmd_mavi_queue_promote(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    item_id: String,
+) -> Result<session::MaviSteerOutcome, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.queue_promote(&item_id)?)).await
+}
+
+/// Sets the session's queue flush mode (`one_by_one` or `merge`).
+#[tauri::command(async)]
+pub async fn cmd_mavi_queue_set_mode(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    mode: session::MaviQueueMode,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.queue_set_mode(mode)?)).await
 }
 
 /// Opens the native multi-file picker and inspects the selected files/folders.
@@ -952,7 +1215,65 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            fork_from_conversation_id: None,
+            fork_session_id: None,
+            fork_at_turn: None,
+            pause_parent_for_same_worktree: false,
         }
+    }
+
+    #[test]
+    fn start_request_parses_fork_fields_and_rejects_invalid_fork_combinations() {
+        let parsed: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask",
+            "forkFromConversationId": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "forkSessionId": "1d235a3d-03cf-44a9-ad04-effb59321456",
+            "forkAtTurn": 2,
+            "pauseParentForSameWorktree": true
+        }))
+        .expect("fork StartRequest fields parse");
+        assert_eq!(
+            parsed.fork_from_conversation_id.as_deref(),
+            Some("0d235a3d-03cf-44a9-ad04-effb59321456")
+        );
+        assert_eq!(
+            parsed.fork_session_id.as_deref(),
+            Some("1d235a3d-03cf-44a9-ad04-effb59321456")
+        );
+        assert_eq!(parsed.fork_at_turn, Some(2));
+        assert!(parsed.pause_parent_for_same_worktree);
+
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+
+        // SSH fork is refused.
+        let mut ssh_fork = request("ask", false);
+        ssh_fork.host = Some("devbox".into());
+        ssh_fork.dir = Some("~/repo".into());
+        ssh_fork.fork_from_conversation_id = Some("0d235a3d-03cf-44a9-ad04-effb59321456".into());
+        assert!(start(&state, ssh_fork, emit.clone()).is_err());
+
+        // Codex fork is refused.
+        let mut codex_fork = request("ask", false);
+        codex_fork.repo_path = Some("/r".into());
+        codex_fork.backend = MaviBackend::Codex;
+        codex_fork.fork_from_conversation_id = Some("0d235a3d-03cf-44a9-ad04-effb59321456".into());
+        assert!(start(&state, codex_fork, emit.clone()).is_err());
+
+        // Both resume and fork_from_conversation_id are mutually exclusive.
+        let mut both = request("ask", false);
+        both.repo_path = Some("/r".into());
+        both.resume = Some("0d235a3d-03cf-44a9-ad04-effb59321456".into());
+        both.fork_from_conversation_id = Some("1d235a3d-03cf-44a9-ad04-effb59321456".into());
+        assert!(start(&state, both, emit.clone()).is_err());
+
+        // forkAtTurn == 0 is refused.
+        let mut zero_turn = request("ask", false);
+        zero_turn.repo_path = Some("/r".into());
+        zero_turn.fork_from_conversation_id = Some("0d235a3d-03cf-44a9-ad04-effb59321456".into());
+        zero_turn.fork_at_turn = Some(0);
+        assert!(start(&state, zero_turn, emit).is_err());
     }
 
     #[test]

@@ -68,6 +68,37 @@ describe("maviClient", () => {
     ]);
   });
 
+  it("sends steer, queue, and fork start commands with host argument names", async () => {
+    const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
+    const forkReq = {
+      repoPath: "/r-wt",
+      mode: "edit" as const,
+      forkFromConversationId: "0d235a3d-03cf-44a9-ad04-effb59321456",
+      forkAtTurn: 2,
+      pauseParentForSameWorktree: false,
+    };
+    await maviClient.start(forkReq);
+    await maviClient.steer("s", "pivot to cookies");
+    await maviClient.steer("s", "check screenshot", [attachment]);
+    await maviClient.queueAdd("s", "queued 1");
+    await maviClient.queueEdit("s", "q1", "queued 1 edited");
+    await maviClient.queueReorder("s", "q1", 0);
+    await maviClient.queueRemove("s", "q1");
+    await maviClient.queuePromote("s", "q2");
+    await maviClient.queueSetMode("s", "merge");
+    expect(calls.invoke).toEqual([
+      ["cmd_mavi_start", { request: forkReq }],
+      ["cmd_mavi_steer", { id: "s", text: "pivot to cookies" }],
+      ["cmd_mavi_steer", { id: "s", text: "check screenshot", attachments: [attachment] }],
+      ["cmd_mavi_queue_add", { id: "s", text: "queued 1" }],
+      ["cmd_mavi_queue_edit", { id: "s", itemId: "q1", text: "queued 1 edited" }],
+      ["cmd_mavi_queue_reorder", { id: "s", itemId: "q1", toIndex: 0 }],
+      ["cmd_mavi_queue_remove", { id: "s", itemId: "q1" }],
+      ["cmd_mavi_queue_promote", { id: "s", itemId: "q2" }],
+      ["cmd_mavi_queue_set_mode", { id: "s", mode: "merge" }],
+    ]);
+  });
+
   it("orders the modes from least authority to most, Bypass last", () => {
     expect(MAVI_MODES.map((m) => m.id)).toEqual(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
   });

@@ -5,7 +5,14 @@
  * across a quit, resume and adopt, forget, and what counts as seen.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import type {
+  MaviAttachmentDraft,
+  MaviAttachmentInput,
+  MaviEntry,
+  MaviQueueMode,
+  MaviQueuedItemSummary,
+  MaviSummary,
+} from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
 
 /** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
@@ -26,6 +33,10 @@ const host = vi.hoisted(() => {
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
+    queues: new Map<string, MaviQueuedItemSummary[]>(),
+    queueModes: new Map<string, MaviQueueMode>(),
+    queueNextId: 0,
+    steered: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
   };
   return state;
 });
@@ -42,13 +53,17 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; forkFromConversationId?: string; forkSessionId?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        target,
+        mode: request.mode,
+        conversation_id: request.forkSessionId ?? request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
@@ -58,6 +73,75 @@ vi.mock("./client", () => ({
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
       return 1;
+    }),
+    steer: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
+      if (host.sendError) throw host.sendError;
+      host.steered.push(attachments?.length ? { id, text, attachments } : { id, text });
+      return {
+        mode: "live_steer" as const,
+        seq: 2,
+        summary: summary(id, {
+          phase: "working",
+          mode: host.modes.get(id) ?? "ask",
+          supports_live_steer: true,
+          queue: host.queues.get(id) ?? [],
+          queue_mode: host.queueModes.get(id) ?? "one_by_one",
+        }),
+      };
+    }),
+    queueAdd: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
+      if (host.sendError) throw host.sendError;
+      host.queueNextId += 1;
+      const list = [...(host.queues.get(id) ?? [])];
+      list.push({
+        id: `q-${host.queueNextId}`,
+        text,
+        attachment_count: attachments?.length ?? 0,
+        attachment_names: (attachments ?? []).map((a) => a.name),
+        queued_at_ms: Date.now(),
+      });
+      host.queues.set(id, list);
+      return summary(id, {
+        phase: "working",
+        queue: list,
+        queue_mode: host.queueModes.get(id) ?? "one_by_one",
+      });
+    }),
+    queueEdit: vi.fn(async (id: string, itemId: string, text: string) => {
+      const list = (host.queues.get(id) ?? []).map((item) => (item.id === itemId ? { ...item, text } : item));
+      host.queues.set(id, list);
+      return summary(id, { phase: "working", queue: list, queue_mode: host.queueModes.get(id) ?? "one_by_one" });
+    }),
+    queueReorder: vi.fn(async (id: string, itemId: string, toIndex: number) => {
+      const list = [...(host.queues.get(id) ?? [])];
+      const from = list.findIndex((i) => i.id === itemId);
+      if (from >= 0) {
+        const [moved] = list.splice(from, 1);
+        list.splice(Math.max(0, Math.min(toIndex, list.length)), 0, moved!);
+      }
+      host.queues.set(id, list);
+      return summary(id, { phase: "working", queue: list, queue_mode: host.queueModes.get(id) ?? "one_by_one" });
+    }),
+    queueRemove: vi.fn(async (id: string, itemId: string) => {
+      const list = (host.queues.get(id) ?? []).filter((i) => i.id !== itemId);
+      host.queues.set(id, list);
+      return summary(id, { phase: "working", queue: list, queue_mode: host.queueModes.get(id) ?? "one_by_one" });
+    }),
+    queuePromote: vi.fn(async (id: string, itemId: string) => {
+      const list = [...(host.queues.get(id) ?? [])];
+      const idx = list.findIndex((i) => i.id === itemId);
+      const [promoted] = idx >= 0 ? list.splice(idx, 1) : [];
+      host.queues.set(id, list);
+      if (promoted) host.steered.push({ id, text: promoted.text });
+      return {
+        mode: "live_steer" as const,
+        seq: 3,
+        summary: summary(id, { phase: "working", queue: list, queue_mode: host.queueModes.get(id) ?? "one_by_one" }),
+      };
+    }),
+    queueSetMode: vi.fn(async (id: string, mode: MaviQueueMode) => {
+      host.queueModes.set(id, mode);
+      return summary(id, { phase: "working", queue: host.queues.get(id) ?? [], queue_mode: mode });
     }),
     answer: vi.fn(async () => {}),
     setMode: vi.fn(async (id: string, mode: string, acknowledged = false) => {
@@ -141,6 +225,10 @@ beforeEach(() => {
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
+  host.queues.clear();
+  host.queueModes.clear();
+  host.queueNextId = 0;
+  host.steered = [];
 });
 
 afterEach(() => {
@@ -172,26 +260,63 @@ describe("maviStore", () => {
     expect(store.errors[key]).toBe("The agent has ended.");
   });
 
-  it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
+  it("queues on the backend while a turn runs, supports edit/reorder/remove/promote/mode, and clears when backend dispatches", async () => {
     const store = await freshStore();
     const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
     host.status!(summary("s1", { phase: "working" }));
     await store.send(key, "one");
     await store.send(key, "two");
     expect(store.queues[key]).toEqual(["one", "two"]);
+    expect(store.queuedItems[key]?.map((i) => i.text)).toEqual(["one", "two"]);
     store.unqueue(key, 5);
     expect(store.queues[key]).toEqual(["one", "two"]);
 
-    host.sendError = new Error("A turn is still running; send this when it ends.");
-    host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toContain("still running"));
-    expect(store.queues[key]).toEqual(["one", "two"]);
+    const firstId = store.queuedItems[key]![0]!.id;
+    const secondId = store.queuedItems[key]![1]!.id;
+    await store.editQueued(key, firstId, "one edited");
+    expect(store.queues[key]).toEqual(["one edited", "two"]);
 
-    host.sendError = null;
-    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
-    await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "one\n\ntwo" }));
-    expect(store.queues[key]).toEqual([]);
-    expect(store.errors[key]).toBeUndefined();
+    await store.reorderQueued(key, secondId, 0);
+    expect(store.queues[key]).toEqual(["two", "one edited"]);
+
+    await store.setQueueMode(key, "merge");
+    expect(store.queueModes[key]).toBe("merge");
+
+    await store.promoteQueued(key, secondId);
+    expect(host.steered.at(-1)).toEqual({ id: "s1", text: "two" });
+    expect(store.queues[key]).toEqual(["one edited"]);
+
+    // When backend flushes and emits idle with empty queue, frontend clears.
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60, queue: [] }));
+    expect(store.queues[key]).toBeUndefined();
+    expect(store.queuedItems[key]).toBeUndefined();
+  });
+
+  it("steers live and forks a local Claude thread with parent-child lineage", async () => {
+    const store = await freshStore();
+    const parentKey = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "edit", firstMessage: "plan auth" });
+    host.status!(summary("s1", { phase: "working", mode: "edit", conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456", supports_live_steer: true }));
+
+    const steerOutcome = await store.steer(parentKey, "use JWT cookies");
+    expect(steerOutcome.mode).toBe("live_steer");
+    expect(host.steered.at(-1)).toEqual({ id: "s1", text: "use JWT cookies" });
+
+    const childKey = await store.forkThread({
+      parentKey,
+      repoPath: "/repo-wt-1",
+      forkAtTurn: 2,
+      pauseParentForSameWorktree: false,
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo-wt-1",
+      mode: "edit",
+      forkFromConversationId: "0d235a3d-03cf-44a9-ad04-effb59321456",
+      forkAtTurn: 2,
+    });
+    const child = store.record(childKey);
+    expect(child?.parentThreadKey).toBe(parentKey);
+    expect(child?.forkedFromConversationId).toBe("0d235a3d-03cf-44a9-ad04-effb59321456");
+    expect(child?.forkedFromTurn).toBe(2);
   });
 
   it("turns a queue left when the agent ends into the draft, and keeps drafts across a restart", async () => {
@@ -446,35 +571,18 @@ describe("maviStore", () => {
     await store.send(key, "", [fileB]);
     await store.send(key, "third", [fileC, fileA]);
     expect(store.queues[key]).toEqual(["first", "", "third"]);
+    expect(store.queuedItems[key]?.map((i) => i.attachment_count)).toEqual([1, 1, 2]);
     expect(store.queuedAttachments[key]).toEqual([[fileA], [fileB], [fileC, fileA]]);
 
-    // Unqueue index 0 removes both text and attachments at index 0.
-    store.unqueue(key, 0);
+    // Removing the first queued item removes it from the backend queue.
+    await store.removeQueued(key, store.queuedItems[key]![0]!.id);
     expect(store.queues[key]).toEqual(["", "third"]);
-    expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
 
-    // Flush failure restores both queues and queuedAttachments in lockstep.
-    host.sendError = new Error("Still busy");
-    host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toBe("Still busy"));
-    expect(store.queues[key]).toEqual(["", "third"]);
-    expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
-
-    // Flush success joins non-empty texts and merges deduplicated attachments.
-    host.sendError = null;
-    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
-    await vi.waitFor(() => expect(host.sent).toHaveLength(2));
-    expect(host.sent.at(-1)).toEqual({
-      id: "s1",
-      text: "third",
-      attachments: [
-        { path: null, name: "paste.png", kind: "image", mimeType: "image/png", dataBase64: "RAW64", sizeBytes: 20 },
-        { path: "/repo/c.ts", name: "c.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 30 },
-        { path: "/repo/a.ts", name: "a.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 10 },
-      ],
-    });
-    expect(store.queues[key]).toEqual([]);
-    expect(store.queuedAttachments[key]).toEqual([]);
+    // When backend dispatches the queue and emits empty queue on idle, frontend clears.
+    host.queues.set("s1", []);
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60, queue: [] }));
+    expect(store.queues[key]).toBeUndefined();
+    expect(store.queuedAttachments[key]).toBeUndefined();
 
     // Queued attachments when the agent ends merge back into draftAttachments.
     host.status!(summary("s1", { phase: "working" }));
@@ -803,7 +911,7 @@ describe("maviStore panes and shared context", () => {
     expect(store.sharedContext[b]).toBeUndefined();
   });
 
-  it("holds a share while the message waits in the queue, and sends it with the flushed turn", async () => {
+  it("composes shared context into a backend-queued message and clears the share", async () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
     store.record(a)!.workSummary = { text: "Parser mapped; tokenizer is the hot spot.", model: "m", engine: "claude", createdAt: 1 };
@@ -813,14 +921,9 @@ describe("maviStore panes and shared context", () => {
 
     host.status!(summary("s2", { phase: "working" }));
     await store.send(b, "Go on");
-    expect(store.queues[b]).toEqual(["Go on"]);
-    expect(store.sharedContext[b]).toHaveLength(1);
-
-    host.status!(summary("s2", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(host.sent.at(-1)!.text).toContain("Go on"));
-    expect(host.sent.at(-1)!.text).toBe(
+    expect(store.queues[b]).toEqual([
       '<shared-context from="a" kind="summary">\nParser mapped; tokenizer is the hot spot.\n</shared-context>\n\nGo on',
-    );
+    ]);
     expect(store.sharedContext[b]).toBeUndefined();
   });
 

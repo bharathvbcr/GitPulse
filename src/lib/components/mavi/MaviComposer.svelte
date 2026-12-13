@@ -11,7 +11,7 @@
    * neither carries it to another thread nor loses it.
    */
   import { tick } from "svelte";
-  import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
+  import { ArrowUp, Check, ChevronDown, ChevronUp, Paperclip, Pencil, Square, X, ShieldAlert, Zap } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -20,7 +20,7 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviQueueMode, MaviQueuedItemSummary } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -41,6 +41,9 @@
     working,
     queue,
     queuedAttachments = [],
+    queuedItems = [],
+    queueMode = "one_by_one",
+    supportsLiveSteer = false,
     pendingApprovals,
     draft = "",
     attachments = [],
@@ -60,8 +63,14 @@
     touchedFiles = [],
     pendingHandoff = null,
     onSend,
+    onSteer,
     onStop,
     onUnqueue,
+    onQueueEdit,
+    onQueueReorder,
+    onQueueRemove,
+    onQueuePromote,
+    onQueueModeChange,
     onReviewApproval,
     onSlashAction,
     onPickAgentModel,
@@ -72,6 +81,9 @@
     working: boolean;
     queue: readonly string[];
     queuedAttachments?: readonly (readonly MaviAttachmentDraft[])[];
+    queuedItems?: readonly MaviQueuedItemSummary[];
+    queueMode?: MaviQueueMode;
+    supportsLiveSteer?: boolean;
     /** Open requests not on screen now; the bar points at them. */
     pendingApprovals: number;
     draft?: string;
@@ -93,8 +105,14 @@
     touchedFiles?: readonly string[];
     pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
+    onSteer?: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
+    onQueueEdit?: (itemId: string, text: string) => Promise<void>;
+    onQueueReorder?: (itemId: string, toIndex: number) => Promise<void>;
+    onQueueRemove?: (itemId: string) => Promise<void>;
+    onQueuePromote?: (itemId: string) => Promise<void>;
+    onQueueModeChange?: (mode: MaviQueueMode) => Promise<void>;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
     onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
@@ -111,11 +129,49 @@
   let selectedIndex = $state(0);
   let error = $state<string | null>(null);
   let sending = $state(false);
+  let steering = $state(false);
+  let editingQueueId = $state<string | null>(null);
+  let editingQueueText = $state("");
+  let queueBusyId = $state<string | null>(null);
   let changingMode = $state(false);
   let field: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
   let localDragOver = $state(false);
+
+  interface DisplayQueueItem {
+    id: string | null;
+    text: string;
+    attachmentCount: number;
+    attachmentNames: readonly string[];
+  }
+
+  let displayQueue = $derived.by((): DisplayQueueItem[] => {
+    if (queuedItems.length > 0) {
+      return queuedItems.map((item) => ({
+        id: item.id,
+        text: item.text,
+        attachmentCount: item.attachment_count,
+        attachmentNames: item.attachment_names,
+      }));
+    }
+    return queue.map((text, index) => {
+      const qAtts = queuedAttachments[index] ?? [];
+      return {
+        id: null,
+        text,
+        attachmentCount: qAtts.length,
+        attachmentNames: qAtts.map((a) => a.name),
+      };
+    });
+  });
+
+  let steerLabel = $derived(supportsLiveSteer ? "Steer live" : "Interrupt & send");
+  let steerTitle = $derived(
+    supportsLiveSteer
+      ? "Inject this message into the running turn without stopping it"
+      : "Interrupt the current turn and send this message immediately",
+  );
 
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
@@ -441,6 +497,110 @@
     }
   }
 
+  async function steerNow() {
+    if (!onSteer || steering || sending || disabled) return;
+    const value = text.trim();
+    const sentAttachments = [...attachments];
+    if (!value && sentAttachments.length === 0) return;
+    steering = true;
+    error = null;
+    try {
+      await onSteer(value, sentAttachments);
+      if (text.trim() === value) {
+        text = "";
+        caret = 0;
+      }
+      onDraft?.(text);
+      if (sentAttachments.length > 0) {
+        const sentIds = new Set(sentAttachments.map((a) => a.id));
+        onAttachmentsChange?.(attachments.filter((a) => !sentIds.has(a.id)));
+      }
+      queueMicrotask(fit);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      steering = false;
+    }
+  }
+
+  function startQueueEdit(item: DisplayQueueItem) {
+    if (!item.id) return;
+    editingQueueId = item.id;
+    editingQueueText = item.text;
+  }
+
+  function cancelQueueEdit() {
+    editingQueueId = null;
+    editingQueueText = "";
+  }
+
+  async function saveQueueEdit(itemId: string) {
+    if (!onQueueEdit) return;
+    queueBusyId = itemId;
+    error = null;
+    try {
+      await onQueueEdit(itemId, editingQueueText);
+      editingQueueId = null;
+      editingQueueText = "";
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      queueBusyId = null;
+    }
+  }
+
+  async function moveQueueItem(itemId: string, toIndex: number) {
+    if (!onQueueReorder) return;
+    queueBusyId = itemId;
+    error = null;
+    try {
+      await onQueueReorder(itemId, toIndex);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      queueBusyId = null;
+    }
+  }
+
+  async function promoteQueueItem(itemId: string) {
+    if (!onQueuePromote) return;
+    queueBusyId = itemId;
+    error = null;
+    try {
+      await onQueuePromote(itemId);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      queueBusyId = null;
+    }
+  }
+
+  async function removeQueueItem(item: DisplayQueueItem, index: number) {
+    error = null;
+    if (item.id && onQueueRemove) {
+      queueBusyId = item.id;
+      try {
+        await onQueueRemove(item.id);
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      } finally {
+        queueBusyId = null;
+      }
+      return;
+    }
+    onUnqueue(index);
+  }
+
+  async function switchQueueMode(next: MaviQueueMode) {
+    if (!onQueueModeChange || queueMode === next) return;
+    error = null;
+    try {
+      await onQueueModeChange(next);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
   async function handleChangeMode(next: MaviModeId, acknowledged: boolean) {
     if (!onChangeMode || changingMode) return;
     changingMode = true;
@@ -520,34 +680,167 @@
         <span class="gp-chip shrink-0" data-tone="warn">Review</span>
       </button>
     {/if}
-    {#if queue.length}
-      <div class="mavi-queue gp-card">
-        <div class="flex items-center justify-between text-micro text-textMuted mb-1.5">
-          <span class="font-medium">Queued ({queue.length})</span>
-          <span>Sends when this turn ends</span>
+    {#if displayQueue.length}
+      <div class="mavi-queue gp-card" data-testid="mavi-queue-card">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted mb-1.5">
+          <span class="font-medium text-textPrimary">Queued ({displayQueue.length})</span>
+          {#if onQueueModeChange}
+            <div class="inline-flex items-center gap-1" role="radiogroup" aria-label="Queue flush mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={queueMode === "one_by_one"}
+                class="gp-btn"
+                data-size="sm"
+                data-variant={queueMode === "one_by_one" ? "secondary" : "ghost"}
+                data-testid="mavi-queue-mode-one-by-one"
+                onclick={() => void switchQueueMode("one_by_one")}
+              >
+                Send one by one
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={queueMode === "merge"}
+                class="gp-btn"
+                data-size="sm"
+                data-variant={queueMode === "merge" ? "secondary" : "ghost"}
+                data-testid="mavi-queue-mode-merge"
+                onclick={() => void switchQueueMode("merge")}
+              >
+                Merge into one turn
+              </button>
+            </div>
+          {:else}
+            <span>Sends when this turn ends</span>
+          {/if}
         </div>
         <ul class="mavi-queue-list" aria-label="Queued messages">
-          {#each queue as item, i (i)}
-            {@const qAtts = queuedAttachments[i] ?? []}
-            <li class="mavi-queue-item flex items-center gap-2 text-meta">
+          {#each displayQueue as item, i (item.id ?? i)}
+            {@const isEditing = Boolean(item.id && editingQueueId === item.id)}
+            {@const busy = Boolean(item.id && queueBusyId === item.id)}
+            <li class="mavi-queue-item flex items-center gap-1.5 text-meta" data-testid="mavi-queue-item">
               <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
-              <span class="truncate flex-1 text-textPrimary">
-                {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
-              </span>
-              {#if qAtts.length > 0}
-                <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
-                  <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+              {#if isEditing && item.id}
+                <form
+                  class="flex items-center gap-1 flex-1 min-w-0"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    void saveQueueEdit(item.id!);
+                  }}
+                >
+                  <input
+                    type="text"
+                    class="gp-field flex-1 min-w-0 text-xs"
+                    data-size="sm"
+                    aria-label={`Edit queued message #${i + 1}`}
+                    bind:value={editingQueueText}
+                    onkeydown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelQueueEdit();
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy}
+                    aria-label="Save queued message"
+                    title="Save"
+                  >
+                    <Check size={11} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    aria-label="Cancel edit"
+                    title="Cancel"
+                    onclick={cancelQueueEdit}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </form>
+              {:else}
+                <span class="truncate flex-1 text-textPrimary" title={item.text}>
+                  {item.text || (item.attachmentCount ? `${item.attachmentCount} ${item.attachmentCount === 1 ? "attachment" : "attachments"}` : "")}
                 </span>
+                {#if item.attachmentCount > 0}
+                  <span
+                    class="gp-chip shrink-0"
+                    data-kind="count"
+                    data-tone="accent"
+                    title={item.id && item.attachmentNames.length ? item.attachmentNames.join(", ") : `${item.attachmentCount} attached`}
+                  >
+                    <Paperclip size={10} aria-hidden="true" /> {item.attachmentCount}
+                  </span>
+                {/if}
+                {#if item.id && onQueuePromote}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-variant="ghost"
+                    data-size="sm"
+                    disabled={busy}
+                    data-testid="mavi-queue-promote-btn"
+                    aria-label={`${supportsLiveSteer ? "Steer live" : "Send now"} queued message #${i + 1}`}
+                    title={supportsLiveSteer ? "Steer live now" : "Interrupt & send now"}
+                    onclick={() => void promoteQueueItem(item.id!)}
+                  >
+                    <Zap size={10} aria-hidden="true" /> {supportsLiveSteer ? "Steer live" : "Send now"}
+                  </button>
+                {/if}
+                {#if item.id && onQueueReorder && displayQueue.length > 1}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy || i === 0}
+                    aria-label={`Move queued message #${i + 1} up`}
+                    title="Move up"
+                    onclick={() => void moveQueueItem(item.id!, i - 1)}
+                  >
+                    <ChevronUp size={11} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy || i === displayQueue.length - 1}
+                    aria-label={`Move queued message #${i + 1} down`}
+                    title="Move down"
+                    onclick={() => void moveQueueItem(item.id!, i + 1)}
+                  >
+                    <ChevronDown size={11} aria-hidden="true" />
+                  </button>
+                {/if}
+                {#if item.id && onQueueEdit}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy}
+                    aria-label={`Edit queued message #${i + 1}`}
+                    title="Edit"
+                    onclick={() => startQueueEdit(item)}
+                  >
+                    <Pencil size={11} aria-hidden="true" />
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="gp-icon-btn shrink-0"
+                  data-size="sm"
+                  disabled={busy}
+                  aria-label="Remove queued message #{i + 1}"
+                  title="Remove from queue"
+                  onclick={() => void removeQueueItem(item, i)}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
               {/if}
-              <button
-                class="gp-icon-btn shrink-0"
-                data-size="sm"
-                aria-label="Remove queued message #{i + 1}"
-                title="Remove from queue"
-                onclick={() => onUnqueue(i)}
-              >
-                <X size={11} aria-hidden="true" />
-              </button>
             </li>
           {/each}
         </ul>
@@ -706,14 +999,28 @@
           <span class="text-micro text-textMuted truncate">{hintText}</span>
           <span class="ml-auto"></span>
           {#if working}
-            <button class="gp-btn shrink-0" data-variant="secondary" onclick={stop} title="Stop this turn">
+            <button type="button" class="gp-btn shrink-0" data-variant="secondary" onclick={stop} title="Stop this turn">
               <Square size={11} aria-hidden="true" /> Stop
             </button>
+            {#if onSteer}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-variant="secondary"
+                data-testid="mavi-steer-btn"
+                disabled={disabled || sending || steering || (!text.trim() && attachments.length === 0)}
+                onclick={steerNow}
+                title={steerTitle}
+              >
+                <Zap size={11} aria-hidden="true" /> {steerLabel}
+              </button>
+            {/if}
           {/if}
           <button
+            type="button"
             class="gp-btn shrink-0"
             data-variant="primary"
-            disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
+            disabled={disabled || sending || steering || (!text.trim() && attachments.length === 0)}
             onclick={send}
             title={sendTitle}
           >
