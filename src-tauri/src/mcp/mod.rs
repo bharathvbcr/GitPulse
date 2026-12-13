@@ -18781,7 +18781,7 @@ mod deferral_retry_tests {
         .expect_err("stage_all + amend must refuse unmerged files");
         assert!(
             err.to_ascii_lowercase().contains("merge conflict"),
-            "expected merge conflict refusal, got: {err}"
+            "expected merge conflict refusal"
         );
 
         let head_after = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
@@ -18841,8 +18841,14 @@ mod deferral_retry_tests {
             }),
         )
         .expect_err("foreign declared lane claim must be refused");
-        assert!(err.contains("claim_conflict"), "{err}");
-        assert!(err.contains("agent-other"), "{err}");
+        assert!(
+            err.contains("claim_conflict"),
+            "expected claim_conflict refusal"
+        );
+        assert!(
+            err.contains("agent-other"),
+            "expected foreign lane owner agent-other in refusal"
+        );
 
         // 2. Self-owned declared lane claim (matching agent_id) must succeed.
         let self_ok = handle_tool_call(
