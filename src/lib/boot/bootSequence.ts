@@ -1,5 +1,6 @@
 import type { NativeMenuHandlers } from "../desktop/nativeActions";
 import type { RepoChange } from "../repos/events";
+import type { DeepLinkRouteSummary } from "../referral/client";
 
 /**
  * nativeShell.ts consumes NativeMenuHandlers without re-exporting it;
@@ -11,6 +12,7 @@ export type NativeShellHandlers = NativeMenuHandlers;
 export type BootStepName =
   | "native-shell"
   | "pending-open"
+  | "pending-deep-link"
   | "workspace-restore"
   | "open-pending"
   | "recent-menu"
@@ -19,6 +21,8 @@ export type BootStepName =
 export interface BootStepDeps {
   subscribeNativeShell(handlers: NativeShellHandlers): Promise<() => void>;
   takePendingOpen(): Promise<string | null>;
+  takePendingDeepLink?: () => Promise<DeepLinkRouteSummary | null>;
+  handleDeepLink?: (summary: DeepLinkRouteSummary) => void;
   restoreWorkspace(): Promise<void>;
   /** True when a crash loop put this launch in safe mode: the saved session is left alone. */
   safeMode(): Promise<boolean>;
@@ -85,6 +89,15 @@ export async function runBootSequence(
   await guarded("open-pending", async () => {
     if (pending) await deps.openRepo(pending);
   });
+
+  if (deps.takePendingDeepLink && deps.handleDeepLink) {
+    const takeDeepLink = deps.takePendingDeepLink;
+    const handleDeepLink = deps.handleDeepLink;
+    await guarded("pending-deep-link", async () => {
+      const pendingDeepLink = await takeDeepLink();
+      if (pendingDeepLink) handleDeepLink(pendingDeepLink);
+    });
+  }
 
   await guarded("recent-menu", async () => {
     await deps.syncRecentMenu(recentPaths);

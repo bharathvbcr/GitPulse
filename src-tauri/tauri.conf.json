@@ -106,5 +106,14 @@
         ]
       }
     ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "waylode"
+        ]
+      }
+    }
   }
 }

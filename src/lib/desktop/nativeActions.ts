@@ -1,5 +1,6 @@
 import type { RepoState } from "../stores/repoStore";
 import { REGISTERED_VIEWS, viewTabForMenuId } from "../views/viewRegistry";
+import type { DeepLinkRouteSummary } from "../referral/client";
 
 /**
  * Payload for every native-shell event, not just menu ones — `gitpulse-menu`
@@ -103,6 +104,7 @@ export interface NativeMenuHandlers {
   jumpRepoTab: (digit: number) => void;
   openError: (message: string) => void;
   setDropActive?: (active: boolean) => void;
+  onDeepLink?: (summary: DeepLinkRouteSummary) => void;
 }
 
 export function dispatchNativeMenu(

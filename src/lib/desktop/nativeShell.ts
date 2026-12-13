@@ -11,6 +11,9 @@ import {
   type NativeEvent,
 } from "./nativeActions";
 import { createListenerTracker } from "../dom/listenerTracker";
+import { takePendingDeepLink, type DeepLinkRouteSummary } from "../referral/client";
+
+export { takePendingDeepLink };
 
 export async function takePendingOpen(): Promise<string | null> {
   if (!isTauri()) return null;
@@ -50,6 +53,11 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
     listeners.track(
       await listen<string>("gitpulse-open-error", (event) => {
         handlers.openError(event.payload);
+      }),
+    );
+    listeners.track(
+      await listen<DeepLinkRouteSummary>("gitpulse-deep-link", (event) => {
+        handlers.onDeepLink?.(event.payload);
       }),
     );
 

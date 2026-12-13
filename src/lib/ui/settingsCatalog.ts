@@ -788,6 +788,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "export import profile json tools.json backup restore portable share copy settings",
   },
   {
+    id: "referral-claim",
+    section: "referral",
+    label: "Claim a referral code",
+    keywords: "referral code install claim proof ed25519 deep link opt-in",
+  },
+  {
+    id: "referral-dismiss",
+    section: "referral",
+    label: "Referral link prompts",
+    keywords: "referral prompt dismiss permanently opt-out waylode deep link",
+  },
+  {
     id: "update-now",
     section: "updates",
     label: "Check now",

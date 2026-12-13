@@ -108,6 +108,7 @@ pub mod tool_install;
 // The CLI grant path exists only where there is no desktop to grant: the
 // headless build ships it, and the desktop build compiles it for its tests
 // alone, so the shipped app carries no second way to grant trust.
+pub mod referral;
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
 pub mod updates;
@@ -125,7 +126,7 @@ use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
-    cmd_take_pending_open, cmd_webview_idle_hint,
+    cmd_take_pending_deep_link, cmd_take_pending_open, cmd_webview_idle_hint,
 };
 #[cfg(feature = "gui")]
 use logging::crash::{
@@ -338,6 +339,7 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -649,7 +651,9 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             {
                 let argv: Vec<String> = std::env::args().collect();
-                if let Some(path) = desktop::repository_arg(&argv) {
+                if let Some(uri) = desktop::deep_link_arg(&argv) {
+                    desktop::queue_and_emit_deep_link(app.handle(), uri);
+                } else if let Some(path) = desktop::repository_arg(&argv) {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
@@ -941,6 +945,10 @@ pub fn run() {
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
             cmd_take_pending_open,
+            cmd_take_pending_deep_link,
+            referral::cmd_referral_status,
+            referral::cmd_referral_claim_submit,
+            referral::cmd_referral_claim_dismiss,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
             desktop::accessibility::cmd_get_accessibility_display,

@@ -59,6 +59,8 @@
   import { trapFocus } from "../../ui/focusTrap";
   import { isImeComposition } from "../../keyboard/imeGuard";
   import BrandMark from "../BrandMark.svelte";
+  import { referralStore } from "../../referral/referralStore";
+  import { validateReferralCodeInput } from "../../referral/client";
 
   const wizard = onboardingStore.wizard;
   const status = onboardingStore.status;
@@ -88,6 +90,18 @@
   let cloneNote = $state<string | null>(null);
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
+  let referralInput = $state("");
+  let referralInputError = $state<string | null>(null);
+
+  function reviewReferralCode() {
+    const err = validateReferralCodeInput(referralInput);
+    if (err) {
+      referralInputError = err;
+      return;
+    }
+    referralInputError = null;
+    referralStore.openDialog(referralInput.trim(), "manual");
+  }
 
   const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
 
@@ -859,6 +873,40 @@
               {/each}
             </div>
           {/if}
+
+          <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-2" data-testid="setup-referral-card">
+            <div class="space-y-0.5">
+              <div class="gp-label">Have a referral code? (Optional)</div>
+              <p class="text-micro text-textMuted">
+                Credit the person who referred you with a one-time signed installation proof. Nothing is sent until you review and confirm.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                bind:value={referralInput}
+                oninput={() => {
+                  if (referralInputError) referralInputError = null;
+                }}
+                placeholder="e.g. WLD-9K4M-72QX"
+                aria-label="Optional referral code"
+                class="flex-1 min-w-44 rounded-lg border border-edge bg-surface px-2.5 py-1 font-mono text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
+                data-testid="setup-referral-input"
+              />
+              <button
+                type="button"
+                class="gp-btn text-meta"
+                data-size="sm"
+                onclick={reviewReferralCode}
+                data-testid="setup-referral-review-btn"
+              >
+                Review &amp; confirm
+              </button>
+            </div>
+            {#if referralInputError}
+              <p class="text-micro text-danger" role="alert">{referralInputError}</p>
+            {/if}
+          </div>
 
           <div class="flex flex-wrap gap-2 pt-1">
             {#if otherStatus && !otherStatus.installed}

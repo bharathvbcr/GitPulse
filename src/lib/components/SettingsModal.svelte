@@ -43,11 +43,13 @@
     ArrowDown,
     EyeOff,
     Moon,
+    Gift,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
+  const loadReferralSection = () => import("./settings/ReferralSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
@@ -811,6 +813,7 @@
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
+    referral: Gift,
     updates: RefreshCw,
   };
 
@@ -2143,6 +2146,10 @@
                   filtering={!filter.all}
                   active={isOpen && activeSection === "awake"}
                 />
+              {:else if entry.id === "referral"}
+                {#if isOpen && activeSection === "referral"}
+                  <LazyMount load={loadReferralSection} name="Referral settings" />
+                {/if}
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"

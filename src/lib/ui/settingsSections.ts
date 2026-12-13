@@ -24,6 +24,7 @@ export const SETTINGS_SECTION_IDS = [
   "permissions",
   "hygiene",
   "awake",
+  "referral",
   "updates",
 ] as const;
 
@@ -114,6 +115,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "awake",
     label: "Keep Awake",
     summary: KEEP_AWAKE_SUMMARY,
+  },
+  {
+    id: "referral",
+    label: "Referral",
+    summary: "Opt-in installation referral claim and privacy controls.",
   },
   {
     id: "updates",

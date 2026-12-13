@@ -39,8 +39,12 @@
   import {
     subscribeNativeShell,
     syncRecentMenu,
+    takePendingDeepLink,
     takePendingOpen,
   } from "./lib/desktop/nativeShell";
+  import { referralStore } from "./lib/referral/referralStore";
+  import type { DeepLinkRouteSummary } from "./lib/referral/client";
+  const loadReferralClaimDialog = () => import("./lib/components/ReferralClaimDialog.svelte");
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
   import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
@@ -1354,6 +1358,11 @@
       setDropActive: (active) => {
         setDropOverlay(active);
       },
+      onDeepLink: (summary: DeepLinkRouteSummary) => {
+        if (summary.kind === "referral") {
+          void referralStore.handleDeepLink(summary);
+        }
+      },
     };
     // Every boot step fails independently: a throw in restoreWorkspace must
     // not take down, say, the repo-changed listener registration with it.
@@ -1382,6 +1391,12 @@
       {
         subscribeNativeShell,
         takePendingOpen,
+        takePendingDeepLink,
+        handleDeepLink: (summary) => {
+          if (summary.kind === "referral") {
+            void referralStore.handleDeepLink(summary);
+          }
+        },
         restoreWorkspace: () => repoStore.restoreWorkspace(),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
@@ -2152,6 +2167,9 @@
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
       <PromptModal />
+      {#if $referralStore.open}
+        <LazyMount load={loadReferralClaimDialog} name="Referral confirmation" />
+      {/if}
     </svelte:boundary>
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
