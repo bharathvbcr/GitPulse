@@ -16,6 +16,7 @@ export interface ImportedRepoEntry {
   path: string;
   name: string;
   source: string;
+  sources: string[];
   group: string | null;
   exists: boolean;
 }
@@ -25,6 +26,22 @@ export interface ImportedMcpEntry {
   command: string;
   args: string[];
   source: string;
+  has_redacted_secrets?: boolean;
+  omitted_env_keys?: string[];
+}
+
+export interface McpImportItemOutcome {
+  name: string;
+  source: string;
+  reason: string;
+}
+
+export interface McpImportReceipt {
+  config_path: string;
+  saved: ImportedMcpEntry[];
+  skipped: McpImportItemOutcome[];
+  rejected: McpImportItemOutcome[];
+  warnings: string[];
 }
 
 export interface WorkspaceImportPreview {
@@ -79,6 +96,14 @@ export function previewWorkspaceImport(
   return invoke<WorkspaceImportPreview>("cmd_workspace_import_preview", {
     sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
     customPath: customPath?.trim() ? customPath.trim() : null,
+  });
+}
+
+export function applyImportedMcpServers(
+  entries: ImportedMcpEntry[],
+): Promise<McpImportReceipt> {
+  return invoke<McpImportReceipt>("cmd_workspace_import_apply_mcp", {
+    entries,
   });
 }
 

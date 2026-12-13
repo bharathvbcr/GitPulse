@@ -8,11 +8,20 @@
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MCP_IMPORT_ENTRIES: usize = 128;
+const MAX_MCP_NAME_BYTES: usize = 128;
+const MAX_MCP_ARGS: usize = 64;
+const MAX_MCP_ARG_BYTES: usize = 4096;
+const WAYLODE_MCP_CONFIG_FILENAME: &str = "mcp-servers.json";
+const WAYLODE_MCP_CONFIG_VERSION: u32 = 1;
+
+static MCP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceImportPreview {
@@ -27,6 +36,8 @@ pub struct ImportedRepoEntry {
     pub path: String,
     pub name: String,
     pub source: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
     pub group: Option<String>,
     pub exists: bool,
 }
@@ -37,6 +48,29 @@ pub struct ImportedMcpEntry {
     pub command: String,
     pub args: Vec<String>,
     pub source: String,
+    #[serde(default)]
+    pub has_redacted_secrets: bool,
+    #[serde(default)]
+    pub omitted_env_keys: Vec<String>,
+}
+
+/// Outcome for an individual MCP server that was skipped or rejected during import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportItemOutcome {
+    pub name: String,
+    pub source: String,
+    pub reason: String,
+}
+
+/// Structured receipt returned after persisting selected MCP servers into Waylode's
+/// managed MCP configuration file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportReceipt {
+    pub config_path: String,
+    pub saved: Vec<ImportedMcpEntry>,
+    pub skipped: Vec<McpImportItemOutcome>,
+    pub rejected: Vec<McpImportItemOutcome>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +121,339 @@ pub async fn cmd_workspace_import_preview(
     })
     .await
     .map_err(|e| IpcError::from(format!("workspace import preview task failed: {e}")))?
+}
+
+/// Validates and atomically persists selected MCP server entries into Waylode's
+/// managed MCP config (`mcp-servers.json`) without mutating external agent files.
+#[cfg_attr(feature = "gui", tauri::command(async))]
+pub async fn cmd_workspace_import_apply_mcp(
+    entries: Vec<ImportedMcpEntry>,
+) -> Result<McpImportReceipt, IpcError> {
+    tokio::task::spawn_blocking(move || {
+        crate::ipc_error::run_command_as(Some("cmd_workspace_import_apply_mcp"), move || {
+            apply_imported_mcp_servers(entries)
+        })
+    })
+    .await
+    .map_err(|e| IpcError::from(format!("workspace MCP import task failed: {e}")))?
+}
+
+/// Resolves the Waylode-managed MCP config path beside `tools.json`.
+pub fn waylode_mcp_config_path() -> Result<PathBuf, CommandError> {
+    let tools_path = crate::tool_config::config_path().map_err(CommandError::plain)?;
+    let parent = tools_path
+        .parent()
+        .ok_or_else(|| CommandError::plain("Cannot resolve Waylode config directory"))?;
+    Ok(parent.join(WAYLODE_MCP_CONFIG_FILENAME))
+}
+
+/// Persists validated MCP server entries into Waylode's managed MCP config file.
+pub fn apply_imported_mcp_servers(
+    entries: Vec<ImportedMcpEntry>,
+) -> Result<McpImportReceipt, CommandError> {
+    let target_path = waylode_mcp_config_path()?;
+    apply_imported_mcp_servers_to_path(entries, &target_path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedMcpServer {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WaylodeMcpConfigFile {
+    #[serde(default = "default_mcp_config_version")]
+    version: u32,
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: BTreeMap<String, PersistedMcpServer>,
+}
+
+fn default_mcp_config_version() -> u32 {
+    WAYLODE_MCP_CONFIG_VERSION
+}
+
+impl Default for WaylodeMcpConfigFile {
+    fn default() -> Self {
+        Self {
+            version: WAYLODE_MCP_CONFIG_VERSION,
+            mcp_servers: BTreeMap::new(),
+        }
+    }
+}
+
+fn contains_redacted_placeholder(text: &str) -> bool {
+    if text.to_ascii_uppercase().contains("[REDACTED") {
+        return true;
+    }
+    let mut rest = text;
+    while let Some(idx) = rest.find("… (") {
+        let after = &rest[idx + "… (".len()..];
+        let digit_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && after[digit_len..].starts_with(" chars)") {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn validate_mcp_command(raw: &str) -> Result<String, String> {
+    let cmd = raw.trim();
+    if cmd.is_empty() || cmd.len() > 512 {
+        return Err("MCP server command must be 1..=512 characters.".to_owned());
+    }
+    if cmd.starts_with("http://") || cmd.starts_with("https://") {
+        if cmd.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(
+                "MCP server URL cannot contain whitespace or control characters.".to_owned(),
+            );
+        }
+        url::Url::parse(cmd).map_err(|e| format!("Invalid MCP server URL: {e}"))?;
+        return Ok(cmd.to_owned());
+    }
+    crate::tool_config::validate_custom_launcher_binary(cmd)
+        .map_err(|e| e.replace("Custom launcher binary", "MCP server command"))
+}
+
+fn validate_imported_mcp_entry(entry: &ImportedMcpEntry) -> Result<ImportedMcpEntry, String> {
+    let name = entry.name.trim();
+    if name.is_empty() || name.len() > MAX_MCP_NAME_BYTES {
+        return Err(format!(
+            "MCP server name must be 1..={MAX_MCP_NAME_BYTES} characters."
+        ));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("MCP server name cannot contain control characters.".to_owned());
+    }
+
+    if entry.has_redacted_secrets
+        || contains_redacted_placeholder(&entry.command)
+        || entry.args.iter().any(|a| contains_redacted_placeholder(a))
+        || dc_redact::redact_secrets_report(&entry.command).spans > 0
+        || entry
+            .args
+            .iter()
+            .any(|a| dc_redact::redact_secrets_report(a).spans > 0)
+    {
+        return Err(
+            "Contains redacted secret placeholder; configure credentials via environment variables manually."
+                .to_owned(),
+        );
+    }
+
+    let command = validate_mcp_command(&entry.command)?;
+
+    if entry.args.len() > MAX_MCP_ARGS {
+        return Err(format!(
+            "MCP server '{name}' exceeds {MAX_MCP_ARGS} arguments."
+        ));
+    }
+    let mut args = Vec::with_capacity(entry.args.len());
+    for arg in &entry.args {
+        if arg.len() > MAX_MCP_ARG_BYTES {
+            return Err(format!(
+                "MCP server '{name}' has an argument exceeding {MAX_MCP_ARG_BYTES} bytes."
+            ));
+        }
+        if arg.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            return Err(format!(
+                "MCP server '{name}' argument contains NUL or newline characters."
+            ));
+        }
+        args.push(arg.clone());
+    }
+
+    let source = entry.source.trim();
+    let clean_source = if source.is_empty() {
+        "imported".to_owned()
+    } else {
+        source.to_owned()
+    };
+
+    Ok(ImportedMcpEntry {
+        name: name.to_owned(),
+        command,
+        args,
+        source: clean_source,
+        has_redacted_secrets: false,
+        omitted_env_keys: entry
+            .omitted_env_keys
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty() && !k.chars().any(|c| c.is_control()))
+            .map(str::to_owned)
+            .collect(),
+    })
+}
+
+fn write_mcp_config_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create config directory {}: {e}", parent.display()))?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write through symlink {}",
+                target.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", target.display()));
+        }
+    }
+
+    let seq = MCP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(WAYLODE_MCP_CONFIG_FILENAME);
+    let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp config {}: {e}", tmp.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write temp config {}: {err}", tmp.display()));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        #[cfg(windows)]
+        {
+            if target.is_file() {
+                let _ = std::fs::remove_file(target);
+                if std::fs::rename(&tmp, target).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "rename {} -> {}: {err}",
+            tmp.display(),
+            target.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Ok(dir_handle) = std::fs::File::open(parent) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Validates, deduplicates, and atomically writes selected MCP server entries to
+/// `target_path` without touching any external IDE or agent config files.
+pub fn apply_imported_mcp_servers_to_path(
+    entries: Vec<ImportedMcpEntry>,
+    target_path: &Path,
+) -> Result<McpImportReceipt, CommandError> {
+    if entries.len() > MAX_MCP_IMPORT_ENTRIES {
+        return Err(CommandError::plain(format!(
+            "At most {MAX_MCP_IMPORT_ENTRIES} MCP servers may be imported at once."
+        )));
+    }
+
+    let mut config = if target_path.is_file() {
+        let text = read_bounded(target_path).map_err(CommandError::plain)?;
+        serde_json::from_str::<WaylodeMcpConfigFile>(&text).map_err(|e| {
+            CommandError::plain(format!(
+                "Existing Waylode MCP config {} is invalid JSON: {e}",
+                target_path.display()
+            ))
+        })?
+    } else {
+        WaylodeMcpConfigFile::default()
+    };
+
+    let mut receipt = McpImportReceipt {
+        config_path: target_path.display().to_string(),
+        ..Default::default()
+    };
+    let mut batch_seen: HashSet<String> = HashSet::new();
+
+    for raw_entry in entries {
+        let clean = match validate_imported_mcp_entry(&raw_entry) {
+            Ok(valid) => valid,
+            Err(reason) => {
+                receipt.rejected.push(McpImportItemOutcome {
+                    name: raw_entry.name.trim().to_owned(),
+                    source: raw_entry.source.trim().to_owned(),
+                    reason,
+                });
+                continue;
+            }
+        };
+
+        if !batch_seen.insert(clean.name.clone()) {
+            receipt.skipped.push(McpImportItemOutcome {
+                name: clean.name,
+                source: clean.source,
+                reason: "Duplicate server name in import selection.".to_owned(),
+            });
+            continue;
+        }
+
+        let persisted = PersistedMcpServer {
+            command: clean.command.clone(),
+            args: clean.args.clone(),
+            source: clean.source.clone(),
+        };
+
+        if let Some(existing) = config.mcp_servers.get(&clean.name) {
+            if existing.command == persisted.command && existing.args == persisted.args {
+                receipt.skipped.push(McpImportItemOutcome {
+                    name: clean.name,
+                    source: clean.source,
+                    reason: "Already saved in Waylode MCP config.".to_owned(),
+                });
+                continue;
+            }
+        }
+
+        if !clean.omitted_env_keys.is_empty() {
+            receipt.warnings.push(format!(
+                "MCP server '{}' requires manual environment setup ({}).",
+                clean.name,
+                clean.omitted_env_keys.join(", ")
+            ));
+        }
+
+        config.mcp_servers.insert(clean.name.clone(), persisted);
+        receipt.saved.push(clean);
+    }
+
+    if !receipt.saved.is_empty() {
+        let mut serialized = serde_json::to_string_pretty(&config)
+            .map_err(|e| CommandError::plain(format!("serialize Waylode MCP config: {e}")))?;
+        serialized.push('\n');
+        write_mcp_config_atomic(target_path, serialized.as_bytes()).map_err(CommandError::plain)?;
+    }
+
+    Ok(receipt)
 }
 
 /// Scans configured external workspace/MCP files read-only and returns a
@@ -175,7 +542,7 @@ pub fn preview_workspace_imports_with_roots(
 #[derive(Default)]
 struct Accumulator {
     scanned_sources: BTreeSet<String>,
-    seen_repos: BTreeSet<(String, String)>,
+    seen_repos: HashMap<String, usize>,
     repositories: Vec<ImportedRepoEntry>,
     seen_mcps: BTreeSet<(String, String, String)>,
     mcp_servers: Vec<ImportedMcpEntry>,
@@ -205,10 +572,18 @@ impl Accumulator {
         if path_str.trim().is_empty() {
             return;
         }
-        if !self
-            .seen_repos
-            .insert((source.to_owned(), path_str.clone()))
-        {
+        let clean_group = group
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned);
+        if let Some(&idx) = self.seen_repos.get(&path_str) {
+            let existing = &mut self.repositories[idx];
+            if !existing.sources.iter().any(|s| s == source) {
+                existing.sources.push(source.to_owned());
+            }
+            if existing.group.is_none() && clean_group.is_some() {
+                existing.group = clean_group;
+            }
             return;
         }
         let derived_name = name
@@ -217,27 +592,43 @@ impl Accumulator {
             .map(str::to_owned)
             .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
             .unwrap_or_else(|| path_str.clone());
+        let idx = self.repositories.len();
+        self.seen_repos.insert(path_str.clone(), idx);
         self.repositories.push(ImportedRepoEntry {
             exists: path.is_dir(),
             path: path_str,
             name: derived_name,
             source: source.to_owned(),
-            group: group
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .map(str::to_owned),
+            sources: vec![source.to_owned()],
+            group: clean_group,
         });
     }
 
-    fn push_mcp(&mut self, name: &str, command: &str, args: Vec<String>, source: &str) {
+    fn push_mcp(
+        &mut self,
+        name: &str,
+        command: &str,
+        args: Vec<String>,
+        source: &str,
+        omitted_env_keys: Vec<String>,
+    ) {
         let name = name.trim();
-        let command = dc_redact::redact_secrets(command.trim());
+        let cmd_report = dc_redact::redact_secrets_report(command.trim());
+        let command = cmd_report.text;
         if name.is_empty() || command.is_empty() {
             return;
         }
+        let mut has_redacted_secrets =
+            cmd_report.spans > 0 || contains_redacted_placeholder(&command);
         let clean_args: Vec<String> = args
             .into_iter()
-            .map(|a| dc_redact::redact_secrets(&a))
+            .map(|a| {
+                let report = dc_redact::redact_secrets_report(&a);
+                if report.spans > 0 || contains_redacted_placeholder(&report.text) {
+                    has_redacted_secrets = true;
+                }
+                report.text
+            })
             .collect();
         if !self
             .seen_mcps
@@ -250,6 +641,8 @@ impl Accumulator {
             command,
             args: clean_args,
             source: source.to_owned(),
+            has_redacted_secrets,
+            omitted_env_keys,
         });
     }
 
@@ -529,6 +922,7 @@ pub fn parse_code_workspace_jsonc(
             path: resolved.to_string_lossy().into_owned(),
             name,
             source: source.to_owned(),
+            sources: vec![source.to_owned()],
             group: group.clone(),
         });
     }
@@ -578,7 +972,16 @@ fn extract_mcp_servers_map(val: &Value, source: &str, acc: &mut Accumulator) {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        acc.push_mcp(name, command, args, source);
+        let omitted_env_keys = spec
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                let mut keys: Vec<String> = obj.keys().cloned().collect();
+                keys.sort();
+                keys
+            })
+            .unwrap_or_default();
+        acc.push_mcp(name, command, args, source, omitted_env_keys);
     }
 }
 
@@ -698,7 +1101,7 @@ fn scan_codex_toml(path: &Path, acc: &mut Accumulator) {
         acc.push_repo(&r, None, "codex", None);
     }
     for m in mcps {
-        acc.push_mcp(&m.name, &m.command, m.args, "codex");
+        acc.push_mcp(&m.name, &m.command, m.args, "codex", m.omitted_env_keys);
     }
 }
 
@@ -711,12 +1114,14 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
         url: Option<String>,
         args: Vec<String>,
         disabled: bool,
+        omitted_env_keys: BTreeSet<String>,
     }
 
     let mut repos = Vec::new();
     let mut mcps: std::collections::BTreeMap<String, PendingMcp> =
         std::collections::BTreeMap::new();
     let mut current_mcp: Option<String> = None;
+    let mut current_mcp_env: Option<String> = None;
 
     for raw_line in text.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -729,16 +1134,34 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
         {
             let header = header.trim();
             current_mcp = None;
+            current_mcp_env = None;
             if let Some(rest) = header.strip_prefix("mcp_servers.") {
                 let server = unquote_toml_key(rest.split('.').next().unwrap_or(rest));
-                if !server.is_empty() && !rest.contains(".env") {
-                    current_mcp = Some(server.clone());
-                    mcps.entry(server).or_default();
+                if !server.is_empty() {
+                    if rest.ends_with(".env") {
+                        current_mcp_env = Some(server.clone());
+                        mcps.entry(server).or_default();
+                    } else if !rest.contains(".env") {
+                        current_mcp = Some(server.clone());
+                        mcps.entry(server).or_default();
+                    }
                 }
             } else if let Some(rest) = header.strip_prefix("projects.") {
                 let proj = unquote_toml_key(rest);
                 if !proj.is_empty() {
                     repos.push(proj);
+                }
+            }
+            continue;
+        }
+        if let Some(ref server) = current_mcp_env {
+            if let Some((key, _val)) = line.split_once('=') {
+                let key = unquote_toml_key(key);
+                if !key.is_empty() {
+                    mcps.entry(server.clone())
+                        .or_default()
+                        .omitted_env_keys
+                        .insert(key);
                 }
             }
             continue;
@@ -769,15 +1192,27 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
                 return None;
             }
             let command = spec.command.or(spec.url)?;
+            let cmd_report = dc_redact::redact_secrets_report(&command);
+            let mut has_redacted_secrets =
+                cmd_report.spans > 0 || contains_redacted_placeholder(&cmd_report.text);
+            let args: Vec<String> = spec
+                .args
+                .into_iter()
+                .map(|a| {
+                    let report = dc_redact::redact_secrets_report(&a);
+                    if report.spans > 0 || contains_redacted_placeholder(&report.text) {
+                        has_redacted_secrets = true;
+                    }
+                    report.text
+                })
+                .collect();
             Some(ImportedMcpEntry {
                 name,
-                command: dc_redact::redact_secrets(&command),
-                args: spec
-                    .args
-                    .into_iter()
-                    .map(|a| dc_redact::redact_secrets(&a))
-                    .collect(),
+                command: cmd_report.text,
+                args,
                 source: "codex".to_owned(),
+                has_redacted_secrets,
+                omitted_env_keys: spec.omitted_env_keys.into_iter().collect(),
             })
         })
         .collect();
@@ -1093,46 +1528,60 @@ mod tests {
         .unwrap();
 
         assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
-        assert!(
-            preview.repositories.iter().any(|r| r.source == "vscode"
-                && r.group.as_deref() == Some("team")
-                && r.name == "Alpha"
-                && r.exists),
-            "{:?}",
-            preview.repositories
-        );
-        assert!(
-            preview.repositories.iter().any(|r| r.source == "gitkraken"
-                && r.group.as_deref() == Some("Work")
-                && r.path == repo_c.to_string_lossy()),
-            "{:?}",
-            preview.repositories
-        );
-        assert!(
-            preview
-                .repositories
-                .iter()
-                .any(|r| r.source == "claude_code" && r.path == repo_a.to_string_lossy()),
-            "{:?}",
-            preview.repositories
-        );
-        assert!(
-            preview
-                .repositories
-                .iter()
-                .any(|r| r.source == "codex" && r.path == repo_c.to_string_lossy()),
-            "{:?}",
-            preview.repositories
-        );
 
-        assert!(
-            preview
-                .mcp_servers
-                .iter()
-                .any(|m| m.source == "cursor" && m.name == "waylode" && m.command == "waylode-mcp"),
-            "{:?}",
-            preview.mcp_servers
+        // Overlapping repository paths across tools must be deduplicated while
+        // preserving every source tag and the first non-empty group.
+        assert_eq!(
+            preview.repositories.len(),
+            3,
+            "expected 3 unique repos, got {:?}",
+            preview.repositories
         );
+        let unique_paths: BTreeSet<&str> = preview
+            .repositories
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect();
+        assert_eq!(unique_paths.len(), preview.repositories.len());
+
+        let alpha = preview
+            .repositories
+            .iter()
+            .find(|r| r.path == repo_a.to_string_lossy())
+            .expect("repo-a present");
+        assert_eq!(alpha.source, "vscode");
+        assert_eq!(alpha.sources, vec!["vscode", "claude_code"]);
+        assert_eq!(alpha.group.as_deref(), Some("team"));
+        assert_eq!(alpha.name, "Alpha");
+        assert!(alpha.exists);
+
+        let beta = preview
+            .repositories
+            .iter()
+            .find(|r| r.path == repo_b.to_string_lossy())
+            .expect("repo-b present");
+        assert_eq!(beta.source, "vscode");
+        assert_eq!(beta.sources, vec!["vscode", "gitkraken"]);
+        assert_eq!(beta.group.as_deref(), Some("team"));
+        assert!(beta.exists);
+
+        let gamma = preview
+            .repositories
+            .iter()
+            .find(|r| r.path == repo_c.to_string_lossy())
+            .expect("repo-c present");
+        assert_eq!(gamma.source, "gitkraken");
+        assert_eq!(gamma.sources, vec!["gitkraken", "codex"]);
+        assert_eq!(gamma.group.as_deref(), Some("Work"));
+        assert!(gamma.exists);
+
+        let cursor_waylode = preview
+            .mcp_servers
+            .iter()
+            .find(|m| m.source == "cursor" && m.name == "waylode")
+            .expect("cursor waylode MCP present");
+        assert_eq!(cursor_waylode.command, "waylode-mcp");
+        assert_eq!(cursor_waylode.omitted_env_keys, vec!["API_KEY"]);
         assert!(
             !preview.mcp_servers.iter().any(|m| m.name == "disabled-srv"),
             "disabled servers must be excluded"
@@ -1177,7 +1626,106 @@ mod tests {
         assert_eq!(preview.repositories.len(), 1);
         assert!(!preview.repositories[0].exists);
         assert_eq!(preview.repositories[0].group.as_deref(), Some("custom"));
+        assert_eq!(preview.repositories[0].sources, vec!["code_workspace"]);
 
         assert!(ImportSourceFilter::parse(Some("unknown_ide")).is_err());
+    }
+
+    #[test]
+    fn apply_imported_mcp_servers_validates_deduplicates_and_writes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mcp-servers.json");
+
+        let redacted_arg = dc_redact::redact_secrets("sk-proj-secret1234567890abcdef");
+        let entries = vec![
+            ImportedMcpEntry {
+                name: "waylode".to_owned(),
+                command: "waylode-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                source: "cursor".to_owned(),
+                has_redacted_secrets: false,
+                omitted_env_keys: vec!["API_KEY".to_owned()],
+            },
+            // Duplicate name within the same batch -> skipped
+            ImportedMcpEntry {
+                name: "waylode".to_owned(),
+                command: "waylode-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                source: "codex".to_owned(),
+                has_redacted_secrets: false,
+                omitted_env_keys: vec![],
+            },
+            // Unsafe shell metacharacter in command -> rejected
+            ImportedMcpEntry {
+                name: "evil".to_owned(),
+                command: "sh; rm -rf /".to_owned(),
+                args: vec![],
+                source: "cursor".to_owned(),
+                has_redacted_secrets: false,
+                omitted_env_keys: vec![],
+            },
+            // Empty name -> rejected
+            ImportedMcpEntry {
+                name: "   ".to_owned(),
+                command: "node".to_owned(),
+                args: vec!["srv.js".to_owned()],
+                source: "claude_code".to_owned(),
+                has_redacted_secrets: false,
+                omitted_env_keys: vec![],
+            },
+            // Redacted secret placeholder in args -> rejected
+            ImportedMcpEntry {
+                name: "redacted-srv".to_owned(),
+                command: "node".to_owned(),
+                args: vec![format!("--token={redacted_arg}")],
+                source: "claude_code".to_owned(),
+                has_redacted_secrets: false,
+                omitted_env_keys: vec![],
+            },
+        ];
+
+        let receipt = apply_imported_mcp_servers_to_path(entries, &target).unwrap();
+        assert_eq!(receipt.saved.len(), 1);
+        assert_eq!(receipt.saved[0].name, "waylode");
+        assert_eq!(receipt.skipped.len(), 1);
+        assert_eq!(receipt.skipped[0].name, "waylode");
+        assert_eq!(receipt.rejected.len(), 3);
+        assert!(receipt
+            .rejected
+            .iter()
+            .any(|r| r.name == "evil" && r.reason.contains("metacharacters")));
+        assert!(receipt
+            .rejected
+            .iter()
+            .any(|r| r.name == "redacted-srv" && r.reason.contains("redacted secret")));
+        assert_eq!(receipt.warnings.len(), 1);
+        assert!(receipt.warnings[0].contains("API_KEY"));
+
+        // Verify persisted JSON file content and that no temp files remain.
+        let disk_raw = std::fs::read_to_string(&target).unwrap();
+        let disk_val: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_val["version"], 1);
+        assert_eq!(disk_val["mcpServers"]["waylode"]["command"], "waylode-mcp");
+        assert!(disk_val["mcpServers"].get("evil").is_none());
+        assert!(disk_val["mcpServers"].get("redacted-srv").is_none());
+        let dir_entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(dir_entries.len(), 1, "no leftover temp files");
+
+        // Re-importing the exact same server is idempotent (skipped, not rewritten).
+        let second = apply_imported_mcp_servers_to_path(
+            vec![ImportedMcpEntry {
+                name: "waylode".to_owned(),
+                command: "waylode-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                source: "cursor".to_owned(),
+                has_redacted_secrets: false,
+                omitted_env_keys: vec![],
+            }],
+            &target,
+        )
+        .unwrap();
+        assert!(second.saved.is_empty());
+        assert_eq!(second.skipped.len(), 1);
+        assert!(second.rejected.is_empty());
     }
 }
