@@ -830,6 +830,30 @@ it("never lets a manual dispatch write the Rust cache from a tagged commit it bu
   }
 });
 
+it("saves to the Actions cache from a tag push only, whichever step does the saving", () => {
+  // Same reason as the Rust cache above, for every other writer: explicit
+  // actions/cache/save steps, and setup-bun's post step, which saves the Bun
+  // executable unless `no-cache` is set.
+  const steps = jobsSection.split(/\n(?= {6}- )/).slice(1);
+  const using = (action: string) => steps.filter(step => step.includes(`uses: ${action}@`));
+  const saves = using("actions/cache/save");
+  expect(saves.length).toBeGreaterThanOrEqual(16);
+  for (const step of saves) {
+    const name = /- name: (.*)/.exec(step)?.[1] ?? step.slice(0, 80);
+    expect(step, name).toMatch(/^ {8}if: \$\{\{ github\.event_name == 'push'( && [^\n]+)? \}\}$/m);
+  }
+  // actions/cache (restore and save in one) would save in its post step.
+  expect(using("actions/cache")).toEqual([]);
+  const bun = using("oven-sh/setup-bun");
+  expect(bun.length).toBeGreaterThanOrEqual(2);
+  for (const step of bun) expect(step).toMatch(/^ {10}no-cache: \$\{\{ github\.event_name != 'push' \}\}$/m);
+  // setup-node saves only with a `cache:` input or when package.json names npm.
+  for (const step of using("actions/setup-node")) expect(step).not.toMatch(/^ {10}cache:/m);
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  expect(manifest.packageManager).not.toMatch(/^\^?npm(@|$)/);
+  expect(manifest.devEngines?.packageManager).toBeUndefined();
+});
+
 it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {
   const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
