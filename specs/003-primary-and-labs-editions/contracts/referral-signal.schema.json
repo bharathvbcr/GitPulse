@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gitpulse.vbcr.dev/schemas/referral-signal.schema.json",
   "title": "Waylode Primary Opt-In Referral Signal Contract",
-  "description": "Strict wire allowlist and privacy invariants for opt-in referral installation confirmation in Waylode Primary. Confirmation is off by default, requires explicit user action, needs no sign-in or cloud account, opens no relay socket, and carries zero PII, repository paths, hardware IDs, or credentials.",
+  "description": "Strict wire allowlist and privacy invariants for opt-in referral installation confirmation in Waylode Primary. Confirmation is off by default, requires explicit user action, needs no sign-in or cloud account, opens no relay socket, and carries zero PII, repository paths, hardware IDs, or credentials in the wire payload.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -69,15 +69,15 @@
           "type": "string",
           "minLength": 43,
           "maxLength": 43,
-          "pattern": "^[A-Za-z0-9_-]{43}$",
-          "description": "Single-use unpadded base64url-encoded 32-byte Ed25519 public key generated per claim; never derived from hardware IDs or OS keychain identity."
+          "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+          "description": "Single-use canonical unpadded base64url-encoded 32-byte Ed25519 public key generated per claim; never derived from hardware IDs or OS keychain identity."
         },
         "signature": {
           "type": "string",
           "minLength": 86,
           "maxLength": 86,
-          "pattern": "^[A-Za-z0-9_-]{86}$",
-          "description": "Detached unpadded base64url-encoded 64-byte Ed25519 signature over the canonical claim bytes."
+          "pattern": "^[A-Za-z0-9_-]{85}[AQgw]$",
+          "description": "Detached canonical unpadded base64url-encoded 64-byte Ed25519 signature over the canonical claim bytes."
         },
         "app_version": {
           "type": "string",
@@ -95,7 +95,7 @@
       "payload": {
         "ref_code": "wyl_9a8b7c6d5e4f",
         "ephemeral_pub_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "signature": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "signature": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
         "app_version": "0.2.0"
       },
       "invariants": {

@@ -37,10 +37,10 @@ This notice explains both what Waylode **never transmits** off your machine and 
 
 ## 2b. Opt-In Referral Installation Confirmation
 
-- **Default:** **Off**. Never runs automatically in the background or on startup, and requires no sign-in or cloud account.
-- **When explicitly triggered by the user:** Waylode sends a single confirmation payload to the fixed build-time HTTPS referral confirmation endpoint without opening a relay socket.
+- **Default & Status:** **Off**. Never runs automatically in the background or on startup, and requires no sign-in or cloud account. The wire contract is defined and enforced in CI ahead of client UI/transport wiring (no referral sender is wired into the application yet).
+- **When explicitly triggered by the user:** Waylode sends a single confirmation payload to the fixed build-time HTTPS referral confirmation endpoint without opening a relay socket. As with any HTTPS request, the endpoint observes standard transport metadata (sender IP address and request timing).
 - **Wire allowlist (strictly 4 fields):** `ref_code` (opaque referral token), `ephemeral_pub_key` (single-use cryptographic public key generated per claim, never derived from hardware IDs or OS keychain identity), `signature` (detached cryptographic signature over canonical claim bytes), and coarse `app_version` (`MAJOR.MINOR.PATCH` only, with no prerelease tag, commit SHA, dirty flag, username, or path).
-- **Zero-PII safeguards:** `specs/003-primary-and-labs-editions/contracts/referral-signal.schema.json` sets `additionalProperties: false` and locks `default_enabled: false`, `requires_sign_in: false`, and `auto_background_send: false`, rejecting unknown keys, PII, email addresses, usernames, repository paths or hashes, hardware IDs, and credential tokens.
+- **Zero-PII payload safeguards:** `specs/003-primary-and-labs-editions/contracts/referral-signal.schema.json` sets `additionalProperties: false` and locks `default_enabled: false`, `requires_sign_in: false`, and `auto_background_send: false`, rejecting unknown keys and malformed values in the wire payload (emails, paths, hardware ID formats, credential tokens, non-coarse versions). Runtime properties that a JSON Schema cannot verify alone — such as fresh single-use key generation, non-hardware key provenance, opaque server-issued `ref_code` allocation, and canonical claim byte serialization — are enforced at the client/transport boundary.
 - **Verified in CI:** `scripts/referral-privacy-contract.test.ts` verifies the wire allowlist schema, `edition-boundary.schema.json` privacy locks, and adversarial payload rejections.
 
 ---
