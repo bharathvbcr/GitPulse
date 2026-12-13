@@ -133,7 +133,7 @@ export async function confirmAndRunPrAction(
     action.kind === "create"
       ? `pr create ${action.base}`
       : action.kind === "submit_review"
-        ? `pr submit_review #${action.input.number}`
+        ? `pr submit review #${action.input.number}`
         : `pr ${action.kind} #${action.number}`;
   try {
     const result =

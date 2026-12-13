@@ -1624,6 +1624,7 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  <!-- Justified: the PR row group listens for hover/focus/Escape only to show or dismiss the passive inline preview; all interactive controls inside are native buttons. -->
                   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                   <div
                     class="gp-card p-3.5 transition-colors hover:border-accent/35"

@@ -123,7 +123,7 @@
         </button>
       </div>
       {#if publishOpen && open}
-        <div class="space-y-1.5 border-t border-accent/25 pt-2" data-testid="pr-publish-review-form">
+        <div class="space-y-1.5 pt-2" data-testid="pr-publish-review-form">
           <div class="flex flex-wrap items-center gap-2">
             <label class="flex items-center gap-1.5 text-textMuted">
               Verdict

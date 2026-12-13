@@ -177,7 +177,7 @@
   </div>
 
   <!-- Inline review threads anchored to files/lines -->
-  <div class="space-y-1.5 border-t border-border/60 pt-2.5" data-testid="pr-review-threads-section">
+  <div class="space-y-1.5 pt-3" data-testid="pr-review-threads-section">
     {#if threadsLoading && !threads}
       <Skeleton variant="text" count={2} />
     {:else if threadsError}
@@ -186,7 +186,7 @@
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetryThreads}>Try again</button>
       </div>
     {:else if threads && threads.review_threads.length > 0}
-      <div class="text-micro font-medium text-textMuted uppercase tracking-wide">
+      <div class="gp-label">
         Inline Review Threads ({threads.review_threads.length})
       </div>
       {#if threads.truncated}
@@ -203,7 +203,7 @@
             {#if thread.is_outdated}<span class="gp-chip" data-tone="neutral">outdated</span>{/if}
           </div>
           {#each thread.comments as tc (tc.id)}
-            <div class="pl-2 border-l-2 border-border space-y-0.5">
+            <div class="rounded bg-surface/50 px-2 py-1 space-y-0.5">
               <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
                 <span class="font-medium text-textPrimary">{tc.author}</span>
                 {#if tc.url}

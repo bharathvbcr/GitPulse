@@ -25,7 +25,7 @@
 </script>
 
 <div
-  class="mt-2.5 pt-2.5 border-t border-edge/70 rounded-b-xl bg-surfaceElevated/60 -mx-3.5 -mb-3.5 px-3.5 pb-3 space-y-2"
+  class="mt-2.5 pt-2.5 rounded-b-xl bg-surfaceElevated/60 -mx-3.5 -mb-3.5 px-3.5 pb-3 space-y-2"
   role="region"
   aria-label={`Inline preview for pull request #${pr.number}`}
   data-testid="pr-hover-preview"
@@ -97,7 +97,7 @@
     </div>
   {:else if detail}
     {#if excerpt.text}
-      <div class="rounded-lg bg-surface/80 border border-edge/60 px-2.5 py-2 max-h-36 overflow-y-auto">
+      <div class="rounded-lg bg-surface/80 border border-edge px-2.5 py-2 max-h-36 overflow-y-auto">
         <MarkdownBody
           source={excerpt.text}
           class="text-micro text-textSecondary leading-relaxed break-words"
