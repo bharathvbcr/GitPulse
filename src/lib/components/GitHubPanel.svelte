@@ -1298,9 +1298,9 @@
                             data-testid="pr-check-counts"
                             title={formatCheckCountsTitle(pr.check_counts)}
                           >
-                            <span class="text-textMuted/70">·</span>
+                            <span class="text-faint">·</span>
                             {#each formatCheckCountParts(pr.check_counts) as part, idx (part.key)}
-                              {#if idx > 0}<span class="text-textMuted/60">/</span>{/if}
+                              {#if idx > 0}<span class="text-faint">/</span>{/if}
                               <span class={ciClass(part.statusTone)}>{part.label}</span>
                             {/each}
                           </span>
