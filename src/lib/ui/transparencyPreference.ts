@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
+import { publishTransparencyReduced } from "./accessibilityDisplay";
 
 /**
  * The system's Reduce Transparency setting, stamped on `<html>`.
@@ -72,11 +73,14 @@ export function applyTransparency(
   target?: TransparencyTarget | null,
 ): void {
   systemState = state;
+  const effectiveReduced = state === "reduced" || userReduced;
   const root = target ?? documentRoot();
-  if (!root) return;
-  if (state === "reduced" || userReduced) root.setAttribute(TRANSPARENCY_ATTRIBUTE, REDUCED);
-  else if (state === "unknown") root.setAttribute(TRANSPARENCY_ATTRIBUTE, UNKNOWN);
-  else root.removeAttribute(TRANSPARENCY_ATTRIBUTE);
+  if (root) {
+    if (effectiveReduced) root.setAttribute(TRANSPARENCY_ATTRIBUTE, REDUCED);
+    else if (state === "unknown") root.setAttribute(TRANSPARENCY_ATTRIBUTE, UNKNOWN);
+    else root.removeAttribute(TRANSPARENCY_ATTRIBUTE);
+  }
+  publishTransparencyReduced(effectiveReduced);
 }
 
 /** What the native side may be asked and may say; injected by tests. */

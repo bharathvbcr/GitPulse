@@ -9,11 +9,13 @@ import {
   QUIET_PULSES,
   installWallpaperMotion,
   motionPlan,
+  motionReasonText,
   renderMotion,
   wallpaperMotionState,
   type MotionPlan,
   type MotionSources,
 } from "./wallpaperMotion";
+import { DEFAULT_ACCESSIBILITY_DISPLAY, type AccessibilityDisplayState } from "../accessibilityDisplay";
 import type { WallpaperState } from "./wallpaperStore";
 
 // The unit environment has no DOM, so the layer is drawn onto a stand-in with
@@ -117,9 +119,19 @@ class FakeDocument {
   body: FakeElement | null = new FakeElement("body");
   visibilityState = "visible";
   listeners = new Map<string, Set<() => void>>();
-  media = { motion: new FakeMedia(), transparency: new FakeMedia() };
+  media = {
+    motion: new FakeMedia(),
+    transparency: new FakeMedia(),
+    contrast: new FakeMedia(),
+    forcedColors: new FakeMedia(),
+  };
   defaultView = {
-    matchMedia: (query: string) => (query.includes("motion") ? this.media.motion : this.media.transparency),
+    matchMedia: (query: string) => {
+      if (query.includes("motion")) return this.media.motion;
+      if (query.includes("contrast")) return this.media.contrast;
+      if (query.includes("forced-colors")) return this.media.forcedColors;
+      return this.media.transparency;
+    },
   };
   createElement(tag: string) {
     return new FakeElement(tag);
@@ -339,6 +351,79 @@ describe("installWallpaperMotion", () => {
     expect(get(wallpaperMotionState).reason).toBe("battery");
     expect(t.doc.layer()).toBeNull();
     t.stop();
+  });
+
+  it("unmounts .gp-wallpaper-motion, releases video decoders, and reports status under prefers-contrast: more and forced-colors: active", () => {
+    const t = setup({ backdrop: "custom", custom: READY_VIDEO });
+    for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
+    expect(get(wallpaperMotionState).play).toBe(true);
+    const firstVideo = t.doc.layer()?.querySelector("video") as FakeElement;
+    expect(firstVideo).toBeTruthy();
+
+    t.doc.media.contrast.matches = true;
+    for (const fn of t.doc.media.contrast.listeners) fn();
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "more-contrast" });
+    expect(motionReasonText(get(wallpaperMotionState))).toContain("contrast");
+    expect(t.doc.layer()).toBeNull();
+    expect(t.doc.documentElement.getAttribute(MOTION_ATTRIBUTE)).toBeNull();
+    expect(firstVideo.pauses).toBe(1);
+    expect(firstVideo.loads).toBe(1);
+    expect(firstVideo.getAttribute("src")).toBeNull();
+
+    t.doc.media.contrast.matches = false;
+    for (const fn of t.doc.media.contrast.listeners) fn();
+    expect(get(wallpaperMotionState).play).toBe(true);
+    const secondVideo = t.doc.layer()?.querySelector("video") as FakeElement;
+    expect(secondVideo).toBeTruthy();
+
+    t.doc.media.forcedColors.matches = true;
+    for (const fn of t.doc.media.forcedColors.listeners) fn();
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "forced-colors" });
+    expect(motionReasonText(get(wallpaperMotionState))).toContain("forced colors");
+    expect(t.doc.layer()).toBeNull();
+    expect(secondVideo.pauses).toBe(1);
+    expect(secondVideo.loads).toBe(1);
+    expect(secondVideo.getAttribute("src")).toBeNull();
+
+    t.stop();
+  });
+
+  it("reacts to an injected shared accessibilityDisplay store", () => {
+    const doc = new FakeDocument();
+    doc.documentElement.classes.add("macos");
+    const prefs = writable({ backdrop: "custom", wallpaperMotion: true, reduceMotion: false });
+    const platform = writable({ native_material: true });
+    const custom = writable<WallpaperState>(READY_VIDEO);
+    const pulses = writable<HostLoadPulse | null>(null);
+    const a11y = writable<AccessibilityDisplayState>(DEFAULT_ACCESSIBILITY_DISPLAY);
+    const stop = installWallpaperMotion({
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      accessibilityDisplay: a11y,
+      startPulse: vi.fn(),
+      doc: asDoc(doc),
+    } as unknown as MotionSources);
+    for (let i = 0; i < QUIET_PULSES; i += 1) pulses.set(pulse());
+    expect(get(wallpaperMotionState).play).toBe(true);
+    const video = doc.layer()?.querySelector("video") as FakeElement;
+
+    a11y.set({ ...DEFAULT_ACCESSIBILITY_DISPLAY, moreContrast: true });
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "more-contrast" });
+    expect(doc.layer()).toBeNull();
+    expect(video.pauses).toBe(1);
+    expect(video.loads).toBe(1);
+
+    a11y.set({ ...DEFAULT_ACCESSIBILITY_DISPLAY, forcedColors: true });
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "forced-colors" });
+
+    a11y.set({ ...DEFAULT_ACCESSIBILITY_DISPLAY, reduceTransparency: true, attributeReducedTransparency: true });
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "reduce-transparency" });
+
+    a11y.set(DEFAULT_ACCESSIBILITY_DISPLAY);
+    expect(get(wallpaperMotionState).play).toBe(true);
+    stop();
   });
 
   it("lets a pulse that stops arriving expire, through its own re-check", async () => {

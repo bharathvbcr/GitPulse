@@ -49,6 +49,7 @@ import {
   rgbToOklch,
   type Rgb,
 } from "../color/oklch";
+import { DEFAULT_ACCESSIBILITY_DISPLAY, type AccessibilityDisplayState } from "../accessibilityDisplay";
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
@@ -381,6 +382,8 @@ export interface AppearanceContext {
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
   readonly modThemes?: readonly GitPulseTheme[];
+  /** Shared accessibility display state (reduced transparency, increased contrast, forced colors). */
+  readonly accessibilityDisplay?: AccessibilityDisplayState;
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -622,7 +625,19 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         vars["--gp-backdrop-dim"] = String(dim);
         attributes["data-backdrop-dim"] = "";
       }
-      if (prefs.reduceTransparency) {
+      if (context.accessibilityDisplay?.forcedColors) {
+        notes.push({
+          id: "backdrop-hidden",
+          tone: "info",
+          text: "Forced colors mode is active, so surfaces are solid and the wallpaper is hidden.",
+        });
+      } else if (context.accessibilityDisplay?.moreContrast) {
+        notes.push({
+          id: "backdrop-hidden",
+          tone: "info",
+          text: "Increased contrast is on, so surfaces are solid and the wallpaper is hidden.",
+        });
+      } else if (prefs.reduceTransparency || context.accessibilityDisplay?.reduceTransparency) {
         notes.push({
           id: "backdrop-hidden",
           tone: "info",
@@ -713,6 +728,9 @@ const floorStore = writable<number>(0);
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
+const NO_ACCESSIBILITY_DISPLAY: Readable<AccessibilityDisplayState> = {
+  subscribe: (run) => (run(DEFAULT_ACCESSIBILITY_DISPLAY), () => {}),
+};
 
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
@@ -720,6 +738,8 @@ export interface AppearanceSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
+  /** Shared reactive accessibility display state; omitted when no display signals are tracked. */
+  readonly accessibilityDisplay?: Readable<AccessibilityDisplayState>;
   readonly target?: AppearanceTarget | null;
 }
 
@@ -732,16 +752,23 @@ export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    [
+      sources.prefs,
+      sources.theme,
+      sources.platform,
+      sources.customBackdrop ?? NO_CUSTOM_BACKDROP,
+      sources.accessibilityDisplay ?? NO_ACCESSIBILITY_DISPLAY,
+    ],
+    ([prefs, theme, platform, customBackdrop, accessibilityDisplay]) => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      accessibilityDisplay,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop, accessibilityDisplay }) => {
+    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop, accessibilityDisplay });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.

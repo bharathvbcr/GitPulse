@@ -161,6 +161,12 @@ describe("macOS material", () => {
       body: string;
     }
 
+    interface MediaBlock {
+      prelude: string;
+      index: number;
+      rules: Rule[];
+    }
+
     /** Splits on commas that are not inside parentheses or brackets. */
     function topLevelSplit(selector: string): string[] {
       const parts: string[] = [];
@@ -188,34 +194,82 @@ describe("macOS material", () => {
       }));
     }
 
-    /** The body of the balanced block that opens at the first `{` after `from`. */
-    function blockAfter(from: number): string {
-      const open = css.indexOf("{", from);
+    /** The body and end index of the balanced block that opens at the first `{` after `from`. */
+    function blockAfter(source: string, from: number): { body: string; end: number } {
+      const open = source.indexOf("{", from);
       let depth = 0;
-      for (let i = open; i < css.length; i += 1) {
-        if (css[i] === "{") depth += 1;
-        if (css[i] === "}") {
+      for (let i = open; i < source.length; i += 1) {
+        if (source[i] === "{") depth += 1;
+        if (source[i] === "}") {
           depth -= 1;
-          if (depth === 0) return css.slice(open + 1, i);
+          if (depth === 0) return { body: source.slice(open + 1, i), end: i + 1 };
         }
       }
       throw new Error("unbalanced block");
     }
 
-    const mediaRules = rulesOf(blockAfter(css.indexOf(MEDIA)));
-    const attributeRules = rulesOf(css).filter((rule) => rule.selectors.some((selector) => selector.includes(ATTRIBUTE)));
-
-    /** `html.macos …` / `html.macos.light …` gain the attribute on their html compound. */
-    function mirror(selector: string): string {
-      const mirrored = selector.replace(/^html(\.macos(?:\.light)?)/, `html$1${ATTRIBUTE}`);
-      expect(mirrored, `not anchored on html.macos: ${selector}`).not.toBe(selector);
-      return mirrored;
+    /** Removes `@media ... { ... }` blocks so only top-level rules remain. */
+    function stripMediaBlocks(source: string): string {
+      let out = "";
+      let i = 0;
+      while (i < source.length) {
+        const at = source.indexOf("@media", i);
+        if (at === -1) {
+          out += source.slice(i);
+          break;
+        }
+        out += source.slice(i, at);
+        const { end } = blockAfter(source, at);
+        i = end;
+      }
+      return out;
     }
 
-    it("finds the media rules it is meant to mirror", () => {
+    const cleanCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    const reducedTransparencyBlocks: MediaBlock[] = [];
+    for (const match of cleanCss.matchAll(/@media\s+([^{]+)\{/g)) {
+      const prelude = match[1].trim().replace(/\s+/g, " ");
+      if (!/\(\s*prefers-reduced-transparency\s*:\s*reduce\s*\)/.test(prelude)) continue;
+      const index = match.index!;
+      const { body } = blockAfter(cleanCss, index);
+      reducedTransparencyBlocks.push({ prelude, index, rules: rulesOf(body) });
+    }
+
+    const mediaRules = reducedTransparencyBlocks[0]?.rules ?? [];
+    const allMediaRules = reducedTransparencyBlocks.flatMap((block) => block.rules);
+    const topLevelRules = rulesOf(stripMediaBlocks(cleanCss));
+    const attributeRules = topLevelRules.filter((rule) =>
+      rule.selectors.some((selector) => selector.includes(ATTRIBUTE) && selector.startsWith("html.macos")),
+    );
+    const allAttributeRules = topLevelRules.filter((rule) =>
+      rule.selectors.some((selector) => /\[data-transparency~?="reduced"\]/.test(selector)),
+    );
+
+    /**
+     * `html.macos …` / `html.macos.light …` gain the attribute on their html
+     * compound; unanchored selectors like `.gp-block-chip` are scoped under
+     * `html[data-transparency="reduced"]`.
+     */
+    function mirror(selector: string): string {
+      if (/^html(\.macos(?:\.light)?)/.test(selector)) {
+        return selector.replace(/^html(\.macos(?:\.light)?)/, `html$1${ATTRIBUTE}`);
+      }
+      if (/^html(?![\w-])/.test(selector)) {
+        return selector.replace(/^html/, `html${ATTRIBUTE}`);
+      }
+      return `html${ATTRIBUTE} ${selector}`;
+    }
+
+    function normalizeAttributeSelector(selector: string): string {
+      return selector.replace(/\[data-transparency~="reduced"\]/g, ATTRIBUTE);
+    }
+
+    it("finds every reduced-transparency media block it is meant to mirror", () => {
       // A parser that finds nothing would make the equality below vacuous.
       expect(css).toContain(MEDIA);
+      expect(reducedTransparencyBlocks.length).toBeGreaterThanOrEqual(3);
       expect(mediaRules.length).toBeGreaterThanOrEqual(8);
+      expect(allMediaRules.some((rule) => rule.selectors.includes(".gp-block-chip"))).toBe(true);
     });
 
     it("keys the same rules on the attribute, selector for selector and declaration for declaration", () => {
@@ -224,8 +278,28 @@ describe("macOS material", () => {
       );
     });
 
+    it("mirrors every rule across every reduced-transparency media block in app.css", () => {
+      for (const rule of allMediaRules) {
+        for (const selector of rule.selectors) {
+          const expected = mirror(selector);
+          const matched = allAttributeRules.some(
+            (attrRule) =>
+              attrRule.body === rule.body &&
+              attrRule.selectors.map(normalizeAttributeSelector).includes(expected),
+          );
+          expect(
+            matched,
+            `missing attribute mirror \`${expected} { ${rule.body} }\` for reduced-transparency media selector \`${selector}\``,
+          ).toBe(true);
+        }
+      }
+    });
+
     it("keeps the attribute block after the media block, so equal specificity resolves to the same answer", () => {
       expect(css.indexOf(ATTRIBUTE)).toBeGreaterThan(css.indexOf(MEDIA));
+      const blockChipMedia = css.lastIndexOf(MEDIA);
+      const blockChipMirror = css.indexOf(`html${ATTRIBUTE} .gp-block-chip`);
+      expect(blockChipMirror).toBeGreaterThan(blockChipMedia);
     });
 
     it("clears the float blur for every surface that wears a float shadow, in both triggers", () => {

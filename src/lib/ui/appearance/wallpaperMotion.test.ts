@@ -44,6 +44,8 @@ function inputs(over: Partial<MotionInputs> = {}): MotionInputs {
     nativeMaterial: true,
     reduceMotion: false,
     reduceTransparency: false,
+    moreContrast: false,
+    forcedColors: false,
     visible: true,
     refused: false,
     pulse: quietPulse,
@@ -152,6 +154,8 @@ describe("decideMotion: the reader and the window win over the host", () => {
     ["switched off", { wanted: false }, "off"],
     ["no glass material here", { nativeMaterial: false }, "host"],
     ["a still image", { moves: false }, "still"],
+    ["Forced Colors", { forcedColors: true }, "forced-colors"],
+    ["Increased Contrast", { moreContrast: true }, "more-contrast"],
     ["Reduce Transparency", { reduceTransparency: true }, "reduce-transparency"],
     ["Reduce Motion", { reduceMotion: true }, "reduce-motion"],
     ["a hidden window", { visible: false }, "hidden"],
@@ -185,9 +189,27 @@ describe("motionReasonText", () => {
   });
 
   it("has a line for every reason a reader can see", () => {
-    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
+    for (const reason of [
+      "playing",
+      "settling",
+      "still",
+      "reduce-transparency",
+      "more-contrast",
+      "forced-colors",
+      "reduce-motion",
+      "hidden",
+      "refused",
+      "unknown",
+      "sensing-off",
+      "battery",
+      "thermal",
+      "pressure",
+      "busy",
+    ] as const) {
       expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
     }
+    expect(motionReasonText({ ...MOTION_IDLE, reason: "more-contrast" })).toContain("contrast");
+    expect(motionReasonText({ ...MOTION_IDLE, reason: "forced-colors" })).toContain("forced colors");
   });
 });
 

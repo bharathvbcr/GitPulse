@@ -21,6 +21,7 @@ import {
   type AppearanceTarget,
 } from "./apply";
 import { setAccentOverride } from "../accents";
+import { DEFAULT_ACCESSIBILITY_DISPLAY, type AccessibilityDisplayState } from "../accessibilityDisplay";
 import { contrastRatio, parseHex } from "../color/oklch";
 import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
@@ -514,6 +515,50 @@ describe("the wallpaper", () => {
     expect(planAppearance(prefs({ backdrop: "neural" }), mac).notes.map((note) => note.id)).not.toContain(
       "backdrop-hidden",
     );
+  });
+
+  it("emits backdrop-hidden for system reduced transparency, high contrast, and forced colors even when prefs.reduceTransparency is off", () => {
+    const sysTransparency = planAppearance(prefs({ backdrop: "neural" }), {
+      ...mac,
+      accessibilityDisplay: { ...DEFAULT_ACCESSIBILITY_DISPLAY, reduceTransparency: true, attributeReducedTransparency: true },
+    });
+    expect(sysTransparency.notes.find((note) => note.id === "backdrop-hidden")?.text).toContain("Transparency is reduced");
+
+    const highContrast = planAppearance(prefs({ backdrop: "neural" }), {
+      ...mac,
+      accessibilityDisplay: { ...DEFAULT_ACCESSIBILITY_DISPLAY, moreContrast: true },
+    });
+    expect(highContrast.notes.find((note) => note.id === "backdrop-hidden")?.text).toContain("contrast");
+
+    const forcedColors = planAppearance(prefs({ backdrop: "neural" }), {
+      ...mac,
+      accessibilityDisplay: { ...DEFAULT_ACCESSIBILITY_DISPLAY, forcedColors: true },
+    });
+    expect(forcedColors.notes.find((note) => note.id === "backdrop-hidden")?.text).toContain("Forced colors");
+  });
+
+  it("updates appearanceNotes reactively when the shared accessibilityDisplay store changes", () => {
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ backdrop: "neural" }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const a11y = writable<AccessibilityDisplayState>(DEFAULT_ACCESSIBILITY_DISPLAY);
+    const stop = installAppearance({ prefs: store, theme, platform, accessibilityDisplay: a11y, target: root });
+
+    expect(get(appearanceNotes).some((note) => note.id === "backdrop-hidden")).toBe(false);
+
+    a11y.set({ ...DEFAULT_ACCESSIBILITY_DISPLAY, reduceTransparency: true, attributeReducedTransparency: true });
+    expect(get(appearanceNotes).find((note) => note.id === "backdrop-hidden")?.text).toContain("Transparency is reduced");
+
+    a11y.set({ ...DEFAULT_ACCESSIBILITY_DISPLAY, moreContrast: true });
+    expect(get(appearanceNotes).find((note) => note.id === "backdrop-hidden")?.text).toContain("contrast");
+
+    a11y.set({ ...DEFAULT_ACCESSIBILITY_DISPLAY, forcedColors: true });
+    expect(get(appearanceNotes).find((note) => note.id === "backdrop-hidden")?.text).toContain("Forced colors");
+
+    a11y.set(DEFAULT_ACCESSIBILITY_DISPLAY);
+    expect(get(appearanceNotes).some((note) => note.id === "backdrop-hidden")).toBe(false);
+    stop();
   });
 
   it("reads a stored choice it does not know as none, and keeps saved themes validated", () => {

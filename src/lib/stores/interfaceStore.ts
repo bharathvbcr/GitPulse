@@ -34,6 +34,7 @@ import {
 } from "../terminal/dockMetrics";
 import { clampPaneHeight, COMMIT_PANE_BOUNDS } from "../ui/paneHeight";
 import { DEFAULT_ACCENT, isAccentId, type AccentId } from "../ui/accents";
+import { accessibilityDisplay } from "../ui/accessibilityDisplay";
 import {
   APPEARANCE_DEFAULTS,
   FLOAT_BLUR_MAX,
@@ -1515,6 +1516,7 @@ installAppearance({
   theme: themeStore,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
+  accessibilityDisplay,
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.
@@ -1523,6 +1525,7 @@ installWallpaperMotion({
   platform: hostPlatform,
   custom: customWallpaper,
   pulse: hostLoadPulse,
+  accessibilityDisplay,
   startPulse: startHostLoad,
 });
 installHeaderLabels(interfaceStore);

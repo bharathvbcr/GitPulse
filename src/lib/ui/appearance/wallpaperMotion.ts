@@ -29,6 +29,7 @@ import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import { createAccessibilityDisplayStore, type AccessibilityDisplayState } from "../accessibilityDisplay";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
@@ -62,6 +63,8 @@ export type MotionReason =
   | "still"
   | "host"
   | "reduce-transparency"
+  | "more-contrast"
+  | "forced-colors"
   | "reduce-motion"
   | "hidden"
   | "refused"
@@ -81,6 +84,8 @@ export interface MotionInputs {
   readonly nativeMaterial: boolean;
   readonly reduceMotion: boolean;
   readonly reduceTransparency: boolean;
+  readonly moreContrast?: boolean;
+  readonly forcedColors?: boolean;
   readonly visible: boolean;
   /** This window refused to play the chosen video (an autoplay policy, an unplayable file). */
   readonly refused: boolean;
@@ -142,6 +147,8 @@ export function decideMotion(prev: MotionState, input: MotionInputs): MotionStat
   if (!input.wanted) return held("off");
   if (!input.nativeMaterial) return held("host");
   if (!input.moves) return held("still");
+  if (input.forcedColors) return held("forced-colors");
+  if (input.moreContrast) return held("more-contrast");
   if (input.reduceTransparency) return held("reduce-transparency");
   if (input.reduceMotion) return held("reduce-motion");
   if (!input.visible) return held("hidden");
@@ -164,6 +171,10 @@ export function motionReasonText(state: MotionState): string | null {
       return "This wallpaper is a still image, so it has nothing to animate.";
     case "reduce-transparency":
       return "Still: transparency is reduced, so the wallpaper is hidden.";
+    case "more-contrast":
+      return "Still: increased contrast is on, so the wallpaper is hidden.";
+    case "forced-colors":
+      return "Still: forced colors mode is active, so the wallpaper is hidden.";
     case "reduce-motion":
       return "Still: Reduce Motion is on.";
     case "hidden":
@@ -323,6 +334,8 @@ export interface MotionSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
+  /** Shared reactive accessibility display state; created per-document when omitted. */
+  readonly accessibilityDisplay?: Readable<AccessibilityDisplayState>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
   readonly startPulse: () => void;
   readonly doc?: Document | null;
@@ -359,7 +372,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const view = doc.defaultView;
   const media = (query: string) => (view && typeof view.matchMedia === "function" ? view.matchMedia(query) : null);
   const systemReduceMotion = media("(prefers-reduced-motion: reduce)");
-  const systemReduceTransparency = media("(prefers-reduced-transparency: reduce)");
+  const ownAccessibility = sources.accessibilityDisplay ? null : createAccessibilityDisplayStore({ doc });
+  const accessibilityStore = sources.accessibilityDisplay ?? ownAccessibility!;
 
   let pulseAt: number | null = null;
   let pulseSeq = 0;
@@ -371,6 +385,7 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const evaluate = () => {
     const prefs = get(sources.prefs);
     const custom = get(sources.custom);
+    const a11y = get(accessibilityStore);
     const plan = motionPlan(prefs.backdrop, custom);
     const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
     // Only a window that draws the wallpaper moves it: the main window carries
@@ -384,8 +399,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
       nativeMaterial: drawsHere,
       reduceMotion:
         prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
-      reduceTransparency:
-        root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
+      reduceTransparency: a11y.reduceTransparency,
+      moreContrast: a11y.moreContrast,
+      forcedColors: a11y.forcedColors,
       visible: doc.visibilityState !== "hidden",
       refused: plan?.kind === "video" && plan.src === refusedSrc,
       pulse: get(sources.pulse),
@@ -410,6 +426,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   stops.push(sources.prefs.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
   stops.push(sources.custom.subscribe(() => evaluate()));
+  stops.push(accessibilityStore.subscribe(() => evaluate()));
+  if (ownAccessibility) stops.push(() => ownAccessibility.stop());
   stops.push(
     sources.pulse.subscribe((pulse) => {
       if (pulse !== null) {
@@ -422,14 +440,13 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const onChange = () => evaluate();
   doc.addEventListener("visibilitychange", onChange);
   stops.push(() => doc.removeEventListener("visibilitychange", onChange));
-  for (const query of [systemReduceMotion, systemReduceTransparency]) {
-    if (!query) continue;
-    query.addEventListener("change", onChange);
-    stops.push(() => query.removeEventListener("change", onChange));
+  if (systemReduceMotion) {
+    systemReduceMotion.addEventListener("change", onChange);
+    stops.push(() => systemReduceMotion.removeEventListener("change", onChange));
   }
   if (typeof MutationObserver !== "undefined") {
     const observer = new MutationObserver(onChange);
-    observer.observe(root, { attributes: true, attributeFilter: ["class", "data-motion", "data-transparency"] });
+    observer.observe(root, { attributes: true, attributeFilter: ["class", "data-motion"] });
     stops.push(() => observer.disconnect());
   }
   return () => {

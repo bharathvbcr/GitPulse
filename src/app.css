@@ -3407,3 +3407,8 @@ html.dark {
     opacity: 1;
   }
 }
+
+html[data-transparency="reduced"] .gp-block-chip {
+  background: rgb(var(--c-surface));
+  opacity: 1;
+}
