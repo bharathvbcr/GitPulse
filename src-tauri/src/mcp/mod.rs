@@ -10642,10 +10642,6 @@ mod tests {
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
         ),
         (
-            "waylode_checkpoint_restore",
-            "no fixture repository holds an op snapshot unless recorded; op snapshot bounds are held by git_writer tests",
-        ),
-        (
             "waylode_import_tasks",
             "no briefs to import, so no imported list",
         ),
