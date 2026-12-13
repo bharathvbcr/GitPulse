@@ -275,12 +275,21 @@ describe("release workflow contracts", () => {
     expect(job("sign")).not.toContain("bun install");
     expect(job("sign")).not.toContain("anchore/sbom-action");
     expect(job("sign")).not.toContain("cargo cyclonedx");
-    // Tag-time test jobs and macOS jobs check out by tag and compare against preflight's commit first.
-    for (const name of ["tests-frontend", "tests-rust", "tests-rust-extras", "tests-complete", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux"]) {
+    // Tag-time test jobs, the Linux build matrix, the SBOM job and the macOS jobs
+    // check out by tag and compare against preflight's commit first.
+    const tagCheckoutJobs = ["tests-frontend", "tests-rust", "tests-rust-extras", "tests-complete", "release", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux", "sbom"];
+    for (const name of tagCheckoutJobs) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
       expect(pinsCheckoutFirst(block), name).toBe(true);
+    }
+    // Any other job that checks out the tag by name has to carry the same
+    // comparison; only preflight, which resolves the commit, is exempt.
+    for (const name of jobNames.filter((id) => id !== "preflight")) {
+      if (!job(name).includes("ref: refs/tags/${{ env.RELEASE_TAG }}")) continue;
+      expect(tagCheckoutJobs, name).toContain(name);
+      expect(pinsCheckoutFirst(job(name)), name).toBe(true);
     }
     const verify = job("verify");
     expect(verify).toContain("if: always()");
@@ -611,7 +620,9 @@ it("generates SBOMs in a read-only no-token job, attaches checksums and SBOMs in
   expect(writeGrants(sbom)).toEqual([]);
   expect(holdsToken(sbom)).toBe(false);
   expect(sbom).toContain("contents: read");
-  expect(sbom).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(sbom).toContain("ref: refs/tags/${{ env.RELEASE_TAG }}");
+  expect(sbom).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(pinsCheckoutFirst(sbom)).toBe(true);
   expect(sbom).toContain("run: bun install --frozen-lockfile --ignore-scripts");
   expect(sbom).toContain("uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2");
   expect(sbom).toContain(

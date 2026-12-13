@@ -718,12 +718,27 @@ jobs:
     # took 28 to 58 minutes (Linux 28m00s and 34m30s, Windows 57m30s and 48m06s).
     timeout-minutes: ${{ matrix.limit }}
     steps:
+      # Checked out by tag name and then compared with the commit preflight
+      # identified, so a tag moved in between stops the job.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.preflight.outputs.commit }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-tags: true
           persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
 
       - name: Install System Dependencies (Linux)
         if: startsWith(matrix.platform, 'ubuntu-')
@@ -2190,12 +2205,27 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Checked out by tag name and then compared with the commit preflight
+      # identified, so a tag moved in between stops the job.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.preflight.outputs.commit }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-tags: true
           persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to describe a different commit."
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
