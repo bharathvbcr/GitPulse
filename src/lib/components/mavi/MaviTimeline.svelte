@@ -65,6 +65,7 @@
     workSummary = null,
     summarizing = false,
     summaryError = null,
+    highlightedTurn = null,
     onAnswer,
     onShowTurn,
     onOpenFile,
@@ -84,6 +85,7 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
+    highlightedTurn?: { turn: number; nonce: number } | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
@@ -247,6 +249,17 @@
     return () => observer.disconnect();
   });
 
+  let prevHighlightNonce = 0;
+  $effect(() => {
+    const target = highlightedTurn;
+    if (!target || target.nonce === prevHighlightNonce || !lane) return;
+    prevHighlightNonce = target.nonce;
+    void tick().then(() => {
+      const el = lane?.querySelector<HTMLElement>(`[data-turn="${target.turn}"]`);
+      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  });
+
   /**
    * The one thing a screen reader hears unprompted: the thread's state when it
    * changes (working, waiting for an answer, done), never each tool or token,
@@ -357,7 +370,14 @@
             {/each}
           {/snippet}
           {#if messageStyle === "editorial"}
-            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
+            <div
+              class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary"
+              class:mavi-turn-hit={highlightedTurn?.turn === row.item.turn}
+              data-turn={row.item.turn}
+            >
+              {#if highlightedTurn?.turn === row.item.turn}
+                <span class="gp-chip self-start" data-tone="accent">Turn {row.item.turn} · Search match</span>
+              {/if}
               {#if row.item.attachments?.length}
                 <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
               {/if}
@@ -367,8 +387,14 @@
               {/if}
             </div>
           {:else}
-            <div class="mavi-row mavi-user-row">
-              <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
+            <div class="mavi-row mavi-user-row" data-turn={row.item.turn}>
+              <div
+                class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary"
+                class:mavi-turn-hit={highlightedTurn?.turn === row.item.turn}
+              >
+                {#if highlightedTurn?.turn === row.item.turn}
+                  <span class="gp-chip self-start" data-tone="accent">Turn {row.item.turn} · Search match</span>
+                {/if}
                 {#if row.item.attachments?.length}
                   <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
                 {/if}
@@ -380,7 +406,11 @@
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
-          <div class="mavi-row {textClass} text-textPrimary">
+          <div
+            class="mavi-row {textClass} text-textPrimary"
+            class:mavi-turn-hit-block={highlightedTurn?.turn === row.item.turn}
+            data-turn={row.item.turn}
+          >
             {#if row.item.final && !row.item.streaming}
               <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
             {:else}
@@ -578,5 +608,14 @@
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
+  }
+  .mavi-turn-hit {
+    box-shadow: 0 0 0 1px rgb(var(--c-accent) / 0.65);
+  }
+  .mavi-turn-hit-block {
+    border-left: 2px solid rgb(var(--c-accent) / 0.65);
+    padding-left: 10px;
+    border-radius: 0 var(--gp-r-sm) var(--gp-r-sm) 0;
+    background: rgb(var(--c-accent) / 0.05);
   }
 </style>

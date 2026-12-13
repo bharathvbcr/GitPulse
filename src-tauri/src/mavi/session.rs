@@ -73,7 +73,7 @@ pub enum MaviBackend {
 }
 
 /// Where the agent runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
     Local { root: String },
@@ -189,6 +189,17 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Optional asynchronous SQLite store persistence for this thread.
+    persistence: Option<SessionPersistence>,
+    backend: MaviBackend,
+    target: MaviTarget,
+}
+
+/// Thread identity and handle for asynchronous persistence into `mavi_store.sqlite`.
+#[derive(Clone)]
+pub(crate) struct SessionPersistence {
+    pub thread_key: String,
+    pub store: super::store::MaviStoreHandle,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -284,8 +295,26 @@ impl Session {
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
     /// transient SSH transport disconnects.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_reconnect(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        command: Command,
+        emit: Emit,
+        history: super::history::History,
+        reconnect: Option<ReconnectPolicy>,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_with_reconnect_persisted(
+            id, target, mode, model, command, emit, history, reconnect, None,
+        )
+    }
+
+    /// Starts `command` with optional reconnect policy and SQLite persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_reconnect_persisted(
         id: String,
         target: MaviTarget,
         mode: String,
@@ -294,6 +323,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        persistence: Option<SessionPersistence>,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -315,6 +345,7 @@ impl Session {
         let now = now_ms();
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
         let reg_arc = Arc::new(registration);
+        let core_target = target.clone();
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
@@ -356,6 +387,9 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                persistence,
+                backend: MaviBackend::Claude,
+                target: core_target,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -367,7 +401,7 @@ impl Session {
             let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
             core.turns = history.turns;
             for line in history.lines {
-                Self::push(&mut core, line, true);
+                Self::push_inner(&mut core, line, true, true);
             }
         }
 
@@ -392,6 +426,7 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
         id: String,
@@ -401,6 +436,21 @@ impl Session {
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_codex_persisted(id, target, mode, model, config, emit, resumed, None)
+    }
+
+    /// Starts a Codex Mavi session with optional SQLite persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_codex_persisted(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::remote::codex_app_server::CodexLaunchConfig,
+        emit: Emit,
+        resumed: Option<String>,
+        persistence: Option<SessionPersistence>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -413,12 +463,14 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            persistence,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(dead_code)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -427,6 +479,21 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_acp_persisted(id, target, mode, model, config, cwd, emit, None)
+    }
+
+    /// Starts an ACP Mavi session with optional SQLite persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_acp_persisted(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::acp::AcpLaunchConfig,
+        cwd: String,
+        emit: Emit,
+        persistence: Option<SessionPersistence>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -439,6 +506,7 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            persistence,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -454,8 +522,10 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        persistence: Option<SessionPersistence>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let core_target = target.clone();
         let session = Arc::new(Session {
             id,
             backend,
@@ -497,6 +567,9 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                persistence,
+                backend,
+                target: core_target,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -749,6 +822,10 @@ impl Session {
     }
 
     fn push(core: &mut Core, line: String, keep: bool) -> MaviEntry {
+        Self::push_inner(core, line, keep, false)
+    }
+
+    fn push_inner(core: &mut Core, line: String, keep: bool, is_history_seed: bool) -> MaviEntry {
         let entry = MaviEntry {
             seq: core.next_seq,
             line,
@@ -756,6 +833,17 @@ impl Session {
         };
         core.next_seq += 1;
         if keep {
+            if let Some(persistence) = &core.persistence {
+                persistence.store.enqueue_entry(super::store::PendingEntry {
+                    thread_key: persistence.thread_key.clone(),
+                    backend: core.backend,
+                    target: core.target.clone(),
+                    turn: core.turns,
+                    line: entry.line.clone(),
+                    at_ms: entry.at_ms,
+                    is_history_seed,
+                });
+            }
             core.ring_bytes += entry.line.len();
             core.ring.push_back(entry.clone());
             while core.ring_bytes > RING_MAX_BYTES || core.ring.len() > RING_MAX_ENTRIES {
@@ -775,14 +863,15 @@ impl Session {
     }
 
     fn emit_status(&self) {
-        let summary = {
+        let (summary, persistence) = {
             let mut told = self.alert.lock().unwrap_or_else(|p| p.into_inner());
-            let (summary, questions_only, turn_ends) = {
+            let (summary, questions_only, turn_ends, persistence) = {
                 let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     self.summary_of(&core),
                     core.pending.questions_only(),
                     core.turn_ends,
+                    core.persistence.clone(),
                 )
             };
             let (next, event) = super::alerts::step(*told, &summary, questions_only, turn_ends);
@@ -790,8 +879,24 @@ impl Session {
             if let Some(event) = event {
                 super::alerts::offer(&summary, event);
             }
-            summary
+            (summary, persistence)
         };
+        if let Some(persistence) = persistence {
+            persistence
+                .store
+                .enqueue_session_meta(super::store::SessionMetaSync {
+                    thread_key: persistence.thread_key,
+                    backend: summary.backend,
+                    target: summary.target.clone(),
+                    mode: summary.mode.clone(),
+                    model: summary.model.clone(),
+                    conversation_id: summary.conversation_id.clone(),
+                    started_at_ms: summary.started_at_ms,
+                    last_activity_ms: summary.last_activity_ms,
+                    turns: summary.turns,
+                    touched: summary.touched.clone(),
+                });
+        }
         (self.emit)(
             STATUS_EVENT,
             serde_json::to_value(summary).unwrap_or(Value::Null),

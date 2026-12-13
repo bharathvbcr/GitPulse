@@ -23,6 +23,7 @@ import {
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  THREADS_MIGRATED_KEY,
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -33,14 +34,66 @@ import {
 import type {
   MaviAttachmentDraft,
   MaviEntry,
+  MaviHistorySource,
+  MaviSearchHit,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
+  MaviThreadRecord,
+  MaviThreadUpsert,
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
   ToolItem,
 } from "./types";
+
+const PAGE_SIZE = 60;
+
+function toUpsert(record: ThreadRecord, clearWorkSummary = false): MaviThreadUpsert {
+  return {
+    key: record.key,
+    title: record.title,
+    ...(record.backend ? { backend: record.backend } : {}),
+    target: record.target,
+    mode: record.mode,
+    model: record.model,
+    conversationId: record.conversationId,
+    createdAt: record.createdAt,
+    lastActivityAt: record.lastActivityAt,
+    seenAt: record.seenAt,
+    movedToTerminalAt: record.movedToTerminalAt,
+    archived: record.archived === true,
+    ...(typeof record.turns === "number" ? { turns: record.turns } : {}),
+    ...(record.touched ? { touched: record.touched } : {}),
+    ...(record.workSummary ? { workSummary: record.workSummary } : {}),
+    ...(clearWorkSummary ? { clearWorkSummary: true } : {}),
+  };
+}
+
+function fromStoreRecord(
+  row: MaviThreadRecord,
+  sessionId: string | null = null,
+): ThreadRecord {
+  return {
+    key: row.key,
+    sessionId,
+    title: row.title,
+    backend: row.backend,
+    target: row.target,
+    mode: row.mode,
+    model: row.model,
+    conversationId: row.conversationId,
+    createdAt: row.createdAt,
+    lastActivityAt: row.lastActivityAt,
+    seenAt: row.seenAt,
+    movedToTerminalAt: row.movedToTerminalAt,
+    archived: row.archived,
+    turns: row.turns,
+    touched: row.touched,
+    entriesPruned: row.entriesPruned,
+    ...(row.workSummary ? { workSummary: row.workSummary } : {}),
+  };
+}
 
 const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
 
@@ -225,12 +278,25 @@ class MaviStore {
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
+  /** Persisted thread counts from `mavi_store.sqlite`. */
+  activeCount = $state(0);
+  archivedCount = $state(0);
+  hasMoreActive = $state(false);
+  hasMoreArchived = $state(false);
+  archivedLoaded = $state(false);
+  /** Where a stopped thread's hydrated history came from (`sqlite`, `legacy_claude`, or `none`). */
+  historySources = $state<Record<string, MaviHistorySource>>({});
+  historyPruned = $state<Record<string, boolean>>({});
+  /** Turn highlighted when opening a thread from an FTS5 search hit. */
+  highlightedTurn = $state<Record<string, { turn: number; nonce: number }>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
+  #historyLoads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
+  #sqliteAvailable = false;
 
   /**
    * Starts listening and reads what the host already runs. Idempotent; a
@@ -246,14 +312,62 @@ class MaviStore {
 
   async #start(): Promise<void> {
     if (!this.#started) {
-      this.records = readThreadRecords(storage());
+      const store = storage();
+      const legacy = readThreadRecords(store);
+      const legacySessions = new Map<string, string>();
+      for (const rec of legacy) {
+        if (rec.sessionId) legacySessions.set(rec.key, rec.sessionId);
+      }
+
+      if (typeof maviClient.threadsList === "function") {
+        try {
+          if (
+            typeof maviClient.threadsUpsert === "function" &&
+            store?.getItem(THREADS_MIGRATED_KEY) !== "1"
+          ) {
+            if (legacy.length > 0) {
+              await maviClient.threadsUpsert(legacy.map((r) => toUpsert(r)));
+            }
+            try {
+              store?.setItem(THREADS_MIGRATED_KEY, "1");
+            } catch {
+              /* ignore storage errors */
+            }
+          }
+          const page = await maviClient.threadsList({
+            archived: false,
+            limit: PAGE_SIZE,
+            offset: 0,
+          });
+          this.#sqliteAvailable = true;
+          this.records = page.records.map((row) =>
+            fromStoreRecord(row, legacySessions.get(row.key) ?? null),
+          );
+          this.activeCount = page.activeCount;
+          this.archivedCount = page.archivedCount;
+          this.hasMoreActive = page.hasMore;
+        } catch {
+          this.#sqliteAvailable = false;
+          this.records = legacy;
+          this.activeCount = legacy.filter((r) => !r.archived).length;
+          this.archivedCount = legacy.filter((r) => r.archived).length;
+          this.hasMoreActive = false;
+        }
+      } else {
+        this.#sqliteAvailable = false;
+        this.records = legacy;
+        this.activeCount = legacy.filter((r) => !r.archived).length;
+        this.archivedCount = legacy.filter((r) => r.archived).length;
+        this.hasMoreActive = false;
+      }
+
       const known = new Set(this.records.map((r) => r.key));
-      const layout = readPanes(storage(), known);
+      const layout = readPanes(store, known);
       if (layout) {
         this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
         this.focusedPaneId = this.panes[layout.focused]!.id;
       }
-      for (const [key, text] of Object.entries(readUnsent(storage()))) {
+      for (const [key, text] of Object.entries(readUnsent(store))) {
         if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
       }
       await onMaviEvents((id, entries) => this.#onEntries(id, entries));
@@ -387,8 +501,147 @@ class MaviStore {
     this.#persistPanes();
   }
 
-  #persist(): void {
-    writeThreadRecords(storage(), this.records);
+  #persist(updated?: ThreadRecord, clearWorkSummary = false): void {
+    // Keep active records in localStorage for same-run sessionId reattachment
+    // on page reload and as a fallback when SQLite is unavailable.
+    writeThreadRecords(
+      storage(),
+      this.records.filter((r) => !r.archived),
+    );
+    if (!this.#sqliteAvailable) {
+      this.activeCount = this.records.filter((r) => !r.archived).length;
+      this.archivedCount = this.records.filter((r) => r.archived).length;
+      return;
+    }
+    if (updated && typeof maviClient.threadsUpsert === "function") {
+      void maviClient.threadsUpsert([toUpsert(updated, clearWorkSummary)]).catch(() => {});
+    }
+  }
+
+  #mergeRows(rows: readonly MaviThreadRecord[]): void {
+    const byKey = new Map(this.records.map((r) => [r.key, r]));
+    const appended: ThreadRecord[] = [];
+    for (const row of rows) {
+      const existing = byKey.get(row.key);
+      if (existing) {
+        existing.title = row.title;
+        existing.backend = row.backend;
+        existing.mode = row.mode;
+        existing.model = row.model;
+        existing.conversationId = row.conversationId;
+        existing.lastActivityAt = Math.max(existing.lastActivityAt, row.lastActivityAt);
+        existing.seenAt = Math.max(existing.seenAt, row.seenAt);
+        existing.movedToTerminalAt = row.movedToTerminalAt;
+        existing.archived = row.archived;
+        existing.turns = row.turns;
+        existing.touched = row.touched;
+        existing.entriesPruned = row.entriesPruned;
+        if (row.workSummary) existing.workSummary = row.workSummary;
+      } else {
+        appended.push(fromStoreRecord(row, null));
+      }
+    }
+    if (appended.length > 0) {
+      this.records = [...this.records, ...appended];
+    }
+  }
+
+  /** Loads the first page of archived threads from SQLite on demand. */
+  async loadArchived(): Promise<void> {
+    if (this.archivedLoaded || !this.#sqliteAvailable || typeof maviClient.threadsList !== "function") {
+      this.archivedLoaded = true;
+      return;
+    }
+    const page = await maviClient.threadsList({ archived: true, limit: PAGE_SIZE, offset: 0 });
+    this.#mergeRows(page.records);
+    this.activeCount = page.activeCount;
+    this.archivedCount = page.archivedCount;
+    this.hasMoreArchived = page.hasMore;
+    this.archivedLoaded = true;
+  }
+
+  /** Loads the next page of active or archived threads from SQLite. */
+  async loadMore(archived: boolean): Promise<void> {
+    if (!this.#sqliteAvailable || typeof maviClient.threadsList !== "function") return;
+    const offset = this.records.filter((r) => Boolean(r.archived) === archived).length;
+    const page = await maviClient.threadsList({ archived, limit: PAGE_SIZE, offset });
+    this.#mergeRows(page.records);
+    this.activeCount = page.activeCount;
+    this.archivedCount = page.archivedCount;
+    if (archived) {
+      this.hasMoreArchived = page.hasMore;
+      this.archivedLoaded = true;
+    } else {
+      this.hasMoreActive = page.hasMore;
+    }
+  }
+
+  /** Archives or restores a thread in `mavi_store.sqlite`. */
+  async setArchived(key: string, archived: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const wasArchived = Boolean(record.archived);
+    if (wasArchived === archived) return;
+    if (archived && record.sessionId && this.summaries[record.sessionId]?.phase !== "ended") {
+      await maviClient.stop(record.sessionId);
+    }
+    if (this.#sqliteAvailable && typeof maviClient.threadArchive === "function") {
+      const updated = await maviClient.threadArchive(key, archived);
+      record.archived = updated.archived;
+      record.entriesPruned = updated.entriesPruned;
+    } else {
+      record.archived = archived;
+    }
+    if (archived) {
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      this.archivedCount += 1;
+    } else {
+      this.archivedCount = Math.max(0, this.archivedCount - 1);
+      this.activeCount += 1;
+    }
+    this.#persist();
+  }
+
+  /** Runs cross-repository FTS5 full-text search against `mavi_store.sqlite`. */
+  async searchThreads(
+    query: string,
+    options?: { repoPath?: string | null; archived?: boolean | null; limit?: number },
+  ): Promise<MaviSearchHit[]> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    if (this.#sqliteAvailable && typeof maviClient.threadSearch === "function") {
+      return await maviClient.threadSearch(trimmed, options);
+    }
+    return [];
+  }
+
+  /** Opens a thread (loading from search hit if not yet paginated in) and highlights `turn`. */
+  async openSearchHit(hit: MaviSearchHit, paneId?: string): Promise<void> {
+    if (!this.record(hit.threadKey)) {
+      this.records = [
+        ...this.records,
+        {
+          key: hit.threadKey,
+          sessionId: null,
+          title: hit.title,
+          backend: hit.backend,
+          target: hit.target,
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: hit.lastActivityAt,
+          lastActivityAt: hit.lastActivityAt,
+          seenAt: Date.now(),
+          movedToTerminalAt: null,
+          archived: hit.archived,
+          turns: hit.turn,
+        },
+      ];
+    }
+    await this.open(hit.threadKey, paneId);
+    if (hit.turn > 0) {
+      this.highlightedTurn[hit.threadKey] = { turn: hit.turn, nonce: Date.now() };
+    }
   }
 
   /** Writes every thread's unsent words: its draft, then anything queued. */
@@ -444,8 +697,19 @@ class MaviStore {
         record.seenAt = Date.now();
         changed = true;
       }
+      if (summary.backend && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
+      if (summary.turns > (record.turns ?? 0)) {
+        record.turns = summary.turns;
+        changed = true;
+      }
+      if (summary.touched.length > 0) {
+        record.touched = [...summary.touched];
+      }
       // Status lines arrive often; storage is written only when a record moved.
-      if (changed) this.#persist();
+      if (changed) this.#persist(record);
       if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
@@ -522,7 +786,7 @@ class MaviStore {
     if (!record) return;
     if (this.viewing) {
       record.seenAt = Date.now();
-      this.#persist();
+      this.#persist(record);
     }
     await this.#ensureLoaded(record);
   }
@@ -530,11 +794,43 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    if (this.timelines[key] || !record.sessionId) {
-      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+    if (this.timelines[key]) return;
+    if (record.sessionId) {
+      await this.#load(record);
       return;
     }
-    await this.#load(record);
+    if (this.#sqliteAvailable && typeof maviClient.threadHistory === "function") {
+      await this.#loadPersistedHistory(record);
+      return;
+    }
+    this.timelines[key] = emptyThread();
+  }
+
+  /** Hydrates a stopped thread's timeline from `mavi_store.sqlite` (or legacy transcript fallback). */
+  #loadPersistedHistory(record: ThreadRecord): Promise<void> {
+    const running = this.#historyLoads.get(record.key);
+    if (running) return running;
+    const load = (async () => {
+      const timeline = this.timelines[record.key] ?? emptyThread();
+      try {
+        const page = await maviClient.threadHistory(record.key, { afterSeq: 0, limit: 2000 });
+        if (!this.record(record.key)) return;
+        this.timelines[record.key] = timeline;
+        const target = this.timelines[record.key]!;
+        for (const entry of page.entries) {
+          applyLine(target, entry.line, entry.seq, entry.at_ms ?? null);
+        }
+        this.historySources[record.key] = page.source;
+        this.historyPruned[record.key] = page.entriesPruned;
+        record.entriesPruned = page.entriesPruned;
+      } catch (error) {
+        if (!this.record(record.key)) return;
+        this.timelines[record.key] = timeline;
+        this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      }
+    })().finally(() => this.#historyLoads.delete(record.key));
+    this.#historyLoads.set(record.key, load);
+    return load;
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
@@ -590,6 +886,7 @@ class MaviStore {
       key: threadKey,
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
+      backend: summary.backend,
       target,
       mode: options.mode,
       model: options.model ?? null,
@@ -598,11 +895,15 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      archived: false,
+      turns: 0,
+      touched: [],
     };
     this.records = [record, ...this.records];
+    this.activeCount += 1;
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
-    this.#persist();
+    this.#persist(record);
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
@@ -658,7 +959,7 @@ class MaviStore {
       // What it printed before this record pointed at it (a startup hook).
       await this.#load(record);
     }
-    this.#persist();
+    this.#persist(record);
   }
 
   /**
@@ -721,6 +1022,7 @@ class MaviStore {
         movedToTerminalAt: null,
       };
       this.records = [record, ...this.records];
+      this.activeCount += 1;
     }
     this.summaries[summary.id] = summary;
     this.timelines[key] = emptyThread();
@@ -734,7 +1036,7 @@ class MaviStore {
       const first = this.timelines[key]?.items.find((i) => i.kind === "user");
       if (first && first.kind === "user") stored.title = titleFrom(first.text);
     }
-    this.#persist();
+    this.#persist(stored ?? record);
     return key;
   }
 
@@ -889,12 +1191,12 @@ class MaviStore {
       const current = this.record(key);
       if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
         current.mode = updated.mode;
-        this.#persist();
+        this.#persist(current);
       }
       return;
     }
     record.mode = mode;
-    this.#persist();
+    this.#persist(record);
   }
 
   async interrupt(key: string): Promise<void> {
@@ -918,7 +1220,7 @@ class MaviStore {
     try {
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
-      const touched = new Set<string>(summary?.touched ?? []);
+      const touched = new Set<string>([...(summary?.touched ?? []), ...(record.touched ?? [])]);
       if (timeline) {
         for (const tf of Object.values(timeline.turnFiles)) {
           for (const m of tf.moved) {
@@ -928,6 +1230,7 @@ class MaviStore {
       }
       const transcript = buildClientTranscript(timeline);
       const request: SummarizeRequest = {
+        threadKey: key,
         title: record.title,
         ...(record.sessionId ? { sessionId: record.sessionId } : {}),
         ...(transcript ? { transcript } : {}),
@@ -949,7 +1252,7 @@ class MaviStore {
         ...(result.warnings.length > 0 ? { warnings: result.warnings.slice(0, 4) } : {}),
       };
       current.workSummary = workSummary;
-      this.#persist();
+      this.#persist(current);
       return workSummary;
     } catch (error) {
       if (this.record(key)) {
@@ -966,7 +1269,7 @@ class MaviStore {
     const record = this.record(key);
     if (record?.workSummary) {
       record.workSummary = null;
-      this.#persist();
+      this.#persist(record, true);
     }
   }
 
@@ -977,9 +1280,14 @@ class MaviStore {
     if (record) {
       childTabs.forget(key);
       void closeThreadChildren(key).catch(() => {});
+      if (record.archived) this.archivedCount = Math.max(0, this.archivedCount - 1);
+      else this.activeCount = Math.max(0, this.activeCount - 1);
     }
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
+    delete this.historySources[key];
+    delete this.historyPruned[key];
+    delete this.highlightedTurn[key];
     delete this.queues[key];
     delete this.queuedAttachments[key];
     delete this.drafts[key];
@@ -1000,6 +1308,9 @@ class MaviStore {
     }
     if (emptied) this.#persistPanes();
     this.#persist();
+    if (this.#sqliteAvailable && typeof maviClient.threadDelete === "function") {
+      void maviClient.threadDelete(key).catch(() => {});
+    }
   }
 
   /** Records that the conversation now lives in a terminal tab, or no longer does. */
@@ -1008,7 +1319,7 @@ class MaviStore {
     if (!record) return;
     if (!!record.movedToTerminalAt === moved) return;
     record.movedToTerminalAt = moved ? Date.now() : null;
-    this.#persist();
+    this.#persist(record);
     // Said in the conversation too, so the agent's exit that follows reads
     // as the hand-off it is, not as a failure.
     const timeline = this.timelines[key];
@@ -1037,21 +1348,19 @@ class MaviStore {
     const record = this.record(key);
     if (!record) return;
     record.title = title.trim().slice(0, 200) || record.title;
-    this.#persist();
+    this.#persist(record);
   }
 
   setViewing(on: boolean): void {
     this.viewing = on;
     if (!on) return;
-    let changed = false;
     for (const pane of this.panes) {
       const record = pane.key ? this.record(pane.key) : undefined;
       if (record) {
         record.seenAt = Date.now();
-        changed = true;
+        this.#persist(record);
       }
     }
-    if (changed) this.#persist();
   }
 
   requestCompose(message: string, options: { newWorktree?: boolean } = {}): void {

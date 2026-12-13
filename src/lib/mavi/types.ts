@@ -295,6 +295,7 @@ export interface MaviWorkSummary {
 
 export interface SummarizeRequest {
   readonly sessionId?: string;
+  readonly threadKey?: string;
   readonly title?: string;
   readonly transcript?: string;
   readonly touched?: readonly string[];
@@ -311,4 +312,75 @@ export interface ThreadWorkSummary {
   readonly createdAt: number;
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
+}
+
+export type MaviHistorySource = "sqlite" | "legacy_claude" | "none";
+
+export interface MaviThreadRecord {
+  readonly key: string;
+  readonly title: string;
+  readonly backend: MaviBackend;
+  readonly target: MaviTarget;
+  readonly mode: string;
+  readonly model: string | null;
+  readonly conversationId: string | null;
+  readonly createdAt: number;
+  readonly lastActivityAt: number;
+  readonly seenAt: number;
+  readonly movedToTerminalAt: number | null;
+  readonly archived: boolean;
+  readonly turns: number;
+  readonly touched: string[];
+  readonly entriesPruned: boolean;
+  readonly workSummary?: ThreadWorkSummary | null;
+}
+
+export interface MaviThreadsPage {
+  readonly records: MaviThreadRecord[];
+  readonly total: number;
+  readonly activeCount: number;
+  readonly archivedCount: number;
+  readonly hasMore: boolean;
+}
+
+export interface MaviThreadHistoryPage {
+  readonly threadKey: string;
+  readonly entries: MaviEntry[];
+  readonly total: number;
+  readonly nextSeq: number;
+  readonly hasMore: boolean;
+  readonly source: MaviHistorySource;
+  readonly entriesPruned: boolean;
+}
+
+export interface MaviSearchHit {
+  readonly threadKey: string;
+  readonly title: string;
+  readonly backend: MaviBackend;
+  readonly target: MaviTarget;
+  readonly archived: boolean;
+  readonly turn: number;
+  readonly snippet: string;
+  readonly score: number;
+  readonly lastActivityAt: number;
+  readonly matchedAtMs: number;
+}
+
+export interface MaviThreadUpsert {
+  readonly key: string;
+  readonly title: string;
+  readonly backend?: MaviBackend;
+  readonly target: MaviTarget;
+  readonly mode: string;
+  readonly model?: string | null;
+  readonly conversationId?: string | null;
+  readonly createdAt: number;
+  readonly lastActivityAt: number;
+  readonly seenAt: number;
+  readonly movedToTerminalAt?: number | null;
+  readonly archived?: boolean;
+  readonly turns?: number;
+  readonly touched?: readonly string[];
+  readonly workSummary?: ThreadWorkSummary | null;
+  readonly clearWorkSummary?: boolean;
 }

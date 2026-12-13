@@ -21,8 +21,11 @@
    */
   import { onMount, tick, type Snippet } from "svelte";
   import {
+    Archive,
+    ArchiveRestore,
     ArrowRightLeft,
     Columns2,
+    Database,
     Laptop,
     MessagesSquare,
     PanelLeftClose,
@@ -455,14 +458,23 @@
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
+  let hasPersistedHistory = $derived(
+    !!record &&
+      (maviStore.historySources[record.key] === "sqlite" ||
+        maviStore.historySources[record.key] === "legacy_claude" ||
+        (record.turns ?? 0) > 0 ||
+        (record.touched?.length ?? 0) > 0),
+  );
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
+      !record.entriesPruned &&
       ((thread?.turn ?? 0) > 0 ||
         (thread?.items.length ?? 0) > 0 ||
         hasChanges ||
         (summary?.turns ?? 0) > 0 ||
-        (summary?.touched.length ?? 0) > 0),
+        (summary?.touched.length ?? 0) > 0 ||
+        hasPersistedHistory),
   );
   let showNew = $derived(composing || maviStore.records.length === 0 || !record);
   $effect(() => onComposing?.(showNew));
@@ -613,6 +625,14 @@
                 {STATUS_LABEL[status]}
               </span>
             {/if}
+            {#if !running && hasPersistedHistory}
+              <span class="gp-chip shrink-0" data-tone="neutral" title="Conversation history is saved locally in Waylode">
+                <Database size={10} aria-hidden="true" /> Saved locally
+              </span>
+            {/if}
+            {#if record.archived}
+              <span class="gp-chip shrink-0" data-tone="neutral">Archived</span>
+            {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
@@ -678,6 +698,18 @@
           {/if}
         {/if}
         {#if record && !showNew}
+          <button
+            class="gp-icon-btn"
+            aria-label={record.archived ? "Restore thread to Active" : "Archive thread"}
+            title={record.archived ? "Restore to Active" : "Archive thread"}
+            onclick={() => void maviStore.setArchived(record.key, !record.archived)}
+          >
+            {#if record.archived}
+              <ArchiveRestore size={14} aria-hidden="true" />
+            {:else}
+              <Archive size={14} aria-hidden="true" />
+            {/if}
+          </button>
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -754,6 +786,7 @@
           workSummary={record.workSummary ?? null}
           summarizing={!!maviStore.summarizing[record.key]}
           summaryError={maviStore.summaryErrors[record.key] ?? null}
+          highlightedTurn={maviStore.highlightedTurn[record.key] ?? null}
           onRegenerateSummary={() =>
             void maviStore.summarize(record.key, {
               engine: maviPrefs.summaryEngine,
@@ -846,7 +879,17 @@
           <div class="mavi-resume-wrap">
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
+                <span>
+                  {#if record.entriesPruned}
+                    Older archived entries were pruned to stay within the storage budget.
+                  {:else if hasPersistedHistory}
+                    Saved history available offline.
+                  {:else if record.conversationId}
+                    This thread's agent is not running.
+                  {:else}
+                    This thread's agent ended before it saved a conversation.
+                  {/if}
+                </span>
                 <MaviModePicker
                   mode={record.mode as MaviModeId}
                   place="above"

@@ -13,7 +13,12 @@ import type {
   MaviFileDiff,
   MaviProbe,
   MaviReplay,
+  MaviSearchHit,
   MaviSummary,
+  MaviThreadHistoryPage,
+  MaviThreadRecord,
+  MaviThreadsPage,
+  MaviThreadUpsert,
   MaviWorkSummary,
   SummarizeRequest,
 } from "./types";
@@ -85,6 +90,33 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  threadsList: (options?: { archived?: boolean; limit?: number; offset?: number }) =>
+    invoke<MaviThreadsPage>("cmd_mavi_threads_list", {
+      archived: options?.archived ?? false,
+      limit: options?.limit ?? 60,
+      offset: options?.offset ?? 0,
+    }),
+  threadHistory: (threadKey: string, options?: { afterSeq?: number; limit?: number }) =>
+    invoke<MaviThreadHistoryPage>("cmd_mavi_thread_history", {
+      threadKey,
+      afterSeq: options?.afterSeq ?? 0,
+      limit: options?.limit ?? 2000,
+    }),
+  threadSearch: (
+    query: string,
+    options?: { repoPath?: string | null; archived?: boolean | null; limit?: number },
+  ) =>
+    invoke<MaviSearchHit[]>("cmd_mavi_thread_search", {
+      query,
+      repoPath: options?.repoPath ?? null,
+      archived: options?.archived ?? null,
+      limit: options?.limit ?? 40,
+    }),
+  threadArchive: (threadKey: string, archived: boolean) =>
+    invoke<MaviThreadRecord>("cmd_mavi_thread_archive", { threadKey, archived }),
+  threadsUpsert: (records: readonly MaviThreadUpsert[]) =>
+    invoke<number>("cmd_mavi_threads_upsert", { records }),
+  threadDelete: (threadKey: string) => invoke<void>("cmd_mavi_thread_delete", { threadKey }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

@@ -9,9 +9,18 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type {
+  MaviBackend,
+  MaviPhase,
+  MaviSummary,
+  MaviTarget,
+  ThreadState,
+  ThreadWorkSummary,
+  TimelineItem,
+} from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
+export const THREADS_MIGRATED_KEY = "gitpulse.mavi.threads.migrated.v1";
 export const MAX_THREAD_RECORDS = 60;
 
 export interface ThreadRecord {
@@ -19,6 +28,7 @@ export interface ThreadRecord {
   readonly key: string;
   sessionId: string | null;
   title: string;
+  backend?: MaviBackend;
   readonly target: MaviTarget;
   mode: string;
   model: string | null;
@@ -33,6 +43,10 @@ export interface ThreadRecord {
    * the conversation belongs to the terminal until it is brought back.
    */
   movedToTerminalAt: number | null;
+  archived?: boolean;
+  turns?: number;
+  touched?: string[];
+  entriesPruned?: boolean;
   workSummary?: ThreadWorkSummary | null;
 }
 
@@ -127,6 +141,68 @@ export function targetLabel(target: MaviTarget): string {
   if (target.kind === "ssh") return `${target.host}:${target.dir}`;
   const parts = target.root.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? target.root;
+}
+
+/** Normalizes a local path for canonical grouping (strips trailing separators). */
+export function normalizeLocalRoot(root: string): string {
+  const trimmed = root.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[\\/]+$/, "") || trimmed;
+}
+
+/** Canonical group key for a thread target (local canonical path or ssh host:dir). */
+export function canonicalTargetKey(target: MaviTarget): string {
+  if (target.kind === "ssh") return `ssh:${target.host}:${target.dir}`;
+  return `local:${normalizeLocalRoot(target.root)}`;
+}
+
+/**
+ * Computes display labels for a set of local repository roots, disambiguating
+ * colliding basenames with `parent/basename` (or more leading path segments
+ * when parents also collide).
+ */
+export function disambiguateLocalLabels(roots: readonly string[]): Map<string, string> {
+  const unique = [...new Set(roots.map(normalizeLocalRoot).filter(Boolean))];
+  const segments = new Map<string, string[]>();
+  const byBase = new Map<string, string[]>();
+  for (const root of unique) {
+    const parts = root.split(/[\\/]/).filter(Boolean);
+    segments.set(root, parts);
+    const base = parts[parts.length - 1] ?? root;
+    const list = byBase.get(base) ?? [];
+    list.push(root);
+    byBase.set(base, list);
+  }
+  const labels = new Map<string, string>();
+  for (const [base, group] of byBase) {
+    if (group.length === 1) {
+      labels.set(group[0]!, base);
+      continue;
+    }
+    let depth = 2;
+    let resolved = false;
+    while (!resolved) {
+      const candidate = new Map<string, string>();
+      const seen = new Set<string>();
+      let collision = false;
+      let canGrow = false;
+      for (const root of group) {
+        const parts = segments.get(root) ?? [root];
+        if (parts.length > depth) canGrow = true;
+        const label = parts.slice(-depth).join("/") || root;
+        candidate.set(root, label);
+        if (seen.has(label)) collision = true;
+        seen.add(label);
+      }
+      if (!collision || !canGrow) {
+        for (const [root, label] of candidate) labels.set(root, label);
+        resolved = true;
+      } else {
+        depth += 1;
+      }
+    }
+  }
+  return labels;
 }
 
 /**

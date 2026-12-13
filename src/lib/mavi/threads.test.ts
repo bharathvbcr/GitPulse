@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  canonicalTargetKey,
+  disambiguateLocalLabels,
+  normalizeLocalRoot,
+  readThreadRecords,
+  statusTone,
+  targetLabel,
+  THREADS_STORAGE_KEY,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -104,5 +115,22 @@ describe("labels", () => {
       "muted",
       "muted",
     ]);
+  });
+
+  it("normalizes local roots and produces canonical target keys", () => {
+    expect(normalizeLocalRoot("/code/payments///")).toBe("/code/payments");
+    expect(normalizeLocalRoot("C:\\code\\app\\")).toBe("C:\\code\\app");
+    expect(normalizeLocalRoot("/")).toBe("/");
+    expect(canonicalTargetKey({ kind: "local", root: "/code/payments/" })).toBe(
+      canonicalTargetKey({ kind: "local", root: "/code/payments" }),
+    );
+    expect(canonicalTargetKey({ kind: "ssh", host: "gpu", dir: "~/ingest" })).toBe("ssh:gpu:~/ingest");
+  });
+
+  it("disambiguates colliding local folder basenames with parent/basename", () => {
+    const labels = disambiguateLocalLabels(["/work/alpha/api", "/work/beta/api", "/work/gamma/web"]);
+    expect(labels.get("/work/alpha/api")).toBe("alpha/api");
+    expect(labels.get("/work/beta/api")).toBe("beta/api");
+    expect(labels.get("/work/gamma/web")).toBe("web");
   });
 });

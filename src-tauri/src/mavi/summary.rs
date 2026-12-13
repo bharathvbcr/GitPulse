@@ -33,6 +33,8 @@ pub struct SummarizeRequest {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub thread_key: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub transcript: Option<String>,
@@ -517,7 +519,7 @@ pub(crate) fn summarize(
         .filter(|s| !s.is_empty())
         .and_then(|id| state.get(id).ok());
 
-    let (session_entries, session_touched, session_repo_key) = match &session {
+    let (session_entries, session_touched, session_repo_key, stored_title) = match &session {
         Some(sess) => {
             let (entries, _) = sess.replay(0);
             let summary = sess.summary();
@@ -525,13 +527,53 @@ pub(crate) fn summarize(
                 session::MaviTarget::Local { root } => Some(root.clone()),
                 session::MaviTarget::Ssh { host, dir } => Some(format!("{host}:{dir}")),
             };
-            (Some(entries), summary.touched, repo_key)
+            (Some(entries), summary.touched, repo_key, None)
         }
-        None => (None, Vec::new(), None),
+        None => {
+            let loaded = request
+                .thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|key| {
+                    let store = state.store().ok()?;
+                    store.load_for_summary(key).ok()
+                });
+            match loaded {
+                Some((record, entries)) => {
+                    let (touched, repo_key, title) = match record {
+                        Some(rec) => {
+                            let rk = match &rec.target {
+                                session::MaviTarget::Local { root } => Some(root.clone()),
+                                session::MaviTarget::Ssh { host, dir } => {
+                                    Some(format!("{host}:{dir}"))
+                                }
+                            };
+                            (rec.touched, rk, Some(rec.title))
+                        }
+                        None => (Vec::new(), None, None),
+                    };
+                    let opt_entries = if entries.is_empty() {
+                        None
+                    } else {
+                        Some(entries)
+                    };
+                    (opt_entries, touched, repo_key, title)
+                }
+                None => (None, Vec::new(), None, None),
+            }
+        }
     };
 
+    let effective_title = request
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(stored_title.as_deref());
+
     let digest = build_session_digest(
-        request.title.as_deref(),
+        effective_title,
         session_entries.as_deref(),
         &session_touched,
         &request.touched,
@@ -718,5 +760,90 @@ mod tests {
             ]
         );
         assert!(claude_summary_args("--bad", "SYS").is_err());
+    }
+
+    #[test]
+    fn builds_digest_from_persisted_sqlite_thread_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mavi_store.sqlite");
+        let mut store = super::super::store::MaviStore::open_at(&db_path).unwrap();
+        let target = session::MaviTarget::Ssh {
+            host: "gpu-01".into(),
+            dir: "~/train".into(),
+        };
+        store
+            .upsert_threads(&[super::super::store::MaviThreadUpsert {
+                key: "stopped-ssh-1".into(),
+                title: "Investigate GPU OOM".into(),
+                backend: session::MaviBackend::Claude,
+                target: super::super::store::MaviTargetInput::Ssh {
+                    host: "gpu-01".into(),
+                    dir: "~/train".into(),
+                },
+                mode: "ask".into(),
+                model: None,
+                conversation_id: None,
+                created_at: 1000,
+                last_activity_at: 2000,
+                seen_at: 2000,
+                moved_to_terminal_at: None,
+                archived: Some(false),
+                turns: Some(1),
+                touched: Some(vec!["train.py".into()]),
+                work_summary: None,
+                clear_work_summary: false,
+            }])
+            .unwrap();
+        store
+            .append_entries_batch(&[
+                super::super::store::PendingEntry {
+                    thread_key: "stopped-ssh-1".into(),
+                    backend: session::MaviBackend::Claude,
+                    target: target.clone(),
+                    at_ms: 1500,
+                    turn: 1,
+                    line: json!({
+                        "type": "mavi_user",
+                        "turn": 1,
+                        "text": "Why did CUDA OOM on batch 64?"
+                    })
+                    .to_string(),
+                    is_history_seed: false,
+                },
+                super::super::store::PendingEntry {
+                    thread_key: "stopped-ssh-1".into(),
+                    backend: session::MaviBackend::Claude,
+                    target,
+                    at_ms: 1600,
+                    turn: 1,
+                    line: json!({
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": "Enabled gradient checkpointing in train.py." }]
+                        }
+                    })
+                    .to_string(),
+                    is_history_seed: false,
+                },
+            ])
+            .unwrap();
+
+        let (record, entries) = store.load_for_summary("stopped-ssh-1").unwrap();
+        let record = record.expect("thread record exists");
+        let digest = build_session_digest(
+            Some(record.title.as_str()),
+            Some(&entries),
+            &record.touched,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(digest.text.contains("Thread title: Investigate GPU OOM"));
+        assert!(digest.text.contains("- train.py"));
+        assert!(digest.text.contains("Why did CUDA OOM on batch 64?"));
+        assert!(digest
+            .text
+            .contains("Enabled gradient checkpointing in train.py."));
     }
 }

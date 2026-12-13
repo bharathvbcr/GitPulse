@@ -30,6 +30,7 @@ pub mod codex;
 pub mod history;
 pub mod session;
 pub mod ssh;
+pub mod store;
 pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
@@ -83,6 +84,8 @@ pub struct MaviState {
     /// Worktrees and conversations a start in progress has claimed, so two
     /// quick starts (a double click) cannot both pass the checks.
     starting: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Lazily opened background writer handle to `mavi_store.sqlite`.
+    store: Arc<Mutex<Option<store::MaviStoreHandle>>>,
 }
 
 /// Releases a start's claims however the start ends.
@@ -101,6 +104,31 @@ impl Drop for Claim {
 }
 
 impl MaviState {
+    pub(crate) fn store(&self) -> Result<store::MaviStoreHandle, CommandError> {
+        let mut guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(handle) = guard.as_ref() {
+            return Ok(handle.clone());
+        }
+        let path = store::default_store_path().map_err(CommandError::plain)?;
+        let handle = store::MaviStoreHandle::open_at(path).map_err(CommandError::plain)?;
+        *guard = Some(handle.clone());
+        Ok(handle)
+    }
+
+    /// Runs bounded idle WAL trimming on `mavi_store.sqlite` if already open.
+    pub(crate) fn trim_idle(&self) -> bool {
+        let handle = self.store.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        handle.is_some_and(|h| h.trim_idle())
+    }
+
+    /// Flushes any pending SQLite writes before shutdown.
+    pub(crate) fn flush_store(&self) {
+        let handle = self.store.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(h) = handle {
+            h.flush(Duration::from_secs(2));
+        }
+    }
+
     fn get(&self, id: &str) -> Result<Arc<Session>, CommandError> {
         self.sessions
             .lock()
@@ -139,6 +167,7 @@ pub fn stop_all(state: &MaviState) {
     for session in &live {
         session.kill_now();
     }
+    state.flush_store();
 }
 
 #[derive(Clone, Deserialize)]
@@ -510,6 +539,18 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
+    let thread_key = request
+        .thread_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| id.clone());
+    let persistence = state
+        .store()
+        .ok()
+        .map(|store| session::SessionPersistence { thread_key, store });
+
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
@@ -541,7 +582,7 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            Session::spawn_with_reconnect_persisted(
                 id.clone(),
                 target,
                 mode,
@@ -550,6 +591,7 @@ fn start(
                 emit,
                 history,
                 reconnect,
+                persistence,
             )?
         }
         MaviBackend::Codex => {
@@ -564,7 +606,16 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            Session::spawn_codex_persisted(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                emit,
+                resume_id,
+                persistence,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,7 +641,16 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            Session::spawn_acp_persisted(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                cwd,
+                emit,
+                persistence,
+            )?
         }
     };
     let summary = session.summary();
@@ -934,6 +994,113 @@ pub async fn cmd_mavi_summarize(
     let state = state.inner().clone();
     let workbench = workbench.inner().clone();
     off_thread(move || summary::summarize(&state, &workbench, request)).await
+}
+
+/// Paginated list of persisted Mavi threads (active or archived) from `mavi_store.sqlite`.
+#[tauri::command(async)]
+pub async fn cmd_mavi_threads_list(
+    state: State<'_, MaviState>,
+    archived: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<store::MaviThreadsPage, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let store = state.store()?;
+        store
+            .list_threads(
+                archived.unwrap_or(false),
+                limit.unwrap_or(60),
+                offset.unwrap_or(0),
+            )
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Loads persisted timeline entries for a stopped or resumed thread from `mavi_store.sqlite`
+/// (with legacy local Claude transcript fallback when no SQLite entries exist yet).
+#[tauri::command(async)]
+pub async fn cmd_mavi_thread_history(
+    state: State<'_, MaviState>,
+    thread_key: String,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<store::MaviThreadHistoryPage, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let store = state.store()?;
+        store
+            .thread_history(&thread_key, after_seq.unwrap_or(0), limit.unwrap_or(2_000))
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Cross-repository FTS5 full-text search across Mavi user prompts, assistant prose,
+/// and touched file paths.
+#[tauri::command(async)]
+pub async fn cmd_mavi_thread_search(
+    state: State<'_, MaviState>,
+    query: String,
+    repo_path: Option<String>,
+    archived: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Vec<store::MaviSearchHit>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let store = state.store()?;
+        store
+            .search_threads(query, repo_path, archived, limit.unwrap_or(40))
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Archives or restores a Mavi thread in `mavi_store.sqlite`.
+#[tauri::command(async)]
+pub async fn cmd_mavi_thread_archive(
+    state: State<'_, MaviState>,
+    thread_key: String,
+    archived: bool,
+) -> Result<store::MaviThreadRecord, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let store = state.store()?;
+        store
+            .set_archived(thread_key, archived)
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Upserts one or more thread metadata records (used for one-time `localStorage`
+/// migration and metadata updates such as title, seenAt, workSummary, and mode).
+#[tauri::command(async)]
+pub async fn cmd_mavi_threads_upsert(
+    state: State<'_, MaviState>,
+    records: Vec<store::MaviThreadUpsert>,
+) -> Result<usize, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let store = state.store()?;
+        store.upsert_threads(records).map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Permanently removes a thread and its persisted entries/FTS rows from `mavi_store.sqlite`.
+#[tauri::command(async)]
+pub async fn cmd_mavi_thread_delete(
+    state: State<'_, MaviState>,
+    thread_key: String,
+) -> Result<(), IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let store = state.store()?;
+        store.delete_thread(thread_key).map_err(CommandError::plain)
+    })
+    .await
 }
 
 #[cfg(test)]
