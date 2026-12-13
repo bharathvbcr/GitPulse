@@ -395,6 +395,22 @@ function extractRepoPath(args: InvokeArgs | undefined): string | null {
   return normalizeRepoGenerationKey(repoPath);
 }
 
+/**
+ * Extracts `repoPath` only when it is an own data property, avoiding getter
+ * invocation on write dispatch before a call is deferred. Accessor properties
+ * return `null` and fall back to global shared-read invalidation.
+ */
+function extractOwnDataRepoPath(args: InvokeArgs | undefined): string | null {
+  if (!args || typeof args !== "object" || Array.isArray(args) || isBinary(args)) {
+    return null;
+  }
+  const desc = Object.getOwnPropertyDescriptor(args, "repoPath");
+  if (!desc || !("value" in desc) || typeof desc.value !== "string" || desc.value.length === 0) {
+    return null;
+  }
+  return normalizeRepoGenerationKey(desc.value);
+}
+
 function generationTokenFor(repoKey: string | null): string {
   if (repoKey === null) return `${globalReadGeneration}`;
   return `${globalReadGeneration}:${repoReadGenerations.get(repoKey) ?? 0}`;
@@ -581,7 +597,7 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
     // Not a named read: it may change what a read would answer, so it ends
     // the generation twice, when it is sent and when it settles. A read that
     // started before either is never joined by one that starts after.
-    const writeRepoKey = rest.length === 1 && !isBinary(rest[0]) ? extractRepoPath(rest[0]) : null;
+    const writeRepoKey = rest.length === 1 && !isBinary(rest[0]) ? extractOwnDataRepoPath(rest[0]) : null;
     invalidateSharedReads(writeRepoKey);
     const call = dispatchOne<T>(cmd, rest, openWaiters(cmd, rest, interest));
     const settled = () => {
