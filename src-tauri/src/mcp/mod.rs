@@ -8850,7 +8850,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     let output = if stage_all {
         crate::engine::GitWriter::quick_commit_with_policy(wt_str, &a.message, amend, secret_policy)
             .map_err(CommandError::into_message)?
-    } else if let Some(ref paths) = a.paths.as_ref().filter(|p| !p.is_empty()) {
+    } else if let Some(paths) = a.paths.as_ref().filter(|p| !p.is_empty()) {
         crate::engine::GitWriter::commit_files_with_options(wt_str, &a.message, paths, amend)
             .map_err(CommandError::into_message)?
     } else {
@@ -18882,7 +18882,8 @@ mod deferral_retry_tests {
             .as_str()
             .expect("first commit_sha")
             .to_string();
-        let links = crate::ledger::attribution::link_commits(repo_path, &[first_sha.clone()]);
+        let links =
+            crate::ledger::attribution::link_commits(repo_path, std::slice::from_ref(&first_sha));
         let link = links.get(&first_sha).expect("commit link");
         assert_eq!(link.session_id.as_deref(), Some("sess-123"));
         assert_eq!(link.basis, crate::ledger::attribution::basis::MCP_COMMIT);
@@ -18940,7 +18941,7 @@ mod deferral_retry_tests {
             .expect("amended commit_sha")
             .to_string();
         let amended_links =
-            crate::ledger::attribution::link_commits(repo_path, &[amended_sha.clone()]);
+            crate::ledger::attribution::link_commits(repo_path, std::slice::from_ref(&amended_sha));
         assert_eq!(
             amended_links
                 .get(&amended_sha)
