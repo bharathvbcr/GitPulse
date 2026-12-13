@@ -6743,8 +6743,13 @@ mod non_ascii_tail_tests {
     #[test]
     fn assemble_github_context_surfaces_rate_limit_retry_after_ms() {
         let rate_err = github_rate_limited_error("github.com", Duration::from_secs(20));
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "alpha".into(),
+        };
         let ctx = assemble_github_context(
-            assembly_remote(),
+            remote,
             (Vec::new(), false, Some(rate_err.clone())),
             (Vec::new(), false, Some(rate_err.clone())),
             Err(rate_err.clone()),

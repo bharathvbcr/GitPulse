@@ -210,17 +210,9 @@
   }
 
   $effect(() => {
-    if (rateLimitUntil === null) return;
-    if (Date.now() >= rateLimitUntil) {
-      rateLimitUntil = null;
-      return;
-    }
+    if (!rateLimited) return;
     return createAdaptiveTimer(() => {
-      const now = Date.now();
-      rateLimitNow = now;
-      if (rateLimitUntil !== null && now >= rateLimitUntil) {
-        rateLimitUntil = null;
-      }
+      rateLimitNow = Date.now();
     }, 1_000);
   });
   /** PR numbers with a checkout in flight; any in-flight checkout disables all. */
@@ -1169,15 +1161,15 @@
     </div>
   {/if}
 
-  <!-- A local check, so it sits outside the GitHub branch below: it answers
-       with gh missing, signed out or rate limited. -->
-  <OutgoingCommitReview />
-
   {#if rateLimited}
     <div class="gp-notice" data-tone="warn" role="status" data-testid="github-rate-limit-notice">
       <span>GitHub rate limit active — pausing automatic refreshes for {rateLimitRemainingSec}s. Local Git views remain available.</span>
     </div>
   {/if}
+
+  <!-- A local check, so it sits outside the GitHub branch below: it answers
+       with gh missing, signed out or rate limited. -->
+  <OutgoingCommitReview />
 
   {#if (loading && !ctx) || (workflowsLoading && !workflows)}
     <div class="space-y-4">
