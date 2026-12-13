@@ -793,6 +793,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Check now",
     keywords: "update manual check release version now",
   },
+  {
+    id: "referral-receipt",
+    section: "referral",
+    label: "Offline referral receipt",
+    keywords: "referral code invite activation receipt ed25519 offline wlr1 claim portal",
+  },
 ];
 
 export const SECTION_RESET_FIELDS: Partial<

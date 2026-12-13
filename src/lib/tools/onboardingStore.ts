@@ -32,6 +32,11 @@ import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
+import {
+  generateReferralReceipt,
+  validateReferralCodeInput,
+  type GeneratedReferralReceipt,
+} from "../referral/referralReceipt";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
@@ -50,6 +55,27 @@ export interface SetupWizardState {
   /** DevCouncil component subset. Ignored when `tool` is `manvi`. */
   preset: DevcouncilPreset;
 }
+
+/**
+ * Strictly opt-in onboarding referral draft state.
+ * Stays collapsed and empty unless the user explicitly expands and requests a receipt;
+ * nothing is persisted to disk or sent over the network on skip.
+ */
+export interface ReferralOnboardingState {
+  expanded: boolean;
+  code: string;
+  generating: boolean;
+  receipt: GeneratedReferralReceipt | null;
+  error: string | null;
+}
+
+const INITIAL_REFERRAL_STATE: ReferralOnboardingState = {
+  expanded: false,
+  code: "",
+  generating: false,
+  receipt: null,
+  error: null,
+};
 
 const wizard = writable<SetupWizardState>({
   open: false,
@@ -84,6 +110,7 @@ const verifying = writable<boolean>(false);
  * the wizard looked like it had done nothing.
  */
 const actionError = writable<string | null>(null);
+const referral = writable<ReferralOnboardingState>({ ...INITIAL_REFERRAL_STATE });
 
 // Single in-flight/settled registration: concurrent callers share one
 // listen() so a second open before the first await resolves cannot leak.
@@ -107,6 +134,7 @@ export const onboardingStore = {
   verify,
   verifying,
   actionError,
+  referral,
   /** True when either tool is missing and onboarding was not dismissed. */
   showFirstRunCard: derived([status, config], ([$status, $config]) => {
     if (!$status || !$config) return false;
@@ -187,6 +215,59 @@ export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep 
 
 export function closeSetupWizard() {
   wizard.update((w) => ({ ...w, open: false }));
+}
+
+export function toggleOnboardingReferral() {
+  referral.update((state) => ({
+    ...state,
+    expanded: !state.expanded,
+    error: null,
+  }));
+}
+
+export function setOnboardingReferralCode(code: string) {
+  referral.update((state) => ({
+    ...state,
+    code,
+    error: null,
+  }));
+}
+
+export function resetOnboardingReferral() {
+  referral.set({ ...INITIAL_REFERRAL_STATE });
+}
+
+/**
+ * Generates an offline signed referral receipt during onboarding.
+ * Only called when the user explicitly clicks Generate receipt; never creates
+ * keys or stores referral state when ignored or skipped.
+ */
+export async function generateOnboardingReferralReceipt(): Promise<GeneratedReferralReceipt | null> {
+  const current = get(referral);
+  if (current.generating) return null;
+  const validationError = validateReferralCodeInput(current.code);
+  if (validationError) {
+    referral.update((state) => ({ ...state, error: validationError }));
+    return null;
+  }
+  referral.update((state) => ({ ...state, generating: true, error: null }));
+  try {
+    const generated = await generateReferralReceipt(current.code);
+    referral.update((state) => ({
+      ...state,
+      generating: false,
+      receipt: generated,
+      error: null,
+    }));
+    return generated;
+  } catch (e) {
+    referral.update((state) => ({
+      ...state,
+      generating: false,
+      error: formatError(e),
+    }));
+    return null;
+  }
 }
 
 export function setWizardStep(step: WizardStep) {

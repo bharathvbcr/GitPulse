@@ -43,6 +43,7 @@
     ArrowDown,
     EyeOff,
     Moon,
+    Gift,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -156,6 +157,7 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import ReferralSettingsSection from "./settings/ReferralSettingsSection.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -812,6 +814,7 @@
     hygiene: ShieldCheck,
     awake: Moon,
     updates: RefreshCw,
+    referral: Gift,
   };
 
   const SIDEBAR_SIDE_OPTIONS = [
@@ -2284,6 +2287,10 @@
                     </div>
                   {/if}
                 </section>
+              {:else if entry.id === "referral"}
+                <div data-setting="referral-receipt" hidden={!shown("referral-receipt")}>
+                  <ReferralSettingsSection active={isOpen && activeSection === "referral"} />
+                </div>
               {/if}
             </div>
           {/each}

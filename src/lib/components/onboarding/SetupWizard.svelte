@@ -13,6 +13,8 @@
     Terminal,
     AlertTriangle,
     FolderOpen,
+    Gift,
+    ExternalLink,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeError } from "../../ui/copy/describeFailure";
@@ -22,17 +24,25 @@
     cloneSource,
     closeSetupWizard,
     finishSetup,
+    generateOnboardingReferralReceipt,
     onboardingStore,
     retryWizardLoad,
     runInstall,
     runInstallStack,
     runVerify,
+    setOnboardingReferralCode,
     setupOutcome,
     setWizardPreset,
     setWizardStep,
     setWizardTool,
+    toggleOnboardingReferral,
     type WizardStep,
   } from "../../tools/onboardingStore";
+  import {
+    REFERRAL_CLAIM_PORTAL_URL,
+    formatReceiptPayloadJson,
+  } from "../../referral/referralReceipt";
+  import { openExternal } from "../../desktop/openExternal";
   import {
     bestInstallRung,
     toolStatusSummary,
@@ -73,6 +83,7 @@
   const verifying = onboardingStore.verifying;
   const loadError = onboardingStore.loadError;
   const actionError = onboardingStore.actionError;
+  const referral = onboardingStore.referral;
 
   const steps: { id: WizardStep; label: string }[] = [
     { id: "explain", label: t("setup.step.explain") },
@@ -88,6 +99,9 @@
   let cloneNote = $state<string | null>(null);
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
+  let referralPreviewOpen = $state(false);
+  let referralCopied = $state(false);
+  let referralPortalError = $state<string | null>(null);
 
   const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
 
@@ -195,6 +209,23 @@
   }
 
   const outcome = $derived(setupOutcome($verify, $wizard.tool));
+  const referralPayloadPreview = $derived(
+    $referral.receipt ? formatReceiptPayloadJson($referral.receipt.payload) : null,
+  );
+
+  async function copyReferralReceipt() {
+    if (!$referral.receipt) return;
+    referralCopied = await copyText($referral.receipt.receipt);
+  }
+
+  async function openReferralPortal() {
+    referralPortalError = null;
+    try {
+      await openExternal(REFERRAL_CLAIM_PORTAL_URL);
+    } catch (e) {
+      referralPortalError = describeError(e, "setup-wizard");
+    }
+  }
 </script>
 
 {#snippet readFailure()}
@@ -479,6 +510,112 @@
             <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
             {#if bundleInstallTip($hostPlatform.os)}
               <p>{bundleInstallTip($hostPlatform.os)}</p>
+            {/if}
+          </div>
+
+          <!-- Optional, collapsed-by-default referral code entry (zero keys or network calls unless expanded and submitted) -->
+          <div class="rounded-xl border border-edge bg-background/40" data-testid="setup-referral-section">
+            <button
+              type="button"
+              aria-expanded={$referral.expanded}
+              onclick={() => toggleOnboardingReferral()}
+              class="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left text-meta text-textSecondary hover:text-textPrimary transition-colors"
+            >
+              <span class="inline-flex items-center gap-2 font-medium">
+                <Gift size={13} class="text-accent shrink-0" />
+                <span>Have a referral code? <span class="text-textMuted font-normal">(optional, offline)</span></span>
+              </span>
+              <ChevronRight
+                size={13}
+                class="shrink-0 text-textMuted transition-transform {$referral.expanded ? 'rotate-90' : ''}"
+              />
+            </button>
+            {#if $referral.expanded}
+              <div class="px-3.5 pb-3.5 pt-2.5 bg-surfaceHover/20 rounded-b-xl space-y-2.5">
+                <p class="text-micro text-textMuted leading-relaxed">
+                  Generate a local Ed25519-signed <span class="font-mono">wlr1.</span> receipt without sending any network request from Waylode. You can skip this and generate one later in <strong>Settings → Referral</strong>.
+                </p>
+                <div class="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={$referral.code}
+                    oninput={(e) => setOnboardingReferralCode((e.currentTarget as HTMLInputElement).value)}
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="WLD-9K4M-72QX"
+                    aria-label="Optional referral code"
+                    class="flex-1 min-w-0 h-8 rounded-lg border border-edge bg-background/70 px-2.5 font-mono text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
+                  />
+                  <button
+                    type="button"
+                    class="gp-btn gp-btn-primary h-8 px-3 text-meta shrink-0"
+                    disabled={$referral.generating || !$referral.code.trim()}
+                    onclick={() => void generateOnboardingReferralReceipt()}
+                  >
+                    {$referral.generating ? "Generating…" : "Generate receipt"}
+                  </button>
+                </div>
+
+                {#if $referral.error}
+                  <p class="text-danger text-micro" role="alert">{$referral.error}</p>
+                {/if}
+
+                {#if $referral.receipt}
+                  <div class="rounded-lg border border-edge bg-background/80 px-2.5 py-2">
+                    <code class="font-mono text-micro text-textPrimary break-all select-all">
+                      {$referral.receipt.receipt}
+                    </code>
+                  </div>
+
+                  <div class="rounded-lg border border-edge bg-surfaceHover/25">
+                    <button
+                      type="button"
+                      aria-expanded={referralPreviewOpen}
+                      onclick={() => (referralPreviewOpen = !referralPreviewOpen)}
+                      class="w-full px-2.5 py-1.5 flex items-center justify-between text-micro text-textMuted hover:text-textPrimary"
+                    >
+                      <span>Preview signed fields (no PII or repository paths)</span>
+                      <ChevronRight
+                        size={12}
+                        class="shrink-0 transition-transform {referralPreviewOpen ? 'rotate-90' : ''}"
+                      />
+                    </button>
+                    {#if referralPreviewOpen && referralPayloadPreview}
+                      <pre class="px-2.5 pb-2.5 pt-1.5 bg-background/40 rounded-b-lg font-mono text-micro text-textPrimary overflow-x-auto select-text">{referralPayloadPreview}</pre>
+                    {/if}
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => void copyReferralReceipt()}
+                    >
+                      {#if referralCopied}
+                        <Check size={11} />
+                        Copied
+                      {:else}
+                        <Clipboard size={11} />
+                        Copy receipt
+                      {/if}
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn text-meta inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => void openReferralPortal()}
+                    >
+                      Open claim portal
+                      <ExternalLink size={11} />
+                    </button>
+                  </div>
+                {/if}
+
+                {#if referralPortalError}
+                  <p class="text-danger text-micro" role="alert">{referralPortalError}</p>
+                {/if}
+              </div>
             {/if}
           </div>
 

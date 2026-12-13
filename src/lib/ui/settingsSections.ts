@@ -25,6 +25,7 @@ export const SETTINGS_SECTION_IDS = [
   "hygiene",
   "awake",
   "updates",
+  "referral",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
@@ -119,6 +120,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "updates",
     label: "Updates",
     summary: "Whether Waylode checks its own repository for releases.",
+  },
+  {
+    id: "referral",
+    label: "Referral",
+    summary:
+      "Generate an offline cryptographic receipt to confirm a referred installation without direct network requests from Waylode.",
   },
 ];
 

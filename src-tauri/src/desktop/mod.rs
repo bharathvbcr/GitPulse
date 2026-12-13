@@ -17,6 +17,7 @@ pub mod peer_wake;
 pub mod permissions;
 pub mod popover;
 pub mod pressure;
+pub mod referral_receipt;
 pub mod shell;
 pub mod state;
 #[cfg(target_os = "macos")]
