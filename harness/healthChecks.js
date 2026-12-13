@@ -29,7 +29,7 @@ import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/for
 const REPO = "/fixture/GitPulse";
 
 export async function runHealthChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
+  const { check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
   const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
@@ -414,6 +414,67 @@ export async function runHealthChecks(ctx) {
         && request.prompt.includes("Never print, echo, log, paste or commit a secret value");
     });
     terminalLaunchRequests.take(REPO).complete(); await wait();
+
+    // ---- Narrow pane (< 40rem / 640px): horizontal scroll fallback & tooltips ---
+    // Populate secrets with a long path and duplicate secret_group so we can verify
+    // that File truncates cleanly beside the `same value ×2` badge and that wide
+    // tables scroll inside their card shells without widening the page scroller.
+    knobs.secrets = () => {
+      const longPath = "src/config/nested/deeply/structured/oauth-client-credentials-provider.ts";
+      const dupA = { ...finding(0), path: longPath, line: 42, rule_id: "kingfisher.stripe.secret_key.001", rule_name: "Stripe Secret Key", secret_group: 99 };
+      const dupB = { ...finding(1), path: "src/config/backup.env", line: 7, rule_id: "kingfisher.stripe.secret_key.001", rule_name: "Stripe Secret Key", secret_group: 99 };
+      return { ...secretsReport([dupA, dupB]) };
+    };
+    setGithub("alerts");
+    button("Check GitHub alerts").click();
+    await until(() => !button("Check GitHub alerts").disabled && !!section("code-scanning").querySelector("table"));
+    button("Rescan secrets").click();
+    await until(() => !button("Rescan secrets").disabled && section("secrets").querySelectorAll("tbody tr").length === 2);
+    await wait();
+    {
+      const stage = document.querySelector("#app");
+      const previous = stage.style.width;
+      stage.style.width = "480px";
+      try {
+        check("narrow pane (<640px) keeps zero page-level horizontal scroll across all health tables", () =>
+          scroller().scrollWidth <= scroller().clientWidth + 1);
+        check("narrow pane keeps primary identifier columns legible via inner table scroll", () => {
+          const colWidth = (id, index) => section(id).querySelectorAll("thead th")[index].getBoundingClientRect().width;
+          const scrollsInside = id => {
+            const wrapper = section(id).querySelector("table").parentElement;
+            return wrapper.scrollWidth > wrapper.clientWidth + 1 && getComputedStyle(wrapper).overflowX === "auto";
+          };
+          return colWidth("secrets", 1) >= 180
+            && colWidth("outdated", 0) >= 160
+            && colWidth("code-scanning", 1) >= 140
+            && colWidth("code-scanning", 2) >= 140
+            && colWidth("dead-code", 0) >= 140
+            && colWidth("dead-code", 1) >= 140
+            && scrollsInside("secrets")
+            && scrollsInside("outdated")
+            && scrollsInside("code-scanning")
+            && scrollsInside("dead-code");
+        });
+        check("duplicate secret badge stays visible beside a long truncated file path", () => {
+          const fileCell = section("secrets").querySelector("tbody tr td:nth-child(2)");
+          const badge = [...fileCell.querySelectorAll("span")].find(s => s.textContent.includes("same value ×2"));
+          if (!badge) return false;
+          const cellRect = fileCell.getBoundingClientRect();
+          const badgeRect = badge.getBoundingClientRect();
+          return badgeRect.width > 0 && badgeRect.right <= cellRect.right + 1;
+        });
+        check("truncated secret rule IDs and dead-code status chips preserve full text in title tooltips", () => {
+          const ruleSub = section("secrets").querySelector("tbody tr td:nth-child(3) .font-mono");
+          const deadChips = [...section("dead-code").querySelectorAll("tbody tr td:last-child .gp-chip")];
+          return ruleSub?.getAttribute("title") === "kingfisher.stripe.secret_key.001"
+            && deadChips.length >= 2
+            && deadChips.every(chip => chip.getAttribute("title") === chip.textContent.trim() && chip.getAttribute("title").length > 0);
+        });
+      } finally {
+        stage.style.width = previous;
+      }
+    }
+
     knobs.secrets = null;
     button("Rescan secrets").click();
     await until(() => !button("Rescan secrets").disabled);

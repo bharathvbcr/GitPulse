@@ -198,12 +198,26 @@ describe("HealthTable", () => {
     const text = source("HealthTable.svelte");
     const tableTag = text.slice(text.indexOf("<table"), text.indexOf(">", text.indexOf("<table")) + 1);
     const tbodyTag = text.slice(text.indexOf("<tbody"), text.indexOf(">", text.indexOf("<tbody")) + 1);
+    expect(text).toContain('class="overflow-x-auto"');
     expect(tableTag).not.toContain("overflow-wrap:anywhere");
     expect(tableTag).toContain("table-fixed");
     expect(tbodyTag).toContain("overflow-wrap:anywhere");
     // One wrapping cell used to vertically center the badge and the version.
     expect(tbodyTag).toContain("align-top");
     expect(text).toContain("whitespace-nowrap");
+  });
+
+  it("applies an optional minWidth floor to the table inside an overflow-x-auto wrapper", () => {
+    const { body } = render(HealthTable, {
+      props: {
+        caption: "Outdated packages",
+        columns: [{ label: "Package" }, { label: "Current", width: "w-20" }],
+        minWidth: "min-w-[38rem]",
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain("overflow-x-auto");
+    expect(body).toContain("min-w-[38rem]");
   });
 
   it("pins the short columns so a name keeps the spare width", () => {
@@ -216,9 +230,20 @@ describe("HealthTable", () => {
       expect(cols).toContain('label: "Severity", width: "w-24"');
       expect(cols).toContain('label: "Fix", width: "w-28"');
     }
-    expect(block("CODE_SCANNING_COLUMNS")).toContain('label: "Severity", width: "w-24"');
-    expect(block("OUTDATED_COLUMNS")).toContain('label: "Type", width: "w-36"');
+    const codeScanning = block("CODE_SCANNING_COLUMNS");
+    expect(codeScanning).toContain('label: "Severity", width: "w-24"');
+    expect(codeScanning).toContain('label: "Tool", width: "w-28"');
+    const outdated = block("OUTDATED_COLUMNS");
+    expect(outdated).toContain('label: "Current", width: "w-20"');
+    expect(outdated).toContain('label: "Wanted", width: "w-20"');
+    expect(outdated).toContain('label: "Latest", width: "w-28"');
+    expect(outdated).toContain('label: "Type", width: "w-36"');
     expect(block("DEAD_CODE_COLUMNS")).toContain('label: "Confidence", width: "w-24"');
+    // Wide multi-column tables carry a minWidth floor so narrow panes scroll
+    // inside the card instead of starving primary identifier columns.
+    expect(panel).toMatch(/columns=\{CODE_SCANNING_COLUMNS\}[\s\S]{0,80}minWidth="min-w-\[38rem\]"/);
+    expect(panel).toMatch(/columns=\{OUTDATED_COLUMNS\}[\s\S]{0,80}minWidth="min-w-\[38rem\]"/);
+    expect(panel).toMatch(/columns=\{DEAD_CODE_COLUMNS\}[\s\S]{0,80}minWidth="min-w-\[38rem\]"/);
   });
 
   it("survives duplicate column labels without dropping a header cell", () => {
@@ -311,9 +336,12 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
       "title={sym.file_path}",
       "title={where}",
       "title={vulnWhere}",
+      "title={formatDeadCodeStatus(sym)}",
     ]) {
       expect(panel, cell).toContain(cell);
     }
     expect(panel).toMatch(/font-mono text-textPrimary truncate" title=\{pkg\.name\}/);
+    // Both exempt and candidate dead-code status chips carry full status tooltips.
+    expect(panel.match(/data-tone="(?:neutral|warn)" title=\{formatDeadCodeStatus\(sym\)\}/g)).toHaveLength(2);
   });
 });

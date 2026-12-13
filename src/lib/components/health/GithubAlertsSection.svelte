@@ -66,6 +66,7 @@
     rowCount,
     expanded = $bindable(false),
     columns,
+    minWidth,
     row,
   }: {
     id: string;
@@ -77,6 +78,7 @@
     rowCount: number;
     expanded?: boolean;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
+    minWidth?: string;
     row: import("svelte").Snippet;
   } = $props();
 
@@ -144,7 +146,7 @@
     {#if missingTiers.length > 0}
       {@render partialNotice()}
     {/if}
-    <HealthTable caption={`${spec?.heading ?? id}: ${noun}`} {columns}>
+    <HealthTable caption={`${spec?.heading ?? id}: ${noun}`} {columns} {minWidth}>
       {@render row()}
     </HealthTable>
     <ListPreviewToggle total={rowCount} {noun} bind:expanded />

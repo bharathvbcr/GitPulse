@@ -339,9 +339,9 @@
   const RESCAN_FAILED = describeFailure({ verb: "rescan", object: "the working tree for secrets" }, "").headline;
 
   const FINDING_COLUMNS = Object.freeze([
-    { label: "Location", width: "w-28" },
+    { label: "Location", width: "w-24" },
     { label: "File" },
-    { label: "Rule", width: "w-48" },
+    { label: "Rule", width: "w-36" },
     { label: "Confidence", width: "w-24" },
     { label: "Actions", width: "w-10", hideLabel: true },
   ]);
@@ -508,7 +508,7 @@
         {/each}
       </div>
 
-      <HealthTable caption="Secret findings in the working tree" columns={FINDING_COLUMNS}>
+      <HealthTable caption="Secret findings in the working tree" columns={FINDING_COLUMNS} minWidth="min-w-[38rem]">
         {#each keyedList(previewRows, findingKey) as { item: finding, key } (key)}
           {@const copy = LOCATION_COPY[finding.location]}
           {@const sameValue = sizes.get(finding.secret_group) ?? 0}
@@ -516,24 +516,26 @@
             <td class="px-3 py-1.5">
               <span class="gp-chip" data-kind="label" data-tone={chipTone[copy.tone]} title={copy.hint}>{copy.label}</span>
             </td>
-            <td class="px-3 py-1.5 font-mono text-textPrimary break-all">
-              <span title={finding.path}>{finding.path}</span>{#if finding.line !== null}<span
-                  class="text-textMuted">:{finding.line}</span
-                >{/if}
-              {#if sameValue > 1}
-                <span
-                  class="ml-1 font-sans text-micro text-warn whitespace-nowrap"
-                  title="Kingfisher matched the same value in {sameValue} shown locations; rotating it means fixing all of them."
-                  >same value ×{sameValue}</span
-                >
-              {/if}
+            <td class="px-3 py-1.5 font-mono text-textPrimary min-w-0">
+              <div class="flex items-baseline gap-1 min-w-0">
+                <span class="truncate min-w-0" title={finding.path}>
+                  {finding.path}{#if finding.line !== null}<span class="text-textMuted">:{finding.line}</span>{/if}
+                </span>
+                {#if sameValue > 1}
+                  <span
+                    class="shrink-0 font-sans text-micro text-warn whitespace-nowrap"
+                    title="Kingfisher matched the same value in {sameValue} shown locations; rotating it means fixing all of them."
+                    >same value ×{sameValue}</span
+                  >
+                {/if}
+              </div>
             </td>
             <td class="px-3 py-1.5 min-w-0">
               <div class="text-textPrimary truncate" title={finding.rule_id}>
                 {finding.rule_name || finding.rule_id}
               </div>
               {#if finding.rule_name}
-                <div class="font-mono text-micro text-textMuted truncate">{finding.rule_id}</div>
+                <div class="font-mono text-micro text-textMuted truncate" title={finding.rule_id}>{finding.rule_id}</div>
               {/if}
             </td>
             <td class="px-3 py-1.5 text-textMuted capitalize">{finding.confidence || "—"}</td>

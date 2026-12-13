@@ -115,4 +115,19 @@ describe("SecretsSection", () => {
     expect(body).toContain("No repository open");
     expect(body).not.toContain("Fix with agent");
   });
+
+  it("keeps the File column legible with tightened metadata pins, scroll fallback, and tooltips", () => {
+    const cols = source.slice(source.indexOf("const FINDING_COLUMNS"), source.indexOf("]);", source.indexOf("const FINDING_COLUMNS")));
+    expect(cols).toContain('label: "Location", width: "w-24"');
+    expect(cols).toContain('label: "Rule", width: "w-36"');
+    expect(cols).toContain('label: "Confidence", width: "w-24"');
+    expect(cols).toContain('label: "Actions", width: "w-10"');
+    expect(source).toMatch(/<HealthTable[^>]*columns=\{FINDING_COLUMNS\}[^>]*minWidth="min-w-\[38rem\]"/);
+
+    const rowMarkup = source.slice(source.indexOf("<tr data-location="), source.indexOf("</tr>", source.indexOf("<tr data-location=")));
+    expect(rowMarkup).not.toContain("break-all");
+    expect(rowMarkup).toContain('class="truncate min-w-0" title={finding.path}');
+    expect(rowMarkup).toContain("shrink-0 font-sans text-micro text-warn whitespace-nowrap");
+    expect(rowMarkup).toContain('class="font-mono text-micro text-textMuted truncate" title={finding.rule_id}');
+  });
 });

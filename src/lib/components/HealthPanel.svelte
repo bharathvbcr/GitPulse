@@ -499,7 +499,7 @@
     { label: "Severity", width: "w-24" },
     { label: "Rule" },
     { label: "Location" },
-    { label: "Tool" },
+    { label: "Tool", width: "w-28" },
     { label: "Open on GitHub", width: "w-12", hideLabel: true },
   ]);
   const VULNERABILITY_COLUMNS = Object.freeze([
@@ -511,9 +511,9 @@
   ]);
   const OUTDATED_COLUMNS = Object.freeze([
     { label: "Package" },
-    { label: "Current" },
-    { label: "Wanted" },
-    { label: "Latest" },
+    { label: "Current", width: "w-20" },
+    { label: "Wanted", width: "w-20" },
+    { label: "Latest", width: "w-28" },
     { label: "Type", width: "w-36" },
   ]);
   const DEAD_CODE_COLUMNS = Object.freeze([
@@ -1271,6 +1271,7 @@
       rowCount={codeScanning?.alerts.length ?? 0}
       bind:expanded={expandedLists["code-scanning"]}
       columns={CODE_SCANNING_COLUMNS}
+      minWidth="min-w-[38rem]"
       row={codeScanningRows}
     />
   {/snippet}
@@ -1803,7 +1804,7 @@
             </div>
           {/if}
         {:else}
-          <HealthTable caption="npm packages behind their latest published release" columns={OUTDATED_COLUMNS}>
+          <HealthTable caption="npm packages behind their latest published release" columns={OUTDATED_COLUMNS} minWidth="min-w-[38rem]">
             {#each keyedList(previewed("outdated", shownReport.outdated), (pkg) => `${pkg.location}:${pkg.name}:${pkg.current}`) as { item: pkg, key } (key)}
               {@const kind = updateKind(pkg.current, pkg.latest)}
               <tr>
@@ -1998,7 +1999,7 @@
             <EmptyState icon={Code} title="No dead-code candidates in the indexed graph." compact />
           {/if}
         {:else if deadSymbolsAvailable && deadSymbols.length > 0}
-          <HealthTable caption="Symbols the code map found no reference to" columns={DEAD_CODE_COLUMNS}>
+          <HealthTable caption="Symbols the code map found no reference to" columns={DEAD_CODE_COLUMNS} minWidth="min-w-[38rem]">
             {#each keyedList(previewed("dead-code", deadSymbols), (sym) => `${sym.file_path}:${sym.symbol_name}`) as { item: sym, key } (key)}
               <tr>
                 <td class="px-3 py-1.5 font-mono text-textPrimary font-medium truncate" title={sym.symbol_name}>{sym.symbol_name}</td>
@@ -2006,11 +2007,11 @@
                 <td class="px-3 py-1.5 font-mono text-textMuted">{(sym.confidence * 100).toFixed(0)}%</td>
                 <td class="px-3 py-1.5 text-textMuted">
                   {#if sym.is_exempt}
-                    <span class="gp-chip" data-kind="label" data-tone="neutral">
-                      Exempt{sym.exemption_reason ? `: ${sym.exemption_reason}` : ""}
+                    <span class="gp-chip" data-kind="label" data-tone="neutral" title={formatDeadCodeStatus(sym)}>
+                      {formatDeadCodeStatus(sym)}
                     </span>
                   {:else}
-                    <span class="gp-chip" data-kind="label" data-tone="warn">
+                    <span class="gp-chip" data-kind="label" data-tone="warn" title={formatDeadCodeStatus(sym)}>
                       {formatDeadCodeStatus(sym)}
                     </span>
                   {/if}
