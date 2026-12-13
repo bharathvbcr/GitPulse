@@ -6,3 +6,4 @@
 
 pub mod build_cache;
 pub mod campaign_formal;
+pub mod pr;

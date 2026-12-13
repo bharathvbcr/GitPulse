@@ -23,14 +23,36 @@ use super::verification_gate::{Record, STATE_COULD_NOT_RUN};
 use crate::github::GitHubRepoRef;
 use crate::ipc_error::CommandError;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The status context GitHub shows beside the commit.
 pub(crate) const CONTEXT: &str = "devcouncil/verify";
+/// Schema identifier matching `DevCouncil`'s `prgateapp.AttestationSchemaVersion`.
+pub(crate) const ATTESTATION_SCHEMA: &str = "devcouncil.verify.attestation/v1";
+/// HMAC-authenticated attestation upload path on `gitpulse-relay`.
+pub(crate) const RELAY_ATTESTATION_UPLOAD_PATH: &str = "/v1/verify/attestations";
+/// Shared HMAC request auth headers matching `DevCouncil/prgateapp/entitlement.go`.
+pub(crate) const HEADER_APP_TIMESTAMP: &str = "X-DevCouncil-Timestamp";
+pub(crate) const HEADER_APP_SIGNATURE: &str = "X-DevCouncil-Signature";
+/// Environment variables configuring optional `gitpulse-relay` attestation publishing.
+const ENV_RELAY_URL: &str = "WAYLODE_VERIFY_RELAY_URL";
+const ENV_RELAY_URL_FALLBACK: &str = "DEVCOUNCIL_RELAY_URL";
+const ENV_RELAY_TOKEN: &str = "WAYLODE_VERIFY_RELAY_TOKEN";
+const ENV_RELAY_TOKEN_FALLBACK: &str = "GITPULSE_PR_GATE_APP_SECRET";
+const ENV_RELAY_REPO_ID: &str = "WAYLODE_VERIFY_REPOSITORY_ID";
 /// GitHub's own limit on a status description.
 const MAX_DESCRIPTION: usize = 140;
 /// Open pull requests commented on for one commit.
 const MAX_PULLS: usize = 5;
+
+/// Fixed-vocabulary criterion status for relay attestations (index + lowercase status only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AttestationCriterion {
+    pub index: i64,
+    pub status: String,
+}
 
 /// What would be posted, decided before anything leaves the process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -40,6 +62,287 @@ pub(crate) struct Plan {
     pub state: &'static str,
     pub description: String,
     pub comment: String,
+    /// Fixed-vocabulary Manvi outcome (`passed`, `failed`, `degraded`, `error`).
+    pub outcome: &'static str,
+    /// Fixed-vocabulary Manvi record state (`settled`, `could_not_run`, `unsettled`, `missing`, `unreadable`, `dirty`).
+    pub record_state: &'static str,
+    pub criteria_met: usize,
+    pub criteria_total: usize,
+    pub degraded_count: usize,
+    pub criteria: Vec<AttestationCriterion>,
+}
+
+/// Signed, fixed-vocabulary attestation uploaded to `gitpulse-relay`.
+///
+/// Privacy invariant: carries only fixed vocabulary, counts, criterion indices,
+/// and commit SHAs — never source code, command output, diffs, or free text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RelayAttestation {
+    pub schema: String,
+    pub repository_id: String,
+    pub commit_sha: String,
+    pub outcome: String,
+    pub state: String,
+    pub criteria_met: usize,
+    pub criteria_total: usize,
+    pub degraded_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<AttestationCriterion>,
+    pub issued_at: i64,
+    pub signature: String,
+}
+
+/// Configuration for publishing signed attestations to `gitpulse-relay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelayConfig {
+    pub base_url: String,
+    pub service_token: String,
+    pub repository_id: String,
+}
+
+impl RelayConfig {
+    /// Reads optional relay attestation publishing settings from environment.
+    /// Returns `None` when no relay URL is configured; returns `Err` if URL is
+    /// set but invalid or missing its shared HMAC service token.
+    pub(crate) fn from_env(remote: &GitHubRepoRef) -> Result<Option<Self>, String> {
+        let base_url = std::env::var(ENV_RELAY_URL)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var(ENV_RELAY_URL_FALLBACK)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let Some(base_url) = base_url else {
+            return Ok(None);
+        };
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        if !is_allowed_relay_url(&base_url) {
+            return Err("relay attestation URL must use https:// (or loopback http://)".into());
+        }
+        let service_token = std::env::var(ENV_RELAY_TOKEN)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var(ENV_RELAY_TOKEN_FALLBACK)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .ok_or_else(|| "relay attestation service token is not configured".to_string())?;
+        let repository_id = std::env::var(ENV_RELAY_REPO_ID)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| format!("{}/{}", remote.owner, remote.name));
+        Ok(Some(Self {
+            base_url,
+            service_token: service_token.trim().to_string(),
+            repository_id,
+        }))
+    }
+}
+
+fn is_allowed_relay_url(raw: &str) -> bool {
+    if raw.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    host == "127.0.0.1"
+        || host.starts_with("127.0.0.1:")
+        || host == "localhost"
+        || host.starts_with("localhost:")
+        || host == "[::1]"
+        || host.starts_with("[::1]:")
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero new dependencies).
+fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    const BLOCK_LEN: usize = 64;
+    let mut key_block = [0u8; BLOCK_LEN];
+    if secret.len() > BLOCK_LEN {
+        let digest = Sha256::digest(secret);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    hex_lower(&outer.finalize())
+}
+
+/// Computes the canonical HMAC-SHA256 request signature matching
+/// `DevCouncil/prgateapp.ComputeAppServiceSignature`.
+pub(crate) fn compute_app_service_signature(
+    secret: &str,
+    method: &str,
+    path: &str,
+    timestamp: &str,
+    body: &[u8],
+) -> String {
+    let body_hash = hex_lower(&Sha256::digest(body));
+    let canonical = format!("{method}\n{path}\n{timestamp}\n{body_hash}");
+    format!(
+        "sha256={}",
+        hmac_sha256_hex(secret.as_bytes(), canonical.as_bytes())
+    )
+}
+
+/// Computes the canonical HMAC-SHA256 attestation signature matching
+/// `DevCouncil/prgateapp.ComputeAttestationSignature` byte-for-byte.
+pub(crate) fn compute_attestation_signature(secret: &str, att: &RelayAttestation) -> String {
+    let canonical = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        att.schema.trim(),
+        att.repository_id.trim(),
+        att.commit_sha.trim().to_ascii_lowercase(),
+        att.outcome.trim(),
+        att.state.trim(),
+        att.criteria_met,
+        att.criteria_total,
+        att.degraded_count,
+        att.issued_at,
+    );
+    format!(
+        "sha256={}",
+        hmac_sha256_hex(secret.as_bytes(), canonical.as_bytes())
+    )
+}
+
+/// Builds a signed, fixed-vocabulary `RelayAttestation` from a `Plan`.
+pub(crate) fn build_relay_attestation(
+    plan: &Plan,
+    repository_id: &str,
+    service_token: &str,
+    issued_at: i64,
+) -> Result<RelayAttestation, String> {
+    if !crate::engine::git_writer::is_full_oid(&plan.sha) {
+        return Err("not a commit id".into());
+    }
+    let repo_id = repository_id.trim();
+    if repo_id.is_empty() {
+        return Err("repository_id is empty".into());
+    }
+    if service_token.trim().is_empty() {
+        return Err("relay service token is empty".into());
+    }
+    let mut att = RelayAttestation {
+        schema: ATTESTATION_SCHEMA.to_string(),
+        repository_id: repo_id.to_string(),
+        commit_sha: plan.sha.to_ascii_lowercase(),
+        outcome: plan.outcome.to_string(),
+        state: plan.record_state.to_string(),
+        criteria_met: plan.criteria_met,
+        criteria_total: plan.criteria_total,
+        degraded_count: plan.degraded_count,
+        criteria: plan.criteria.clone(),
+        issued_at,
+        signature: String::new(),
+    };
+    att.signature = compute_attestation_signature(service_token.trim(), &att);
+    Ok(att)
+}
+
+/// Transport abstraction for publishing signed attestations to `gitpulse-relay`.
+pub(crate) trait RelayPublisher {
+    fn publish(&self, config: &RelayConfig, attestation: &RelayAttestation) -> Result<(), String>;
+}
+
+/// Production HTTP publisher sending HMAC-authenticated attestations to `gitpulse-relay`.
+pub(crate) struct HttpRelayPublisher;
+
+impl RelayPublisher for HttpRelayPublisher {
+    fn publish(&self, config: &RelayConfig, attestation: &RelayAttestation) -> Result<(), String> {
+        let base = config.base_url.trim().trim_end_matches('/');
+        if !is_allowed_relay_url(base) {
+            return Err("relay attestation URL must use https:// (or loopback http://)".into());
+        }
+        let endpoint = format!("{base}{RELAY_ATTESTATION_UPLOAD_PATH}");
+        let payload = serde_json::to_vec(attestation)
+            .map_err(|e| format!("failed to encode relay attestation: {e}"))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .to_string();
+        let sig = compute_app_service_signature(
+            config.service_token.trim(),
+            "POST",
+            RELAY_ATTESTATION_UPLOAD_PATH,
+            &now_secs,
+            &payload,
+        );
+
+        let tls = crate::remote::tunnel::relay_tls_client_config()
+            .map_err(|e| format!("failed to configure relay TLS: {e}"))?;
+        let mut builder = reqwest::Client::builder()
+            .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")));
+        if base.starts_with("https://") {
+            builder = builder.https_only(true);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("failed to build relay HTTP client: {e}"))?;
+
+        let run = async {
+            let resp = client
+                .post(&endpoint)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header(HEADER_APP_TIMESTAMP, &now_secs)
+                .header(HEADER_APP_SIGNATURE, &sig)
+                .body(payload)
+                .send()
+                .await
+                .map_err(|e| format!("relay attestation upload failed: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!(
+                    "gitpulse-relay rejected attestation (HTTP {status})"
+                ));
+            }
+            Ok(())
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            tokio::task::block_in_place(|| handle.block_on(run))
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create async runtime for relay upload: {e}"))?;
+            rt.block_on(run)
+        }
+    }
 }
 
 /// What the plan is made from, read once by the caller.
@@ -101,12 +404,41 @@ fn comment(state: &str, headline: &str, sha: &str, record: Option<&Record>) -> S
     body
 }
 
-fn error_plan(sha: &str, headline: &str, record: Option<&Record>) -> Plan {
+fn sanitized_criteria(record: Option<&Record>) -> Vec<AttestationCriterion> {
+    let Some(record) = record else {
+        return Vec::new();
+    };
+    record
+        .criteria
+        .iter()
+        .map(|c| AttestationCriterion {
+            index: c.index.clamp(0, 9999),
+            status: word(&c.status).to_string(),
+        })
+        .collect()
+}
+
+fn error_plan(
+    sha: &str,
+    headline: &str,
+    record_state: &'static str,
+    record: Option<&Record>,
+) -> Plan {
+    let criteria = sanitized_criteria(record);
+    let criteria_met = criteria.iter().filter(|c| c.status == "met").count();
+    let criteria_total = criteria.len();
+    let degraded_count = record.map_or(0, |r| r.degraded.len());
     Plan {
         sha: sha.to_string(),
         state: "error",
         description: describe(headline),
         comment: comment("error", headline, sha, record),
+        outcome: "error",
+        record_state,
+        criteria_met,
+        criteria_total,
+        degraded_count,
+        criteria,
     }
 }
 
@@ -127,11 +459,19 @@ pub(crate) fn plan(facts: &Facts<'_>) -> Result<Plan, CommandError> {
         );
     }
     let record = match &facts.record {
-        Err(_) => return Ok(error_plan(head, "the verdict could not be read", None)),
+        Err(_) => {
+            return Ok(error_plan(
+                head,
+                "the verdict could not be read",
+                "unreadable",
+                None,
+            ))
+        }
         Ok(None) => {
             return Ok(error_plan(
                 head,
                 "no verification was recorded for this commit",
+                "missing",
                 None,
             ))
         }
@@ -156,12 +496,18 @@ pub(crate) fn plan(facts: &Facts<'_>) -> Result<Plan, CommandError> {
         ).into());
     }
     if record.state == STATE_COULD_NOT_RUN {
-        return Ok(error_plan(sha, "verification could not run", Some(record)));
+        return Ok(error_plan(
+            sha,
+            "verification could not run",
+            "could_not_run",
+            Some(record),
+        ));
     }
     if record.state != "settled" {
         return Ok(error_plan(
             sha,
             "verification has not finished",
+            "unsettled",
             Some(record),
         ));
     }
@@ -175,17 +521,34 @@ pub(crate) fn plan(facts: &Facts<'_>) -> Result<Plan, CommandError> {
             return Ok(error_plan(
                 sha,
                 "the worktree has uncommitted changes, so the verdict is not about this commit",
+                "dirty",
                 Some(record),
             ))
         }
         Ok(false) => {}
     }
+    let criteria = sanitized_criteria(Some(record));
     let met = record.criteria.iter().filter(|c| c.status == "met").count();
     let total = record.criteria.len();
-    let (state, headline) = match record.outcome.as_str() {
-        "passed" => ("success", format!("passed ({met} of {total} criteria met)")),
-        "failed" => ("failure", format!("failed ({met} of {total} criteria met)")),
+    let degraded_count = record.degraded.len();
+    let (state, outcome, headline) = match record.outcome.as_str() {
+        "passed" => (
+            "success",
+            "passed",
+            format!("passed ({met} of {total} criteria met)"),
+        ),
+        "failed" => (
+            "failure",
+            "failed",
+            format!("failed ({met} of {total} criteria met)"),
+        ),
+        "degraded" => (
+            "error",
+            "degraded",
+            "verification was degraded and is not a pass".to_string(),
+        ),
         _ => (
+            "error",
             "error",
             "verification was degraded and is not a pass".to_string(),
         ),
@@ -195,6 +558,12 @@ pub(crate) fn plan(facts: &Facts<'_>) -> Result<Plan, CommandError> {
         state,
         description: describe(&headline),
         comment: comment(state, &headline, sha, Some(record)),
+        outcome,
+        record_state: "settled",
+        criteria_met: met,
+        criteria_total: total,
+        degraded_count,
+        criteria,
     })
 }
 
@@ -366,6 +735,7 @@ pub(crate) fn post(
 
 /// The whole request, from a person's click. `consent` is the repository's
 /// opt-in as read from settings (an unreadable setting is an error, never a yes).
+#[cfg(test)]
 pub(crate) fn post_for_task(
     store: Result<&dc_store::Store, String>,
     repo_path: &str,
@@ -374,6 +744,31 @@ pub(crate) fn post_for_task(
     with_comment: bool,
     dry_run: bool,
     gh: &dyn Gh,
+) -> Result<PostedVerifyStatus, CommandError> {
+    post_for_task_with_relay(
+        store,
+        repo_path,
+        item_id,
+        consent,
+        with_comment,
+        dry_run,
+        gh,
+        None,
+    )
+}
+
+/// Like [`post_for_task`], and when `relay` is supplied, also publishes the
+/// signed fixed-vocabulary attestation to `gitpulse-relay` for opted-in repos.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_for_task_with_relay(
+    store: Result<&dc_store::Store, String>,
+    repo_path: &str,
+    item_id: &str,
+    consent: Result<bool, String>,
+    with_comment: bool,
+    dry_run: bool,
+    gh: &dyn Gh,
+    relay: Option<(&RelayConfig, &dyn RelayPublisher)>,
 ) -> Result<PostedVerifyStatus, CommandError> {
     if !super::is_record_id(item_id) {
         return Err("invalid task id; nothing was posted".into());
@@ -419,6 +814,24 @@ pub(crate) fn post_for_task(
             .map(|out| !out.trim().is_empty()),
     };
     let plan = plan(&facts)?;
+    if let Some((relay_cfg, publisher)) = relay {
+        if !dry_run {
+            let issued_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let attestation = build_relay_attestation(
+                &plan,
+                &relay_cfg.repository_id,
+                &relay_cfg.service_token,
+                issued_at,
+            )
+            .map_err(CommandError::from)?;
+            publisher
+                .publish(relay_cfg, &attestation)
+                .map_err(CommandError::from)?;
+        }
+    }
     post(&remote, &plan, with_comment, dry_run, gh).map_err(CommandError::from)
 }
 
@@ -437,9 +850,18 @@ pub(crate) fn post_via_app(
     let consent = enabled_for(repo_path).map_err(CommandError::into_message);
     let repo = crate::engine::git_cli::validate_repo(repo_path)?;
     let gh = RealGh { repo: &repo };
+    let relay_cfg = if let Ok(Some(remote)) = crate::github::discover_github_remote(repo_path) {
+        RelayConfig::from_env(&remote).map_err(CommandError::from)?
+    } else {
+        None
+    };
+    let relay_pub = HttpRelayPublisher;
+    let relay_arg = relay_cfg
+        .as_ref()
+        .map(|cfg| (cfg, &relay_pub as &dyn RelayPublisher));
     let mut outcome = None;
     let read = state.with_store(|store| {
-        outcome = Some(post_for_task(
+        outcome = Some(post_for_task_with_relay(
             Ok(store),
             repo_path,
             item_id,
@@ -447,12 +869,13 @@ pub(crate) fn post_via_app(
             with_comment,
             dry_run,
             &gh,
+            relay_arg,
         ));
         Ok(())
     });
     match (outcome, read) {
         (Some(result), _) => result,
-        (None, Err(e)) => post_for_task(
+        (None, Err(e)) => post_for_task_with_relay(
             Err(e.message),
             repo_path,
             item_id,
@@ -460,6 +883,7 @@ pub(crate) fn post_via_app(
             with_comment,
             dry_run,
             &gh,
+            relay_arg,
         ),
         (None, Ok(())) => Err("the store was not consulted".into()),
     }
@@ -1201,5 +1625,166 @@ mod tests {
             3,
             "status + pulls + comment gated via ledger"
         );
+    }
+
+    #[test]
+    fn relay_attestation_matches_cross_repo_go_kat_vector_and_preserves_privacy() {
+        let p = planned(record("passed", "settled"));
+        let att = build_relay_attestation(
+            &p,
+            "42",
+            "test-pr-gate-app-secret-0123456789",
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(att.schema, ATTESTATION_SCHEMA);
+        assert_eq!(att.repository_id, "42");
+        assert_eq!(att.commit_sha, SHA);
+        assert_eq!(att.outcome, "passed");
+        assert_eq!(att.state, "settled");
+        assert_eq!(
+            (att.criteria_met, att.criteria_total, att.degraded_count),
+            (2, 2, 0)
+        );
+        assert_eq!(
+            att.signature,
+            "sha256=b470dc561ccc521b41f1b860bc6ac848fb0b37a987e204bfafbfe8437261885f"
+        );
+
+        let serialized = serde_json::to_string(&att).unwrap();
+        for forbidden in [
+            "AWS_SECRET",
+            "abcd1234",
+            "diff --git",
+            "exports csv",
+            "critic failed",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "attestation leaked {forbidden}: {serialized}"
+            );
+        }
+
+        // Also verify cross-repo app service HMAC signature parity (#74).
+        let kat_body = br#"{"head_sha":"0123456789abcdef0123456789abcdef01234567","installation_id":777,"repository_id":"42","repository_name":"acme/private-repo","repository_owner_id":1001,"repository_visibility":"private"}"#;
+        let kat_sig = compute_app_service_signature(
+            "test-pr-gate-app-secret-0123456789",
+            "POST",
+            "/v1/pr-gate/app-authorize",
+            "1700000000",
+            kat_body,
+        );
+        assert_eq!(
+            kat_sig,
+            "sha256=3ea26854e4fcf95bcbb21683168b17dd101bac0c69a6f74dcc740769fab21f06"
+        );
+    }
+
+    struct FakeRelay {
+        published: RefCell<Vec<RelayAttestation>>,
+        fail: bool,
+    }
+    impl RelayPublisher for FakeRelay {
+        fn publish(
+            &self,
+            _config: &RelayConfig,
+            attestation: &RelayAttestation,
+        ) -> Result<(), String> {
+            if self.fail {
+                return Err("relay unreachable".into());
+            }
+            self.published.borrow_mut().push(attestation.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn post_for_task_with_relay_publishes_only_when_opted_in_and_not_dry_run() {
+        let repo = repo_with_commit();
+        let (_d, store, head) = evidence_store(&repo, "passed");
+        let path = repo.path().to_str().unwrap();
+        let relay_cfg = RelayConfig {
+            base_url: "http://127.0.0.1:9999".into(),
+            service_token: "test-pr-gate-app-secret-0123456789".into(),
+            repository_id: "42".into(),
+        };
+
+        // 1. Opted out -> never publishes to relay.
+        let relay = FakeRelay {
+            published: RefCell::new(Vec::new()),
+            fail: false,
+        };
+        let gh = FakeGh::new("", &[]);
+        assert!(post_for_task_with_relay(
+            Ok(&store),
+            path,
+            "task",
+            Ok(false),
+            false,
+            false,
+            &gh,
+            Some((&relay_cfg, &relay)),
+        )
+        .is_err());
+        assert!(relay.published.borrow().is_empty());
+
+        // 2. Dry run -> never publishes to relay.
+        let _ = post_for_task_with_relay(
+            Ok(&store),
+            path,
+            "task",
+            Ok(true),
+            false,
+            true,
+            &gh,
+            Some((&relay_cfg, &relay)),
+        )
+        .unwrap();
+        assert!(relay.published.borrow().is_empty());
+
+        // 3. Opted in + real run -> publishes signed attestation for exact repo + head SHA.
+        let posted = post_for_task_with_relay(
+            Ok(&store),
+            path,
+            "task",
+            Ok(true),
+            false,
+            false,
+            &gh,
+            Some((&relay_cfg, &relay)),
+        )
+        .unwrap();
+        assert!(posted.status_posted);
+        let sent = relay.published.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].repository_id, "42");
+        assert_eq!(sent[0].commit_sha, head);
+        assert_eq!(sent[0].outcome, "passed");
+        assert_eq!(sent[0].state, "settled");
+        assert!(sent[0].signature.starts_with("sha256="));
+
+        // 4. Relay failure fails closed and does not post GitHub status.
+        let failing_relay = FakeRelay {
+            published: RefCell::new(Vec::new()),
+            fail: true,
+        };
+        let gh2 = FakeGh::new("", &[]);
+        let err = post_for_task_with_relay(
+            Ok(&store),
+            path,
+            "task",
+            Ok(true),
+            false,
+            false,
+            &gh2,
+            Some((&relay_cfg, &failing_relay)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("relay unreachable"),
+            "{err}",
+            err = err.message()
+        );
+        assert!(gh2.calls.borrow().is_empty());
     }
 }
