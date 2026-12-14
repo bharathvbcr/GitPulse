@@ -94,6 +94,37 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
 }
 
 /**
+ * Verifies that detached workspace windows (`waylode-popout-*`) share the exact
+ * same capability set as `"main"`, either by targeting both in `default.json`
+ * with no separate `popout.json`, or failing loudly if drift is reintroduced.
+ *
+ * @param {string} capabilitiesPath
+ * @returns {{ ok: boolean, issues: string[] } | null}
+ */
+export function checkWorkspaceCapabilityParity(capabilitiesPath) {
+  if (!existsSync(capabilitiesPath)) return null;
+  const capability = JSON.parse(readFileSync(capabilitiesPath, "utf8"));
+  const windows = Array.isArray(capability?.windows) ? capability.windows : [];
+  /** @type {string[]} */
+  const issues = [];
+  if (!windows.includes("main")) {
+    issues.push(`${repoRelative(capabilitiesPath)} must include "main" in windows`);
+  }
+  if (!windows.includes("waylode-popout-*")) {
+    issues.push(
+      `${repoRelative(capabilitiesPath)} must include "waylode-popout-*" in windows so detached windows share identical capabilities with main`,
+    );
+  }
+  const legacyPopoutPath = path.join(path.dirname(capabilitiesPath), "popout.json");
+  if (existsSync(legacyPopoutPath)) {
+    issues.push(
+      `${repoRelative(legacyPopoutPath)} must not coexist with shared ${repoRelative(capabilitiesPath)} (duplicated capabilities cause permission drift)`,
+    );
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+/**
  * Registered handlers intentionally kept Rust-only today. Every entry needs a
  * justification; any NEW orphan still fails the check, so this list cannot
  * quietly grow. Stale entries (handler removed from the registry) also fail,
@@ -731,6 +762,10 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
       `ungranted: "${name}" is invoked at ${sites.map((s) => `${s.file}:${s.line}`).join(", ")} but ${repoRelative(capabilitiesPath)} has no "${allowPermissionFor(name)}", so Tauri refuses it`,
     );
   }
+  const capabilityParity = checkWorkspaceCapabilityParity(capabilitiesPath);
+  for (const issue of capabilityParity?.issues ?? []) {
+    violations.push(`capability-parity: ${issue}`);
+  }
   // The real crate always has a capability file; not finding it there is a
   // check that could not run, not one that passed.
   if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
@@ -822,6 +857,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     allowedOrphans,
     staleAllowlist,
     ungranted,
+    capabilityParity,
     manualReviews,
     hostWorkbench,
     violations,
@@ -861,6 +897,19 @@ export function formatReport(result, libLabel) {
       label: "ungranted commands",
       value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
       note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+    },
+    {
+      label: "capability parity",
+      value:
+        result.capabilityParity === null || result.capabilityParity === undefined
+          ? "not checked"
+          : result.capabilityParity.ok
+            ? "ok"
+            : String(result.capabilityParity.issues.length),
+      note:
+        result.capabilityParity === null || result.capabilityParity === undefined
+          ? "no capability file to read"
+          : 'shared ["main", "waylode-popout-*"] workspace capability',
     },
     {
       label: "manual-review sites",

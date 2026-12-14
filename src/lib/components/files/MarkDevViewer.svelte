@@ -13,8 +13,10 @@
     BookOpen,
     Clock,
     Sparkles,
+    PictureInPicture2,
     WrapText,
   } from "@lucide/svelte";
+  import { openPopoutWindow, parsePopoutQuery } from "../../windowing/popout";
   import { observeResize } from "../../dom/observeResize";
   import { resolveMarkDevLayout } from "../../files/markdevLayout";
   import { openInDefaultApp } from "../../desktop/openInShell";
@@ -557,6 +559,20 @@
           <span class="hidden @xl/markdev:inline">Copy</span>
         {/if}
       </button>
+
+      {#if !readOnly && (typeof window === "undefined" || parsePopoutQuery(window.location.search) === null)}
+      <button
+        type="button"
+        onclick={() => void openPopoutWindow("markdown", repoPath, {}, { filePath })}
+        aria-label="Detach Markdown preview to new window"
+        data-testid="markdown-popout-btn"
+        class="gp-icon-btn text-textMuted hover:text-textPrimary"
+        data-size="sm"
+        title="Detach preview to new window"
+      >
+        <PictureInPicture2 size={11} />
+      </button>
+      {/if}
 
       {#if !readOnly}
       <button

@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "GitPulse default capabilities",
+  "description": "Waylode shared workspace capabilities for main and detached popout windows",
   "windows": [
-    "main"
+    "main",
+    "waylode-popout-*"
   ],
   "permissions": [
     "core:event:default",
@@ -11,6 +12,9 @@
     "core:window:allow-set-badge-count",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:window:allow-current-monitor",
     "core:webview:allow-set-webview-zoom",
     "core:window:allow-set-size",
     "core:window:allow-set-position",
@@ -66,6 +70,7 @@
     "allow-cmd-browser-inspect-point",
     "allow-cmd-browser-navigate",
     "allow-cmd-browser-open",
+    "allow-cmd-browser-reparent",
     "allow-cmd-browser-set-bounds",
     "allow-cmd-browser-set-visible",
     "allow-cmd-browser-snapshot",
@@ -496,6 +501,13 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-window-open-popout",
+    "allow-cmd-window-redock",
+    "allow-cmd-window-list",
+    "allow-cmd-window-update-geometry",
+    "allow-cmd-window-take-handoff",
+    "allow-cmd-window-sync-publish",
+    "allow-cmd-window-restore-all"
   ]
 }

@@ -186,6 +186,11 @@ fn complete_quit_decision<R: Runtime>(
             let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
         }
     }
+    if approve {
+        if let Some(desktop) = app.try_state::<DesktopState>() {
+            desktop.windows.prepare_for_quit(app);
+        }
+    }
     match origin {
         Origin::Internal => {
             if approve {

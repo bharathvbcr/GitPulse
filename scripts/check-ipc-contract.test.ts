@@ -11,6 +11,7 @@ import {
   DEFAULT_SRC_DIR,
   ORPHAN_ALLOWLIST,
   allowPermissionFor,
+  checkWorkspaceCapabilityParity,
   formatReport,
   parseHostWorkbenchMethods,
   runContractCheck,
@@ -280,6 +281,10 @@ describe("report alignment (A3)", () => {
       unregistered: [] as string[],
       annotatedCount: 95,
       ungranted: [] as string[] | null,
+      capabilityParity: {
+        ok: true,
+        issues: [] as string[],
+      },
       hostWorkbench: null,
       ok: true,
     };
@@ -414,8 +419,23 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 481 with the multi-window workspace manager's seven cmd_window_* commands
+    // (open_popout, redock, list, update_geometry, take_handoff, sync_publish,
+    // restore_all) and cmd_browser_reparent.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(481);
+    for (const winCmd of [
+      "cmd_window_open_popout",
+      "cmd_window_redock",
+      "cmd_window_list",
+      "cmd_window_update_geometry",
+      "cmd_window_take_handoff",
+      "cmd_window_sync_publish",
+      "cmd_window_restore_all",
+      "cmd_browser_reparent",
+    ]) {
+      expect(found.has(winCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -624,5 +644,35 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(text).toContain("missing workbench methods:");
     expect(text).toContain("orphaned workbench methods:");
     expect(text).toContain("unimplemented workbench methods:");
+  });
+
+  it("enforces shared workspace capability parity and forbids legacy popout.json", async () => {
+    const dir = await makeTempDir("cap-parity");
+    const capFile = path.join(dir, "default.json");
+
+    await writeFile(
+      capFile,
+      JSON.stringify({ windows: ["main", "waylode-popout-*"], permissions: [] }),
+    );
+    expect(checkWorkspaceCapabilityParity(capFile)?.ok).toBe(true);
+
+    // Missing popout wildcard fails parity.
+    await writeFile(
+      capFile,
+      JSON.stringify({ windows: ["main"], permissions: [] }),
+    );
+    const missingWildcard = checkWorkspaceCapabilityParity(capFile);
+    expect(missingWildcard?.ok).toBe(false);
+    expect(missingWildcard?.issues.join(" ")).toContain("waylode-popout-*");
+
+    // Legacy popout.json alongside default.json fails parity.
+    await writeFile(
+      capFile,
+      JSON.stringify({ windows: ["main", "waylode-popout-*"], permissions: [] }),
+    );
+    await writeFile(path.join(dir, "popout.json"), JSON.stringify({ windows: ["waylode-popout-*"] }));
+    const duplicate = checkWorkspaceCapabilityParity(capFile);
+    expect(duplicate?.ok).toBe(false);
+    expect(duplicate?.issues.join(" ")).toContain("popout.json");
   });
 });

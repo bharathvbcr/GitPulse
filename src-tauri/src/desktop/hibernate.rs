@@ -656,6 +656,89 @@ pub fn persist_boot_tray_hint(show_status_icon: bool, hide_dock_when_closed: boo
     }
 }
 
+/// Builds any workspace `WebviewWindow` (`"main"` or `"waylode-popout-*"`) from
+/// the canonical `"main"` Tauri window config, preserving macOS `transparent`,
+/// `windowEffects`, `backgroundColor`, `Overlay` titlebar, `hiddenTitle`,
+/// `trafficLightPosition`, and Windows `additionalBrowserArgs`.
+///
+/// Builds hidden (`visible: false`), applies saved physical geometry clamped
+/// to live monitors so there is no Retina jump and unplugged monitors never
+/// strand windows off-screen, unlocks 120 Hz, and shows when `show_after` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn build_workspace_window<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    title: &str,
+    url: WebviewUrl,
+    default_width: u32,
+    default_height: u32,
+    min_width: u32,
+    min_height: u32,
+    saved_geometry: Option<crate::window_manager_model::ManagedWindowGeometry>,
+    show_after: bool,
+) -> Result<WebviewWindow<R>, String> {
+    if let Some(existing) = app.get_webview_window(label) {
+        return Ok(existing);
+    }
+    let builder_result = if let Some(mut cfg) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .cloned()
+    {
+        cfg.label = label.to_owned();
+        cfg.title = title.to_owned();
+        cfg.create = true;
+        // Always construct hidden so physical geometry can be applied before first paint.
+        cfg.visible = false;
+        cfg.url = url;
+        cfg.width = f64::from(default_width);
+        cfg.height = f64::from(default_height);
+        cfg.title_bar_style = tauri::TitleBarStyle::Overlay;
+        cfg.hidden_title = true;
+        cfg.min_width = Some(f64::from(min_width));
+        cfg.min_height = Some(f64::from(min_height));
+        // MockRuntime's raw window handle is a dangling pointer, so clearing
+        // window_effects outside Wry prevents window_vibrancy from dereferencing it.
+        if std::any::TypeId::of::<R>() != std::any::TypeId::of::<tauri::Wry>() {
+            cfg.window_effects = None;
+        }
+        WebviewWindowBuilder::from_config(app, &cfg)
+    } else {
+        let builder = WebviewWindowBuilder::new(app, label, url)
+            .title(title)
+            .visible(false)
+            .inner_size(f64::from(default_width), f64::from(default_height))
+            .min_inner_size(f64::from(min_width), f64::from(min_height))
+            .resizable(true)
+            .accept_first_mouse(true);
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(16.0, 14.0));
+        Ok(builder)
+    };
+
+    let window = builder_result
+        .and_then(|builder| builder.build())
+        .map_err(|err| err.to_string())?;
+
+    if let Some(geom) = saved_geometry {
+        apply_clamped_geometry(app, &window, geom, min_width, min_height);
+    }
+
+    super::webview_perf::unlock_window_high_refresh_rate(&window);
+    if show_after && !super::kept_off_screen() {
+        if let Err(err) = window.show() {
+            log::warn!(target: "desktop", "Could not show built workspace window {label}: {err}");
+        }
+    }
+    Ok(window)
+}
+
 /// Builds (or returns) the canonical `"main"` `WebviewWindow` from the merged
 /// Tauri window config (preserving macOS `transparent`, `windowEffects`,
 /// `backgroundColor`, `Overlay` titlebar, `hiddenTitle`, `trafficLightPosition`,
@@ -682,46 +765,29 @@ pub fn build_main_window_with_visibility<R: Runtime>(
     } else {
         WebviewUrl::App("index.html".into())
     };
-    let builder_result = if let Some(mut cfg) = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|w| w.label == "main")
-        .cloned()
-    {
-        cfg.create = true;
-        // Always construct hidden so physical geometry can be applied before first paint.
-        cfg.visible = false;
-        cfg.url = url;
-        cfg.title_bar_style = tauri::TitleBarStyle::Overlay;
-        cfg.hidden_title = true;
-        cfg.min_width = Some(f64::from(MIN_WINDOW_WIDTH));
-        cfg.min_height = Some(f64::from(MIN_WINDOW_HEIGHT));
-        // MockRuntime's raw window handle is a dangling pointer, so clearing
-        // window_effects outside Wry prevents window_vibrancy from dereferencing it.
-        if std::any::TypeId::of::<R>() != std::any::TypeId::of::<tauri::Wry>() {
-            cfg.window_effects = None;
-        }
-        WebviewWindowBuilder::from_config(app, &cfg)
-    } else {
-        let builder = WebviewWindowBuilder::new(app, "main", url)
-            .title("Waylode")
-            .visible(false)
-            .inner_size(1280.0, 850.0)
-            .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
-            .resizable(true)
-            .accept_first_mouse(true);
-        #[cfg(target_os = "macos")]
-        let builder = builder
-            .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true)
-            .traffic_light_position(tauri::LogicalPosition::new(16.0, 14.0));
-        Ok(builder)
-    };
+    let saved_geometry = app
+        .try_state::<super::DesktopState>()
+        .and_then(|desktop| desktop.hibernation.geometry())
+        .map(|g| crate::window_manager_model::ManagedWindowGeometry {
+            x: g.x,
+            y: g.y,
+            width: g.width,
+            height: g.height,
+            maximized: g.maximized,
+        });
 
-    let built = builder_result.and_then(|builder| builder.build());
-    let window = match built {
+    let window = match build_workspace_window(
+        app,
+        "main",
+        "Waylode",
+        url,
+        1280,
+        850,
+        MIN_WINDOW_WIDTH,
+        MIN_WINDOW_HEIGHT,
+        saved_geometry,
+        show_after,
+    ) {
         Ok(window) => window,
         Err(err) => {
             if wake_from_hibernation {
@@ -729,25 +795,11 @@ pub fn build_main_window_with_visibility<R: Runtime>(
                     desktop.hibernation.abort_wake();
                 }
             }
-            return Err(err.to_string());
+            return Err(err);
         }
     };
 
-    if let Some(geom) = app
-        .try_state::<super::DesktopState>()
-        .and_then(|desktop| desktop.hibernation.geometry())
-    {
-        apply_saved_geometry(app, &window, geom);
-    }
-
-    super::webview_perf::unlock_window_high_refresh_rate(&window);
     if show_after {
-        // `keep_off_screen`: the window stays hidden, the lifecycle still moves.
-        if !super::kept_off_screen() {
-            if let Err(err) = window.show() {
-                log::warn!(target: "desktop", "Could not show built main window: {err}");
-            }
-        }
         if !wake_from_hibernation {
             if let Some(desktop) = app.try_state::<super::DesktopState>() {
                 desktop
@@ -771,34 +823,31 @@ pub fn build_main_window<R: Runtime>(
     build_main_window_with_visibility(app, wake_from_hibernation, true)
 }
 
-fn apply_saved_geometry<R: Runtime>(
+fn apply_clamped_geometry<R: Runtime>(
     app: &AppHandle<R>,
     window: &WebviewWindow<R>,
-    geom: WindowGeometry,
+    geom: crate::window_manager_model::ManagedWindowGeometry,
+    min_width: u32,
+    min_height: u32,
 ) {
-    if !geom.is_valid() {
-        return;
-    }
-    let Ok(monitors) = app.available_monitors() else {
+    let monitors = super::window_manager::live_monitors(app);
+    let Some(clamped) = crate::window_manager_model::clamp_geometry_to_monitors(
+        geom,
+        &monitors,
+        min_width,
+        min_height,
+    ) else {
         return;
     };
-    let visible_on_monitor = monitors.iter().any(|monitor| {
-        let pos = monitor.position();
-        let size = monitor.size();
-        geom.overlaps_monitor(pos.x, pos.y, size.width, size.height)
-    });
-    if !visible_on_monitor {
-        return;
+    if let Err(err) = window.set_size(tauri::PhysicalSize::new(clamped.width, clamped.height)) {
+        log::debug!(target: "desktop", "Could not restore window size: {err}");
     }
-    if let Err(err) = window.set_size(tauri::PhysicalSize::new(geom.width, geom.height)) {
-        log::debug!(target: "desktop", "Could not restore hibernated window size: {err}");
+    if let Err(err) = window.set_position(tauri::PhysicalPosition::new(clamped.x, clamped.y)) {
+        log::debug!(target: "desktop", "Could not restore window position: {err}");
     }
-    if let Err(err) = window.set_position(tauri::PhysicalPosition::new(geom.x, geom.y)) {
-        log::debug!(target: "desktop", "Could not restore hibernated window position: {err}");
-    }
-    if geom.maximized {
+    if clamped.maximized {
         if let Err(err) = window.maximize() {
-            log::debug!(target: "desktop", "Could not restore hibernated maximized state: {err}");
+            log::debug!(target: "desktop", "Could not restore maximized state: {err}");
         }
     }
 }
@@ -898,6 +947,8 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
             );
         }
     }
+
+    desktop.windows.suspend_all_for_hibernation(app);
 
     crate::workbench::external_changes::note_main_window_on_screen(false);
     desktop.hibernation.set_main_ready(false);
@@ -1033,6 +1084,17 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
+
+    if payload.wake_from_hibernation {
+        let wake_app = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Some(desktop) = wake_app.try_state::<super::DesktopState>() {
+                let _ = desktop.windows.restore_saved_windows(&wake_app);
+            }
+        }) {
+            log::warn!(target: "desktop", "could not schedule detached window wake restore: {error}");
+        }
+    }
 
     if !drained.is_empty() {
         let replay_app = app.clone();

@@ -25,9 +25,14 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod window_manager;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
+};
+pub use window_manager::{
+    cmd_window_list, cmd_window_open_popout, cmd_window_redock, cmd_window_restore_all,
+    cmd_window_sync_publish, cmd_window_take_handoff, cmd_window_update_geometry,
 };
 pub use state::MenuState;
 pub use tray::build_tray_menu;
@@ -61,6 +66,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub windows: window_manager::WindowManager,
 }
 
 #[derive(Clone, Serialize)]
@@ -163,6 +169,25 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
                     .hibernation
                     .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
             }
+        }
+    }
+    if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_))
+        && crate::window_manager_model::ManagedWindowRecord::is_valid_popout_label(window.label())
+    {
+        let app = window.app_handle();
+        if let (Some(desktop), Some(wv)) = (
+            app.try_state::<DesktopState>(),
+            app.get_webview_window(window.label()),
+        ) {
+            desktop.windows.update_geometry_from_window(app, &wv);
+        }
+    }
+    if matches!(event, WindowEvent::Destroyed)
+        && crate::window_manager_model::ManagedWindowRecord::is_valid_popout_label(window.label())
+    {
+        let app = window.app_handle();
+        if let Some(desktop) = app.try_state::<DesktopState>() {
+            desktop.windows.note_window_destroyed(app, window.label());
         }
     }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
@@ -339,14 +364,23 @@ pub fn handle_page_load<R: Runtime>(
     // address bar and no way to close them. Scheduled rather than run here so
     // it lands on the main thread wherever this callback is called from.
     #[cfg(target_os = "macos")]
-    if let Err(error) = webview.app_handle().run_on_main_thread(|| {
-        match crate::browser::close_all() {
-            Ok(0) => {}
-            Ok(closed) => log::info!(target: "browser", "page reloaded; {closed} browser session(s) closed"),
-            Err(error) => log::warn!(target: "browser", "page reloaded; browser sessions were not closed: {error}"),
+    {
+        let reload_label = webview.label().to_owned();
+        if let Err(error) = webview.app_handle().run_on_main_thread(move || {
+            match crate::browser::close_for_window(&reload_label) {
+                Ok(0) => {}
+                Ok(closed) => log::info!(
+                    target: "browser",
+                    "page reloaded ({reload_label}); {closed} browser session(s) closed"
+                ),
+                Err(error) => log::warn!(
+                    target: "browser",
+                    "page reloaded ({reload_label}); browser sessions were not closed: {error}"
+                ),
+            }
+        }) {
+            log::warn!(target: "browser", "page reloaded; closing browser sessions was not scheduled: {error}");
         }
-    }) {
-        log::warn!(target: "browser", "page reloaded; closing browser sessions was not scheduled: {error}");
     }
 }
 
@@ -425,6 +459,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             if route_exit_requested(app, *code) != exit::Begin::Proceed {
                 api.prevent_exit();
             } else {
+                if let Some(desktop) = app.try_state::<DesktopState>() {
+                    desktop.windows.prepare_for_quit(app);
+                }
                 if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                     workbench.shutdown();
                 }

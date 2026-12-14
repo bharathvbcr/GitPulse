@@ -13,7 +13,7 @@ describe("onboarding integration and native permission purposes", () => {
     const plist = read("src-tauri/Info.plist");
     expect(plist).not.toMatch(/NS(Camera|Microphone|AppleEvents)UsageDescription/);
     const capability = JSON.parse(read("src-tauri/capabilities/default.json"));
-    expect(capability.windows).toEqual(["main"]);
+    expect(capability.windows).toEqual(["main", "waylode-popout-*"]);
     expect(capability.remote).toBeUndefined();
   });
   it("mounts the production tour with existing actions", () => {

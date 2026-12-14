@@ -112,6 +112,7 @@ pub mod tool_install;
 pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
+pub mod window_manager_model;
 pub(crate) mod win_private;
 pub mod workbench;
 pub mod workspace;
@@ -125,7 +126,9 @@ use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
-    cmd_take_pending_open, cmd_webview_idle_hint,
+    cmd_take_pending_open, cmd_webview_idle_hint, cmd_window_list, cmd_window_open_popout,
+    cmd_window_redock, cmd_window_restore_all, cmd_window_sync_publish, cmd_window_take_handoff,
+    cmd_window_update_geometry,
 };
 #[cfg(feature = "gui")]
 use logging::crash::{
@@ -961,6 +964,14 @@ pub fn run() {
             cmd_main_hibernate,
             cmd_main_ready,
             cmd_idle_memory_status,
+            cmd_window_open_popout,
+            cmd_window_redock,
+            cmd_window_list,
+            cmd_window_update_geometry,
+            cmd_window_take_handoff,
+            cmd_window_sync_publish,
+            cmd_window_restore_all,
+            browser::commands::cmd_browser_reparent,
             cmd_idle_memory_settings,
             cmd_idle_memory_settings_save,
             cmd_diagnostic_log_tail,

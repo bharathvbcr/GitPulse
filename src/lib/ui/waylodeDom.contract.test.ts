@@ -16,6 +16,7 @@ describe("Waylode DOM moddability and protected contracts", () => {
     const viewBar = read("src/lib/components/ViewBar.svelte");
     const sidebar = read("src/lib/components/Sidebar.svelte");
     const dock = read("src/lib/components/TerminalDock.svelte");
+    const popout = read("src/lib/components/PopoutShell.svelte");
 
     expect(app).toContain('data-waylode-moddable="true"');
     expect(app).toContain('data-waylode-region="titlebar"');
@@ -34,6 +35,10 @@ describe("Waylode DOM moddability and protected contracts", () => {
 
     expect(dock).toContain('data-waylode-moddable="true"');
     expect(dock).toContain('data-waylode-region="terminal-dock"');
+
+    expect(popout).toContain('data-waylode-moddable="true"');
+    expect(popout).toContain('data-waylode-region="popout-header"');
+    expect(popout).toContain('data-waylode-region="popout-workspace"');
   });
 
   it("places PromptModal inside a sibling [data-waylode-protected='true'] boundary, never inside a moddable ancestor", () => {
@@ -71,10 +76,12 @@ describe("recovery doors are outside what a mod can style", () => {
   it("marks the palette, shortcuts and Diagnostics buttons, which sit inside moddable regions, as protected", () => {
     const statusBar = read("src/lib/components/StatusBar.svelte");
     const app = read("src/App.svelte");
+    const popout = read("src/lib/components/PopoutShell.svelte");
     for (const [source, anchor] of [
       [statusBar, 'data-tour="palette"'],
       [statusBar, "onclick={openShortcuts}"],
       [app, 'aria-label="Open Diagnostics"'],
+      [popout, 'data-testid="popout-palette-btn"'],
     ] as const) {
       expect(tagAround(source, anchor), anchor).toContain('data-waylode-protected="true"');
     }
@@ -105,6 +112,7 @@ describe("recovery doors are outside what a mod can style", () => {
       "src/lib/components/ViewBar.svelte",
       "src/lib/components/TerminalDock.svelte",
       "src/lib/components/Sidebar.svelte",
+      "src/lib/components/PopoutShell.svelte",
     ]);
     // Read in-process: CI runners have no ripgrep, and the list must not
     // depend on what tools a machine happens to have.

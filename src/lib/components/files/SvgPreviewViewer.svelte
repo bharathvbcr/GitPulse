@@ -23,8 +23,10 @@
     Info,
     Shield,
     AlertTriangle,
+    PictureInPicture2,
     FileImage,
   } from "@lucide/svelte";
+  import { openPopoutWindow, parsePopoutQuery } from "../../windowing/popout";
   import { invoke } from "../../ipc/invoke";
   import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
@@ -1384,6 +1386,20 @@
               <span class="hidden @2xl/svgview:inline">PNG</span>
             {/if}
           </button>
+
+          {#if !readOnly && (typeof window === "undefined" || parsePopoutQuery(window.location.search) === null)}
+          <button
+            type="button"
+            onclick={() => void openPopoutWindow("svg", repoPath, {}, { filePath })}
+            aria-label="Detach SVG preview to new window"
+            title="Detach preview to new window"
+            data-testid="svg-popout-btn"
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+          >
+            <PictureInPicture2 size={11} />
+          </button>
+          {/if}
 
           {#if !readOnly}
           <button

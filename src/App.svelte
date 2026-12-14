@@ -241,9 +241,11 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import type { PopoutHandoff, PopoutKind } from "./lib/windowing/popout";
 
   const isPopoutMode =
-    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).has("popout");
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1206,6 +1208,51 @@
       (dispose) => track(dispose),
       (error) => diagnostics.warn("boot:window-state", error),
     );
+
+    void import("./lib/windowing/windowSync").then(({ installWindowSyncBridge, WINDOW_REDOCK_EVENT }) => {
+      track(installWindowSyncBridge("main"));
+      if (isTauri()) {
+        void import("@tauri-apps/api/event").then(async ({ listen }) => {
+          const unlistenRedock = await listen<{
+            label?: string;
+            surface?: { kind?: PopoutKind; repoPath?: string | null; filePath?: string | null; tabId?: string | null; url?: string | null };
+            handoff?: PopoutHandoff | null;
+          }>(WINDOW_REDOCK_EVENT, (event) => {
+            const payload = event.payload ?? {};
+            const kind = (payload.handoff?.kind as PopoutKind | undefined) ?? payload.surface?.kind;
+            const repoPath = payload.handoff?.repoPath ?? payload.surface?.repoPath ?? null;
+            if (repoPath && get(repoStore).currentPath !== repoPath) {
+              void repoStore.openRepo(repoPath);
+            }
+            if (kind === "agents") {
+              interfaceStore.setGlobalSurface("agents");
+            } else if (kind === "fleet") {
+              interfaceStore.setGlobalSurface("fleet");
+            } else if (kind === "mavi") {
+              interfaceStore.setGlobalSurface("mavi");
+            } else if (kind === "files" || kind === "markdown" || kind === "html" || kind === "svg") {
+              interfaceStore.setGlobalSurface("repo");
+              repoStore.setActiveTab("code");
+            } else if (kind === "diff") {
+              interfaceStore.setGlobalSurface("repo");
+              repoStore.setActiveTab("changes");
+            } else if (kind === "terminal" || kind === "browser") {
+              interfaceStore.setGlobalSurface("repo");
+              terminalDockExpanded.set(true);
+            }
+          });
+          track(unlistenRedock);
+        });
+      }
+    });
+
+    if (isTauri()) {
+      void import("./lib/windowing/popout")
+        .then(({ restoreWorkspaceWindows }) => restoreWorkspaceWindows())
+        .catch((error) => {
+          diagnostics.warn("boot:workspace-windows", error);
+        });
+    }
 
     if (isTauri()) {
       loadModsBoot()

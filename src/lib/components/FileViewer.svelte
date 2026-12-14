@@ -55,8 +55,10 @@
     ShieldAlert,
     Activity,
     Columns2,
+    PictureInPicture2,
     XCircle,
   } from "@lucide/svelte";
+  import { openPopoutWindow, parsePopoutQuery } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
@@ -145,6 +147,16 @@
   let hydratedRepo: string | null = null;
   let lastAppliedStoreFile = "";
   let viewerLease: LatestOwnerLease | null = null;
+
+  const isDetachedWindow = typeof window !== "undefined" && parsePopoutQuery(window.location.search) !== null;
+
+  function popoutFiles() {
+    if (!activeRoot) return;
+    void openPopoutWindow("files", activeRoot, {}, {
+      filePath: activeTabPath ?? null,
+      openTabs: openTabs.map((t) => t.path),
+    });
+  }
 
   let openTabs = $derived(tabState.tabs);
   let activeTabPath = $derived(tabState.active);
@@ -1107,6 +1119,20 @@
         >
           <ExternalLink size={12} />
         </button>
+
+        {#if !isDetachedWindow}
+        <button
+          type="button"
+          onclick={popoutFiles}
+          class="gp-icon-btn text-textMuted hover:text-textPrimary"
+          data-size="sm"
+          data-testid="file-popout-btn"
+          aria-label="Detach file explorer to new window"
+          title="Detach to new window"
+        >
+          <PictureInPicture2 size={12} />
+        </button>
+        {/if}
 
         <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
 

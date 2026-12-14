@@ -25,7 +25,9 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, PictureInPicture2, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
+  import { currentWindowLabel } from "../windowing/windowSync";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
@@ -72,6 +74,7 @@
     onUrl,
     onPageState,
     onSendToAgent,
+    reparentExisting = false,
   }: {
     tabId: string;
     /** This tab's pane is the one (or one of the split panes) on screen. */
@@ -86,6 +89,8 @@
     onPageState?: (state: { loading: boolean; error: string | null }) => void;
     /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
     onSendToAgent?: (reference: string) => void;
+    /** True when taking ownership of an already-live native pane via reparenting. */
+    reparentExisting?: boolean;
   } = $props();
 
   let address = $state(lastAddress());
@@ -107,6 +112,7 @@
   let addressInput = $state<HTMLInputElement | null>(null);
   let disposed = false;
   let opening = false;
+  let handingOff = false;
 
   const shown = $derived(paneShown({ opened, onscreen, occluded, picking, bounds }));
 
@@ -318,7 +324,23 @@
 
   onMount(() => {
     const stop = onPageEvents(tabId, onPage);
-    if (initialUrl) {
+    if (reparentExisting) {
+      if (initialUrl) address = initialUrl;
+      void tick().then(async () => {
+        measure();
+        const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
+        try {
+          await browserIpc.reparent(tabId, currentWindowLabel(), at);
+          opened = true;
+          sentBounds = at;
+          sentVisible = true;
+          return;
+        } catch {
+          // Pane was not already live (e.g. cold restore); open normally if URL is present.
+          if (initialUrl) void submit();
+        }
+      });
+    } else if (initialUrl) {
       address = initialUrl;
       // Once laid out, so the page opens where the tab is.
       void tick().then(() => submit());
@@ -351,7 +373,7 @@
     const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     try {
       await send(async () => {
-        await browserIpc.open(tabId, url, at);
+        await browserIpc.open(tabId, url, at, currentWindowLabel());
         // wry shows a new view at once; hide it again if it should not be.
         opened = true;
         sentBounds = at;
@@ -408,9 +430,23 @@
     disposed = true;
     if (frame) cancelAnimationFrame(frame);
     // Behind anything still queued, so an open in flight is closed after it
-    // lands; a page already closed (the tab's ×) is not closed twice.
-    void queue.then(() => (opened ? browserIpc.close(tabId) : undefined)).catch(() => {});
+    // lands; a page already closed (the tab's ×) or handed off to another window
+    // is not closed here.
+    void queue.then(() => (opened && !handingOff ? browserIpc.close(tabId) : undefined)).catch(() => {});
   });
+
+  async function detachBrowserSession() {
+    handingOff = true;
+    const res = await openPopoutWindow(
+      "browser",
+      $currentRepoPath,
+      {},
+      { tabId, url: normalizeAddress(address) ?? address },
+    );
+    if (!res.opened) {
+      handingOff = false;
+    }
+  }
 
   /** Ends the session: the page is closed and the view removed. */
   export async function close(): Promise<void> {
@@ -649,6 +685,16 @@
         {#if capturing && !picking}<LoaderCircle size={13} class="animate-spin" />{:else}<Camera size={13} />{/if}
       </button>
     {/if}
+    <button
+      type="button"
+      class="gp-icon-btn"
+      aria-label="Detach browser preview"
+      title="Detach browser session into its own window"
+      data-testid="browser-popout-btn"
+      onclick={() => void detachBrowserSession()}
+    >
+      <PictureInPicture2 size={13} />
+    </button>
     <button type="button" class="gp-icon-btn" aria-label="Open in your browser" title="Open this address in your system browser" onclick={() => void openOutside()}><ExternalLink size={13} /></button>
     <button
       type="button"

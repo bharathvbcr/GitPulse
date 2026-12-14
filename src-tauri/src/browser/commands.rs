@@ -27,13 +27,14 @@ fn loadable(url: &str) -> Result<String, String> {
         .map_err(|why| format!("Browser sessions open local development servers only: {why}"))
 }
 
-/// Opens session `id`'s pane at `bounds` in the main window, showing `url`.
+/// Opens session `id`'s pane at `bounds` in `window_label` (defaulting to `"main"`), showing `url`.
 #[tauri::command]
 pub async fn cmd_browser_open(
     app: AppHandle,
     id: String,
     url: String,
     bounds: Bounds,
+    window_label: Option<String>,
 ) -> Result<(), String> {
     validate_id(&id)?;
     bounds.validate()?;
@@ -50,7 +51,25 @@ pub async fn cmd_browser_open(
         .ok()
         .flatten()
     };
-    imp::open(app, id, url, bounds, unreachable).await
+    imp::open(app, id, url, bounds, window_label, unreachable).await
+}
+
+/// Re-parents live session `id`'s child webview to `target_window` at `bounds`
+/// without reloading or dropping page state.
+#[tauri::command]
+pub async fn cmd_browser_reparent(
+    app: AppHandle,
+    id: String,
+    target_window: String,
+    bounds: Bounds,
+) -> Result<(), String> {
+    validate_id(&id)?;
+    bounds.validate()?;
+    let target = target_window.trim();
+    if target.is_empty() || (target != "main" && !target.starts_with("waylode-popout-")) {
+        return Err("target window must be main or a detached workspace window".into());
+    }
+    imp::reparent(app, id, target.to_owned(), bounds).await
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -221,14 +240,36 @@ mod imp {
         id: String,
         url: String,
         bounds: Bounds,
+        window_label: Option<String>,
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
+        let target_label = window_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_owned();
         on_main_thread(app, move |app| {
             let window = app
-                .get_webview_window("main")
-                .ok_or("the main window is not open")?;
+                .get_webview_window(&target_label)
+                .ok_or_else(|| format!("target window '{target_label}' is not open"))?;
             browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
+        })
+        .await
+    }
+
+    pub async fn reparent(
+        app: AppHandle,
+        id: String,
+        target_window: String,
+        bounds: Bounds,
+    ) -> Result<(), String> {
+        on_main_thread(app, move |app| {
+            let window = app
+                .get_webview_window(&target_window)
+                .ok_or_else(|| format!("target window '{target_window}' is not open"))?;
+            browser::reparent(&window, &id, bounds).map_err(text)
         })
         .await
     }
@@ -385,8 +426,12 @@ mod imp {
         _: String,
         _: String,
         _: Bounds,
+        _: Option<String>,
         _: Option<PaneEvent>,
     ) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub async fn reparent(_: AppHandle, _: String, _: String, _: Bounds) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn set_bounds(_: AppHandle, _: String, _: Bounds) -> Result<(), String> {
@@ -451,7 +496,7 @@ mod tests {
         for (command, call) in [
             (
                 "cmd_browser_open",
-                "imp::open(app, id, url, bounds, unreachable)",
+                "imp::open(app, id, url, bounds, window_label, unreachable)",
             ),
             (
                 "cmd_browser_navigate",

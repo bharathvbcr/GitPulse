@@ -35,6 +35,7 @@
     LayoutList,
     ListChecks,
     Loader2,
+    PictureInPicture2,
     Play,
     RefreshCw,
     Rows3,
@@ -44,6 +45,7 @@
     X,
   } from "@lucide/svelte";
   import { agentRowActions, type AgentRowAction } from "../agents/rowActions";
+  import { openPopoutWindow, parsePopoutQuery } from "../windowing/popout";
   import { fetchAgentPeers, partitionPeersByLiveness } from "../agents/collaboration";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
@@ -822,6 +824,22 @@
         {#if scanning}
           <button type="button" class="gp-btn" data-size="sm" onclick={() => agentPlaneStore.cancel()}>
             Cancel
+          </button>
+        {/if}
+        {#if typeof window === "undefined" || parsePopoutQuery(window.location.search) === null}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-testid="agents-popout-btn"
+            onclick={() =>
+              void openPopoutWindow("agents", $repoStore.currentPath, {}, {
+                splitTerminal: true,
+                agentFilter: activeView,
+              })}
+            title="Detach Agents to new window"
+            aria-label="Detach Agents to new window"
+          >
+            <PictureInPicture2 size={13} />
           </button>
         {/if}
         <button

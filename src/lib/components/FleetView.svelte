@@ -82,6 +82,7 @@
     ChevronRight,
     CloudDownload,
     Columns3,
+    PictureInPicture2,
     RefreshCw,
     Search,
     ShieldAlert,
@@ -91,6 +92,7 @@
     X,
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
+  import { openPopoutWindow, parsePopoutQuery } from "../windowing/popout";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
@@ -712,6 +714,19 @@
           <RefreshCw size={11} class={$fleetStore.snapshotLoading ? "animate-spin" : ""} />
           <span>Refresh</span>
         </button>
+        {#if typeof window === "undefined" || parsePopoutQuery(window.location.search) === null}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            data-testid="fleet-popout-btn"
+            onclick={() => void openPopoutWindow("fleet", $repoStore.currentPath)}
+            title="Detach Fleet to new window"
+            aria-label="Detach Fleet to new window"
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
         <button
           type="button"
           class="gp-icon-btn"

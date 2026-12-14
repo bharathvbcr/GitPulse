@@ -16,6 +16,45 @@ export interface LatestOwnerRegistry<T> {
   current(key: string): T | undefined;
 }
 
+export type SaveLifecyclePhase = "start" | "finish";
+type SaveLifecycleListener = (key: string, phase: SaveLifecyclePhase) => void;
+
+const saveLifecycleListeners = new Set<SaveLifecycleListener>();
+const remoteInFlightSaves = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+
+export function onFileSaveLifecycle(listener: SaveLifecycleListener): () => void {
+  saveLifecycleListeners.add(listener);
+  return () => {
+    saveLifecycleListeners.delete(listener);
+  };
+}
+
+/** Records a sibling window starting or finishing a disk save on `key`. */
+export function noteRemoteFileSave(key: string, phase: SaveLifecyclePhase): void {
+  if (phase === "start") {
+    if (!remoteInFlightSaves.has(key)) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      remoteInFlightSaves.set(key, { promise, resolve });
+    }
+    return;
+  }
+  const entry = remoteInFlightSaves.get(key);
+  if (entry) {
+    remoteInFlightSaves.delete(key);
+    entry.resolve();
+  }
+}
+
+export function clearRemoteFileSavesForTests(): void {
+  for (const entry of remoteInFlightSaves.values()) {
+    entry.resolve();
+  }
+  remoteInFlightSaves.clear();
+}
+
 /**
  * Build a collision-free queue key from the canonical repository and its
  * repository-relative file path. Length prefixes avoid relying on a separator
@@ -30,16 +69,27 @@ export function fileSaveKey(repoPath: string, filePath: string): string {
  * A rejected operation is observed by the internal tail but still rejects its
  * caller; the next operation must not be poisoned by an earlier disk error.
  */
-export function createKeyedSerialQueue(): KeyedSerialQueue {
+export function createKeyedSerialQueue(options?: { coordinateCrossWindow?: boolean }): KeyedSerialQueue {
   const tails = new Map<string, Promise<void>>();
+  const coordinate = options?.coordinateCrossWindow === true;
 
   function currentTails(keys?: readonly string[]): Promise<void>[] {
-    if (keys === undefined) return [...tails.values()];
+    if (keys === undefined) {
+      const all = [...tails.values()];
+      if (coordinate) {
+        for (const remote of remoteInFlightSaves.values()) all.push(remote.promise);
+      }
+      return all;
+    }
 
     const observed: Promise<void>[] = [];
     for (const key of new Set(keys)) {
       const tail = tails.get(key);
       if (tail) observed.push(tail);
+      if (coordinate) {
+        const remote = remoteInFlightSaves.get(key);
+        if (remote) observed.push(remote.promise);
+      }
     }
     return observed;
   }
@@ -58,7 +108,22 @@ export function createKeyedSerialQueue(): KeyedSerialQueue {
   return {
     run<T>(key: string, operation: () => Promise<T>): Promise<T> {
       const previous = tails.get(key) ?? Promise.resolve();
-      const task = previous.catch(() => undefined).then(operation);
+      const task = previous
+        .catch(() => undefined)
+        .then(async () => {
+          if (coordinate) {
+            const remote = remoteInFlightSaves.get(key);
+            if (remote) await remote.promise;
+            for (const listener of saveLifecycleListeners) listener(key, "start");
+          }
+          try {
+            return await operation();
+          } finally {
+            if (coordinate) {
+              for (const listener of saveLifecycleListeners) listener(key, "finish");
+            }
+          }
+        });
       const tail = task.then(
         () => undefined,
         () => undefined,
@@ -73,13 +138,13 @@ export function createKeyedSerialQueue(): KeyedSerialQueue {
       return waitForKeys(key);
     },
     get pending(): number {
-      return tails.size;
+      return tails.size + (coordinate ? remoteInFlightSaves.size : 0);
     },
   };
 }
 
-/** Process-lifetime coordinator shared by remounted editors and app exit. */
-export const editorFileSaveQueue = createKeyedSerialQueue();
+/** Process-lifetime coordinator shared by remounted editors, detached windows, and app exit. */
+export const editorFileSaveQueue = createKeyedSerialQueue({ coordinateCrossWindow: true });
 
 /**
  * Tracks the newest live UI owner for each repository. A stale lease can be

@@ -16,7 +16,10 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { PictureInPicture2 } from "@lucide/svelte";
   import { toastStore } from "../../stores/toastStore";
+  import { currentRepoPath } from "../../stores/repoStore";
+  import { openPopoutWindow, parsePopoutQuery } from "../../windowing/popout";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
   import {
@@ -380,6 +383,23 @@
   </div>
 
   {#snippet customize()}
+    {#if typeof window === "undefined" || parsePopoutQuery(window.location.search) === null}
+      <button
+        type="button"
+        class="gp-icon-btn"
+        data-size="sm"
+        data-testid="mavi-popout-btn"
+        onclick={() =>
+          void openPopoutWindow("mavi", $currentRepoPath, {}, {
+            maviThreadId: maviStore.focusedThreadKey ?? null,
+            splitTerminal: true,
+          })}
+        title="Detach Mavi to new window"
+        aria-label="Detach Mavi to new window"
+      >
+        <PictureInPicture2 size={13} />
+      </button>
+    {/if}
     <MaviCustomizePopover bind:open={customizeOpen} />
   {/snippet}
 

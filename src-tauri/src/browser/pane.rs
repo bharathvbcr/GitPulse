@@ -18,11 +18,16 @@ use wry::{
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
+struct HostedPane {
+    webview: WebView,
+    window_label: String,
+}
+
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
     // `Sync`, so the panes live in the main thread's own map and every entry
     // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    static PANES: RefCell<HashMap<String, HostedPane>> = RefCell::new(HashMap::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -138,7 +143,75 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            HostedPane {
+                webview,
+                window_label: window.label().to_owned(),
+            },
+        );
+        Ok(())
+    })
+}
+
+/// Moves a live browser pane's native `WKWebView` into `window`'s content view
+/// and repositions it to `bounds` without unloading the page. Main thread only.
+pub fn reparent(
+    window: &tauri::WebviewWindow,
+    id: &str,
+    bounds: Bounds,
+) -> Result<(), BrowserError> {
+    use objc2::exception::catch;
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use std::panic::AssertUnwindSafe;
+    use wry::WebViewExtMacOS as _;
+
+    main_thread()?;
+    let target_ns_window = window
+        .ns_window()
+        .map_err(|e| BrowserError::Native(format!("could not access target NSWindow: {e}")))?
+        as *mut AnyObject;
+    if target_ns_window.is_null() {
+        return Err(BrowserError::Native("target NSWindow handle is null".into()));
+    }
+
+    PANES.with(|panes| {
+        let mut panes = panes.borrow_mut();
+        let hosted = panes.get_mut(id).ok_or(BrowserError::NotOpen)?;
+        let raw_webview =
+            objc2::rc::Retained::as_ptr(&hosted.webview.webview()) as *mut AnyObject;
+        if raw_webview.is_null() {
+            return Err(BrowserError::Native("webview handle is null".into()));
+        }
+        let moved = catch(AssertUnwindSafe(|| unsafe {
+            let content_view: *mut AnyObject = msg_send![&*target_ns_window, contentView];
+            if content_view.is_null() {
+                return Err("target window has no contentView".to_owned());
+            }
+            let _: () = msg_send![&*raw_webview, removeFromSuperview];
+            let _: () = msg_send![&*content_view, addSubview: &*raw_webview];
+            Ok(())
+        }));
+        match moved {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => return Err(BrowserError::Native(why)),
+            Err(Some(exc)) => {
+                return Err(BrowserError::Native(format!(
+                    "Objective-C exception reparenting browser pane: {exc:?}"
+                )));
+            }
+            Err(None) => {
+                return Err(BrowserError::Native(
+                    "Unknown Objective-C exception reparenting browser pane".into(),
+                ));
+            }
+        }
+        hosted.window_label = window.label().to_owned();
+        hosted
+            .webview
+            .set_bounds(rect(bounds))
+            .map_err(|e| BrowserError::Native(format!("could not place reparented webview: {e}")))?;
         Ok(())
     })
 }
@@ -146,7 +219,13 @@ pub fn open(
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|h| f(&h.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -191,10 +270,33 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
+    let panes: Vec<HostedPane> =
         PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
     let count = panes.len();
     drop(panes);
+    Ok(count)
+}
+
+/// Removes only panes owned by `window_label`; returns how many were closed.
+/// Main thread only.
+pub fn close_for_window(window_label: &str) -> Result<usize, BrowserError> {
+    main_thread()?;
+    let mut removed = Vec::new();
+    PANES.with(|panes| {
+        let mut map = panes.borrow_mut();
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, h)| h.window_label == window_label)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(hosted) = map.remove(&id) {
+                removed.push(hosted);
+            }
+        }
+    });
+    let count = removed.len();
+    drop(removed);
     Ok(count)
 }
 
