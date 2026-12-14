@@ -128,26 +128,41 @@ The hook comes from the repository's committed `.claude/settings.json`, so the
 checkout on the host needs it, and Claude Code asks you to trust that folder
 first.
 
-## Headless host (build from source, unpublished)
+## Headless host (published Linux tarballs or build from source)
 
-A host with no desktop (a Linux cloud VM or an SSH machine) can run the
-headless `waylode-mcp` and `waylode-hook`. This is a manual procedure: no Linux
-build is published (v0.2.0-beta.2 publishes `.deb` and `.AppImage` desktop installers, not a headless
-bundle), `scripts/cloud/setup.sh` does not
-install them, and nothing here is downloadable until the version-locked bundle
-(T-27) and its toolchain probe (T-45) exist. Run these as the user the agent
-sessions run as:
+A host with no desktop (a Linux cloud VM, CI container, or SSH machine) can run
+the standalone headless Waylode binaries with no GTK, WebKit, X11, or Wayland
+packages installed. Releases publish versioned headless Linux tarballs for both
+`x86_64` and `aarch64` alongside `Waylode_<version>_SHA256SUMS.txt` and SBOMs:
 
-1. Build from a checkout of this repository, on the host or on one of the same
-   architecture:
-   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
+- `Waylode_<version>_linux_x86_64_headless.tar.gz`
+- `Waylode_<version>_linux_aarch64_headless.tar.gz`
+
+Each archive contains all seven standalone headless binaries: `waylode`,
+`waylode-mcp`, `waylode-hook`, `wayloded`, `waylode-ptyd`, `waylode-worktree`,
+and `waylode-rustc`. Run these steps as the user the agent sessions run as:
+
+1. Download the architecture-matched archive and `Waylode_<version>_SHA256SUMS.txt`
+   from the GitHub release, verify its checksum, and unpack the binaries onto
+   that user's `PATH`:
+   ```sh
+   sha256sum -c --ignore-missing Waylode_<version>_SHA256SUMS.txt
+   mkdir -p ~/.local/bin
+   tar -xzf Waylode_<version>_linux_x86_64_headless.tar.gz -C ~/.local/bin
+   ```
+   Or build from a checkout of this repository, on the host or on one of the
+   same architecture:
+   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`
+   and
+   `cargo build --release --locked --manifest-path crates/waylode-worktree/Cargo.toml --bin waylode-worktree --bin waylode-rustc`.
    `--no-default-features` leaves out the desktop (the `gui` feature), so no
-   Tauri, GTK or WebKit is built. `bun run check:headless` compiles all four of them and runs in CI on
-   Linux. The last end-to-end run was on
-   2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
-   `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
-2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
-   `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
+   Tauri, GTK or WebKit is built. `bun run check:headless` compiles all five
+   `src-tauri` headless binaries plus `crates/waylode-worktree` and runs in CI
+   on Linux.
+2. Verify the install with `waylode status --json` and `waylode doctor --json`
+   (or `waylode worktree radar` inside a Git repository). Headless `waylode`
+   supports `status`, `doctor`, `worktree`, and `daemon --serve-stdio`; invoking
+   `waylode open` or bare `waylode` prints a headless notice and exits non-zero.
 3. Add the plugin with Claude Code's own commands, again as that user:
    `claude plugin marketplace add <checkout>` and
    `claude plugin install waylode@waylode`.
@@ -171,14 +186,16 @@ the person runs it. `waylode-mcp --help` lists every form.
 
 ## Where `waylode-mcp` is not provided
 
-On a cloud session `waylode-mcp` is not provided at all, and on an SSH host it
-is provided only as above:
+On a cloud session `waylode-mcp` is not installed automatically by
+`scripts/cloud/setup.sh`, and on an SSH host it is provided only as above:
 
-- no Linux build is published, so `scripts/cloud/setup.sh` does not install it
-  and says so in its output, and
-- where it is built, it refuses repositories that are not approved, inside a
-  trusted folder, or inert. That grant is the person's: the desktop app on
-  macOS, `waylode-mcp trust` on a headless host.
+- `scripts/cloud/setup.sh` does not install `waylode-mcp` automatically and
+  says so in its output; install the published headless Linux tarball above
+  when you want headless `waylode`, `waylode-mcp`, `waylode-hook`, and
+  `waylode-worktree` on a Linux host, and
+- where it is installed, it refuses repositories that are not approved, inside
+  a trusted folder, or inert. That grant is the person's: the desktop app on
+  macOS/Linux/Windows desktop, or `waylode-mcp trust` on a headless host.
 
 ## Unverified
 

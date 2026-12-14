@@ -535,6 +535,134 @@ jobs:
           # have to be re-run as well.
           retention-days: 7
 
+  # Standalone headless Linux tarballs (x86_64 and aarch64) built with no GTK
+  # or WebKit packages installed. Runs read-only beside the desktop matrix on
+  # ubuntu-22.04 and ubuntu-22.04-arm to preserve the glibc 2.35 floor.
+  linux-headless:
+    name: Build Headless (${{ matrix.runner }})
+    permissions:
+      contents: read
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: 'ubuntu-22.04'
+            arch: 'x86_64'
+            elf_arch: 'x64'
+            artifact_suffix: 'ubuntu-22.04-headless'
+            limit: 90
+          - runner: 'ubuntu-22.04-arm'
+            arch: 'aarch64'
+            elf_arch: 'arm64'
+            artifact_suffix: 'ubuntu-22.04-arm-headless'
+            limit: 90
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.limit }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-headless-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          key: ${{ matrix.arch }}
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Build Headless Binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features \
+            --bin waylode --bin waylode-mcp --bin waylode-hook --bin wayloded --bin waylode-ptyd
+          cargo build --release --locked --manifest-path crates/waylode-worktree/Cargo.toml \
+            --bin waylode-worktree --bin waylode-rustc
+
+      - name: Verify Zero GTK Or WebKit Dynamic Links
+        shell: bash
+        run: |
+          set -euo pipefail
+          bins=(
+            src-tauri/target/release/waylode
+            src-tauri/target/release/waylode-mcp
+            src-tauri/target/release/waylode-hook
+            src-tauri/target/release/wayloded
+            src-tauri/target/release/waylode-ptyd
+            crates/waylode-worktree/target/release/waylode-worktree
+            crates/waylode-worktree/target/release/waylode-rustc
+          )
+          for bin in "${bins[@]}"; do
+            if [ ! -x "$bin" ]; then
+              echo "::error::Missing or non-executable headless binary: $bin"
+              exit 1
+            fi
+            deps="$(ldd "$bin")"
+            echo "=== ldd $bin ==="
+            echo "$deps"
+            if echo "$deps" | grep -Eqi 'libgtk|libwebkit2gtk|libgdk|libjavascriptcoregtk'; then
+              echo "::error::Forbidden GUI library linked in headless binary $bin"
+              exit 1
+            fi
+          done
+
+      - name: Verify waylode-ptyd Release Symbols
+        shell: bash
+        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
+
+      - name: Package And Verify Headless Tarball
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          ELF_ARCH: ${{ matrix.elf_arch }}
+        run: |
+          set -euo pipefail
+          version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          stage="$RUNNER_TEMP/headless-stage"
+          out="$RUNNER_TEMP/release-assets"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+          for bin in waylode waylode-mcp waylode-hook wayloded waylode-ptyd; do
+            install -m 0755 "src-tauri/target/release/$bin" "$stage/$bin"
+          done
+          for bin in waylode-worktree waylode-rustc; do
+            install -m 0755 "crates/waylode-worktree/target/release/$bin" "$stage/$bin"
+          done
+          archive="$out/Waylode_${version}_linux_${ARCH}_headless.tar.gz"
+          tar -C "$stage" -czf "$archive" \
+            waylode waylode-mcp waylode-hook wayloded waylode-ptyd waylode-worktree waylode-rustc
+          node scripts/check-release-assets.mjs --headless-tar "$archive" --arch "$ELF_ARCH"
+
+      - name: Upload Headless Tarball Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-${{ matrix.artifact_suffix }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 7
+
   # macOS is built as three jobs, not as a leg of the matrix above. One job
   # building `--target universal-apple-darwin` compiles the two architectures
   # one after the other: 189m05s in release run 47635513607. Compiled side by
@@ -910,7 +1038,7 @@ jobs:
 
   publish:
     name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+    needs: [preflight, tests, prepare, release, linux-headless, macos-bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1012,7 +1140,7 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, linux-headless, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1084,7 +1212,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, linux-headless, macos-frontend, macos-arch, macos-bundle, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1114,6 +1242,7 @@ jobs:
           echo "tests job result: ${{ needs.tests.result }}"
           echo "prepare job result: ${{ needs.prepare.result }}"
           echo "release job aggregate result: ${{ needs.release.result }}"
+          echo "linux-headless job aggregate result: ${{ needs.linux-headless.result }}"
           echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
@@ -1133,6 +1262,10 @@ jobs:
           fi
           if [ "${{ needs.release.result }}" != "success" ]; then
             echo "::error::At least one platform failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.linux-headless.result }}" != "success" ]; then
+            echo "::error::At least one headless Linux tarball leg failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
@@ -1181,16 +1314,16 @@ jobs:
           node scripts/release-state.mjs finalize
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
-            installers="All ten installers (a beta ships no .rpm)"
+            installers="All twelve installers (a beta ships no .rpm)"
             unopened="The dmg and both AppImages are not opened."
           else
-            installers="All twelve installers"
+            installers="All fourteen installers"
             unopened="The dmg, both rpms and both AppImages are not opened."
           fi
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
             echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
-            echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
+            echo "Nine installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both headless Linux tarballs, both MSIs and both NSIS installers each hold every expected binary for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

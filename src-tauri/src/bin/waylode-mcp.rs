@@ -1486,6 +1486,10 @@ fn run_trust(args: &[String]) -> i32 {
     // are worth keeping a record of.
     log::set_max_level(log::LevelFilter::Info);
     let agent = waylode_lib::agent_env::running_under_current().is_some();
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("{}", trust_cli::usage(agent));
+        return trust_cli::exit::OK;
+    }
     let command = match trust_cli::parse_for(args, agent) {
         Ok(command) => command,
         Err(message) => {

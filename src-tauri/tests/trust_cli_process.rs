@@ -132,6 +132,33 @@ mod headless_build {
     use super::*;
     use std::io::Write;
 
+    /// `waylode-mcp trust --help` prints trust usage and exits 0 in headless builds,
+    /// while still hiding `--yes` under any agent marker.
+    #[test]
+    fn trust_help_exits_zero_with_usage_and_redacts_yes_for_agents() {
+        for flag in ["--help", "-h"] {
+            let person = mcp(&["trust", flag], &[]);
+            assert_eq!(person.status.code(), Some(0), "{flag}: {}", stderr(&person));
+            assert!(
+                stdout(&person).contains("waylode-mcp trust <path>"),
+                "{flag}: {}",
+                stdout(&person)
+            );
+            assert!(
+                stdout(&person).contains("trust --yes <path>"),
+                "{flag}: {}",
+                stdout(&person)
+            );
+            for marker in waylode_lib::agent_env::AGENT_MARKERS {
+                let agent = mcp(&["trust", flag], &[(marker, "1")]);
+                assert_eq!(agent.status.code(), Some(0), "{marker} {flag}");
+                let text = format!("{}{}", stdout(&agent), stderr(&agent));
+                assert!(!text.contains("--yes"), "{marker} {flag}: {text}");
+                assert!(text.contains("trust --list"), "{marker} {flag}: {text}");
+            }
+        }
+    }
+
     /// A command line `trust` cannot parse prints its usage after the message,
     /// at exit 2. A person reads every form; an agent reads none that names the
     /// flag that skips the terminal, and the exit status is the same.

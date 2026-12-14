@@ -61,6 +61,23 @@ function rpmFor(version, rpm) {
  *
  * @type {Readonly<Record<string, (version: string) => string[]>>}
  */
+/**
+ * The seven standalone executables shipped inside every headless Linux tarball:
+ * five from `src-tauri/Cargo.toml` (`--no-default-features`) and two from
+ * `crates/waylode-worktree/Cargo.toml`.
+ *
+ * @type {readonly string[]}
+ */
+export const HEADLESS_LINUX_BINARIES = Object.freeze([
+  "waylode",
+  "waylode-mcp",
+  "waylode-hook",
+  "wayloded",
+  "waylode-ptyd",
+  "waylode-worktree",
+  "waylode-rustc",
+]);
+
 export const PLATFORM_INSTALLERS = Object.freeze({
   "macos-latest": (version) => [`Waylode_${version}_universal.dmg`, `Waylode_${version}_universal.app.tar.gz`],
   "ubuntu-22.04": (version) => [
@@ -69,6 +86,8 @@ export const PLATFORM_INSTALLERS = Object.freeze({
   "ubuntu-22.04-arm": (version) => [
     ...rpmFor(version, `Waylode-${version}-1.aarch64.rpm`), `Waylode_${version}_aarch64.AppImage`, `Waylode_${version}_arm64.deb`,
   ],
+  "ubuntu-22.04-headless": (version) => [`Waylode_${version}_linux_x86_64_headless.tar.gz`],
+  "ubuntu-22.04-arm-headless": (version) => [`Waylode_${version}_linux_aarch64_headless.tar.gz`],
   "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, `Waylode_${version}_x64_en-US.msi`],
   "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, `Waylode_${version}_arm64_en-US.msi`],
 });
@@ -87,7 +106,7 @@ export const PLATFORM_INSTALLERS = Object.freeze({
  */
 export function bundleArgs(platform, version) {
   if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
-  return platform.startsWith("ubuntu-") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
+  return platform.startsWith("ubuntu-") && !platform.endsWith("-headless") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
 }
 
 /**
@@ -1121,7 +1140,7 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
  */
 
 /**
- * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
+ * @typedef {{ asset: string, format: "app-tar" | "headless-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
  */
 
 /**
@@ -1135,15 +1154,75 @@ export function bundleSpecs(version) {
   /** @type {BundleSpec[]} */
   const specs = [];
   for (const [platform, names] of Object.entries(PLATFORM_INSTALLERS)) {
-    const arch = platform.endsWith("-arm") ? "arm64" : platform.startsWith("macos-") ? "universal" : "x64";
+    const arch = platform.includes("-arm") ? "arm64" : platform.startsWith("macos-") ? "universal" : "x64";
     for (const asset of names(version)) {
       if (asset.endsWith(".app.tar.gz")) specs.push({ asset, format: "app-tar", arch });
+      else if (asset.endsWith("_headless.tar.gz")) specs.push({ asset, format: "headless-tar", arch });
       else if (asset.endsWith(".deb")) specs.push({ asset, format: "deb", arch });
       else if (asset.endsWith(".msi")) specs.push({ asset, format: "msi", arch });
       else if (asset.endsWith("-setup.exe")) specs.push({ asset, format: "nsis", arch });
     }
   }
   return specs;
+}
+
+/**
+ * Validates the unpacked entries of a headless Linux `.tar.gz` archive:
+ * exact set of executable ELF binaries for `arch`, no unsafe paths, no
+ * symlinks/hardlinks, no duplicates, no unexpected files, and no source maps.
+ *
+ * @param {TarEntry[]} entries
+ * @param {"x64" | "arm64"} arch
+ * @param {readonly string[]} binaries
+ * @returns {string[]}
+ */
+function judgeHeadlessTarEntries(entries, arch, binaries) {
+  const expectedSet = new Set(binaries);
+  /** @type {string[]} */
+  const found = [
+    ...unsafeTarPaths(entries),
+    ...judgeTarParents(entries, [...binaries]),
+    ...judgeTarSourceMaps(entries),
+  ];
+  for (const entry of entries) {
+    const normalized = normalizeTarPath(entry.path);
+    if (entry.type === "dir" && (normalized === "" || normalized === ".")) continue;
+    if (!expectedSet.has(normalized)) {
+      found.push(`unexpected: ${normalized || entry.path}`);
+    }
+  }
+  const elfJudge = judgeElf(arch);
+  for (const binary of binaries) {
+    found.push(...judgeTarBinary(entries, binary, binary, elfJudge));
+  }
+  return found;
+}
+
+/**
+ * Inspects a single headless Linux `.tar.gz` archive on disk.
+ *
+ * @param {{ archivePath: string, arch: "x64" | "arm64", binaries?: readonly string[], maxUnpackedBytes?: number }} input
+ * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
+ */
+export function inspectHeadlessTarball({
+  archivePath,
+  arch,
+  binaries = HEADLESS_LINUX_BINARIES,
+  maxUnpackedBytes = MAX_UNPACKED_BYTES,
+}) {
+  validateBinaries(binaries);
+  if (arch !== "x64" && arch !== "arm64") throw new Error(`arch must be x64 or arm64, got ${JSON.stringify(arch)}`);
+  if (typeof archivePath !== "string" || archivePath.trim() === "") throw new Error("archivePath must be a non-empty string");
+  try {
+    const size = statSync(archivePath).size;
+    if (size === 0 || size > MAX_BUNDLE_BYTES) throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
+    const archive = readFileSync(archivePath);
+    const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+    const violations = judgeHeadlessTarEntries(entries, arch, binaries);
+    return { ok: violations.length === 0, invalid: false, violations };
+  } catch (error) {
+    return { ok: false, invalid: true, violations: [`cannot be opened: ${errorMessage(error)}`] };
+  }
 }
 
 /**
@@ -1194,7 +1273,7 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
         if (size === 0 || size > MAX_BUNDLE_BYTES) throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
         /** @type {string[]} */
         let found;
-        if (spec.format === "app-tar" || spec.format === "deb") {
+        if (spec.format === "app-tar" || spec.format === "headless-tar" || spec.format === "deb") {
           const archive = readFileSync(file);
           if (spec.format === "deb") {
             const { data: packedData, control: packedControl } = readDebMembers(archive);
@@ -1211,6 +1290,9 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
             for (const [index, binary] of binaries.entries()) {
               found.push(...judgeTarBinary(entries, wanted[index], binary, judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch))));
             }
+          } else if (spec.format === "headless-tar") {
+            const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+            found = judgeHeadlessTarEntries(entries, /** @type {"x64" | "arm64"} */ (spec.arch), HEADLESS_LINUX_BINARIES);
           } else {
             const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
             const wanted = binaries.map((binary) => `Waylode.app/Contents/MacOS/${binary}`);
@@ -1314,8 +1396,8 @@ export function inspectAppBundle({
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, headlessTar: string | null, arch: string | null }} */
+  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, headlessTar: null, arch: null };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
@@ -1331,8 +1413,17 @@ function parseArgs(argv) {
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
     else if (flag === "--bundle-args") options.bundleArgs = value;
+    else if (flag === "--headless-tar") options.headlessTar = path.resolve(value);
+    else if (flag === "--arch") options.arch = value;
     else throw new Error(`unknown option ${flag}`);
     index += 1;
+  }
+  if (options.headlessTar !== null || options.arch !== null) {
+    if (!options.headlessTar || !options.arch) throw new Error("--headless-tar and --arch are required together");
+    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal || options.bundleArgs) {
+      throw new Error("--headless-tar cannot be combined with other mode options");
+    }
+    return options;
   }
   if (options.bundleArgs !== null) {
     if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
@@ -1387,6 +1478,7 @@ export function usage() {
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
+      { flag: "--headless-tar <path> --arch <x64|arm64>", description: "instead: inspect a built headless Linux .tar.gz archive for all seven headless ELF binaries, executable permissions, and safe tar paths" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
@@ -1401,6 +1493,17 @@ export function main(argv = process.argv.slice(2)) {
   }
   try {
     const options = parseArgs(argv);
+    if (options.headlessTar && options.arch) {
+      if (options.arch !== "x64" && options.arch !== "arm64") {
+        throw new Error(`--arch must be x64 or arm64, got ${JSON.stringify(options.arch)}`);
+      }
+      const result = inspectHeadlessTarball({ archivePath: options.headlessTar, arch: options.arch });
+      for (const violation of result.violations) console.error(`FAIL: headless tarball ${violation}`);
+      if (result.invalid) return 2;
+      if (!result.ok) return 1;
+      console.log(`OK: ${path.basename(options.headlessTar)} holds all ${HEADLESS_LINUX_BINARIES.length} headless ${options.arch} ELF binaries`);
+      return 0;
+    }
     if (options.bundleArgs !== null) {
       console.log(bundleArgs(options.bundleArgs, tauriConfVersion()).join(" "));
       return 0;

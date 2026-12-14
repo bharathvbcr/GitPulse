@@ -39,6 +39,7 @@ export const TIMEOUT_MS = 60 * 60 * 1000;
 export const HEADLESS_ONLY = [
   "headless_build::",
   "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
+  "headless_waylode_cli_runs_subcommands_and_refuses_gui_launches",
 ];
 
 /** The one command, shared with the contract test that pins it against the workflow. */
@@ -56,6 +57,25 @@ export const CARGO_ARGS = [
   "mcp_stdio",
   "--",
   "--test-threads=2",
+];
+
+/**
+ * Standalone headless worktree crate tests (depends on waylode with
+ * default-features = false). Skips the two `cli_e2e` cases that shell out to
+ * an external `devmap` binary (covered by the `Worktree Crate Tests` CI job
+ * where `devmap` is installed).
+ */
+export const WORKTREE_CARGO_ARGS = [
+  "test",
+  "--manifest-path",
+  "crates/waylode-worktree/Cargo.toml",
+  "--locked",
+  "--",
+  "--test-threads=1",
+  "--skip",
+  "cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge",
+  "--skip",
+  "cli_zero_copy_lane_from_a_donor_indexed_by_a_real_devmap_build",
 ];
 
 /**
@@ -142,7 +162,7 @@ export async function main(argv = process.argv.slice(2)) {
     console.error(`check-headless-tests: unknown argument: ${argv[0]}`);
     return 2;
   }
-  return await new Promise((resolve) => {
+  const srcTauriCode = await new Promise((resolve) => {
     // Its own process group, so the timeout can reach the test binaries cargo
     // started: a binary left running keeps the stdout pipe open and `close`
     // would never fire.
@@ -188,6 +208,52 @@ export async function main(argv = process.argv.slice(2)) {
       const verdict = judge({ status, output });
       (verdict.code === 0 ? console.log : console.error)(verdict.message);
       resolve(verdict.code);
+    });
+  });
+  if (srcTauriCode !== 0) return srcTauriCode;
+
+  return await new Promise((resolve) => {
+    const grouped = process.platform !== "win32";
+    const child = spawn("cargo", WORKTREE_CARGO_ARGS, {
+      cwd: REPO_ROOT,
+      env: cargoEnv(),
+      stdio: ["ignore", "inherit", "inherit"],
+      detached: grouped,
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (grouped && child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    }, TIMEOUT_MS);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      console.error(`check-headless-tests: could not run worktree cargo tests: ${error.message}`);
+      resolve(2);
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        console.error(`check-headless-tests: worktree tests timed out after ${TIMEOUT_MS / 60000} minutes`);
+        resolve(2);
+        return;
+      }
+      if (signal) {
+        console.error(`check-headless-tests: worktree tests ended by ${signal}`);
+        resolve(2);
+        return;
+      }
+      if (status !== 0) {
+        console.error(`FAIL: crates/waylode-worktree headless tests exited ${status}`);
+        resolve(1);
+        return;
+      }
+      console.log("OK: crates/waylode-worktree headless tests passed");
+      resolve(0);
     });
   });
 }

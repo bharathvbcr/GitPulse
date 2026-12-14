@@ -112,14 +112,35 @@ fn main() {
         let code = waylode_lib::desktop::awake::run_session_cli(&rest);
         waylode_lib::procguard::exit(code);
     }
-    if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
-        waylode_lib::mods::set_safe_mode(true, Some(reason));
+    #[cfg(feature = "gui")]
+    {
+        if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
+            waylode_lib::mods::set_safe_mode(true, Some(reason));
+        }
+        waylode_lib::run();
+        // The window closing is a normal return, but a `kill` or a logout is not:
+        // exiting through `procguard` is what stops that return from overtaking a
+        // shutdown sweep that is still killing this session's git subprocesses.
+        waylode_lib::procguard::exit(0);
     }
-    waylode_lib::run();
-    // The window closing is a normal return, but a `kill` or a logout is not:
-    // exiting through `procguard` is what stops that return from overtaking a
-    // shutdown sweep that is still killing this session's git subprocesses.
-    waylode_lib::procguard::exit(0);
+    #[cfg(not(feature = "gui"))]
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{}",
+            headless_gui_unavailable_notice()
+        );
+        waylode_lib::procguard::exit(1);
+    }
+}
+
+/// Notice printed when the headless `waylode` binary is launched without a
+/// non-GUI CLI subcommand.
+#[cfg(any(test, not(feature = "gui")))]
+fn headless_gui_unavailable_notice() -> &'static str {
+    "waylode: desktop GUI is not available in this headless build.\n\
+Run a CLI subcommand instead: `waylode status`, `waylode doctor`, `waylode worktree`, or `waylode daemon --serve-stdio` (see `waylode --help`)."
 }
 
 #[cfg(test)]

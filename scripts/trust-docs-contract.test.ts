@@ -201,22 +201,23 @@ describe("the kickoff outcome list", () => {
 describe("cloud and SSH text", () => {
   const cloud = read("docs/CLOUD_SESSIONS.md");
 
-  it("keeps 'no Linux build is published' and never offers a Linux download", () => {
-    expect(cloud).toMatch(/no Linux build is published/);
-    for (const file of [...PUBLIC_DOCS, "AGENTS.md", "scripts/cloud/setup.sh"]) {
-      expect(read(file), file).not.toMatch(/Linux (build )?(is )?(supported|download)/i);
-    }
+  it("documents the published headless Linux tarballs and checksum verification", () => {
+    expect(cloud).toMatch(/Waylode_<version>_linux_x86_64_headless\.tar\.gz/);
+    expect(cloud).toMatch(/Waylode_<version>_linux_aarch64_headless\.tar\.gz/);
+    expect(cloud).toMatch(/Waylode_<version>_SHA256SUMS\.txt/);
+    expect(cloud).toMatch(/waylode-worktree/);
+    expect(cloud).toMatch(/waylode-rustc/);
   });
 
-  it("documents the headless host path, marked manual and unpublished", () => {
-    expect(cloud).toMatch(/Headless host \(build from source, unpublished\)/);
-    expect(cloud).toMatch(/--no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/);
+  it("documents the headless host path with source-build instructions and trust flow", () => {
+    expect(cloud).toMatch(/Headless host \(published Linux tarballs or build from source\)/);
+    expect(cloud).toMatch(/--no-default-features --bin waylode --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/);
     expect(cloud).toMatch(/waylode-mcp trust/);
     expect(cloud).toMatch(/GITPULSE_SESSION_BOOTSTRAP=1/);
   });
 
   it("the documented build line names every Cargo.toml bin that does not require the gui feature", () => {
-    // The document lists the four binaries that do not require the `gui` feature.
+    // The document lists every binary in src-tauri/Cargo.toml that does not require the `gui` feature.
     const manifest = read("src-tauri/Cargo.toml");
     const gated = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g)].map(
       (match) => match[1],

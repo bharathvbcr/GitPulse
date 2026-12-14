@@ -90,9 +90,34 @@ describe("the gui feature owns every GUI-only crate", () => {
     });
   }
 
-  it("keeps the GUI binary, and every test that links tauri, behind gui", () => {
+  it("allows the unified waylode binary to compile headless while gating GUI entrypoints in main.rs", () => {
     const bin = /\[\[bin\]\]\s*name = "waylode"\s*path = "src\/main\.rs"([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1] ?? "";
-    expect(bin).toMatch(/required-features\s*=\s*\["gui"\]/);
+    expect(bin).not.toContain("required-features");
+    const mainRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "src", "main.rs"), "utf8");
+    expect(mainRs).toMatch(/#\[cfg\(feature = "gui"\)\][\s\S]*waylode_lib::mods::safe_mode_requested_in_env_or_args[\s\S]*waylode_lib::run\(\)/);
+    expect(mainRs).toMatch(/#\[cfg\(not\(feature = "gui"\)\)\]/);
+  });
+
+  it("decouples crates/waylode-worktree from the gui feature and GUI-only patch overrides", () => {
+    const worktreeCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.toml"), "utf8");
+    expect(worktreeCargo).toMatch(/waylode\s*=\s*\{[^}]*default-features\s*=\s*false[^}]*\}/);
+    for (const guiPatch of [
+      "tauri-build",
+      "tauri-codegen",
+      "tauri-macros",
+      "tauri-plugin",
+      "tauri-utils",
+      "libappindicator-sys",
+      "muda",
+      "tao",
+      "tauri =",
+      "tauri-runtime",
+      "tauri-runtime-wry",
+      "wry",
+    ]) {
+      expect(worktreeCargo, `waylode-worktree must not patch GUI crate ${guiPatch}`).not.toContain(guiPatch);
+    }
+    expect(worktreeCargo).not.toContain('[patch."https://github.com/tauri-apps/tauri"]');
   });
 
   it("gates every integration test and bench that names Tauri or a gui-only module", () => {
@@ -114,8 +139,8 @@ describe("the gui feature owns every GUI-only crate", () => {
     expect(missing).toEqual([]);
   });
 
-  it("leaves the four headless binaries free of required-features", () => {
-    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
+  it("leaves the five headless binaries free of required-features", () => {
+    for (const name of ["waylode", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
       const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
       expect(block).not.toContain("required-features");
@@ -202,13 +227,14 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     return names.sort();
   }
 
-  it("check:headless builds exactly the binaries that need no gui feature, locked", () => {
+  it("check:headless builds exactly the binaries that need no gui feature, locked, plus crates/waylode-worktree", () => {
     const script = pkg.scripts["check:headless"];
     expect(script, "check:headless must exist").toBeDefined();
     expect(script).toContain("--no-default-features");
     expect(script).toContain("--locked");
+    expect(script).toContain("crates/waylode-worktree/Cargo.toml");
     const built = [...script.matchAll(/--bin\s+(\S+)/g)].map((match) => match[1]).sort();
-    expect(headlessBins().length, "the manifest must declare headless bins").toBeGreaterThanOrEqual(4);
+    expect(headlessBins().length, "the manifest must declare headless bins").toBeGreaterThanOrEqual(5);
     expect(built).toEqual(headlessBins());
   });
 

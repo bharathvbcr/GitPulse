@@ -267,3 +267,75 @@ fn the_write_hook_unscoped_note_names_this_builds_trust_route() {
         assert!(!message.contains("waylode-mcp trust"), "{shown}");
     }
 }
+
+/// In a headless build (`--no-default-features`), the unified `waylode` binary
+/// supports non-GUI CLI subcommands (`status`, `doctor`, `worktree`, `daemon`)
+/// and refuses GUI-only launches (`waylode open` and bare `waylode`) with a
+/// clear headless notice and non-zero exit code.
+#[cfg(not(feature = "gui"))]
+#[test]
+fn headless_waylode_cli_runs_subcommands_and_refuses_gui_launches() {
+    let log = tempfile::tempdir().expect("log dir");
+    let bin = env!("CARGO_BIN_EXE_waylode");
+
+    let status_out = clean(Command::new(bin), log.path())
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .output_locked()
+        .expect("run waylode status --json");
+    let status_text = text(&status_out);
+    assert_eq!(status_out.status.code(), Some(0), "{status_text}");
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout)
+        .unwrap_or_else(|err| panic!("status not JSON ({err}): {status_text}"));
+    assert_eq!(status_json["ok"], true, "{status_json}");
+
+    let doctor_out = clean(Command::new(bin), log.path())
+        .args(["doctor", "--json"])
+        .stdin(Stdio::null())
+        .output_locked()
+        .expect("run waylode doctor --json");
+    let doctor_text = text(&doctor_out);
+    assert!(
+        matches!(doctor_out.status.code(), Some(0) | Some(1)),
+        "expected doctor exit 0 (healthy) or 1 (issues found): {doctor_text}"
+    );
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout)
+        .unwrap_or_else(|err| panic!("doctor not JSON ({err}): {doctor_text}"));
+    assert_eq!(
+        doctor_json["ok"].as_bool(),
+        Some(doctor_out.status.code() == Some(0)),
+        "{doctor_json}"
+    );
+    assert!(doctor_json["binaries"].is_array(), "{doctor_json}");
+
+    let bare_out = clean(Command::new(bin), log.path())
+        .stdin(Stdio::null())
+        .output_locked()
+        .expect("run bare waylode");
+    let bare_stderr = String::from_utf8_lossy(&bare_out.stderr);
+    assert_ne!(
+        bare_out.status.code(),
+        Some(0),
+        "bare waylode must exit non-zero"
+    );
+    assert!(
+        bare_stderr.to_lowercase().contains("headless"),
+        "expected headless notice on stderr: {bare_stderr}"
+    );
+
+    let open_out = clean(Command::new(bin), log.path())
+        .args(["open", "."])
+        .stdin(Stdio::null())
+        .output_locked()
+        .expect("run waylode open .");
+    let open_stderr = String::from_utf8_lossy(&open_out.stderr);
+    assert_ne!(
+        open_out.status.code(),
+        Some(0),
+        "waylode open must exit non-zero"
+    );
+    assert!(
+        open_stderr.to_lowercase().contains("headless"),
+        "expected headless notice on stderr: {open_stderr}"
+    );
+}

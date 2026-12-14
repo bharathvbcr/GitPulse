@@ -618,7 +618,7 @@ describe("remote release lifecycle", () => {
       },
     };
     const request = {...finalize, ...slow, now: () => clock, bundleBudgetMs: 700_000};
-    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 7 bundles");
+    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 9 bundles");
     // 700 s: three full 120 s caps, then the 4th gets the 100 s left, and the 5th starts with none.
     expect(timeouts).toEqual([120_000, 120_000, 120_000, 100_000]);
     expect(patches).toHaveLength(0);
@@ -631,7 +631,7 @@ describe("remote release lifecycle", () => {
     const deps = bundleDeps();
     const killed = {...deps, fetchAsset: () => { clock += 130_000; throw new Error("Download of x failed: spawnSync gh ETIMEDOUT"); }};
     expect(() => runReleaseStage({...finalize, ...killed, now: () => clock, bundleBudgetMs: 130_000}, run))
-      .toThrow("bundle check budget exhausted after 0 of 7 bundles");
+      .toThrow("bundle check budget exhausted after 0 of 9 bundles");
   });
   it("hands the same budget to the inspection, and surfaces its exhaustion as a refusal", () => {
     let clock = 0;
@@ -946,7 +946,7 @@ describe("attest stage", () => {
     expect(() => parseChecksumsManifest(`${hexA}  a\n${hexB}  a\n`)).toThrow(/duplicate entry/);
 
     const fullDraft = draft();
-    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(14);
+    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(16);
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);

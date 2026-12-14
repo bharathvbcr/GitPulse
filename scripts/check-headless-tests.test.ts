@@ -2,18 +2,19 @@ import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
-import { CARGO_ARGS, cargoEnv, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
+import { CARGO_ARGS, WORKTREE_CARGO_ARGS, cargoEnv, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TARGET = path.join(REPO_ROOT, "src-tauri", "target");
 
 const PASSING = [
-  "running 2 tests",
+  "running 4 tests",
   "test the_version_line_lists_trust_among_the_commands ... ok",
   "test headless_build::the_refusal_names_the_command_then_lets_the_server_answer ... ok",
   "test a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host ... ok",
+  "test headless_waylode_cli_runs_subcommands_and_refuses_gui_launches ... ok",
   "",
-  "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+  "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
 ].join("\n");
 
 const EMPTY_PASS = [
@@ -29,6 +30,7 @@ describe("check-headless-tests", () => {
     expect(executedHeadlessTests(PASSING)).toEqual([
       "headless_build::the_refusal_names_the_command_then_lets_the_server_answer",
       "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
+      "headless_waylode_cli_runs_subcommands_and_refuses_gui_launches",
     ]);
   });
 
@@ -54,10 +56,12 @@ describe("check-headless-tests", () => {
     expect(judge({ status: null, output: PASSING }).code).toBe(1);
   });
 
-  it("builds the test target without the gui feature, locked", () => {
+  it("builds the test target without the gui feature, locked, and runs crates/waylode-worktree tests", () => {
     expect(CARGO_ARGS).toContain("--no-default-features");
     expect(CARGO_ARGS).toContain("--locked");
     expect(CARGO_ARGS.join(" ")).toContain("--test trust_cli_process");
+    expect(WORKTREE_CARGO_ARGS).toContain("--locked");
+    expect(WORKTREE_CARGO_ARGS).toContain("crates/waylode-worktree/Cargo.toml");
   });
 
   it("builds into its own target dir, never the one a default-feature cargo test uses", () => {

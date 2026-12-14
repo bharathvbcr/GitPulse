@@ -175,10 +175,11 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "linux-headless", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
+    expect(needs("linux-headless")).toEqual(["preflight"]);
     expect(needs("macos-frontend")).toEqual(["preflight"]);
     expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
     expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
@@ -213,10 +214,11 @@ describe("release workflow contracts", () => {
     // After a failed tests job, "Re-run failed jobs" publishes the installers the
     // first attempt built. They have to outlive more than a day for that.
     expect(job("release")).toContain("retention-days: 7");
+    expect(job("linux-headless")).toContain("retention-days: 7");
     expect(job("macos-bundle")).toContain("retention-days: 7");
-    // publish and verify wait for the macOS installer as they wait for the matrix.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    // publish and verify wait for linux-headless and macOS installers as they wait for the matrix.
+    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "linux-headless", "macos-bundle"]);
+    for (const name of ["release", "linux-headless", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -279,7 +281,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
+  expect(publish).toContain("needs: [preflight, tests, prepare, release, linux-headless, macos-bundle]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -332,7 +334,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(11);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -367,6 +369,17 @@ it("builds Linux aarch64 and Windows arm64 on native runners with the Linux depe
   expect(release).not.toContain("- platform: 'macos-latest'");
   expect(job("macos-bundle")).toContain("name: release-assets-macos-latest");
   expect(release).toContain("if: startsWith(matrix.platform, 'ubuntu-')");
+
+  const headless = job("linux-headless");
+  expect(headless).toContain("- runner: 'ubuntu-22.04'");
+  expect(headless).toContain("- runner: 'ubuntu-22.04-arm'");
+  expect(headless).not.toContain("libwebkit2gtk-4.1-dev");
+  expect(headless).not.toContain("libgtk-3-dev");
+  expect(headless).not.toContain("apt-get");
+  expect(headless).toContain("--no-default-features");
+  expect(headless).toContain("crates/waylode-worktree/Cargo.toml");
+  expect(headless).toContain("node scripts/check-release-assets.mjs --headless-tar");
+  expect(headless).toContain("name: release-assets-${{ matrix.artifact_suffix }}");
 });
 
 it("opens the bundled installers in verify, with the tools the runner image already has", () => {
@@ -388,7 +401,7 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   // A beta ships no rpm (scripts/check-release-assets.mjs bundleArgs), and the
   // summary says so rather than claiming twelve installers and two rpms.
   expect(verify).toContain('if [[ "$RELEASE_TAG" == *-beta.* ]]; then');
-  expect(verify).toContain("All ten installers (a beta ships no .rpm)");
+  expect(verify).toContain("All twelve installers (a beta ships no .rpm)");
   expect(verify).toContain("The dmg and both AppImages are not opened.");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
@@ -484,7 +497,7 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, linux-headless, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
@@ -493,7 +506,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, linux-headless, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 

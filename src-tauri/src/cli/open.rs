@@ -1,9 +1,12 @@
 //! `waylode open <path>` implementation.
 
+#[cfg(feature = "gui")]
 use std::ffi::OsString;
 use std::io::Write;
+#[cfg(any(feature = "gui", test))]
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "gui", test))]
 fn resolve_open_target(raw: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err("open path cannot be empty".into());
@@ -25,6 +28,7 @@ fn resolve_open_target(raw: &str) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
+#[cfg(feature = "gui")]
 pub fn run(raw_path: &str) -> i32 {
     let target = match resolve_open_target(raw_path) {
         Ok(p) => p,
@@ -73,6 +77,15 @@ pub fn run(raw_path: &str) -> i32 {
             1
         }
     }
+}
+
+#[cfg(not(feature = "gui"))]
+pub fn run(_raw_path: &str) -> i32 {
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "waylode open: desktop GUI is not available in this headless build; use `waylode status`, `waylode doctor`, `waylode worktree`, or `waylode daemon --serve-stdio`."
+    );
+    1
 }
 
 #[cfg(test)]
