@@ -44,19 +44,19 @@
 //! a configuration that names no program. A process of the same user could
 //! already write the trust store, so this is not a boundary against it.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::fs;
 use std::path::Path;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// Largest config file this reads. A larger one is not inert: it is either
 /// something other than a Git config or something this will not parse.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 128 * 1024;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// How many `<common>/worktrees/*` entries are examined for a `config.worktree`.
 /// More than this fails closed rather than answering about a sample.
 const MAX_WORKTREE_ENTRIES: usize = 4096;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// How many `<common>/hooks` entries are examined.
 const MAX_HOOK_ENTRIES: usize = 512;
 
@@ -85,6 +85,16 @@ pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
     )
 }
 
+/// Whether the repository whose common Git directory is `common` runs nothing
+/// of its own, and if not, why not.
+#[cfg(windows)]
+pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
+    let current_user = windows_acl::current_process_user_sid()?;
+    assess_fs(common, &|path, meta, expect_dir, what| {
+        windows_acl::verify_owned_and_private(path, meta, expect_dir, what, &current_user)
+    })
+}
+
 /// [`assess`] for the repository that `checkout` (with its own Git directory
 /// `git_dir`) belongs to: the common directory's test, then the two things only
 /// the working tree and its index can show, a submodule or an embedded
@@ -95,7 +105,7 @@ pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
 /// Fails closed: an index that cannot be read, is too large, is split or sparse
 /// (so a gitlink could be out of sight), or holds a gitlink at all, is not
 /// inert. A repository whose submodules matter takes a person's approval.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn assess_repository(
     common: &Path,
     git_dir: &Path,
@@ -105,7 +115,7 @@ pub(crate) fn assess_repository(
     embedded(common, git_dir, checkout)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn assess_repository(
     common: &Path,
     _git_dir: &Path,
@@ -114,7 +124,7 @@ pub(crate) fn assess_repository(
     assess(common)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotInert> {
     // No early return for `checkout == common`: a real bare repository has no
     // index (which `index_shape_supported` answers true for) and no
@@ -142,7 +152,11 @@ pub(crate) fn assess_with(
     group_holds_only_this_user: &dyn Fn(u32) -> bool,
 ) -> Result<(), NotInert> {
     use std::os::unix::fs::MetadataExt;
-    let owned_and_private = |meta: &fs::Metadata, what: &str| -> Result<(), NotInert> {
+    let owned_and_private = |_path: &Path,
+                             meta: &fs::Metadata,
+                             _expect_dir: bool,
+                             what: &str|
+     -> Result<(), NotInert> {
         if meta.uid() != euid {
             return no(format!("{what} is not owned by this user"));
         }
@@ -156,13 +170,39 @@ pub(crate) fn assess_with(
         }
         Ok(())
     };
+    assess_fs(common, &owned_and_private)
+}
 
+#[cfg(any(unix, windows))]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(unix, windows))]
+fn assess_fs(
+    common: &Path,
+    owned_and_private: &dyn Fn(&Path, &fs::Metadata, bool, &str) -> Result<(), NotInert>,
+) -> Result<(), NotInert> {
     let meta = match fs::symlink_metadata(common) {
+        Ok(meta) if is_reparse_or_symlink(&meta) => {
+            return no("the Git directory is a symlink or reparse point");
+        }
         Ok(meta) if meta.is_dir() => meta,
         Ok(_) => return no("the Git directory is not a directory"),
         Err(error) => return no(format!("cannot inspect the Git directory: {error}")),
     };
-    owned_and_private(&meta, "the Git directory")?;
+    owned_and_private(common, &meta, true, "the Git directory")?;
 
     // `config.worktree` anywhere, then the registry of linked worktrees.
     if exists(&common.join("config.worktree"))? {
@@ -170,7 +210,12 @@ pub(crate) fn assess_with(
     }
     let registry = common.join("worktrees");
     match fs::symlink_metadata(&registry) {
-        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the worktrees directory")?,
+        Ok(meta) if is_reparse_or_symlink(&meta) => {
+            return no("worktrees is a symlink or reparse point");
+        }
+        Ok(meta) if meta.is_dir() => {
+            owned_and_private(&registry, &meta, true, "the worktrees directory")?
+        }
         Ok(_) => return no("worktrees is not a plain directory"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return no(format!("cannot inspect worktrees: {error}")),
@@ -182,13 +227,14 @@ pub(crate) fn assess_with(
                     return no("the repository has too many worktree entries to examine");
                 }
                 let entry = entry.map_err(|e| NotInert(format!("cannot list worktrees: {e}")))?;
-                let entry_meta = fs::symlink_metadata(entry.path())
+                let entry_path = entry.path();
+                let entry_meta = fs::symlink_metadata(&entry_path)
                     .map_err(|e| NotInert(format!("cannot inspect a worktree entry: {e}")))?;
-                if !entry_meta.is_dir() {
+                if is_reparse_or_symlink(&entry_meta) || !entry_meta.is_dir() {
                     return no("a worktree registry entry is not a plain directory");
                 }
-                owned_and_private(&entry_meta, "a worktree registry entry")?;
-                if exists(&entry.path().join("config.worktree"))? {
+                owned_and_private(&entry_path, &entry_meta, true, "a worktree registry entry")?;
+                if exists(&entry_path.join("config.worktree"))? {
                     return no("a linked worktree has a config.worktree file");
                 }
             }
@@ -201,15 +247,15 @@ pub(crate) fn assess_with(
         return no("the repository has submodules (a modules directory)");
     }
 
-    hooks(common, &owned_and_private)?;
+    hooks(common, owned_and_private)?;
 
     // The config last: it is the one that needs reading.
     let path = common.join("config");
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => return no("config is a symlink"),
+        Ok(meta) if is_reparse_or_symlink(&meta) => return no("config is a symlink"),
         Ok(meta) if !meta.is_file() => return no("config is not a regular file"),
         Ok(meta) => {
-            owned_and_private(&meta, "config")?;
+            owned_and_private(&path, &meta, false, "config")?;
             if meta.len() > MAX_CONFIG_BYTES {
                 return no(format!("config is larger than {MAX_CONFIG_BYTES} bytes"));
             }
@@ -223,11 +269,355 @@ pub(crate) fn assess_with(
     assess_config(&text)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn assess(_common: &Path) -> Result<(), NotInert> {
     // Ownership and mode are what make a config this user's own, and this build
     // has no way to read them, so nothing here is inert.
     no("inert admission is not available on this platform")
+}
+
+/// Write-capable Windows access rights that allow modifying, replacing, or
+/// altering permissions or ownership of a Git directory or config file.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const WINDOWS_WRITE_ACCESS_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x0001_0000 // DELETE
+    | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0000_0010 // FILE_WRITE_EA
+    | 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsAceVerdict {
+    /// Inherit-only, deny, or read-only ACE that does not grant write on this object.
+    Ignored,
+    /// Allow ACE granting write to the current user, BUILTIN\Administrators, or SYSTEM.
+    AllowedWriteOwnerOrAdmin,
+    /// Allow ACE granting write to any other principal (e.g. Users, Everyone, another user).
+    AllowedWriteOther,
+    /// Unknown or callback allow ACE whose effective grant cannot be verified safely.
+    UnknownAllowAce,
+}
+
+/// Pure fail-closed Windows NTFS ACL policy evaluator, testable on all platforms.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn evaluate_windows_acl(
+    what: &str,
+    has_persistent_acls: bool,
+    owner_is_current_user: bool,
+    has_dacl: bool,
+    aces: &[WindowsAceVerdict],
+) -> Result<(), NotInert> {
+    if !has_persistent_acls {
+        return no(format!(
+            "{what} resides on a volume without persistent NTFS ACLs"
+        ));
+    }
+    if !owner_is_current_user {
+        return no(format!("{what} is not owned by this user"));
+    }
+    if !has_dacl {
+        return no(format!("{what} has no NTFS DACL (writable by everyone)"));
+    }
+    for verdict in aces {
+        match verdict {
+            WindowsAceVerdict::Ignored | WindowsAceVerdict::AllowedWriteOwnerOrAdmin => {}
+            WindowsAceVerdict::AllowedWriteOther => {
+                return no(format!(
+                    "{what} is writable by a non-owner Windows principal"
+                ));
+            }
+            WindowsAceVerdict::UnknownAllowAce => {
+                return no(format!(
+                    "{what} has an unsupported Windows allow ACE that cannot be verified"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows_acl {
+    use super::{evaluate_windows_acl, no, NotInert, WindowsAceVerdict, WINDOWS_WRITE_ACCESS_MASK};
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetTokenInformation, IsValidSid,
+        IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeInformationByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
+        FILE_PERSISTENT_ACLS,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned Win32 handle opened by this module.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalFreeGuard(PSECURITY_DESCRIPTOR);
+
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `GetSecurityInfo` and must be freed with `LocalFree`.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct ProcessUserSid {
+        // Backing buffer keeps the TOKEN_USER and its embedded SID alive.
+        _buffer: Vec<u8>,
+        sid: PSID,
+    }
+
+    pub(super) fn current_process_user_sid() -> Result<ProcessUserSid, NotInert> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process;
+        // `token` is a valid out-pointer.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 || token.is_null() {
+            return no("cannot open current process token for Windows ownership check");
+        }
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size with null buffer and 0 length.
+        unsafe {
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 64 * 1024 {
+            return no("cannot determine current process user SID size");
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        // SAFETY: `buffer` has at least `needed` writable bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 || (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return no("cannot read current process user SID");
+        }
+        // SAFETY: `buffer` holds an initialized `TOKEN_USER` returned by `GetTokenInformation`.
+        let sid = unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        // SAFETY: `IsValidSid` validates the SID pointer returned inside `buffer`.
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return no("current process user SID is invalid");
+        }
+        Ok(ProcessUserSid {
+            _buffer: buffer,
+            sid,
+        })
+    }
+
+    pub(super) fn verify_owned_and_private(
+        path: &Path,
+        meta: &fs::Metadata,
+        expect_dir: bool,
+        what: &str,
+        current_user: &ProcessUserSid,
+    ) -> Result<(), NotInert> {
+        if meta.file_type().is_symlink()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return no(format!("{what} is a symlink or reparse point"));
+        }
+
+        let handle = fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| NotInert(format!("cannot open {what} for ACL inspection: {e}")))?;
+
+        let handle_meta = handle
+            .metadata()
+            .map_err(|e| NotInert(format!("cannot inspect {what} handle metadata: {e}")))?;
+        if handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return no(format!("{what} is a symlink or reparse point"));
+        }
+        if expect_dir && !handle_meta.is_dir() {
+            return no(format!("{what} is not a plain directory"));
+        }
+        if !expect_dir && !handle_meta.is_file() {
+            return no(format!("{what} is not a regular file"));
+        }
+
+        let raw_handle = handle.as_raw_handle() as HANDLE;
+        let mut fs_flags: u32 = 0;
+        // SAFETY: `raw_handle` is a live file/directory handle; null optional buffers are allowed.
+        let vol_ok = unsafe {
+            GetVolumeInformationByHandleW(
+                raw_handle,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut fs_flags,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if vol_ok == 0 {
+            return no(format!(
+                "cannot verify NTFS security descriptor support for {what}"
+            ));
+        }
+        let has_persistent_acls = (fs_flags & FILE_PERSISTENT_ACLS) != 0;
+
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `raw_handle` is live and out-pointers are valid; `sd` is freed by `LocalFreeGuard`.
+        let status = unsafe {
+            GetSecurityInfo(
+                raw_handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = LocalFreeGuard(sd);
+        if status != ERROR_SUCCESS {
+            return no(format!(
+                "cannot read Windows ACL for {what} (error {status})"
+            ));
+        }
+
+        let owner_is_current_user = !owner_sid.is_null()
+            // SAFETY: `owner_sid` points inside the live `sd` buffer returned by `GetSecurityInfo`.
+            && unsafe { IsValidSid(owner_sid) } != 0
+            // SAFETY: Both SIDs are validated live SID pointers.
+            && unsafe { EqualSid(owner_sid, current_user.sid) } != 0;
+
+        if dacl.is_null() {
+            return evaluate_windows_acl(
+                what,
+                has_persistent_acls,
+                owner_is_current_user,
+                false,
+                &[],
+            );
+        }
+
+        let mut acl_info = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        // SAFETY: `dacl` is a non-null ACL inside `sd`; `acl_info` matches `AclSizeInformation`.
+        let info_ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut acl_info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if info_ok == 0 {
+            return no(format!("cannot read Windows DACL metadata for {what}"));
+        }
+
+        let mut verdicts = Vec::with_capacity(acl_info.AceCount as usize);
+        for index in 0..acl_info.AceCount {
+            let mut ace_ptr: *mut c_void = ptr::null_mut();
+            // SAFETY: `index < acl_info.AceCount` for the live `dacl`.
+            if unsafe { GetAce(dacl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return no(format!("cannot read Windows DACL entry {index} for {what}"));
+            }
+            // SAFETY: Every ACE returned by `GetAce` begins with `ACE_HEADER`.
+            let header = unsafe { *(ace_ptr.cast::<ACE_HEADER>()) };
+            if (u32::from(header.AceFlags) & INHERIT_ONLY_ACE) != 0 {
+                verdicts.push(WindowsAceVerdict::Ignored);
+                continue;
+            }
+            match u32::from(header.AceType) {
+                ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_OBJECT_ACE_TYPE => {
+                    verdicts.push(WindowsAceVerdict::Ignored);
+                }
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                        return no(format!("malformed Windows allow ACE on {what}"));
+                    }
+                    let allow_ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+                    // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize` was verified.
+                    let mask = unsafe { (*allow_ace).Mask };
+                    if (mask & WINDOWS_WRITE_ACCESS_MASK) == 0 {
+                        verdicts.push(WindowsAceVerdict::Ignored);
+                        continue;
+                    }
+                    // SAFETY: `SidStart` is the first byte of the variable-length SID in `ACCESS_ALLOWED_ACE`.
+                    let ace_sid = unsafe { ptr::addr_of!((*allow_ace).SidStart) } as PSID;
+                    // SAFETY: `IsValidSid` validates the ACE SID pointer inside `sd`.
+                    if unsafe { IsValidSid(ace_sid) } == 0 {
+                        return no(format!("invalid SID in Windows DACL for {what}"));
+                    }
+                    // SAFETY: Validated SID pointers for `EqualSid` and `IsWellKnownSid`.
+                    let allowed_principal = unsafe {
+                        EqualSid(ace_sid, current_user.sid) != 0
+                            || IsWellKnownSid(ace_sid, WinBuiltinAdministratorsSid) != 0
+                            || IsWellKnownSid(ace_sid, WinLocalSystemSid) != 0
+                    };
+                    verdicts.push(if allowed_principal {
+                        WindowsAceVerdict::AllowedWriteOwnerOrAdmin
+                    } else {
+                        WindowsAceVerdict::AllowedWriteOther
+                    });
+                }
+                _ => {
+                    verdicts.push(WindowsAceVerdict::UnknownAllowAce);
+                }
+            }
+        }
+
+        evaluate_windows_acl(
+            what,
+            has_persistent_acls,
+            owner_is_current_user,
+            true,
+            &verdicts,
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -237,7 +627,7 @@ fn unsafe_effective_uid() -> u32 {
 }
 
 /// Whether `path` exists at all, a symlink (even a dangling one) included.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn exists(path: &Path) -> Result<bool, NotInert> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -246,14 +636,17 @@ fn exists(path: &Path) -> Result<bool, NotInert> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hooks(
     common: &Path,
-    owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
+    owned_and_private: &dyn Fn(&Path, &fs::Metadata, bool, &str) -> Result<(), NotInert>,
 ) -> Result<(), NotInert> {
     let dir = common.join("hooks");
     match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the hooks directory")?,
+        Ok(meta) if is_reparse_or_symlink(&meta) => {
+            return no("hooks is a symlink or reparse point");
+        }
+        Ok(meta) if meta.is_dir() => owned_and_private(&dir, &meta, true, "the hooks directory")?,
         Ok(_) => return no("hooks is not a plain directory"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return no(format!("cannot inspect hooks: {error}")),
@@ -268,14 +661,14 @@ fn hooks(
         let name = name.to_string_lossy();
         let meta = fs::symlink_metadata(entry.path())
             .map_err(|e| NotInert(format!("cannot inspect hook {name}: {e}")))?;
-        if !meta.is_file() || meta.file_type().is_symlink() || !name.ends_with(".sample") {
+        if !meta.is_file() || is_reparse_or_symlink(&meta) || !name.ends_with(".sample") {
             return no(format!("hooks/{name} is a hook, not a .sample file"));
         }
     }
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// One `key = value` the config sets, as this module read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Setting {
@@ -288,7 +681,7 @@ pub(crate) struct Setting {
     pub(crate) value: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// The config text of one repository, judged by [`allowed`]. Split from
 /// [`assess`] so every adversarial spelling is testable without a filesystem.
 /// Every occurrence of every key is judged, not the last one: Git sees them all.
@@ -304,7 +697,7 @@ pub(crate) fn assess_config(text: &str) -> Result<(), NotInert> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// Every setting in `text`, in file order, with no include followed (an
 /// `include` section is refused outright: nothing here reads another file).
 pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
@@ -425,7 +818,7 @@ pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
 /// work tree and so what it answers for bare-ness. Every occurrence of the key is read and the last wins, as in
 /// Git; a bare `bare` key is true. An absent key is `Some(false)`: a repository
 /// whose config does not say it is bare is not.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn core_bare(text: &str) -> Option<bool> {
     let settings = settings(text).ok()?;
     let own = |setting: &&Setting, section: &str, key: &str| {
@@ -449,7 +842,7 @@ pub(crate) fn core_bare(text: &str) -> Option<bool> {
 /// A config boolean as Git reads one: `true`/`yes`/`on`, `false`/`no`/`off` and
 /// the empty string, or an integer (zero is false). Anything else is `None`
 /// rather than a guess, so the caller falls back to Git.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn git_bool(value: &str) -> Option<bool> {
     let value = value.trim();
     match value.to_ascii_lowercase().as_str() {
@@ -459,7 +852,7 @@ fn git_bool(value: &str) -> Option<bool> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// One `key = value` line as the events delivered it.
 struct Pending {
     key: String,
@@ -469,7 +862,7 @@ struct Pending {
     raw: String,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// A config value as Git reads it: quotes grouping, the five escapes, and a
 /// comment starting outside a quote ending the value. `None` for anything else
 /// (an unknown escape, an unclosed quote), which makes the key not inert.
@@ -564,7 +957,7 @@ pub(crate) fn url_shape(raw: &str) -> UrlShape {
 }
 
 /// A remote's name as Git means a name: no scheme, no `::`, no option shape.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn plain_nick(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
@@ -574,7 +967,7 @@ pub(crate) fn plain_nick(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '@' | '+'))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// The allowlist: whether `section.[subsection.]key = value` names no program.
 /// `value` is `None` for a bare `key` (boolean true). Section and key compare
 /// case-insensitively; a subsection is case-sensitive and, where one is
@@ -1221,15 +1614,219 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod windows_acl_policy_tests {
+    use super::*;
+
+    #[test]
+    fn admits_owner_and_admin_write_aces_on_persistent_ntfs() {
+        evaluate_windows_acl(
+            "config",
+            true,
+            true,
+            true,
+            &[
+                WindowsAceVerdict::AllowedWriteOwnerOrAdmin,
+                WindowsAceVerdict::Ignored,
+            ],
+        )
+        .expect("owner/admin write and read-only/deny/inherit-only ACEs are private");
+    }
+
+    #[test]
+    fn rejects_non_ntfs_volumes_without_persistent_acls() {
+        let err = evaluate_windows_acl(
+            "the Git directory",
+            false,
+            true,
+            true,
+            &[WindowsAceVerdict::AllowedWriteOwnerOrAdmin],
+        )
+        .unwrap_err();
+        assert!(err.0.contains("persistent NTFS ACLs"), "{}", err.0);
+    }
+
+    #[test]
+    fn rejects_non_owner_and_null_dacl() {
+        let err = evaluate_windows_acl(
+            "config",
+            true,
+            false,
+            true,
+            &[WindowsAceVerdict::AllowedWriteOwnerOrAdmin],
+        )
+        .unwrap_err();
+        assert!(err.0.contains("not owned by this user"), "{}", err.0);
+
+        let err = evaluate_windows_acl("config", true, true, false, &[]).unwrap_err();
+        assert!(err.0.contains("no NTFS DACL"), "{}", err.0);
+    }
+
+    #[test]
+    fn rejects_other_principal_write_and_unknown_allow_aces() {
+        let err = evaluate_windows_acl(
+            "config",
+            true,
+            true,
+            true,
+            &[
+                WindowsAceVerdict::AllowedWriteOwnerOrAdmin,
+                WindowsAceVerdict::AllowedWriteOther,
+            ],
+        )
+        .unwrap_err();
+        assert!(err.0.contains("non-owner Windows principal"), "{}", err.0);
+
+        let err = evaluate_windows_acl(
+            "the hooks directory",
+            true,
+            true,
+            true,
+            &[WindowsAceVerdict::UnknownAllowAce],
+        )
+        .unwrap_err();
+        assert!(err.0.contains("unsupported Windows allow ACE"), "{}", err.0);
+    }
+
+    #[test]
+    fn write_access_mask_includes_write_bits_and_excludes_read_only_bits() {
+        for write_bit in [
+            0x4000_0000, // GENERIC_WRITE
+            0x1000_0000, // GENERIC_ALL
+            0x0004_0000, // WRITE_DAC
+            0x0008_0000, // WRITE_OWNER
+            0x0001_0000, // DELETE
+            0x0000_0002, // FILE_WRITE_DATA
+            0x0000_0004, // FILE_APPEND_DATA
+            0x0000_0010, // FILE_WRITE_EA
+            0x0000_0040, // FILE_DELETE_CHILD
+            0x0000_0100, // FILE_WRITE_ATTRIBUTES
+        ] {
+            assert_ne!(
+                WINDOWS_WRITE_ACCESS_MASK & write_bit,
+                0,
+                "write bit {write_bit:#x} must be flagged"
+            );
+        }
+        for read_only_bit in [
+            0x8000_0000, // GENERIC_READ
+            0x0002_0000, // READ_CONTROL
+            0x0000_0001, // FILE_READ_DATA
+            0x0000_0080, // FILE_READ_ATTRIBUTES
+        ] {
+            assert_eq!(
+                WINDOWS_WRITE_ACCESS_MASK & read_only_bit,
+                0,
+                "read-only bit {read_only_bit:#x} must not be flagged as write"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::procguard::LockedSpawn;
+
+    fn init_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                crate::test_support::env::hermetic::pinned_git_config(),
+            )
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let checkout = dir.path().canonicalize().unwrap();
+        (dir, checkout)
+    }
+
+    #[test]
+    fn clean_windows_repo_owned_by_current_user_is_inert() {
+        let (_dir, checkout) = init_repo();
+        let common = checkout.join(".git");
+        assess_repository(&common, &common, &checkout)
+            .expect("a clean NTFS repository owned by the current user is inert");
+    }
+
+    #[test]
+    fn windows_repo_with_everyone_or_users_write_ace_is_not_inert() {
+        for sid in ["*S-1-1-0", "*S-1-5-32-545"] {
+            let (_dir, checkout) = init_repo();
+            let config = checkout.join(".git").join("config");
+            let status = std::process::Command::new("icacls")
+                .arg(&config)
+                .args(["/grant", &format!("{sid}:(W)")])
+                .status_locked()
+                .unwrap();
+            assert!(status.success(), "icacls failed for {sid}");
+            let common = checkout.join(".git");
+            let err = assess_repository(&common, &common, &checkout).unwrap_err();
+            assert!(
+                err.0.contains("non-owner Windows principal"),
+                "expected write ACE rejection for {sid}, got: {}",
+                err.0
+            );
+        }
+    }
+
+    #[test]
+    fn windows_git_junction_is_rejected_as_not_inert() {
+        let (_dir, checkout) = init_repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real_git = elsewhere.path().join("real-git");
+        fs::rename(checkout.join(".git"), &real_git).unwrap();
+        let junction = checkout.join(".git");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_git)
+            .status_locked()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let err = assess_repository(&junction, &junction, &checkout).unwrap_err();
+        assert!(
+            err.0.contains("symlink or reparse point"),
+            "expected junction rejection, got: {}",
+            err.0
+        );
+    }
+
+    #[test]
+    fn windows_config_symlink_is_rejected_as_not_inert() {
+        let (_dir, checkout) = init_repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real_cfg = elsewhere.path().join("config");
+        fs::copy(checkout.join(".git").join("config"), &real_cfg).unwrap();
+        let link_cfg = checkout.join(".git").join("config");
+        fs::remove_file(&link_cfg).unwrap();
+        // Creating a file symlink on Windows may require Developer Mode or admin;
+        // if allowed on this runner, assert inert::assess_repository rejects it.
+        if std::os::windows::fs::symlink_file(&real_cfg, &link_cfg).is_ok() {
+            let common = checkout.join(".git");
+            let err = assess_repository(&common, &common, &checkout).unwrap_err();
+            assert!(
+                err.0.contains("symlink"),
+                "expected config symlink rejection, got: {}",
+                err.0
+            );
+        }
+    }
+}
+
 /// On a build that cannot read ownership and mode, nothing is inert: the test
-/// exists so the Windows build says so in a test it runs, not only by compiling.
-#[cfg(all(test, not(unix)))]
-mod non_unix_tests {
+/// exists so non-Unix/non-Windows builds say so in a test they run.
+#[cfg(all(test, not(any(unix, windows))))]
+mod unsupported_platform_tests {
     use super::*;
 
     #[test]
     fn nothing_is_inert_on_a_platform_that_cannot_read_ownership() {
-        let reason = assess(Path::new("C:\\repository\\.git")).unwrap_err();
+        let reason = assess(Path::new("/repository/.git")).unwrap_err();
         assert!(reason.0.contains("not available on this platform"));
     }
 }

@@ -14,6 +14,11 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
+  import type { FolderList } from "../repos/trustedFolders";
+  import {
+    firstLiveTrustedFolder,
+    isInsideTrustedFolder,
+  } from "./onboarding/welcomeOnboarding";
   import { Download, FolderOpen, Check } from "@lucide/svelte";
 
   let {
@@ -33,6 +38,30 @@
   let depthText = $state("");
   let recurseSubmodules = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
+  let trustedFolders = $state<FolderList | null>(null);
+  let userEditedTargetDir = $state(false);
+
+  let targetInTrustedFolder = $derived(isInsideTrustedFolder(targetDir, trustedFolders));
+
+  $effect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    void invoke<FolderList>("cmd_list_trusted_folders")
+      .then((list) => {
+        if (cancelled) return;
+        trustedFolders = list;
+        if (!userEditedTargetDir && !targetDir.trim()) {
+          const primary = firstLiveTrustedFolder(list);
+          if (primary) targetDir = primary;
+        }
+      })
+      .catch(() => {
+        // Trusted folder lookup is a convenience default; manual picking still works.
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
@@ -52,7 +81,10 @@
   async function pickTargetDir() {
     try {
       const folder = await invoke<string | null>("cmd_pick_folder");
-      if (folder) targetDir = folder;
+      if (folder) {
+        userEditedTargetDir = true;
+        targetDir = folder;
+      }
     } catch (err) {
       errorMsg = reportPanelError("clone", err);
     }
@@ -86,7 +118,10 @@
         },
         progressId,
       });
-      await repoStore.openRepo(clonedPath);
+      // `cmd_clone_repo` already inherits folder trust or triggers a single
+      // Rust native OS confirmation outside a trusted folder; `deferTrust`
+      // ensures declining never pops up a second dialog on open.
+      await repoStore.openRepo(clonedPath, { deferTrust: true });
       onClose?.();
     } catch (err: unknown) {
       errorMsg = reportPanelError("clone", err);
@@ -154,6 +189,7 @@
               id="clone-dest"
               type="text"
               bind:value={targetDir}
+              oninput={() => (userEditedTargetDir = true)}
               placeholder="/path/to/folder"
               class="gp-field flex-1 min-w-0 font-mono"
             />
@@ -165,6 +201,11 @@
               <FolderOpen size={14} />
             </button>
           </div>
+          {#if targetInTrustedFolder}
+            <p class="mt-1 text-micro text-textMuted" data-testid="clone-trusted-folder-hint">
+              Inside a trusted folder — this checkout will open with full trust.
+            </p>
+          {/if}
         </div>
 
         <details bind:open={showOptions} class="text-meta">

@@ -173,6 +173,12 @@
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
+  const loadWelcomeOnboardingCard = () =>
+    import("./lib/components/onboarding/WelcomeOnboardingCard.svelte");
+  import {
+    dismissWelcomeOnboarding,
+    isWelcomeOnboardingDismissed,
+  } from "./lib/components/onboarding/welcomeOnboarding";
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
@@ -248,6 +254,12 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
+  let welcomeOnboardingDismissed = $state(isWelcomeOnboardingDismissed());
+
+  function handleDismissWelcomeOnboarding() {
+    welcomeOnboardingDismissed = true;
+    dismissWelcomeOnboarding();
+  }
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
@@ -1884,48 +1896,61 @@
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
-        <Logo size={68} variant="badge" animated />
+      {#if $repoStore.recentRepos.length === 0 && !welcomeOnboardingDismissed}
+        <LazyMount
+          load={loadWelcomeOnboardingCard}
+          name="Welcome onboarding"
+          props={{
+            onOpenRepo: (path: string) => repoStore.openRepo(path),
+            onPickRepo: () => repoStore.pickAndOpenRepo(),
+            onCloneRepo: openCloneDialog,
+            onDismiss: handleDismissWelcomeOnboarding,
+          }}
+        />
+      {:else}
+        <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
+          <Logo size={68} variant="badge" animated />
 
-        <div>
-          <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
-          <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
-        </div>
-
-        <div class="w-full flex gap-3">
-          <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
-          >
-            <FolderOpen size={15} />
-            <span>Open repository</span>
-          </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
-            <Download size={15} />
-            <span>Clone repository</span>
-          </button>
-        </div>
-
-        {#if $repoStore.recentRepos.length > 0}
-          <div class="w-full text-left pt-4">
-            <div class="flex items-center gap-1.5 gp-label mb-2">
-              <Clock size={12} />
-              <span>Recent repositories</span>
-            </div>
-            <div class="space-y-1.5">
-              {#each $repoStore.recentRepos as repo}
-                <button
-                  onclick={() => repoStore.openRepo(repo)}
-                  class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
-                >
-                  <span class="font-medium truncate">{displayName(repo)}</span>
-                  <span class="text-micro text-textMuted font-mono truncate max-w-xs">{repo}</span>
-                </button>
-              {/each}
-            </div>
+          <div>
+            <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
+            <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
           </div>
-        {/if}
-      </div>
+
+          <div class="w-full flex gap-3">
+            <button
+              onclick={() => repoStore.pickAndOpenRepo()}
+              class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            >
+              <FolderOpen size={15} />
+              <span>Open repository</span>
+            </button>
+            <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+              <Download size={15} />
+              <span>Clone repository</span>
+            </button>
+          </div>
+
+          {#if $repoStore.recentRepos.length > 0}
+            <div class="w-full text-left pt-4">
+              <div class="flex items-center gap-1.5 gp-label mb-2">
+                <Clock size={12} />
+                <span>Recent repositories</span>
+              </div>
+              <div class="space-y-1.5">
+                {#each $repoStore.recentRepos as repo}
+                  <button
+                    onclick={() => repoStore.openRepo(repo)}
+                    class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
+                  >
+                    <span class="font-medium truncate">{displayName(repo)}</span>
+                    <span class="text-micro text-textMuted font-mono truncate max-w-xs">{repo}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
   {:else}
       <div

@@ -35,7 +35,17 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)
+        let cloned_path =
+            GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)?;
+        // A checkout cloned inside a trusted folder inherits full trust
+        // automatically with zero dialogs. Outside a trusted folder, ask once
+        // through the Rust native OS confirmation so opening the checkout never
+        // triggers a second confirmation dialog.
+        crate::repository_trust::confirm_cloned_repository_trust(
+            &cloned_path,
+            &crate::desktop::confirm::native,
+        )?;
+        Ok(cloned_path)
     })
     .await
 }

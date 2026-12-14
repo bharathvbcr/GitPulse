@@ -1308,7 +1308,7 @@ pub(crate) fn git_directories(repo: &Path) -> Result<(PathBuf, PathBuf), Command
 /// `common_dir`, from its own `config` alone: `Some` only when that file decides
 /// it (see [`inert::core_bare`] for every way it does not). A metadata read, so
 /// it asks no question Git has to be started to answer.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn core_bare_of(common_dir: &Path) -> Option<bool> {
     let text = bounded_text(&common_dir.join("config"), inert::MAX_CONFIG_BYTES).ok()?;
     inert::core_bare(&text)
@@ -1316,7 +1316,7 @@ pub(crate) fn core_bare_of(common_dir: &Path) -> Option<bool> {
 
 /// Where the config reader does not exist (see [`inert::core_bare`]) the files
 /// decide nothing, so Git is always asked.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn core_bare_of(_common_dir: &Path) -> Option<bool> {
     None
 }
@@ -2022,6 +2022,28 @@ pub fn grant_confirmed_as(
         return Err("Repository was not trusted: the approval was not confirmed".into());
     }
     grant_as(repo_path, expected_identity, true, source)
+}
+
+/// After a clone completes, ensure the checkout is trusted with at most one
+/// native OS confirmation dialog:
+///
+/// * If the checkout is already covered by a trusted folder (or an existing
+///   repository grant), returns `Ok(true)` immediately with zero dialogs.
+/// * Otherwise asks once via `confirm` (in production, `desktop::confirm::native`)
+///   and records repository trust when confirmed (`Ok(true)`).
+/// * If the person declines (`confirm` returns `false`), returns `Ok(false)`
+///   without granting trust and without failing the already-completed clone.
+pub fn confirm_cloned_repository_trust(
+    repo_path: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<bool, CommandError> {
+    let preview = inspect(repo_path)?;
+    if preview.scope.runs_code() {
+        return Ok(true);
+    }
+    folder::outcome(confirm, |ask| {
+        grant_confirmed(&preview.path, &preview.identity, ask)
+    })
 }
 
 /// One stored approval, as `waylode-mcp trust --list` shows it.
@@ -5751,14 +5773,14 @@ mod tests {
             "an approval made before the rename is still an approval"
         );
         // Without the legacy store the same repository is only inert, where
-        // inert admission exists (`inert::assess` is Unix-only); elsewhere it
+        // inert admission exists (Unix and Windows); elsewhere it
         // is not approved at all.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_eq!(
             resolve_in(&primary, None, &id_a).unwrap().scope,
             TrustScope::Inert
         );
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         assert_eq!(
             resolve_in(&primary, None, &id_a).unwrap().scope,
             TrustScope::None
@@ -5805,6 +5827,92 @@ mod tests {
             resolve_in(&primary, Some(&legacy), &id_b).unwrap().scope,
             TrustScope::Repository,
             "revoking one repository must not hide the other pre-rename approval"
+        );
+    }
+
+    #[test]
+    fn confirm_cloned_repository_trust_prompts_once_outside_trusted_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("cloned");
+        fs::create_dir_all(&repo).unwrap();
+        crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+        let repo_str = repo.to_str().unwrap();
+
+        // Declining leaves the repository without execution trust and does not error.
+        let calls = std::cell::Cell::new(0usize);
+        let granted = confirm_cloned_repository_trust(repo_str, &|_, _| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .unwrap();
+        assert!(!granted);
+        assert_eq!(calls.get(), 1, "declining asks once");
+        assert!(
+            !inspect(repo_str).unwrap().scope.runs_code(),
+            "declining must never grant execution trust"
+        );
+
+        // Confirming asks once and grants full repository trust.
+        let calls = std::cell::Cell::new(0usize);
+        let granted = confirm_cloned_repository_trust(repo_str, &|_, _| {
+            calls.set(calls.get() + 1);
+            true
+        })
+        .unwrap();
+        assert!(granted);
+        assert_eq!(calls.get(), 1, "confirming asks once");
+        assert_eq!(inspect(repo_str).unwrap().scope, TrustScope::Repository);
+
+        // A subsequent call on an already-trusted checkout asks zero times.
+        let calls = std::cell::Cell::new(0usize);
+        let granted = confirm_cloned_repository_trust(repo_str, &|_, _| {
+            calls.set(calls.get() + 1);
+            true
+        })
+        .unwrap();
+        assert!(granted);
+        assert_eq!(
+            calls.get(),
+            0,
+            "already-trusted checkout must not prompt again"
+        );
+    }
+
+    #[test]
+    fn confirm_cloned_repository_trust_skips_prompt_inside_trusted_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let repo = workspace.join("cloned");
+        fs::create_dir_all(&repo).unwrap();
+        crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+
+        let places = folder::Places::default();
+        let ws_str = workspace.to_str().unwrap();
+        let preview = folder::inspect_with(ws_str, &places).unwrap();
+        folder::grant_confirmed_with(
+            ws_str,
+            &preview.identity,
+            GrantSource::Desktop,
+            &places,
+            &|_, _| true,
+        )
+        .unwrap();
+
+        let calls = std::cell::Cell::new(0usize);
+        let granted = confirm_cloned_repository_trust(repo.to_str().unwrap(), &|_, _| {
+            calls.set(calls.get() + 1);
+            true
+        })
+        .unwrap();
+        assert!(granted);
+        assert_eq!(
+            calls.get(),
+            0,
+            "cloning into a trusted folder must trigger zero confirmation dialogs"
+        );
+        assert_eq!(
+            inspect(repo.to_str().unwrap()).unwrap().scope,
+            TrustScope::Folder
         );
     }
 }

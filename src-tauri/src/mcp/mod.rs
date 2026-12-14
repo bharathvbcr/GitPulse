@@ -14277,11 +14277,11 @@ mod tests {
         // The fixture is a plain `git init`: an inert repository, which admits
         // Git and read tools and nothing else. Say so, so a change to the
         // fixture cannot turn this into a test of a different state.
-        // Inert admission is unix-only (`inert::assess` refuses elsewhere), so
-        // elsewhere the repository has no scope and the same tools refuse.
+        // Inert admission exists on Unix and Windows (`inert::assess` refuses
+        // elsewhere), so elsewhere the repository has no scope and the same tools refuse.
         assert_eq!(
             crate::repository_trust::inspect(&repo).unwrap().scope,
-            if cfg!(unix) {
+            if cfg!(any(unix, windows)) {
                 crate::repository_trust::TrustScope::Inert
             } else {
                 crate::repository_trust::TrustScope::None
