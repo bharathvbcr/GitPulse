@@ -127,6 +127,25 @@ describe("HistoryView", () => {
     expect(history).toContain('registerStandingFilter("history"');
     expect(history).toContain("filterStore.clear()");
   });
+
+  it("advertises range, body-grep, and topology tokens and exposes quick controls on the commits list", () => {
+    expect(history).toContain("since:");
+    expect(history).toContain("grep:");
+    expect(history).toContain("no-merges");
+
+    const bar = history.slice(history.indexOf("<ViewContextBar"), history.indexOf("</ViewContextBar>"));
+    expect(bar).toContain('{#if list === "commits"}');
+    expect(bar).toContain("No merges");
+    expect(bar).toContain("First parent");
+    expect(bar).toContain('toggleFlag("no-merges")');
+    expect(bar).toContain('toggleFlag("first-parent")');
+    expect(bar).toContain('aria-label="Since date"');
+    expect(bar).toContain('aria-label="Until date"');
+    expect(bar).toContain('aria-label="Body grep"');
+    expect(bar).toContain('updateToken("since"');
+    expect(bar).toContain('updateToken("until"');
+    expect(bar).toContain('updateToken("grep"');
+  });
 });
 
 describe("ViewSectionTabs", () => {

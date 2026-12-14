@@ -9,6 +9,11 @@
   const view = "history" as const;
   import { filterStore } from "../stores/filterStore";
   import {
+    readGraphFilterTokens,
+    setGraphFilterToken,
+    toggleGraphFilterFlag,
+  } from "../filter/graphFilterTokens";
+  import {
     providePageSearchScope,
     registerPageSearch,
     registerStandingFilter,
@@ -56,6 +61,15 @@
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
   const list = $derived($repoStore.historyList);
   const asksSuspects = $derived(section === "graph" && list === "suspects");
+  const filterTokens = $derived(readGraphFilterTokens($filterStore.searchQuery));
+
+  function updateToken(key: "since" | "until" | "grep", value: string) {
+    filterStore.setSearch(setGraphFilterToken($filterStore.searchQuery, key, value));
+  }
+
+  function toggleFlag(flag: "no-merges" | "first-parent") {
+    filterStore.setSearch(toggleGraphFilterFlag($filterStore.searchQuery, flag));
+  }
 
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
@@ -74,7 +88,7 @@
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
-      placeholder: "Filter commits by message, author or path (author:alice, feat:)…",
+      placeholder: "Filter commits by message, author, path, since:, grep:, no-merges…",
       query: () => $filterStore.searchQuery,
       setQuery: (next) => filterStore.setSearch(next),
       chip: () =>
@@ -110,6 +124,57 @@
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
+      {#if list === "commits"}
+        <div class="flex min-w-0 items-center gap-1.5" role="group" aria-label="Commit graph filters">
+          <button
+            type="button"
+            class="gp-chip shrink-0 cursor-pointer"
+            data-tone={filterTokens.noMerges ? "accent" : "neutral"}
+            aria-pressed={filterTokens.noMerges}
+            title="Exclude merge commits (no-merges)"
+            onclick={() => toggleFlag("no-merges")}
+          >
+            No merges
+          </button>
+          <button
+            type="button"
+            class="gp-chip shrink-0 cursor-pointer"
+            data-tone={filterTokens.firstParent ? "accent" : "neutral"}
+            aria-pressed={filterTokens.firstParent}
+            title="Follow only first-parent mainline history (first-parent)"
+            onclick={() => toggleFlag("first-parent")}
+          >
+            First parent
+          </button>
+          <input
+            type="text"
+            class="gp-field h-6 w-24 shrink-0 px-2 text-meta"
+            aria-label="Since date"
+            placeholder="since…"
+            title="Show commits since date (e.g. 2026-01-01 or 2 weeks ago)"
+            value={filterTokens.since}
+            onchange={(e) => updateToken("since", e.currentTarget.value)}
+          />
+          <input
+            type="text"
+            class="gp-field h-6 w-24 shrink-0 px-2 text-meta"
+            aria-label="Until date"
+            placeholder="until…"
+            title="Show commits until date (e.g. 2026-06-01)"
+            value={filterTokens.until}
+            onchange={(e) => updateToken("until", e.currentTarget.value)}
+          />
+          <input
+            type="text"
+            class="gp-field h-6 w-28 min-w-0 px-2 text-meta"
+            aria-label="Body grep"
+            placeholder="grep body…"
+            title="Search full commit message and body (grep:)"
+            value={filterTokens.grep}
+            onchange={(e) => updateToken("grep", e.currentTarget.value)}
+          />
+        </div>
+      {/if}
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>

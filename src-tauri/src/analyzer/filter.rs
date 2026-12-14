@@ -7,10 +7,11 @@ pub struct CommitFilter {
     /// `path:` query token. Deliberately NOT consulted by
     /// [`CommitFilter::matches_commit`]: its only caller
     /// (`cmd_get_commit_graph`) hands it to the history walk itself
-    /// (`GitReader::read_commit_history_paged`), so git limits the log to that
-    /// path AND rewrites each survivor's parents to its nearest surviving
-    /// ancestors — connectivity a per-commit check here could never restore.
-    /// The rows reaching this filter are therefore already path-limited.
+    /// (`GitReader::read_commit_history_paged_filtered`), so git limits the log
+    /// to that path AND rewrites each survivor's parents to its nearest
+    /// surviving ancestors — connectivity a per-commit check here could never
+    /// restore. The rows reaching this filter are therefore already
+    /// path-limited.
     pub path: Option<String>,
     pub sha: Option<String>,
     pub commit_type: Option<String>,
@@ -19,16 +20,65 @@ pub struct CommitFilter {
     /// Pulse and the Graph filter by *local* calendar day, which this process
     /// cannot reconstruct without the user's timezone.
     pub date: Option<String>,
+    /// `since:` / `after:` token pushed down to `git log --since=<val>`.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// `until:` / `before:` token pushed down to `git log --until=<val>`.
+    #[serde(default)]
+    pub until: Option<String>,
+    /// `grep:` / `body:` token pushed down to `git log --grep=<val>` (full
+    /// commit message including body).
+    #[serde(default)]
+    pub grep: Option<String>,
+    /// `no-merges` / `--no-merges` topology flag pushed down to `git log`.
+    #[serde(default)]
+    pub no_merges: bool,
+    /// `first-parent` / `--first-parent` topology flag pushed down to `git log`.
+    #[serde(default)]
+    pub first_parent: bool,
     pub text: String,
 }
 
+/// Splits a filter query into tokens while preserving single-quoted and
+/// double-quoted spans (e.g. `grep:"auth token"` or `since:'2 weeks ago'`).
+/// Unclosed quotes consume the rest of the input as a single token.
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in query.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    tokens
+}
+
 impl CommitFilter {
-    /// Parses queries such as `author:alice path:src/ feat: sha:abc123 oauth`.
+    /// Parses queries such as `author:alice path:src/ feat: since:"2 weeks ago" grep:"auth token" no-merges`.
     pub fn parse(query: &str) -> Self {
         let mut filter = CommitFilter::default();
         let mut free = Vec::new();
 
-        for token in query.split_whitespace() {
+        for token in tokenize_query(query) {
             if let Some(value) = token.strip_prefix("author:") {
                 if !value.is_empty() {
                     filter.author = Some(value.to_lowercase());
@@ -49,6 +99,31 @@ impl CommitFilter {
                 if !value.is_empty() {
                     filter.date = Some(value.to_string());
                 }
+            } else if let Some(value) = token
+                .strip_prefix("since:")
+                .or_else(|| token.strip_prefix("after:"))
+            {
+                if !value.is_empty() {
+                    filter.since = Some(value.to_string());
+                }
+            } else if let Some(value) = token
+                .strip_prefix("until:")
+                .or_else(|| token.strip_prefix("before:"))
+            {
+                if !value.is_empty() {
+                    filter.until = Some(value.to_string());
+                }
+            } else if let Some(value) = token
+                .strip_prefix("grep:")
+                .or_else(|| token.strip_prefix("body:"))
+            {
+                if !value.is_empty() {
+                    filter.grep = Some(value.to_string());
+                }
+            } else if matches!(token.as_str(), "no-merges" | "--no-merges") {
+                filter.no_merges = true;
+            } else if matches!(token.as_str(), "first-parent" | "--first-parent") {
+                filter.first_parent = true;
             } else if token.ends_with(':') {
                 let kind = token.trim_end_matches(':').to_lowercase();
                 if matches!(
@@ -65,10 +140,10 @@ impl CommitFilter {
                 ) {
                     filter.commit_type = Some(kind);
                 } else {
-                    free.push(token.to_string());
+                    free.push(token);
                 }
             } else {
-                free.push(token.to_string());
+                free.push(token);
             }
         }
 
@@ -82,6 +157,11 @@ impl CommitFilter {
             && self.sha.is_none()
             && self.commit_type.is_none()
             && self.date.is_none()
+            && self.since.is_none()
+            && self.until.is_none()
+            && self.grep.is_none()
+            && !self.no_merges
+            && !self.first_parent
             && self.text.is_empty()
     }
 
@@ -183,5 +263,47 @@ mod tests {
         let filter = CommitFilter::parse("alice oauth");
         assert!(filter.matches_commit(&commit("feat: oauth flow", "Alice", "aaa111")));
         assert!(!filter.matches_commit(&commit("feat: oauth flow", "Bob", "aaa111")));
+    }
+
+    #[test]
+    fn test_parse_quoted_values_and_unclosed_quote() {
+        let filter = CommitFilter::parse(
+            r#"author:"Jane Doe" since:"2 weeks ago" until:'2026-05-01 12:00' grep:"fix race condition""#,
+        );
+        assert_eq!(filter.author.as_deref(), Some("jane doe"));
+        assert_eq!(filter.since.as_deref(), Some("2 weeks ago"));
+        assert_eq!(filter.until.as_deref(), Some("2026-05-01 12:00"));
+        assert_eq!(filter.grep.as_deref(), Some("fix race condition"));
+        assert!(filter.text.is_empty());
+        assert!(!filter.is_empty());
+
+        // Unclosed quote consumes the remainder of the query as one token.
+        let unclosed = CommitFilter::parse(r#"no-merges grep:"unclosed body phrase"#);
+        assert!(unclosed.no_merges);
+        assert_eq!(unclosed.grep.as_deref(), Some("unclosed body phrase"));
+        assert!(unclosed.text.is_empty());
+    }
+
+    #[test]
+    fn test_parse_aliases_and_topology_flags() {
+        let filter = CommitFilter::parse(
+            "after:2026-01-01 before:2026-02-01 body:Signed-off-by --no-merges --first-parent",
+        );
+        assert_eq!(filter.since.as_deref(), Some("2026-01-01"));
+        assert_eq!(filter.until.as_deref(), Some("2026-02-01"));
+        assert_eq!(filter.grep.as_deref(), Some("Signed-off-by"));
+        assert!(filter.no_merges);
+        assert!(filter.first_parent);
+        assert!(filter.text.is_empty());
+        assert!(!filter.is_empty());
+
+        // Pushed-down fields must not cause matches_commit to reject rows.
+        let row = commit("chore: release", "Alice", "bbb222");
+        assert!(filter.matches_commit(&row));
+
+        let short_flags = CommitFilter::parse("no-merges first-parent");
+        assert!(short_flags.no_merges);
+        assert!(short_flags.first_parent);
+        assert!(!short_flags.is_empty());
     }
 }

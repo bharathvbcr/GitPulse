@@ -1,7 +1,7 @@
 //! Commit graph assembly: the payload, mainline anchoring, lane solving, stack hierarchy.
 
 use super::*;
-use crate::engine::git_reader::FirstParentChain;
+use crate::engine::git_reader::{FirstParentChain, HistoryWalkFilter};
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
@@ -559,7 +559,14 @@ pub(super) fn commit_graph_page(
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
-        let path_filter = filter.path.clone();
+        let walk_filter = HistoryWalkFilter {
+            path: filter.path.as_deref(),
+            since: filter.since.as_deref(),
+            until: filter.until.as_deref(),
+            grep: filter.grep.as_deref(),
+            no_merges: filter.no_merges,
+            first_parent: filter.first_parent,
+        };
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -608,12 +615,12 @@ pub(super) fn commit_graph_page(
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
-            GitReader::read_commit_history_paged(
+            GitReader::read_commit_history_paged_filtered(
                 &repo_path,
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                &walk_filter,
                 ref_scope,
             )
         };

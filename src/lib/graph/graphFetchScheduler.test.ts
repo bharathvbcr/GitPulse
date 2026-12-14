@@ -85,6 +85,19 @@ describe("normalizeGraphQuery", () => {
     expect(normalizeGraphQuery("")).toBe("");
     expect(normalizeGraphQuery("   ")).toBe("");
   });
+
+  it("preserves whitespace inside single- and double-quoted tokens", () => {
+    expect(normalizeGraphQuery('  grep:"auth   token"   no-merges  ')).toBe(
+      'grep:"auth   token" no-merges',
+    );
+    expect(normalizeGraphQuery("  since:'2   weeks ago'   until:'2026-05-01 12:00'  ")).toBe(
+      "since:'2   weeks ago' until:'2026-05-01 12:00'",
+    );
+    // Unclosed quotes consume the rest of the input verbatim.
+    expect(normalizeGraphQuery('  no-merges   grep:"unclosed  phrase  ')).toBe(
+      'no-merges grep:"unclosed  phrase  ',
+    );
+  });
 });
 
 /**

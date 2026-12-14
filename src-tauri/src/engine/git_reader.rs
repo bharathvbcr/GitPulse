@@ -694,6 +694,20 @@ fn with_deadline<T>(bound: Bound, deadline: Duration, body: impl FnOnce() -> T) 
     body()
 }
 
+/// Push-down filter predicates applied directly during `git log` history walks.
+///
+/// Forwarding these into Git keeps parent rewriting, pagination, and full-body
+/// matching accurate instead of post-filtering summary-only rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryWalkFilter<'a> {
+    pub path: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub grep: Option<&'a str>,
+    pub no_merges: bool,
+    pub first_parent: bool,
+}
+
 impl GitReader {
     /// Hard ceiling for one history walk. Callers paginate past this instead
     /// of lifting it, so no single request can ask git for an unbounded log.
@@ -996,13 +1010,36 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        Self::read_commit_history_paged_filtered(
+            repo_path,
+            skip,
+            max_count,
+            revision,
+            &HistoryWalkFilter {
+                path,
+                ..Default::default()
+            },
+            scope,
+        )
+    }
+
+    /// Reads one paged slice of commit history with push-down range, body-grep,
+    /// path, and merge-topology filters applied directly by `git log`.
+    pub fn read_commit_history_paged_filtered(
+        repo_path: &str,
+        skip: usize,
+        max_count: usize,
+        revision: Option<&str>,
+        filter: &HistoryWalkFilter<'_>,
+        scope: RefScope,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
         // History reads Git objects, not today's filesystem. A historical
         // file may now be a dangling link or live below a replaced directory.
         // Lexical confinement and a literal pathspec bound the object query.
-        let spec = match path {
+        let spec = match filter.path {
             Some(file_path) => {
                 sandbox_join(&repo, file_path)?;
                 Some(literal_pathspec(file_path))
@@ -1035,6 +1072,7 @@ impl GitReader {
                 count,
                 revision,
                 spec.as_deref(),
+                filter,
                 scope,
                 &run,
             )?
@@ -1068,6 +1106,7 @@ impl GitReader {
                     wire,
                     revision,
                     spec.as_deref(),
+                    filter,
                     scope,
                     &run,
                 )?;
@@ -1090,16 +1129,18 @@ impl GitReader {
 
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
+    #[allow(clippy::too_many_arguments)]
     fn history_chunk(
         repo: &Path,
         skip: usize,
         count: usize,
         revision: Option<&str>,
         spec: Option<&str>,
+        filter: &HistoryWalkFilter<'_>,
         scope: RefScope,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+        let argv = history_log_args(skip, count, revision, spec, filter, scope)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1115,7 +1156,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, spec, filter, scope)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -5623,8 +5664,23 @@ fn history_log_args(
     count: usize,
     revision: Option<&str>,
     spec: Option<&str>,
+    filter: &HistoryWalkFilter<'_>,
     scope: RefScope,
 ) -> Result<Vec<String>, CommandError> {
+    for (name, value) in [
+        ("since", filter.since),
+        ("until", filter.until),
+        ("grep", filter.grep),
+    ] {
+        if let Some(val) = value {
+            if val.contains('\0') {
+                return Err(CommandError::from(format!(
+                    "invalid {name} filter: value must not contain NUL bytes"
+                )));
+            }
+        }
+    }
+
     let mut args: Vec<String> = Vec::new();
     if spec.is_some() {
         // Path bytes reach us raw rather than octal-escaped, matching the
@@ -5642,6 +5698,23 @@ fn history_log_args(
         // DEFAULT log line; with a custom `--format` it adds no fields, so
         // the record layout below is untouched.
         args.push("--parents".to_string());
+    }
+    if let Some(since) = filter.since.filter(|v| !v.is_empty()) {
+        args.push(format!("--since={since}"));
+    }
+    if let Some(until) = filter.until.filter(|v| !v.is_empty()) {
+        args.push(format!("--until={until}"));
+    }
+    if let Some(grep) = filter.grep.filter(|v| !v.is_empty()) {
+        args.push("--regexp-ignore-case".to_string());
+        args.push("--fixed-strings".to_string());
+        args.push(format!("--grep={grep}"));
+    }
+    if filter.no_merges {
+        args.push("--no-merges".to_string());
+    }
+    if filter.first_parent {
+        args.push("--first-parent".to_string());
     }
     // Subjects may legally contain any byte except NUL, so the RECORD
     // terminator is %x00 — a hostile subject can no longer split the
@@ -20398,5 +20471,170 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn history_log_args_encodes_pushdown_filters_and_rejects_nul() {
+        let filter = HistoryWalkFilter {
+            path: None,
+            since: Some("-2 weeks"),
+            until: Some("2026-05-01"),
+            grep: Some("--exec=bad [regex]"),
+            no_merges: true,
+            first_parent: true,
+        };
+        let args = history_log_args(0, 50, None, None, &filter, RefScope::Named).unwrap();
+        assert!(args.contains(&"--since=-2 weeks".to_string()));
+        assert!(args.contains(&"--until=2026-05-01".to_string()));
+        assert!(args.contains(&"--regexp-ignore-case".to_string()));
+        assert!(args.contains(&"--fixed-strings".to_string()));
+        assert!(args.contains(&"--grep=--exec=bad [regex]".to_string()));
+        assert!(args.contains(&"--no-merges".to_string()));
+        assert!(args.contains(&"--first-parent".to_string()));
+
+        // NUL bytes in any filter value must be rejected.
+        for bad in [
+            HistoryWalkFilter {
+                since: Some("2026-01-01\0bad"),
+                ..Default::default()
+            },
+            HistoryWalkFilter {
+                until: Some("2026-02-01\0bad"),
+                ..Default::default()
+            },
+            HistoryWalkFilter {
+                grep: Some("token\0bad"),
+                ..Default::default()
+            },
+        ] {
+            let err = history_log_args(0, 10, None, None, &bad, RefScope::Named)
+                .expect_err("NUL byte must fail");
+            assert!(err.message().contains("NUL"));
+        }
+    }
+
+    #[test]
+    fn read_commit_history_paged_filtered_applies_range_body_grep_and_topology() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo_root = dir.path();
+        git_in(repo_root, &["init", "-q", "-b", "main"]);
+        git_in(repo_root, &["config", "user.name", "Test User"]);
+        git_in(repo_root, &["config", "user.email", "test@example.com"]);
+        let commit_at = |msg: &str, iso_date: &str| {
+            let out = std::process::Command::new("git")
+                .args(["commit", "--allow-empty", "-m", msg])
+                .current_dir(repo_root)
+                .env("GIT_AUTHOR_DATE", iso_date)
+                .env("GIT_COMMITTER_DATE", iso_date)
+                .output_locked()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git commit failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        commit_at("chore: initial\n\nbootstrap", "2026-01-10T12:00:00Z");
+        git_in(repo_root, &["checkout", "-b", "feature"]);
+        commit_at(
+            "feat: side branch work\n\nBody mentions [auth+token] marker",
+            "2026-02-15T12:00:00Z",
+        );
+        git_in(repo_root, &["checkout", "main"]);
+        commit_at(
+            "fix: mainline patch\n\nregular body",
+            "2026-03-01T12:00:00Z",
+        );
+
+        let merge_out = std::process::Command::new("git")
+            .args(["merge", "--no-ff", "feature", "-m", "Merge feature branch"])
+            .current_dir(repo_root)
+            .env("GIT_AUTHOR_DATE", "2026-03-10T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-03-10T12:00:00Z")
+            .output_locked()
+            .unwrap();
+        assert!(
+            merge_out.status.success(),
+            "git merge failed: {}",
+            String::from_utf8_lossy(&merge_out.stderr)
+        );
+
+        let repo = repo_root.canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+
+        // Body grep matches full commit body (case-insensitively, fixed-strings with regex chars).
+        let grep_rows = GitReader::read_commit_history_paged_filtered(
+            path,
+            0,
+            20,
+            Some("main"),
+            &HistoryWalkFilter {
+                grep: Some("[AUTH+TOKEN]"),
+                ..Default::default()
+            },
+            RefScope::Named,
+        )
+        .unwrap();
+        assert_eq!(grep_rows.len(), 1);
+        assert_eq!(grep_rows[0].summary, "feat: side branch work");
+
+        // Date range filters by since / until.
+        let range_rows = GitReader::read_commit_history_paged_filtered(
+            path,
+            0,
+            20,
+            Some("main"),
+            &HistoryWalkFilter {
+                since: Some("2026-02-01T00:00:00Z"),
+                until: Some("2026-03-05T00:00:00Z"),
+                ..Default::default()
+            },
+            RefScope::Named,
+        )
+        .unwrap();
+        let range_summaries: Vec<&str> = range_rows.iter().map(|r| r.summary.as_str()).collect();
+        assert_eq!(
+            range_summaries,
+            vec!["fix: mainline patch", "feat: side branch work"]
+        );
+
+        // --no-merges excludes the merge commit.
+        let no_merges_rows = GitReader::read_commit_history_paged_filtered(
+            path,
+            0,
+            20,
+            Some("main"),
+            &HistoryWalkFilter {
+                no_merges: true,
+                ..Default::default()
+            },
+            RefScope::Named,
+        )
+        .unwrap();
+        assert!(no_merges_rows
+            .iter()
+            .all(|r| r.summary != "Merge feature branch"));
+        assert_eq!(no_merges_rows.len(), 3);
+
+        // --first-parent follows only mainline parents and excludes side-branch commits.
+        let first_parent_rows = GitReader::read_commit_history_paged_filtered(
+            path,
+            0,
+            20,
+            Some("main"),
+            &HistoryWalkFilter {
+                first_parent: true,
+                ..Default::default()
+            },
+            RefScope::Named,
+        )
+        .unwrap();
+        assert!(first_parent_rows
+            .iter()
+            .all(|r| r.summary != "feat: side branch work"));
+        assert!(first_parent_rows
+            .iter()
+            .any(|r| r.summary == "Merge feature branch"));
     }
 }
