@@ -582,6 +582,19 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
     if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Devmap) {
         return Err("devmap is disabled in Waylode settings".into());
     }
+    let bin_name = if cfg!(windows) {
+        "devmap.exe"
+    } else {
+        "devmap"
+    };
+    // Authoritative managed release pointer (~/.devcouncil/current/bin) takes
+    // precedence over stale tools.json / app_bin_dir / legacy PATH entries.
+    if let Some(managed) = crate::tool_install::managed::managed_current_bin(bin_name) {
+        return Ok(ResolvedDevmap {
+            path: managed.display().to_string(),
+            lookup: DevmapLookup::PathSearch,
+        });
+    }
     if let Some(saved) = crate::tool_config::saved_binary(crate::tool_install::ExternalTool::Devmap)
     {
         return Ok(ResolvedDevmap {
@@ -589,11 +602,6 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
             lookup: DevmapLookup::SavedConfig,
         });
     }
-    let bin_name = if cfg!(windows) {
-        "devmap.exe"
-    } else {
-        "devmap"
-    };
     // Also search the app-owned bin dir from prebuilt installs.
     if let Ok(app_bin) = crate::tool_install::release::app_bin_dir() {
         let candidate = app_bin.join(bin_name);

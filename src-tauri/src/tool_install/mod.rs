@@ -10,6 +10,7 @@
 //! Progress streams via rate-limited `tool-install-progress` events.
 
 pub mod components;
+pub mod managed;
 pub mod release;
 
 use crate::engine::git_cli;
@@ -615,15 +616,20 @@ pub fn install_target(tool: ExternalTool, root: &Path) -> Result<PathBuf, String
 fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
     match (tool, target) {
         (ExternalTool::Devmap, Some(path)) => {
-            format!("cargo install --path {} --locked --force", path.display())
+            format!(
+                "cargo install --path {} --locked --force --root ~/.devcouncil/current",
+                path.display()
+            )
         }
         (ExternalTool::Devmap, None) => {
-            "cargo install --path <DevCouncil>/rust/devmap-cli --locked --force".into()
+            "cargo install --path <DevCouncil>/rust/devmap-cli --locked --force --root ~/.devcouncil/current".into()
         }
         (ExternalTool::Manvi, Some(path)) => {
-            format!("go -C {} install ./cmd/manvi", path.display())
+            format!("GOBIN=~/.devcouncil/current/bin go -C {} install ./cmd/manvi", path.display())
         }
-        (ExternalTool::Manvi, None) => "go -C <Manvi>/manvi install ./cmd/manvi".into(),
+        (ExternalTool::Manvi, None) => {
+            "GOBIN=~/.devcouncil/current/bin go -C <Manvi>/manvi install ./cmd/manvi".into()
+        }
     }
 }
 
@@ -645,12 +651,35 @@ fn remote_install_args(tool: ExternalTool) -> Vec<&'static str> {
     }
 }
 
+fn remote_install_args_for_root(tool: ExternalTool, release_root: &Path) -> Vec<String> {
+    match tool {
+        ExternalTool::Devmap => vec![
+            "install".into(),
+            "--git".into(),
+            PUBLIC_DEVMAP_GIT.into(),
+            "--rev".into(),
+            PUBLIC_DEVMAP_REV.into(),
+            "--locked".into(),
+            "--force".into(),
+            "--root".into(),
+            release_root.display().to_string(),
+            "devmap-cli".into(),
+        ],
+        ExternalTool::Manvi => vec!["install".into(), MANVI_GO_INSTALL.into()],
+    }
+}
+
 fn remote_install_command(tool: ExternalTool) -> String {
-    let program = match tool {
-        ExternalTool::Devmap => "cargo",
-        ExternalTool::Manvi => "go",
-    };
-    format!("{program} {}", remote_install_args(tool).join(" "))
+    match tool {
+        ExternalTool::Devmap => format!(
+            "cargo {} --root ~/.devcouncil/current",
+            remote_install_args(tool).join(" ")
+        ),
+        ExternalTool::Manvi => format!(
+            "GOBIN=~/.devcouncil/current/bin go {}",
+            remote_install_args(tool).join(" ")
+        ),
+    }
 }
 
 pub(crate) fn probe_version(path: &str, tool: ExternalTool) -> Option<String> {
@@ -994,6 +1023,29 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             ladder: ladder.rungs,
             stale_config,
             disabled: true,
+        };
+    }
+
+    // Authoritative managed release pointer (~/.devcouncil/current/bin) takes
+    // precedence over stale tools.json / app_bin_dir / legacy PATH copies.
+    if let Some(managed_path) = managed::managed_current_bin(release::binary_name(tool)) {
+        let path_s = managed_path.display().to_string();
+        let version = probe_version(&path_s, tool);
+        return ToolStatus {
+            tool,
+            installed: true,
+            path: Some(path_s),
+            lookup: ToolLookup::PathSearch,
+            version,
+            reason: None,
+            source_checkout: source.map(|p| p.display().to_string()),
+            install_ready,
+            install_block,
+            install_command,
+            selected_rung: Some(InstallRung::AlreadyOnPath),
+            ladder: ladder.rungs,
+            stale_config,
+            disabled: false,
         };
     }
 
@@ -1587,6 +1639,28 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         None
     };
 
+    let staged_suite = managed::managed_root()
+        .map(|root| managed::StagedRelease::create(&root, "analysis"))
+        .transpose()
+        .map_err(|reason| {
+            analysis_outcome_error(
+                Some(build_rung),
+                source_used.clone(),
+                commands.join(" && "),
+                all_stdout.clone(),
+                all_stderr.clone(),
+                None,
+                false,
+                false,
+                None,
+                Some(reason),
+            )
+        });
+    let staged_suite = match staged_suite {
+        Ok(s) => s,
+        Err(outcome) => return outcome,
+    };
+
     let total = DEVCOUNCIL_ANALYSIS_CRATES.len();
     for (idx, spec) in DEVCOUNCIL_ANALYSIS_CRATES.iter().enumerate() {
         if skip_devmap && spec.id == "devmap" {
@@ -1622,6 +1696,9 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
                 cmd.args(["--bin", bin]);
             }
             cmd.args(["--locked", "--force"]);
+            if let Some(ref staged) = staged_suite {
+                cmd.args(["--root", &staged.release_root().display().to_string()]);
+            }
             cmd.current_dir(crate_dir);
             if let Some(bin) = spec.bin {
                 format!("cargo install --path {crate_path} --bin {bin} --locked --force")
@@ -1629,7 +1706,18 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
                 format!("cargo install --path {crate_path} --locked --force")
             }
         } else {
-            let args = analysis_remote_args(spec);
+            let mut args: Vec<String> = analysis_remote_args(spec)
+                .into_iter()
+                .map(String::from)
+                .collect();
+            if let Some(ref staged) = staged_suite {
+                let pkg = args.pop();
+                args.push("--root".into());
+                args.push(staged.release_root().display().to_string());
+                if let Some(p) = pkg {
+                    args.push(p);
+                }
+            }
             cmd.args(&args);
             if let Some(dir) = &work_dir {
                 cmd.current_dir(dir);
@@ -1721,6 +1809,23 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         }
     }
 
+    if let Some(staged) = staged_suite {
+        if let Err(reason) = staged.activate() {
+            return analysis_outcome_error(
+                Some(build_rung),
+                source_used,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                false,
+                None,
+                Some(reason),
+            );
+        }
+    }
+
     tool_capability::invalidate_all();
     let mut outcome = finish_ok(
         ExternalTool::Devmap,
@@ -1763,17 +1868,34 @@ fn finish_ok(
     command: String,
     source_used: Option<String>,
     stdout: String,
-    stderr: String,
+    mut stderr: String,
     exit_code: Option<i32>,
 ) -> InstallOutcome {
     tool_capability::invalidate(tool);
     let status = resolve_status(tool);
+    // Prefer registering the authoritative ~/.devcouncil/current/bin/<bin> path
+    // in tools.json when present so future launches point at the active pointer.
+    let bin_name = release::binary_name(tool);
+    let managed_path = managed::managed_current_bin(bin_name).map(|p| p.display().to_string());
+    let persist_target = managed_path.as_deref().or(status.path.as_deref());
     // A path that could not be saved resolves again only until the next
     // launch, so the install is not reported as done.
-    let persist_error = status
-        .path
-        .as_deref()
-        .and_then(|path| tool_config::set_binary(tool, path).err());
+    let persist_error = persist_target.and_then(|path| tool_config::set_binary(tool, path).err());
+    let legacy = managed::detect_legacy_copies(&[bin_name]);
+    if !legacy.is_empty() {
+        let list = legacy
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "note: detected legacy {} copy/copies ({list}); ~/.devcouncil/current/bin takes precedence — consider removing legacy copies.\n",
+            tool.as_str()
+        ));
+    }
     // Whatever rung produced it, a devmap whose store this build cannot read
     // is not an install: it would be reported as done and then refused.
     let incompatible = if tool == ExternalTool::Devmap && status.installed {
@@ -1884,6 +2006,31 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
             reason_kind: None,
         };
     }
+    let staged = match managed::managed_root()
+        .map(|root| managed::StagedRelease::create(&root, tool.as_str()))
+        .transpose()
+    {
+        Ok(s) => s,
+        Err(reason) => {
+            return InstallOutcome {
+                tool,
+                ok: false,
+                binary: None,
+                lookup: None,
+                version: None,
+                source_used: None,
+                command,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                cancelled: false,
+                reason: Some(reason),
+                rung: Some(InstallRung::ToolchainRemote),
+                reason_kind: None,
+            };
+        }
+    };
     let mut cmd = match tool {
         ExternalTool::Devmap => {
             let cargo = match process::find_external_tool("cargo") {
@@ -1909,7 +2056,14 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&cargo);
-            cmd.args(remote_install_args(ExternalTool::Devmap));
+            if let Some(ref stage) = staged {
+                cmd.args(remote_install_args_for_root(
+                    ExternalTool::Devmap,
+                    stage.release_root(),
+                ));
+            } else {
+                cmd.args(remote_install_args(ExternalTool::Devmap));
+            }
             cmd
         }
         ExternalTool::Manvi => {
@@ -1937,6 +2091,9 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
             };
             let mut cmd = Command::new(&go);
             cmd.args(remote_install_args(ExternalTool::Manvi));
+            if let Some(ref stage) = staged {
+                cmd.env("GOBIN", stage.bin_dir());
+            }
             cmd
         }
     };
@@ -2033,6 +2190,52 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
                     reason_kind: None,
                 };
             }
+            if let Some(stage) = staged {
+                let staged_bin = stage.staged_bin(release::binary_name(tool));
+                if !staged_bin.is_file()
+                    || probe_version(&staged_bin.display().to_string(), tool).is_none()
+                {
+                    return InstallOutcome {
+                        tool,
+                        ok: false,
+                        binary: None,
+                        lookup: None,
+                        version: None,
+                        source_used: None,
+                        command,
+                        exit_code: Some(run.status_code),
+                        stdout,
+                        stderr,
+                        timed_out: false,
+                        cancelled: false,
+                        reason: Some(format!(
+                            "staged {} failed health check; leaving active release untouched",
+                            tool.as_str()
+                        )),
+                        rung: Some(InstallRung::ToolchainRemote),
+                        reason_kind: None,
+                    };
+                }
+                if let Err(reason) = stage.activate() {
+                    return InstallOutcome {
+                        tool,
+                        ok: false,
+                        binary: None,
+                        lookup: None,
+                        version: None,
+                        source_used: None,
+                        command,
+                        exit_code: Some(run.status_code),
+                        stdout,
+                        stderr,
+                        timed_out: false,
+                        cancelled: false,
+                        reason: Some(reason),
+                        rung: Some(InstallRung::ToolchainRemote),
+                        reason_kind: None,
+                    };
+                }
+            }
             finish_ok(
                 tool,
                 InstallRung::ToolchainRemote,
@@ -2112,6 +2315,32 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
         };
     }
 
+    let staged = match managed::managed_root()
+        .map(|root| managed::StagedRelease::create(&root, tool.as_str()))
+        .transpose()
+    {
+        Ok(s) => s,
+        Err(reason) => {
+            return InstallOutcome {
+                tool,
+                ok: false,
+                binary: None,
+                lookup: None,
+                version: None,
+                source_used: Some(root.display().to_string()),
+                command,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                cancelled: false,
+                reason: Some(reason),
+                rung: Some(InstallRung::LocalCheckout),
+                reason_kind: None,
+            };
+        }
+    };
+
     let mut cmd = match tool {
         ExternalTool::Devmap => {
             let cargo = match process::find_external_tool("cargo") {
@@ -2144,6 +2373,9 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 "--locked",
                 "--force",
             ]);
+            if let Some(ref stage) = staged {
+                cmd.args(["--root", &stage.release_root().display().to_string()]);
+            }
             cmd
         }
         ExternalTool::Manvi => {
@@ -2176,6 +2408,9 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 "install",
                 "./cmd/manvi",
             ]);
+            if let Some(ref stage) = staged {
+                cmd.env("GOBIN", stage.bin_dir());
+            }
             cmd
         }
     };
@@ -2256,6 +2491,52 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                     rung: Some(InstallRung::LocalCheckout),
                     reason_kind: None,
                 };
+            }
+            if let Some(stage) = staged {
+                let staged_bin = stage.staged_bin(release::binary_name(tool));
+                if !staged_bin.is_file()
+                    || probe_version(&staged_bin.display().to_string(), tool).is_none()
+                {
+                    return InstallOutcome {
+                        tool,
+                        ok: false,
+                        binary: None,
+                        lookup: None,
+                        version: None,
+                        source_used: Some(root.display().to_string()),
+                        command,
+                        exit_code: Some(run.status_code),
+                        stdout,
+                        stderr,
+                        timed_out: false,
+                        cancelled: false,
+                        reason: Some(format!(
+                            "staged {} failed health check; leaving active release untouched",
+                            tool.as_str()
+                        )),
+                        rung: Some(InstallRung::LocalCheckout),
+                        reason_kind: None,
+                    };
+                }
+                if let Err(reason) = stage.activate() {
+                    return InstallOutcome {
+                        tool,
+                        ok: false,
+                        binary: None,
+                        lookup: None,
+                        version: None,
+                        source_used: Some(root.display().to_string()),
+                        command,
+                        exit_code: Some(run.status_code),
+                        stdout,
+                        stderr,
+                        timed_out: false,
+                        cancelled: false,
+                        reason: Some(reason),
+                        rung: Some(InstallRung::LocalCheckout),
+                        reason_kind: None,
+                    };
+                }
             }
             finish_ok(
                 tool,

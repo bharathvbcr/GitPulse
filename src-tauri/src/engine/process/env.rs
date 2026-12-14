@@ -174,10 +174,18 @@ pub(crate) fn strip_injected_git_env(cmd: &mut Command) {
 /// too and resolution never reaches this list. `~/.cargo/bin` is rustup's
 /// default and the only spelling reachable here.
 pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut dirs = Vec::new();
+    // Authoritative managed toolchain bin dir takes precedence ahead of
+    // system and legacy user bin directories.
+    if let Some(managed_home) =
+        std::env::var_os("DEVCOUNCIL_HOME").filter(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        dirs.push(PathBuf::from(managed_home).join("current").join("bin"));
+    } else if let Some(home) = home {
+        dirs.push(PathBuf::from(home).join(".devcouncil/current/bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
     if let Some(home) = home {
         dirs.push(PathBuf::from(home).join(".local/bin"));
         // Grok Build installs the real binary under `~/.grok/bin` and may

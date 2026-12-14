@@ -663,8 +663,9 @@ pub fn install_work_dir() -> Result<PathBuf, String> {
 }
 
 /// Download the pinned asset, verify it against the digest recorded in this
-/// repository (refuse on mismatch), refuse a downgrade, install into the app
-/// bin dir.
+/// repository (refuse on mismatch), refuse a downgrade, stage into the managed
+/// versioned release dir (`~/.devcouncil/releases/<release_id>/bin`), health-
+/// check the staged binary, and atomically switch `~/.devcouncil/current`.
 pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
     let availability = probe_release(tool);
     let ReleaseAvailability::Available {
@@ -680,9 +681,11 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
         return Err(reason.into());
     };
 
-    let dest = app_bin_dir()?.join(binary_name(tool));
-    if dest.is_file() {
-        let installed = super::probe_version(&dest.display().to_string(), tool);
+    let bin_name = binary_name(tool);
+    let existing = super::managed::managed_current_bin(bin_name)
+        .unwrap_or_else(|| app_bin_dir().map(|d| d.join(bin_name)).unwrap_or_default());
+    if existing.is_file() {
+        let installed = super::probe_version(&existing.display().to_string(), tool);
         refuse_downgrade(installed.as_deref(), &version)?;
     }
 
@@ -703,6 +706,24 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
                 platform_target()
             )
         })?;
+
+    if let Some(managed_root) = super::managed::managed_root() {
+        let staged = super::managed::StagedRelease::create(&managed_root, tool.as_str())?;
+        let staged_dest = staged.staged_bin(bin_name);
+        unpack_asset(&archive, format, tool, &staged_dest)?;
+        let _ = fs::remove_dir_all(&work);
+        if super::probe_version(&staged_dest.display().to_string(), tool).is_none() {
+            return Err(format!(
+                "staged prebuilt {} failed health check; leaving active release untouched",
+                tool.as_str()
+            )
+            .into());
+        }
+        let active_bin_dir = staged.activate()?;
+        return Ok(active_bin_dir.join(bin_name));
+    }
+
+    let dest = app_bin_dir()?.join(bin_name);
     unpack_asset(&archive, format, tool, &dest)?;
     let _ = fs::remove_dir_all(&work);
     Ok(dest)

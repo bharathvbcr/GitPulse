@@ -1261,11 +1261,16 @@ pub fn resolve_binary_uncached() -> Option<String> {
     if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Manvi) {
         return None;
     }
+    let bin_name = if cfg!(windows) { "manvi.exe" } else { "manvi" };
+    // Authoritative managed release pointer (~/.devcouncil/current/bin) takes
+    // precedence over stale tools.json / app_bin_dir / legacy PATH entries.
+    if let Some(managed) = crate::tool_install::managed::managed_current_bin(bin_name) {
+        return Some(managed.display().to_string());
+    }
     if let Some(saved) = crate::tool_config::saved_binary(crate::tool_install::ExternalTool::Manvi)
     {
         return Some(saved);
     }
-    let bin_name = if cfg!(windows) { "manvi.exe" } else { "manvi" };
     if let Ok(app_bin) = crate::tool_install::release::app_bin_dir() {
         let candidate = app_bin.join(bin_name);
         if candidate.is_file() {

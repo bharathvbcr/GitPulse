@@ -273,7 +273,17 @@ fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<Strin
             Some(choice.to_string_lossy().into_owned())
         }
         Some(choice) => process::find_external_tool(&choice.to_string_lossy()),
-        None => process::find_external_tool(id),
+        None => {
+            let bin_name = if cfg!(windows) {
+                format!("{id}.exe")
+            } else {
+                id.to_string()
+            };
+            if let Some(managed) = super::managed::managed_current_bin(&bin_name) {
+                return Some(managed.display().to_string());
+            }
+            process::find_external_tool(id)
+        }
     }
 }
 
