@@ -1187,7 +1187,10 @@ pub fn compute_canonical_patch_id(
     }
 
     let output = git_with_stdin(repo, &["patch-id", "--stable"], &diff_bytes).map_err(|e| {
-        CommandError::plain(format!("git patch-id --stable failed: {}", e.into_message()))
+        CommandError::plain(format!(
+            "git patch-id --stable failed: {}",
+            e.into_message()
+        ))
     })?;
     let stdout = String::from_utf8_lossy(&output);
     let patch_id = stdout

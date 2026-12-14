@@ -61,6 +61,13 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message` | write | Pre-edit file/symbol lane claims, release, and lane bus notices |
 | `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_worktree_prune`, `waylode_checkpoint_restore` | destructive | Single-branch guarded merge, batched `LandQueue` merge, 6-point verified prune, and checkpoint/op-snapshot restore |
 
+### Pull request orchestration (see `waylode:merge-prs`)
+
+| Tool | Kind | Purpose |
+| --- | --- | --- |
+| `waylode_pr_sync_refs`, `waylode_pr_list`, `waylode_pr_cluster`, `waylode_pr_plan_dry_run` | read | Sync local PR refs, list local PR metadata/stacks/locks, cluster duplicate diffs by canonical `git patch-id`, and build a deterministic SHA-256 hash-pinned dry-run merge plan |
+| `waylode_pr_execute_plan` | destructive | Execute an owner-approved, hash-pinned PR merge/close plan with `--match-head-commit` and locked-branch protection (never uses `--admin` or `--force`) |
+
 ### A2A peer messaging and structured inbox (see `waylode:a2a`)
 
 | Tool | Kind | Purpose |

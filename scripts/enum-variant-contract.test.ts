@@ -127,6 +127,14 @@ const NO_TS_MIRROR = new Map<string, string>([
     "PrWorktreeRefusalCode",
     "refusals stay typed in Rust until the command edge, which sends only the message (`From<PrWorktreeError> for CommandError`); the frontend never receives the code",
   ],
+  [
+    "PrPlanActionKind",
+    "PR orchestration MCP wire type (`waylode_pr_plan_dry_run` / `waylode_pr_execute_plan` in github/orchestrate.rs); no IPC command carries it and no frontend consumer reads it",
+  ],
+  [
+    "PrRefusalCode",
+    "PR orchestration MCP refusal code (`waylode_pr_execute_plan` in github/orchestrate.rs); no IPC command carries it and no frontend consumer reads it",
+  ],
   ["ManviActionKind", "activity labels are produced by the frontend, not parsed from the backend"],
   [
     "PermissionDecision",
