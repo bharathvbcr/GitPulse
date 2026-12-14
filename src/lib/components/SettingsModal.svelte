@@ -1573,7 +1573,7 @@
                   <div data-setting="github-avatars" hidden={!shown("github-avatars")}>
                     <SettingToggle
                       label="Show GitHub profile pictures"
-                      description="On by default. When a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to, and loads profile pictures from avatars.githubusercontent.com. Commits made with a GitHub noreply address load their picture directly from there. Off shows initials only and makes no requests."
+                      description="Off by default. When a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to, and loads profile pictures from avatars.githubusercontent.com. Commits made with a GitHub noreply address load their picture directly from there. Off shows initials only and makes no requests."
                       ariaLabel="Show GitHub profile pictures for commit authors"
                       checked={$interfaceStore.showGithubAvatars}
                       onchange={(next) => interfaceStore.setShowGithubAvatars(next)}
@@ -1700,7 +1700,7 @@
                   <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
                     <SettingToggle
                       label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                      description="Off by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
                       ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
                       checked={$interfaceStore.autoScanGithubAlerts}
                       onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}

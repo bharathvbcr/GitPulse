@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
+import { get } from "svelte/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { interfaceStore } from "../stores/interfaceStore";
 import type {
   CodeScanningAlertInfo,
   CodeScanningReport,
@@ -486,6 +488,16 @@ describe("maybeNotifyGithubAlerts", () => {
       ...overrides,
     };
   }
+
+  it("calls load zero times when driven by default autoScanGithubAlerts preference", async () => {
+    interfaceStore.reset();
+    expect(get(interfaceStore).autoScanGithubAlerts).toBe(false);
+    const d = deps({ enabled: get(interfaceStore).autoScanGithubAlerts });
+    await maybeNotifyGithubAlerts(d);
+    expect(d.load).not.toHaveBeenCalled();
+    expect(d.notify).not.toHaveBeenCalled();
+    expect(d.onError).not.toHaveBeenCalled();
+  });
 
   // Regression: a cached 403 was re-reported on every tab activation, so one
   // unexaminable check became a stream of identical diagnostics warnings.

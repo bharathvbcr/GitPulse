@@ -267,14 +267,28 @@ describe("SettingsModal view visibility", () => {
 });
 
 describe("SettingsModal automatic GitHub alerts", () => {
-  it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
+  it("leaves GitHub alerts on launch off by default and names the gh CLI cost", () => {
     const analysis = panel(open(), "analysis");
-    expect(analysis).toContain(
+    const start = analysis.indexOf('data-setting="auto-github-alerts"');
+    expect(start, "no auto-github-alerts row in the analysis panel").toBeGreaterThan(-1);
+    const row = analysis.slice(start, start + 2500);
+    expect(row).toContain(
       'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
     );
-    expect(analysis).toContain("On by default");
-    expect(analysis).toContain("GitHub CLI");
-    expect(analysis).toContain("Critical and high");
+    expect(row).toContain('aria-checked="false"');
+    expect(row).toContain("Off by default");
+    expect(row).toContain("GitHub CLI");
+    expect(row).toContain("Critical and high");
+  });
+
+  it("leaves GitHub profile pictures off by default", () => {
+    const graph = panel(open(), "graph");
+    const start = graph.indexOf('data-setting="github-avatars"');
+    expect(start, "no github-avatars row in the graph panel").toBeGreaterThan(-1);
+    const row = graph.slice(start, start + 2500);
+    expect(row).toContain('aria-label="Show GitHub profile pictures for commit authors"');
+    expect(row).toContain('aria-checked="false"');
+    expect(row).toContain("Off by default");
   });
 });
 

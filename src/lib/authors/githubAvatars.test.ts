@@ -37,6 +37,7 @@ function avatarCalls() {
 beforeEach(() => {
   resetGithubAvatarsForTests();
   interfaceStore.reset();
+  interfaceStore.setShowGithubAvatars(true);
   mocked.mockReset();
   remotes = {
     remotes: [{ name: "origin", fetch_url: "https://github.com/acme/repo.git", push_url: null, has_credentials: false, tracking_branches: 1, is_default: true }],
@@ -124,6 +125,18 @@ describe("requestAuthorAvatars", () => {
     await requestAuthorAvatars(REPO, rows);
     await requestAuthorAvatars(REPO, rows);
     expect(avatarCalls()).toHaveLength(1);
+  });
+
+  it("makes zero IPC calls and returns null avatar URLs by default after interfaceStore.reset()", async () => {
+    interfaceStore.reset();
+    expect(get(interfaceStore).showGithubAvatars).toBe(false);
+    await requestAuthorAvatars(REPO, [
+      { id: oid(1), author_email: "ada@example.com" },
+      { id: oid(2), author_email: "12345+octocat@users.noreply.github.com" },
+    ]);
+    expect(mocked).not.toHaveBeenCalled();
+    expect(avatarUrlFor("ada@example.com")).toBeNull();
+    expect(avatarUrlFor("12345+octocat@users.noreply.github.com")).toBeNull();
   });
 
   it("does nothing while the setting is off, and asks once it is on", async () => {

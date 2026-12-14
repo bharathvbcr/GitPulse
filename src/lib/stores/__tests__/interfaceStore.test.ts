@@ -142,12 +142,12 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).showGraphAvatars).toBe(true);
   });
 
-  it("shows GitHub profile pictures by default and persists the opt-out", () => {
-    expect(get(interfaceStore).showGithubAvatars).toBe(true);
-    interfaceStore.setShowGithubAvatars(false);
+  it("leaves GitHub profile pictures opt-in by default and persists the opt-in", () => {
     expect(get(interfaceStore).showGithubAvatars).toBe(false);
-    interfaceStore.reset();
+    interfaceStore.setShowGithubAvatars(true);
     expect(get(interfaceStore).showGithubAvatars).toBe(true);
+    interfaceStore.reset();
+    expect(get(interfaceStore).showGithubAvatars).toBe(false);
   });
 
   it("customizes graph width without changing the other interface prefs", () => {
@@ -208,13 +208,13 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).autoRunCoverage).toBe(false);
   });
 
-  it("checks GitHub alerts on launch by default", () => {
+  it("leaves GitHub launch alert scans opt-in by default", () => {
     interfaceStore.reset();
-    expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);
-    interfaceStore.setAutoScanGithubAlerts(false);
     expect(get(interfaceStore).autoScanGithubAlerts).toBe(false);
-    interfaceStore.reset();
+    interfaceStore.setAutoScanGithubAlerts(true);
     expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);
+    interfaceStore.reset();
+    expect(get(interfaceStore).autoScanGithubAlerts).toBe(false);
   });
 
   it("starts with the Fleet dashboard closed", () => {
@@ -352,11 +352,11 @@ describe("interfaceStore", () => {
     }
   });
 
-  it("honours an explicit stored false for GitHub launch scans", async () => {
+  it("fails closed to false for missing or corrupt GitHub launch scan and avatar values", async () => {
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
-    const load = async (stored: unknown) => {
+    const load = async (stored: Record<string, unknown>) => {
       const storage = memoryStorage({
-        gitpulse_interface_prefs: JSON.stringify({ autoScanGithubAlerts: stored }),
+        gitpulse_interface_prefs: JSON.stringify(stored),
       });
       Object.defineProperty(globalThis, "window", {
         value: { localStorage: storage },
@@ -364,15 +364,20 @@ describe("interfaceStore", () => {
         writable: true,
       });
       vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).autoScanGithubAlerts;
+      return get((await import("../interfaceStore")).interfaceStore);
     };
     try {
-      expect(await load(false)).toBe(false);
-      expect(await load(true)).toBe(true);
-      // Missing or corrupt values follow the default (on), not coverage's
-      // fail-closed-off rule: turning this off is opt-out, not opt-in.
-      expect(await load(undefined)).toBe(true);
-      expect(await load("no")).toBe(true);
+      expect((await load({ autoScanGithubAlerts: false })).autoScanGithubAlerts).toBe(false);
+      expect((await load({ autoScanGithubAlerts: true })).autoScanGithubAlerts).toBe(true);
+      expect((await load({})).autoScanGithubAlerts).toBe(false);
+      expect((await load({ autoScanGithubAlerts: "no" })).autoScanGithubAlerts).toBe(false);
+      expect((await load({ autoScanGithubAlerts: "true" })).autoScanGithubAlerts).toBe(false);
+
+      expect((await load({ showGithubAvatars: false })).showGithubAvatars).toBe(false);
+      expect((await load({ showGithubAvatars: true })).showGithubAvatars).toBe(true);
+      expect((await load({})).showGithubAvatars).toBe(false);
+      expect((await load({ showGithubAvatars: "no" })).showGithubAvatars).toBe(false);
+      expect((await load({ showGithubAvatars: "true" })).showGithubAvatars).toBe(false);
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else delete (globalThis as { window?: unknown }).window;

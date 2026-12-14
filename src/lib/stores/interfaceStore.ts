@@ -182,7 +182,7 @@ export interface InterfacePrefs extends AppearancePrefs {
   showHarnessBadges: boolean;
   /** Author-avatar column in the commit graph gutter. */
   showGraphAvatars: boolean;
-  /** GitHub profile pictures instead of initials, resolved through the GitHub CLI. */
+  /** Opt-in GitHub profile pictures instead of initials, resolved through the GitHub CLI. Off by default. */
   showGithubAvatars: boolean;
   /** Maximum share of the graph view used by the lane viewport. */
   graphWidthMode: GraphWidthMode;
@@ -449,10 +449,10 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   autoRunCoverage: boolean;
   /**
-   * Automatic GitHub Dependabot and code scanning fetch when a repository
-   * opens. On by default: the same `gh` CLI path the Health panel already
-   * uses. Critical and high findings toast; a check that did not run does
-   * not. Stored `false` stays off.
+   * Opt-in automatic GitHub Dependabot and code scanning fetch when a
+   * repository opens. Off by default: enabling uses the same `gh` CLI path the
+   * Health panel uses. Critical and high findings toast; a check that did not
+   * run does not.
    */
   autoScanGithubAlerts: boolean;
   /**
@@ -682,7 +682,7 @@ const DEFAULTS: InterfacePrefs = {
   codePercentageMode: "code-only",
   showHarnessBadges: true,
   showGraphAvatars: true,
-  showGithubAvatars: true,
+  showGithubAvatars: false,
   graphWidthMode: "balanced",
   graphRefScope: "named",
   uiFontScale: 1.0,
@@ -737,7 +737,7 @@ const DEFAULTS: InterfacePrefs = {
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
   autoRunCoverage: false,
-  autoScanGithubAlerts: true,
+  autoScanGithubAlerts: false,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
@@ -925,7 +925,9 @@ function readPrefs(): InterfacePrefs {
         parsed.codePercentageMode === "all" ? "all" : "code-only",
       showHarnessBadges: bool(parsed.showHarnessBadges, DEFAULTS.showHarnessBadges),
       showGraphAvatars: bool(parsed.showGraphAvatars, DEFAULTS.showGraphAvatars),
-      showGithubAvatars: bool(parsed.showGithubAvatars, DEFAULTS.showGithubAvatars),
+      // Opt-in network egress (`gh api graphql` and `avatars.githubusercontent.com`):
+      // anything other than an explicit `true` keeps profile pictures off.
+      showGithubAvatars: parsed.showGithubAvatars === true,
       graphWidthMode: isGraphWidthMode(parsed.graphWidthMode)
         ? parsed.graphWidthMode
         : DEFAULTS.graphWidthMode,
@@ -1021,13 +1023,9 @@ function readPrefs(): InterfacePrefs {
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
-      // Missing key follows the default (on). Only an explicit false
-      // disables launch scans; a corrupt value does not quietly opt out
-      // of a check the Health panel still offers by hand.
-      autoScanGithubAlerts: bool(
-        parsed.autoScanGithubAlerts,
-        DEFAULTS.autoScanGithubAlerts,
-      ),
+      // Same fail-closed rule as `checkForUpdates` and `autoRunCoverage`:
+      // anything other than an explicit `true` keeps launch scans off.
+      autoScanGithubAlerts: parsed.autoScanGithubAlerts === true,
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
