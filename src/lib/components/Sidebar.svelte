@@ -971,7 +971,7 @@
     {/if}
 
     <div
-      class="shrink-0 empty:hidden has-[[data-waylode-slot-host]]:flex has-[[data-waylode-slot-host]]:items-center has-[[data-waylode-slot-host]]:gap-1.5 has-[[data-waylode-slot-host]]:px-3 has-[[data-waylode-slot-host]]:py-1.5"
+      class="shrink-0 empty:hidden has-[[data-waylode-slot-host]]:flex has-[[data-waylode-slot-host]]:items-center has-[[data-waylode-slot-host]]:gap-1.5 has-[[data-waylode-slot-host]]:overflow-x-auto has-[[data-waylode-slot-host]]:px-3 has-[[data-waylode-slot-host]]:py-1.5"
       data-waylode-slot="sidebar:footer"
     ><LazyMount load={loadSlotHost} name="Sidebar footer slots" props={{ slot: "sidebar:footer" }} /></div>
 {/snippet}
