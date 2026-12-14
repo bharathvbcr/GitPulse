@@ -31,6 +31,8 @@ export interface CoverageArtifact {
   unresolved_files?: number;
   /** Hit lines past the end of their source file, dropped. Absent on older reports. */
   lines_past_eof?: number;
+  /** Report file modification timestamp in Unix epoch milliseconds. */
+  modified_at_ms?: number;
 }
 
 export interface FileCoverageSummary {
@@ -78,6 +80,35 @@ export interface CoverageScanLimit {
   total: number;
 }
 
+export type DiffCoverageVerdict = "verified" | "partial" | "stale" | "unmeasured";
+
+export interface ChangedFileCoverage {
+  path: string;
+  language: string;
+  color_hex: string;
+  verdict: DiffCoverageVerdict;
+  changed_lines_total: number;
+  changed_lines_found: number;
+  changed_lines_hit: number;
+  changed_percentage: number;
+  changed_lines?: number[];
+  baseline_lines_found?: number;
+  baseline_lines_hit?: number;
+  baseline_percentage?: number;
+}
+
+export interface DiffCoverageSummary {
+  files: ChangedFileCoverage[];
+  changed_lines_found: number;
+  changed_lines_hit: number;
+  percentage: number;
+  verified_files: number;
+  partial_files: number;
+  stale_files: number;
+  unmeasured_files: number;
+  truncated: boolean;
+}
+
 export interface CoverageReport {
   families: CoverageFamilyStatus[];
   languages: CoverageLanguageSplit[];
@@ -98,4 +129,6 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /** Per-changed-file verification summary for working-tree edits. */
+  diff_coverage?: DiffCoverageSummary;
 }

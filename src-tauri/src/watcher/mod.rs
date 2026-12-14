@@ -3,6 +3,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub mod coverage_watch;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod storm;
 mod turn_ref_tests;
 pub(crate) mod vouch;
 
+pub use coverage_watch::CoverageArtifactsChangedPayload;
 pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
 
@@ -110,11 +112,17 @@ pub struct WatchSession {
     /// can re-register this live watch. `None` only for a slot reserved
     /// without a backend.
     registration: Option<Arc<debouncer::Registration>>,
+    /// Dedicated, bounded `notify` watcher scoped only to discovered coverage
+    /// artifact paths/directories; retired when this repository tab closes.
+    coverage_watch: Option<coverage_watch::CoverageWatchHandle>,
 }
 
 impl Drop for WatchSession {
     fn drop(&mut self) {
         self.stop.stop();
+        if let Some(cov) = &self.coverage_watch {
+            cov.stop();
+        }
     }
 }
 
@@ -369,6 +377,7 @@ fn insert_watch_session(
             aliases,
             filter: None,
             registration: None,
+            coverage_watch: None,
         },
     );
     Ok(Some(stop))
@@ -1591,7 +1600,8 @@ pub fn start_watch(
     scope: Option<WatchScope>,
 ) -> Result<String, CommandError> {
     let gone_app = app.clone();
-    start_watch_scoped(
+    let cov_app = app.clone();
+    let key = start_watch_scoped(
         state,
         repo_path,
         scope,
@@ -1605,7 +1615,48 @@ pub fn start_watch(
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
             }
         },
-    )
+    )?;
+
+    let needs_coverage_watch = state
+        .lock_sessions()
+        .ok()
+        .and_then(|guard| guard.get(&key).map(|s| s.coverage_watch.is_none()))
+        .unwrap_or(false);
+
+    if needs_coverage_watch {
+        let repo_root = PathBuf::from(&key);
+        match coverage_watch::start_coverage_watch_observed(
+            repo_root,
+            key.clone(),
+            move |payload| {
+                if let Err(e) = cov_app.emit("coverage-artifacts-changed", &payload) {
+                    log::warn!(
+                        target: "watcher",
+                        "coverage-artifacts-changed emit failed for {}: {e}",
+                        payload.path
+                    );
+                }
+            },
+        ) {
+            Ok(handle) => {
+                if let Ok(mut guard) = state.lock_sessions() {
+                    if let Some(session) = guard.get_mut(&key) {
+                        if session.coverage_watch.is_none() {
+                            session.coverage_watch = Some(handle);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                log::debug!(
+                    target: "watcher",
+                    "coverage artifact watcher unavailable for {key}: {error}"
+                );
+            }
+        }
+    }
+
+    Ok(key)
 }
 
 /// [`start_watch_observed`] for a caller that does not need `repo-gone`.
@@ -1954,9 +2005,15 @@ fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     for session in &sessions {
         session.stop.stop();
+        if let Some(cov) = &session.coverage_watch {
+            cov.stop();
+        }
     }
     let mut errors = Vec::new();
     for session in &mut sessions {
+        if let Some(mut cov) = session.coverage_watch.take() {
+            cov.wait_retired(deadline.saturating_duration_since(Instant::now()));
+        }
         if let Some(retired) = session.retired.take() {
             match retired.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(())) => {}

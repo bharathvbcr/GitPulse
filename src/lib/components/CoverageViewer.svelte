@@ -2,7 +2,7 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
-  import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
+  import type { ChangedFileCoverage, CoverageReport, FileCoverageSummary } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
@@ -95,7 +95,21 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import {
+    filterCoverageFiles,
+    filterChangedCoverageFiles,
+    latestArtifactModifiedAtMs,
+    formatArtifactTimestamp,
+    diffVerdictLabel,
+    diffVerdictTone,
+    diffCoverageStatusSummary,
+    missedLineBlocks,
+    moveMissedBlock,
+    coverageScanReasons,
+    coverageScanStatus,
+    type CoverageFilter,
+    type CoverageSort,
+  } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -136,13 +150,45 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
+  const diffSummary = $derived((report as CoverageReport | null)?.diff_coverage ?? null);
+  const diffFiles = $derived<ChangedFileCoverage[]>(diffSummary?.files ?? []);
+  const diffByPath = $derived.by((): Map<string, ChangedFileCoverage> => {
+    const map = new Map<string, ChangedFileCoverage>();
+    for (const file of diffFiles) map.set(file.path.toLowerCase(), file);
+    return map;
+  });
+  const isAgentEditsMode = $derived(coverageFilter === "agent_edits");
   const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
+  const visibleChangedFiles = $derived.by(() => filterChangedCoverageFiles(diffFiles, fileQuery, languageFilter, fileSort));
+  const filterLanguages = $derived.by(() => [
+    ...new Set([
+      ...(report?.files.map(file => file.language) ?? []),
+      ...diffFiles.map(file => file.language),
+    ]),
+  ].sort());
+  const latestArtifactMs = $derived(latestArtifactModifiedAtMs(report));
+  const diffHeaderTone = $derived<"ok" | "warn" | "danger" | "neutral">(
+    !diffSummary || diffSummary.files.length === 0
+      ? "neutral"
+      : diffSummary.stale_files > 0
+        ? "danger"
+        : diffSummary.partial_files > 0
+          ? "warn"
+          : diffSummary.verified_files > 0 && diffSummary.unmeasured_files === 0
+            ? "ok"
+            : "neutral",
+  );
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
+  const selectedChangedFile = $derived.by((): ChangedFileCoverage | null => (selectedPath ? diffByPath.get(selectedPath.toLowerCase()) ?? null : null));
+  const selectedChangedLineSet = $derived.by((): Set<number> => new Set(selectedChangedFile?.changed_lines ?? []));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
-  const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+  const selectedVisible = $derived(
+    isAgentEditsMode
+      ? visibleChangedFiles.some((file) => file.path.toLowerCase() === selectedPath?.toLowerCase())
+      : visibleFiles.some(file => file.path === selectedFile?.path),
+  );
 
   $effect(() => {
     void visibleFiles;
@@ -206,9 +252,11 @@
     // recorded form must not be reset to files[0].
     const wanted = selectedPath;
     const retained =
-      wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+      wanted !== null &&
+      (next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase()) ||
+        (next.diff_coverage?.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase()) ?? false));
     if (!retained) {
-      const first = next.files[0]?.path ?? null;
+      const first = next.files[0]?.path ?? next.diff_coverage?.files[0]?.path ?? null;
       selectedPath = first;
       // The auto-pick is a real selection: echo it into the per-repo session
       // store so persistence and the other views agree on what is showing.
@@ -426,7 +474,7 @@
    * carries the per-family guidance, so the strip and the file sidebar do not
    * repeat it.
    */
-  let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
+  let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0 && diffFiles.length === 0);
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
@@ -1518,13 +1566,40 @@
       {#if scanReasons.length > 0}
         <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
       {/if}
-      <!-- Qualifies a report that was read. With nothing parsed there is no
-           artifact whose age could be unknown, and the caveat was noise. -->
+      {#if diffSummary && diffSummary.files.length > 0}
+        <button
+          type="button"
+          class="gp-chip shrink-0 cursor-pointer"
+          data-tone={diffHeaderTone}
+          data-kind="label"
+          data-coverage-diff-summary
+          title={diffCoverageStatusSummary(diffSummary)}
+          onclick={() => { coverageFilter = "agent_edits"; }}
+        >
+          {#if diffSummary.changed_lines_found > 0}
+            {diffSummary.changed_lines_hit}/{diffSummary.changed_lines_found} edited lines hit{diffSummary.stale_files > 0 ? ` · ${diffSummary.stale_files} stale` : ""}
+          {:else if diffSummary.stale_files > 0}
+            {diffSummary.stale_files} stale edited {diffSummary.stale_files === 1 ? "file" : "files"}
+          {:else}
+            {diffSummary.files.length} edited {diffSummary.files.length === 1 ? "file" : "files"} unmeasured
+          {/if}
+        </button>
+      {/if}
+      <!-- Qualifies a report that was read. Uses report_mtime when available
+           so the developer sees exactly when the coverage artifact was written. -->
       {#if report?.artifacts.some((artifact) => !artifact.skipped)}
-        <span
-          class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
+        {#if latestArtifactMs !== null}
+          <span
+            class="text-meta text-textMuted shrink-0 tabular-nums"
+            data-coverage-artifact-timestamp
+            title={`Coverage artifact generated at ${new Date(latestArtifactMs).toISOString()}`}
+          >Generated {formatArtifactTimestamp(latestArtifactMs)}</span>
+        {:else}
+          <span
+            class="text-meta text-faint shrink-0"
+            title="The scanner did not receive artifact generation timestamps for this report."
+          >Artifact age unknown</span>
+        {/if}
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1844,7 +1919,7 @@
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
       {#if isScanning && !report}
         <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
-      {:else if report && report.files.length > 0}
+      {:else if report && (report.files.length > 0 || diffFiles.length > 0)}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
@@ -1856,45 +1931,97 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="agent_edits">Agent edits{diffFiles.length ? ` (${diffFiles.length})` : ""}</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            {#if isAgentEditsMode}
+              <span role="status">Showing {visibleChangedFiles.length} of {diffFiles.length} edited files{diffSummary?.truncated ? " · partial diff" : ""}</span>
+            {:else}
+              <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            {/if}
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
-        {#if visibleFiles.length === 0}
-          <div class="p-3 text-textMuted font-sans">No files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button></div>
-        {/if}
-        <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
-             that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
-          {#snippet row(file)}
-            {#if file}
-              {@const label = pathLabel(file.path)}
-              <button
-                type="button"
-                onclick={() => selectFile(file.path)}
-                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
-                aria-current={selectedPath === file.path ? "true" : undefined}
-                style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
-              >
-                <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
-                <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
-                  >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
-                      >{label.dir}</span
-                    >{/if}</span
+        {#if isAgentEditsMode}
+          {#if visibleChangedFiles.length === 0}
+            <div class="p-3 text-textMuted font-sans">
+              {diffFiles.length === 0 ? "No uncommitted edits in the working tree." : "No edited files match these filters."}
+              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button>
+            </div>
+          {:else}
+            <VirtualList items={visibleChangedFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+              {#snippet row(file)}
+                {#if file}
+                  {@const label = pathLabel(file.path)}
+                  <button
+                    type="button"
+                    onclick={() => selectFile(file.path)}
+                    data-changed-file-row={file.path}
+                    data-verdict={file.verdict}
+                    aria-label={`${file.path}, ${diffVerdictLabel(file.verdict)}, ${file.verdict === "stale" && file.baseline_lines_found !== undefined ? `prior baseline ${file.baseline_lines_hit ?? 0} of ${file.baseline_lines_found} lines` : `${file.changed_lines_hit} of ${file.changed_lines_found} edited lines hit`}`}
+                    aria-current={selectedPath?.toLowerCase() === file.path.toLowerCase() ? "true" : undefined}
+                    style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                    class="w-full px-2.5 rounded-full text-left flex items-center gap-1.5 transition-colors {selectedPath?.toLowerCase() === file.path.toLowerCase() ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                  >
+                    <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
+                    <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
+                      >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
+                          >{label.dir}</span
+                        >{/if}</span
+                    >
+                    <span class="gp-chip shrink-0" data-tone={diffVerdictTone(file.verdict)} data-kind="label">{diffVerdictLabel(file.verdict)}</span>
+                    <span class="tabular-nums text-micro text-textMuted shrink-0" title={file.verdict === "stale" && file.baseline_lines_found !== undefined ? `Prior baseline: ${file.baseline_lines_hit ?? 0}/${file.baseline_lines_found} lines` : `${file.changed_lines_hit} of ${file.changed_lines_found} edited lines hit`}>
+                      {#if file.verdict === "stale" && file.baseline_lines_found !== undefined}
+                        {file.baseline_lines_hit ?? 0}/{file.baseline_lines_found}
+                      {:else if file.changed_lines_found > 0}
+                        {file.changed_lines_hit}/{file.changed_lines_found}
+                      {:else}
+                        —
+                      {/if}
+                    </span>
+                  </button>
+                {/if}
+              {/snippet}
+            </VirtualList>
+          {/if}
+        {:else}
+          {#if visibleFiles.length === 0}
+            <div class="p-3 text-textMuted font-sans">No files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button></div>
+          {/if}
+          <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
+               that size mounts ~20k nodes and re-diffs them on every selection. -->
+          <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+            {#snippet row(file)}
+              {#if file}
+                {@const label = pathLabel(file.path)}
+                {@const diffEntry = diffByPath.get(file.path.toLowerCase())}
+                <button
+                  type="button"
+                  onclick={() => selectFile(file.path)}
+                  aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                  aria-current={selectedPath === file.path ? "true" : undefined}
+                  style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                  class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
-              </button>
-            {/if}
-          {/snippet}
-        </VirtualList>
+                  <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
+                  <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
+                    >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
+                        >{label.dir}</span
+                      >{/if}</span
+                  >
+                  {#if diffEntry}
+                    <span class="gp-chip shrink-0" data-tone={diffVerdictTone(diffEntry.verdict)} data-kind="label" title={`${diffEntry.changed_lines_hit}/${diffEntry.changed_lines_found} edited lines hit`}>{diffVerdictLabel(diffEntry.verdict)}</span>
+                  {/if}
+                  <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                </button>
+              {/if}
+            {/snippet}
+          </VirtualList>
+        {/if}
       {:else if report}
         <!-- The per-family guidance lives in the wide pane now; this column
              only says why it is empty. -->
@@ -1976,9 +2103,31 @@
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+            {#if selectedChangedFile}
+              <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-warn"></span> edited</span>
+            {/if}
           </div>
           {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
         </div>
+        {#if selectedChangedFile}
+          <div class="px-4 py-1.5 font-sans shrink-0">
+            <div class="gp-notice text-meta" data-tone={diffVerdictTone(selectedChangedFile.verdict)} role="status" data-selected-diff-verdict={selectedChangedFile.verdict}>
+              <span class="gp-chip shrink-0" data-tone={diffVerdictTone(selectedChangedFile.verdict)} data-kind="label">{diffVerdictLabel(selectedChangedFile.verdict)}</span>
+              <div class="min-w-0 flex-1 tabular-nums">
+                {#if selectedChangedFile.verdict === "stale"}
+                  Edited after coverage report was generated ({selectedChangedFile.changed_lines_total} edited {selectedChangedFile.changed_lines_total === 1 ? "line" : "lines"}).
+                  {#if selectedChangedFile.baseline_lines_found !== undefined}
+                    Prior baseline: {selectedChangedFile.baseline_lines_hit ?? 0} / {selectedChangedFile.baseline_lines_found} lines ({formatCoveragePercent(selectedChangedFile.baseline_percentage ?? 0)}).
+                  {/if}
+                {:else if selectedChangedFile.changed_lines_found > 0}
+                  {selectedChangedFile.changed_lines_hit} of {selectedChangedFile.changed_lines_found} edited lines hit ({formatCoveragePercent(selectedChangedFile.changed_percentage)}).
+                {:else}
+                  {selectedChangedFile.changed_lines_total} edited {selectedChangedFile.changed_lines_total === 1 ? "line" : "lines"} not instrumented in current coverage artifacts.
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
       {/if}
       {#if scanTruncated && !noCoverageFiles}
         <!-- Cause-neutral on purpose. This flag has three sources — the file
@@ -2103,9 +2252,13 @@
         <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
-              {@const hits = hitMap.get(index + 1)}
-              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
-                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
+              {@const lineNo = index + 1}
+              {@const hits = hitMap.get(lineNo)}
+              {@const isChanged = selectedChangedLineSet.has(lineNo)}
+              {@const isUncoveredChanged = isChanged && (hits === undefined || hits === 0)}
+              <div data-coverage-line={lineNo} data-changed-line={isChanged ? "true" : undefined} data-uncovered-changed-line={isUncoveredChanged ? "true" : undefined} data-missed-active={activeBlock && lineNo >= activeBlock.start && lineNo <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)} {isUncoveredChanged ? 'bg-warn/10' : isChanged ? 'bg-ok/5' : ''}" class:ring-1={activeBlock && lineNo >= activeBlock.start && lineNo <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+                <span class="w-1.5 h-3 rounded-full ml-1 shrink-0 {isUncoveredChanged ? 'bg-warn' : isChanged ? 'bg-ok/60' : 'bg-transparent'}" aria-hidden="true"></span>
+                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{lineNo}</span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
               </div>

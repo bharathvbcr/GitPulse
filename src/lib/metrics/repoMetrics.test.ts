@@ -8,7 +8,7 @@ vi.mock("../diagnostics/report", async (importOriginal) => ({
 
 const { invoke } = await import("../ipc/invoke");
 const { reportPanelError } = await import("../diagnostics/report");
-const { coverageMetric, locMetric, repoMetrics, storageMetric, totalCodeLines } = await import("./repoMetrics");
+const { coverageMetric, handleCoverageArtifactsChanged, locMetric, repoMetrics, storageMetric, totalCodeLines } = await import("./repoMetrics");
 
 const invokeMock = vi.mocked(invoke);
 const reportMock = vi.mocked(reportPanelError);
@@ -44,6 +44,19 @@ describe("what each metric measures", () => {
 
   it("registers exactly the three metrics the repo-changed listener revalidates", () => {
     expect(repoMetrics.metrics.map((metric) => metric.name)).toEqual(["loc", "coverage", "storage"]);
+  });
+
+  it("refreshes only coverageMetric immediately on coverage-artifacts-changed", async () => {
+    invokeMock.mockResolvedValue({ files: [], families: [], languages: [], artifacts: [], overall: { lines_found: 1, lines_hit: 1, percentage: 100 }, truncated: false });
+    await coverageMetric.refresh(REPO, { force: true });
+    invokeMock.mockClear();
+
+    handleCoverageArtifactsChanged(REPO);
+    await Promise.resolve();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_scan_coverage", { repoPath: REPO });
+    expect(locMetric.trackedRepos).not.toContain(REPO);
+    expect(storageMetric.trackedRepos).not.toContain(REPO);
   });
 });
 

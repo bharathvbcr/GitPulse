@@ -1,12 +1,12 @@
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type { CoverageArtifactsChangedPayload, RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
-  import { repoMetrics } from "./lib/metrics/repoMetrics";
+  import { handleCoverageArtifactsChanged, repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
   import { autoInit } from "./lib/codeintel/autoInit";
   import type { DevmapBuildProgress } from "./lib/codeintel/types";
@@ -1437,6 +1437,23 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    // Dedicated coverage artifact watcher: gitignored report writes (like
+    // lcov.info) emit here without touching EventFilter or firing repo-changed.
+    const coverageArtifactsListenReady = listen<CoverageArtifactsChangedPayload>(
+      "coverage-artifacts-changed",
+      (event) => {
+        const path = event.payload?.path;
+        if (!path) return;
+        const blocked = get(repoStore).openTabs.some(
+          (tab) => tab.trustRequired === true && tab.path === path,
+        );
+        if (!blocked) handleCoverageArtifactsChanged(path);
+      },
+    ).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:coverage-artifacts-changed", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; the store pages
     // from where it left off, so a missed notification costs nothing.
@@ -1471,6 +1488,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        coverageArtifactsListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),

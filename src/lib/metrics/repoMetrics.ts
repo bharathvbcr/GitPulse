@@ -163,6 +163,21 @@ repoMetrics.register(coverageMetric as never);
 repoMetrics.register(storageMetric as never);
 
 /**
+ * Handles a `coverage-artifacts-changed` event from the dedicated artifact
+ * watcher. Refreshes `coverageMetric` immediately for tracked repositories
+ * (bypassing the 30s cost floor so gitignored report writes update verdicts
+ * right away) without touching `locMetric`, `storageMetric`, or `repo-changed`.
+ */
+export function handleCoverageArtifactsChanged(repoPath: string): void {
+  if (!repoPath) return;
+  if (coverageMetric.trackedRepos.includes(repoPath)) {
+    void coverageMetric.refresh(repoPath, { force: true });
+  } else {
+    coverageMetric.invalidate(repoPath);
+  }
+}
+
+/**
  * Total lines of code in a report, or null when there is nothing measured.
  *
  * Documentation is left out: a docs-heavy repository's Markdown would

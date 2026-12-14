@@ -87,6 +87,61 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             const measured = report(true);
             if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families] };
             if (mode === "mixed") return { ...measured, families: [...measured.families, ojasReport().families[0]] };
+            if (mode === "diff-edits") {
+              const nowMs = Date.now() - 120_000;
+              return {
+                ...measured,
+                artifacts: measured.artifacts.map(a => ({ ...a, modified_at_ms: nowMs })),
+                diff_coverage: {
+                  changed_lines_found: 7,
+                  changed_lines_hit: 5,
+                  percentage: 71.4,
+                  verified_files: 1,
+                  partial_files: 1,
+                  stale_files: 1,
+                  unmeasured_files: 0,
+                  truncated: false,
+                  files: [
+                    {
+                      path: "src/example.ts",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      verdict: "partial",
+                      changed_lines_total: 5,
+                      changed_lines_found: 5,
+                      changed_lines_hit: 3,
+                      changed_percentage: 60,
+                      changed_lines: [1, 2, 3, 4, 5],
+                    },
+                    {
+                      path: "lib/rust.rs",
+                      language: "Rust",
+                      color_hex: "#d76",
+                      verdict: "stale",
+                      changed_lines_total: 2,
+                      changed_lines_found: 0,
+                      changed_lines_hit: 0,
+                      changed_percentage: 0,
+                      changed_lines: [1, 2],
+                      baseline_lines_found: 4,
+                      baseline_lines_hit: 1,
+                      baseline_percentage: 25,
+                    },
+                    {
+                      path: "src/full.ts",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      verdict: "verified",
+                      changed_lines_total: 2,
+                      changed_lines_found: 2,
+                      changed_lines_hit: 2,
+                      changed_percentage: 100,
+                      changed_lines: [1, 4],
+                    },
+                  ],
+                },
+              };
+            }
             return report(mode === "measured" || mode === "redistributed");
           }
           case "cmd_manvi_run_action": runs.push(args); return new Promise((resolve, reject) => setTimeout(() => {

@@ -43,3 +43,13 @@ export interface RepoChangedPayload {
 export interface RepoGonePayload {
   path: string;
 }
+
+/**
+ * Emitted by the dedicated coverage artifact watcher when a discovered
+ * coverage report (including gitignored files like `lcov.info`) is written.
+ * Independent of `repo-changed`.
+ */
+export interface CoverageArtifactsChangedPayload {
+  path: string;
+  artifacts: string[];
+}

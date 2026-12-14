@@ -5,6 +5,7 @@
 //! into one report. A Rust tree is not searched for JaCoCo; a Python tree is
 //! not searched for `coverage.out`.
 
+use crate::analyzer::diff_coverage::{compute_diff_coverage, DiffCoverageSummary};
 use crate::analyzer::language::LanguageDetector;
 use crate::coverage_toolchain::{
     gcovr_install_arguments, managed_venv_python, pytest_install_arguments,
@@ -24,10 +25,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HitMap = BTreeMap<usize, u64>;
-type FileHitMaps = HashMap<String, HitMap>;
+pub(crate) type FileHitMaps = HashMap<String, HitMap>;
 
 const MAX_LINE_NO: usize = 2_000_000;
 const MAX_DIR_ENTRIES: usize = 64;
@@ -172,7 +173,7 @@ pub struct CoverageTotals {
 }
 
 impl CoverageTotals {
-    fn from_counts(found: usize, hit: usize) -> Self {
+    pub(crate) fn from_counts(found: usize, hit: usize) -> Self {
         let percentage = if found == 0 {
             0.0
         } else {
@@ -185,7 +186,7 @@ impl CoverageTotals {
         }
     }
 
-    fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
+    pub(crate) fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
         let found = lines.len();
         let hit = lines.values().filter(|h| **h > 0).count();
         Self::from_counts(found, hit)
@@ -235,6 +236,10 @@ pub struct CoverageArtifact {
     /// Hit lines past the end of their source file, dropped.
     #[serde(default)]
     pub lines_past_eof: usize,
+    /// Report file modification timestamp in Unix epoch milliseconds, read
+    /// from the artifact's `report_mtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at_ms: Option<u64>,
 }
 
 impl CoverageArtifact {
@@ -249,6 +254,7 @@ impl CoverageArtifact {
             stale_files: 0,
             unresolved_files: 0,
             lines_past_eof: 0,
+            modified_at_ms: None,
         }
     }
 }
@@ -328,6 +334,11 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// Per-changed-file verification summary for working-tree edits mapped to
+    /// parsed coverage hits (with prior baseline counts preserved for stale
+    /// files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_coverage: Option<DiffCoverageSummary>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -390,6 +401,8 @@ struct CoverageCacheEntry {
     fingerprint: Vec<(String, u64, u64, u64)>,
     report: std::sync::Arc<CoverageReport>,
     hit_maps: std::sync::Arc<FileHitMaps>,
+    stale_baselines: std::sync::Arc<FileHitMaps>,
+    file_report_mtimes: std::sync::Arc<HashMap<String, SystemTime>>,
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
@@ -552,6 +565,7 @@ impl CoverageScanner {
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    diff_coverage: None,
                 },
                 Arc::new(HashMap::new()),
             ));
@@ -643,14 +657,19 @@ impl CoverageScanner {
                         && entry.fingerprint == fingerprint
                         && !fingerprint.is_empty() =>
                 {
-                    // The report is cloned (its suggestions are refreshed
-                    // below); the hit maps are shared, never copied.
-                    Some((entry.report.as_ref().clone(), Arc::clone(&entry.hit_maps)))
+                    // The report is cloned (its suggestions and diff coverage
+                    // are refreshed below); the hit maps are shared, never copied.
+                    Some((
+                        entry.report.as_ref().clone(),
+                        Arc::clone(&entry.hit_maps),
+                        Arc::clone(&entry.stale_baselines),
+                        Arc::clone(&entry.file_report_mtimes),
+                    ))
                 }
                 _ => None,
             }
         };
-        if let Some((mut report, maps)) = cache_hit {
+        if let Some((mut report, maps, stale_baselines, file_report_mtimes)) = cache_hit {
             // Suggestions read live manifests (package.json, Cargo.toml), not
             // the artifact fingerprint, so a cache hit must still refresh them.
             fill_suggested_commands(
@@ -658,12 +677,24 @@ impl CoverageScanner {
                 &mut report.families,
                 CoverageCommandLayout::from_scan(&detected),
             );
+            // Working-tree diffs and source file mtimes change independently
+            // of the artifact fingerprint, so recompute diff verification live.
+            report.diff_coverage = Some(compute_diff_coverage(
+                &repo,
+                &maps,
+                &stale_baselines,
+                &file_report_mtimes,
+                limits.deadline,
+            ));
             return Ok((report, maps));
         }
 
         let mut artifacts = Vec::new();
         let mut merged: FileHitMaps = HashMap::new();
+        let mut stale_baselines: FileHitMaps = HashMap::new();
+        let mut file_report_mtimes: HashMap<String, SystemTime> = HashMap::new();
         let mut budget = EntryBudget::new(limits.max_total_entries);
+        let mut stale_budget = EntryBudget::new(limits.max_total_entries);
         // Set by parse_go_cover when a file's expansion allowance dropped
         // ranges or range tails; OR-ed into `truncated` below so totals over
         // reduced go-cover data don't read as authoritative.
@@ -739,9 +770,34 @@ impl CoverageScanner {
                             // Hits for code that has since changed describe
                             // nothing: drop files edited after the report was
                             // written, and lines past the end of what is on
-                            // disk, before they can be merged by max.
-                            let (map, stale_files, lines_past_eof) =
-                                drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
+                            // disk, before they can be merged by max. Stale
+                            // files' prior hit maps are preserved separately
+                            // so diff-coverage can show baseline counts while
+                            // still marking those files `stale`.
+                            let (map, stale_maps, stale_files, lines_past_eof, report_mtime) =
+                                partition_stale_and_out_of_range(
+                                    &repo,
+                                    &cand.rel,
+                                    map,
+                                    &mut checks,
+                                );
+                            let modified_at_ms = report_mtime.and_then(system_time_to_epoch_ms);
+                            if !stale_maps.is_empty() {
+                                let _ =
+                                    merge_into(&mut stale_baselines, stale_maps, &mut stale_budget);
+                            }
+                            if let Some(mtime) = report_mtime {
+                                for file_path in map.keys() {
+                                    file_report_mtimes
+                                        .entry(file_path.clone())
+                                        .and_modify(|existing| {
+                                            if mtime > *existing {
+                                                *existing = mtime;
+                                            }
+                                        })
+                                        .or_insert(mtime);
+                                }
+                            }
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -762,6 +818,7 @@ impl CoverageScanner {
                                 row.stale_files = stale_files;
                                 row.unresolved_files = unresolved_files;
                                 row.lines_past_eof = lines_past_eof;
+                                row.modified_at_ms = modified_at_ms;
                                 artifacts.push(row);
                                 continue;
                             }
@@ -781,6 +838,7 @@ impl CoverageScanner {
                                 stale_files,
                                 unresolved_files,
                                 lines_past_eof,
+                                modified_at_ms,
                             });
                             if exhausted {
                                 truncated = true;
@@ -918,6 +976,14 @@ impl CoverageScanner {
                 (Vec::new(), false)
             };
 
+        let diff_coverage = Some(compute_diff_coverage(
+            &repo,
+            &merged,
+            &stale_baselines,
+            &file_report_mtimes,
+            limits.deadline,
+        ));
+
         let report = CoverageReport {
             families: family_list,
             languages,
@@ -928,12 +994,15 @@ impl CoverageScanner {
             limit_notices,
             go_modules,
             go_modules_partial,
+            diff_coverage,
         };
 
         // A scan the deadline cut is a sample of what the artifacts hold;
         // serving it again for the same fingerprint would make the next scan
         // as partial as this one without the time that explains it.
         let merged = Arc::new(merged);
+        let stale_baselines = Arc::new(stale_baselines);
+        let file_report_mtimes = Arc::new(file_report_mtimes);
         let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
         if deadline_cut || merged_entries > CACHE_MAX_ENTRIES_PER_REPO {
             return Ok((report, merged));
@@ -950,6 +1019,8 @@ impl CoverageScanner {
                     fingerprint,
                     report: Arc::new(report.clone()),
                     hit_maps: Arc::clone(&merged),
+                    stale_baselines,
+                    file_report_mtimes,
                 },
                 tick,
             ),
@@ -1101,6 +1172,95 @@ fn extra_dirs_for(family: &str) -> &'static [&'static str] {
         "ruby" => &["coverage"],
         "dart" => &["coverage"],
         _ => &[],
+    }
+}
+
+const KNOWN_COVERAGE_FAMILIES: &[&str] = &[
+    "javascript",
+    "rust",
+    "python",
+    "go",
+    "jvm",
+    "native",
+    "swift",
+    "dotnet",
+    "php",
+    "ruby",
+    "dart",
+];
+
+/// Scoped watch targets derived strictly from [`specs_for`] and
+/// [`extra_dirs_for`] for the dedicated coverage artifact watcher.
+pub(crate) struct CoverageWatchTargets {
+    /// Exact repo-relative artifact file paths (e.g. `lcov.info`, `coverage/lcov.info`).
+    pub spec_paths: HashSet<String>,
+    /// Repo-relative artifact directories (e.g. `coverage`, `target/llvm-cov`).
+    pub extra_dirs: HashSet<String>,
+    /// Existing absolute directories to register with a non-recursive `notify` watcher.
+    pub watch_dirs: Vec<std::path::PathBuf>,
+}
+
+/// Discovers bounded coverage artifact watch targets for `repo` using
+/// [`specs_for`] and [`extra_dirs_for`].
+pub(crate) fn coverage_watch_targets(repo: &Path) -> CoverageWatchTargets {
+    let families: Vec<String> = match detect_families(repo) {
+        Ok(detected) if !detected.families.is_empty() => detected.families.into_keys().collect(),
+        _ => KNOWN_COVERAGE_FAMILIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+
+    let mut spec_paths: HashSet<String> = HashSet::new();
+    let mut extra_dirs: HashSet<String> = HashSet::new();
+    let mut candidate_dirs: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+
+    for family in &families {
+        for (rel, _) in specs_for(family) {
+            let norm = LanguageDetector::normalize_rel_path(rel);
+            spec_paths.insert(norm.clone());
+            let rel_path = Path::new(&norm);
+            if let Some(parent) = rel_path.parent() {
+                if parent.as_os_str().is_empty() {
+                    candidate_dirs.insert(repo.to_path_buf());
+                } else {
+                    let abs = repo.join(parent);
+                    if abs.is_dir() {
+                        candidate_dirs.insert(abs);
+                    } else if let Some(top) = parent.components().next() {
+                        // Watch the repo root non-recursively if an artifact
+                        // directory like `coverage/` does not exist yet so its
+                        // creation or root-level artifact writes are noticed.
+                        let top_abs = repo.join(top.as_os_str());
+                        if top_abs.is_dir() {
+                            candidate_dirs.insert(top_abs);
+                        } else {
+                            candidate_dirs.insert(repo.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        for dir in extra_dirs_for(family) {
+            let norm = LanguageDetector::normalize_rel_path(dir);
+            extra_dirs.insert(norm.clone());
+            let abs = repo.join(&norm);
+            if abs.is_dir() {
+                candidate_dirs.insert(abs);
+            }
+        }
+    }
+
+    const MAX_COVERAGE_WATCH_DIRS: usize = 32;
+    let watch_dirs = candidate_dirs
+        .into_iter()
+        .take(MAX_COVERAGE_WATCH_DIRS)
+        .collect();
+
+    CoverageWatchTargets {
+        spec_paths,
+        extra_dirs,
+        watch_dirs,
     }
 }
 
@@ -4263,7 +4423,7 @@ fn resolve_reported(repo: &Path, reported: &str) -> Option<String> {
 }
 
 /// A report older than a source it describes describes the old source.
-const STALE_TOLERANCE: Duration = Duration::from_secs(2);
+pub(crate) const STALE_TOLERANCE: Duration = Duration::from_secs(2);
 /// The end-of-file check reads at most this many bytes of one source file. A
 /// file whose recorded lines are not decided within them is kept unchecked.
 const MAX_EOF_CHECK_BYTES: u64 = 2 * 1024 * 1024;
@@ -4362,22 +4522,32 @@ impl SourceChecks {
     }
 }
 
-/// Drops, per file, what a report cannot truthfully say about the code now on
-/// disk: files modified after the report was written (stale), and hit lines
-/// past the file's last line. Returns the kept map, the stale file count and
-/// the dropped-line count. A file that cannot be inspected is kept — it
-/// resolved to a real path already. The stale check is metadata only and
-/// always runs; the end-of-file check is byte reads and runs within `checks`.
-fn drop_stale_and_out_of_range(
+fn system_time_to_epoch_ms(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+/// Partitions parsed coverage hits into fresh hits (`kept`) and stale prior
+/// baselines (`stale_maps`), while dropping lines past EOF and returning the
+/// artifact's `report_mtime`.
+fn partition_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
     map: HashMap<String, BTreeMap<usize, u64>>,
     checks: &mut SourceChecks,
-) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+) -> (
+    HashMap<String, BTreeMap<usize, u64>>,
+    HashMap<String, BTreeMap<usize, u64>>,
+    usize,
+    usize,
+    Option<SystemTime>,
+) {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();
     let mut kept = HashMap::with_capacity(map.len());
+    let mut stale_maps = HashMap::new();
     let (mut stale, mut past_eof) = (0usize, 0usize);
     for (path, mut lines) in map {
         let Ok(source) = sandbox_join_canonical(repo, &path) else {
@@ -4391,6 +4561,9 @@ fn drop_stale_and_out_of_range(
         if let (Some(report), Ok(edited)) = (report_mtime, meta.modified()) {
             if edited > report + STALE_TOLERANCE {
                 stale += 1;
+                if !lines.is_empty() {
+                    stale_maps.insert(path, lines);
+                }
                 continue;
             }
         }
@@ -4407,6 +4580,24 @@ fn drop_stale_and_out_of_range(
             kept.insert(path, lines);
         }
     }
+    (kept, stale_maps, stale, past_eof, report_mtime)
+}
+
+/// Drops, per file, what a report cannot truthfully say about the code now on
+/// disk: files modified after the report was written (stale), and hit lines
+/// past the file's last line. Returns the kept map, the stale file count and
+/// the dropped-line count. A file that cannot be inspected is kept — it
+/// resolved to a real path already. The stale check is metadata only and
+/// always runs; the end-of-file check is byte reads and runs within `checks`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn drop_stale_and_out_of_range(
+    repo: &Path,
+    artifact_rel: &str,
+    map: HashMap<String, BTreeMap<usize, u64>>,
+    checks: &mut SourceChecks,
+) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+    let (kept, _stale_maps, stale, past_eof, _report_mtime) =
+        partition_stale_and_out_of_range(repo, artifact_rel, map, checks);
     (kept, stale, past_eof)
 }
 

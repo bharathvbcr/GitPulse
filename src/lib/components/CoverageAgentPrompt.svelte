@@ -2,6 +2,7 @@
   import { onDestroy } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
   import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
+  import { diffCoverageStatusSummary } from "../coverage/explorer";
   import type { CoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
@@ -23,6 +24,7 @@
   } = $props();
 
   const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const liveVerificationStatus = $derived(diffCoverageStatusSummary(report?.diff_coverage));
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.
@@ -158,7 +160,7 @@
       <span class="text-textMuted">{PROVIDER_LABELS[recentSession.launcher]} session: {recentSession.status}</span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => { repoStore.setTerminalOpen(true); recentSession?.reveal(); }}>View agent session</button>
       <button type="button" class="gp-btn" data-size="sm" disabled={scanning} onclick={onRescan}><RefreshCw size={11} /> Rescan results</button>
-      <span class="text-textMuted">Session status does not verify coverage. Rescan after the report is written.</span>
+      <span role="status" class="text-textMuted" data-coverage-live-status>{liveVerificationStatus}</span>
     </div>
   {/if}
   {#if !repoPath}<p class="mt-1.5 text-meta text-textMuted">Open a repository to generate its coverage prompt.</p>{/if}

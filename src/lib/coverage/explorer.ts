@@ -1,13 +1,13 @@
-import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { ChangedFileCoverage, CoverageReport, DiffCoverageSummary, DiffCoverageVerdict, FileCoverageSummary } from "./types";
 
-export type CoverageFilter = "all" | "missed" | "below80";
+export type CoverageFilter = "all" | "missed" | "below80" | "agent_edits";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
 export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
   return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
-    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
+    && (filter === "all" || filter === "agent_edits" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
     .sort((a, b) => {
       if (sort !== "path") {
         const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);
@@ -17,6 +17,116 @@ export function filterCoverageFiles(files: readonly FileCoverageSummary[], query
       }
       return a.path.localeCompare(b.path);
     });
+}
+
+const VERDICT_RANK: Record<DiffCoverageVerdict, number> = {
+  stale: 0,
+  partial: 1,
+  unmeasured: 2,
+  verified: 3,
+};
+
+export function filterChangedCoverageFiles(
+  files: readonly ChangedFileCoverage[],
+  query: string,
+  language: string,
+  sort: CoverageSort,
+): ChangedFileCoverage[] {
+  const needle = query.trim().toLowerCase();
+  return files
+    .filter((file) => file.path.toLowerCase().includes(needle) && (!language || file.language === language))
+    .sort((a, b) => {
+      if (sort === "path") return a.path.localeCompare(b.path);
+      const rankDelta = VERDICT_RANK[a.verdict] - VERDICT_RANK[b.verdict];
+      if (rankDelta) return rankDelta;
+      if (sort === "missed") {
+        const missedDelta =
+          (b.changed_lines_found - b.changed_lines_hit) -
+          (a.changed_lines_found - a.changed_lines_hit);
+        if (missedDelta) return missedDelta;
+      } else {
+        const pctDelta = a.changed_percentage - b.changed_percentage;
+        if (pctDelta) return pctDelta;
+      }
+      return a.path.localeCompare(b.path);
+    });
+}
+
+/** Most recent `modified_at_ms` across non-skipped artifacts, or null when unavailable. */
+export function latestArtifactModifiedAtMs(report: CoverageReport | null): number | null {
+  if (!report) return null;
+  let latest: number | null = null;
+  for (const artifact of report.artifacts) {
+    if (artifact.skipped) continue;
+    const ts = artifact.modified_at_ms;
+    if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+      if (latest === null || ts > latest) latest = ts;
+    }
+  }
+  return latest;
+}
+
+/** Formats an artifact timestamp as a compact local time/date string. */
+export function formatArtifactTimestamp(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "Artifact age unknown";
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : date.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+export function diffVerdictLabel(verdict: DiffCoverageVerdict): string {
+  switch (verdict) {
+    case "verified":
+      return "Verified";
+    case "partial":
+      return "Partial";
+    case "stale":
+      return "Stale";
+    case "unmeasured":
+      return "Unmeasured";
+  }
+}
+
+export function diffVerdictTone(verdict: DiffCoverageVerdict): "ok" | "warn" | "danger" | "neutral" {
+  switch (verdict) {
+    case "verified":
+      return "ok";
+    case "partial":
+      return "warn";
+    case "stale":
+      return "danger";
+    case "unmeasured":
+      return "neutral";
+  }
+}
+
+/** Concise live verification status for the active repository's changed lines. */
+export function diffCoverageStatusSummary(summary: DiffCoverageSummary | null | undefined): string {
+  if (!summary || summary.files.length === 0) {
+    return "No uncommitted edits to verify. Watching coverage artifacts for live updates.";
+  }
+  if (summary.stale_files > 0) {
+    const noun = summary.stale_files === 1 ? "edited file has" : "edited files have";
+    return `${summary.stale_files} ${noun} stale coverage — updates automatically when a new report is written.`;
+  }
+  if (summary.partial_files > 0) {
+    const noun = summary.partial_files === 1 ? "file needs" : "files need";
+    return `Partial: ${summary.changed_lines_hit} of ${summary.changed_lines_found} edited lines hit (${summary.partial_files} ${noun} tests).`;
+  }
+  if (summary.verified_files > 0 && summary.unmeasured_files === 0) {
+    return `Verified: ${summary.changed_lines_hit} of ${summary.changed_lines_found} edited lines hit.`;
+  }
+  if (summary.verified_files > 0) {
+    return `${summary.changed_lines_hit} of ${summary.changed_lines_found} edited lines hit · ${summary.unmeasured_files} unmeasured.`;
+  }
+  const noun = summary.unmeasured_files === 1 ? "edited file is" : "edited files are";
+  return `${summary.unmeasured_files} ${noun} unmeasured — watching coverage artifacts for live updates.`;
 }
 
 /** Unknown/uninstrumented lines never become misses; navigation stays inside loaded source. */
