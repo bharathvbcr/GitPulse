@@ -3242,3 +3242,147 @@ fn w9w_a_plain_commit_in_a_windows_worktree_is_proved_to_run_there() {
         Target::Unknown
     );
 }
+
+fn ingest_codex_rollout(repo: &str, thread: &str, lines: &[String], idle: bool) {
+    let claude = tempfile::tempdir().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let path = codex
+        .path()
+        .join("2026")
+        .join("09")
+        .join("01")
+        .join(format!("rollout-2026-09-01T12-00-00-{thread}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    if idle {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("GITPULSE_TRANSCRIPT_ROOT", claude.path())
+        .set("GITPULSE_CODEX_TRANSCRIPT_ROOT", codex.path());
+    let out = crate::ingest::ingest_transcripts(repo);
+    assert_eq!(out.error, "", "{out:?}");
+}
+
+#[test]
+fn codex_succeeded_git_commit_links_as_inferred_from_command() {
+    let (_dir, repo) = repo_dir();
+    let t = t0();
+    let commit = sha(901);
+    let lines = vec![
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t),
+            "type": "session_meta",
+            "payload": { "id": "CODEX-THREAD-OK", "cwd": repo, "cli_version": "0.149.1" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_commit_ok",
+                "arguments": serde_json::json!({ "cmd": "git commit -m work", "workdir": repo }).to_string(),
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t + 3 * SEC),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_commit_ok",
+                "output": "Process exited with code 0\nOutput:\n[main abc] work\n",
+            }
+        })
+        .to_string(),
+    ];
+    ingest_codex_rollout(&repo, "CODEX-THREAD-OK", &lines, false);
+    reflog_row(&repo, None, &commit, "commit", t + SEC);
+
+    let got = link(&repo, &commit);
+    assert_eq!(got.basis, basis::INFERRED, "{got:?}");
+    assert_eq!(
+        got.session_id.as_deref(),
+        Some("CODEX-THREAD-OK"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn codex_errored_and_uncompleted_git_commits_do_not_link() {
+    // Errored Codex command (exit code 1) must never be credited with a commit.
+    let (_dir_err, repo_err) = repo_dir();
+    let t = t0();
+    let commit_err = sha(902);
+    let err_lines = vec![
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t),
+            "type": "session_meta",
+            "payload": { "id": "CODEX-THREAD-ERR", "cwd": repo_err, "cli_version": "0.149.1" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_commit_err",
+                "arguments": serde_json::json!({ "cmd": "git commit -m fail", "workdir": repo_err }).to_string(),
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t + 3 * SEC),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_commit_err",
+                "output": "Process exited with code 1\nOutput:\nhook failed\n",
+            }
+        })
+        .to_string(),
+    ];
+    ingest_codex_rollout(&repo_err, "CODEX-THREAD-ERR", &err_lines, false);
+    reflog_row(&repo_err, None, &commit_err, "commit", t + SEC);
+    let got_err = link(&repo_err, &commit_err);
+    assert_ne!(got_err.basis, basis::INFERRED, "{got_err:?}");
+    assert_eq!(got_err.session_id, None, "{got_err:?}");
+
+    // Uncompleted Codex command (flushed as Unobserved on idle) must never link.
+    let (_dir_unobs, repo_unobs) = repo_dir();
+    let commit_unobs = sha(903);
+    let unobs_lines = vec![
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t),
+            "type": "session_meta",
+            "payload": { "id": "CODEX-THREAD-UNOBS", "cwd": repo_unobs, "cli_version": "0.149.1" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": ids::iso8601_utc(t),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_commit_unobs",
+                "arguments": serde_json::json!({ "cmd": "git commit -m wip", "workdir": repo_unobs }).to_string(),
+            }
+        })
+        .to_string(),
+    ];
+    ingest_codex_rollout(&repo_unobs, "CODEX-THREAD-UNOBS", &unobs_lines, true);
+    reflog_row(&repo_unobs, None, &commit_unobs, "commit", t + SEC);
+    let got_unobs = link(&repo_unobs, &commit_unobs);
+    assert_ne!(got_unobs.basis, basis::INFERRED, "{got_unobs:?}");
+    assert_eq!(got_unobs.session_id, None, "{got_unobs:?}");
+}

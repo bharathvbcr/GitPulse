@@ -18,8 +18,11 @@
 //!   `custom_tool_call` `apply_patch`). A patch's edits are its `*** Add File:` /
 //!   `*** Update File:` / `*** Delete File:` / `*** Move to:` header lines.
 //! * `event_msg`, `compacted`, `world_state`, `inter_agent_communication_metadata`
-//!   and every other `response_item` (messages, reasoning, tool outputs, calls to
-//!   tools that change nothing) cannot hold a call.
+//!   and every other `response_item` (messages, reasoning, calls to tools that
+//!   change nothing) cannot hold a call. Tool output envelopes
+//!   (`function_call_output`, `custom_tool_call_output`,
+//!   `local_shell_call_output`) are paired with their pending calls to record
+//!   exit status and duration; output text itself is never extracted or kept.
 //!
 //! # Code mode is parsed, within bounds
 //!
@@ -43,12 +46,13 @@
 //! extracted; prompts, reasoning and prose are never kept.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
-use super::transcript::ToolCall;
+use super::transcript::{CallResult, LineOrigin, ToolCall, PENDING_MAX_AGE_MS};
 
 mod js;
 
@@ -154,7 +158,12 @@ fn first_line_is_session_meta(path: &Path) -> bool {
         .is_ok_and(|head| head.kind.as_deref() == Some("session_meta") && head.payload.is_some())
 }
 
-/// What a rollout's earlier lines said about the ones after them.
+/// The most calls waiting for their result at once. A call pushed out by a
+/// newer one is written unpaired, which the row says.
+const MAX_PENDING: usize = 256;
+
+/// What a rollout's earlier lines said about the ones after them, plus calls
+/// awaiting their tool output lines.
 #[derive(Default)]
 struct CodexParser {
     thread: String,
@@ -163,6 +172,9 @@ struct CodexParser {
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
+    line: Option<(u64, u64)>,
+    pending: VecDeque<ToolCall>,
+    newest_ms: Option<u64>,
 }
 
 /// The envelope, read without building the payload.
@@ -191,6 +203,20 @@ const CALL_NEEDLES: [&str; 3] = [
     "\"local_shell_call\"",
 ];
 
+/// Payload `type`s of a `response_item` that carry a tool output, matched as
+/// quoted JSON strings before deserializing.
+const OUTPUT_NEEDLES: [&str; 3] = [
+    "\"function_call_output\"",
+    "\"custom_tool_call_output\"",
+    "\"local_shell_call_output\"",
+];
+
+const OUTPUT_TYPES: [&str; 3] = [
+    "function_call_output",
+    "custom_tool_call_output",
+    "local_shell_call_output",
+];
+
 impl RecordParser for CodexParser {
     fn parse(&mut self, line: &str) -> Parsed {
         let Ok(head) = serde_json::from_str::<Head<'_>>(line) else {
@@ -208,7 +234,20 @@ impl RecordParser for CodexParser {
                 Parsed::skipped()
             }
             "response_item" => {
-                if !CALL_NEEDLES.iter().any(|needle| line.contains(needle)) {
+                let maybe_output = OUTPUT_NEEDLES.iter().any(|needle| line.contains(needle));
+                let maybe_call = CALL_NEEDLES.iter().any(|needle| line.contains(needle));
+                if !maybe_output && !maybe_call {
+                    return Parsed::nothing();
+                }
+                if maybe_output {
+                    if !maybe_call && self.pending.is_empty() {
+                        return Parsed::nothing();
+                    }
+                    if let Some(parsed) = self.try_output_in(line, head.timestamp.as_deref()) {
+                        return parsed;
+                    }
+                }
+                if !maybe_call {
                     return Parsed::nothing();
                 }
                 let Some(record) = parse_value(line) else {
@@ -225,6 +264,367 @@ impl RecordParser for CodexParser {
             other if INERT.contains(&other) => Parsed::nothing(),
             _ => Parsed::skipped(),
         }
+    }
+
+    fn locate(&mut self, offset: u64, digest: u64) {
+        self.line = Some((offset, digest));
+    }
+
+    fn held_from(&self) -> Option<u64> {
+        self.pending
+            .iter()
+            .filter_map(|call| call.origin.map(|o| o.offset))
+            .min()
+    }
+
+    fn finish(&mut self, give_up: bool) -> Parsed {
+        if !give_up {
+            return Parsed::nothing();
+        }
+        Parsed {
+            calls: self.pending.drain(..).collect(),
+            skipped: 0,
+        }
+    }
+}
+
+/// A tool-output `response_item` envelope, read only for `call_id` and error /
+/// exit-status signals; output text is inspected on the fly and never retained.
+#[derive(Deserialize)]
+struct OutputEnvelope<'a> {
+    #[serde(borrow)]
+    payload: OutputPayload<'a>,
+}
+
+#[derive(Deserialize)]
+struct OutputPayload<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(borrow, default)]
+    status: Option<Cow<'a, str>>,
+    #[serde(default)]
+    error: Option<OutputErrorFlag>,
+    #[serde(default)]
+    metadata: Option<OutputMetadata>,
+    #[serde(default)]
+    output: OutputSignal,
+}
+
+impl OutputPayload<'_> {
+    fn call_result(&self) -> CallResult {
+        if self.is_error == Some(true) || self.error.is_some_and(|flag| flag.0) {
+            return CallResult::Errored;
+        }
+        if let Some(code) = self
+            .exit_code
+            .or_else(|| self.metadata.and_then(|meta| meta.exit_code))
+        {
+            return if code == 0 {
+                CallResult::Succeeded
+            } else {
+                CallResult::Errored
+            };
+        }
+        if self.status.as_deref().is_some_and(is_error_status) {
+            return CallResult::Errored;
+        }
+        if self.output.errored {
+            CallResult::Errored
+        } else {
+            CallResult::Succeeded
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct OutputMetadata {
+    #[serde(default)]
+    exit_code: Option<i64>,
+}
+
+/// Whether an `error` field carries a truthy / non-empty error value, without
+/// retaining its text.
+#[derive(Clone, Copy, Default)]
+struct OutputErrorFlag(bool);
+
+impl<'de> Deserialize<'de> for OutputErrorFlag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Flag;
+        impl<'de> serde::de::Visitor<'de> for Flag {
+            type Value = OutputErrorFlag;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an optional error value")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(false))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(false))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(v))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(!v.trim().is_empty()))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(v != 0))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(v != 0))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OutputErrorFlag(v != 0.0))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut any = false;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    any = true;
+                }
+                Ok(OutputErrorFlag(any))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut any = false;
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {
+                    any = true;
+                }
+                Ok(OutputErrorFlag(any))
+            }
+        }
+        deserializer.deserialize_any(Flag)
+    }
+}
+
+/// Whether a tool output's `output` field indicates an error, read without
+/// retaining any command output text.
+#[derive(Clone, Copy, Default)]
+struct OutputSignal {
+    errored: bool,
+}
+
+#[derive(Deserialize)]
+struct OutputJson<'a> {
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(borrow, default)]
+    status: Option<Cow<'a, str>>,
+    #[serde(default)]
+    error: Option<OutputErrorFlag>,
+    #[serde(default)]
+    metadata: Option<OutputMetadata>,
+}
+
+impl OutputJson<'_> {
+    fn errored(&self) -> bool {
+        if self.is_error == Some(true)
+            || self.success == Some(false)
+            || self.error.is_some_and(|flag| flag.0)
+        {
+            return true;
+        }
+        if let Some(code) = self
+            .exit_code
+            .or_else(|| self.metadata.and_then(|meta| meta.exit_code))
+        {
+            return code != 0;
+        }
+        self.status.as_deref().is_some_and(is_error_status)
+    }
+}
+
+fn is_error_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "failed" | "error" | "errored" | "incomplete" | "cancelled" | "canceled"
+    )
+}
+
+/// Inspects a tool output string for exit status or error markers without
+/// storing or returning any of the text.
+fn text_output_errored(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<OutputJson<'_>>(trimmed) {
+            return parsed.errored();
+        }
+    }
+    // Check structured header lines emitted by Codex's exec_command / shell
+    // runner before the command's own stdout ("Output:").
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.eq_ignore_ascii_case("output:") {
+            break;
+        }
+        if let Some(code) = parse_exit_code_line(line) {
+            return code != 0;
+        }
+    }
+    // No explicit exit code header: look for known error prefixes on the
+    // output itself (e.g. failed apply_patch or timeout messages).
+    let lower_head = trimmed
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    lower_head.starts_with("error:")
+        || lower_head.starts_with("apply_patch verification failed")
+        || lower_head.starts_with("failed to apply patch")
+        || lower_head.starts_with("command timed out")
+        || lower_head.contains("timed out after")
+}
+
+fn parse_exit_code_line(line: &str) -> Option<i64> {
+    const PREFIXES: [&str; 4] = [
+        "process exited with code ",
+        "exit code: ",
+        "command exited with code ",
+        "command exited with status ",
+    ];
+    let lower = line.to_ascii_lowercase();
+    for prefix in PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let token = rest.split_whitespace().next()?;
+            return token
+                .trim_end_matches(['.', ',', ';', ')'])
+                .parse::<i64>()
+                .ok();
+        }
+    }
+    None
+}
+
+impl<'de> Deserialize<'de> for OutputSignal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Signal;
+        impl<'de> serde::de::Visitor<'de> for Signal {
+            type Value = OutputSignal;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a tool output payload")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(OutputSignal {
+                    errored: text_output_errored(text),
+                })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut errored = false;
+                while let Some(item) = seq.next_element::<OutputSignal>()? {
+                    errored |= item.errored;
+                }
+                Ok(OutputSignal { errored })
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut is_error = None;
+                let mut success = None;
+                let mut exit_code = None;
+                let mut meta_exit_code = None;
+                let mut error_flag = false;
+                let mut status_errored = false;
+                let mut text_errored = false;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "is_error" => is_error = map.next_value::<Option<bool>>()?,
+                        "success" => success = map.next_value::<Option<bool>>()?,
+                        "exit_code" => exit_code = map.next_value::<Option<i64>>()?,
+                        "metadata" => {
+                            meta_exit_code = map
+                                .next_value::<Option<OutputMetadata>>()?
+                                .and_then(|m| m.exit_code);
+                        }
+                        "error" => {
+                            error_flag |= map
+                                .next_value::<Option<OutputErrorFlag>>()?
+                                .is_some_and(|f| f.0);
+                        }
+                        "status" => {
+                            status_errored |= map
+                                .next_value::<Option<Cow<'de, str>>>()?
+                                .as_deref()
+                                .is_some_and(is_error_status);
+                        }
+                        "text" => {
+                            text_errored |= map.next_value::<OutputSignal>()?.errored;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let errored = if is_error == Some(true) || success == Some(false) || error_flag {
+                    true
+                } else if let Some(code) = exit_code.or(meta_exit_code) {
+                    code != 0
+                } else {
+                    status_errored || text_errored
+                };
+                Ok(OutputSignal { errored })
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutputSignal::default())
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutputSignal::default())
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OutputSignal::default())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OutputSignal::default())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OutputSignal::default())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OutputSignal::default())
+            }
+        }
+        deserializer.deserialize_any(Signal)
     }
 }
 
@@ -357,7 +757,83 @@ impl CodexParser {
         }
     }
 
-    fn calls_in(&self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
+    fn origin(&self, ordinal: usize) -> Option<LineOrigin> {
+        self.line.map(|(offset, digest)| LineOrigin {
+            offset,
+            ordinal,
+            digest,
+        })
+    }
+
+    fn note_time(&mut self, ts: &str) {
+        if let Some(at) = crate::ledger::ids::parse_event_time(ts) {
+            self.newest_ms = Some(self.newest_ms.map_or(at, |newest| newest.max(at)));
+        }
+    }
+
+    fn expire(&mut self) -> Vec<ToolCall> {
+        let mut out = Vec::new();
+        while self.pending.len() > MAX_PENDING {
+            out.extend(self.pending.pop_front());
+        }
+        if let Some(newest) = self.newest_ms {
+            let aged = |call: &ToolCall| {
+                crate::ledger::ids::parse_event_time(&call.ts_utc)
+                    .is_some_and(|at| newest.saturating_sub(at) > PENDING_MAX_AGE_MS)
+            };
+            while self.pending.front().is_some_and(aged) {
+                out.extend(self.pending.pop_front());
+            }
+        }
+        out
+    }
+
+    /// Pairs a tool output `response_item` with any pending calls that share
+    /// its `call_id`. Returns `None` when the payload's `type` is not an output
+    /// envelope (e.g. a tool call whose arguments mention an output type name).
+    fn try_output_in(&mut self, line: &str, timestamp: Option<&str>) -> Option<Parsed> {
+        let envelope = serde_json::from_str::<OutputEnvelope<'_>>(line).ok()?;
+        let kind = envelope.payload.kind.as_deref()?;
+        if !OUTPUT_TYPES.contains(&kind) {
+            return None;
+        }
+        let at_ms = timestamp.and_then(crate::ledger::ids::parse_event_time);
+        if let Some(at) = at_ms {
+            self.newest_ms = Some(self.newest_ms.map_or(at, |newest| newest.max(at)));
+        }
+        let mut out = Vec::new();
+        if let Some(call_id) = envelope
+            .payload
+            .call_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
+            let result = envelope.payload.call_result();
+            let mut remaining = VecDeque::with_capacity(self.pending.len());
+            while let Some(mut call) = self.pending.pop_front() {
+                if call.tool_use_id.as_deref() == Some(call_id) {
+                    call.result = result;
+                    call.duration_ms = at_ms
+                        .zip(crate::ledger::ids::parse_event_time(&call.ts_utc))
+                        .and_then(|(done, began)| {
+                            done.checked_sub(began)
+                                .and_then(|span| i64::try_from(span).ok())
+                        });
+                    out.push(call);
+                } else {
+                    remaining.push_back(call);
+                }
+            }
+            self.pending = remaining;
+        }
+        out.extend(self.expire());
+        Some(Parsed {
+            calls: out,
+            skipped: 0,
+        })
+    }
+
+    fn calls_in(&mut self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
         let Some(found) = scan_payload(payload) else {
             return Parsed::nothing();
         };
@@ -379,28 +855,39 @@ impl CodexParser {
                 i64::try_from(found.commands.len() + found.patched.len()).unwrap_or(i64::MAX);
             return parsed;
         };
-        let call =
-            |tool: &str, cwd: &str, file_path: Option<String>, command: Option<String>| ToolCall {
-                session_id: self.thread.clone(),
-                ts_utc: ts_utc.to_string(),
-                version: self.version.clone(),
-                cwd: cwd.to_string(),
-                git_branch: None,
-                tool: tool.to_string(),
-                file_path,
-                command,
-                ..ToolCall::default()
-            };
+        self.note_time(ts_utc);
+        let call_id = payload["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let mut built = Vec::with_capacity(found.commands.len() + found.patched.len());
+        let call = |tool: &str,
+                    cwd: &str,
+                    file_path: Option<String>,
+                    command: Option<String>,
+                    cwd_trusted: bool| ToolCall {
+            session_id: self.thread.clone(),
+            ts_utc: ts_utc.to_string(),
+            version: self.version.clone(),
+            cwd: cwd.to_string(),
+            git_branch: None,
+            tool: tool.to_string(),
+            file_path,
+            command,
+            tool_use_id: call_id.clone(),
+            cwd_trusted,
+            ..ToolCall::default()
+        };
         for command in found.commands {
-            // A relative workdir is relative to the turn's directory.
+            // A relative workdir is relative to the turn's directory; either
+            // way the directory came from session_meta, turn_context, or an
+            // explicit workdir, so it is known and trusted.
             let cwd = match command.workdir {
                 Some(dir) if super::transcript::is_absolute_text(&dir) => dir,
                 Some(dir) => format!("{}/{dir}", self.cwd.trim_end_matches('/')),
                 None => self.cwd.clone(),
             };
-            parsed
-                .calls
-                .push(call("Bash", &cwd, None, Some(command.cmd)));
+            built.push(call("Bash", &cwd, None, Some(command.cmd), true));
         }
         for path in found.patched {
             let absolute = if super::transcript::is_absolute_text(&path) {
@@ -408,10 +895,17 @@ impl CodexParser {
             } else {
                 format!("{}/{path}", self.cwd.trim_end_matches('/'))
             };
-            parsed
-                .calls
-                .push(call("Edit", &self.cwd, Some(absolute), None));
+            built.push(call("Edit", &self.cwd, Some(absolute), None, false));
         }
+        for (ordinal, mut call) in built.into_iter().enumerate() {
+            call.origin = self.origin(ordinal);
+            if call.tool_use_id.is_some() && call.origin.is_some() {
+                self.pending.push_back(call);
+            } else {
+                parsed.calls.push(call);
+            }
+        }
+        parsed.calls.extend(self.expire());
         parsed
     }
 }
@@ -672,5 +1166,239 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    fn feed(parser: &mut CodexParser, offset: u64, line: &str) -> Parsed {
+        parser.locate(offset, offset ^ 0x55aa);
+        parser.parse(line)
+    }
+
+    fn item(ts: &str, payload: serde_json::Value) -> String {
+        serde_json::json!({
+            "timestamp": ts,
+            "type": "response_item",
+            "payload": payload,
+        })
+        .to_string()
+    }
+
+    const T0: &str = "2026-09-01T12:00:00.000Z";
+    const T1: &str = "2026-09-01T12:00:01.500Z";
+    const T2: &str = "2026-09-01T12:00:03.250Z";
+
+    #[test]
+    fn exec_command_pairs_with_function_call_output_and_trusts_cwd() {
+        let mut parser = started();
+        let call = item(
+            T0,
+            serde_json::json!({
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_exec_1",
+                "arguments": serde_json::json!({ "cmd": "git commit -m fix" }).to_string(),
+            }),
+        );
+        let first = feed(&mut parser, 100, &call);
+        assert!(first.calls.is_empty(), "held until output arrives");
+        assert_eq!(parser.held_from(), Some(100));
+
+        // Even if stdout after "Output:" mentions "Error:", exit code 0 wins.
+        let output = item(
+            T1,
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_exec_1",
+                "output": "Chunk ID: 1\nWall time: 1.5s\nProcess exited with code 0\nOutput:\nError: harmless log line\n",
+            }),
+        );
+        let paired = feed(&mut parser, 250, &output);
+        assert_eq!(parser.held_from(), None);
+        assert_eq!(paired.calls.len(), 1);
+        let row = &paired.calls[0];
+        assert_eq!(row.tool, "Bash");
+        assert_eq!(row.command.as_deref(), Some("git commit -m fix"));
+        assert_eq!(row.cwd, "/repo");
+        assert!(row.cwd_trusted);
+        assert_eq!(row.tool_use_id.as_deref(), Some("call_exec_1"));
+        assert_eq!(row.result, CallResult::Succeeded);
+        assert_eq!(row.duration_ms, Some(1500));
+        assert_eq!(row.origin.map(|o| (o.offset, o.ordinal)), Some((100, 0)));
+    }
+
+    #[test]
+    fn exec_command_non_zero_exit_code_marks_call_errored() {
+        let mut parser = started();
+        let call = item(
+            T0,
+            serde_json::json!({
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_fail",
+                "arguments": serde_json::json!({ "cmd": "git commit -m fail", "workdir": "sub" }).to_string(),
+            }),
+        );
+        assert!(feed(&mut parser, 50, &call).calls.is_empty());
+        let output = item(
+            T1,
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_fail",
+                "output": "Process exited with code 1\nOutput:\nnothing to commit\n",
+            }),
+        );
+        let paired = feed(&mut parser, 180, &output);
+        assert_eq!(paired.calls.len(), 1);
+        let row = &paired.calls[0];
+        assert_eq!(row.cwd, "/repo/sub");
+        assert!(row.cwd_trusted);
+        assert_eq!(row.result, CallResult::Errored);
+        assert_eq!(row.duration_ms, Some(1500));
+    }
+
+    #[test]
+    fn shell_and_local_shell_call_pair_with_json_and_local_outputs() {
+        let mut parser = started();
+        let shell_call = item(
+            T0,
+            serde_json::json!({
+                "type": "function_call",
+                "name": "shell",
+                "call_id": "call_shell",
+                "arguments": serde_json::json!({
+                    "command": ["bash", "-lc", "cargo test"],
+                    "workdir": "/repo"
+                }).to_string(),
+            }),
+        );
+        let local_call = item(
+            T1,
+            serde_json::json!({
+                "type": "local_shell_call",
+                "call_id": "call_local",
+                "action": {
+                    "type": "exec",
+                    "command": ["git", "commit", "-m", "ok"],
+                    "working_directory": "/repo"
+                }
+            }),
+        );
+        assert!(feed(&mut parser, 100, &shell_call).calls.is_empty());
+        assert!(feed(&mut parser, 200, &local_call).calls.is_empty());
+        assert_eq!(parser.held_from(), Some(100));
+
+        // Local shell output arrives first (errored via metadata.exit_code).
+        let local_out = item(
+            T2,
+            serde_json::json!({
+                "type": "local_shell_call_output",
+                "call_id": "call_local",
+                "output": serde_json::json!({
+                    "output": "hook rejected",
+                    "metadata": { "exit_code": 1 }
+                }).to_string(),
+            }),
+        );
+        let p1 = feed(&mut parser, 300, &local_out);
+        assert_eq!(p1.calls.len(), 1);
+        assert_eq!(p1.calls[0].tool_use_id.as_deref(), Some("call_local"));
+        assert_eq!(p1.calls[0].result, CallResult::Errored);
+        assert_eq!(p1.calls[0].duration_ms, Some(1750));
+        assert!(p1.calls[0].cwd_trusted);
+        // Earlier call is still held.
+        assert_eq!(parser.held_from(), Some(100));
+
+        // Shell output arrives next (succeeded via metadata.exit_code == 0).
+        let shell_out = item(
+            T2,
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_shell",
+                "output": serde_json::json!({
+                    "output": "ok",
+                    "metadata": { "exit_code": 0 }
+                }).to_string(),
+            }),
+        );
+        let p2 = feed(&mut parser, 400, &shell_out);
+        assert_eq!(p2.calls.len(), 1);
+        assert_eq!(p2.calls[0].tool_use_id.as_deref(), Some("call_shell"));
+        assert_eq!(p2.calls[0].result, CallResult::Succeeded);
+        assert_eq!(p2.calls[0].duration_ms, Some(3250));
+        assert!(p2.calls[0].cwd_trusted);
+        assert_eq!(parser.held_from(), None);
+    }
+
+    #[test]
+    fn apply_patch_pairs_all_patched_files_with_custom_tool_call_output() {
+        let mut parser = started();
+        let patch_call = item(
+            T0,
+            serde_json::json!({
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "call_id": "call_patch",
+                "input": "*** Begin Patch\n*** Update File: a.rs\n+x\n*** Add File: b.rs\n+y\n*** End Patch",
+            }),
+        );
+        assert!(feed(&mut parser, 120, &patch_call).calls.is_empty());
+        assert_eq!(parser.held_from(), Some(120));
+
+        let patch_out = item(
+            T1,
+            serde_json::json!({
+                "type": "custom_tool_call_output",
+                "call_id": "call_patch",
+                "output": serde_json::json!({
+                    "output": "Success. Updated 2 files",
+                    "metadata": { "exit_code": 0 }
+                }).to_string(),
+            }),
+        );
+        let paired = feed(&mut parser, 300, &patch_out);
+        assert_eq!(parser.held_from(), None);
+        assert_eq!(paired.calls.len(), 2);
+        assert_eq!(paired.calls[0].file_path.as_deref(), Some("/repo/a.rs"));
+        assert_eq!(paired.calls[1].file_path.as_deref(), Some("/repo/b.rs"));
+        assert_eq!(
+            paired.calls[0].origin.map(|o| (o.offset, o.ordinal)),
+            Some((120, 0))
+        );
+        assert_eq!(
+            paired.calls[1].origin.map(|o| (o.offset, o.ordinal)),
+            Some((120, 1))
+        );
+        for row in &paired.calls {
+            assert_eq!(row.result, CallResult::Succeeded);
+            assert_eq!(row.duration_ms, Some(1500));
+            assert_eq!(row.tool_use_id.as_deref(), Some("call_patch"));
+        }
+    }
+
+    #[test]
+    fn finish_retains_pending_calls_until_give_up_and_then_emits_unobserved() {
+        let mut parser = started();
+        let call = item(
+            T0,
+            serde_json::json!({
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_unfinished",
+                "arguments": serde_json::json!({ "cmd": "git commit -m wip" }).to_string(),
+            }),
+        );
+        assert!(feed(&mut parser, 80, &call).calls.is_empty());
+        assert_eq!(parser.held_from(), Some(80));
+        assert!(parser.finish(false).calls.is_empty());
+        assert_eq!(parser.held_from(), Some(80));
+
+        let flushed = parser.finish(true);
+        assert_eq!(parser.held_from(), None);
+        assert_eq!(flushed.calls.len(), 1);
+        assert_eq!(flushed.calls[0].result, CallResult::Unobserved);
+        assert_eq!(flushed.calls[0].duration_ms, None);
+        assert_eq!(
+            flushed.calls[0].tool_use_id.as_deref(),
+            Some("call_unfinished")
+        );
     }
 }

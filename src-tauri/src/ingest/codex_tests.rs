@@ -156,14 +156,26 @@ fn rollout_path(root: &std::path::Path, thread: &str) -> std::path::PathBuf {
         .join(format!("rollout-2026-09-01T12-00-00-{thread}.jsonl"))
 }
 
+fn set_idle_mtime(path: &std::path::Path, age_secs: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
 fn write_lines(path: &std::path::Path, lines: &[String]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    set_idle_mtime(path, 3600);
 }
 
 fn append_text(path: &std::path::Path, text: &str) {
     let mut file = std::fs::File::options().append(true).open(path).unwrap();
     std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    set_idle_mtime(path, 3500);
 }
 
 fn rows(ledger_repo: &str) -> Vec<ledger::LedgerEvent> {
@@ -870,6 +882,69 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
         default.starts_with(crate::test_support::env::hermetic::root()),
         "{default:?} is outside the hermetic root"
     );
+}
+
+#[test]
+fn a_fresh_codex_call_holds_its_cursor_until_its_output_arrives_and_never_persists_output_text() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "THREAD-PAIR");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // Pass 1: fresh rollout with only the call line (mtime = now, so not idle).
+    let initial = [
+        session_meta("THREAD-PAIR", repo),
+        run(1, "cargo test", repo),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path, initial).unwrap();
+
+    let first = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(
+        first.recorded, 0,
+        "call should be held awaiting output: {first:?}"
+    );
+    assert!(rows(repo).is_empty());
+
+    // Pass 2: output line arrives 3 seconds after the call.
+    let output = envelope(
+        4,
+        "response_item",
+        serde_json::json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "Process exited with code 0\nOutput:\nSECRET-OUTPUT-NEVER-STORED\n",
+        }),
+    );
+    let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, format!("{output}\n").as_bytes()).unwrap();
+
+    let second = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(
+        second.recorded, 1,
+        "paired call should now record: {second:?}"
+    );
+    let recorded = rows(repo);
+    assert_eq!(recorded.len(), 1);
+    let row = &recorded[0];
+    assert_eq!(row.outcome, "ok");
+    assert_eq!(row.duration_ms, Some(3000));
+    let detail_raw = row.detail_json.as_deref().unwrap();
+    assert!(
+        !detail_raw.contains("SECRET-OUTPUT-NEVER-STORED"),
+        "tool output text must never be persisted: {detail_raw}"
+    );
+    let detail: serde_json::Value = serde_json::from_str(detail_raw).unwrap();
+    assert_eq!(detail["result"], "ok");
+    assert_eq!(detail["tool_use_id"], "call_1");
+    assert_eq!(detail["cwd_trusted"], true);
 }
 
 mod adv2_w4l1;
