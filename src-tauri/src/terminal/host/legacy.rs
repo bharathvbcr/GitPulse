@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 /// dialect module (`compat_v4`); protocol 5 shares the exact stage-1 frame
 /// subset (`Hello`, `List`, `Kill`, `Transcript`, `Retire`) with v4. Protocol 5
 /// is also what a pre-rename `gitpulse-ptyd` found in `legacy_dir()` speaks.
-pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, 5];
+pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, 5, 6];
 
 /// How long `Hello` and a read (`List`, `Transcript`) may take; `Kill` gets
 /// half as long again, because the host waits for the process to go.

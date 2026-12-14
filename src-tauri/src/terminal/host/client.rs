@@ -32,6 +32,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+/// Environment variables scrubbed from `waylode-ptyd` on autostart so a host
+/// spawned from inside an agent session never leaks parent agent identity into
+/// unrelated user terminals (`herdr-core#86`).
+pub const AUTOSTART_SCRUBBED_ENV: &[&str] = &[
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "WAYLODE_RUN_ID",
+    "GITPULSE_RUN_ID",
+];
+
+/// Removes [`AUTOSTART_SCRUBBED_ENV`] from a `waylode-ptyd` launch command.
+pub(crate) fn apply_autostart_env_scrub(command: &mut std::process::Command) {
+    for var in AUTOSTART_SCRUBBED_ENV {
+        command.env_remove(var);
+    }
+}
+
 /// What a call that lost its connection is told.
 const LOST: &str = "The connection to the terminal host was lost; the terminal kept running there.";
 /// What a connect that the app's quit overtook is told.
@@ -75,6 +93,12 @@ const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::from_secs(8),
     Duration::from_secs(15),
 ];
+/// Capped slow polling interval used after the initial `RECONNECT_DELAYS`
+/// backoff window is exhausted.
+const RECONNECT_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+/// Trouble message recorded when the initial fast reconnect backoff is
+/// exhausted and background slow polling begins.
+const RECONNECT_TROUBLE: &str = "Lost connection to the terminal host; retrying in the background.";
 
 /// Bounded +/-20% jitter applied to non-zero reconnect delays.
 fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
@@ -144,15 +168,14 @@ struct Connection {
     closed: AtomicBool,
     /// The host's pid, from its hello; 0 until it has answered.
     host_pid: std::sync::atomic::AtomicU32,
-    /// Frames the reader has queued for delivery, and how many the delivery
-    /// thread has finished. A reply is resolved on the reader, so a call
-    /// whose answer must not overtake what the host sent before it (an
-    /// attach, whose replay comes first) waits for delivery to catch up.
-    queued: AtomicU64,
-    delivered: Mutex<u64>,
+    /// Frames the reader has queued for delivery, by sequence number, and
+    /// which of them a delivery lane has not finished. A reply is resolved on
+    /// the reader, so a call whose answer must not overtake what the host sent
+    /// before it (an attach, whose replay comes first) waits until every frame
+    /// numbered before its answer has been delivered. Lanes finish out of
+    /// order with each other, so this is a set and not a count.
+    delivery: Mutex<Delivery>,
     caught_up: std::sync::Condvar,
-    /// The delivery thread, which never waits on itself.
-    delivery: std::sync::OnceLock<std::thread::ThreadId>,
     /// What the deadline sweeper sleeps on, with `pending`'s lock.
     sweep_wake: std::sync::Condvar,
     /// When the sweeper next wakes of its own accord, in milliseconds after
@@ -162,6 +185,21 @@ struct Connection {
     epoch: Instant,
     /// How many times the sweeper has looked. Idle, that is almost never.
     sweeps: AtomicU64,
+}
+
+/// See [`Connection::delivery`].
+#[derive(Default)]
+struct Delivery {
+    /// The number the next queued frame gets.
+    next: u64,
+    /// Queued and not yet delivered.
+    in_flight: std::collections::BTreeSet<u64>,
+}
+
+thread_local! {
+    /// Set on a delivery lane, which never waits for delivery to catch up:
+    /// its own frame is one of those it would wait for.
+    static IN_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -178,10 +216,8 @@ impl Connection {
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
-            queued: AtomicU64::new(0),
-            delivered: Mutex::new(0),
+            delivery: Mutex::default(),
             caught_up: std::sync::Condvar::new(),
-            delivery: std::sync::OnceLock::new(),
             sweep_wake: std::sync::Condvar::new(),
             sweep_at_ms: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -253,18 +289,25 @@ impl Connection {
         within: Duration,
     ) -> Result<serde_json::Value, String> {
         let answer = self.call(request, payload, within)?;
-        if self.delivery.get() != Some(&std::thread::current().id()) {
-            let target = self.queued.load(Ordering::Acquire);
+        if !IN_DELIVERY.with(std::cell::Cell::get) {
             let deadline = Instant::now() + within;
-            let mut delivered = lock(&self.delivered);
-            while *delivered < target && !self.is_closed() {
+            let mut delivery = lock(&self.delivery);
+            // Every frame the reader queued before it resolved this answer is
+            // numbered below `target`.
+            let target = delivery.next;
+            while delivery
+                .in_flight
+                .first()
+                .is_some_and(|oldest| *oldest < target)
+                && !self.is_closed()
+            {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err("The terminal host answered, but what it sent first was not delivered in time.".into());
                 }
-                delivered = self
+                delivery = self
                     .caught_up
-                    .wait_timeout(delivered, left.min(SWEEP_EVERY))
+                    .wait_timeout(delivery, left.min(SWEEP_EVERY))
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
@@ -272,8 +315,24 @@ impl Connection {
         Ok(answer)
     }
 
-    fn mark_delivered(&self) {
-        *lock(&self.delivered) += 1;
+    /// Numbers a frame the reader is queueing for delivery.
+    fn queue_frame(&self) -> u64 {
+        let mut delivery = lock(&self.delivery);
+        let seq = delivery.next;
+        delivery.next += 1;
+        delivery.in_flight.insert(seq);
+        seq
+    }
+
+    /// How many queued frames have been delivered, in any order.
+    #[cfg(test)]
+    fn delivered(&self) -> u64 {
+        let delivery = lock(&self.delivery);
+        delivery.next - delivery.in_flight.len() as u64
+    }
+
+    fn mark_delivered(&self, seq: u64) {
+        lock(&self.delivery).in_flight.remove(&seq);
         self.caught_up.notify_all();
     }
 
@@ -517,6 +576,9 @@ struct Inner {
     /// Sessions whose exit a reporter is recording now: the claim
     /// `record_exit` makes before it runs any bookkeeping.
     recording: Mutex<HashSet<String>>,
+    /// Asks the session ledger whether an adopted session id is a remote
+    /// runner tab so restart adoption marks `RUNNER_TABS` before alerts arrive.
+    runner_lookup: Mutex<Option<RunnerLookup>>,
     /// Every session the host holds has a proxy here: set once a connection
     /// has listed them. Until then, whether a run's terminal is held is not
     /// known, and is answered as held.
@@ -549,6 +611,9 @@ struct Inner {
     #[cfg(test)]
     adopt_seam: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+
+/// Predicate asked on adoption to restore `RUNNER_TABS` from the durable ledger.
+pub(crate) type RunnerLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The app's handle on the terminal host. Cheap to clone.
 #[derive(Clone)]
@@ -595,6 +660,7 @@ impl HostClient {
                 adopter: Mutex::default(),
                 ended: Mutex::default(),
                 recording: Mutex::default(),
+                runner_lookup: Mutex::default(),
                 adopted: AtomicBool::new(false),
                 limit: AtomicUsize::new(0),
                 stall_ms: AtomicU64::new(0),
@@ -636,6 +702,7 @@ impl HostClient {
                 adopter: Mutex::default(),
                 ended: Mutex::default(),
                 recording: Mutex::default(),
+                runner_lookup: Mutex::default(),
                 adopted: AtomicBool::new(false),
                 limit: AtomicUsize::new(0),
                 stall_ms: AtomicU64::new(0),
@@ -674,6 +741,7 @@ impl HostClient {
                 adopter: Mutex::default(),
                 ended: Mutex::default(),
                 recording: Mutex::default(),
+                runner_lookup: Mutex::default(),
                 adopted: AtomicBool::new(false),
                 limit: AtomicUsize::new(0),
                 stall_ms: AtomicU64::new(0),
@@ -702,6 +770,12 @@ impl HostClient {
     /// How a task run whose observer died with an earlier app is observed.
     pub(crate) fn set_adopter(&self, adopter: Adopter) {
         *lock(&self.inner.adopter) = Some(adopter);
+    }
+
+    /// Tells the host client how to check whether an adopted session belongs to a
+    /// remote runner so restart adoption re-marks runner tabs before notices arrive.
+    pub(crate) fn set_runner_lookup(&self, lookup: RunnerLookup) {
+        *lock(&self.inner.runner_lookup) = Some(lookup);
     }
 
     /// What is wrong with the host, if anything: version skew, a host that
@@ -872,7 +946,13 @@ impl HostClient {
             .starting
             .insert(session.clone(), Instant::now());
         let reply = conn
-            .call(Request::Spawn { request }, &[], SPAWN_DEADLINE)
+            .call(
+                Request::Spawn {
+                    request: Box::new(request),
+                },
+                &[],
+                SPAWN_DEADLINE,
+            )
             .and_then(|value| {
                 serde_json::from_value::<SpawnReply>(value).map_err(|e| {
                     format!("The terminal host answered in a form this app cannot read: {e}")
@@ -946,16 +1026,51 @@ impl HostClient {
         self.write_blocking_with_origin(session, bytes, crate::terminal::InputOrigin::Human)
     }
 
+    /// Types `bytes` into `session` with explicit [`proto`] flags (such as
+    /// [`proto::AUTOMATIC_INPUT`]); automatic input is not a human's.
+    pub fn write_blocking_with_flags(
+        &self,
+        session: &str,
+        bytes: &[u8],
+        flags: u32,
+    ) -> Result<(), String> {
+        let origin = if flags & proto::AUTOMATIC_INPUT != 0 {
+            crate::terminal::InputOrigin::Orchestrator
+        } else {
+            crate::terminal::InputOrigin::Human
+        };
+        self.write_with(session, bytes, flags, origin)
+    }
+
+    /// Types `bytes` into `session` on behalf of `origin`: anything but a human
+    /// is sent tagged [`proto::AUTOMATIC_INPUT`].
     pub(crate) fn write_blocking_with_origin(
         &self,
         session: &str,
         bytes: &[u8],
         origin: crate::terminal::InputOrigin,
     ) -> Result<(), String> {
+        let flags = match origin {
+            crate::terminal::InputOrigin::Human => 0,
+            crate::terminal::InputOrigin::Orchestrator | crate::terminal::InputOrigin::PeerWake => {
+                proto::AUTOMATIC_INPUT
+            }
+        };
+        self.write_with(session, bytes, flags, origin)
+    }
+
+    fn write_with(
+        &self,
+        session: &str,
+        bytes: &[u8],
+        flags: u32,
+        origin: crate::terminal::InputOrigin,
+    ) -> Result<(), String> {
         self.conn()?
             .call(
                 Request::Write {
                     session: session.to_owned(),
+                    flags,
                 },
                 bytes,
                 CALL_DEADLINE,
@@ -967,6 +1082,13 @@ impl HostClient {
             .orchestration
             .note_input_with_origin(session, bytes, origin);
         Ok(())
+    }
+
+    /// Types automated/orchestrated bytes into `session` tagged with
+    /// [`proto::AUTOMATIC_INPUT`] so the host never treats them as human typing
+    /// or clears attention badges.
+    pub fn write_automatic(&self, session: &str, bytes: &[u8]) -> Result<(), String> {
+        self.write_blocking_with_flags(session, bytes, proto::AUTOMATIC_INPUT)
     }
 
     /// Resizes `session`'s PTY and keeps the app's headless `vt100` parser in sync.
@@ -1242,13 +1364,14 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_viewed) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
+            let was_viewed = proxy.viewed;
             proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            (id.clone(), proxy.output.clone(), was_viewed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1272,10 +1395,22 @@ impl HostClient {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = was_viewed;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = was_viewed;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1476,6 +1611,11 @@ impl Inner {
         }
     }
 
+    fn clear_trouble(&self, trouble: &str) {
+        let mut list = lock(&self.trouble);
+        list.retain(|entry| entry != trouble);
+    }
+
     /// Waits until `done` holds of the proxies, or `within` passes.
     fn wait_until(&self, within: Duration, done: impl Fn(&HashMap<String, Proxy>) -> bool) -> bool {
         let deadline = Instant::now() + within;
@@ -1635,6 +1775,7 @@ impl Inner {
             }
             return Err(trouble);
         }
+        self.clear_trouble(RECONNECT_TROUBLE);
         self.probe_other_protocols();
         if let Some(events) = self.events() {
             events.host_adopted();
@@ -2104,7 +2245,14 @@ impl Inner {
     }
 
     fn output(&self, conn: &Connection, session: &str, bytes: &[u8]) {
+        // To the view first, then into this session's screen model. Parsing is
+        // most of a chunk's cost here (a full 64 KiB chunk is milliseconds of
+        // vt100 work), and the view need not wait for it.
+        self.deliver_output(conn, session, bytes);
         self.orchestration.observe_output_from_host(session, bytes);
+    }
+
+    fn deliver_output(&self, conn: &Connection, session: &str, bytes: &[u8]) {
         let target = lock(&self.proxies)
             .get(session)
             .map(|p| (p.output.clone(), p.failing.clone()));
@@ -2164,8 +2312,10 @@ impl Inner {
         let requests = crate::terminal::cursor_query::count(bytes);
         if let Some(report) = crate::terminal::cursor_query::report_for(requests) {
             if !answering {
+                // The app's own answer, not a person's keystroke.
                 let request = Request::Write {
                     session: session.to_owned(),
+                    flags: proto::AUTOMATIC_INPUT,
                 };
                 if let Err(error) = conn.send(request, &report, None) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");
@@ -2221,6 +2371,7 @@ impl Inner {
             HostFrame::Reply { id, .. } => {
                 log::warn!(target: "terminal", "reply {id} reached delivery; it is answered on the reader");
             }
+            HostFrame::TranscriptAdvanced { .. } => {}
         }
     }
 
@@ -2267,9 +2418,27 @@ impl Inner {
     }
 
     /// One attempt after each of `delays`, until one connects and adopts.
-    /// `retry`: an attempt whose listing fails starts the adoption retry.
+    /// `retry`: an attempt whose listing fails starts the adoption retry, and
+    /// exhausting `delays` records trouble and continues slow-interval polling
+    /// until reconnected or the app is leaving.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
+        self.reconnect_with_slow_interval(delays, retry, RECONNECT_SLOW_INTERVAL);
+    }
+
+    fn is_vouched_live(&self) -> bool {
+        self.current().is_some() && lock(&self.vouched).live
+    }
+
+    fn reconnect_with_slow_interval(
+        self: &Arc<Self>,
+        delays: &[Duration],
+        retry: bool,
+        slow_interval: Duration,
+    ) {
         for (attempt, delay) in delays.iter().enumerate() {
+            if self.is_vouched_live() {
+                return;
+            }
             let wait = if retry {
                 jittered_reconnect_delay(*delay, attempt)
             } else {
@@ -2278,12 +2447,47 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
+            if self.is_vouched_live() {
+                return;
+            }
             match self.connect(retry) {
                 Ok(_) => return,
                 Err(error) => {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+        if !retry || self.leaving.load(Ordering::Acquire) || self.is_vouched_live() {
+            return;
+        }
+        self.note_trouble(RECONNECT_TROUBLE.to_owned());
+        let mut attempt = delays.len();
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            let wait = jittered_reconnect_delay(slow_interval, attempt);
+            if !self.sleep_unless_leaving(wait) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            match self.connect(true) {
+                Ok(_) => {
+                    self.clear_trouble(RECONNECT_TROUBLE);
+                    return;
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "terminal host reconnect failed: {error}");
+                }
+            }
+            attempt = attempt.wrapping_add(1);
         }
     }
 
@@ -2363,6 +2567,7 @@ impl Inner {
                 .map_err(|e| format!("{}: {e}", log_path.display()))?
         };
         let mut command = std::process::Command::new(&binary);
+        apply_autostart_env_scrub(&mut command);
         command.arg("--dir").arg(&self.config.dir);
         if let Some(dir) = &self.config.log_dir {
             command.env(crate::logging::LOG_DIR_ENV, dir);
@@ -2677,43 +2882,127 @@ fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, 
 /// that answers output with a call to the host (an acknowledgement, a write)
 /// then waits on a reply this thread is free to read; done here, it would wait
 /// on itself.
-fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
-    let (deliver, deliveries) = mpsc::channel::<(HostFrame, Vec<u8>)>();
-    let delivering = {
-        let (inner, conn) = (inner.clone(), conn.clone());
-        crate::supervisor::spawn_one_of_many(
+/// One frame on its way to a delivery lane, with its number on the connection.
+type Queued = (u64, HostFrame, Vec<u8>);
+
+/// How long a delivery lane with nothing to do waits before it ends. A session
+/// that prints again after that gets a new lane.
+const LANE_IDLE: Duration = Duration::from_secs(5);
+
+/// Which lane delivers `frame`: its session's, so one session's frames stay
+/// in order, or the shared lane for frames that belong to none.
+fn lane_of(frame: &HostFrame) -> &str {
+    match frame {
+        HostFrame::Output { session } | HostFrame::End { session } => session,
+        HostFrame::Loss { loss } => &loss.id,
+        HostFrame::Exit { ended } => &ended.payload.id,
+        HostFrame::Notice { .. }
+        | HostFrame::ScanDrops { .. }
+        | HostFrame::Reply { .. }
+        | HostFrame::TranscriptAdvanced { .. } => "",
+    }
+}
+
+/// The delivery lanes of one connection, by session.
+///
+/// There used to be one delivery thread for every session's frames, in the
+/// order they arrived. Delivering an output frame includes feeding it to the
+/// session's screen model (`observe_output_from_host`), which for a full 64
+/// KiB frame is milliseconds of vt100 parsing, so a session printing fast
+/// queued a credit window of its frames (512 KiB, 8 frames) ahead of every
+/// other session: a key typed in a quiet terminal was echoed only after
+/// another terminal's backlog had been parsed. Each session now has a lane of
+/// its own. Its frames keep their order; other sessions' do not wait for them.
+struct Lanes {
+    inner: Weak<Inner>,
+    conn: Arc<Connection>,
+    senders: Mutex<HashMap<String, mpsc::Sender<Queued>>>,
+}
+
+impl Lanes {
+    fn send(self: &Arc<Self>, item: Queued) {
+        let key = lane_of(&item.1).to_owned();
+        let mut senders = lock(&self.senders);
+        let item = match senders.get(&key) {
+            Some(lane) => match lane.send(item) {
+                Ok(()) => return,
+                // The lane ended between its last frame and this one.
+                Err(mpsc::SendError(item)) => item,
+            },
+            None => item,
+        };
+        let (sender, receiver) = mpsc::channel::<Queued>();
+        let lanes = self.clone();
+        let lane_key = key.clone();
+        let started = crate::supervisor::spawn_one_of_many(
             "terminal-host-delivery",
             "terminal host delivery",
-            move || {
-                let _ = conn.delivery.set(std::thread::current().id());
-                for (frame, payload) in deliveries {
-                    let Some(inner) = inner.upgrade() else {
-                        break;
-                    };
-                    if let Err(panic) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            inner.deliver(&conn, frame, &payload);
-                        }))
-                    {
-                        crate::supervisor::note_stopped(
-                            "terminal host delivery frame panic",
-                            panic.as_ref(),
-                        );
-                    }
-                    conn.mark_delivered();
-                }
-            },
-        )
-    };
-    if let Err(error) = delivering {
-        log::error!(target: "terminal", "the terminal host connection could not deliver output: {error}");
-        if let Some(inner) = inner.upgrade() {
-            inner.lost(&conn);
-        } else {
-            conn.close();
+            move || lanes.run(&lane_key, receiver),
+        );
+        match started {
+            Ok(_) => {
+                let _ = sender.send(item);
+                senders.insert(key, sender);
+            }
+            Err(error) => {
+                // No thread for a lane: this frame is delivered here, so it is
+                // neither lost nor reordered (no lane holds this session).
+                drop(senders);
+                log::warn!(target: "terminal", "a terminal delivery lane could not start; delivering on the reader: {error}");
+                IN_DELIVERY.with(|flag| flag.set(true));
+                self.deliver(item);
+                IN_DELIVERY.with(|flag| flag.set(false));
+            }
         }
-        return;
     }
+
+    fn run(&self, key: &str, frames: mpsc::Receiver<Queued>) {
+        IN_DELIVERY.with(|flag| flag.set(true));
+        loop {
+            match frames.recv_timeout(LANE_IDLE) {
+                Ok(item) => self.deliver(item),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Leave only with nothing queued, decided under the lock
+                    // the reader sends under, so no frame is sent to a lane
+                    // that has gone.
+                    let mut senders = lock(&self.senders);
+                    match frames.try_recv() {
+                        Ok(item) => {
+                            drop(senders);
+                            self.deliver(item);
+                        }
+                        Err(_) => {
+                            senders.remove(key);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn deliver(&self, (seq, frame, payload): Queued) {
+        if let Some(inner) = self.inner.upgrade() {
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inner.deliver(&self.conn, frame, &payload);
+            })) {
+                crate::supervisor::note_stopped(
+                    "terminal host delivery frame panic",
+                    panic.as_ref(),
+                );
+            }
+        }
+        self.conn.mark_delivered(seq);
+    }
+}
+
+fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
+    let lanes = Arc::new(Lanes {
+        inner: inner.clone(),
+        conn: conn.clone(),
+        senders: Mutex::default(),
+    });
     loop {
         let frame = match proto::read_frame(&mut reader) {
             Ok(Some(frame)) => frame,
@@ -2735,10 +3024,8 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
                 },
             ),
             Ok(frame) => {
-                conn.queued.fetch_add(1, Ordering::AcqRel);
-                if deliver.send((frame, payload)).is_err() {
-                    break;
-                }
+                let seq = conn.queue_frame();
+                lanes.send((seq, frame, payload));
             }
             Err(error) => {
                 log::warn!(target: "terminal", "the terminal host sent a frame this app cannot read; disconnecting: {error}");
@@ -2746,8 +3033,9 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
             }
         }
     }
-    // What was read is still delivered; the delivery thread ends after it.
-    drop(deliver);
+    // What was read is still delivered: each lane ends once it has delivered
+    // what it holds and its sender is gone.
+    lock(&lanes.senders).clear();
     if let Some(inner) = inner.upgrade() {
         inner.lost(&conn);
     } else {

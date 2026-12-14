@@ -231,6 +231,8 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: shared.sessions.lock().unwrap().len(),
+                    negotiated_protocol: None,
+                    granted_capabilities: None,
                 })
                 .unwrap())
             }
@@ -266,6 +268,8 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                             name: None,
                             quiet_ms: None,
                             protected: false,
+                            runner: None,
+                            runner_session_id: None,
                             isolation: None,
                         })
                         .collect();
@@ -389,6 +393,7 @@ fn spawn_request(session: &str) -> SpawnRequest {
         child_launcher: None,
         child_title: None,
         token_hash_hex: None,
+        secret_env: Vec::new(),
         isolation: None,
     }
 }

@@ -50,6 +50,7 @@
 //! the marker nor a note says its end may be missing (the host that wrote it
 //! died, or was killed, mid-session) instead of answering as if it were whole.
 
+use super::proto::{TranscriptRangeChunk, TranscriptRangeRead};
 use crate::terminal::ring::Tap;
 use crate::terminal::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -256,6 +257,12 @@ struct Inner {
     failures: Mutex<HashMap<String, String>>,
     /// Monotonic content bytes written per session stem during this host's life.
     written: Mutex<HashMap<String, u64>>,
+    /// Optional callback invoked after new bytes are appended to a session's
+    /// log, passing `(session_id, new_monotonic_offset)`.
+    on_advance: Option<AdvanceCallback>,
+    /// Sessions launched with secrets from the vault: what the writer removes
+    /// from their output before it reaches the disk.
+    scrubbers: Mutex<HashMap<String, Scrubber>>,
     /// A session whose next data write panics, for the test of what that costs.
     #[cfg(test)]
     panic_on: Mutex<Option<String>>,
@@ -263,6 +270,75 @@ struct Inner {
     /// the marker's operation already taken from the queue.
     #[cfg(test)]
     gap_hold: Mutex<()>,
+}
+
+/// Callback invoked whenever a session's monotonic byte offset advances on disk.
+pub(super) type AdvanceCallback = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+/// The shortest secret the writer scrubs. Shorter values are indistinguishable
+/// from ordinary output.
+pub(super) const MIN_SCRUBBED_SECRET: usize = 8;
+
+/// What replaces a secret in a transcript.
+const SCRUBBED: &[u8] = b"[vault secret]";
+
+/// Removes a session's vault secrets from its output stream. A secret can
+/// straddle two chunks, so the end of a chunk that could still become one is
+/// held back until the next chunk decides, and what is still held when the
+/// session ends is written as the marker.
+struct Scrubber {
+    secrets: Vec<Vec<u8>>,
+    held: Vec<u8>,
+}
+
+impl Scrubber {
+    fn new(secrets: Vec<Vec<u8>>) -> Option<Self> {
+        let mut secrets: Vec<Vec<u8>> = secrets
+            .into_iter()
+            .filter(|secret| secret.len() >= MIN_SCRUBBED_SECRET)
+            .collect();
+        if secrets.is_empty() {
+            return None;
+        }
+        // Longest first, so a secret that contains another is replaced whole.
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.dedup();
+        Some(Self {
+            secrets,
+            held: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut buffer = std::mem::take(&mut self.held);
+        buffer.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(buffer.len());
+        let mut at = 0;
+        while at < buffer.len() {
+            let rest = &buffer[at..];
+            if let Some(secret) = self.secrets.iter().find(|s| rest.starts_with(s)) {
+                out.extend_from_slice(SCRUBBED);
+                at += secret.len();
+            } else if self
+                .secrets
+                .iter()
+                .any(|s| s.len() > rest.len() && s.starts_with(rest))
+            {
+                // The rest of this chunk is the start of a secret that has not
+                // finished arriving.
+                break;
+            } else {
+                out.push(buffer[at]);
+                at += 1;
+            }
+        }
+        self.held = buffer[at..].to_vec();
+        out
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.held.is_empty()).then(|| SCRUBBED.to_vec())
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -297,7 +373,19 @@ impl Drop for SessionTap {
 impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
     /// what the limits no longer allow already deleted.
+    #[allow(dead_code)]
     pub(super) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
+        Self::open_with_observer(dir, limits, None)
+    }
+
+    /// Like [`Self::open`], registering an optional observer callback that
+    /// fires with `(session_id, monotonic_offset)` whenever new bytes are
+    /// appended to a session's transcript on disk.
+    pub(super) fn open_with_observer(
+        dir: PathBuf,
+        limits: Limits,
+        on_advance: Option<AdvanceCallback>,
+    ) -> Result<Self, String> {
         crate::local_socket::private_dir(&dir)?;
         let limits = Limits {
             segment_bytes: limits.segment_bytes.max(MIN_SEGMENT_BYTES),
@@ -312,6 +400,8 @@ impl Transcripts {
             files: Mutex::default(),
             failures: Mutex::default(),
             written: Mutex::default(),
+            on_advance,
+            scrubbers: Mutex::default(),
             #[cfg(test)]
             panic_on: Mutex::default(),
             #[cfg(test)]
@@ -361,6 +451,26 @@ impl Transcripts {
         }))
     }
 
+    /// [`Self::arm`] for a session launched with vault secrets: whatever the
+    /// session prints that contains one of `secrets` is written with a marker
+    /// in its place, and never reaches the disk. Values shorter than
+    /// [`MIN_SCRUBBED_SECRET`] bytes are not scrubbed (a one-character value
+    /// would mask every such character in the output, which is no longer a
+    /// transcript); the scrubber is installed before the tap is handed back, and the tap
+    /// is what feeds the writer, so no byte can reach it ahead of the scrubber.
+    pub(super) fn arm_scrubbed(
+        &self,
+        session: &str,
+        run_id: Option<&str>,
+        secrets: Vec<Vec<u8>>,
+    ) -> Result<Arc<dyn Tap>, ArmError> {
+        let tap = self.arm(session, run_id)?;
+        if let Some(scrubber) = Scrubber::new(secrets) {
+            lock(&self.inner.scrubbers).insert(session.to_owned(), scrubber);
+        }
+        Ok(tap)
+    }
+
     /// The session never started: nothing it recorded is worth keeping.
     pub(super) fn discard(&self, session: &str) {
         let mut queue = lock(&self.inner.queue);
@@ -388,6 +498,27 @@ impl Transcripts {
         run_id: Option<&str>,
     ) -> TranscriptRead {
         self.inner.read(session, max_bytes, redact, run_id)
+    }
+
+    /// Current monotonic content byte offset recorded for `session` (0 if
+    /// nothing has been written yet).
+    pub(super) fn current_offset(&self, session: &str) -> u64 {
+        lock(&self.inner.written).get(session).copied().unwrap_or(0)
+    }
+
+    /// Reads up to `max_bytes` strictly after `from_offset` (or the newest
+    /// `max_bytes` seed window when `from_offset` is `None`), returning
+    /// [`TranscriptRangeRead`] with the updated monotonic cursor offset.
+    pub(super) fn read_range(
+        &self,
+        session: &str,
+        from_offset: Option<u64>,
+        max_bytes: usize,
+        redact: bool,
+        run_id: Option<&str>,
+    ) -> TranscriptRangeRead {
+        self.inner
+            .read_range(session, from_offset, max_bytes, redact, run_id)
     }
 
     /// Writes out what is queued and stops the writer.
@@ -621,7 +752,10 @@ impl Inner {
                     self.enforce();
                 }
             }
-            Op::Data(session, bytes) => self.append(&session, &bytes),
+            Op::Data(session, bytes) => {
+                let safe = self.scrub(&session, bytes);
+                self.append(&session, &safe);
+            }
             Op::Gap(session, dropped) => {
                 // Released only after the append: a read between the two
                 // names the bytes twice, never zero times.
@@ -633,6 +767,14 @@ impl Inner {
                 self.append(&session, gap_marker(dropped).as_bytes());
             }
             Op::Close(session) => {
+                // What was held back in case it became a secret is a prefix of
+                // one: written as the marker, never as the prefix.
+                let pending = lock(&self.scrubbers)
+                    .remove(&session)
+                    .and_then(Scrubber::finish);
+                if let Some(pending) = pending {
+                    self.append(&session, &pending);
+                }
                 let log = lock(&self.files).remove(&session);
                 if let Some(mut log) = log {
                     // A recording that failed already says why, in its note;
@@ -649,6 +791,7 @@ impl Inner {
                 self.enforce();
             }
             Op::Discard(session) => {
+                lock(&self.scrubbers).remove(&session);
                 if !lock(&self.files).contains_key(&session) {
                     self.remove_files(&session);
                     lock(&self.failures).remove(&session);
@@ -894,6 +1037,15 @@ impl Inner {
         }
     }
 
+    /// `bytes` with the session's vault secrets replaced, or unchanged when it
+    /// has none.
+    fn scrub(&self, session: &str, bytes: Vec<u8>) -> Vec<u8> {
+        match lock(&self.scrubbers).get_mut(session) {
+            Some(scrubber) => scrubber.push(&bytes),
+            None => bytes,
+        }
+    }
+
     fn append(&self, session: &str, mut bytes: &[u8]) {
         if self.failed(session) {
             return;
@@ -954,9 +1106,15 @@ impl Inner {
             }
         }
         if appended > 0 {
-            let mut w = lock(&self.written);
-            let entry = w.entry(session.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(appended);
+            let new_offset = {
+                let mut w = lock(&self.written);
+                let entry = w.entry(session.to_owned()).or_insert(0);
+                *entry = entry.saturating_add(appended);
+                *entry
+            };
+            if let Some(cb) = &self.on_advance {
+                cb(session, new_offset);
+            }
         }
         if rotated {
             self.enforce();
@@ -1290,6 +1448,234 @@ impl Inner {
         })
     }
 
+    fn read_range(
+        &self,
+        session: &str,
+        from_offset: Option<u64>,
+        max_bytes: usize,
+        redact: bool,
+        expected: Option<&str>,
+    ) -> TranscriptRangeRead {
+        if !crate::terminal::is_session_id(session) {
+            return TranscriptRangeRead::Unreadable {
+                reason: format!("{session:?} is not a session id"),
+            };
+        }
+        let settled = self.settle(SETTLE_DEADLINE);
+        let (stem, run_id) = match self.choose(session, expected, settled) {
+            Ok(picked) => picked,
+            Err(TranscriptRead::Unreadable { reason }) => {
+                return TranscriptRangeRead::Unreadable { reason };
+            }
+            Err(TranscriptRead::Reused { reason }) => {
+                return TranscriptRangeRead::Reused { reason };
+            }
+            Err(TranscriptRead::Unavailable { reason }) => {
+                return TranscriptRangeRead::Unavailable { reason };
+            }
+            Err(TranscriptRead::Missing) | Err(TranscriptRead::Found(_)) => {
+                return TranscriptRangeRead::Missing;
+            }
+        };
+        let session = stem.as_str();
+        let live = lock(&self.queue).recording.contains(session);
+        let remembered = lock(&self.failures).get(session).cloned();
+        let failure = match remembered {
+            Some(error) => Some(error),
+            None if live => None,
+            None => self.read_note(session),
+        };
+        let segments = match self.open_segments(session) {
+            Ok(segments) => segments,
+            Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+        };
+        if segments.is_empty() {
+            return match failure {
+                Some(error) => TranscriptRangeRead::Unreadable {
+                    reason: format!("this session's output could not be recorded: {error}"),
+                },
+                None => TranscriptRangeRead::Missing,
+            };
+        }
+        let max = max_bytes.clamp(1, MAX_TRANSCRIPT_TAIL_BYTES);
+        let retained: u64 = segments.iter().map(|s| s.effective).sum();
+        let rotated = segments[0].continued;
+        let ended = segments.last().is_some_and(|s| s.ended);
+        let total_bytes = lock(&self.written)
+            .get(session)
+            .copied()
+            .unwrap_or(retained)
+            .max(retained);
+        let retained_start = total_bytes.saturating_sub(retained);
+
+        let (bytes, actual_from, next_offset, reset, truncated) = match from_offset {
+            None => {
+                let want = if redact {
+                    max.saturating_add(REDACT_LOOKBACK)
+                } else {
+                    max
+                };
+                let raw = match Self::tail_of(&segments, want) {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return TranscriptRangeRead::Missing,
+                    Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                };
+                let mut clipped = raw.clipped;
+                let out = if redact {
+                    let (out, cut) = redacted(&raw.bytes, max);
+                    clipped |= cut;
+                    out
+                } else {
+                    raw.bytes
+                };
+                let start = if clipped {
+                    total_bytes.saturating_sub(max as u64).max(retained_start)
+                } else {
+                    retained_start
+                };
+                (out, start, total_bytes, true, raw.rotated || clipped)
+            }
+            Some(cursor) if cursor < retained_start || cursor > total_bytes => {
+                let want = if redact {
+                    max.saturating_add(REDACT_LOOKBACK)
+                } else {
+                    max
+                };
+                let raw = match Self::tail_of(&segments, want) {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return TranscriptRangeRead::Missing,
+                    Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                };
+                let mut clipped = raw.clipped;
+                let out = if redact {
+                    let (out, cut) = redacted(&raw.bytes, max);
+                    clipped |= cut;
+                    out
+                } else {
+                    raw.bytes
+                };
+                let start = if clipped {
+                    total_bytes.saturating_sub(max as u64).max(retained_start)
+                } else {
+                    retained_start
+                };
+                (
+                    out,
+                    start,
+                    total_bytes,
+                    true,
+                    rotated || clipped || cursor < retained_start,
+                )
+            }
+            Some(cursor) if cursor == total_bytes => (Vec::new(), cursor, cursor, false, false),
+            Some(cursor) => {
+                let avail = usize::try_from(total_bytes - cursor).unwrap_or(usize::MAX);
+                let take = avail.min(max);
+                let slice_end = cursor.saturating_add(take as u64);
+                let out = if redact {
+                    let lookback_start = cursor
+                        .saturating_sub(REDACT_LOOKBACK as u64)
+                        .max(retained_start);
+                    let combined = match Self::slice_of(
+                        &segments,
+                        retained_start,
+                        lookback_start,
+                        slice_end,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                    };
+                    let prefix_len = usize::try_from(cursor - lookback_start).unwrap_or(0);
+                    redacted_delta(&combined, prefix_len)
+                } else {
+                    match Self::slice_of(&segments, retained_start, cursor, slice_end) {
+                        Ok(bytes) => bytes,
+                        Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                    }
+                };
+                (out, cursor, slice_end, false, false)
+            }
+        };
+
+        if let Some(want) = expected.map(clip_run_id) {
+            match self.read_meta(session) {
+                Ok(now) if now.as_deref() == Some(want) => {}
+                Ok(_) => {
+                    return TranscriptRangeRead::Reused {
+                        reason: "a later session took this terminal id while its output was being read, so what was read is not shown as this run's".to_owned(),
+                    };
+                }
+                Err(reason) => {
+                    return TranscriptRangeRead::Unreadable {
+                        reason: format!(
+                            "which run this transcript belongs to could not be read: {reason}"
+                        ),
+                    };
+                }
+            }
+        }
+
+        let recording_error = failure.or_else(|| (!live && !ended).then(|| UNCLOSED.to_owned()));
+        TranscriptRangeRead::Found(TranscriptRangeChunk {
+            data_b64: BASE64.encode(&bytes),
+            from_offset: actual_from,
+            next_offset,
+            total_bytes,
+            reset,
+            truncated,
+            redacted: redact,
+            live,
+            settled,
+            recording_error,
+            run_id,
+        })
+    }
+
+    fn open_segments(&self, session: &str) -> Result<Vec<Segment>, String> {
+        let (previous_path, current_path) = (self.previous(session), self.path(session));
+        for _ in 0..READ_ATTEMPTS {
+            let previous = Segment::open(&previous_path)?;
+            let current = Segment::open(&current_path)?;
+            if Segment::is_current(&previous, &previous_path)?
+                && Segment::is_current(&current, &current_path)?
+            {
+                return Ok(previous.into_iter().chain(current).collect());
+            }
+        }
+        Err(format!(
+            "{} was rotated again and again while it was being read",
+            current_path.display()
+        ))
+    }
+
+    fn slice_of(
+        segments: &[Segment],
+        retained_start: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<u8>, String> {
+        if to <= from {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Vec::with_capacity((to - from) as usize);
+        let mut at = retained_start;
+        for segment in segments {
+            let seg_end = at + segment.effective;
+            let lo = at.max(from);
+            let hi = seg_end.min(to);
+            if lo < hi {
+                let mut part = vec![0u8; (hi - lo) as usize];
+                segment
+                    .file
+                    .read_exact_at(&mut part, segment.skip + (lo - at))
+                    .map_err(|e| format!("{}: {e}", segment.path.display()))?;
+                bytes.extend_from_slice(&part);
+            }
+            at = seg_end;
+        }
+        Ok(bytes)
+    }
+
     /// The newest `max` bytes across both segments, with each continuation
     /// line and the end marker taken out; `None` when there is neither segment.
     fn read_tail(&self, session: &str, max: usize) -> Result<Option<RawTail>, String> {
@@ -1610,6 +1996,33 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
         cut += 1;
     }
     (text.as_bytes()[cut..].to_vec(), true)
+}
+
+/// Redacts `combined` (where `&combined[..prefix_len]` is lookback context
+/// already seen by the caller and `&combined[prefix_len..]` is the new slice)
+/// and returns only the redacted bytes corresponding to the new slice.
+fn redacted_delta(combined: &[u8], prefix_len: usize) -> Vec<u8> {
+    let prefix_len = prefix_len.min(combined.len());
+    if prefix_len == 0 {
+        let lossy = String::from_utf8_lossy(combined);
+        return crate::ledger::redact::text(&mask_leading_key_body(&lossy)).into_bytes();
+    }
+    let prefix_lossy = String::from_utf8_lossy(&combined[..prefix_len]);
+    let redacted_prefix = crate::ledger::redact::text(&mask_leading_key_body(&prefix_lossy));
+    let combined_lossy = String::from_utf8_lossy(combined);
+    let redacted_combined = crate::ledger::redact::text(&mask_leading_key_body(&combined_lossy));
+
+    if let Some(delta) = redacted_combined.strip_prefix(&redacted_prefix) {
+        return delta.as_bytes().to_vec();
+    }
+    let mut lcp = 0usize;
+    for (a, b) in redacted_prefix.chars().zip(redacted_combined.chars()) {
+        if a != b {
+            break;
+        }
+        lcp += a.len_utf8();
+    }
+    redacted_combined.as_bytes()[lcp..].to_vec()
 }
 
 #[cfg(test)]

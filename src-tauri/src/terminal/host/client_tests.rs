@@ -173,6 +173,8 @@ fn serve(
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: 1,
+                    negotiated_protocol: None,
+                    granted_capabilities: None,
                 })
             }
             Request::List => {
@@ -201,6 +203,8 @@ fn serve(
                             name: None,
                             quiet_ms: None,
                             protected: false,
+                            runner: None,
+                            runner_session_id: None,
                             isolation: None,
                         })
                         .collect();
@@ -359,6 +363,72 @@ fn a_failed_first_listing_is_retried_in_the_background() {
     assert_eq!(fake.accepts(), 2, "one failed connection, one retry");
 }
 
+#[test]
+fn an_adopted_session_the_ledger_records_as_a_runner_is_a_runner_tab() {
+    use crate::terminal::session_ledger::NewSessionRow;
+    let (runner_id, local_id) = ("term-adopted-runner", "term-adopted-local");
+    let fake = FakeHost::start();
+    *fake.listed.lock().unwrap() = vec![runner_id.to_owned(), local_id.to_owned()];
+    let app = fixture(&fake);
+    let row = |id: &str, runner: Option<&str>| NewSessionRow {
+        terminal_id: id.to_owned(),
+        launcher: "claude".to_owned(),
+        native_id: None,
+        repo_path: "/".to_owned(),
+        start_dir: None,
+        cwd: "/".to_owned(),
+        mode: Some("ask".to_owned()),
+        reopen_row_id: None,
+        runner: runner.map(str::to_owned),
+        runner_session_id: None,
+        parent_row_id: None,
+    };
+    app.sessions
+        .session_ledger()
+        .record_spawn(row(runner_id, Some("mini")));
+    app.sessions
+        .session_ledger()
+        .record_spawn(row(local_id, None));
+    assert!(
+        !crate::terminal::is_runner_tab(runner_id),
+        "this process has opened no runner tab: its own list is empty"
+    );
+
+    app.sessions.connect_host().unwrap();
+
+    assert!(crate::terminal::is_runner_tab(runner_id));
+    assert!(!crate::terminal::is_runner_tab(local_id));
+    let notice = |key: &str| crate::alerts::Notice {
+        key: key.to_owned(),
+        origin: crate::alerts::Origin::Terminal,
+        label: "Claude Code".into(),
+        place: None,
+        event: Some("agent_needs_input"),
+        detail: Some("approve the migration".into()),
+        is_agent: true,
+        channel: "osc7501",
+        subject: None,
+        subagent: false,
+        agent_id: None,
+        fully_idle: None,
+        provider_session_id: None,
+    };
+    assert_eq!(
+        crate::alerts::try_offer(notice(runner_id)),
+        crate::alerts::Offer::UnknownSession,
+        "an adopted runner tab's notice is refused"
+    );
+    assert_ne!(
+        crate::alerts::try_offer(notice(local_id)),
+        crate::alerts::Offer::UnknownSession,
+        "a local session's is not"
+    );
+    let listed = crate::terminal::list_sessions(&app.sessions).unwrap();
+    let runner_of = |id: &str| listed.iter().find(|l| l.id == id).unwrap().runner.clone();
+    assert_eq!(runner_of(runner_id).as_deref(), Some("mini"));
+    assert_eq!(runner_of(local_id), None);
+}
+
 /// An unconnected host client holds no session list and vouches for nothing,
 /// without dialing or spawning the host on a hot check.
 #[test]
@@ -413,13 +483,13 @@ fn delivered_exits_are_not_vouched_for_while_their_recording_is_pending() {
     app.sessions.connect_host().unwrap();
     let client = app.sessions.host.clone();
     let conn = client.inner.current().unwrap();
-    let before = *lock(&conn.delivered);
+    let before = conn.delivered();
 
     for id in &ids {
         fake.end(id);
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while *lock(&conn.delivered) < before + ids.len() as u64 {
+    while conn.delivered() < before + ids.len() as u64 {
         assert!(Instant::now() < deadline, "the exits were not delivered");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -850,6 +920,8 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     build: "0.1.9-legacy".to_owned(),
                                     pid: std::process::id(),
                                     sessions: 1,
+                                    negotiated_protocol: None,
+                                    granted_capabilities: None,
                                 })
                                 .unwrap(),
                             ),
@@ -875,6 +947,8 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     name: None,
                                     quiet_ms: None,
                                     protected: false,
+                                    runner: None,
+                                    runner_session_id: None,
                                     isolation: None,
                                 }])
                                 .unwrap(),
@@ -1010,4 +1084,200 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         "nothing went wrong that the user should see: {:?}",
         client.trouble()
     );
+}
+
+#[test]
+fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
+    let dir = tempfile::Builder::new()
+        .prefix("at")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let socket = dir
+        .path()
+        .join(crate::terminal::host::socket_name(PROTOCOL));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let attach_tracked_calls = Arc::new(AtomicUsize::new(0));
+    let stop_srv = stop.clone();
+    let calls_srv = attach_tracked_calls.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+            let calls_conn = calls_srv.clone();
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(stream);
+                while let Ok(Some((header, _))) = read_frame(&mut input) {
+                    let Ok(Envelope { id, request }) = decode::<Envelope>(&header) else {
+                        return;
+                    };
+                    let reply = match request {
+                        Request::Limit { .. } | Request::Stall { .. } | Request::Forget { .. } => {
+                            continue
+                        }
+                        Request::Hello { .. } => HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(Hello {
+                                    protocol: PROTOCOL,
+                                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                                    pid: std::process::id(),
+                                    sessions: 1,
+                                    negotiated_protocol: None,
+                                    granted_capabilities: None,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        Request::List => HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(vec![TerminalListing {
+                                    id: "term-tracked".into(),
+                                    shell: "sh".into(),
+                                    cwd: "/".into(),
+                                    repo: "/".into(),
+                                    launcher: None,
+                                    run_id: Some("run-tracked-1".into()),
+                                    detached: true,
+                                    ending: false,
+                                    parent_session_id: None,
+                                    title: None,
+                                    name: None,
+                                    quiet_ms: None,
+                                    protected: false,
+                                    runner: None,
+                                    runner_session_id: None,
+                                    isolation: None,
+                                }])
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        Request::Receipts => HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::to_value(Vec::<WireEnded>::new()).unwrap()),
+                            error: None,
+                        },
+                        Request::AttachTracked { .. } => {
+                            let n = calls_conn.fetch_add(1, Ordering::AcqRel);
+                            if n == 0 {
+                                // Exercise the Err branch.
+                                HostFrame::Reply {
+                                    id,
+                                    ok: None,
+                                    error: Some("simulated attach_tracked error".into()),
+                                }
+                            } else {
+                                // Exercise the Ok(None) branch.
+                                HostFrame::Reply {
+                                    id,
+                                    ok: Some(serde_json::Value::Null),
+                                    error: None,
+                                }
+                            }
+                        }
+                        Request::Attach { session, .. } => HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(TerminalSpawned {
+                                    id: session,
+                                    shell: "sh".into(),
+                                    cwd: "/".into(),
+                                    isolation: None,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        _ => HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::Value::Null),
+                            error: None,
+                        },
+                    };
+                    if write_frame(&mut *writer.lock().unwrap(), &reply, &[]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = HostClient::for_unit_test_with_shared_state(
+        HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: Some("/nonexistent/gitpulse-ptyd".into()),
+            idle_exit: None,
+            log_dir: None,
+        },
+        Default::default(),
+        Default::default(),
+        |_| Err("test starter should not be invoked".into()),
+    );
+    client.connect().unwrap();
+
+    let sink = || OutputSink::channel(tauri::ipc::Channel::new(|_| Ok(())));
+
+    // 1. Err from AttachTracked must restore proxy.viewed = false.
+    assert!(client
+        .attach_tracked("run-tracked-1", 24, 80, sink())
+        .is_none());
+    assert_eq!(
+        attach_tracked_calls.load(Ordering::Acquire),
+        1,
+        "first attach_tracked must send Request::AttachTracked"
+    );
+    assert!(
+        !lock(&client.inner.proxies)["term-tracked"].viewed,
+        "proxy.viewed must be restored to false after Err from AttachTracked"
+    );
+
+    // 2. Ok(None) from AttachTracked must also restore proxy.viewed = false.
+    assert!(client
+        .attach_tracked("run-tracked-1", 24, 80, sink())
+        .is_none());
+    assert_eq!(
+        attach_tracked_calls.load(Ordering::Acquire),
+        2,
+        "second attach_tracked must send Request::AttachTracked"
+    );
+    assert!(
+        !lock(&client.inner.proxies)["term-tracked"].viewed,
+        "proxy.viewed must be restored to false after Ok(None) from AttachTracked"
+    );
+
+    // 3. Subsequent HostClient::attach must succeed instead of failing with
+    //    "This terminal is already shown in a tab.".
+    let attached = client.attach("term-tracked", 24, 80, sink());
+    assert!(
+        attached.is_ok(),
+        "reattach after failed attach_tracked must succeed, got: {attached:?}"
+    );
+    assert!(lock(&client.inner.proxies)["term-tracked"].viewed);
+
+    // 4. If a session is already viewed and attach_tracked fails, proxy.viewed
+    //    must remain true rather than being cleared to false.
+    assert!(client
+        .attach_tracked("run-tracked-1", 24, 80, sink())
+        .is_none());
+    assert_eq!(
+        attach_tracked_calls.load(Ordering::Acquire),
+        3,
+        "third attach_tracked must send Request::AttachTracked"
+    );
+    assert!(
+        lock(&client.inner.proxies)["term-tracked"].viewed,
+        "proxy.viewed must preserve true when an already-viewed attach_tracked fails"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
 }

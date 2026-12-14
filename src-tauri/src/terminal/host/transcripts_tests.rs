@@ -1189,3 +1189,229 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
 }
+
+/// What the transcript file holds for `session`, raw: both segments, no
+/// redaction, so a value the writer let through cannot hide behind the read's.
+fn on_disk(dir: &TempDir, session: &str) -> Vec<u8> {
+    let mut all = Vec::new();
+    for name in names(&files(dir)) {
+        if name.starts_with(session) && !name.ends_with(".meta") && !name.ends_with(".err") {
+            all.extend(std::fs::read(files(dir).join(name)).unwrap());
+        }
+    }
+    all
+}
+
+#[test]
+fn a_vault_secret_never_reaches_the_transcript_even_split_across_chunks() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+    let secret = b"hunter2-hunter2-VAULT";
+    let tap = store
+        .arm_scrubbed("term-7-1", None, vec![secret.to_vec(), b"short".to_vec()])
+        .unwrap();
+    // The secret arrives whole, split at every possible point, and twice in a
+    // row; ordinary text around it, including a near miss, is untouched.
+    let mut stream = b"before ".to_vec();
+    stream.extend_from_slice(secret);
+    stream.extend_from_slice(b" middle hunter2-hunter2-VAUL! near miss ");
+    stream.extend_from_slice(secret);
+    stream.extend_from_slice(secret);
+    stream.extend_from_slice(b" after short");
+    for split in 1..stream.len() {
+        let id = format!("term-9-{}", split + 1);
+        let tap = store
+            .arm_scrubbed(&id, None, vec![secret.to_vec()])
+            .unwrap();
+        tap.chunk(&stream[..split]);
+        tap.chunk(&stream[split..]);
+        drop(tap);
+        store.flush(Duration::from_secs(5));
+        let kept = on_disk(&dir, &id);
+        assert!(
+            !kept.windows(secret.len()).any(|w| w == secret),
+            "split {split}: the secret reached the disk"
+        );
+        let text = String::from_utf8_lossy(&kept).into_owned();
+        assert!(
+            text.contains("before [vault secret] middle"),
+            "split {split}: {text}"
+        );
+        assert!(
+            text.contains("near miss [vault secret][vault secret] after short"),
+            "split {split}: {text}"
+        );
+        assert!(
+            text.contains("hunter2-hunter2-VAUL!"),
+            "split {split}: a near miss is ordinary text"
+        );
+    }
+    // Values under the minimum are not scrubbed: "short" is ordinary output.
+    tap.chunk(b"a short word");
+    drop(tap);
+    store.flush(Duration::from_secs(5));
+    assert!(String::from_utf8_lossy(&on_disk(&dir, "term-7-1")).contains("a short word"));
+}
+
+#[test]
+fn a_secret_cut_off_by_the_end_of_the_session_is_written_as_the_marker_not_its_prefix() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+    let tap = store
+        .arm_scrubbed("term-8-1", None, vec![b"abcdefgh-ijklmnop".to_vec()])
+        .unwrap();
+    tap.chunk(b"ok abcdefgh-ijk");
+    drop(tap);
+    store.flush(Duration::from_secs(5));
+    let text = String::from_utf8_lossy(&on_disk(&dir, "term-8-1")).into_owned();
+    assert!(text.contains("ok [vault secret]"), "{text}");
+    assert!(!text.contains("abcdefgh"), "{text}");
+}
+
+#[test]
+fn read_range_tracks_monotonic_offsets_notifies_observer_and_reads_incrementally() {
+    use crate::terminal::host::proto::TranscriptRangeRead;
+    use crate::test_support::env::wait_until;
+    use std::sync::{Arc, Mutex};
+
+    let dir = private_tempdir();
+    let events: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let store = Transcripts::open_with_observer(
+        files(&dir),
+        small(),
+        Some(Arc::new(move |session, offset| {
+            events_cb.lock().unwrap().push((session.to_owned(), offset));
+        })),
+    )
+    .unwrap();
+
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(b"alpha\n");
+    assert!(wait_until(Duration::from_secs(2), || {
+        store.current_offset("term-1-1") == 6
+    }));
+
+    // Initial seed (`from_offset: None`) returns reset = true and cursor = 6.
+    let seed = match store.read_range("term-1-1", None, 4096, true, None) {
+        TranscriptRangeRead::Found(c) => c,
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert!(seed.reset);
+    assert!(seed.redacted);
+    assert_eq!(seed.next_offset, 6);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(seed.data_b64.as_bytes())
+            .unwrap(),
+        b"alpha\n"
+    );
+
+    // Append more bytes and fetch strictly after offset 6.
+    tap.chunk(b"beta\ngamma\n");
+    assert!(wait_until(Duration::from_secs(2), || {
+        store.current_offset("term-1-1") == 17
+    }));
+    let inc = match store.read_range("term-1-1", Some(6), 4096, true, None) {
+        TranscriptRangeRead::Found(c) => c,
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert!(!inc.reset);
+    assert!(inc.redacted);
+    assert_eq!(inc.next_offset, 17);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(inc.data_b64.as_bytes())
+            .unwrap(),
+        b"beta\ngamma\n"
+    );
+
+    // At the current offset, read_range returns empty bytes with reset = false.
+    let empty = match store.read_range("term-1-1", Some(17), 4096, true, None) {
+        TranscriptRangeRead::Found(c) => c,
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert!(!empty.reset);
+    assert!(empty.data_b64.is_empty());
+    assert_eq!(empty.next_offset, 17);
+
+    // Observer callback saw monotonic offsets up to 17.
+    let observed = events.lock().unwrap();
+    assert!(!observed.is_empty());
+    assert_eq!(observed.last().unwrap().0, "term-1-1");
+    assert_eq!(observed.last().unwrap().1, 17);
+    for pair in observed.windows(2) {
+        assert!(pair[1].1 >= pair[0].1, "offsets must be monotonic");
+    }
+    drop(tap);
+}
+
+#[test]
+fn read_range_redacts_secrets_and_resets_when_offset_rotates_out() {
+    use crate::terminal::host::proto::TranscriptRangeRead;
+    use crate::test_support::env::wait_until;
+
+    let dir = private_tempdir();
+    let limits = Limits {
+        segment_bytes: 64,
+        ..small()
+    };
+    let store = store(&dir, limits);
+    let tap = store.arm("term-1-1", None).unwrap();
+
+    // Push a GitHub PAT token and verify host-side redaction masks it.
+    let secret = b"token=ghp_1234567890abcdef1234567890abcdef1234\n";
+    tap.chunk(b"start\n");
+    assert!(wait_until(Duration::from_secs(2), || {
+        store.current_offset("term-1-1") == 6
+    }));
+    tap.chunk(secret);
+    let after_secret = 6 + secret.len() as u64;
+    assert!(wait_until(Duration::from_secs(2), || {
+        store.current_offset("term-1-1") == after_secret
+    }));
+
+    let chunk = match store.read_range("term-1-1", Some(6), 4096, true, None) {
+        TranscriptRangeRead::Found(c) => c,
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert!(chunk.redacted);
+    assert!(!chunk.reset);
+    let text = String::from_utf8_lossy(
+        &base64::engine::general_purpose::STANDARD
+            .decode(chunk.data_b64.as_bytes())
+            .unwrap(),
+    )
+    .into_owned();
+    assert!(
+        !text.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+        "raw secret must be redacted: {text:?}"
+    );
+
+    // Push enough data to rotate out the oldest segment so offset 0 is behind retained history.
+    let filler = vec![b'z'; 5000];
+    tap.chunk(&filler);
+    let expected = after_secret + filler.len() as u64;
+    assert!(wait_until(Duration::from_secs(2), || {
+        store.current_offset("term-1-1") == expected
+    }));
+    let rotated = match store.read_range("term-1-1", Some(0), 4096, true, None) {
+        TranscriptRangeRead::Found(c) => c,
+        other => panic!("expected Found after rotation, got {other:?}"),
+    };
+    assert!(rotated.reset, "offset behind retained history must reset");
+    assert_eq!(rotated.next_offset, expected);
+    drop(tap);
+}
