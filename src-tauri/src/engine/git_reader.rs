@@ -4019,7 +4019,7 @@ fn config_snapshot_with(
 ) -> Result<HashMap<String, String>, CommandError> {
     let args = ["config", "--list", "-z"];
     let text = match reads {
-        Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
+        Reads::Cached => ref_cache::git_text_common(repo, &[], &args)?,
         Reads::Fresh => git_text(repo, &args)?,
     };
     Ok(parse_config_list(&text))
@@ -4262,6 +4262,33 @@ const DEFAULT_BASE_NAMESPACES: &[&str] = &["refs/heads", "refs/remotes"];
 /// config key names it), a config that cannot be read, a name that is not a
 /// plain path, or a candidate that is itself a symref (it moves with another
 /// ref the single path does not see).
+/// True when `default_base` for `repo` cannot vary with which branch `HEAD` is
+/// on, so linked worktrees without `config.worktree` can safely share its
+/// cached answer under the common git directory.
+fn default_base_is_head_independent(repo: &Path, config: Option<&HashMap<String, String>>) -> bool {
+    let Some(config) = config else {
+        return false;
+    };
+    let configured = configured_remotes(config);
+    if let Some(named) = config.get("checkout.defaultremote") {
+        let trimmed = named.trim();
+        if !trimmed.is_empty() && configured.iter().any(|remote| remote == trimmed) {
+            return true;
+        }
+    }
+    if has_legacy_remotes(repo) {
+        return false;
+    }
+    if configured.len() <= 1 {
+        return true;
+    }
+    !config.iter().any(|(key, value)| {
+        key.starts_with("branch.")
+            && key.ends_with(".remote")
+            && configured.iter().any(|remote| remote == value.trim())
+    })
+}
+
 fn narrow_default_base_namespaces(
     repo: &Path,
     config: Option<&HashMap<String, String>>,
@@ -4270,6 +4297,7 @@ fn narrow_default_base_namespaces(
     if common.join("reftable").exists() || has_legacy_remotes(repo) {
         return None;
     }
+    let head_independent = default_base_is_head_independent(repo, config);
     let config = config?;
     let mut remotes: BTreeSet<String> = configured_remotes(config).into_iter().collect();
     remotes.insert("origin".to_string());
@@ -4279,17 +4307,20 @@ fn narrow_default_base_namespaces(
             remotes.insert(default.to_string());
         }
     }
-    // HEAD is stamped on its own, so reading it here cannot go stale unseen.
-    let head = std::fs::read_to_string(private.join("HEAD")).ok();
-    let branch = head
-        .as_deref()
-        .and_then(|text| text.trim().strip_prefix("ref:"))
-        .and_then(|target| target.trim().strip_prefix("refs/heads/"));
-    if let Some(upstream) = branch.and_then(|branch| config.get(&format!("branch.{branch}.remote")))
-    {
-        let upstream = upstream.trim();
-        if !upstream.is_empty() {
-            remotes.insert(upstream.to_string());
+    if !head_independent {
+        // HEAD is stamped on its own, so reading it here cannot go stale unseen.
+        let head = std::fs::read_to_string(private.join("HEAD")).ok();
+        let branch = head
+            .as_deref()
+            .and_then(|text| text.trim().strip_prefix("ref:"))
+            .and_then(|target| target.trim().strip_prefix("refs/heads/"));
+        if let Some(upstream) =
+            branch.and_then(|branch| config.get(&format!("branch.{branch}.remote")))
+        {
+            let upstream = upstream.trim();
+            if !upstream.is_empty() {
+                remotes.insert(upstream.to_string());
+            }
         }
     }
     let plain = |path: &str| {
@@ -4397,9 +4428,10 @@ fn default_base_cached(
     repo: &Path,
     stamp: Option<&ref_cache::Stamp>,
     config: Result<HashMap<String, String>, CommandError>,
+    common_scoped: bool,
 ) -> DefaultBase {
     let mut computed = None;
-    let answered = ref_cache::through_stamped(repo, &[DEFAULT_BASE_KEY], stamp, || {
+    let run = || {
         let value = compute_default_base_from(repo, Reads::Cached, config);
         let keep = value.incomplete.is_none();
         let text = if keep {
@@ -4409,7 +4441,12 @@ fn default_base_cached(
         };
         computed = Some(value);
         Ok((text, keep))
-    });
+    };
+    let answered = if common_scoped {
+        ref_cache::through_stamped_common(repo, &[DEFAULT_BASE_KEY], stamp, run)
+    } else {
+        ref_cache::through_stamped(repo, &[DEFAULT_BASE_KEY], stamp, run)
+    };
     match (answered, computed) {
         (Err(reason), _) => DefaultBase {
             remote: "origin".to_string(),
@@ -4433,6 +4470,8 @@ struct SharedBase {
     stamp: ref_cache::Stamp,
     /// What `stamp` was read over, so a queued caller stamps the same files.
     namespaces: Vec<String>,
+    /// Whether `stamp` was read with [`ref_cache::stamp_common`].
+    common_scoped: bool,
     value: DefaultBase,
 }
 
@@ -4507,29 +4546,46 @@ pub(crate) fn default_base(repo: &Path) -> DefaultBase {
         .cloned();
     if let Some(led) = led {
         let named: Vec<&str> = led.namespaces.iter().map(String::as_str).collect();
-        if ref_cache::stamp(repo, &named).is_some_and(|stamp| stamp == led.stamp) {
+        let current_stamp = if led.common_scoped {
+            ref_cache::stamp_common(repo, &named)
+        } else {
+            ref_cache::stamp(repo, &named)
+        };
+        if current_stamp.is_some_and(|stamp| stamp == led.stamp) {
             return led.value;
         }
     }
     //
     // The config is read once, to name the remotes, and handed to the lookup
     // so a repository whose config is too young to be kept does not pay for
-    // the listing twice. Two stamps of the config files and HEAD alone bracket
-    // that read: if either moved across it, the lookup's config is not the one
-    // the stamp describes, and nothing is kept.
-    let bracket = ref_cache::stamp(repo, &[]);
+    // the listing twice. Two stamps of the config files (and HEAD when
+    // HEAD-dependent) bracket that read: if either moved across it, the
+    // lookup's config is not the one the stamp describes, and nothing is kept.
+    let bracket_common = ref_cache::stamp_common(repo, &[]);
+    let bracket_worktree = ref_cache::stamp(repo, &[]);
     let config = config_snapshot_with(repo, Reads::Cached);
     let known = config.as_ref().ok();
+    let common_scoped = default_base_is_head_independent(repo, known);
     let namespaces = default_base_namespaces(repo, known);
     let named: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    let stamp = ref_cache::stamp(repo, &named);
-    let steady = default_base_namespaces(repo, known) == namespaces
-        && bracket
-            .is_some_and(|before| ref_cache::stamp(repo, &[]).is_some_and(|after| after == before));
+    let stamp = if common_scoped {
+        ref_cache::stamp_common(repo, &named)
+    } else {
+        ref_cache::stamp(repo, &named)
+    };
+    let bracket_steady = if common_scoped {
+        bracket_common.is_some_and(|before| {
+            ref_cache::stamp_common(repo, &[]).is_some_and(|after| after == before)
+        })
+    } else {
+        bracket_worktree
+            .is_some_and(|before| ref_cache::stamp(repo, &[]).is_some_and(|after| after == before))
+    };
+    let steady = default_base_namespaces(repo, known) == namespaces && bracket_steady;
     let stamp = stamp.filter(|_| steady);
     // Stamped before the lookup: a write that races it leaves a stamp that no
     // longer matches, so a later caller does not take this answer.
-    let value = default_base_cached(repo, stamp.as_ref(), config);
+    let value = default_base_cached(repo, stamp.as_ref(), config, common_scoped);
     if let Some(stamp) = stamp {
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
         if last.len() >= MAX_MEMOIZED_REPOS && !last.contains_key(repo) {
@@ -4541,6 +4597,7 @@ pub(crate) fn default_base(repo: &Path) -> DefaultBase {
                 generation: GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
                 stamp,
                 namespaces,
+                common_scoped,
                 value: value.clone(),
             },
         );
@@ -4728,6 +4785,9 @@ pub(crate) struct RefQuery<'a> {
     pub patterns: &'a [&'a str],
     /// `%00`-separated atoms, without the ahead-behind atom.
     pub fields: &'a str,
+    /// True when the listing does not depend on `HEAD`, so linked worktrees
+    /// without `config.worktree` can share its cached answer under `common`.
+    pub common: bool,
 }
 
 /// The branch and remote-tracking listing `list_branches` reads.
@@ -4736,6 +4796,7 @@ const BRANCH_QUERY: RefQuery<'static> = RefQuery {
     command: &["for-each-ref"],
     patterns: &["refs/heads/", "refs/remotes/"],
     fields: BRANCH_LIST_FORMAT,
+    common: false,
 };
 
 /// The same refs as [`BRANCH_QUERY`] with only the tip oid: what
@@ -4751,6 +4812,7 @@ const TAG_QUERY: RefQuery<'static> = RefQuery {
     command: &["tag", "-l", "--sort=-creatordate"],
     patterns: &[],
     fields: TAG_LIST_FORMAT,
+    common: true,
 };
 
 /// The text of one [`RefQuery`], and whether git measured it against a base.
@@ -4791,7 +4853,11 @@ pub(crate) fn list_against(
         args.push(format_arg.as_str());
         args.extend_from_slice(query.patterns);
         if cached {
-            ref_cache::git_text(repo, query.namespaces, &args)
+            if query.common {
+                ref_cache::git_text_common(repo, query.namespaces, &args)
+            } else {
+                ref_cache::git_text(repo, query.namespaces, &args)
+            }
         } else {
             git_text(repo, &args)
         }

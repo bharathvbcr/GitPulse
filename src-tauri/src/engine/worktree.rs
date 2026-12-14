@@ -2234,6 +2234,7 @@ fn batch_divergence(
         command: &["for-each-ref"],
         patterns: &patterns,
         fields: "%(refname)",
+        common: false,
     };
     let listing =
         crate::engine::git_reader::list_against(repo, &query, Some(base_oid), false).ok()?;

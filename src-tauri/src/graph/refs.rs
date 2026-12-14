@@ -125,12 +125,19 @@ pub const HIDDEN_REF_SCAN_CAP: usize = 5_000;
 pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandError> {
     let repo = validate_repo(repo_path)?;
     let max_count = format!("--max-count={}", HIDDEN_PROBE_CAP);
-    let mut args: Vec<&str> = vec!["rev-list", max_count.as_str(), "--all", "--not"];
+    let mut args: Vec<&str> = vec![
+        "rev-list",
+        max_count.as_str(),
+        "--exclude=refs/gitpulse/turns/*",
+        "--glob=refs/*",
+        "--not",
+    ];
     args.extend_from_slice(ref_scope::history_rev_args(RefScope::Named));
-    // Both reads are functions of the whole ref store (`--all` includes every
-    // worktree's HEAD), so an edit that moves no ref costs neither.
-    let all_refs: &[&str] = &[crate::engine::ref_cache::ALL_REFS];
-    let stdout = crate::engine::ref_cache::git_text(&repo, all_refs, &args)?;
+    // Exclude agent turn checkpoints (`refs/gitpulse/turns/*`) and sibling
+    // worktrees' HEADs so agent turns do not invalidate the first-page probe
+    // or trip the racy-window guard.
+    let probe_refs: &[&str] = &[crate::engine::ref_cache::REFS_WITHOUT_TURNS];
+    let stdout = crate::engine::ref_cache::git_text(&repo, probe_refs, &args)?;
     let commits = stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -142,7 +149,7 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
     let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
     let listed = crate::engine::ref_cache::git_text(
         &repo,
-        all_refs,
+        probe_refs,
         &[
             "for-each-ref",
             "--format=%(refname)",
@@ -153,7 +160,10 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
     Ok(HiddenHistory {
         commits,
         capped: commits >= HIDDEN_PROBE_CAP,
-        namespaces: ref_scope::hidden_ref_namespaces(listed.lines()),
+        namespaces: ref_scope::hidden_ref_namespaces(listed.lines().filter(|line| {
+            let trimmed = line.trim();
+            trimmed != "refs/gitpulse/turns" && !trimmed.starts_with("refs/gitpulse/turns/")
+        })),
     })
 }
 
@@ -173,7 +183,12 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     ];
     let patterns = ref_scope::decoration_patterns(scope);
     for_each_ref.extend_from_slice(patterns);
-    let raw = crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?;
+    let raw = match scope {
+        RefScope::Named => {
+            crate::engine::ref_cache::git_text_common(&repo, patterns, &for_each_ref)?
+        }
+        RefScope::All => crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?,
+    };
     let remote_names = crate::engine::git_reader::configured_remote_names(&repo);
 
     // A detached HEAD makes this exit 1, which is an answer: no current

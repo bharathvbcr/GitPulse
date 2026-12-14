@@ -326,3 +326,111 @@ fn pulse_metrics_ignore_machine_written_namespaces() {
         "a checkpoint commit was counted as work"
     );
 }
+
+/// Agent turn checkpoints (`refs/gitpulse/turns/*`) are internal recovery refs,
+/// not hidden user history: `probe_hidden_history` must ignore them both in the
+/// commit count and in the namespace census.
+#[test]
+fn turn_checkpoints_are_excluded_from_hidden_history_probe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path();
+    git(path, &["init", "--initial-branch=main", "."]);
+    std::fs::write(path.join("a.txt"), "hello\n").unwrap();
+    git(path, &["add", "a.txt"]);
+    git(path, &["commit", "-m", "first"]);
+    let base = git(path, &["rev-parse", "HEAD"]);
+
+    let turn = git(
+        path,
+        &[
+            "commit-tree",
+            &format!("{base}^{{tree}}"),
+            "-p",
+            &base,
+            "-m",
+            "gitpulse turn checkpoint",
+        ],
+    );
+    git(
+        path,
+        &["update-ref", "refs/gitpulse/turns/session-1/turn-1", &turn],
+    );
+
+    let repo = path
+        .canonicalize()
+        .expect("canonical repo path")
+        .to_string_lossy()
+        .into_owned();
+
+    let hidden = probe_hidden_history(&repo).expect("hidden probe");
+    assert_eq!(
+        hidden,
+        Default::default(),
+        "refs/gitpulse/turns/* must not be reported as hidden history"
+    );
+    assert_eq!(hidden_ref_warning(&hidden), None);
+
+    // When another custom namespace exists alongside turns, only the other
+    // namespace is counted and named.
+    let other = git(
+        path,
+        &[
+            "commit-tree",
+            &format!("{base}^{{tree}}"),
+            "-p",
+            &base,
+            "-m",
+            "cmux checkpoint",
+        ],
+    );
+    git(path, &["update-ref", "refs/cmux/last-turn/1", &other]);
+
+    let hidden = probe_hidden_history(&repo).expect("hidden probe with cmux");
+    assert_eq!(hidden.commits, 1, "only the cmux commit is hidden");
+    assert_eq!(hidden.namespaces.get("refs/cmux"), Some(&1));
+    assert!(
+        !hidden.namespaces.contains_key("refs/gitpulse"),
+        "refs/gitpulse/turns/* leaked into namespace census: {:?}",
+        hidden.namespaces
+    );
+}
+
+/// A detached-HEAD commit in a sibling worktree is not a ref under `refs/` and
+/// must not be reported as hidden history in the main checkout.
+#[test]
+fn sibling_worktree_detached_head_is_excluded_from_hidden_history_probe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main = dir.path().join("main");
+    let sibling = dir.path().join("sibling");
+    std::fs::create_dir(&main).unwrap();
+    git(&main, &["init", "--initial-branch=main", "."]);
+    std::fs::write(main.join("a.txt"), "hello\n").unwrap();
+    git(&main, &["add", "a.txt"]);
+    git(&main, &["commit", "-m", "first"]);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::write(sibling.join("b.txt"), "detached sibling\n").unwrap();
+    git(&sibling, &["add", "b.txt"]);
+    git(&sibling, &["commit", "-m", "sibling detached commit"]);
+
+    let repo = main
+        .canonicalize()
+        .expect("canonical repo path")
+        .to_string_lossy()
+        .into_owned();
+
+    let hidden = probe_hidden_history(&repo).expect("hidden probe");
+    assert_eq!(
+        hidden,
+        Default::default(),
+        "sibling worktree detached HEAD must not be reported as hidden history"
+    );
+}

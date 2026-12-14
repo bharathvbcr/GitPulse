@@ -335,7 +335,7 @@ pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
 }
 
 fn list_in(repo: &Path) -> Result<StashList, CommandError> {
-    let (raw, incomplete) = crate::engine::ref_cache::git_text_capped(
+    let (raw, incomplete) = crate::engine::ref_cache::git_text_capped_common(
         repo,
         &["refs/stash", "logs/refs/stash"],
         &[

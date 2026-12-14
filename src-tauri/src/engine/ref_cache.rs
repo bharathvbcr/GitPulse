@@ -46,11 +46,11 @@ pub(crate) const TTL: Duration = Duration::from_secs(60);
 const MAX_STAMP_ENTRIES: usize = 4096;
 
 /// Answers kept at once, across every repository and listing.
-const MAX_ENTRIES: usize = 64;
+const MAX_ENTRIES: usize = 384;
 
 /// Bytes kept across every answer. A history page is far larger than a ref
-/// listing, and an entry count alone would let 64 of them hold hundreds of
-/// megabytes.
+/// listing, and an entry count alone would let hundreds of them hold hundreds
+/// of megabytes.
 const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Largest single answer kept. A bigger one is answered by git every time.
@@ -58,6 +58,11 @@ const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The namespace that means the whole ref store, every worktree's included.
 pub(crate) const ALL_REFS: &str = "refs";
+
+/// Every ref under `refs/` except `refs/gitpulse/turns/` (agent turn
+/// checkpoints), and without sibling worktrees' `HEAD`s or private refs.
+/// Matches `git rev-list --exclude=refs/gitpulse/turns/* --glob=refs/*`.
+pub(crate) const REFS_WITHOUT_TURNS: &str = "refs-without-turns";
 
 /// Identity of one file or directory: git replaces config, HEAD, packed-refs
 /// and loose refs by lockfile rename, which gives each write a new inode, and
@@ -195,6 +200,17 @@ impl PartialEq for RefStamp {
     }
 }
 
+/// Returns the shared common git directory for `repo` when this worktree has no
+/// per-worktree `config.worktree` overrides; otherwise `None` so callers fall
+/// back to worktree-path keying.
+fn common_cache_dir(repo: &Path) -> Option<PathBuf> {
+    let (private, common) = crate::repository_trust::git_directories(repo).ok()?;
+    match std::fs::symlink_metadata(private.join("config.worktree")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(common),
+        _ => None,
+    }
+}
+
 impl RefStamp {
     /// Stamps HEAD, config, the packed and reftable stores, replace refs, and
     /// every entry under each of `namespaces` (paths relative to the git
@@ -217,8 +233,20 @@ impl RefStamp {
             walk.leaf(path)?;
         }
         let mut roots = vec![common.join("reftable"), common.join("refs").join("replace")];
+        let mut excluded_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
         for namespace in namespaces {
             let relative = namespace.trim_end_matches('/');
+            if relative == REFS_WITHOUT_TURNS {
+                let common_refs = common.join("refs");
+                let common_turns = common_refs.join("gitpulse").join("turns");
+                excluded_roots.push((common_refs, common_turns));
+                if private != common {
+                    let private_refs = private.join("refs");
+                    let private_turns = private_refs.join("gitpulse").join("turns");
+                    excluded_roots.push((private_refs, private_turns));
+                }
+                continue;
+            }
             roots.push(common.join(relative));
             if private != common {
                 roots.push(private.join(relative));
@@ -250,6 +278,72 @@ impl RefStamp {
         }
         for root in roots {
             walk.tree(root)?;
+        }
+        for (root, exclude) in excluded_roots {
+            walk.tree_excluding(root, Some(&exclude))?;
+        }
+        walk.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        walk.entries.dedup_by(|a, b| a.0 == b.0);
+        Some(Self {
+            entries: walk.entries,
+            newest: walk.newest.unwrap_or(SystemTime::UNIX_EPOCH),
+        })
+    }
+
+    /// Stamps only the shared `common` git directory (omitting `private/HEAD`,
+    /// `private/config.worktree`, and `private/<namespace>`) so linked
+    /// worktrees without `config.worktree` produce identical stamps for
+    /// worktree-independent listings.
+    fn read_common(common: &Path, namespaces: &[&str]) -> Option<Self> {
+        let mut walk = Walk::default();
+        for file in [
+            common.join("config"),
+            common.join("packed-refs"),
+            common.join("shallow"),
+            common.join("info").join("grafts"),
+        ] {
+            walk.leaf(file)?;
+        }
+        for path in user_config_paths() {
+            walk.leaf(path)?;
+        }
+        let mut roots = vec![common.join("reftable"), common.join("refs").join("replace")];
+        let mut excluded_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for namespace in namespaces {
+            let relative = namespace.trim_end_matches('/');
+            if relative == REFS_WITHOUT_TURNS {
+                let common_refs = common.join("refs");
+                let common_turns = common_refs.join("gitpulse").join("turns");
+                excluded_roots.push((common_refs, common_turns));
+                continue;
+            }
+            roots.push(common.join(relative));
+        }
+        if namespaces
+            .iter()
+            .any(|ns| ns.trim_end_matches('/') == ALL_REFS)
+        {
+            let linked = common.join("worktrees");
+            match std::fs::read_dir(&linked) {
+                Ok(entries) => {
+                    walk.leaf(linked.clone())?;
+                    for entry in entries {
+                        let dir = entry.ok()?.path();
+                        walk.leaf(dir.join("HEAD"))?;
+                        roots.push(dir.join("refs"));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    walk.absent(linked)?;
+                }
+                Err(_) => return None,
+            }
+        }
+        for root in roots {
+            walk.tree(root)?;
+        }
+        for (root, exclude) in excluded_roots {
+            walk.tree_excluding(root, Some(&exclude))?;
         }
         walk.entries.sort_by(|a, b| a.0.cmp(&b.0));
         walk.entries.dedup_by(|a, b| a.0 == b.0);
@@ -292,19 +386,37 @@ impl RefStamp {
 /// that was inside the window at read time pass as old enough by the time a
 /// later answer is stored. Equality is the state alone.
 #[derive(Clone, Debug)]
-pub(crate) struct Stamp(RefStamp, bool);
+pub(crate) struct Stamp {
+    state: RefStamp,
+    settled_at_read: bool,
+    common_dir: Option<PathBuf>,
+}
 
 impl PartialEq for Stamp {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.state == other.state && self.common_dir == other.common_dir
     }
 }
 
 impl Stamp {
-    /// A stamp of `state`, judged against the clock as of this call.
+    /// A worktree-scoped stamp of `state`, judged against the clock as of this call.
     fn new(state: RefStamp) -> Self {
         let settled_at_read = state.settled(wall_now());
-        Self(state, settled_at_read)
+        Self {
+            state,
+            settled_at_read,
+            common_dir: None,
+        }
+    }
+
+    /// A common-directory-scoped stamp of `state`, judged against the clock as of this call.
+    fn new_common(state: RefStamp, common_dir: PathBuf) -> Self {
+        let settled_at_read = state.settled(wall_now());
+        Self {
+            state,
+            settled_at_read,
+            common_dir: Some(common_dir),
+        }
     }
 }
 
@@ -315,6 +427,18 @@ pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
     RefStamp::read(repo, namespaces).map(Stamp::new)
 }
 
+/// Common-directory [`Stamp`] of `namespaces`, omitting `private/HEAD` so
+/// linked worktrees without `config.worktree` share cached answers. Falls back
+/// to a worktree-scoped [`stamp`] when `private/config.worktree` exists.
+pub(crate) fn stamp_common(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
+    match common_cache_dir(repo) {
+        Some(common) => {
+            RefStamp::read_common(&common, namespaces).map(|state| Stamp::new_common(state, common))
+        }
+        None => stamp(repo, namespaces),
+    }
+}
+
 impl Stamp {
     /// A hash of the state this stamp describes, for a caller that carries it
     /// to a later ask, or `None` while a write inside the same timestamp tick
@@ -323,7 +447,9 @@ impl Stamp {
     /// unsettled stamp yields nothing to keep, as it yields nothing to store.
     /// A hash is not an identity: use it to short-circuit, never to prove.
     pub(crate) fn settled_fingerprint(&self) -> Option<u64> {
-        self.0.settled(wall_now()).then(|| self.0.fingerprint())
+        self.state
+            .settled(wall_now())
+            .then(|| self.state.fingerprint())
     }
 }
 
@@ -366,9 +492,20 @@ impl Walk {
     /// A symlink anywhere below it ends the walk: what it points at is not
     /// stamped, so nothing read through it can be cached.
     fn tree(&mut self, root: PathBuf) -> Option<()> {
+        self.tree_excluding(root, None)
+    }
+
+    /// Like [`Walk::tree`], skipping `exclude` (neither noting it nor
+    /// descending into it) so writes inside an excluded subtree neither
+    /// invalidate the stamp nor push `newest` into [`RACY_WINDOW`].
+    fn tree_excluding(&mut self, root: PathBuf, exclude: Option<&Path>) -> Option<()> {
         let mut pending = vec![root];
         let mut first = true;
         while let Some(path) = pending.pop() {
+            if exclude.is_some_and(|excluded| path == excluded) {
+                first = false;
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(error) if first && error.kind() == std::io::ErrorKind::NotFound => {
@@ -385,7 +522,11 @@ impl Walk {
             self.note(path.clone(), &meta)?;
             if meta.is_dir() {
                 for entry in std::fs::read_dir(&path).ok()? {
-                    pending.push(entry.ok()?.path());
+                    let child = entry.ok()?.path();
+                    if exclude.is_some_and(|excluded| child == excluded) {
+                        continue;
+                    }
+                    pending.push(child);
                     if pending.len() + self.entries.len() > MAX_STAMP_ENTRIES {
                         return None;
                     }
@@ -405,6 +546,7 @@ struct Key {
 struct Kept {
     stamp: RefStamp,
     stored_at: Instant,
+    last_accessed: Instant,
     value: String,
 }
 
@@ -454,6 +596,20 @@ pub(crate) fn git_text(
     args: &[&str],
 ) -> Result<String, CommandError> {
     through(repo, namespaces, args, || {
+        git_cli::git_text_shared(repo, args).map(|text| (text, true))
+    })
+}
+
+/// [`git_text`] for a worktree-independent ref listing over `namespaces`:
+/// keys the cache by the repository's common git directory and omits
+/// `private/HEAD` from the stamp when `private/config.worktree` is absent,
+/// falling back to worktree keying otherwise.
+pub(crate) fn git_text_common(
+    repo: &Path,
+    namespaces: &[&str],
+    args: &[&str],
+) -> Result<String, CommandError> {
+    through_common(repo, namespaces, args, || {
         git_cli::git_text_shared(repo, args).map(|text| (text, true))
     })
 }
@@ -548,6 +704,25 @@ pub(crate) fn git_text_capped(
     Ok((text, incomplete))
 }
 
+/// [`git_text_capped`] for a worktree-independent ref listing over
+/// `namespaces`, sharing cache entries across linked worktrees when
+/// `private/config.worktree` is absent.
+pub(crate) fn git_text_capped_common(
+    repo: &Path,
+    namespaces: &[&str],
+    args: &[&str],
+    cap: usize,
+) -> Result<(String, Option<Incomplete>), CommandError> {
+    let mut incomplete = None;
+    let text = through_common(repo, namespaces, args, || {
+        let (text, cut) = git_cli::git_text_capped_shared(repo, args, cap)?;
+        let complete = cut.is_none();
+        incomplete = cut;
+        Ok((text, complete))
+    })?;
+    Ok((text, incomplete))
+}
+
 /// `run` answers with the text and whether it may be kept.
 ///
 /// Called directly by a listing whose non-zero exit can be an answer rather
@@ -563,6 +738,18 @@ pub(crate) fn through(
     through_stamped(repo, args, stamp(repo, namespaces).as_ref(), run)
 }
 
+/// [`through`] keyed by the shared common git directory when
+/// `private/config.worktree` is absent, falling back to worktree keying
+/// otherwise.
+pub(crate) fn through_common(
+    repo: &Path,
+    namespaces: &[&str],
+    args: &[&str],
+    run: impl FnOnce() -> Result<(String, bool), CommandError>,
+) -> Result<String, CommandError> {
+    through_stamped_common(repo, args, stamp_common(repo, namespaces).as_ref(), run)
+}
+
 /// [`through`] with the stamp the caller already read for `namespaces`, so a
 /// caller that compares stamps itself (single-flight coalescing) reads the
 /// files once per call, not twice. `None` is a stamp that could not be read,
@@ -575,26 +762,61 @@ pub(crate) fn through_stamped(
     stamp: Option<&Stamp>,
     run: impl FnOnce() -> Result<(String, bool), CommandError>,
 ) -> Result<String, CommandError> {
+    through_stamped_with_key(repo, repo, args, stamp, run)
+}
+
+/// [`through_stamped`] for a stamp read with [`stamp_common`]. Checks trust on
+/// `repo` and keys the cache by the common git directory when the stamp is
+/// common-scoped and `private/config.worktree` is still absent.
+pub(crate) fn through_stamped_common(
+    repo: &Path,
+    args: &[&str],
+    stamp: Option<&Stamp>,
+    run: impl FnOnce() -> Result<(String, bool), CommandError>,
+) -> Result<String, CommandError> {
+    match stamp.and_then(|s| s.common_dir.as_ref()) {
+        Some(common) => {
+            // Re-check that `config.worktree` did not appear between stamping
+            // and lookup; if it did, compute fresh without storing.
+            if common_cache_dir(repo).as_ref() == Some(common) {
+                through_stamped_with_key(repo, common, args, stamp, run)
+            } else {
+                through_stamped_with_key(repo, repo, args, None, run)
+            }
+        }
+        None => through_stamped_with_key(repo, repo, args, stamp, run),
+    }
+}
+
+fn through_stamped_with_key(
+    repo: &Path,
+    cache_repo: &Path,
+    args: &[&str],
+    stamp: Option<&Stamp>,
+    run: impl FnOnce() -> Result<(String, bool), CommandError>,
+) -> Result<String, CommandError> {
     crate::repository_trust::require_git_safe(repo)?;
     let key = Key {
-        repo: repo.to_path_buf(),
+        repo: cache_repo.to_path_buf(),
         argv: args.iter().map(|arg| (*arg).to_string()).collect(),
     };
     // Settled when it was read AND now: the first is the racy-window rule, the
     // second also refuses a stamp from the future after the clock stepped back.
     let stamp = stamp
-        .filter(|stamp| stamp.1 && stamp.0.settled(wall_now()))
-        .map(|stamp| &stamp.0)
+        .filter(|stamp| stamp.settled_at_read && stamp.state.settled(wall_now()))
+        .map(|stamp| &stamp.state)
         .cloned();
     if let Some(stamp) = &stamp {
-        let table = kept().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = table.get(&key) {
+        let mut table = kept().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = table.get_mut(&key) {
+            let now = mono_now();
             // An entry stamped after `now` (the clock stepped back) has no
             // age, and is not trusted rather than treated as brand new.
-            let fresh = mono_now()
+            let fresh = now
                 .checked_duration_since(entry.stored_at)
                 .is_some_and(|age| age < TTL);
             if &entry.stamp == stamp && fresh {
+                entry.last_accessed = now;
                 note_hit();
                 return Ok(entry.value.clone());
             }
@@ -604,26 +826,28 @@ pub(crate) fn through_stamped(
     if let (Some(stamp), true) = (stamp, keep && value.len() <= MAX_ENTRY_BYTES) {
         let mut table = kept().lock().unwrap_or_else(PoisonError::into_inner);
         table.remove(&key);
-        // Oldest first, until both bounds hold with this answer added.
+        // Least recently used first, until both bounds hold with this answer added.
         loop {
             let bytes: usize = table.values().map(|entry| entry.value.len()).sum();
             if table.len() < MAX_ENTRIES && bytes + value.len() <= MAX_KEPT_BYTES {
                 break;
             }
-            let Some(oldest) = table
+            let Some(victim) = table
                 .iter()
-                .min_by_key(|(_, entry)| entry.stored_at)
+                .min_by_key(|(_, entry)| entry.last_accessed)
                 .map(|(key, _)| key.clone())
             else {
                 break;
             };
-            table.remove(&oldest);
+            table.remove(&victim);
         }
+        let now = mono_now();
         table.insert(
             key,
             Kept {
                 stamp,
-                stored_at: mono_now(),
+                stored_at: now,
+                last_accessed: now,
                 value: value.clone(),
             },
         );
@@ -666,7 +890,7 @@ fn coalesce_key(repo: &Path, args: &[&str], stamp: &Stamp) -> CoalesceKey {
     (
         repo.to_path_buf(),
         args.iter().map(|arg| (*arg).to_string()).collect(),
-        stamp.0.fingerprint(),
+        stamp.state.fingerprint(),
         process::current_admission(),
     )
 }
@@ -2024,5 +2248,316 @@ mod tests {
         assert!(evicted >= 2, "expected >= 2 evicted, got {evicted}");
         assert_eq!(trim_idle(), 0, "second trim finds cache empty");
         assert!(computed(&fx, &["log", "trim-a"], &stamp));
+    }
+
+    /// Multi-tab pressure: raising MAX_ENTRIES to 384 retains >64 entries
+    /// without thrashing, LRU keeps recently accessed entries alive when the
+    /// table fills, and TTL still expires by `stored_at` rather than
+    /// `last_accessed`.
+    #[test]
+    fn lru_retains_hot_entries_under_multi_tab_pressure() {
+        let _held = retention();
+        trim_idle();
+        let fx = fixture(None).unwrap();
+        let clock = ManualClock::install();
+        let stamp = stamp_aged(&clock, Duration::from_secs(10));
+
+        // More than the previous 64-entry cap must all stay resident.
+        for n in 0..120 {
+            let label = format!("tab-{n}");
+            assert!(computed(&fx, &["log", label.as_str()], &stamp));
+            clock.advance(MILLI);
+        }
+        for n in 0..120 {
+            let label = format!("tab-{n}");
+            assert!(
+                !computed(&fx, &["log", label.as_str()], &stamp),
+                "entry {n} was prematurely evicted below MAX_ENTRIES ({MAX_ENTRIES})"
+            );
+            clock.advance(MILLI);
+        }
+
+        // Fill the remaining capacity up to MAX_ENTRIES.
+        for n in 120..MAX_ENTRIES {
+            let label = format!("tab-{n}");
+            assert!(computed(&fx, &["log", label.as_str()], &stamp));
+            clock.advance(MILLI);
+        }
+
+        // Touch the oldest entry (`tab-0`) so its `last_accessed` is newest.
+        clock.advance(MILLI);
+        assert!(
+            !computed(&fx, &["log", "tab-0"], &stamp),
+            "tab-0 must still be present before overflow"
+        );
+        clock.advance(MILLI);
+
+        // Insert 10 new entries to force 10 LRU evictions.
+        for n in MAX_ENTRIES..MAX_ENTRIES + 10 {
+            let label = format!("tab-{n}");
+            assert!(computed(&fx, &["log", label.as_str()], &stamp));
+            clock.advance(MILLI);
+        }
+
+        // `tab-0` was recently accessed and must survive; `tab-1` was cold and
+        // must have been evicted.
+        assert!(
+            !computed(&fx, &["log", "tab-0"], &stamp),
+            "hot entry tab-0 was evicted instead of cold entries"
+        );
+        assert!(
+            computed(&fx, &["log", "tab-1"], &stamp),
+            "cold entry tab-1 should have been evicted by LRU"
+        );
+
+        // TTL still expires by `stored_at`, not `last_accessed`.
+        clock.advance(TTL);
+        assert!(
+            computed(&fx, &["log", "tab-0"], &stamp),
+            "tab-0 must expire once TTL passes since stored_at"
+        );
+    }
+
+    /// Worktree-independent ref listings share one cache entry keyed by the
+    /// repository's common git directory when `private/config.worktree` is
+    /// absent, even when linked worktrees are checked out on different branches.
+    #[test]
+    fn common_scoped_queries_share_cache_across_linked_worktrees() {
+        let _held = retention();
+        trim_idle();
+        let fx = fixture(None).unwrap();
+        write(&fx.main.join("a.txt"), "dirty\n");
+        git_in(&fx.main, &["stash", "push", "-q"]);
+        git_in(&fx.main, &["tag", "v1"]);
+
+        let main_path = fx.main.to_str().unwrap();
+        let linked_path = fx.linked.to_str().unwrap();
+
+        eager(|| {
+            // Warm the shared common cache from `main`.
+            let main_decorations =
+                crate::graph::refs::list_ref_decorations(main_path, crate::graph::RefScope::Named)
+                    .unwrap();
+            let main_tags = crate::engine::GitReader::list_tags(main_path).unwrap();
+            let main_stashes = crate::engine::stash::list(main_path).unwrap();
+            let main_base = crate::engine::git_reader::default_base(&fx.main);
+
+            let linked_before = process::spawn_log::spawns_in(&fx.linked).len();
+
+            // `linked` is on branch `side`, yet all four shared queries hit the
+            // common-keyed cache without spawning their listing commands.
+            let linked_decorations = crate::graph::refs::list_ref_decorations(
+                linked_path,
+                crate::graph::RefScope::Named,
+            )
+            .unwrap();
+            let linked_tags = crate::engine::GitReader::list_tags(linked_path).unwrap();
+            let linked_stashes = crate::engine::stash::list(linked_path).unwrap();
+            let linked_base = crate::engine::git_reader::default_base(&fx.linked);
+
+            assert_eq!(main_tags.tags.len(), linked_tags.tags.len());
+            assert_eq!(main_stashes.entries.len(), linked_stashes.entries.len());
+            assert_eq!(main_base, linked_base);
+            // Decorations still mark each worktree's own HEAD branch.
+            assert!(main_decorations
+                .decorations
+                .iter()
+                .any(|d| d.name == "main" && d.is_head));
+            assert!(linked_decorations
+                .decorations
+                .iter()
+                .any(|d| d.name == "side" && d.is_head));
+
+            let linked_spawns = &process::spawn_log::spawns_in(&fx.linked)[linked_before..];
+            assert!(
+                !linked_spawns
+                    .iter()
+                    .any(|argv| argv.iter().any(|arg| arg.contains("%(objecttype)"))),
+                "list_ref_decorations spawned for-each-ref in linked worktree: {linked_spawns:?}"
+            );
+            assert!(
+                !linked_spawns
+                    .iter()
+                    .any(|argv| argv.iter().any(|arg| arg == "tag")),
+                "list_tags spawned git tag in linked worktree: {linked_spawns:?}"
+            );
+            assert!(
+                !linked_spawns
+                    .iter()
+                    .any(|argv| argv.iter().any(|arg| arg == "stash")),
+                "stash::list spawned git stash in linked worktree: {linked_spawns:?}"
+            );
+            assert!(
+                !linked_spawns
+                    .iter()
+                    .any(|argv| argv.iter().any(|arg| arg == "config")),
+                "default_base/config spawned git config in linked worktree: {linked_spawns:?}"
+            );
+        });
+
+        // Trust is still checked on the calling worktree before serving common
+        // cache entries.
+        crate::repository_trust::revoke(linked_path).expect("revoke linked");
+        let refused = eager(|| git_text_common(&fx.linked, TAGS, TAG_ARGS));
+        assert!(
+            refused.is_err(),
+            "revoked linked worktree was served common cache entry: {refused:?}"
+        );
+    }
+
+    /// When a linked worktree defines `private/config.worktree`, common-scoped
+    /// helpers fall back to worktree-path keying so per-worktree overrides
+    /// never leak across worktrees.
+    #[test]
+    fn common_scoped_queries_fall_back_when_config_worktree_exists() {
+        let _held = retention();
+        trim_idle();
+        let fx = fixture(None).unwrap();
+        let config_args = ["config", "--list", "-z"];
+
+        // Before `config.worktree` exists, both worktrees resolve to `common`.
+        assert!(common_cache_dir(&fx.main).is_some());
+        assert_eq!(common_cache_dir(&fx.main), common_cache_dir(&fx.linked));
+
+        // Enable worktreeConfig and write an override only in `fx.linked`.
+        git_in(&fx.main, &["config", "extensions.worktreeConfig", "true"]);
+        git_in(
+            &fx.linked,
+            &["config", "--worktree", "gitpulse.testMarker", "linked-only"],
+        );
+
+        assert!(
+            common_cache_dir(&fx.main).is_some(),
+            "main has no config.worktree and stays common-keyed"
+        );
+        assert!(
+            common_cache_dir(&fx.linked).is_none(),
+            "linked has config.worktree and must fall back to worktree keying"
+        );
+
+        eager(|| {
+            let main_cfg = git_text_common(&fx.main, &[], &config_args).unwrap();
+            let linked_cfg = git_text_common(&fx.linked, &[], &config_args).unwrap();
+            assert!(
+                !main_cfg.contains("linked-only"),
+                "main saw linked worktree config override"
+            );
+            assert!(
+                linked_cfg.contains("linked-only"),
+                "linked did not see its own config.worktree override"
+            );
+
+            // Second ask in `linked` still hits its own worktree-keyed cache.
+            let before = hits();
+            let linked_cfg_again = git_text_common(&fx.linked, &[], &config_args).unwrap();
+            assert_eq!(linked_cfg_again, linked_cfg);
+            assert_eq!(hits(), before + 1);
+        });
+    }
+
+    /// `probe_hidden_history` uses `REFS_WITHOUT_TURNS`, so a fresh write under
+    /// `refs/gitpulse/turns/*` or a detached-HEAD commit in a sibling worktree
+    /// neither invalidates the cached probe nor trips `RACY_WINDOW`, while a
+    /// write under `refs/gitpulse/ops/*` is still observed immediately.
+    #[test]
+    fn probe_hidden_history_survives_turn_checkpoints_and_sibling_detached_head() {
+        let _held = retention();
+        trim_idle();
+        let fx = fixture(None).unwrap();
+        let head = git_cli::git_text(&fx.main, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Seed `refs/gitpulse/turns/` so the parent `refs/gitpulse/` directory
+        // already exists, as in an active agent session.
+        git_in(&fx.main, &["update-ref", "refs/gitpulse/turns/seed", &head]);
+
+        // Install ManualClock (+1h ahead) so existing files are past RACY_WINDOW.
+        let clock = ManualClock::install();
+        let main_path = fx.main.to_str().unwrap();
+
+        let stamp_before = stamp(&fx.main, &[REFS_WITHOUT_TURNS]).expect("stamp before");
+        let first = crate::graph::refs::probe_hidden_history(main_path).unwrap();
+        assert_eq!(first, crate::graph::HiddenHistory::default());
+
+        let spawns_before = process::spawn_log::spawns_in(&fx.main).len();
+
+        // Write a brand-new turn checkpoint pointing at an unbranched commit,
+        // with its mtime set to `clock.now()` (inside RACY_WINDOW if stamped).
+        let turn_commit = String::from_utf8(
+            std::process::Command::new("git")
+                .args([
+                    "commit-tree",
+                    &format!("{head}^{{tree}}"),
+                    "-p",
+                    &head,
+                    "-m",
+                    "turn checkpoint",
+                ])
+                .current_dir(&fx.main)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output_locked()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        git_in(
+            &fx.main,
+            &["update-ref", "refs/gitpulse/turns/turn-1", &turn_commit],
+        );
+        let turn_ref_file = fx.main.join(".git/refs/gitpulse/turns/turn-1");
+        std::fs::File::options()
+            .write(true)
+            .open(&turn_ref_file)
+            .unwrap()
+            .set_modified(clock.now())
+            .unwrap();
+
+        // Stamp must be unchanged and settled; probe must hit cache with 0 spawns.
+        let stamp_after_turn = stamp(&fx.main, &[REFS_WITHOUT_TURNS]).expect("stamp after turn");
+        assert_eq!(stamp_before, stamp_after_turn);
+        assert!(stamp_after_turn.settled_fingerprint().is_some());
+        let after_turn = crate::graph::refs::probe_hidden_history(main_path).unwrap();
+        assert_eq!(after_turn, crate::graph::HiddenHistory::default());
+        assert_eq!(
+            process::spawn_log::spawns_in(&fx.main).len(),
+            spawns_before,
+            "fresh turn checkpoint invalidated probe_hidden_history cache"
+        );
+
+        // A detached-HEAD commit in the sibling worktree moves only
+        // `worktrees/linked/HEAD`; probe in `main` must still hit cache.
+        write(&fx.linked.join("l.txt"), "detached sibling work\n");
+        git_in(&fx.linked, &["checkout", "-q", "--detach"]);
+        git_in(&fx.linked, &["add", "l.txt"]);
+        git_in(&fx.linked, &["commit", "-q", "-m", "sibling detached"]);
+
+        let stamp_after_sibling =
+            stamp(&fx.main, &[REFS_WITHOUT_TURNS]).expect("stamp after sibling");
+        assert_eq!(stamp_before, stamp_after_sibling);
+        let after_sibling = crate::graph::refs::probe_hidden_history(main_path).unwrap();
+        assert_eq!(after_sibling, crate::graph::HiddenHistory::default());
+        assert_eq!(
+            process::spawn_log::spawns_in(&fx.main).len(),
+            spawns_before,
+            "sibling detached HEAD invalidated probe_hidden_history cache"
+        );
+
+        // Non-turn refs under `refs/gitpulse/ops/*` MUST still move the stamp.
+        git_in(
+            &fx.main,
+            &["update-ref", "refs/gitpulse/ops/op-1", &turn_commit],
+        );
+        let stamp_after_op = stamp(&fx.main, &[REFS_WITHOUT_TURNS]).expect("stamp after op");
+        assert_ne!(
+            stamp_before, stamp_after_op,
+            "refs/gitpulse/ops/* write must still invalidate REFS_WITHOUT_TURNS"
+        );
     }
 }
