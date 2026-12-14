@@ -6021,6 +6021,8 @@ fn collect_trusted_hook_roots(input: &HookInput, primary: Option<&Path>) -> Vec<
     out
 }
 
+const AGY_WORKSPACE_MAPPING_REFRESH_MIN_MS: u64 = 30_000;
+
 fn persist_agy_workspace_mapping(
     input: &HookInput,
     surface: &str,
@@ -6045,20 +6047,11 @@ fn persist_agy_workspace_mapping(
     if workspaces.is_empty() {
         return;
     }
-    let ws_dir = crate::workbench::conversation::agy_workspaces_dir(&config_dir);
-    #[cfg(unix)]
+    let existing_meta = std::fs::symlink_metadata(&target).ok();
+    if existing_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink())
     {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&ws_dir);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::create_dir_all(&ws_dir);
-    }
-    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
         return;
     }
     let updated_at_ms = std::time::SystemTime::now()
@@ -6075,9 +6068,118 @@ fn persist_agy_workspace_mapping(
         surface: Some(surface.to_string()),
         updated_at_ms,
     };
+    // Skip rewriting when structural fields are unchanged and the existing timestamp is
+    // younger than 30s so `write_atomic` does not force a per-hook temp write + `sync_all()`.
+    if existing_meta
+        .as_ref()
+        .is_some_and(|m| m.is_file() && m.len() <= 256 * 1024)
+    {
+        if let Ok(existing_bytes) = std::fs::read(&target) {
+            if let Ok(existing) = serde_json::from_slice::<
+                crate::workbench::conversation::AgyWorkspaceMapping,
+            >(&existing_bytes)
+            {
+                let mut candidate = mapping.clone();
+                candidate.updated_at_ms = existing.updated_at_ms;
+                if candidate == existing
+                    && matches!(
+                        (updated_at_ms, existing.updated_at_ms),
+                        (Some(now_ms), Some(prev_ms))
+                            if now_ms.saturating_sub(prev_ms) < AGY_WORKSPACE_MAPPING_REFRESH_MIN_MS
+                    )
+                {
+                    return;
+                }
+            }
+        }
+    }
+    let ws_dir = crate::workbench::conversation::agy_workspaces_dir(&config_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ws_dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&ws_dir);
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(&mapping) {
         let _ = ::devmap_query::write_atomic(&target, &bytes);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hook_peer_upsert(
+    root: &Path,
+    input: &HookInput,
+    turn_state: &str,
+    provider: &str,
+    surface: &str,
+    pid: Option<u32>,
+    proc_start_ns: Option<u64>,
+    proc_identity: Option<String>,
+    workspace_paths: &[String],
+) -> crate::engine::agent_bus::PeerRichUpsert {
+    let branch = fast_head_branch(root);
+    let run_id = crate::env_compat::var_compat(
+        crate::sysload::RUN_ID_ENV,
+        crate::sysload::LEGACY_RUN_ID_ENV,
+    )
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty());
+    // Any valid mailbox session key, not only a UUID: Codex, Grok, OpenCode and
+    // Manvi name their sessions with non-UUID ids. `session_key` lowercases.
+    let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
+    let term_sid = session_env();
+    let artifact_dir =
+        (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.trim().to_string());
+    crate::engine::agent_bus::PeerRichUpsert {
+        base: crate::engine::agent_bus::PeerUpsert {
+            peer_id: None,
+            provider: provider.to_string(),
+            surface: surface.to_string(),
+            provider_session_id: provider_sid,
+            terminal_session_id: term_sid,
+            run_id,
+            // Leave empty so `upsert_peer_checked` preserves an existing bound
+            // `worktree_path` (e.g. a linked worktree) while defaulting new records to `root`.
+            worktree_path: String::new(),
+            branch,
+            role: None,
+            turn_state: Some(turn_state.to_string()),
+            auto_wake: None,
+            pid,
+            proc_start_ns,
+            proc_identity,
+            transcript_path: (!input.transcript_path.is_empty())
+                .then(|| input.transcript_path.clone()),
+        },
+        workspace_paths: (!workspace_paths.is_empty()).then(|| workspace_paths.to_vec()),
+        artifact_dir,
+        ..Default::default()
+    }
+}
+
+/// Lock-free freshness check for the primary repository peer record without walking ancestor
+/// processes or fanning out to secondary repositories.
+fn fresh_primary_hook_peer_id(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
+    let (provider, surface) = peer_provider_and_surface(input);
+    let workspace_paths = merged_input_workspace_paths(input);
+    let rich = build_hook_peer_upsert(
+        root,
+        input,
+        turn_state,
+        provider,
+        surface,
+        None,
+        None,
+        None,
+        &workspace_paths,
+    );
+    crate::engine::agent_bus::fresh_peer_id_lock_free(&root.to_string_lossy(), rich)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6092,65 +6194,19 @@ fn upsert_hook_peer_on(
     proc_identity: Option<String>,
     workspace_paths: &[String],
 ) -> Option<String> {
-    let branch = fast_head_branch(root);
-    let run_id = crate::env_compat::var_compat(
-        crate::sysload::RUN_ID_ENV,
-        crate::sysload::LEGACY_RUN_ID_ENV,
-    )
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty());
-    // Any valid mailbox session key, not only a UUID: Codex, Grok, OpenCode and
-    // Manvi name their sessions with non-UUID ids. `session_key` lowercases.
-    let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
-    let term_sid = session_env();
-    let existing_peer_id = read_hook_peers(root).and_then(|peers| {
-        peers
-            .into_iter()
-            .find(|p| {
-                !p.peer_id.trim().is_empty()
-                    && ((provider_sid.is_some()
-                        && p.provider_session_id.as_deref().is_some_and(|s| {
-                            Some(&s.to_ascii_lowercase()) == provider_sid.as_ref()
-                        }))
-                        || (term_sid.is_some()
-                            && provider_sid.is_none()
-                            && p.terminal_session_id == term_sid
-                            && crate::engine::agent_bus::canonical_provider(&p.provider)
-                                == provider))
-            })
-            .map(|p| p.peer_id)
-    });
-    let artifact_dir =
-        (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.trim().to_string());
-    let record = crate::engine::agent_bus::upsert_peer_with_meta(
-        &root.to_string_lossy(),
-        crate::engine::agent_bus::PeerRichUpsert {
-            base: crate::engine::agent_bus::PeerUpsert {
-                peer_id: existing_peer_id,
-                provider: provider.to_string(),
-                surface: surface.to_string(),
-                provider_session_id: provider_sid,
-                terminal_session_id: term_sid,
-                run_id,
-                // Leave empty so `upsert_peer_checked` preserves an existing bound
-                // `worktree_path` (e.g. a linked worktree) while defaulting new records to `root`.
-                worktree_path: String::new(),
-                branch,
-                role: None,
-                turn_state: Some(turn_state.to_string()),
-                auto_wake: None,
-                pid,
-                proc_start_ns,
-                proc_identity,
-                transcript_path: (!input.transcript_path.is_empty())
-                    .then(|| input.transcript_path.clone()),
-            },
-            workspace_paths: (!workspace_paths.is_empty()).then(|| workspace_paths.to_vec()),
-            artifact_dir,
-            ..Default::default()
-        },
-    )
-    .ok()?;
+    let rich = build_hook_peer_upsert(
+        root,
+        input,
+        turn_state,
+        provider,
+        surface,
+        pid,
+        proc_start_ns,
+        proc_identity,
+        workspace_paths,
+    );
+    let record =
+        crate::engine::agent_bus::upsert_peer_preserving_id(&root.to_string_lossy(), rich).ok()?;
     Some(record.peer_id)
 }
 
@@ -6173,6 +6229,14 @@ fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<
 }
 
 fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
+    if matches!(
+        input.hook_event_name.as_str(),
+        "PostToolUse" | "PostInvocation"
+    ) {
+        if let Some(peer_id) = fresh_primary_hook_peer_id(primary, input, turn_state) {
+            return Some(peer_id);
+        }
+    }
     let (provider, surface) = peer_provider_and_surface(input);
     let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
     let workspace_paths = merged_input_workspace_paths(input);
@@ -6387,19 +6451,65 @@ fn peer_inbox_prepare(
         return (None, false);
     };
 
-    let reader_id = upsert_hook_peers_fanout(&root, input, "working");
-    // A sender that talks only through hooks learns that its message expired unread here: the
-    // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
-    crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
     let fresh_user_turn = advance_turn_boundary(mailbox, input);
     let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
+        let _ = upsert_hook_peers_fanout(&root, input, "working");
+        let _ =
+            crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
         return (None, fresh_user_turn);
     };
-    // This runs on every tool call: learn that nothing is waiting without the
-    // session lock. An error falls through to the prepare, which reports it.
-    if matches!(mailbox.has_unclaimed(&sid_key), Ok(false)) {
-        return (None, fresh_user_turn);
-    }
+
+    // Fast path: check for waiting envelopes lock-free ahead of throttled maintenance.
+    let has_unclaimed = mailbox.has_unclaimed(&sid_key);
+    let now = std::time::SystemTime::now();
+    let expiry_due = mailbox.needs_expiry_settlement(
+        now,
+        Duration::from_millis(crate::mcp::a2a::EXPIRY_SWEEP_EVERY_MS),
+    );
+    let hot_post_turn = matches!(
+        input.hook_event_name.as_str(),
+        "PostToolUse" | "PostInvocation"
+    );
+    let fresh_peer_id = if hot_post_turn {
+        fresh_primary_hook_peer_id(&root, input, "working")
+    } else {
+        None
+    };
+
+    let reader_id = if let Some(peer_id) = fresh_peer_id {
+        if !expiry_due {
+            if matches!(has_unclaimed, Ok(false)) {
+                return (None, fresh_user_turn);
+            }
+            Some(peer_id)
+        } else {
+            let settled = crate::mcp::a2a::settle_expired_delivery_notices_in(
+                mailbox,
+                &root.to_string_lossy(),
+            );
+            if matches!(has_unclaimed, Ok(false))
+                && (!settled || matches!(mailbox.has_unclaimed(&sid_key), Ok(false)))
+            {
+                return (None, fresh_user_turn);
+            }
+            Some(peer_id)
+        }
+    } else {
+        let reader_id = upsert_hook_peers_fanout(&root, input, "working");
+        // A sender that talks only through hooks learns that its message expired unread here:
+        // the notice is posted and left in its mailbox before the empty-mailbox exit below.
+        let settled = if expiry_due {
+            crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy())
+        } else {
+            false
+        };
+        if matches!(has_unclaimed, Ok(false))
+            && (!settled || matches!(mailbox.has_unclaimed(&sid_key), Ok(false)))
+        {
+            return (None, fresh_user_turn);
+        }
+        reader_id
+    };
 
     let fallback_reader = format!("{}:{sid_key}", peer_provider_and_surface(input).0);
     let reader_id = reader_id.unwrap_or(fallback_reader);
@@ -16739,6 +16849,151 @@ done
             1,
             "{ctx}"
         );
+    }
+
+    #[test]
+    fn peer_inbox_warm_post_tool_use_and_post_invocation_acquire_no_locks() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let waylode_cfg = dir.path().join("waylode-cfg");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&waylode_cfg).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"))
+            .set("WAYLODE_CONFIG_DIR", &waylode_cfg)
+            .remove(crate::alerts::bridge::SESSION_ENV);
+
+        let mailbox = crate::agent_mailbox::Mailbox::new(dir.path().join("mailbox"));
+        let repo_str = repo.to_string_lossy().into_owned();
+        let claude_sid = "11111111-2222-4333-8444-555555555555";
+        let agy_sid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+
+        // Warm both peer records and run the initial expiry sweep.
+        let claude_start = HookInput {
+            hook_event_name: "SessionStart".into(),
+            session_id: claude_sid.into(),
+            cwd: repo_str.clone(),
+            ..HookInput::default()
+        };
+        let agy_start = HookInput {
+            host: HostKind::Antigravity,
+            hook_event_name: "PreInvocation".into(),
+            session_id: agy_sid.into(),
+            cwd: repo_str.clone(),
+            workspace_paths: vec![repo_str.clone()],
+            ..HookInput::default()
+        };
+        assert!(peer_inbox_in(&mailbox, &claude_start).is_silent());
+        assert!(peer_inbox_in(&mailbox, &agy_start).is_silent());
+
+        // Hold BOTH `.bus.lock` and `.peers.lock` exclusively across the repo's lanes dir.
+        let common = crate::engine::git_cli::resolve_git_common_dir(&repo).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        let bus_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lanes_dir.join(".bus.lock"))
+            .unwrap();
+        bus_lock.try_lock().unwrap();
+        let peers_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lanes_dir.join(".peers.lock"))
+            .unwrap();
+        peers_lock.try_lock().unwrap();
+
+        // Warm empty-inbox PostToolUse and PostInvocation calls must complete with zero locks.
+        let claude_post = HookInput {
+            hook_event_name: "PostToolUse".into(),
+            session_id: claude_sid.into(),
+            cwd: repo_str.clone(),
+            ..HookInput::default()
+        };
+        let agy_post = HookInput {
+            host: HostKind::Antigravity,
+            hook_event_name: "PostInvocation".into(),
+            session_id: agy_sid.into(),
+            cwd: repo_str.clone(),
+            workspace_paths: vec![repo_str],
+            ..HookInput::default()
+        };
+        assert!(peer_inbox_in(&mailbox, &claude_post).is_silent());
+        assert!(peer_inbox_in(&mailbox, &agy_post).is_silent());
+
+        let _ = peers_lock.unlock();
+        let _ = bus_lock.unlock();
+    }
+
+    #[test]
+    fn persist_agy_workspace_mapping_skips_rewrite_within_30s() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let waylode_cfg = dir.path().join("waylode-cfg");
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(&waylode_cfg).unwrap();
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("WAYLODE_CONFIG_DIR", &waylode_cfg);
+
+        let sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let repo_a_str = repo_a.to_string_lossy().into_owned();
+        let repo_b_str = repo_b.to_string_lossy().into_owned();
+        let input = HookInput {
+            host: HostKind::Antigravity,
+            hook_event_name: "PreInvocation".into(),
+            session_id: sid.into(),
+            cwd: repo_a_str.clone(),
+            workspace_paths: vec![repo_a_str.clone()],
+            ..HookInput::default()
+        };
+
+        persist_agy_workspace_mapping(&input, "ide", Some(4242), Some(999), Some("id:1".into()));
+        let map_path =
+            crate::workbench::conversation::agy_workspace_mapping_path(&waylode_cfg, sid).unwrap();
+        let first_bytes = std::fs::read(&map_path).unwrap();
+        #[cfg(unix)]
+        let first_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&map_path).unwrap().ino()
+        };
+
+        // Repeated call within 30s with identical structural fields must not rewrite the file.
+        persist_agy_workspace_mapping(&input, "ide", Some(4242), Some(999), Some("id:1".into()));
+        let second_bytes = std::fs::read(&map_path).unwrap();
+        assert_eq!(
+            second_bytes, first_bytes,
+            "unchanged mapping within 30s must not rewrite updated_at_ms or disk file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&map_path).unwrap().ino(), first_ino);
+        }
+
+        // Changing workspace_paths within 30s must rewrite the mapping file.
+        let mut changed_input = input;
+        changed_input.workspace_paths.push(repo_b_str.clone());
+        persist_agy_workspace_mapping(
+            &changed_input,
+            "ide",
+            Some(4242),
+            Some(999),
+            Some("id:1".into()),
+        );
+        let updated: crate::workbench::conversation::AgyWorkspaceMapping =
+            serde_json::from_slice(&std::fs::read(&map_path).unwrap()).unwrap();
+        assert!(updated.workspace_paths.contains(&repo_b_str));
     }
 }
 

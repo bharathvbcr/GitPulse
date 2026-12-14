@@ -1212,6 +1212,40 @@ impl Mailbox {
         self.root.join(".expired")
     }
 
+    fn expired_clean_stamp(&self) -> PathBuf {
+        self.root.join(".last-expired-clean")
+    }
+
+    fn sweep_stamp(&self) -> PathBuf {
+        self.root.join(".last-sweep")
+    }
+
+    /// Cheap metadata-only check for whether `.expired/` may contain unsettled notices.
+    ///
+    /// Returns `false` without calling `fs::read_dir` when `.expired/` does not exist or when
+    /// `.last-expired-clean` was written at or after `.expired/`'s latest modification time.
+    pub(crate) fn has_pending_expired_notices(&self) -> bool {
+        let Ok(exp_meta) = std::fs::metadata(self.expired_dir()) else {
+            return false;
+        };
+        let Ok(exp_mtime) = exp_meta.modified() else {
+            return true;
+        };
+        match std::fs::metadata(self.expired_clean_stamp()).and_then(|meta| meta.modified()) {
+            Ok(clean_mtime) => exp_mtime > clean_mtime,
+            Err(_) => true,
+        }
+    }
+
+    /// Whether a throttled expiry sweep or expired-notice scan is currently due, answered using
+    /// metadata only (no locks and no `fs::read_dir`).
+    pub(crate) fn needs_expiry_settlement(&self, now: SystemTime, every: Duration) -> bool {
+        let sweep_due = std::fs::metadata(self.sweep_stamp())
+            .and_then(|meta| meta.modified())
+            .map_or(true, |modified| age(now, modified) >= every);
+        sweep_due || self.has_pending_expired_notices()
+    }
+
     /// Notes that a pending peer message was deleted unread, so the sender can be told. Only a
     /// peer message has a sender to tell; one with no readable provenance is dropped as before.
     /// The record name is the session and the request id, so recording one message twice leaves
@@ -1276,7 +1310,7 @@ impl Mailbox {
     /// in the mailbox root, because a hook is a fresh process on every call and so cannot keep the
     /// time in memory. Whether a sweep ran.
     pub(crate) fn sweep_expired_throttled(&self, now: SystemTime, every: Duration) -> bool {
-        let stamp = self.root.join(".last-sweep");
+        let stamp = self.sweep_stamp();
         let due = std::fs::metadata(&stamp)
             .and_then(|meta| meta.modified())
             .map_or(true, |modified| age(now, modified) >= every);
@@ -1323,6 +1357,9 @@ impl Mailbox {
                     let _ = std::fs::remove_file(&path);
                 }
             }
+        }
+        if out.is_empty() && dir.exists() && private_dir(&self.root).is_ok() {
+            let _ = std::fs::write(self.expired_clean_stamp(), millis(now).to_string());
         }
         out
     }

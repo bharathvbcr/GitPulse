@@ -2060,6 +2060,50 @@ fn a_throttled_sweep_runs_at_most_once_per_interval_whatever_the_process() {
 }
 
 #[test]
+fn expired_notice_hint_skips_scan_when_absent_or_clean_and_wakes_on_new_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let every = Duration::from_secs(30);
+    let now = SystemTime::now();
+    let mailbox = Mailbox::new(dir.path().join("agent-mailbox"));
+
+    // Before `.expired/` exists, metadata-only hint is false.
+    assert!(!mailbox.has_pending_expired_notices());
+    assert!(mailbox.needs_expiry_settlement(now, every));
+    assert!(mailbox.sweep_expired_throttled(now, every));
+    assert!(
+        !mailbox.needs_expiry_settlement(now, every),
+        "fresh .last-sweep with no .expired dir requires no settlement"
+    );
+
+    // Deposit a peer message and expire it via sweep: `.expired/` is created with a notice.
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "expired-hint-1",
+            "hello",
+            peer_provenance("expired-hint-1", 1, 3),
+            now,
+        )
+        .unwrap();
+    let late = now + PENDING_TTL + Duration::from_secs(60);
+    mailbox.sweep_expired(late);
+    assert!(
+        mailbox.has_pending_expired_notices(),
+        "new notice in .expired/ must make metadata hint true"
+    );
+
+    // Settle the notice, then one empty scan stamps `.last-expired-clean`.
+    let notices = mailbox.expired_peer_notices(late);
+    assert_eq!(notices.len(), 1);
+    mailbox.settle_expired_peer_notice(&notices[0]);
+    assert!(mailbox.expired_peer_notices(late).is_empty());
+    assert!(
+        !mailbox.has_pending_expired_notices(),
+        "clean .expired/ directory must not trigger repeated read_dir scans"
+    );
+}
+
+#[test]
 fn a_pending_message_at_its_hop_limit_does_not_count_as_a_reason_to_wake() {
     let (_dir, mailbox) = {
         let dir = tempfile::tempdir().unwrap();

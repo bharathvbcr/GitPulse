@@ -2671,7 +2671,7 @@ const DELIVERY_EXPIRED_KIND: &str = agent_bus::DELIVERY_NOTICE_KIND;
 const MAX_EXPIRY_NOTICES_PER_CALL: usize = 16;
 /// How often a wait or inbox read sweeps every mailbox for expired messages (the sweep reads one
 /// directory per session, so it is not run on every poll).
-const EXPIRY_SWEEP_EVERY_MS: u64 = 30_000;
+pub(crate) const EXPIRY_SWEEP_EVERY_MS: u64 = 30_000;
 
 /// The bus msg_id of the notice for message `msg_id`: derived, so posting the same notice again
 /// is the exact retry the bus answers with the stored row instead of a second row.
@@ -2699,10 +2699,15 @@ pub(crate) fn settle_expired_delivery_notices(repo_path: &str) {
 }
 
 /// [`settle_expired_delivery_notices`] on a given mailbox, which the hook already holds.
-pub(crate) fn settle_expired_delivery_notices_in(mb: &Mailbox, repo_path: &str) {
+/// Returns `true` if at least one expired-delivery notice was posted.
+pub(crate) fn settle_expired_delivery_notices_in(mb: &Mailbox, repo_path: &str) -> bool {
     let now = SystemTime::now();
-    mb.sweep_expired_throttled(now, Duration::from_millis(EXPIRY_SWEEP_EVERY_MS));
-    post_expired_delivery_notices(mb, repo_path, now);
+    let swept = mb.sweep_expired_throttled(now, Duration::from_millis(EXPIRY_SWEEP_EVERY_MS));
+    if swept || mb.has_pending_expired_notices() {
+        post_expired_delivery_notices(mb, repo_path, now)
+    } else {
+        false
+    }
 }
 
 /// The session whose mailbox should hold the notice for `from_peer`: the uuid of a
@@ -2724,13 +2729,13 @@ fn notice_recipient_session(repo_path: &str, from_peer: &str) -> Option<String> 
     sessions.next().is_none().then_some(first)
 }
 
-fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime) {
+fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime) -> bool {
     let notices = mb.expired_peer_notices(now);
     if notices.is_empty() {
-        return;
+        return false;
     }
     let Ok(this_bus) = agent_bus::lanes_messages_path(repo_path, false) else {
-        return;
+        return false;
     };
     let mut posted = 0usize;
     for notice in notices {
@@ -2818,6 +2823,7 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
     if posted > 0 {
         notify_in_process_waiters();
     }
+    posted > 0
 }
 
 /// The acknowledgement a read may perform. A caller that is provably not the reader peeks: an

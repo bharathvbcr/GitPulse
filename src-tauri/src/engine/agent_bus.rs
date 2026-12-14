@@ -60,6 +60,8 @@ pub const MAX_RADAR_CONFLICTS_PER_LAYER: usize = 128;
 pub const LANE_CLAIM_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
 const STALE_LANE_TEMP_AGE: Duration = Duration::from_secs(60);
+const STALE_LANE_TEMP_SWEEP_EVERY: Duration = Duration::from_secs(60);
+const TEMP_SWEEP_STAMP_FILE: &str = ".last-temp-sweep";
 const RADAR_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const RADAR_OVERLAY_BUDGET: Duration = Duration::from_secs(10);
 const RADAR_ODB_BUDGET: Duration = Duration::from_secs(15);
@@ -905,9 +907,20 @@ pub(crate) fn now_epoch_ms() -> u64 {
 }
 
 const BUS_LOCK_FILE: &str = ".bus.lock";
+const PEERS_LOCK_FILE: &str = ".peers.lock";
 const BUS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn bus_lock_for(common_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        map.entry(common_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn peers_lock_for(common_dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map_mutex.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1123,23 +1136,39 @@ fn ensure_private_lanes_dir(lanes_dir: &Path, create: bool) -> Result<(), Comman
     }
 }
 
-fn acquire_bus_file_lock(
+fn acquire_lanes_file_lock(
     lanes_dir: &Path,
+    lock_file: &str,
+    what: &str,
     create_dir: bool,
 ) -> Result<Option<AdvisoryFileLock>, CommandError> {
     ensure_private_lanes_dir(lanes_dir, create_dir)?;
-    let lock_path = lanes_dir.join(BUS_LOCK_FILE);
+    let lock_path = lanes_dir.join(lock_file);
     let file = match open_lock_file(&lock_path, create_dir) {
         Ok(f) => f,
         Err(e) if !create_dir && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(CommandError::from(format!(
-                "cannot open coordination lock {}: {e}",
+                "cannot open {what} lock {}: {e}",
                 lock_path.display()
             )))
         }
     };
-    lock_exclusive_within(file, &lock_path, BUS_LOCK_TIMEOUT, "coordination bus").map(Some)
+    lock_exclusive_within(file, &lock_path, BUS_LOCK_TIMEOUT, what).map(Some)
+}
+
+fn acquire_bus_file_lock(
+    lanes_dir: &Path,
+    create_dir: bool,
+) -> Result<Option<AdvisoryFileLock>, CommandError> {
+    acquire_lanes_file_lock(lanes_dir, BUS_LOCK_FILE, "coordination bus", create_dir)
+}
+
+fn acquire_peers_file_lock(
+    lanes_dir: &Path,
+    create_dir: bool,
+) -> Result<Option<AdvisoryFileLock>, CommandError> {
+    acquire_lanes_file_lock(lanes_dir, PEERS_LOCK_FILE, "peer registry", create_dir)
 }
 
 /// Takes an exclusive lock on the already-open `file`, retrying with backoff
@@ -1242,10 +1271,21 @@ fn is_pid_dead(pid: u32) -> bool {
 }
 
 fn sweep_stale_lane_temps(lanes_dir: &Path) {
+    let stamp = lanes_dir.join(TEMP_SWEEP_STAMP_FILE);
+    let now = SystemTime::now();
+    let due = fs::metadata(&stamp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .map_or(true, |age| age >= STALE_LANE_TEMP_SWEEP_EVERY);
+    if !due {
+        return;
+    }
+    // Write changing content so mtime always advances even on coarse filesystems.
+    let _ = fs::write(&stamp, now_epoch_ms().to_string());
     let Ok(entries) = fs::read_dir(lanes_dir) else {
         return;
     };
-    let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1332,6 +1372,22 @@ fn with_bus_lock<T>(
     if create_dir {
         sweep_stale_lane_temps(lanes_dir);
     }
+    f()
+}
+
+/// Acquires the dedicated peer registry lock (`.peers.lock`) without touching `.bus.lock`.
+///
+/// Lock ordering rule: never acquire `.bus.lock` while holding `.peers.lock`. Operations
+/// holding `.bus.lock` that need to inspect `peers.json` read it lock-free because
+/// [`write_ephemeral_atomic`] guarantees atomic replacement.
+fn with_peers_lock<T>(
+    lanes_dir: &Path,
+    create_dir: bool,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let lock = peers_lock_for(lanes_dir);
+    let _in_proc = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _cross_proc = acquire_peers_file_lock(lanes_dir, create_dir)?;
     f()
 }
 
@@ -4232,7 +4288,9 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
     }
 }
 
-/// Upserts a peer record in `<git-common-dir>/gitpulse/lanes/peers.json` under `.bus.lock`.
+/// Upserts a peer record in `<git-common-dir>/gitpulse/lanes/peers.json` under `.peers.lock`
+/// (with a lock-free freshness pre-check that returns early without locking when the record is
+/// unchanged and younger than [`PEER_HEARTBEAT_WRITE_MIN_MS`]).
 ///
 /// This applies no ownership check. It is the path of the hook, the app and managed sessions,
 /// where the caller is the session itself or the person, and also of `mcp/a2a.rs`, which passes
@@ -4246,6 +4304,7 @@ pub fn upsert_peer(repo_path: &str, update: PeerUpsert) -> Result<PeerRecord, Co
             ..Default::default()
         },
         None,
+        false,
     )
     .map_err(PeerWriteError::into_command_error)
 }
@@ -4256,7 +4315,30 @@ pub fn upsert_peer_with_meta(
     repo_path: &str,
     update: PeerRichUpsert,
 ) -> Result<PeerRecord, CommandError> {
-    upsert_peer_checked(repo_path, update, None).map_err(PeerWriteError::into_command_error)
+    upsert_peer_checked(repo_path, update, None, false).map_err(PeerWriteError::into_command_error)
+}
+
+/// [`upsert_peer_with_meta`] that preserves an existing matched record's `peer_id` without
+/// requiring the caller to pre-parse `peers.json`.
+pub(crate) fn upsert_peer_preserving_id(
+    repo_path: &str,
+    update: PeerRichUpsert,
+) -> Result<PeerRecord, CommandError> {
+    upsert_peer_checked(repo_path, update, None, true).map_err(PeerWriteError::into_command_error)
+}
+
+/// Lock-free freshness check for hook hot paths: reads `peers.json` once without taking
+/// `.peers.lock` or `.bus.lock`, and returns `Some(peer_id)` iff a matching record exists,
+/// all non-timestamp fields match, and `PEER_HEARTBEAT_WRITE_MIN_MS` has not elapsed.
+pub(crate) fn fresh_peer_id_lock_free(repo_path: &str, update: PeerRichUpsert) -> Option<String> {
+    let prepared = PreparedPeerUpsert::new(repo_path, update).ok()?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path).ok()?;
+    let peers_path = lanes_dir.join(PEERS_FILE);
+    let state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024).ok()?;
+    let now = now_epoch_ms();
+    prepared
+        .fresh_unchanged_match(&state.peers, None, now, true)
+        .map(|prev| prev.peer_id.clone())
 }
 
 /// [`upsert_peer_with_meta`] enforcing caller identity binding via [`PeerWriter`].
@@ -4265,7 +4347,7 @@ pub fn upsert_peer_with_meta_as(
     update: PeerRichUpsert,
     writer: PeerWriter,
 ) -> Result<PeerRecord, PeerWriteError> {
-    upsert_peer_checked(repo_path, update, Some(&writer))
+    upsert_peer_checked(repo_path, update, Some(&writer), false)
 }
 
 fn sanitize_workspace_paths(paths: &[String]) -> Result<Vec<String>, CommandError> {
@@ -4292,179 +4374,393 @@ fn sanitize_workspace_paths(paths: &[String]) -> Result<Vec<String>, CommandErro
     Ok(out)
 }
 
+struct PreparedPeerUpsert {
+    update: PeerUpsert,
+    provider: String,
+    surface: String,
+    explicit_wt_empty: bool,
+    worktree_clean: String,
+    provider_sid: Option<String>,
+    term_sid: Option<String>,
+    run_id: Option<String>,
+    derived_peer_id: String,
+    role: Option<String>,
+    branch: Option<String>,
+    turn_state: String,
+    transcript_path: Option<String>,
+    capabilities: Option<PeerCapabilities>,
+    model: Option<String>,
+    availability: Option<String>,
+    current_task_id: Option<String>,
+    current_task_summary: Option<String>,
+    workspace_paths: Option<Vec<String>>,
+    artifact_dir: Option<String>,
+}
+
+impl PreparedPeerUpsert {
+    fn new(repo_path: &str, rich: PeerRichUpsert) -> Result<Self, PeerWriteError> {
+        let update = rich.base;
+        let provider = sanitize_token("provider", &canonical_provider(&update.provider), 32)?;
+        let surface = sanitize_token("surface", &canonical_surface(&update.surface), 32)?;
+        let explicit_wt = update.worktree_path.trim();
+        let explicit_wt_empty = explicit_wt.is_empty();
+        let worktree_clean = if explicit_wt_empty {
+            repo_path.trim().to_string()
+        } else {
+            explicit_wt.to_string()
+        };
+        let provider_sid = update
+            .provider_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+            .map(|s| s.to_ascii_lowercase());
+        let term_sid = update
+            .terminal_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("terminal_session_id", s, 128))
+            .transpose()?;
+        let run_id = update
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("run_id", s, 128))
+            .transpose()?;
+        let derived_peer_id = match update
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => sanitize_token("peer_id", explicit, 128)?,
+            None => {
+                if let Some(ref sid) = provider_sid {
+                    format!("{provider}:{sid}")
+                } else if let Some(ref tid) = term_sid {
+                    format!("{provider}:{tid}")
+                } else if let Some(pid) = update.pid {
+                    format!("{provider}:pid-{pid}")
+                } else {
+                    return Err(CommandError::from(
+                        "peer registration requires peer_id, provider_session_id, terminal_session_id, or pid",
+                    )
+                    .into());
+                }
+            }
+        };
+        let role = update
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("role", s, 64))
+            .transpose()?;
+        require_agent_sender(&provider)?;
+        require_agent_sender(&derived_peer_id)?;
+        if let Some(ref r) = role {
+            require_role_not_steward(r)?;
+        }
+        let branch = update
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("branch", s, 256))
+            .transpose()?;
+        let turn_state = update
+            .turn_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("running")
+            .to_string();
+        let transcript_path = update
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 1024)
+            .map(str::to_string);
+
+        let model = rich
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("model", s, 128))
+            .transpose()?;
+        let availability = match rich
+            .availability
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "available" | "busy" | "away") {
+                    return Err(CommandError::from(format!(
+                        "availability must be 'available', 'busy', or 'away' (got '{raw}')"
+                    ))
+                    .into());
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+        let current_task_id = rich
+            .current_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("current_task_id", s, 128))
+            .transpose()?;
+        let current_task_summary = rich
+            .current_task_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_token("current_task_summary", s, 512))
+            .transpose()?;
+        let workspace_paths = rich
+            .workspace_paths
+            .as_deref()
+            .map(sanitize_workspace_paths)
+            .transpose()?;
+        let artifact_dir = rich
+            .artifact_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 1024)
+            .map(str::to_string);
+
+        Ok(Self {
+            update,
+            provider,
+            surface,
+            explicit_wt_empty,
+            worktree_clean,
+            provider_sid,
+            term_sid,
+            run_id,
+            derived_peer_id,
+            role,
+            branch,
+            turn_state,
+            transcript_path,
+            capabilities: rich.capabilities,
+            model,
+            availability,
+            current_task_id,
+            current_task_summary,
+            workspace_paths,
+            artifact_dir,
+        })
+    }
+
+    fn matches(&self, p: &PeerRecord) -> bool {
+        p.peer_id == self.derived_peer_id
+            || (self.provider_sid.is_some() && p.provider_session_id == self.provider_sid)
+            || (self.term_sid.is_some()
+                && self.provider_sid.is_none()
+                && p.terminal_session_id == self.term_sid
+                && providers_match(&p.provider, &self.provider))
+    }
+
+    fn peer_binding(&self) -> PeerBinding {
+        PeerBinding {
+            session: self.provider_sid.is_some(),
+            terminal: self.term_sid.is_some(),
+            run: self.run_id.is_some(),
+            process: self.update.pid.is_some() || self.update.proc_start_ns.is_some(),
+        }
+    }
+
+    fn merge_existing(
+        &self,
+        prev: &PeerRecord,
+        now: u64,
+        preserve_existing_peer_id: bool,
+    ) -> PeerRecord {
+        let merged_peer_id = if preserve_existing_peer_id && !prev.peer_id.trim().is_empty() {
+            prev.peer_id.clone()
+        } else if self.update.peer_id.is_some() || self.provider_sid.is_some() {
+            self.derived_peer_id.clone()
+        } else {
+            prev.peer_id.clone()
+        };
+        let merged_wt = if self.explicit_wt_empty && !prev.worktree_path.trim().is_empty() {
+            prev.worktree_path.clone()
+        } else {
+            self.worktree_clean.clone()
+        };
+        PeerRecord {
+            peer_id: merged_peer_id,
+            provider: self.provider.clone(),
+            surface: if self.update.surface.trim().is_empty() {
+                prev.surface.clone()
+            } else {
+                self.surface.clone()
+            },
+            provider_session_id: self
+                .provider_sid
+                .clone()
+                .or_else(|| prev.provider_session_id.clone()),
+            terminal_session_id: self
+                .term_sid
+                .clone()
+                .or_else(|| prev.terminal_session_id.clone()),
+            run_id: self.run_id.clone().or_else(|| prev.run_id.clone()),
+            worktree_path: merged_wt,
+            branch: self.branch.clone().or_else(|| prev.branch.clone()),
+            role: self.role.clone().or_else(|| prev.role.clone()),
+            turn_state: if self.update.turn_state.is_some() {
+                self.turn_state.clone()
+            } else {
+                prev.turn_state.clone()
+            },
+            auto_wake: self.update.auto_wake.unwrap_or(prev.auto_wake),
+            pid: self.update.pid.or(prev.pid),
+            proc_start_ns: self.update.proc_start_ns.or(prev.proc_start_ns),
+            proc_identity: merged_proc_identity(prev, &self.update),
+            transcript_path: self
+                .transcript_path
+                .clone()
+                .or_else(|| prev.transcript_path.clone()),
+            skills: prev.skills.clone(),
+            status_note: prev.status_note.clone(),
+            updated_at_ms: now,
+            capabilities: self
+                .capabilities
+                .clone()
+                .or_else(|| prev.capabilities.clone()),
+            model: self.model.clone().or_else(|| prev.model.clone()),
+            availability: self
+                .availability
+                .clone()
+                .or_else(|| prev.availability.clone()),
+            current_task_id: self
+                .current_task_id
+                .clone()
+                .or_else(|| prev.current_task_id.clone()),
+            current_task_summary: self
+                .current_task_summary
+                .clone()
+                .or_else(|| prev.current_task_summary.clone()),
+            workspace_paths: self
+                .workspace_paths
+                .clone()
+                .unwrap_or_else(|| prev.workspace_paths.clone()),
+            artifact_dir: self
+                .artifact_dir
+                .clone()
+                .or_else(|| prev.artifact_dir.clone()),
+        }
+    }
+
+    fn fresh_unchanged_match<'a>(
+        &self,
+        peers: &'a [PeerRecord],
+        writer: Option<&PeerWriter>,
+        now: u64,
+        preserve_existing_peer_id: bool,
+    ) -> Option<&'a PeerRecord> {
+        let prev = peers.iter().find(|p| self.matches(p))?;
+        if let Some(w) = writer {
+            let matched: Vec<&PeerRecord> = peers.iter().filter(|p| self.matches(p)).collect();
+            if peer_write_refusal(
+                w,
+                &matched,
+                self.provider_sid.as_deref(),
+                self.peer_binding(),
+                self.update.auto_wake,
+            )
+            .is_some()
+            {
+                return None;
+            }
+        }
+        let mut next_cmp = self.merge_existing(prev, now, preserve_existing_peer_id);
+        next_cmp.updated_at_ms = prev.updated_at_ms;
+        if &next_cmp == prev && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
+        {
+            Some(prev)
+        } else {
+            None
+        }
+    }
+
+    fn into_new_record(self, now: u64) -> PeerRecord {
+        PeerRecord {
+            peer_id: self.derived_peer_id,
+            provider: self.provider,
+            surface: self.surface,
+            provider_session_id: self.provider_sid,
+            terminal_session_id: self.term_sid,
+            run_id: self.run_id,
+            worktree_path: self.worktree_clean,
+            branch: self.branch,
+            role: self.role,
+            turn_state: self.turn_state,
+            auto_wake: self.update.auto_wake.unwrap_or(false),
+            pid: self.update.pid,
+            proc_start_ns: self.update.proc_start_ns,
+            proc_identity: self.update.proc_identity,
+            transcript_path: self.transcript_path,
+            skills: Vec::new(),
+            status_note: None,
+            updated_at_ms: now,
+            capabilities: self.capabilities,
+            model: self.model,
+            availability: self.availability,
+            current_task_id: self.current_task_id,
+            current_task_summary: self.current_task_summary,
+            workspace_paths: self.workspace_paths.unwrap_or_default(),
+            artifact_dir: self.artifact_dir,
+        }
+    }
+}
+
 fn upsert_peer_checked(
     repo_path: &str,
     rich: PeerRichUpsert,
     writer: Option<&PeerWriter>,
+    preserve_existing_peer_id: bool,
 ) -> Result<PeerRecord, PeerWriteError> {
-    let update = rich.base;
-    let provider = sanitize_token("provider", &canonical_provider(&update.provider), 32)?;
-    let surface = sanitize_token("surface", &canonical_surface(&update.surface), 32)?;
-    let explicit_wt = update.worktree_path.trim();
-    let worktree_clean = if explicit_wt.is_empty() {
-        repo_path.trim().to_string()
-    } else {
-        explicit_wt.to_string()
-    };
-    let provider_sid = update
-        .provider_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase());
-    let term_sid = update
-        .terminal_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("terminal_session_id", s, 128))
-        .transpose()?;
-    let run_id = update
-        .run_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("run_id", s, 128))
-        .transpose()?;
-    let derived_peer_id = match update
-        .peer_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => sanitize_token("peer_id", explicit, 128)?,
-        None => {
-            if let Some(ref sid) = provider_sid {
-                format!("{provider}:{sid}")
-            } else if let Some(ref tid) = term_sid {
-                format!("{provider}:{tid}")
-            } else if let Some(pid) = update.pid {
-                format!("{provider}:pid-{pid}")
-            } else {
-                return Err(CommandError::from(
-                    "peer registration requires peer_id, provider_session_id, terminal_session_id, or pid",
-                )
-                .into());
-            }
-        }
-    };
-    let role = update
-        .role
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("role", s, 64))
-        .transpose()?;
-    require_agent_sender(&provider)?;
-    require_agent_sender(&derived_peer_id)?;
-    if let Some(ref r) = role {
-        require_role_not_steward(r)?;
-    }
-    let branch = update
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("branch", s, 256))
-        .transpose()?;
-    let turn_state = update
-        .turn_state
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("running")
-        .to_string();
-    let transcript_path = update
-        .transcript_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 1024)
-        .map(str::to_string);
-
-    let model = rich
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("model", s, 128))
-        .transpose()?;
-    let availability = match rich
-        .availability
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let lower = raw.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "available" | "busy" | "away") {
-                return Err(CommandError::from(format!(
-                    "availability must be 'available', 'busy', or 'away' (got '{raw}')"
-                ))
-                .into());
-            }
-            Some(lower)
-        }
-        None => None,
-    };
-    let current_task_id = rich
-        .current_task_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("current_task_id", s, 128))
-        .transpose()?;
-    let current_task_summary = rich
-        .current_task_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("current_task_summary", s, 512))
-        .transpose()?;
-    let workspace_paths = rich
-        .workspace_paths
-        .as_deref()
-        .map(sanitize_workspace_paths)
-        .transpose()?;
-    let artifact_dir = rich
-        .artifact_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 1024)
-        .map(str::to_string);
-
+    let prepared = PreparedPeerUpsert::new(repo_path, rich)?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let outcome = with_bus_lock(&lanes_dir, true, || {
-        let peers_path = lanes_dir.join(PEERS_FILE);
+    let peers_path = lanes_dir.join(PEERS_FILE);
+
+    // Lock-free freshness pre-check: `write_ephemeral_atomic` replaces `peers.json` atomically,
+    // so an unchanged heartbeat younger than `PEER_HEARTBEAT_WRITE_MIN_MS` returns early without
+    // acquiring `.peers.lock` or `.bus.lock`. Any authorization refusal falls through to the
+    // locked path so full `peer_write_refusal` checks always run under `.peers.lock`.
+    if let Ok(state) = read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024) {
+        let now = now_epoch_ms();
+        if let Some(prev) =
+            prepared.fresh_unchanged_match(&state.peers, writer, now, preserve_existing_peer_id)
+        {
+            return Ok(prev.clone());
+        }
+    }
+
+    let outcome = with_peers_lock(&lanes_dir, true, || {
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let now = now_epoch_ms();
-
-        let matches_update = |p: &PeerRecord| {
-            p.peer_id == derived_peer_id
-                || (provider_sid.is_some() && p.provider_session_id == provider_sid)
-                || (term_sid.is_some()
-                    && provider_sid.is_none()
-                    && p.terminal_session_id == term_sid
-                    && providers_match(&p.provider, &provider))
-        };
-        let existing_idx = state.peers.iter().position(matches_update);
+        let existing_idx = state.peers.iter().position(|p| prepared.matches(p));
 
         if let Some(w) = writer {
             // Every record the update matches by any key is checked, not just the one that is
             // merged: a role record that sorts first must not shield a bound one.
             let matched: Vec<&PeerRecord> =
-                state.peers.iter().filter(|p| matches_update(p)).collect();
-            let binds = PeerBinding {
-                session: provider_sid.is_some(),
-                terminal: term_sid.is_some(),
-                run: run_id.is_some(),
-                process: update.pid.is_some() || update.proc_start_ns.is_some(),
-            };
+                state.peers.iter().filter(|p| prepared.matches(p)).collect();
             if let Some(refusal) = peer_write_refusal(
                 w,
                 &matched,
-                provider_sid.as_deref(),
-                binds,
-                update.auto_wake,
+                prepared.provider_sid.as_deref(),
+                prepared.peer_binding(),
+                prepared.update.auto_wake,
             ) {
                 return Ok(Err(refusal));
             }
@@ -4472,52 +4768,7 @@ fn upsert_peer_checked(
 
         let record = if let Some(idx) = existing_idx {
             let prev = &state.peers[idx];
-            let merged_peer_id = if update.peer_id.is_some() || provider_sid.is_some() {
-                derived_peer_id.clone()
-            } else {
-                prev.peer_id.clone()
-            };
-            let merged_wt = if explicit_wt.is_empty() && !prev.worktree_path.trim().is_empty() {
-                prev.worktree_path.clone()
-            } else {
-                worktree_clean
-            };
-            let next = PeerRecord {
-                peer_id: merged_peer_id,
-                provider: provider.clone(),
-                surface: if update.surface.trim().is_empty() {
-                    prev.surface.clone()
-                } else {
-                    surface
-                },
-                provider_session_id: provider_sid.or_else(|| prev.provider_session_id.clone()),
-                terminal_session_id: term_sid.or_else(|| prev.terminal_session_id.clone()),
-                run_id: run_id.or_else(|| prev.run_id.clone()),
-                worktree_path: merged_wt,
-                branch: branch.or_else(|| prev.branch.clone()),
-                role: role.or_else(|| prev.role.clone()),
-                turn_state: if update.turn_state.is_some() {
-                    turn_state
-                } else {
-                    prev.turn_state.clone()
-                },
-                auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
-                pid: update.pid.or(prev.pid),
-                proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
-                proc_identity: merged_proc_identity(prev, &update),
-                transcript_path: transcript_path.or_else(|| prev.transcript_path.clone()),
-                skills: prev.skills.clone(),
-                status_note: prev.status_note.clone(),
-                updated_at_ms: now,
-                capabilities: rich.capabilities.or_else(|| prev.capabilities.clone()),
-                model: model.or_else(|| prev.model.clone()),
-                availability: availability.or_else(|| prev.availability.clone()),
-                current_task_id: current_task_id.or_else(|| prev.current_task_id.clone()),
-                current_task_summary: current_task_summary
-                    .or_else(|| prev.current_task_summary.clone()),
-                workspace_paths: workspace_paths.unwrap_or_else(|| prev.workspace_paths.clone()),
-                artifact_dir: artifact_dir.or_else(|| prev.artifact_dir.clone()),
-            };
+            let next = prepared.merge_existing(prev, now, preserve_existing_peer_id);
             let mut next_cmp = next.clone();
             next_cmp.updated_at_ms = prev.updated_at_ms;
             if &next_cmp == prev
@@ -4532,33 +4783,7 @@ fn upsert_peer_checked(
                 state.peers.sort_by_key(|p| p.updated_at_ms);
                 state.peers.remove(0);
             }
-            let next = PeerRecord {
-                peer_id: derived_peer_id,
-                provider,
-                surface,
-                provider_session_id: provider_sid,
-                terminal_session_id: term_sid,
-                run_id,
-                worktree_path: worktree_clean,
-                branch,
-                role,
-                turn_state,
-                auto_wake: update.auto_wake.unwrap_or(false),
-                pid: update.pid,
-                proc_start_ns: update.proc_start_ns,
-                proc_identity: update.proc_identity.clone(),
-                transcript_path,
-                skills: Vec::new(),
-                status_note: None,
-                updated_at_ms: now,
-                capabilities: rich.capabilities,
-                model,
-                availability,
-                current_task_id,
-                current_task_summary,
-                workspace_paths: workspace_paths.unwrap_or_default(),
-                artifact_dir,
-            };
+            let next = prepared.into_new_record(now);
             state.peers.push(next.clone());
             next
         };
@@ -4686,7 +4911,7 @@ pub fn update_peer_presence(
 ) -> Result<PeerRecord, CommandError> {
     let presence = presence.sanitized()?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, true, || {
+    with_peers_lock(&lanes_dir, true, || {
         let peers_path = lanes_dir.join(PEERS_FILE);
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let Some(record) = state.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
@@ -4723,9 +4948,7 @@ pub fn update_peer_presence(
 /// only a scan found. Read-only and cheap.
 pub fn list_stored_peers(repo_path: &str) -> Result<Vec<PeerRecord>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let state: PeersState = with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
-    })?;
+    let state: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
     Ok(state.peers)
 }
 
@@ -4881,6 +5104,7 @@ pub fn upsert_peer_as(
             ..Default::default()
         },
         Some(&writer),
+        false,
     )
 }
 
@@ -4888,9 +5112,7 @@ pub fn upsert_peer_as(
 pub(crate) fn peer_session_id_for_run(repo_path: &str, run_id: &str) -> Option<String> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path).ok()?;
     let peers_path = lanes_dir.join(PEERS_FILE);
-    let state: PeersState = match with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&peers_path, 4 * 1024 * 1024)
-    }) {
+    let state: PeersState = match read_json_bounded(&peers_path, 4 * 1024 * 1024) {
         Ok(state) => state,
         Err(err) => {
             log::warn!(
@@ -4937,7 +5159,7 @@ fn deregister_peer_checked(
     let clean = sanitize_token("peer_id", selector, 128)?;
     let clean_lower = clean.to_ascii_lowercase();
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let outcome = with_bus_lock(&lanes_dir, true, || {
+    let outcome = with_peers_lock(&lanes_dir, true, || {
         let peers_path = lanes_dir.join(PEERS_FILE);
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let matches_selector = |p: &PeerRecord| {
@@ -5012,9 +5234,7 @@ pub(crate) fn is_external_peer_auto_wake_opted_in(repo_path: &str, session_id: &
         return false;
     };
     let peers_path = lanes_dir.join(PEERS_FILE);
-    let state = match with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024)
-    }) {
+    let state = match read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024) {
         Ok(state) => state,
         Err(err) => {
             log::warn!(
@@ -5252,9 +5472,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
 ) -> Result<PeerListing, CommandError> {
     let (repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let repo_common = resolve_git_common_dir(&repo).ok();
-    let stored: PeersState = with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
-    })?;
+    let stored: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
     let (worktrees, worktrees_error) = match list_worktrees(repo_path) {
         Ok(listed) => (listed, None),
         Err(e) => (Vec::new(), Some(e.into_message())),
@@ -10231,7 +10449,8 @@ mod tests {
             .set_modified(old_time)
             .unwrap();
 
-        // Identical heartbeat within <30s: sweeps dead/old temps AND performs 0 disk rewrites.
+        // Identical heartbeat within <30s: lock-free pre-check performs 0 disk rewrites and skips
+        // `sweep_stale_lane_temps`.
         let second = upsert_peer(
             anchor,
             PeerUpsert {
@@ -10247,18 +10466,9 @@ mod tests {
         .unwrap();
 
         assert!(
-            !dead_tmp.exists(),
-            "dead-PID temp file must be swept under .bus.lock"
+            dead_tmp.exists() && live_old_tmp.exists() && live_fresh_tmp.exists(),
+            "throttled heartbeat must skip sweep_stale_lane_temps"
         );
-        assert!(
-            !live_old_tmp.exists(),
-            "mtime > 60s temp file must be swept under .bus.lock"
-        );
-        assert!(
-            live_fresh_tmp.exists(),
-            "fresh live-PID temp file must not be swept prematurely"
-        );
-        let _ = fs::remove_file(&live_fresh_tmp);
 
         assert_eq!(second.updated_at_ms, first.updated_at_ms);
         #[cfg(unix)]
@@ -10270,6 +10480,36 @@ mod tests {
                 "<30s identical heartbeat must perform 0 disk rewrites"
             );
         }
+
+        // First `with_bus_lock` sweeps dead-PID and >60s temps and stamps `.last-temp-sweep`.
+        with_bus_lock(&lanes_dir, true, || Ok(())).unwrap();
+        assert!(
+            !dead_tmp.exists(),
+            "dead-PID temp file must be swept under .bus.lock"
+        );
+        assert!(
+            !live_old_tmp.exists(),
+            "mtime > 60s temp file must be swept under .bus.lock"
+        );
+        assert!(
+            live_fresh_tmp.exists(),
+            "fresh live-PID temp file must not be swept prematurely"
+        );
+        assert!(
+            lanes_dir.join(TEMP_SWEEP_STAMP_FILE).exists(),
+            ".last-temp-sweep stamp must be written"
+        );
+
+        // Subsequent `with_bus_lock` within the throttle window skips `read_dir` sweeping.
+        let dead_tmp_2 = lanes_dir.join("peers.json.999998.0.tmp");
+        fs::write(&dead_tmp_2, b"{}").unwrap();
+        with_bus_lock(&lanes_dir, true, || Ok(())).unwrap();
+        assert!(
+            dead_tmp_2.exists(),
+            "throttled with_bus_lock must skip sweep_stale_lane_temps while stamp is fresh"
+        );
+        let _ = fs::remove_file(&dead_tmp_2);
+        let _ = fs::remove_file(&live_fresh_tmp);
 
         // Changing a field within <30s must still rewrite peers.json.
         let third = upsert_peer(
@@ -10292,6 +10532,77 @@ mod tests {
             let changed_ino = fs::metadata(&peers_path).unwrap().ino();
             assert_ne!(changed_ino, initial_ino);
         }
+    }
+
+    #[test]
+    fn peer_upsert_uses_dedicated_peers_lock_and_warm_heartbeat_acquires_no_locks() {
+        let anchor_dir = crate::test_support::git_repo();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        fs::create_dir_all(&lanes_dir).unwrap();
+
+        let sid = "22222222-3333-4444-8555-666666666666";
+        // Hold `.bus.lock` exclusively: a peer write must still succeed on `.peers.lock`.
+        let bus_lock_file = open_lock_file(&lanes_dir.join(BUS_LOCK_FILE), true).unwrap();
+        bus_lock_file.try_lock().unwrap();
+
+        let first = upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(sid.into()),
+                worktree_path: anchor.into(),
+                branch: Some("main".into()),
+                turn_state: Some("working".into()),
+                ..Default::default()
+            },
+        )
+        .expect("peer upsert must not contend with .bus.lock");
+
+        // Now hold BOTH `.bus.lock` AND `.peers.lock` exclusively: a warm unchanged heartbeat
+        // must still succeed via the lock-free freshness pre-check.
+        let peers_lock_file = open_lock_file(&lanes_dir.join(PEERS_LOCK_FILE), true).unwrap();
+        peers_lock_file.try_lock().unwrap();
+
+        let second = upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(sid.into()),
+                worktree_path: anchor.into(),
+                branch: Some("main".into()),
+                turn_state: Some("working".into()),
+                ..Default::default()
+            },
+        )
+        .expect("warm unchanged heartbeat must acquire neither .bus.lock nor .peers.lock");
+        assert_eq!(second.updated_at_ms, first.updated_at_ms);
+
+        // Release `.peers.lock` and verify authorization refusal still runs on a warm record.
+        let _ = peers_lock_file.unlock();
+        let refused = upsert_peer_as(
+            anchor,
+            PeerUpsert {
+                peer_id: Some(first.peer_id.clone()),
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(sid.into()),
+                worktree_path: anchor.into(),
+                branch: Some("main".into()),
+                turn_state: Some("working".into()),
+                ..Default::default()
+            },
+            PeerWriter::Session {
+                provider_session_id: "99999999-9999-4999-8999-999999999999".into(),
+            },
+        );
+        assert!(
+            matches!(refused, Err(PeerWriteError::SessionMismatch)),
+            "warm pre-check must not bypass peer_write_refusal"
+        );
+        let _ = bus_lock_file.unlock();
     }
 
     #[test]
