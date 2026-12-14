@@ -321,7 +321,7 @@ AppImage executable and run it. Then open Waylode and choose a repository. See
 
 Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) to run the guided setup wizard, or install from a terminal:
 
-- **DevMap only (Cargo, no local clone required):**
+- **DevMap only (Cargo, no local clone required — installs DevCouncil v2 `devmap`):**
   ```sh
   cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli
   ```
@@ -330,6 +330,7 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
   git clone https://github.com/bharathvbcr/DevCouncil.git
   bash DevCouncil/scripts/install.sh analysis
   ```
+  > **Version note:** Manvi requires **DevCouncil v2** binaries (`devmap` host contract v2 and `dcverify` schema v2) matching `Manvi/scripts/module-pins.txt` (or a newer compatible v2 commit). Older v1 binaries fail closed during `manvi doctor`, rigor checks, and code-graph queries.
 - **Manvi (requires Go matching `Manvi/manvi/go.mod`):**
   ```sh
   go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
