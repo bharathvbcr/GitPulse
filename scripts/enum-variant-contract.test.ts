@@ -265,6 +265,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "procguard sandbox support rides in SandboxSupport, which only the CLI (cli/status.rs, cli/doctor.rs) and the daemon socket protocol (daemon/protocol.rs host info) serialize; no Tauri command or event carries it",
   ],
   [
+    "CollisionFailOn",
+    "CLI-only failure threshold (cli/collisions.rs): serialized in `waylode collisions --json` output; no Tauri command or event returns it and the frontend has no consumer",
+  ],
+  [
     "Code",
     "runner refusal code (runner/error.rs): RunnerRefusal is not serde and reaches the frontend only as the `[code]` prefix of a CommandError message; no frontend code parses that prefix or compares the code strings",
   ],
