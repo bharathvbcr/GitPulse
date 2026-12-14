@@ -196,8 +196,44 @@ function block(source: string, start: RegExp): string {
 
 /** Field names of a Rust struct, skipping doc comments and attributes. */
 function structFields(source: string, name: string): string[] {
-  const body = block(source, new RegExp(`pub(?:\\(crate\\))? struct ${name} \\{`));
-  return [...body.matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1]);
+  const body = block(source, new RegExp(`(?:^|\\n)[ \\t]*(?:pub(?:\\([^)]*\\))?\\s+)?struct ${name}\\s*\\{`));
+  return [...body.matchAll(/^\s+(?:pub(?:\([^)]*\))?\s+)?(\w+):/gm)].map((m) => m[1]);
+}
+
+/** Attributes and doc comments immediately preceding `struct <name> {`. */
+function structAttrs(source: string, name: string): string {
+  const match = new RegExp(`(?:^|\\n)[ \\t]*(?:pub(?:\\([^)]*\\))?\\s+)?struct ${name}\\s*\\{`).exec(source);
+  expect(match, `struct ${name} not found`).not.toBeNull();
+  const before = source.slice(0, match!.index + (match![0].startsWith("\n") ? 1 : 0));
+  const lines = (before.endsWith("\n") ? before.slice(0, -1) : before).split("\n");
+  const collected: string[] = [];
+  let bracketDepth = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (bracketDepth > 0) {
+      collected.push(line);
+      for (const ch of trimmed) {
+        if (ch === "]") bracketDepth++;
+        else if (ch === "[") bracketDepth--;
+      }
+      continue;
+    }
+    if (trimmed.startsWith("///") || trimmed.startsWith("//")) {
+      collected.push(line);
+      continue;
+    }
+    if (trimmed.startsWith("#[") || trimmed.endsWith("]")) {
+      collected.push(line);
+      for (const ch of trimmed) {
+        if (ch === "]") bracketDepth++;
+        else if (ch === "[") bracketDepth--;
+      }
+      continue;
+    }
+    break;
+  }
+  return collected.reverse().join("\n");
 }
 
 /** Keys of the `json!({ ... })` literal plus every `params["key"] =` assignment in a function. */
@@ -361,6 +397,25 @@ describe("the ops GitPulse names are served", () => {
     expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations"]));
     expect(undeclared(prepKeys, "ManagedPrepareParams")).toEqual([]);
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
+
+    const preparedFields = structFields(managedRs, "Prepared");
+    expect(preparedFields).toEqual(expect.arrayContaining(["protocol_version", "id", "owner_id", "session_id", "process_id", "phase"]));
+    expect(undeclared(preparedFields, "ManagedPrepared")).toEqual([]);
+  });
+
+  it("serve response decoders ignore additive fields instead of using deny_unknown_fields", () => {
+    const managedRs = read("src-tauri", "src", "workbench", "managed_run.rs");
+    const hostedRs = read("src-tauri", "src", "harness", "hosted.rs");
+
+    expect(structAttrs(managedRs, "Prepared")).not.toMatch(/\bdeny_unknown_fields\b/);
+    expect(withoutTestItems(protocolRs)).not.toMatch(/\bdeny_unknown_fields\b/);
+    expect(structAttrs(hostedRs, "ServeStatus")).not.toMatch(/\bdeny_unknown_fields\b/);
+    expect(structAttrs(hostedRs, "ServeJob")).not.toMatch(/\bdeny_unknown_fields\b/);
+
+    // Non-vacuity: local/renderer decoders in the same files still enforce strict fields.
+    expect(structAttrs(managedRs, "Identity")).toMatch(/\bdeny_unknown_fields\b/);
+    expect(structAttrs(managedRs, "LaunchInput")).toMatch(/\bdeny_unknown_fields\b/);
+    expect(structAttrs(hostedRs, "Record")).toMatch(/\bdeny_unknown_fields\b/);
   });
 
   it("what GitPulse sends work.scan.* and work.enhancements.refine is declared, and the root is always sent", () => {

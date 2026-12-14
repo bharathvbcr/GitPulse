@@ -105,8 +105,10 @@ fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
     Ok(row)
 }
 
+/// Preparation receipt from `work.runs.managed.prepare`.
+/// Manvi v1 responses may add fields, so unknown keys are ignored rather than
+/// rejected (matching `crate::harness::protocol`).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     protocol_version: u32,
     id: String,
@@ -944,6 +946,75 @@ mod tests {
             state.request("items.get", r#"{"id":"task"}"#).unwrap()["item"]["status"],
             "backlog"
         );
+    }
+
+    #[test]
+    fn managed_launch_ignores_additive_fields_in_prepared_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = prepared_attempt(dir.path(), "codex");
+        let pid = std::process::id();
+        let birth = process_birth::read(pid).unwrap();
+        let mut activations = 0;
+        let result = launch_with(
+            &state,
+            r#"{"id":"run"}"#,
+            |op, params| match op {
+                "work.runs.managed.prepare" => {
+                    state.with_store(|store| {
+                        query(
+                            store,
+                            "runs.claim",
+                            &json!({
+                                "id": "run",
+                                "request_id": "claim",
+                                "expected_revision": 1,
+                                "kind": "managed",
+                                "owner_id": "owner",
+                                "session_id": "session"
+                            })
+                            .to_string(),
+                        )
+                    })?;
+                    Ok(json!({
+                        "protocol_version": 2,
+                        "id": "run",
+                        "owner_id": "owner",
+                        "session_id": "session",
+                        "process_id": pid,
+                        "phase": "awaiting_activation",
+                        "harness_digest": "sha256:0123456789abcdef",
+                        "harness_recovery": "recovered_after_crash",
+                        "future_metadata": {"version": 1, "nested": ["a", "b"]},
+                        "future_nullable": null
+                    }))
+                }
+                "work.runs.managed.activate" => {
+                    activations += 1;
+                    assert_eq!(params["process_start"], birth);
+                    state.with_store(|store| {
+                        query(
+                            store,
+                            "runs.started",
+                            &json!({
+                                "id": "run",
+                                "request_id": "started",
+                                "expected_revision": 2,
+                                "owner_id": "owner",
+                                "session_id": "session",
+                                "process_id": params["process_id"],
+                                "process_start": params["process_start"]
+                            })
+                            .to_string(),
+                        )
+                    })
+                }
+                _ => panic!("unexpected operation {op}"),
+            },
+            process_birth::read,
+        )
+        .unwrap();
+        assert_eq!(result["item"]["state"], "running");
+        assert_eq!(activations, 1);
     }
 
     #[test]
