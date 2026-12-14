@@ -19,6 +19,11 @@ export type TokenType =
   | "variable"
   | "text";
 
+/** Whether a syntax token represents a navigable identifier (variable, property, type, or function). */
+export function isNavigableTokenType(type: TokenType): boolean {
+  return type === "variable" || type === "property" || type === "type" || type === "function";
+}
+
 export interface SyntaxToken {
   text: string;
   type: TokenType;
@@ -434,6 +439,8 @@ export function tokenizeLineWithCarry(
         // line[j] here could never match, which left every YAML key and CSS
         // property rendering as plain text.
         type = "property";
+      } else if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(word)) {
+        type = "variable";
       }
 
       tokens.push({ text: word, type });

@@ -23,8 +23,11 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { prDetailCache } from "../../github/prDetailCache";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import { requestReveal } from "../../files/revealRequests";
+  import { repoStore } from "../../stores/repoStore";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -90,17 +93,30 @@
     return () => onBusyChange?.(false);
   });
 
-  async function load() {
+  async function load(force = false) {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
+    if (!force) {
+      const cached = prDetailCache.getCached(repoPath, number);
+      if (cached) {
+        detail = cached;
+        return;
+      }
+    }
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = await prDetailCache.load(repoPath, number, { force });
       if (guard.isLive()) detail = next;
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
     }
+  }
+
+  function openSymbolInCodeTab(filePath: string, line: number): void {
+    requestReveal(filePath, line, 1);
+    repoStore.selectFilePath(filePath);
+    repoStore.setActiveTab("code");
   }
 
   $effect(() => {
@@ -122,7 +138,7 @@
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      await load(true);
     } catch (error) {
       actionError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
@@ -265,7 +281,7 @@
   {#if loadError}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load(true)}>Try again</button>
     </div>
   {:else if !detail}
     <Skeleton variant="text" count={2} />
@@ -371,6 +387,9 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          {repoPath}
+          headRef={detail.head_oid}
+          onOpenInCode={openSymbolInCodeTab}
         />
       {/if}
     {:else}

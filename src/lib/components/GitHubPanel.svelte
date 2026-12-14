@@ -49,7 +49,10 @@
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
+  import PullRequestHoverCard from "./github/PullRequestHoverCard.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import { createPrHover, prDetailCache, type PrHoverAnchor } from "../github/prDetailCache";
+  import type { PullRequestInfo } from "../github/types";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -454,8 +457,97 @@
     };
   }
 
+  const prHover = createPrHover({ cache: prDetailCache });
+  let prHoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let prHoverFocusBefore: HTMLElement | null = null;
+
+  function cancelPrHoverHide(): void {
+    if (prHoverHideTimer !== null) {
+      clearTimeout(prHoverHideTimer);
+      prHoverHideTimer = null;
+    }
+  }
+
+  function schedulePrHoverHide(): void {
+    cancelPrHoverHide();
+    prHoverHideTimer = setTimeout(() => {
+      prHoverHideTimer = null;
+      prHover.hide();
+    }, 120);
+  }
+
+  function anchorFromPrRow(target: EventTarget | null): PrHoverAnchor {
+    if (target instanceof HTMLElement) {
+      const rect = target.getBoundingClientRect();
+      return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+    }
+    return { x: 160, y: 120, width: 320, height: 48 };
+  }
+
+  function handlePrRowEnter(event: PointerEvent | FocusEvent, pr: PullRequestInfo): void {
+    const repo = $repoStore.currentPath;
+    if (!repo || expandedPr === pr.number) return;
+    cancelPrHoverHide();
+    if (event.currentTarget instanceof HTMLElement) {
+      prHoverFocusBefore = event.currentTarget;
+    }
+    prHover.show(repo, pr, anchorFromPrRow(event.currentTarget));
+  }
+
+  function handlePrRowLeave(): void {
+    prHover.cancelPending();
+    schedulePrHoverHide();
+  }
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => {
+      cancelPrHoverHide();
+      prHover.reset(repo ?? undefined);
+    });
+  });
+
+  $effect(() => {
+    if (expandedPr !== null) {
+      untrack(() => {
+        cancelPrHoverHide();
+        prHover.hide();
+      });
+    }
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onScroll = () => {
+      cancelPrHoverHide();
+      prHover.hide();
+    };
+    const onKeydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && $prHover) {
+        event.preventDefault();
+        cancelPrHoverHide();
+        prHover.hide();
+        if (prHoverFocusBefore && prHoverFocusBefore.isConnected) {
+          prHoverFocusBefore.focus();
+        }
+        prHoverFocusBefore = null;
+      }
+    };
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("keydown", onKeydown);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("keydown", onKeydown);
+      cancelPrHoverHide();
+      prHover.hide();
+    };
+  });
+
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
   async function loadFor(repo: string, force = true) {
+    if (force) {
+      prDetailCache.invalidateRepo(repo);
+    }
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
@@ -1277,7 +1369,14 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  <div
+                    role="group"
+                    aria-label={`Pull request #${pr.number}: ${pr.title}`}
+                    class="gp-card p-3.5 transition-colors hover:border-accent/35"
+                    data-testid={`pr-row-${pr.number}`}
+                    onpointerenter={(e) => handlePrRowEnter(e, pr)}
+                    onpointerleave={handlePrRowLeave}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1363,6 +1462,14 @@
             {/if}
             {#if ctx.prs_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {/if}
+            {#if $prHover}
+              <PullRequestHoverCard
+                state={$prHover}
+                now={velocityNow}
+                onPointerEnter={cancelPrHoverHide}
+                onPointerLeave={schedulePrHoverHide}
+              />
             {/if}
           {/if}
         </section>

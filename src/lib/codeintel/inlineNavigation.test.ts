@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   extractIdentifierAt,
+  extractIdentifierAtToken,
   loadFileSymbolIntelligence,
   pickIdentifierOnLine,
   resolveSymbolDefinition,
+  tokenOffsetInLine,
 } from "./inlineNavigation";
 
 const mocks = vi.hoisted(() => ({
@@ -149,5 +151,74 @@ describe("inlineNavigation", () => {
     expect(intel.byStartLine.get(12)?.callerCount).toBe(4);
     expect(intel.byStartLine.get(12)?.calleeCount).toBe(2);
     expect(intel.byStartLine.get(12)?.calleesWalkIncomplete).toBe(true);
+  });
+
+  it("forwards explicit targetRef to symbolsForFile instead of hardcoding HEAD", async () => {
+    mocks.searchSymbols.mockResolvedValue({
+      available: true,
+      items: [
+        {
+          symbol_name: "PolicyEngine",
+          file_path: "src/policy.ts",
+          kind: "class",
+          span_start_line: 0,
+          span_end_line: 0,
+          source_span: "",
+          score: 100,
+        },
+      ],
+    });
+    mocks.symbolsForFile.mockResolvedValue({
+      available: true,
+      head_matches: true,
+      items: [
+        {
+          symbol_name: "PolicyEngine",
+          qualified_name: "PolicyEngine",
+          kind: "class",
+          span_start_line: 24,
+          span_end_line: 88,
+        },
+      ],
+    });
+
+    const resolved = await resolveSymbolDefinition("/repo", "PolicyEngine", "src/other.ts", "commitsha999");
+    expect(mocks.symbolsForFile).toHaveBeenCalledWith("/repo", "src/policy.ts", "commitsha999");
+    expect(resolved?.line).toBe(24);
+  });
+
+  it("computes exact token offsets and rejects punctuation, whitespace, or keywords adjacent to identifiers", () => {
+    const line = "const total = computeScore(alpha, beta);";
+    const tokens = [
+      { text: "const" },
+      { text: " " },
+      { text: "total" },
+      { text: " " },
+      { text: "=" },
+      { text: " " },
+      { text: "computeScore" },
+      { text: "(" },
+      { text: "alpha" },
+      { text: "," },
+      { text: " " },
+      { text: "beta" },
+      { text: ")" },
+      { text: ";" },
+    ];
+    expect(tokenOffsetInLine(tokens, 0)).toBe(0);
+    expect(tokenOffsetInLine(tokens, 2)).toBe(6);
+    expect(tokenOffsetInLine(tokens, 6)).toBe(14);
+    expect(tokenOffsetInLine(tokens, 7)).toBe(26);
+
+    // Exact identifier clicks resolve the clicked identifier.
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 2))?.name).toBe("total");
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 6))?.name).toBe("computeScore");
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 8))?.name).toBe("alpha");
+
+    // Clicking keyword, whitespace, or punctuation adjacent to an identifier returns null.
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 0))).toBeNull(); // "const"
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 3))).toBeNull(); // " " after "total"
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 7))).toBeNull(); // "(" after "computeScore"
+    expect(extractIdentifierAtToken(line, tokenOffsetInLine(tokens, 9))).toBeNull(); // "," after "alpha"
   });
 });

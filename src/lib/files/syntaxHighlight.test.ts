@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { expectWithinBudget, STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
-import { detectLanguageFromPath, tokenizeLine, tokenClass } from "./syntaxHighlight";
+import { detectLanguageFromPath, isNavigableTokenType, tokenizeLine, tokenClass } from "./syntaxHighlight";
 
 describe("syntaxHighlight", () => {
   it("detects languages accurately from file extensions", () => {
@@ -317,6 +317,26 @@ describe("syntaxHighlight — termination invariant", () => {
         }
       }
     }
+  });
+
+  it("classifies plain identifiers as variable tokens while excluding keywords, operators, and whitespace", () => {
+    const tokens = tokenizeLine("const totalCount = user.age + computeScore(alpha);", "typescript");
+    expect(tokens.find((t) => t.text === "totalCount")?.type).toBe("variable");
+    expect(tokens.find((t) => t.text === "user")?.type).toBe("variable");
+    expect(tokens.find((t) => t.text === "age")?.type).toBe("variable");
+    expect(tokens.find((t) => t.text === "alpha")?.type).toBe("variable");
+    expect(tokens.find((t) => t.text === "computeScore")?.type).toBe("function");
+    expect(tokens.find((t) => t.text === "const")?.type).toBe("keyword");
+    expect(tokens.find((t) => t.text === "+")?.type).toBe("operator");
+    expect(tokens.find((t) => t.text === " ")?.type).toBe("text");
+
+    expect(isNavigableTokenType("variable")).toBe(true);
+    expect(isNavigableTokenType("property")).toBe(true);
+    expect(isNavigableTokenType("type")).toBe(true);
+    expect(isNavigableTokenType("function")).toBe(true);
+    expect(isNavigableTokenType("keyword")).toBe(false);
+    expect(isNavigableTokenType("operator")).toBe(false);
+    expect(isNavigableTokenType("text")).toBe(false);
   });
 
   it("terminates on pathological repetition", () => {

@@ -1,7 +1,22 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { splitUnifiedPatch, type UnifiedFileStatus, type UnifiedPatchFile } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    detectLanguageFromPath,
+    isNavigableTokenType,
+    tokenClass,
+    tokenizeLineWithCarry,
+    type LineCarry,
+    type SyntaxToken,
+  } from "../files/syntaxHighlight";
+  import {
+    extractIdentifierAtToken,
+    tokenOffsetInLine,
+  } from "../codeintel/inlineNavigation";
+  import { createSymbolHover, type SymbolHoverAnchor } from "../codeintel/symbolHover";
+  import SymbolPeekPopover from "./SymbolPeekPopover.svelte";
 
   interface Props {
     patch: string;
@@ -13,6 +28,9 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    repoPath?: string | null;
+    headRef?: string | null;
+    onOpenInCode?: (filePath: string, line: number) => void;
   }
 
   let {
@@ -25,7 +43,166 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    repoPath = null,
+    headRef = null,
+    onOpenInCode,
   }: Props = $props();
+
+  let containerEl = $state<HTMLElement>();
+  const symbolHover = createSymbolHover();
+  let symbolHoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let focusBeforePeek: HTMLElement | null = null;
+
+  function cancelSymbolHoverHide(): void {
+    if (symbolHoverHideTimer !== null) {
+      clearTimeout(symbolHoverHideTimer);
+      symbolHoverHideTimer = null;
+    }
+  }
+
+  function scheduleSymbolHoverHide(): void {
+    cancelSymbolHoverHide();
+    symbolHoverHideTimer = setTimeout(() => {
+      symbolHoverHideTimer = null;
+      symbolHover.hide();
+    }, 120);
+  }
+
+  function closeSymbolPopover(): void {
+    cancelSymbolHoverHide();
+    symbolHover.close();
+    if (focusBeforePeek && focusBeforePeek.isConnected) {
+      focusBeforePeek.focus();
+    } else {
+      containerEl?.focus();
+    }
+    focusBeforePeek = null;
+  }
+
+  function anchorFromTarget(target: EventTarget | null): SymbolHoverAnchor {
+    if (target instanceof HTMLElement) {
+      const rect = target.getBoundingClientRect();
+      return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+    }
+    return { x: 160, y: 120, width: 120, height: 18 };
+  }
+
+  function handleTokenEnter(
+    event: PointerEvent,
+    filePath: string,
+    lineText: string,
+    token: SyntaxToken,
+    tokenStartOffset: number,
+  ): void {
+    if (!repoPath || !isNavigableTokenType(token.type)) return;
+    const ident = extractIdentifierAtToken(lineText, tokenStartOffset)?.name;
+    if (!ident) return;
+    cancelSymbolHoverHide();
+    symbolHover.show({
+      repoPath,
+      symbolName: ident,
+      currentFilePath: filePath,
+      targetRef: headRef?.trim() || "HEAD",
+      anchor: anchorFromTarget(event.currentTarget),
+    });
+  }
+
+  function handleTokenLeave(): void {
+    if (!$symbolHover) {
+      cancelSymbolHoverHide();
+      symbolHover.hide();
+      return;
+    }
+    scheduleSymbolHoverHide();
+  }
+
+  function handleTokenClick(
+    event: MouseEvent,
+    filePath: string,
+    lineText: string,
+    token: SyntaxToken,
+    tokenStartOffset: number,
+  ): void {
+    if (!repoPath || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+    if (!isNavigableTokenType(token.type)) return;
+    const ident = extractIdentifierAtToken(lineText, tokenStartOffset)?.name;
+    if (!ident) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      focusBeforePeek = document.activeElement;
+    }
+    cancelSymbolHoverHide();
+    void symbolHover.peek({
+      repoPath,
+      symbolName: ident,
+      currentFilePath: filePath,
+      targetRef: headRef?.trim() || "HEAD",
+      anchor: anchorFromTarget(event.currentTarget),
+    });
+  }
+
+  function handlePatchScroll(): void {
+    cancelSymbolHoverHide();
+    symbolHover.hide();
+  }
+
+  $effect(() => {
+    void repoPath;
+    void headRef;
+    untrack(() => {
+      cancelSymbolHoverHide();
+      symbolHover.reset();
+    });
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && $symbolHover) {
+        event.preventDefault();
+        closeSymbolPopover();
+      }
+    };
+    window.addEventListener("keydown", onKeydown);
+    return () => {
+      window.removeEventListener("keydown", onKeydown);
+      cancelSymbolHoverHide();
+      symbolHover.close();
+    };
+  });
+
+  /**
+   * Lazily tokenizes only the visible lines of an expanded file, keeping carry
+   * state per hunk and respecting `limit <= MAX_RENDERED_LINES_PER_FILE`.
+   */
+  function tokenizeExpandedFile(
+    file: UnifiedPatchFile,
+    limit: number,
+  ): Map<string, SyntaxToken[]> {
+    const lang = detectLanguageFromPath(file.path);
+    const result = new Map<string, SyntaxToken[]>();
+    let seen = 0;
+    for (let hunkIdx = 0; hunkIdx < file.hunks.length && seen < limit; hunkIdx += 1) {
+      const hunk = file.hunks[hunkIdx];
+      let carry: LineCarry = null;
+      const take = Math.min(hunk.lines.length, limit - seen);
+      for (let lineIdx = 0; lineIdx < take; lineIdx += 1) {
+        const line = hunk.lines[lineIdx];
+        if (line.kind === "meta") {
+          result.set(`${hunkIdx}:${lineIdx}`, [{ text: line.text, type: "comment" }]);
+        } else {
+          const tokenized = tokenizeLineWithCarry(line.text, lang, carry);
+          result.set(`${hunkIdx}:${lineIdx}`, tokenized.tokens);
+          if (line.kind !== "del") {
+            carry = tokenized.carry;
+          }
+        }
+      }
+      seen += take;
+    }
+    return result;
+  }
 
   let draftAnchor = $state<{
     filePath: string;
@@ -142,7 +319,7 @@
   }
 </script>
 
-<div class="space-y-2 text-meta">
+<div bind:this={containerEl} tabindex="-1" class="space-y-2 text-meta outline-none">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -255,7 +432,8 @@
               {@const remaining = Math.max(0, totalLines - shownLines)}
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
               {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
-              <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
+              {@const fileTokens = tokenizeExpandedFile(file, limit)}
+              <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1" onscroll={handlePatchScroll}>
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
@@ -267,6 +445,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineTokens = fileTokens.get(`${hunkIdx}:${lineIdx}`) ?? [{ text: line.text, type: "text" as const }]}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -300,7 +479,14 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1"
+                          >{#each lineTokens as token, tokIdx}{@const navigable = Boolean(repoPath) && line.kind !== "meta" && isNavigableTokenType(token.type)}<!-- Justified: Cmd/Ctrl+click peeks symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
+                              class="{tokenClass(token.type)} {navigable ? 'hover:underline decoration-accent/50' : ''}"
+                              onclick={navigable ? (e) => handleTokenClick(e, file.path, line.text, token, tokenOffsetInLine(lineTokens, tokIdx)) : undefined}
+                              onpointerenter={navigable ? (e) => handleTokenEnter(e, file.path, line.text, token, tokenOffsetInLine(lineTokens, tokIdx)) : undefined}
+                              onpointerleave={navigable ? handleTokenLeave : undefined}>{token.text}</span
+                            >{/each}</span
+                        >
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
@@ -373,5 +559,19 @@
         </div>
       {/each}
     </div>
+  {/if}
+  {#if $symbolHover}
+    <SymbolPeekPopover
+      state={$symbolHover}
+      onClose={closeSymbolPopover}
+      onOpenInCode={onOpenInCode
+        ? (filePath, line) => {
+            closeSymbolPopover();
+            onOpenInCode(filePath, line);
+          }
+        : undefined}
+      onPointerEnter={cancelSymbolHoverHide}
+      onPointerLeave={scheduleSymbolHoverHide}
+    />
   {/if}
 </div>

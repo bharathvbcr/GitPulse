@@ -131,6 +131,32 @@ export function extractIdentifierAt(
   return { name: candidate, startCol: start + 1, endCol: end };
 }
 
+/**
+ * Computes the 0-based character offset of `tokens[tokenIndex]` within its line.
+ */
+export function tokenOffsetInLine(tokens: readonly { text: string }[], tokenIndex: number): number {
+  let offset = 0;
+  for (let i = 0; i < tokenIndex; i += 1) {
+    offset += tokens[i]?.text.length ?? 0;
+  }
+  return offset;
+}
+
+/**
+ * Extracts the identifier starting at or containing `tokenStartOffset` (0-based)
+ * in `lineText`. Unlike `extractIdentifierAt`, this strictly requires the
+ * character at `tokenStartOffset` itself to be an identifier character so
+ * clicking whitespace or punctuation adjacent to a symbol returns `null`.
+ */
+export function extractIdentifierAtToken(
+  lineText: string,
+  tokenStartOffset: number,
+): { name: string; startCol: number; endCol: number } | null {
+  if (!lineText || tokenStartOffset < 0 || tokenStartOffset >= lineText.length) return null;
+  if (!IDENT_CHAR.test(lineText[tokenStartOffset])) return null;
+  return extractIdentifierAt(lineText, tokenStartOffset + 1);
+}
+
 /** Extracts candidate identifier from a line using a column or first non-keyword symbol. */
 export function pickIdentifierOnLine(lineText: string, preferredCol = 1): string | null {
   const direct = extractIdentifierAt(lineText, preferredCol);
@@ -168,6 +194,7 @@ export async function resolveSymbolDefinition(
   repoPath: string,
   symbolName: string,
   currentFilePath = "",
+  targetRef = "HEAD",
 ): Promise<ResolvedDefinition | null> {
   const query = symbolName.trim();
   if (!repoPath || !query) return null;
@@ -201,7 +228,8 @@ export async function resolveSymbolDefinition(
   // A search hit with no start line takes its line from the file's symbols.
   if (best.line <= 1) {
     try {
-      const fileSyms = await symbolsForFile(repoPath, best.filePath, "HEAD");
+      const ref = targetRef?.trim() || "HEAD";
+      const fileSyms = await symbolsForFile(repoPath, best.filePath, ref);
       const matched = fileSyms.items.find(
         (item) =>
           item.symbol_name === best.symbolName ||

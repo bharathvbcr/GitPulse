@@ -24,4 +24,28 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders syntax-highlighted tokens and navigable underlines when repoPath and headRef are provided", () => {
+    const patch = [
+      "diff --git a/src/math.ts b/src/math.ts",
+      "--- a/src/math.ts",
+      "+++ b/src/math.ts",
+      "@@ -1,2 +1,2 @@",
+      "-const oldVal = computeOld(x);",
+      "+const newVal = computeNew(alpha);",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch,
+        repoPath: "/repo",
+        headRef: "deadbeef1234",
+      },
+    });
+
+    expect(body).toContain("text-syntax-keyword");
+    expect(body).toContain("text-syntax-variable");
+    expect(body).toContain("text-syntax-function");
+    expect(body).toContain("hover:underline");
+  });
 });

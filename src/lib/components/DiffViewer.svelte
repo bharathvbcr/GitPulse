@@ -352,7 +352,7 @@
     stepMatch,
     type LineMatch,
   } from "../text/lineSearch";
-  import { detectLanguageFromPath, tokenClass } from "../files/syntaxHighlight";
+  import { detectLanguageFromPath, isNavigableTokenType, tokenClass } from "../files/syntaxHighlight";
   import {
     getImpactAtRung,
     getImpactLayeredMany,
@@ -362,10 +362,13 @@
     symbolsForFile,
   } from "../codeintel/client";
   import {
-    extractIdentifierAt,
+    extractIdentifierAtToken,
     pickIdentifierOnLine,
     resolveSymbolDefinition,
+    tokenOffsetInLine,
   } from "../codeintel/inlineNavigation";
+  import { createSymbolHover, type SymbolHoverAnchor } from "../codeintel/symbolHover";
+  import SymbolPeekPopover from "./SymbolPeekPopover.svelte";
   import { requestReveal } from "../files/revealRequests";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
@@ -1579,34 +1582,180 @@
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async function jumpToDiffSymbol(symbolName: string): Promise<void> {
-    const repo = $currentRepoPath;
-    if (!repo || !symbolName) return;
-    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
-    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
-    if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
-      return;
+  const symbolHover = createSymbolHover();
+  let symbolHoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let cachedHeadSha = "";
+  let cachedHeadKey = "";
+  let focusBeforePeek: HTMLElement | null = null;
+
+  function cancelSymbolHoverHide(): void {
+    if (symbolHoverHideTimer !== null) {
+      clearTimeout(symbolHoverHideTimer);
+      symbolHoverHideTimer = null;
     }
-    requestReveal(resolved.filePath, resolved.line, 1);
-    repoStore.selectFilePath(resolved.filePath);
+  }
+
+  function scheduleSymbolHoverHide(): void {
+    cancelSymbolHoverHide();
+    symbolHoverHideTimer = setTimeout(() => {
+      symbolHoverHideTimer = null;
+      symbolHover.hide();
+    }, 120);
+  }
+
+  function closeSymbolPopoverAndRestoreFocus(): void {
+    cancelSymbolHoverHide();
+    symbolHover.close();
+    if (focusBeforePeek && focusBeforePeek.isConnected) {
+      focusBeforePeek.focus();
+    } else {
+      bodyEl?.focus();
+    }
+    focusBeforePeek = null;
+  }
+
+  function openSymbolInCodeTab(filePath: string, line: number): void {
+    cancelSymbolHoverHide();
+    symbolHover.close();
+    focusBeforePeek = null;
+    requestReveal(filePath, line, 1);
+    repoStore.selectFilePath(filePath);
     repoStore.setActiveTab("code");
   }
 
-  function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
+  async function resolveActiveTargetRef(repo: string): Promise<string> {
+    if (currentCommitId) return currentCommitId;
+    if (compareBase) return compareBase;
+    const headKey = `${repo}\u0000${$currentHeadTip ?? ""}`;
+    if (cachedHeadKey === headKey && cachedHeadSha) return cachedHeadSha;
+    try {
+      const sha = await invoke<string>("cmd_get_head_id", { repoPath: repo });
+      if (sha) {
+        cachedHeadKey = headKey;
+        cachedHeadSha = sha;
+        return sha;
+      }
+    } catch {
+      // Fall back to HEAD if head id lookup fails.
+    }
+    return $currentHeadTip || "HEAD";
+  }
+
+  function defaultDiffPeekAnchor(): SymbolHoverAnchor {
+    const rect = bodyEl?.getBoundingClientRect();
+    if (rect) {
+      return { x: rect.left + 32, y: rect.top + 48, width: 120, height: 18 };
+    }
+    return { x: 160, y: 120, width: 120, height: 18 };
+  }
+
+  function anchorFromElement(el: EventTarget | null): SymbolHoverAnchor {
+    if (el instanceof HTMLElement) {
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+    }
+    return defaultDiffPeekAnchor();
+  }
+
+  // Evict symbol hover cache on repository switch or DevMap index revision changes.
+  $effect(() => {
+    void $currentRepoPath;
+    void indexRevision;
+    untrack(() => {
+      cancelSymbolHoverHide();
+      symbolHover.reset();
+    });
+  });
+
+  // Cancel hover dwell timers and hide unpinned hover cards on scroll.
+  $effect(() => {
+    void unifiedScroll;
+    void splitScroll;
+    untrack(() => {
+      cancelSymbolHoverHide();
+      symbolHover.hide();
+    });
+  });
+
+  async function jumpToDiffSymbol(symbolName: string, anchor?: SymbolHoverAnchor): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || !symbolName) return;
+    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    const targetRef = await resolveActiveTargetRef(repo);
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      focusBeforePeek = document.activeElement;
+    }
+    cancelSymbolHoverHide();
+    const peekAnchor = anchor ?? defaultDiffPeekAnchor();
+    const [resolved, peekResult] = await Promise.all([
+      resolveSymbolDefinition(repo, symbolName, currentPath, targetRef),
+      symbolHover.peek({
+        repoPath: repo,
+        symbolName,
+        currentFilePath: currentPath,
+        targetRef,
+        anchor: peekAnchor,
+      }),
+    ]);
+    if (!resolved && peekResult.status === "not_found") {
+      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+    }
+  }
+
+  function extractDiffSpanIdentifier(
+    line: AnnotatedDiffLine,
+    span: DiffSpan,
+    spanStartOffset: number,
+  ): string | null {
+    if (syntaxActive && !isNavigableTokenType(span.token)) return null;
+    const body = renderedText(line);
+    return extractIdentifierAtToken(body, spanStartOffset)?.name ?? null;
+  }
+
+  function handleDiffTokenClick(
+    event: MouseEvent,
+    line: AnnotatedDiffLine,
+    span: DiffSpan,
+    spanStartOffset: number,
+  ): void {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const body =
-      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
-        ? line.content.slice(1)
-        : line.content;
-    const ident =
-      pickIdentifierOnLine(spanText, 1) ??
-      extractIdentifierAt(body, 1)?.name ??
-      pickIdentifierOnLine(body, 1);
+    const ident = extractDiffSpanIdentifier(line, span, spanStartOffset);
     if (!ident) return;
     event.preventDefault();
     event.stopPropagation();
-    void jumpToDiffSymbol(ident);
+    void jumpToDiffSymbol(ident, anchorFromElement(event.currentTarget));
+  }
+
+  function handleDiffTokenEnter(
+    event: PointerEvent,
+    line: AnnotatedDiffLine,
+    span: DiffSpan,
+    spanStartOffset: number,
+  ): void {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    const ident = extractDiffSpanIdentifier(line, span, spanStartOffset);
+    if (!ident) return;
+    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    const anchor = anchorFromElement(event.currentTarget);
+    cancelSymbolHoverHide();
+    const syncRef = currentCommitId || compareBase || cachedHeadSha || $currentHeadTip || "HEAD";
+    symbolHover.show({
+      repoPath: repo,
+      symbolName: ident,
+      currentFilePath: currentPath,
+      targetRef: syncRef,
+      anchor,
+    });
+  }
+
+  function handleDiffTokenLeave(): void {
+    if (!$symbolHover) {
+      cancelSymbolHoverHide();
+      symbolHover.hide();
+      return;
+    }
+    scheduleSymbolHoverHide();
   }
 
   function activeDiffIdentifier(): string | null {
@@ -1622,6 +1771,8 @@
 
   $effect(() => () => {
     if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
+    cancelSymbolHoverHide();
+    symbolHover.close();
   });
 
   const DIFF_OWNED_ACTIONS = new Set([
@@ -1714,6 +1865,11 @@
       }
       event.preventDefault();
       openSearch();
+      return;
+    }
+    if (event.key === "Escape" && $symbolHover) {
+      event.preventDefault();
+      closeSymbolPopoverAndRestoreFocus();
       return;
     }
     if (event.key === "Escape" && searchOpen && !searchScope && (nothingFocused || inPane)) {
@@ -2953,7 +3109,7 @@
            landed inside the diff needs to be told the content under it is
            being replaced, and a spinner is a picture of nothing to a screen
            reader. -->
-      <div bind:this={bodyEl} class="relative flex min-h-0 flex-1" aria-busy={pending}>
+      <div bind:this={bodyEl} tabindex="-1" class="relative flex min-h-0 flex-1 outline-none" aria-busy={pending}>
         {#if pending}
           <div
             class="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-meta text-textMuted font-sans"
@@ -3247,6 +3403,15 @@
       </div>
     </div>
   {/if}
+  {#if $symbolHover}
+    <SymbolPeekPopover
+      state={$symbolHover}
+      onClose={closeSymbolPopoverAndRestoreFocus}
+      onOpenInCode={openSymbolInCodeTab}
+      onPointerEnter={cancelSymbolHoverHide}
+      onPointerLeave={scheduleSymbolHoverHide}
+    />
+  {/if}
 </div>
 
 <!-- ---------------------------------------------------------------------- -->
@@ -3254,12 +3419,13 @@
 <!-- ---------------------------------------------------------------------- -->
 
 {#snippet code(line: AnnotatedDiffLine, index: number)}
+  {@const spans = rowSpans(line, index)}
   <!-- `gp-diff-text` is what makes the code selectable and what
        `onLinePointerDown` looks for to tell a text drag from a line-range
        drag. Both layouts render through this one snippet, so the marker
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
-    >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
+    >{#each spans as span, spanIdx}{@const navigable = isNavigableTokenType(span.token)}<!-- Justified: Cmd/Ctrl+click peeks symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
             ? 'rounded-sm bg-danger/35 font-semibold'
@@ -3268,8 +3434,10 @@
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
             : 'rounded-sm bg-warn/30'
-          : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
-        onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
+          : ''} {navigable ? 'hover:underline decoration-accent/50' : ''}"
+        onclick={(e) => handleDiffTokenClick(e, line, span, tokenOffsetInLine(spans, spanIdx))}
+        onpointerenter={navigable ? (e) => handleDiffTokenEnter(e, line, span, tokenOffsetInLine(spans, spanIdx)) : undefined}
+        onpointerleave={navigable ? handleDiffTokenLeave : undefined}>{span.text}</span
       >{/each}</span
   >
 {/snippet}
