@@ -231,7 +231,12 @@ export async function openAttemptDiff(
   } else {
     const opts = options();
     const view = get(repoStore);
-    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedFilePath === `${from}...${to}`;
+    const here =
+      view.currentPath !== null &&
+      identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) &&
+      view.selectionKind === "range" &&
+      view.selectedRangeFrom === from &&
+      view.selectedRangeTo === to;
     if (!here) {
       notices.push("The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.");
     } else if (view.selectedDiffError) {

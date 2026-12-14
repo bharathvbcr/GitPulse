@@ -13,6 +13,28 @@ export function dirtyReviewQueue(worktrees: readonly WorktreeInfo[]): WorktreeIn
 }
 
 /**
+ * Clean linked worktrees on a named branch that have commits ahead of the
+ * default branch and can be reviewed as a three-dot range before landing.
+ */
+export function isCleanAheadWorktree(wt: WorktreeInfo): boolean {
+  return (
+    !wt.is_main &&
+    !wt.is_bare &&
+    Boolean(wt.branch) &&
+    (wt.dirty_files ?? 0) === 0 &&
+    (wt.main_divergence?.ahead ?? 0) > 0
+  );
+}
+
+/**
+ * Unified review queue: worktrees with uncommitted changes OR clean linked
+ * worktrees ahead of the default branch, in stable listing order.
+ */
+export function worktreeReviewQueue(worktrees: readonly WorktreeInfo[]): WorktreeInfo[] {
+  return worktrees.filter((wt) => (wt.dirty_files ?? 0) > 0 || isCleanAheadWorktree(wt));
+}
+
+/**
  * Steps to the next or previous dirty worktree relative to `currentPath`,
  * wrapping cleanly across the queue.
  */

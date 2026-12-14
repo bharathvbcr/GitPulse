@@ -4,7 +4,9 @@ import {
   buildBatchMergeLanes,
   dirtyReviewQueue,
   eligibleLandWorktrees,
+  isCleanAheadWorktree,
   stepReviewQueue,
+  worktreeReviewQueue,
 } from "./reviewQueue";
 
 function wt(over: Partial<WorktreeInfo>): WorktreeInfo {
@@ -42,6 +44,29 @@ describe("worktree reviewQueue and batch land helpers", () => {
     expect(stepReviewQueue(queue, "/repo/.gitpulse/worktrees/a", 1)?.name).toBe("c");
     expect(stepReviewQueue(queue, "/repo/.gitpulse/worktrees/c", 1)?.name).toBe("a");
     expect(stepReviewQueue(queue, "/repo/.gitpulse/worktrees/a", -1)?.name).toBe("c");
+  });
+
+  it("includes clean ahead-of-base linked worktrees in the unified review queue", () => {
+    const mixed: WorktreeInfo[] = [
+      wt({ path: "/repo", name: "main", branch: "main", is_main: true, dirty_files: 0, main_divergence: { ahead: 2, behind: 0 } }),
+      wt({ path: "/repo/.gitpulse/worktrees/a", name: "a", branch: "feat/a", dirty_files: 3, main_divergence: { ahead: 1, behind: 0 } }),
+      wt({ path: "/repo/.gitpulse/worktrees/b", name: "b", branch: "feat/b", dirty_files: 0, main_divergence: { ahead: 3, behind: 0 } }),
+      wt({ path: "/repo/.gitpulse/worktrees/behind", name: "behind", branch: "feat/behind", dirty_files: 0, main_divergence: { ahead: 0, behind: 2 } }),
+      wt({ path: "/repo/.gitpulse/worktrees/detached", name: "detached", branch: null, is_detached: true, dirty_files: 0, main_divergence: { ahead: 2, behind: 0 } }),
+      wt({ path: "/repo/.gitpulse/worktrees/c", name: "c", branch: "feat/c", dirty_files: 1, main_divergence: null }),
+    ];
+
+    expect(isCleanAheadWorktree(mixed[0])).toBe(false);
+    expect(isCleanAheadWorktree(mixed[1])).toBe(false);
+    expect(isCleanAheadWorktree(mixed[2])).toBe(true);
+    expect(isCleanAheadWorktree(mixed[3])).toBe(false);
+    expect(isCleanAheadWorktree(mixed[4])).toBe(false);
+
+    const queue = worktreeReviewQueue(mixed);
+    expect(queue.map((w) => w.name)).toEqual(["a", "b", "c"]);
+    expect(stepReviewQueue(queue, "/repo/.gitpulse/worktrees/a", 1)?.name).toBe("b");
+    expect(stepReviewQueue(queue, "/repo/.gitpulse/worktrees/b", 1)?.name).toBe("c");
+    expect(stepReviewQueue(queue, "/repo/.gitpulse/worktrees/c", 1)?.name).toBe("a");
   });
 
   it("identifies eligible clean linked worktrees and builds batch lanes", () => {

@@ -147,3 +147,58 @@ describe("compare selection", () => {
     expect(state.selectedCompareBase).toBe("base1");
   });
 });
+
+describe("range selection", () => {
+  it("records selectedRangeFrom and selectedRangeTo separately from selectedFilePath", async () => {
+    const { store, calls } = makeStore((cmd) => patch(`${cmd} diff`));
+    await store.openRepo("/r/range");
+    await store.selectRangeDiff("main", "feat/auth");
+    const state = get(store);
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_diff",
+      args: { repoPath: "/r/range", from: "main", to: "feat/auth", filePath: null },
+    });
+    expect(state.selectionKind).toBe("range");
+    expect(state.selectedRangeFrom).toBe("main");
+    expect(state.selectedRangeTo).toBe("feat/auth");
+    expect(state.selectedFilePath).toBeNull();
+    expect(state.selectedCommitId).toBeNull();
+    expect(state.selectedCompareBase).toBeNull();
+  });
+
+  it("narrows a range to one file while preserving range endpoints", async () => {
+    const { store, calls } = makeStore(() => patch("one range file"));
+    await store.openRepo("/r/range-file");
+    await store.selectRangeFileDiff("main", "feat/auth", "src/auth/refresh.ts");
+    expect(calls.at(-1)?.args).toMatchObject({
+      from: "main",
+      to: "feat/auth",
+      filePath: "src/auth/refresh.ts",
+    });
+    const state = get(store);
+    expect(state.selectionKind).toBe("range");
+    expect(state.selectedRangeFrom).toBe("main");
+    expect(state.selectedRangeTo).toBe("feat/auth");
+    expect(state.selectedFilePath).toBe("src/auth/refresh.ts");
+  });
+
+  it("clears range endpoints on every non-range selection", async () => {
+    const { store } = makeStore(() => patch("x"));
+    await store.openRepo("/r/range-clear");
+    for (const [label, next] of [
+      ["commit", () => store.selectCommitDiff("c1")],
+      ["compare", () => store.selectCompareDiff("base1", "target1")],
+      ["worktree file", () => store.selectFileDiff("a.ts")],
+      ["inspect", async () => store.inspectCommitInHistory("c1")],
+      ["file path", async () => store.selectFilePath("a.ts")],
+    ] as const) {
+      await store.selectRangeFileDiff("main", "feat/auth", "src/auth/refresh.ts");
+      expect(get(store).selectedRangeFrom, label).toBe("main");
+      expect(get(store).selectedRangeTo, label).toBe("feat/auth");
+      await next();
+      expect(get(store).selectedRangeFrom, label).toBeNull();
+      expect(get(store).selectedRangeTo, label).toBeNull();
+      expect(get(store).selectionKind, label).not.toBe("range");
+    }
+  });
+});

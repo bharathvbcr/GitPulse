@@ -759,8 +759,25 @@
 
   async function runCompare(branch: BranchInfo) {
     closeMenu();
-    const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    await repoStore.selectRangeDiff(from, localNameFor(branch));
+    const defaultBranch = $repoStore.defaultBranch;
+    const currentBranch = $repoStore.currentBranch;
+    const targetName = localNameFor(branch);
+    if (branch.is_current) {
+      if (!defaultBranch || defaultBranch === targetName) return;
+      await repoStore.selectRangeDiff(defaultBranch, targetName);
+      return;
+    }
+    if (
+      defaultBranch &&
+      targetName === defaultBranch &&
+      currentBranch &&
+      currentBranch !== defaultBranch
+    ) {
+      await repoStore.selectRangeDiff(defaultBranch, currentBranch);
+      return;
+    }
+    const from = currentBranch || defaultBranch || "main";
+    await repoStore.selectRangeDiff(from, targetName);
   }
 
   // Which items the open menu renders. A background refresh can flip
@@ -771,7 +788,7 @@
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
     return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}`
+      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}|${$repoStore.defaultBranch ?? ""}`
       : menu.tag
         ? "tag"
         : "";
@@ -1584,10 +1601,14 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => void runMerge(b, "squash")}>
           <GitMerge size={12} /> Squash merge…
         </button>
+        <button role="menuitem" class="gp-menu-item" onclick={() => void runCompare(b)}>
+          <GitCompare size={12} /> Compare with current
+        </button>
+      {:else if $repoStore.defaultBranch && localNameFor(b) !== $repoStore.defaultBranch}
+        <button role="menuitem" class="gp-menu-item" onclick={() => void runCompare(b)}>
+          <GitCompare size={12} /> Compare with {$repoStore.defaultBranch}
+        </button>
       {/if}
-      <button role="menuitem" class="gp-menu-item" onclick={() => void runCompare(b)}>
-        <GitCompare size={12} /> Compare with current
-      </button>
       {#if !b.is_remote}
         <button role="menuitem" class="gp-menu-item" onclick={() => void runRename(b)}>
           <Pencil size={12} /> Rename…

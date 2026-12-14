@@ -22,6 +22,7 @@
    */
   import type { Snippet } from "svelte";
   import {
+    ArrowLeftRight,
     Check,
     ChevronDown,
     ChevronRight,
@@ -64,6 +65,7 @@
     changeLabel,
     comparing = null,
     onExitCompare,
+    onSwapRange,
     onOpen,
     onCollapse,
     width = 248,
@@ -86,6 +88,8 @@
     comparing?: string | null;
     /** Leaves the comparison for its target commit. */
     onExitCompare?: () => void;
+    /** Swaps the endpoints of an active range (`from...to` ↔ `to...from`). */
+    onSwapRange?: () => void;
     onOpen: (entry: RailEntry) => void;
     onCollapse: () => void;
     width?: number;
@@ -135,7 +139,9 @@
       ? "Commit files"
       : rail.source === "compare"
         ? "Compared files"
-        : "Changed files",
+        : rail.source === "range"
+          ? "Range files"
+          : "Changed files",
   );
 
   const viewedCount = $derived(
@@ -383,6 +389,20 @@
           <X size={11} />
         </button>
       {/if}
+    {:else if onSwapRange}
+      <GitCompareArrows size={11} class="shrink-0 text-accent" />
+      <span class="min-w-0 flex-1 truncate font-mono text-textPrimary" title={changeLabel}>{changeLabel}</span>
+      <button
+        type="button"
+        class="gp-icon-btn"
+        data-size="sm"
+        title="Swap range direction"
+        aria-label="Swap range direction"
+        onclick={onSwapRange}
+        data-swap-range
+      >
+        <ArrowLeftRight size={11} />
+      </button>
     {:else}
       <GitCommitHorizontal size={11} class="shrink-0 text-accent" />
       <span class="min-w-0 flex-1 truncate text-textMuted" title={changeLabel}>{changeLabel}</span>
@@ -399,7 +419,9 @@
     <span class="text-meta font-semibold text-textPrimary">
       {filesHeading}
     </span>
-    <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
+    <span class="ml-auto text-micro tabular-nums text-textMuted">
+      {viewedCount > 0 ? `${viewedCount}/${rail.entries.length} viewed` : rail.entries.length}
+    </span>
     {#if viewedCount > 0 || collapseViewed}
       <button
         type="button"

@@ -45,9 +45,9 @@
   } from "@lucide/svelte";
   import {
     buildBatchMergeLanes,
-    dirtyReviewQueue,
     eligibleLandWorktrees,
     stepReviewQueue,
+    worktreeReviewQueue,
   } from "../worktrees/reviewQueue";
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
@@ -176,9 +176,9 @@
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
 
-  const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
-  const dirtyQueueIndex = $derived(
-    dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
+  const reviewQueue = $derived(worktreeReviewQueue(worktrees));
+  const reviewQueueIndex = $derived(
+    reviewQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
   /**
@@ -848,16 +848,34 @@
     }
   }
 
-  async function stepDirtyWorktree(delta: 1 | -1) {
-    const next = stepReviewQueue(dirtyQueue, $currentRepoPath, delta);
-    if (!next) {
-      toastStore.info("No dirty worktrees in review queue.");
+  async function reviewWorktreeRange(wt: WorktreeInfo) {
+    if (!wt.branch) return;
+    const base = $repoStore.defaultBranch || "main";
+    if ($currentRepoPath === wt.path) {
+      await repoStore.selectRangeDiff(base, wt.branch);
       return;
     }
-    const opened = await repoStore.openRepo(next.path);
+    const opened = await repoStore.openRepo(wt.path);
     if (opened) {
-      void repoStore.previewUncommitted(next.path);
+      const targetBase = $repoStore.defaultBranch || base;
+      await repoStore.selectRangeDiff(targetBase, wt.branch);
     }
+  }
+
+  async function stepDirtyWorktree(delta: 1 | -1) {
+    const next = stepReviewQueue(reviewQueue, $currentRepoPath, delta);
+    if (!next) {
+      toastStore.info("No worktrees in review queue.");
+      return;
+    }
+    if ((next.dirty_files ?? 0) > 0) {
+      const opened = await repoStore.openRepo(next.path);
+      if (opened) {
+        void repoStore.previewUncommitted(next.path);
+      }
+      return;
+    }
+    await reviewWorktreeRange(next);
   }
 
   function toggleBatchSelect(path: string, checked: boolean) {
@@ -945,7 +963,7 @@
       if (seqHit?.kind === "action") {
         if (seqHit.action === "worktree.next_review" || seqHit.action === "worktree.prev_review") {
           wtBracketPrefix = null;
-          if (dirtyQueue.length > 0) {
+          if (reviewQueue.length > 0) {
             event.preventDefault();
             void stepDirtyWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
           }
@@ -962,7 +980,7 @@
       }, 800);
       return;
     }
-    if (event.key.toLowerCase() === "l" && wtBracketPrefix && dirtyQueue.length > 0) {
+    if (event.key.toLowerCase() === "l" && wtBracketPrefix && reviewQueue.length > 0) {
       const delta = wtBracketPrefix === "]" ? 1 : -1;
       wtBracketPrefix = null;
       event.preventDefault();
@@ -1105,12 +1123,12 @@
     <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
-  {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
+  {#if reviewQueue.length > 0 || eligibleLand.length > 0}
     <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
-      {#if dirtyQueue.length > 0}
+      {#if reviewQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
-            Review queue: {dirtyQueueIndex >= 0 ? `${dirtyQueueIndex + 1}/` : ""}{dirtyQueue.length} dirty
+            Review queue: {reviewQueueIndex >= 0 ? `${reviewQueueIndex + 1}/` : ""}{reviewQueue.length} ready
           </span>
           <div class="flex items-center gap-1">
             <button
@@ -1118,8 +1136,8 @@
               class="gp-icon-btn"
               data-size="sm"
               data-testid="worktree-queue-prev"
-              title="Previous dirty worktree ([l)"
-              aria-label="Previous dirty worktree"
+              title="Previous worktree in review queue ([l)"
+              aria-label="Previous worktree in review queue"
               onclick={() => void stepDirtyWorktree(-1)}
             >
               <ChevronLeft size={11} />
@@ -1129,8 +1147,8 @@
               class="gp-icon-btn"
               data-size="sm"
               data-testid="worktree-queue-next"
-              title="Next dirty worktree (]l)"
-              aria-label="Next dirty worktree"
+              title="Next worktree in review queue (]l)"
+              aria-label="Next worktree in review queue"
               onclick={() => void stepDirtyWorktree(1)}
             >
               <ChevronRight size={11} />
@@ -1451,9 +1469,21 @@
                 </span>
               {/if}
               {#if wt.main_divergence && (wt.main_divergence.ahead > 0 || wt.main_divergence.behind > 0)}
-                <span title="divergence from the default branch: {wt.main_divergence.ahead} ahead, {wt.main_divergence.behind} behind">
-                  base↕ <span class="text-accent font-semibold">↑{wt.main_divergence.ahead}</span> <span class="text-warn font-semibold">↓{wt.main_divergence.behind}</span>
-                </span>
+                {#if wt.main_divergence.ahead > 0 && wt.branch}
+                  <button
+                    type="button"
+                    data-testid="worktree-review-range"
+                    class="rounded px-1.5 py-0.5 bg-accent/15 text-accent border border-accent/35 hover:bg-accent/25 transition-colors cursor-pointer"
+                    title="Review {wt.main_divergence.ahead} committed changes against {$repoStore.defaultBranch || 'main'}"
+                    onclick={() => void reviewWorktreeRange(wt)}
+                  >
+                    base↕ <span class="font-semibold">↑{wt.main_divergence.ahead}</span> <span class="text-warn font-semibold">↓{wt.main_divergence.behind}</span>
+                  </button>
+                {:else}
+                  <span title="divergence from the default branch: {wt.main_divergence.ahead} ahead, {wt.main_divergence.behind} behind">
+                    base↕ <span class="text-accent font-semibold">↑{wt.main_divergence.ahead}</span> <span class="text-warn font-semibold">↓{wt.main_divergence.behind}</span>
+                  </span>
+                {/if}
               {/if}
             </div>
           {/if}

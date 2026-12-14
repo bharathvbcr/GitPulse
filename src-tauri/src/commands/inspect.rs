@@ -133,14 +133,27 @@ pub async fn cmd_get_range_diff(
     repo_path: String,
     from: String,
     to: String,
+    file_path: Option<String>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff(&repo_path, &from, &to)
+        match file_path {
+            Some(path) => GitReader::get_range_file_diff(&repo_path, &from, &to, &path),
+            None => GitReader::get_range_diff(&repo_path, &from, &to),
+        }
     })
     .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_range_files(
+    repo_path: String,
+    from: String,
+    to: String,
+) -> Result<CompareFiles, IpcError> {
+    off_thread(move || GitReader::get_range_files(&repo_path, &from, &to)).await
 }
 
 /// The direct change between two commits, `from..to` (see
