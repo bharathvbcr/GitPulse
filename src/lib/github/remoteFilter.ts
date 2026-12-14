@@ -12,8 +12,23 @@
  */
 
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
-import type { PullRequestInfo, WorkflowRunInfo } from "./types";
+import type { PrState, PullRequestInfo, WorkflowRunInfo } from "./types";
 import { isAwaitingFirstReview } from "./prVelocity";
+
+/** Remote pull request states supported by the state selector. */
+export const PR_STATES: readonly PrState[] = ["open", "closed", "merged"] as const;
+
+export const PR_STATE_LABELS: Readonly<Record<PrState, string>> = {
+  open: "Open",
+  closed: "Closed",
+  merged: "Merged",
+};
+
+export const PR_STATE_HEADINGS: Readonly<Record<PrState, string>> = {
+  open: "Open pull requests",
+  closed: "Closed pull requests",
+  merged: "Merged pull requests",
+};
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
@@ -85,6 +100,41 @@ export function filterPullRequests(
   return pullRequests.filter(
     (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
   );
+}
+
+/**
+ * Parses a direct PR number lookup (`74` or `#74`) from the filter input.
+ * Returns null for non-numeric text, zero, negative numbers, or unsafe integers.
+ */
+export function parseDirectPrNumber(query: string): number | null {
+  const match = /^#?(\d+)$/.exec(query.trim());
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
+/**
+ * Appends a newly fetched page of pull requests onto the already-loaded slice,
+ * deduplicating by `pr.number` while preserving order.
+ */
+export function mergePullRequestPages(
+  existing: readonly PullRequestInfo[],
+  incoming: readonly PullRequestInfo[],
+): PullRequestInfo[] {
+  const seen = new Set<number>();
+  const merged: PullRequestInfo[] = [];
+  for (const pr of existing) {
+    if (seen.has(pr.number)) continue;
+    seen.add(pr.number);
+    merged.push(pr);
+  }
+  for (const pr of incoming) {
+    if (seen.has(pr.number)) continue;
+    seen.add(pr.number);
+    merged.push(pr);
+  }
+  return merged;
 }
 
 /** Text an issue query is matched against: number, title, author and labels. */

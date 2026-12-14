@@ -64,6 +64,9 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PrState,
+    PullRequestInfo,
+    PullRequestPage,
   } from "../github/types";
   import {
     canCancelRun,
@@ -90,8 +93,13 @@
     filterIssues,
     filterPullRequests,
     filterReleases,
+    mergePullRequestPages,
+    parseDirectPrNumber,
     PR_FACET_LABELS,
     PR_FACETS,
+    PR_STATE_HEADINGS,
+    PR_STATE_LABELS,
+    PR_STATES,
     prFacetCounts,
     relativeAge,
     runsOnBranch,
@@ -161,7 +169,45 @@
   // Read once per render pass: a fresh Date.now() per row would make two PRs
   // opened in the same second disagree about their age.
   let velocityNow = $state(Date.now());
-  const velocity = $derived(summarizeVelocity(ctx?.pull_requests ?? [], velocityNow));
+
+  // --- Pull request pagination, state filter, and direct lookup ---
+  const PR_PAGE_SIZE = 50;
+  let prState = $state<PrState>("open");
+  let prOverride = $state<{
+    state: PrState;
+    items: PullRequestInfo[];
+    hasNext: boolean;
+    endCursor: string | null;
+    totalCount: number | null;
+    extraPagesLoaded: boolean;
+  } | null>(null);
+  let prsPageLoading = $state(false);
+  let prsStateLoading = $state(false);
+  let prsPageError = $state<string | null>(null);
+  let prPageInflight: AsyncGuard | null = null;
+  /** PR number opened via direct lookup (`74` / `#74`) in a pinned detail card. */
+  let pinnedPrNumber = $state<number | null>(null);
+
+  const activePrs = $derived(
+    prOverride && prOverride.state === prState ? prOverride.items : (ctx?.pull_requests ?? []),
+  );
+  const prsHasNext = $derived(
+    prOverride && prOverride.state === prState ? prOverride.hasNext : (ctx?.prs_truncated ?? false),
+  );
+  const prsCursor = $derived(
+    prOverride && prOverride.state === prState
+      ? prOverride.endCursor
+      : (ctx?.prs_end_cursor ?? null),
+  );
+  const prsTotalCount = $derived(
+    prOverride && prOverride.state === prState
+      ? prOverride.totalCount
+      : (ctx?.prs_total_count ?? null),
+  );
+  const prsExtraPagesLoaded = $derived(
+    prOverride !== null && prOverride.state === prState && prOverride.extraPagesLoaded,
+  );
+  const velocity = $derived(summarizeVelocity(activePrs, velocityNow));
   const prCreateUrl = $derived(
     pullRequestCreateUrl(
       ctx?.html_url ?? "",
@@ -240,8 +286,12 @@
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
-  const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
-  const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const prCounts = $derived(prFacetCounts(activePrs));
+  const visiblePrs = $derived(filterPullRequests(activePrs, prFacet, prQuery));
+  const directLookupNumber = $derived(parseDirectPrNumber(prQuery));
+  const directLookupAvailable = $derived(
+    directLookupNumber !== null && !activePrs.some((p) => p.number === directLookupNumber),
+  );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
    * The canonical run list for everything on screen.
@@ -295,7 +345,7 @@
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
   /** True when a filter is on and has hidden every row that was fetched. */
   const prsNarrowedToNothing = $derived(
-    (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
+    activePrs.length > 0 && visiblePrs.length === 0,
   );
   const issuesNarrowedToNothing = $derived(
     (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
@@ -429,6 +479,85 @@
     prQuery = "";
   }
 
+  function openDirectPrLookup() {
+    if (directLookupNumber === null || directLookupNumber <= 0) return;
+    pinnedPrNumber = directLookupNumber;
+  }
+
+  async function selectPrState(nextState: PrState) {
+    if (nextState === prState) return;
+    const repo = $repoStore.currentPath;
+    prPageInflight?.cancel();
+    prState = nextState;
+    prFacet = "all";
+    expandedPr = null;
+    prsPageError = null;
+    prsPageLoading = false;
+    if (nextState === "open") {
+      prOverride = null;
+      prsStateLoading = false;
+      return;
+    }
+    prOverride = {
+      state: nextState,
+      items: [],
+      hasNext: false,
+      endCursor: null,
+      totalCount: null,
+      extraPagesLoaded: false,
+    };
+    if (!repo) return;
+    await fetchPrPage(repo, nextState, null, false);
+  }
+
+  async function fetchPrPage(
+    repo: string,
+    state: PrState,
+    cursor: string | null,
+    append: boolean,
+  ) {
+    prPageInflight?.cancel();
+    const guard = createAsyncGuard();
+    prPageInflight = guard;
+    if (append) prsPageLoading = true;
+    else prsStateLoading = true;
+    prsPageError = null;
+    try {
+      const page = await invoke<PullRequestPage>("cmd_github_pr_page", {
+        repoPath: repo,
+        prState: state,
+        cursor,
+        pageSize: PR_PAGE_SIZE,
+      });
+      if (!guard.isLive() || $repoStore.currentPath !== repo || prState !== state) return;
+      const baseItems = append ? activePrs : [];
+      const merged = append ? mergePullRequestPages(baseItems, page.pull_requests) : page.pull_requests;
+      prOverride = {
+        state,
+        items: merged,
+        hasNext: page.has_next_page,
+        endCursor: page.end_cursor ?? null,
+        totalCount: page.total_count ?? (append ? prsTotalCount : null),
+        extraPagesLoaded: append,
+      };
+      velocityNow = Date.now();
+    } catch (err) {
+      if (!guard.isLive()) return;
+      prsPageError = failure(append ? "load more" : "load", `${state} pull requests`, err);
+    } finally {
+      if (guard.isLive()) {
+        prsPageLoading = false;
+        prsStateLoading = false;
+      }
+    }
+  }
+
+  async function loadMorePrs() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !prsHasNext || prsPageLoading || prsStateLoading) return;
+    await fetchPrPage(repo, prState, prsCursor, true);
+  }
+
   function emptyContext(error: string): GitHubContext {
     return {
       available: false,
@@ -475,6 +604,10 @@
         return;
       }
       ctx = next;
+      if (prState === "open") {
+        prOverride = null;
+        prsPageError = null;
+      }
       // The full context is the newer read, so the poll's older snapshot must
       // stop superseding it. Without this, a Refresh after a paused poll shows
       // fresh pull requests beside runs from whenever the poll last managed a
@@ -575,7 +708,11 @@
     if (!repo) return;
     actionNotice = null;
     actionError = null;
-    await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
+    const tasks: Promise<unknown>[] = [loadFor(repo), loadWorkflowsFor(repo)];
+    if (prState !== "open") {
+      tasks.push(fetchPrPage(repo, prState, null, false));
+    }
+    await Promise.all(tasks);
   }
 
   /**
@@ -599,10 +736,9 @@
   // Judged against the fetched list, not the filtered one: narrowing the list
   // hides a row without forgetting which detail the reader had open.
   $effect(() => {
-    const open = ctx?.pull_requests;
-    if (!open) return;
+    const current = activePrs;
     untrack(() => {
-      if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
+      if (expandedPr !== null && !current.some((p) => p.number === expandedPr)) expandedPr = null;
     });
   });
 
@@ -611,6 +747,7 @@
       inflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
+      prPageInflight?.cancel();
     };
   });
 
@@ -638,7 +775,7 @@
   const freshness = freshnessStore.consumer("pull-requests");
   $effect(() => {
     const repo = $currentRepoPath;
-    const prs = ctx?.pull_requests ?? [];
+    const prs = activePrs;
     const base = defaultBranchName;
     if (!repo || prs.length === 0) return;
     void freshness.load(repo, prRevisions(prs), base);
@@ -663,6 +800,13 @@
       // branch switch either — rows missing for a reason that scrolled away
       // with the previous repository is worse than showing all of them.
       fetchedAt = null;
+      prPageInflight?.cancel();
+      prState = "open";
+      prOverride = null;
+      prsPageLoading = false;
+      prsStateLoading = false;
+      prsPageError = null;
+      pinnedPrNumber = null;
       clearPrFilter();
       issueQuery = "";
       runsThisBranch = false;
@@ -1171,11 +1315,11 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">{PR_STATE_HEADINGS[prState]}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {activePrs.length}
                 </span>
               {/if}
               <button
@@ -1197,82 +1341,173 @@
               onCancel={() => (creatingPr = false)}
             />
           {/if}
-          {#if ctx.prs_error && ctx.pull_requests.length === 0}
-            <div class="gp-notice" data-tone="unknown" role="status">
-              Pull request listing unavailable: {ctx.prs_error}
-            </div>
-          {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
-            <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
-          {:else if ctx.pull_requests.length === 0}
-            <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
-          {:else}
-            <!-- Median rather than mean: one PR left open for a year should not
-                 become the headline number for the queue. Drafts are excluded
-                 because they are not waiting on anyone. -->
+
+          <!-- Median rather than mean: one PR left open for a year should not
+               become the headline number for the queue. Drafts are excluded
+               because they are not waiting on anyone. -->
+          {#if activePrs.length > 0}
             <div class="mb-2 text-meta text-textMuted font-mono flex flex-wrap gap-x-3">
-              <span title="Median time the {velocity.considered} non-draft open pull requests have been open">
+              <span title="Median time the {velocity.considered} non-draft pull requests in the loaded slice have been open">
                 median open {formatAge(velocity.medianOpenHours)}
               </span>
               <span title="Median time from opening to the first submitted review, across pull requests that have one">
                 median to first review {formatAge(velocity.medianFirstReviewHours)}
               </span>
-              <span title="Longest-open non-draft pull request">
+              <span title="Longest-open non-draft pull request in the loaded slice">
                 oldest {formatAge(velocity.oldestOpenHours)}
               </span>
-            </div>
-
-            <!-- The queue's own counts, as the way into it. "4 awaiting
-                 review" used to be a number the reader then had to go find. -->
-            <div class="mb-2 flex flex-wrap items-center gap-2">
-              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request filter">
-                {#each PR_FACETS as candidate (candidate)}
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={prFacet === candidate}
-                    data-active={prFacet === candidate ? "true" : "false"}
-                    disabled={candidate !== "all" && prCounts[candidate] === 0}
-                    onclick={() => (prFacet = candidate)}
-                    class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
-                  >
-                    {#if macos && prFacet === candidate}
-                      <span
-                        class="gp-liquid-selection gp-gpu"
-                        aria-hidden="true"
-                        in:receiveSelection={{ key: "pr-facet" }}
-                        out:sendSelection={{ key: "pr-facet" }}
-                      ></span>
-                    {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
-                  </button>
-                {/each}
-              </div>
-              <label class="relative flex-1 min-w-44">
-                <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!"
-                  type="search"
-                  placeholder="Filter by number, title or branch"
-                  aria-label="Filter pull requests"
-                  bind:value={prQuery}
-                />
-              </label>
-              {#if prFilterOn}
-                <button type="button" class="gp-btn" data-size="sm" onclick={clearPrFilter}>
-                  Clear
-                </button>
+              {#if prsHasNext}
+                <span class="text-warn" title="Queue velocity and facet counts cover only the currently loaded pull request slice">
+                  {#if prsTotalCount !== null}
+                    Based on {activePrs.length} of {prsTotalCount} {prState} PRs
+                  {:else}
+                    Based on {activePrs.length} loaded {prState} PRs
+                  {/if}
+                </span>
               {/if}
             </div>
+          {/if}
 
+          <!-- State selector, local facet tabs, and direct PR lookup toolbar. -->
+          <div class="mb-2 flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Pull request state"
+              class="gp-select"
+              value={prState}
+              disabled={prsStateLoading}
+              onchange={(e) => void selectPrState((e.currentTarget as HTMLSelectElement).value as PrState)}
+            >
+              {#each PR_STATES as candidateState (candidateState)}
+                <option value={candidateState}>{PR_STATE_LABELS[candidateState]}</option>
+              {/each}
+            </select>
+            <div
+              class="gp-segmented"
+              class:gp-liquid-tabs={macos}
+              role="tablist"
+              aria-label="Pull request filter"
+              title={prsHasNext
+                ? prsTotalCount !== null
+                  ? `Facet counts based on ${activePrs.length} of ${prsTotalCount} ${prState} PRs`
+                  : `Facet counts based on ${activePrs.length} loaded ${prState} PRs`
+                : undefined}
+            >
+              {#each PR_FACETS as candidate (candidate)}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={prFacet === candidate}
+                  data-active={prFacet === candidate ? "true" : "false"}
+                  disabled={candidate !== "all" && prCounts[candidate] === 0}
+                  onclick={() => (prFacet = candidate)}
+                  class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
+                >
+                  {#if macos && prFacet === candidate}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-facet" }}
+                      out:sendSelection={{ key: "pr-facet" }}
+                    ></span>
+                  {/if}
+                  <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                </button>
+              {/each}
+            </div>
+            <label class="relative flex-1 min-w-44">
+              <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+              <input
+                class="gp-field w-full pl-7!"
+                type="search"
+                placeholder="Filter by #number, title or branch"
+                aria-label="Filter pull requests"
+                bind:value={prQuery}
+                onkeydown={(e) => {
+                  if (e.key === "Enter" && directLookupAvailable) {
+                    e.preventDefault();
+                    openDirectPrLookup();
+                  }
+                }}
+              />
+            </label>
+            {#if directLookupAvailable && directLookupNumber !== null}
+              <button
+                type="button"
+                class="gp-btn border-accent/35 text-accent"
+                data-size="sm"
+                onclick={openDirectPrLookup}
+              >
+                Open PR #{directLookupNumber}
+              </button>
+            {/if}
+            {#if prFilterOn}
+              <button type="button" class="gp-btn" data-size="sm" onclick={clearPrFilter}>
+                Clear
+              </button>
+            {/if}
+          </div>
+
+          {#if pinnedPrNumber !== null && $repoStore.currentPath}
+            <div class="gp-card border-accent/65 p-3.5 mb-3">
+              <div class="flex items-center justify-between gap-3">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="gp-chip" data-tone="accent">Pinned</span>
+                  <GitPullRequest size={14} class="text-accent shrink-0" />
+                  <span class="font-mono text-accent font-medium">#{pinnedPrNumber}</span>
+                  <span class="text-meta text-textMuted truncate">Direct lookup</span>
+                </div>
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  title="Close pinned pull request"
+                  aria-label="Close pinned pull request"
+                  onclick={() => (pinnedPrNumber = null)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <PullRequestDetail
+                repoPath={$repoStore.currentPath}
+                number={pinnedPrNumber}
+                slug="{ctx.owner}/{ctx.repo}"
+                locked={prActionsLocked}
+                onChanged={(message) => void reloadThenNotice(message)}
+                onCheckedOut={(message) => void checkedOutInPlace(message)}
+                onWorktreeOpened={(message) => openedInWorktree(message)}
+                onBusyChange={(busy) => (detailBusy = busy)}
+              />
+            </div>
+          {/if}
+
+          {#if prsStateLoading}
+            <div class="space-y-2" aria-busy="true">
+              <Skeleton class="h-16 w-full" />
+              <Skeleton class="h-16 w-full" />
+            </div>
+          {:else if prState === "open" && ctx.prs_error && activePrs.length === 0}
+            <div class="gp-notice" data-tone="unknown" role="status">
+              Pull request listing unavailable: {ctx.prs_error}
+            </div>
+          {:else if prsPageError && activePrs.length === 0}
+            <div class="gp-notice" data-tone="unknown" role="status">
+              {prsPageError}
+            </div>
+          {:else if activePrs.length === 0 && !prsHasNext}
+            <EmptyState icon={GitPullRequest} title="No {prState} pull requests" compact />
+          {:else if activePrs.length === 0}
+            <EmptyState icon={GitPullRequest} title="No {prState} pull requests shown" compact />
+          {:else}
             {#if prsNarrowedToNothing}
               <!-- A filter matching nothing is not a repository with no open
                    pull requests, and must not borrow its wording. -->
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint="{activePrs.length} {prState} pull requests are loaded.{directLookupAvailable && directLookupNumber !== null ? ` Open PR #${directLookupNumber} directly to inspect it.` : ''}"
                 compact
-                action={{ label: "Clear filter", onClick: clearPrFilter }}
+                action={directLookupAvailable && directLookupNumber !== null
+                  ? { label: `Open PR #${directLookupNumber}`, onClick: openDirectPrLookup }
+                  : { label: "Clear filter", onClick: clearPrFilter }}
               />
             {:else}
               <div class="space-y-2">
@@ -1361,8 +1596,37 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if prsHasNext || prsExtraPagesLoaded}
+              <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
+                <span>
+                  {#if prsTotalCount !== null}
+                    Showing {activePrs.length} of {prsTotalCount} {prState} pull requests
+                  {:else}
+                    Showing {activePrs.length} {prState} pull requests
+                  {/if}
+                </span>
+                {#if prsHasNext}
+                  <button
+                    type="button"
+                    class="gp-btn flex items-center gap-1.5"
+                    data-size="sm"
+                    disabled={prsPageLoading}
+                    onclick={() => void loadMorePrs()}
+                  >
+                    {#if prsPageLoading}
+                      <LoaderCircle size={12} class="animate-spin" />
+                      Loading…
+                    {:else}
+                      Load {PR_PAGE_SIZE} more
+                    {/if}
+                  </button>
+                {/if}
+              </div>
+            {/if}
+            {#if prsPageError}
+              <div class="gp-notice mt-2" data-tone="danger" role="status">
+                {prsPageError}
+              </div>
             {/if}
           {/if}
         </section>

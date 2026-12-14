@@ -32,19 +32,16 @@ describe("pull-request timing contract", () => {
     expect(covered, "PullRequestInfo must stay covered by a check:types contract").toBe(true);
   });
 
-  it("requests only gh fields that were verified against `gh pr list --json`", () => {
-    // A field gh does not know fails the WHOLE listing, which once degraded
-    // the entire panel into an error.
-    // Scope to the pull-request listing: other gh calls have their own field
-    // sets, and matching the first one found tested the issue listing instead.
-    const listing = block(rust, "fn list_pull_requests");
-    const requested = /"number,title,[^"]*"/.exec(listing)?.[0] ?? "";
-    expect(requested).toContain("createdAt");
-    expect(requested).toContain("updatedAt");
-    expect(requested).toContain("reviewDecision");
-    expect(requested).toContain("reviews");
-    // camelCase is gh's vocabulary; a snake_case name here would be rejected.
-    expect(requested).not.toMatch(/created_at|review_decision/);
+  it("requests only gh GraphQL timing fields in camelCase", () => {
+    // A field GitHub's GraphQL schema does not know fails the WHOLE listing,
+    // which once degraded the entire panel into an error.
+    const listing = block(rust, "fn pr_list_graphql_query");
+    expect(listing).toContain("createdAt");
+    expect(listing).toContain("updatedAt");
+    expect(listing).toContain("reviewDecision");
+    expect(listing).toContain("reviews");
+    // camelCase is GitHub's GraphQL vocabulary; a snake_case name here would be rejected.
+    expect(listing).not.toMatch(/created_at|review_decision/);
   });
 
   it("keeps 'not reviewed' distinct from 'reviewed instantly' on both sides", () => {

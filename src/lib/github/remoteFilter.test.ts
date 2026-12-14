@@ -6,7 +6,10 @@ import {
   filterPullRequests,
   filterReleases,
   issueSearchText,
+  mergePullRequestPages,
+  parseDirectPrNumber,
   PR_FACETS,
+  PR_STATES,
   prFacetCounts,
   prInFacet,
   prIsFailing,
@@ -126,6 +129,31 @@ describe("filterPullRequests", () => {
 
   it("treats a whitespace query as no query", () => {
     expect(filterPullRequests(rows, "all", "  ")).toHaveLength(2);
+  });
+});
+
+describe("parseDirectPrNumber", () => {
+  it("accepts positive integers with or without a leading hash", () => {
+    expect(parseDirectPrNumber("74")).toBe(74);
+    expect(parseDirectPrNumber("#74")).toBe(74);
+    expect(parseDirectPrNumber("  #123  ")).toBe(123);
+  });
+
+  it("rejects zero, negative, non-numeric, and unsafe integer inputs", () => {
+    for (const raw of ["", "   ", "0", "#0", "-5", "#-5", "74a", "1.5", "##74", "99999999999999999999"]) {
+      expect(parseDirectPrNumber(raw), raw).toBeNull();
+    }
+  });
+});
+
+describe("mergePullRequestPages", () => {
+  it("appends incoming pull requests and deduplicates by number in order", () => {
+    const page1 = [pr(81), pr(80), pr(79)];
+    const page2 = [pr(79, { title: "duplicate" }), pr(78), pr(77)];
+    const merged = mergePullRequestPages(page1, page2);
+    expect(merged.map((p) => p.number)).toEqual([81, 80, 79, 78, 77]);
+    expect(merged[2].title).toBe("pull 79");
+    expect(PR_STATES).toEqual(["open", "closed", "merged"]);
   });
 });
 

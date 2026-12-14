@@ -238,6 +238,18 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `PrState` in src-tauri/src/github/mod.rs. */
+export type PrState = "open" | "closed" | "merged";
+
+/** Mirrors `PullRequestPage` in src-tauri/src/github/mod.rs (`cmd_github_pr_page`). */
+export interface PullRequestPage {
+  pull_requests: PullRequestInfo[];
+  has_next_page: boolean;
+  end_cursor?: string;
+  total_count?: number;
+  state: PrState;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
@@ -254,8 +266,12 @@ export interface GitHubContext extends GitHubContextBase {
   host: string;
   html_url: string;
   pull_requests: PullRequestInfo[];
-  /** True when more open PRs exist than the display cap kept. */
+  /** True when more open PRs exist than the first page returned. */
   prs_truncated?: boolean;
+  /** Cursor for requesting the next page of open PRs via `cmd_github_pr_page`. */
+  prs_end_cursor?: string;
+  /** Total open PR count reported by the forge, when known. */
+  prs_total_count?: number;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
