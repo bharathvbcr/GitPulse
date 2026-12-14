@@ -1,9 +1,10 @@
 //! Terminal execution module: PTY session management and bounded command execution.
 
 use crate::coverage_toolchain::{
-    repo_local_program, GCOVR_MODULE, GCOVR_PACKAGES, JS_COVERAGE_PROVIDERS,
-    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, PYTEST_PACKAGES,
-    VENV_DIR_NAMES,
+    repo_local_program, BEAM_MIX_PROGRAM, BEAM_REBAR3_PROGRAM, GCOVR_MODULE, GCOVR_PACKAGES,
+    JS_COVERAGE_PROVIDERS, MESON_PROGRAM, NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG,
+    NATIVE_COVERAGE_LCOV, NATIVE_MESON_BUILD_DIR, NATIVE_MESON_COVERAGE_LCOV, PYTEST_PACKAGES,
+    PYTHON_PROJECT_MANAGERS, VENV_DIR_NAMES,
 };
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
 use crate::engine::process::{
@@ -8040,12 +8041,96 @@ fn ctest_coverage_allowed(args: &[String]) -> bool {
 /// this cannot be turned into a file writer aimed anywhere else.
 fn gcovr_coverage_allowed(args: &[String]) -> bool {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let valid_pair = matches!(
+        (rest.get(2).copied(), rest.get(4).copied()),
+        (Some(NATIVE_COVERAGE_BUILD_DIR), Some(NATIVE_COVERAGE_LCOV))
+            | (
+                Some(NATIVE_MESON_BUILD_DIR),
+                Some(NATIVE_MESON_COVERAGE_LCOV)
+            )
+    );
     rest.first().copied() == Some("-r")
         && rest.get(1).copied() == Some(".")
-        && rest.get(2).copied() == Some(NATIVE_COVERAGE_BUILD_DIR)
         && rest.get(3).copied() == Some("--lcov")
-        && rest.get(4).copied() == Some(NATIVE_COVERAGE_LCOV)
+        && valid_pair
         && rest.len() == 5
+}
+
+/// `meson setup build-gitpulse-meson-coverage -Db_coverage=true`,
+/// `meson compile -C build-gitpulse-meson-coverage`, and
+/// `meson test -C build-gitpulse-meson-coverage`.
+///
+/// Pinned to the managed out-of-tree Meson build directory so Waylode never
+/// mutates a developer's own build directory or runs arbitrary Meson scripts.
+fn meson_coverage_allowed(args: &[String]) -> bool {
+    let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    match rest.first().copied() {
+        Some("setup") => {
+            rest.len() == 3 && rest[1] == NATIVE_MESON_BUILD_DIR && rest[2] == "-Db_coverage=true"
+        }
+        Some("compile") => rest.len() == 3 && rest[1] == "-C" && rest[2] == NATIVE_MESON_BUILD_DIR,
+        Some("test") => {
+            rest.len() >= 3
+                && rest[1] == "-C"
+                && rest[2] == NATIVE_MESON_BUILD_DIR
+                && rest[3..].iter().all(|arg| *arg == "--print-errorlogs")
+        }
+        _ => false,
+    }
+}
+
+/// `uv run pytest ...`, `poetry run pytest ...`, or `uv/poetry run coverage <subcmd> ...`.
+///
+/// Confined to `run` invoking pytest or coverage so project managers cannot be
+/// used to execute arbitrary tools or install arbitrary packages.
+fn python_project_manager_coverage_allowed(args: &[String]) -> bool {
+    if args.get(1).map(String::as_str) != Some("run") {
+        return false;
+    }
+    match args.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("pytest") => true,
+        Some("coverage") => command_is_one_of(
+            &args[2..],
+            &["run", "report", "html", "xml", "json", "lcov"],
+        ),
+        Some("python" | "python3") => {
+            args.get(3).map(String::as_str) == Some("-m")
+                && matches!(
+                    args.get(4).map(|s| s.to_ascii_lowercase()).as_deref(),
+                    Some("pytest")
+                )
+        }
+        _ => false,
+    }
+}
+
+/// `mix test --cover`, `mix coveralls`, `mix coveralls.json`, `mix coveralls.lcov`.
+fn mix_coverage_allowed(args: &[String]) -> bool {
+    match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("test") => args.iter().skip(2).all(|arg| {
+            matches!(
+                arg.as_str(),
+                "--cover" | "--trace" | "--no-start" | "--color" | "--no-color"
+            )
+        }),
+        Some("coveralls" | "coveralls.json" | "coveralls.lcov") => args.len() == 2,
+        _ => false,
+    }
+}
+
+/// `rebar3 eunit --cover`, `rebar3 ct --cover`, `rebar3 cover`.
+fn rebar3_coverage_allowed(args: &[String]) -> bool {
+    match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("eunit" | "ct") => args
+            .iter()
+            .skip(2)
+            .all(|arg| matches!(arg.as_str(), "--cover" | "--verbose" | "-v")),
+        Some("cover") => args
+            .iter()
+            .skip(2)
+            .all(|arg| matches!(arg.as_str(), "--verbose" | "-v")),
+        _ => false,
+    }
 }
 
 /// `npm install --save-dev @vitest/coverage-v8`.
@@ -8088,8 +8173,8 @@ fn rustup_llvm_tools_allowed(args: &[String]) -> bool {
         && args.get(3).map(String::as_str) == Some("llvm-tools-preview")
 }
 
-fn npm_run_is_verification(args: &[String]) -> bool {
-    let Some(script) = args.get(2).map(|s| s.to_ascii_lowercase()) else {
+fn npm_run_is_verification(args: &[String], script_index: usize) -> bool {
+    let Some(script) = args.get(script_index).map(|s| s.to_ascii_lowercase()) else {
         return false;
     };
     [
@@ -8104,6 +8189,10 @@ fn npm_run_is_verification(args: &[String]) -> bool {
     })
 }
 
+fn is_local_js_runner_bin(bin: &str) -> bool {
+    matches!(bin, "vitest" | "jest" | "c8" | "nyc")
+}
+
 fn local_js_runner(args: &[String], flag_index: usize) -> bool {
     matches!(
         (
@@ -8112,8 +8201,8 @@ fn local_js_runner(args: &[String], flag_index: usize) -> bool {
         ),
         (
             Some("--no" | "--no-install"),
-            Some("vitest" | "jest" | "c8" | "nyc")
-        )
+            Some(bin)
+        ) if is_local_js_runner_bin(bin)
     )
 }
 
@@ -8162,30 +8251,65 @@ fn build_tool_tasks_allowed(args: &[String], kind: ManviActionKind) -> bool {
 }
 
 fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
-    let Some(subcommand) = args.get(1).map(|s| s.to_ascii_lowercase()) else {
+    let program = args
+        .first()
+        .map(|s| normalized_program(s))
+        .unwrap_or_default();
+    // Allow a single leading workspace directory selector (`npm --prefix <dir>`,
+    // `pnpm --dir <dir>`, `yarn --cwd <dir>`, `bun --cwd <dir>`). The directory
+    // argument itself is validated both lexically above and canonically in
+    // `validate_manvi_paths`.
+    let sub_idx = match (program.as_str(), args.get(1).map(String::as_str)) {
+        ("npm", Some("--prefix")) | ("pnpm", Some("--dir")) | ("yarn" | "bun", Some("--cwd"))
+            if args.len() >= 4 && !args[2].trim().is_empty() =>
+        {
+            3
+        }
+        _ => 1,
+    };
+    let Some(subcommand) = args.get(sub_idx).map(|s| s.to_ascii_lowercase()) else {
         return false;
+    };
+    let exec_allowed = || match program.as_str() {
+        // pnpm exec and yarn exec only invoke local node_modules binaries and
+        // never download packages from the registry.
+        "pnpm" | "yarn" => {
+            args.get(sub_idx + 1)
+                .map(String::as_str)
+                .is_some_and(is_local_js_runner_bin)
+                || local_js_runner(args, sub_idx + 1)
+        }
+        _ => local_js_runner(args, sub_idx + 1),
+    };
+    let run_allowed = || {
+        npm_run_is_verification(args, sub_idx + 1)
+            || (program == "bun"
+                && args
+                    .get(sub_idx + 1)
+                    .map(String::as_str)
+                    .is_some_and(is_local_js_runner_bin))
     };
     match kind {
         ManviActionKind::Health => match subcommand.as_str() {
             "audit" | "outdated" | "update" | "upgrade" | "install" | "ci" | "test" => true,
-            "run" => npm_run_is_verification(args),
+            "run" => npm_run_is_verification(args, sub_idx + 1),
             _ => false,
         },
         ManviActionKind::Coverage => match subcommand.as_str() {
             "test" => true,
-            "run" => npm_run_is_verification(args),
+            "run" => run_allowed(),
             // npm exec may otherwise download a missing package. `--no` makes
             // this a local-dependency-only execution on supported npm builds.
-            "exec" => local_js_runner(args, 2),
+            "exec" => exec_allowed(),
             _ => false,
         },
         // Generation may additionally install the missing coverage provider.
         // Analysis (`Coverage`) never writes to the project.
         ManviActionKind::CoverageGenerator => match subcommand.as_str() {
             "test" => true,
-            "run" => npm_run_is_verification(args),
-            "exec" => local_js_runner(args, 2),
-            "install" | "i" | "add" => node_coverage_provider_install_allowed(args),
+            "run" => run_allowed(),
+            "exec" => exec_allowed(),
+            "install" | "i" | "add" if sub_idx == 1 => node_coverage_provider_install_allowed(args),
             _ => false,
         },
     }
@@ -8327,6 +8451,12 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
         "python" | "python3" | "py" => {
             python_module_allowed(args, kind, repo_local == Some("python"))
         }
+        p if PYTHON_PROJECT_MANAGERS.contains(&p) => {
+            matches!(
+                kind,
+                ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+            ) && python_project_manager_coverage_allowed(args)
+        }
         "pip" | "pip3" => {
             kind == ManviActionKind::Health && command_is_one_of(args, &["check", "list", "audit"])
         }
@@ -8372,12 +8502,14 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
                 ManviActionKind::Health => {
                     matches!(tool.as_str(), "rake" | "rspec" | "bundler-audit")
                 }
-                // The Ruby generate command the scanner plans, and only it.
-                // Without this arm the command was planned and then refused at
-                // the gate. `rake` stays health-only: coverage has no reason
-                // to invoke arbitrary project tasks.
+                // The Ruby generate commands the scanner plans: `bundle exec rspec`
+                // and `bundle exec rake test`. Arbitrary rake tasks remain
+                // disallowed for coverage.
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
                     tool.as_str() == "rspec"
+                        || (tool.as_str() == "rake"
+                            && args.get(3).map(String::as_str) == Some("test")
+                            && args.len() == 4)
                 }
             }),
             _ => false,
@@ -8407,7 +8539,22 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
         // Generation only — coverage analysis is read-only and never builds.
         "cmake" => kind == ManviActionKind::CoverageGenerator && cmake_coverage_allowed(args),
         "ctest" => kind == ManviActionKind::CoverageGenerator && ctest_coverage_allowed(args),
+        p if p == MESON_PROGRAM => {
+            kind == ManviActionKind::CoverageGenerator && meson_coverage_allowed(args)
+        }
         "gcovr" => kind == ManviActionKind::CoverageGenerator && gcovr_coverage_allowed(args),
+        p if p == BEAM_MIX_PROGRAM => {
+            matches!(
+                kind,
+                ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+            ) && mix_coverage_allowed(args)
+        }
+        p if p == BEAM_REBAR3_PROGRAM => {
+            matches!(
+                kind,
+                ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+            ) && rebar3_coverage_allowed(args)
+        }
         "mvn" | "mvnw" | "./mvnw" | ".\\mvnw" | "gradle" | "gradlew" | "./gradlew"
         | ".\\gradlew" => build_tool_tasks_allowed(args, kind),
         "phpunit" => matches!(
@@ -8456,6 +8603,11 @@ pub(crate) fn validate_manvi_paths(
         "-B",
         "--build",
         "--test-dir",
+        // JavaScript workspace directory flags (`npm --prefix`, `pnpm --dir`,
+        // `yarn --cwd`, `bun --cwd`).
+        "--prefix",
+        "--dir",
+        "--cwd",
     ];
     const PREFIX_PATH_FLAGS: &[&str] = &[
         "--manifest-path=",

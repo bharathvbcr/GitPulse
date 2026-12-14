@@ -83,6 +83,24 @@ pub(crate) const NATIVE_COVERAGE_BUILD_DIR: &str = "build-gitpulse-coverage";
 /// root-level `lcov.info` that the Rust family also claims.
 pub(crate) const NATIVE_COVERAGE_LCOV: &str = "build-gitpulse-coverage/lcov.info";
 
+/// Out-of-tree build directory GitPulse configures for an instrumented Meson
+/// C/C++ build. Kept separate from `build/` and from the CMake coverage tree.
+pub(crate) const NATIVE_MESON_BUILD_DIR: &str = "build-gitpulse-meson-coverage";
+
+/// Where gcovr writes lcov inside [`NATIVE_MESON_BUILD_DIR`].
+pub(crate) const NATIVE_MESON_COVERAGE_LCOV: &str = "build-gitpulse-meson-coverage/lcov.info";
+
+/// Meson build tool executable name.
+pub(crate) const MESON_PROGRAM: &str = "meson";
+
+/// Python project managers that manage their own virtualenvs without needing
+/// GitPulse to create a duplicate `.venv`.
+pub(crate) const PYTHON_PROJECT_MANAGERS: &[&str] = &["uv", "poetry"];
+
+/// BEAM ecosystem build/test runners allowed for coverage generation.
+pub(crate) const BEAM_MIX_PROGRAM: &str = "mix";
+pub(crate) const BEAM_REBAR3_PROGRAM: &str = "rebar3";
+
 /// The one compiler and linker flag that enables gcov instrumentation.
 ///
 /// `--coverage` is the documented shorthand GCC and Clang both accept; it
@@ -247,5 +265,21 @@ mod tests {
             GCOVR_PACKAGES.contains(&GCOVR_MODULE),
             "the module Waylode runs must be one it is allowed to install"
         );
+    }
+
+    #[test]
+    fn the_meson_lcov_path_is_inside_the_managed_meson_build_directory() {
+        let prefix = format!("{NATIVE_MESON_BUILD_DIR}/");
+        assert!(
+            NATIVE_MESON_COVERAGE_LCOV.starts_with(&prefix),
+            "{NATIVE_MESON_COVERAGE_LCOV} must live inside {NATIVE_MESON_BUILD_DIR}"
+        );
+        assert_ne!(NATIVE_MESON_BUILD_DIR, "build");
+        assert_ne!(NATIVE_MESON_BUILD_DIR, NATIVE_COVERAGE_BUILD_DIR);
+        assert!(PYTHON_PROJECT_MANAGERS.contains(&"uv"));
+        assert!(PYTHON_PROJECT_MANAGERS.contains(&"poetry"));
+        assert_eq!(BEAM_MIX_PROGRAM, "mix");
+        assert_eq!(BEAM_REBAR3_PROGRAM, "rebar3");
+        assert_eq!(MESON_PROGRAM, "meson");
     }
 }
