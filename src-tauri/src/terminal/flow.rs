@@ -174,6 +174,24 @@ impl OutputFlow {
         state.pending += bytes;
         Ok(Route::Deliver)
     }
+    /// Reserves credit for an attach snapshot chunk without blocking on
+    /// `OUTPUT_WINDOW`. An attaching view does not bind its channel or begin
+    /// sending acknowledgements until `attach` returns, so a VT snapshot larger
+    /// than `OUTPUT_WINDOW` would otherwise deadlock waiting for credit. All
+    /// reserved bytes are still accounted in `pending` so the view's
+    /// acknowledgements drain them cleanly and subsequent live PTY output
+    /// resumes normal backpressure once `pending` falls below `OUTPUT_WINDOW`.
+    pub(super) fn reserve_snapshot(&self, bytes: usize) -> Result<Route, String> {
+        let mut state = self.lock();
+        if state.stopped {
+            return Err("Terminal output stopped".into());
+        }
+        if state.detached {
+            return Ok(Route::Hold);
+        }
+        state.pending = state.pending.saturating_add(bytes);
+        Ok(Route::Deliver)
+    }
     /// The renderer that held this session is gone. Wakes a reader waiting
     /// on its credit, which then holds rather than stalls.
     pub(super) fn detach(&self) {
@@ -194,7 +212,12 @@ impl OutputFlow {
     /// to be refused for the same bytes.
     pub(super) fn abandon(&self) {
         let mut state = self.lock();
-        state.stale = (state.stale + state.pending + state.uncertain).min(OUTPUT_WINDOW);
+        let cap = OUTPUT_WINDOW.max(state.pending.saturating_add(state.uncertain));
+        state.stale = (state
+            .stale
+            .saturating_add(state.pending)
+            .saturating_add(state.uncertain))
+        .min(cap);
         state.detached = true;
         state.shedding = false;
         state.recover();
@@ -723,5 +746,26 @@ mod tests {
         flow.stop();
         assert!(!flow.attach());
         assert!(flow.reserve(1, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn snapshot_reservation_exceeds_output_window_without_blocking_and_acks_cleanly() {
+        let flow = OutputFlow::default();
+        let snapshot_bytes = OUTPUT_WINDOW * 2 + 12345;
+        let mut remaining = snapshot_bytes;
+        while remaining > 0 {
+            let chunk = remaining.min(64 * 1024);
+            assert_eq!(flow.reserve_snapshot(chunk).unwrap(), Route::Deliver);
+            remaining -= chunk;
+        }
+        // Live output past the window still enforces backpressure until acked.
+        assert_eq!(
+            flow.reserve(1, Duration::ZERO).unwrap(),
+            Route::Shed { began: true }
+        );
+        // Acknowledging the entire snapshot brings pending cleanly back to 0.
+        flow.acknowledge(snapshot_bytes).unwrap();
+        assert_eq!(flow.state.lock().unwrap().pending, 0);
+        assert_eq!(flow.reserve(1024, Duration::ZERO).unwrap(), Route::Resume);
     }
 }

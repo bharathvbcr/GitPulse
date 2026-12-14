@@ -141,6 +141,7 @@ pub struct VtCore {
     listener: Listener,
     switches: Switches,
     shadow: Shadow,
+    scrollback_limit: usize,
     fed: u64,
 }
 
@@ -168,6 +169,7 @@ impl VtCore {
             listener,
             switches,
             shadow: Shadow::new(size.rows),
+            scrollback_limit: scrollback,
             fed: 0,
         }
     }
@@ -262,6 +264,27 @@ impl VtCore {
     /// The active switches.
     pub fn switches(&self) -> Switches {
         self.switches
+    }
+
+    /// Configured maximum scrollback rows.
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback_limit
+    }
+
+    /// Current number of rows retained in scrollback history on the active grid.
+    pub fn history_size(&self) -> usize {
+        self.term.history_size()
+    }
+
+    /// Serialize the full terminal state (primary scrollback, visible screen,
+    /// alternate screen when active, cursor position, window title, and active
+    /// terminal modes) as standard ANSI/VT escape sequences.
+    ///
+    /// Call [`stop_sync`](Self::stop_sync) first if a synchronized update is open
+    /// and its held bytes should be included in the snapshot.
+    pub fn serialize_snapshot(&mut self) -> Vec<u8> {
+        let title = self.listener.title();
+        crate::serialize::serialize_snapshot(&mut self.term, title.as_deref())
     }
 }
 

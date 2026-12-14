@@ -68,7 +68,7 @@ fn an_attach_that_replays_everything_at_an_unchanged_size_does_not_make_the_prog
 }
 
 /// Positive control for the one above: the same program, attached at another
-/// size, does redraw, so its silence there is the skip and not a dead trap.
+/// size, receives a single `SIGWINCH` (`master.resize(target)`).
 #[test]
 fn an_attach_at_another_size_still_makes_the_program_redraw() {
     let state = TerminalSessions::default();
@@ -78,17 +78,21 @@ fn an_attach_at_another_size_still_makes_the_program_redraw() {
     let (second, shown) = recording();
     attach_session(&state, &spawned.id, 30, 100, second).unwrap();
     let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    std::thread::sleep(Duration::from_millis(400));
+    let winch_count = seen(&shown).matches("winch").count();
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
     assert!(redrew, "no SIGWINCH reached the program");
+    assert_eq!(
+        winch_count, 1,
+        "resized attach must send a single master.resize(target), got {winch_count} SIGWINCH"
+    );
 }
 
-/// The defect: nothing recorded that the PTY had changed size during the
-/// session. Bytes drawn at 80 columns, a resize to 100 and a reattach at 100
-/// replayed the 80-column frames at 100 columns, and the nudge was skipped as
-/// "the replay is the whole output at an unchanged size", so no SIGWINCH
-/// repaired the screen.
+/// With `waylode-vt` mirroring PTY resizes into `VtCore`, reattaching at the
+/// current size after an earlier resize delivers an exact VT snapshot at that
+/// size and sends zero extra `SIGWINCH` signals.
 #[test]
-fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
+fn an_attach_after_the_pty_was_resized_at_same_size_sends_no_sigwinch() {
     let state = TerminalSessions::default();
     let (_dir, spawned, first) = spawn_at_24x80(&state, "");
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
@@ -97,14 +101,16 @@ fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("winch")));
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
-    // The same size the PTY has now: only its history says it was once other.
     attach_session(&state, &spawned.id, 30, 100, second).unwrap();
     let replayed = seen(&shown).matches("winch").count();
-    let redrew = wait_until(Duration::from_secs(10), || {
-        seen(&shown).matches("winch").count() > replayed
-    });
+    assert_eq!(
+        replayed, 1,
+        "the snapshot holds the earlier resize's redraw"
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown).matches("winch").count();
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program after the attach");
+    assert_eq!(after, replayed, "same-size attach must send zero SIGWINCH");
 }
 
 /// The defect: any resize ever made, even before the program printed its first
@@ -142,15 +148,14 @@ fn an_attach_after_a_resize_made_before_any_output_does_not_make_the_program_red
     assert_eq!(after, replayed, "the attach made the program redraw");
 }
 
-/// The ring is one window long: once it has dropped output the replay is not
-/// the screen, and the program must redraw it even at an unchanged size.
+/// With `waylode-vt`, even after more than 512 KiB of output, the serialized VT
+/// snapshot reproduces the exact screen at the current size, so reattaching at
+/// the same dimensions sends zero `SIGWINCH` signals and does not deadlock on
+/// `OUTPUT_WINDOW`.
 #[test]
-fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
+fn an_attach_after_output_past_ring_at_same_size_sends_no_sigwinch() {
     let state = TerminalSessions::default();
     let (_dir, spawned, _first) = spawn_at_24x80(&state, "head -c 600000 /dev/zero | tr '\\0' a;");
-    // The first view acknowledges nothing, so the reader waits on its window
-    // once it has sent one: past the ring's size is as far as it gets, and is
-    // enough for the ring to have dropped its oldest bytes.
     let past_the_ring = RING_BYTES as u64;
     assert!(
         wait_until(Duration::from_secs(20), || ring_written(
@@ -163,30 +168,29 @@ fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
     attach_session(&state, &spawned.id, 24, 80, second).unwrap();
-    // The replay filled the new view's window, as a full ring does; a view
-    // acknowledges what it has painted, and without that nothing more is sent.
     let replayed: usize = shown.lock().unwrap().iter().map(Vec::len).sum();
-    assert!(
-        replayed >= RING_BYTES,
-        "a full ring was replayed: {replayed}"
-    );
+    assert!(replayed > 0, "VT snapshot was delivered");
     acknowledge_output(&state, &spawned.id, replayed).unwrap();
-    let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program");
+    assert!(
+        !after.contains("winch"),
+        "same-size attach after >512 KiB output must send zero SIGWINCH"
+    );
 }
 
-/// The decision, without a PTY: only an attach with a whole replay at the
+/// The decision, without a PTY: only an attach with a delivered snapshot at the
 /// size already set may skip, and a resume after shedding never does.
 #[test]
 fn only_a_whole_replay_at_an_unchanged_size_makes_a_nudge_redundant() {
     let target = bounded_pty_size(24, 80);
     let same = Some((24, 80));
     let whole = Nudge::Attach {
-        replay_is_whole: true,
+        snapshot_delivered: true,
     };
     let partial = Nudge::Attach {
-        replay_is_whole: false,
+        snapshot_delivered: false,
     };
     assert!(whole.is_redundant(same, target));
     assert!(!partial.is_redundant(same, target));

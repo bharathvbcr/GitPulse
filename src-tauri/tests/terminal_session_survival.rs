@@ -453,28 +453,23 @@ fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() 
     attach_session(
         &view.state,
         &spawned.id,
-        30,
-        100,
+        24,
+        80,
         OutputSink::events(view.app.handle()),
     )
     .unwrap();
 
-    let mut expected =
-        Vec::with_capacity(b"DETACHED-START:".len() + PAYLOAD_FILL + b":DETACHED-END".len());
-    expected.extend_from_slice(b"DETACHED-START:");
-    expected.resize(expected.len() + PAYLOAD_FILL, b'm');
-    expected.extend_from_slice(b":DETACHED-END");
-
     assert!(
         wait_until(Duration::from_secs(5), || {
-            view.recorded.lock().unwrap().len() >= expected.len()
+            let bytes = view.recorded.lock().unwrap();
+            let mut vt = waylode_vt::VtCore::new(24, 80, 10_000);
+            vt.feed(&bytes);
+            let joined = vt.logical_lines().join("\n");
+            joined.contains("DETACHED-START:") && joined.contains(":DETACHED-END")
         }),
-        "reattach never replayed all {} detached bytes (got {})",
-        expected.len(),
+        "reattach never restored detached output via VT snapshot (got {} bytes)",
         view.recorded.lock().unwrap().len()
     );
-    let replayed = view.recorded.lock().unwrap().clone();
-    assert_eq!(replayed, expected);
 
     let losses = view.losses.lock().unwrap();
     assert!(
@@ -491,26 +486,29 @@ fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() 
     kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
 }
 
-/// S2-11 (past RING_BYTES): when detached output overflows the ring, reattach
-/// replays the newest `RING_BYTES` tail ending cleanly and emits the
-/// `"Output while detached was not kept"` `terminal-loss` event.
+/// With `waylode-vt`, writing > 1 MiB of detached output within the configured
+/// scrollback row cap restores scrollback beyond 512 KiB cleanly on reattach
+/// without firing a detached-loss warning or deadlocking on `OUTPUT_WINDOW`.
 #[test]
-fn detached_non_repainting_output_past_ring_replays_tail_and_emits_loss() {
+fn detached_non_repainting_output_past_ring_restores_scrollback_without_loss() {
     let _serial = serial();
-    let blocks = (RING_BYTES / 65_536) + 2;
     let view = View::new(Duration::from_secs(2));
     let _cleanup = TerminalCleanup(view.state.clone());
     let dir = repo();
     let ready = dir.path().join("ready");
     let go = dir.path().join("go");
     let done = dir.path().join("done");
+    // 8,500 lines * ~140 bytes (SGR + 72 chars) > 1.1 MiB (> 512 KiB) while
+    // fitting inside the 10,000-row VtCore scrollback cap.
     let script = format!(
         "trap '' WINCH; : > '{ready}'; while [ ! -e '{go}' ]; do sleep 0.02; done; \
-         dd if=/dev/zero bs=65536 count={blocks} 2>/dev/null | tr '\\000' x; \
+         i=0; while [ $i -lt 8500 ]; do \
+           printf '\\033[32mLINE-%05d\\033[0m \\033[36mpayload-padding-0123456789-abcdef-0123456789-xyz\\033[0m\\n' \"$i\"; \
+           i=$((i + 1)); \
+         done; \
          printf 'DETACHED-TAIL-END'; : > '{done}'; sleep 300",
         ready = ready.display(),
         go = go.display(),
-        blocks = blocks,
         done = done.display(),
     );
     let spawned = spawn_session(
@@ -534,13 +532,13 @@ fn detached_non_repainting_output_past_ring_replays_tail_and_emits_loss() {
 
     std::fs::write(&go, b"").unwrap();
     assert!(
-        wait_until(Duration::from_secs(10), || done.exists()
+        wait_until(Duration::from_secs(30), || done.exists()
             && transcript_ends_with(
                 &view.state,
                 &spawned.id,
                 b"DETACHED-TAIL-END"
             )),
-        "detached child never flushed overflow payload to the host"
+        "detached child never flushed >1 MiB payload to the host"
     );
     assert!(
         view.recorded.lock().unwrap().is_empty(),
@@ -550,33 +548,187 @@ fn detached_non_repainting_output_past_ring_replays_tail_and_emits_loss() {
     attach_session(
         &view.state,
         &spawned.id,
-        30,
-        100,
+        24,
+        80,
+        OutputSink::events(view.app.handle()),
+    )
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let bytes = view.recorded.lock().unwrap();
+            let mut vt = waylode_vt::VtCore::new(24, 80, 10_000);
+            vt.feed(&bytes);
+            let lines = vt.logical_lines();
+            lines.iter().any(|l| l.starts_with("LINE-00000 "))
+                && lines.iter().any(|l| l.contains("DETACHED-TAIL-END"))
+        }),
+        "reattach did not restore scrollback beyond 512 KiB (got {} bytes)",
+        view.recorded.lock().unwrap().len()
+    );
+
+    let losses = view.losses.lock().unwrap();
+    assert!(
+        !losses.iter().any(|event| {
+            event["id"] == spawned.id.as_str()
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.starts_with("Output while detached was not kept"))
+        }),
+        "unexpected detached-loss notice for retained scrollback: {losses:?}"
+    );
+    drop(losses);
+
+    kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
+}
+
+/// Alternate screen, bracketed paste, mouse tracking, hidden cursor, and window
+/// title must all survive detach and reattach intact.
+#[test]
+fn detached_tui_modes_alt_screen_cursor_and_title_survive_reattach() {
+    let _serial = serial();
+    let view = View::new(Duration::from_secs(2));
+    let _cleanup = TerminalCleanup(view.state.clone());
+    let dir = repo();
+    let ready = dir.path().join("ready");
+    let script = format!(
+        "trap '' WINCH; \
+         printf 'primary-history-line\\n'; \
+         printf '\\033]0;Waylode TUI Title\\007'; \
+         printf '\\033[?1049h\\033[?2004h\\033[?1003h\\033[?1006h\\033[?25l'; \
+         printf '\\033[2;4HALT-SCREEN-BODY'; \
+         : > '{ready}'; sleep 300",
+        ready = ready.display(),
+    );
+    let spawned = spawn_session(
+        view.app.handle(),
+        &view.state,
+        dir.path().to_str().unwrap(),
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), script]),
+        None,
+        OutputSink::events(view.app.handle()),
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || ready.exists()
+        && transcript_ends_with(
+            &view.state,
+            &spawned.id,
+            b"ALT-SCREEN-BODY"
+        )));
+    assert!(detach_session(&view.state, &spawned.id).unwrap());
+
+    view.recorded.lock().unwrap().clear();
+    view.record.store(true, Ordering::SeqCst);
+
+    attach_session(
+        &view.state,
+        &spawned.id,
+        24,
+        80,
         OutputSink::events(view.app.handle()),
     )
     .unwrap();
 
     assert!(
         wait_until(Duration::from_secs(5), || {
-            view.recorded.lock().unwrap().len() >= RING_BYTES
-                && view.losses.lock().unwrap().iter().any(|event| {
-                    event["id"] == spawned.id.as_str()
-                        && event["message"]
-                            .as_str()
-                            .is_some_and(|msg| msg.starts_with("Output while detached was not kept"))
-                })
+            !view.recorded.lock().unwrap().is_empty()
         }),
-        "reattach did not deliver RING_BYTES replay + detached loss notice (got {} bytes, losses={:?})",
-        view.recorded.lock().unwrap().len(),
-        view.losses.lock().unwrap()
+        "reattach delivered no snapshot"
     );
 
-    let replayed = view.recorded.lock().unwrap().clone();
-    assert_eq!(replayed.len(), RING_BYTES);
-    let marker = b"DETACHED-TAIL-END";
-    let (prefix, tail) = replayed.split_at(RING_BYTES - marker.len());
-    assert_eq!(tail, marker);
-    assert!(prefix.iter().all(|b| *b == b'x'));
+    let snapshot = view.recorded.lock().unwrap().clone();
+    let mut vt = waylode_vt::VtCore::new(24, 80, 10_000);
+    vt.feed(&snapshot);
+    let mode = *vt.term().mode();
+    use waylode_vt::alacritty_terminal::term::TermMode;
+    assert!(mode.contains(TermMode::ALT_SCREEN), "ALT_SCREEN lost");
+    assert!(
+        mode.contains(TermMode::BRACKETED_PASTE),
+        "BRACKETED_PASTE lost"
+    );
+    assert!(mode.contains(TermMode::MOUSE_MOTION), "MOUSE_MOTION lost");
+    assert!(mode.contains(TermMode::SGR_MOUSE), "SGR_MOUSE lost");
+    assert!(
+        !mode.contains(TermMode::SHOW_CURSOR),
+        "cursor should be hidden"
+    );
+    assert_eq!(vt.title().as_deref(), Some("Waylode TUI Title"));
+    assert!(vt
+        .logical_lines()
+        .iter()
+        .any(|l| l.contains("ALT-SCREEN-BODY")));
+
+    kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
+}
+
+/// Reattaching while a DEC 2026 synchronized update is open closes the sync
+/// boundary cleanly via `VtCore::stop_sync` without corrupting live bytes.
+#[test]
+fn reattach_during_open_dec_2026_sync_closes_cleanly_without_corrupting_live_bytes() {
+    let _serial = serial();
+    let view = View::new(Duration::from_secs(2));
+    let _cleanup = TerminalCleanup(view.state.clone());
+    let dir = repo();
+    let opened = dir.path().join("opened");
+    let resume = dir.path().join("resume");
+    let done = dir.path().join("done");
+    let script = format!(
+        "trap '' WINCH; \
+         printf 'BEFORE-SYNC\\n'; \
+         printf '\\033[?2026hSYNC-HELD'; \
+         : > '{opened}'; \
+         while [ ! -e '{resume}' ]; do sleep 0.02; done; \
+         printf '-LIVE-TAIL\\033[?2026l\\nAFTER-SYNC\\n'; \
+         : > '{done}'; sleep 300",
+        opened = opened.display(),
+        resume = resume.display(),
+        done = done.display(),
+    );
+    let spawned = spawn_session(
+        view.app.handle(),
+        &view.state,
+        dir.path().to_str().unwrap(),
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), script]),
+        None,
+        OutputSink::events(view.app.handle()),
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || opened.exists()
+        && transcript_ends_with(&view.state, &spawned.id, b"SYNC-HELD")));
+    assert!(detach_session(&view.state, &spawned.id).unwrap());
+
+    view.recorded.lock().unwrap().clear();
+    view.record.store(true, Ordering::SeqCst);
+
+    attach_session(
+        &view.state,
+        &spawned.id,
+        24,
+        80,
+        OutputSink::events(view.app.handle()),
+    )
+    .unwrap();
+    std::fs::write(&resume, b"").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || done.exists()));
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let bytes = view.recorded.lock().unwrap();
+            let mut vt = waylode_vt::VtCore::new(24, 80, 10_000);
+            vt.feed(&bytes);
+            let joined = vt.logical_lines().join("\n");
+            joined.contains("BEFORE-SYNC")
+                && joined.contains("SYNC-HELD-LIVE-TAIL")
+                && joined.contains("AFTER-SYNC")
+        }),
+        "open DEC 2026 sync reattach corrupted stream"
+    );
 
     kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
 }

@@ -603,6 +603,16 @@ type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 /// What a resize or size read of a closed terminal answers.
 const MASTER_CLOSED: &str = "the terminal has closed";
 
+/// Fixed scrollback row cap per live PTY session in `waylode-ptyd`.
+/// Matches the default shell scrollback while keeping per-session host memory bounded.
+const VT_SCROLLBACK_ROWS: usize = 10_000;
+
+struct VtState {
+    core: waylode_vt::VtCore,
+    /// True when output printed while detached overflowed `VT_SCROLLBACK_ROWS`.
+    detached_overflow: bool,
+}
+
 struct SessionEntry {
     master: SharedMaster,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -647,6 +657,11 @@ struct SessionEntry {
     /// a view taking the session over holds it across its replay, so the two
     /// never interleave.
     ring: Arc<Mutex<ring::Ring>>,
+    /// Live terminal state core (`waylode-vt`) fed by the reader and resized
+    /// with the PTY, serialized on attach so reattaching restores scrollback,
+    /// screen contents, cursor, title, and modes. Kept behind its own mutex so
+    /// resizes never block on a reader waiting for view credit.
+    vt: Arc<Mutex<VtState>>,
     /// Structured OSC 7 / 133 / 7501 and loopback readiness telemetry observed
     /// by `SessionWatcher`, plus a condition variable woken on transitions.
     telemetry: SharedSessionTelemetry,
@@ -4154,6 +4169,7 @@ struct Takeover {
     flow: Arc<OutputFlow>,
     output: Arc<OutputSlot>,
     ring: Arc<Mutex<ring::Ring>>,
+    vt: Arc<Mutex<VtState>>,
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
@@ -4166,6 +4182,7 @@ impl Takeover {
             flow: session.flow.clone(),
             output: session.output.clone(),
             ring: session.ring.clone(),
+            vt: session.vt.clone(),
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
@@ -4173,17 +4190,18 @@ impl Takeover {
         }
     }
 
-    /// Hands the session to `output` at `rows`×`cols`: the ring's newest bytes
-    /// first, on the new view's fresh window, then everything the program
-    /// prints from here on, then a resize nudge so a full-screen program also
-    /// redraws itself. `forced` takes it from a view that still holds it.
+    /// Hands the session to `output` at `rows`×`cols`: cuts the live stream
+    /// cleanly at `VtCore::applied()`, emits the serialized VT snapshot on the
+    /// new view's fresh window without deadlocking on `OUTPUT_WINDOW`, then
+    /// streams live bytes after that cut and resizes the PTY once if dimensions
+    /// changed. `forced` takes it from a view that still holds it.
     fn hand_to(
         self,
         output: OutputSink,
         rows: u16,
         cols: u16,
         forced: bool,
-        stall: Duration,
+        _stall: Duration,
     ) -> Result<TerminalSpawned, String> {
         if forced {
             take_from(&self.flow, &self.ring);
@@ -4192,9 +4210,8 @@ impl Takeover {
             // holding view's credit keeps for as long as it waits.
             return Err("This terminal is already shown in a tab.".into());
         }
-        // Whether the new view is now shown everything the program has
-        // printed (see `Nudge::Attach`).
-        let mut replay_is_whole;
+        let target = bounded_pty_size(rows, cols);
+        let mut snapshot_delivered = true;
         {
             let mut ring = self
                 .ring
@@ -4204,35 +4221,52 @@ impl Takeover {
                 return Err("This terminal is already shown in a tab.".into());
             }
             // The new view's channel, before anything is sent to it: the
-            // replay and the repaint are what it is shown first.
+            // serialized VT snapshot is what it is shown first.
             self.output.replace(output);
-            let replay = ring.attached();
-            if replay.lost_while_detached > 0 {
+            let _replay = ring.attached();
+            let (snapshot, overflowed) = {
+                let mut vt = self
+                    .vt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if vt.core.sync_deadline().is_some() {
+                    vt.core.stop_sync();
+                }
+                let _cut = vt.core.applied();
+                let overflowed = std::mem::take(&mut vt.detached_overflow);
+                let snapshot = if vt.core.fed() > 0 {
+                    vt.core.serialize_snapshot()
+                } else {
+                    Vec::new()
+                };
+                // Mirror target dimensions before releasing the ring lock and
+                // resizing the PTY so any post-resize output is parsed at the
+                // new grid size.
+                vt.core.resize(target.rows as usize, target.cols as usize);
+                (snapshot, overflowed)
+            };
+            if overflowed {
                 self.events.loss(TerminalLossPayload {
                     id: self.spawned.id.clone(),
-                    message: ring::lost_notice(replay.lost_while_detached),
+                    message: format!(
+                        "Output while detached was not kept: earlier lines scrolled past the {VT_SCROLLBACK_ROWS}-row scrollback limit."
+                    ),
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
-            // Without the queries in it (every one a view answers): each was
-            // answered when it was printed, by the view shown it or by the
-            // reader, and a view answering a replayed one would type a second
-            // answer at the program (see `cursor_query`).
-            let replayed = cursor_query::without_queries(&replay.bytes);
-            for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
-                // The ring is one window, and the window is fresh, so this
-                // never waits; anything but Deliver means the view went away.
-                match self.flow.reserve(chunk.len(), stall) {
+            for chunk in snapshot.chunks(OUTPUT_CHUNK_BYTES) {
+                // Reserve without waiting on OUTPUT_WINDOW: the frontend does
+                // not bind its channel or begin acknowledging until attach returns.
+                match self.flow.reserve_snapshot(chunk.len()) {
                     Ok(Route::Deliver | Route::Resume) => {
                         if sink.bytes(&self.spawned.id, chunk).is_err() {
                             self.flow.shed(chunk.len());
-                            replay_is_whole = false;
+                            snapshot_delivered = false;
                             break;
                         }
                     }
                     Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
-                        replay_is_whole = false;
+                        snapshot_delivered = false;
                         break;
                     }
                 }
@@ -4243,9 +4277,8 @@ impl Takeover {
             &program_label(&self.spawned.shell),
             rows,
             cols,
-            Nudge::Attach { replay_is_whole },
+            Nudge::Attach { snapshot_delivered },
         );
-        // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
             self.size_mark.note_resize();
         }
@@ -4425,12 +4458,11 @@ fn repaint_current(master: &SharedMaster, program: &str) {
 /// Why a program is asked to redraw, which decides whether it must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nudge {
-    /// A view took the session over and was shown its ring. When that ring
-    /// is every byte the program ever printed (`replay_is_whole`), replaying
-    /// it rebuilds the screen exactly, and a PTY that is already the size
-    /// the view asked for needs no `SIGWINCH` to redraw it: the program
-    /// repainting over a correct screen is the flicker.
-    Attach { replay_is_whole: bool },
+    /// A view took the session over and was shown its serialized VT snapshot.
+    /// When the snapshot was delivered (`snapshot_delivered`), a PTY already at
+    /// the target size needs zero `SIGWINCH` signals, and a PTY whose dimensions
+    /// changed needs only a single `master.resize(target)`.
+    Attach { snapshot_delivered: bool },
     /// Output was shed while the view fell behind, and what it missed is not
     /// in the screen it has. Always redrawn.
     Resume,
@@ -4448,8 +4480,8 @@ impl Nudge {
     /// size asked for.
     fn is_redundant(self, current: Option<(u16, u16)>, target: PtySize) -> bool {
         match self {
-            Nudge::Attach { replay_is_whole } => {
-                replay_is_whole && current == Some((target.rows, target.cols))
+            Nudge::Attach { snapshot_delivered } => {
+                snapshot_delivered && current == Some((target.rows, target.cols))
             }
             Nudge::Resume => false,
         }
@@ -4479,12 +4511,32 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
     if why.is_redundant(current, target) {
         log::info!(
             target: "terminal",
-            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            "{program} terminal: resize skipped ({}): snapshot matches current size ({}x{})",
             why.cause(),
             target.cols,
             target.rows
         );
         return false;
+    }
+    if matches!(
+        why,
+        Nudge::Attach {
+            snapshot_delivered: true
+        }
+    ) {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: single resize ({}) {}x{} -> {}x{}",
+            why.cause(),
+            current.map_or(0, |(_, cols)| cols),
+            current.map_or(0, |(rows, _)| rows),
+            target.cols,
+            target.rows
+        );
+        if let Err(error) = master.resize(target) {
+            log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
+        }
+        return current != Some((target.rows, target.cols));
     }
     log::info!(
         target: "terminal",
@@ -5558,6 +5610,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         &engine.ring_taps,
         &session_id,
     )));
+    let vt = Arc::new(Mutex::new(VtState {
+        core: waylode_vt::VtCore::new(size.rows as usize, size.cols as usize, VT_SCROLLBACK_ROWS),
+        detached_overflow: false,
+    }));
     let telemetry = engine
         .orchestration
         .telemetry_for(&session_id)
@@ -5603,6 +5659,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         geometry,
         events: events.clone(),
         ring: ring.clone(),
+        vt: vt.clone(),
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
@@ -5644,6 +5701,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
     let thread_ring = ring.clone();
+    let thread_vt = vt.clone();
     let thread_message_stats = output_messages.clone();
     let thread_orchestration = engine.orchestration.clone();
     let sid_for_thread = session_id.clone();
@@ -5746,6 +5804,30 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.push(data);
+                {
+                    let mut vt = thread_vt
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    vt.core.expire_sync(Instant::now());
+                    let before_hist = vt.core.history_size();
+                    vt.core.feed(data);
+                    let limit = vt.core.scrollback_limit();
+                    if output_flow.is_detached()
+                        && limit > 0
+                        && vt.core.history_size() >= limit
+                        && !vt
+                            .core
+                            .term()
+                            .mode()
+                            .contains(waylode_vt::alacritty_terminal::term::TermMode::ALT_SCREEN)
+                        && (before_hist >= limit
+                            || before_hist
+                                .saturating_add(data.iter().filter(|&&b| b == b'\n').count())
+                                > limit)
+                    {
+                        vt.detached_overflow = true;
+                    }
+                }
                 let delivery = output_flow.reserve(n, stall).map(|route| {
                     let resumed = match route {
                         // Detached: the page that would paint this is gone.
@@ -6672,7 +6754,7 @@ pub(in crate::terminal) fn engine_resize_session(
 ) -> Result<(), String> {
     // The map is let go before the master is waited for: one session's busy
     // master must not stall list, write, kill and attach for all the others.
-    let (master, entry_rows, entry_cols, entry_mark) = engine
+    let (master, entry_rows, entry_cols, entry_mark, entry_vt) = engine
         .lock_sessions()
         .get(session_id)
         .map(|session| {
@@ -6681,6 +6763,7 @@ pub(in crate::terminal) fn engine_resize_session(
                 session.rows.clone(),
                 session.cols.clone(),
                 session.size_mark.clone(),
+                session.vt.clone(),
             )
         })
         .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
@@ -6695,6 +6778,12 @@ pub(in crate::terminal) fn engine_resize_session(
             .resize(size)
     };
     resized.map_err(|e| format!("Failed to resize terminal: {e}"))?;
+    {
+        let mut vt = entry_vt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vt.core.resize(size.rows as usize, size.cols as usize);
+    }
     if entry_rows.load(Ordering::Acquire) != size.rows
         || entry_cols.load(Ordering::Acquire) != size.cols
     {

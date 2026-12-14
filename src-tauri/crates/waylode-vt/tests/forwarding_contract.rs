@@ -13,10 +13,10 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The resolved version of the only `vte` package in Cargo.lock.
-fn locked_vte_version() -> String {
-    let lock = std::fs::read_to_string(manifest_dir().join("Cargo.lock"))
-        .unwrap_or_else(|e| panic!("cannot read Cargo.lock: {e}"));
+/// The resolved version of the only `vte` package in `lock_path`.
+fn vte_version_in_lock(lock_path: &Path) -> String {
+    let lock = std::fs::read_to_string(lock_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", lock_path.display()));
     let versions: Vec<String> = lock
         .split("[[package]]")
         .filter(|block| block.lines().any(|l| l.trim() == "name = \"vte\""))
@@ -34,9 +34,26 @@ fn locked_vte_version() -> String {
     assert_eq!(
         versions.len(),
         1,
-        "expected exactly one vte in Cargo.lock, found {versions:?}"
+        "expected exactly one vte in {}, found {versions:?}",
+        lock_path.display()
     );
     versions[0].clone()
+}
+
+/// The resolved version of the only `vte` package in Cargo.lock.
+fn locked_vte_version() -> String {
+    let local = vte_version_in_lock(&manifest_dir().join("Cargo.lock"));
+    let app_lock = manifest_dir().join("..").join("..").join("Cargo.lock");
+    if app_lock.is_file() {
+        let app_vte = vte_version_in_lock(&app_lock);
+        assert_eq!(
+            local,
+            app_vte,
+            "waylode-vt Cargo.lock resolves vte {local} but {} resolves vte {app_vte}",
+            app_lock.display()
+        );
+    }
+    local
 }
 
 fn cargo_homes() -> Vec<PathBuf> {

@@ -28,8 +28,10 @@
 
 mod core;
 mod extract;
+mod serialize;
 mod wrapper;
 
 pub use crate::core::{Listener, Switches, VtCore, MIN_COLUMNS, MIN_ROWS};
 pub use crate::extract::logical_lines;
+pub use crate::serialize::serialize_snapshot;
 pub use alacritty_terminal;
