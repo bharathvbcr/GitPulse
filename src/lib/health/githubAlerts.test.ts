@@ -12,6 +12,7 @@ import {
   GITHUB_DEPENDABOT_COMMAND,
   describeSeriousGithubAlerts,
   githubAlertsCache,
+  isCacheableGithubSnapshot,
   isProductDisabledMessage,
   isSeriousGithubSeverity,
   loadGithubAlerts,
@@ -866,5 +867,23 @@ describe("seriousGithubFingerprint", () => {
     expect(seriousGithubFingerprint(open)).not.toBe(
       seriousGithubFingerprint(capped),
     );
+  });
+});
+
+describe("unauthenticated GitHub snapshot caching", () => {
+  it("caches unauthenticated snapshots instead of repeating failing sweeps", () => {
+    const unauth = snapshot({
+      dependabot: dependabotReport({
+        available: false,
+        error: "Bad credentials (HTTP 401)",
+        unavailable_reason: "unauthenticated",
+      }),
+      codeScanning: codeScanningReport({
+        available: false,
+        error: "Bad credentials (HTTP 401)",
+        unavailable_reason: "unauthenticated",
+      }),
+    });
+    expect(isCacheableGithubSnapshot(unauth)).toBe(true);
   });
 });

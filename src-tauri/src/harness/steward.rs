@@ -528,32 +528,12 @@ fn detect_steward_claude_credential(
     detect_steward_claude_credential_cached(
         already_verified,
         crate::harness::anthropic_account::try_detect,
-        || match steward_keychain()? {
-            Some(keychain) => keychain.item_exists(),
-            None => Ok(false),
-        },
-        || match steward_keychain()? {
-            Some(keychain) => keychain.present(),
-            None => Ok(false),
-        },
+        crate::credentials::claude_key_exists_for_steward,
+        crate::credentials::claude_key_exists_for_steward,
     )
 }
 
-/// The Keychain a status probe may ask about Waylode's Claude key.
-///
-/// `None` means no key can exist here (not macOS, or a `HOME` with no login
-/// Keychain), which the probes read as "no key saved". A process that is not
-/// the Waylode app is an `Err` instead: it cannot see the key, which is not the
-/// same as there being none, and answering "none" would tell the person to
-/// save a key that is already there.
-fn steward_keychain(
-) -> Result<Option<crate::harness::claude_key::Keychain>, crate::ipc_error::CommandError> {
-    probe_keychain(
-        crate::harness::claude_key::is_key_owner(),
-        crate::harness::claude_key::Keychain::system(),
-    )
-}
-
+#[cfg(all(test, unix))]
 fn probe_keychain(
     owner: bool,
     keychain: Result<crate::harness::claude_key::Keychain, String>,

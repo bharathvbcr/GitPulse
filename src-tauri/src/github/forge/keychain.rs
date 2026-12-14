@@ -1,15 +1,12 @@
-//! Non-interactive OS Keychain credential lookup for multi-forge and tracker tokens.
+//! Non-interactive credential storage for multi-forge and tracker tokens.
 //!
-//! Never triggers interactive OS unlock dialogs (guarded by
-//! [`crate::harness::login_keychain::refusal`]) and never persists or transmits secrets.
+//! Routes through [`crate::credentials::store::UnifiedSecretStore`] so macOS
+//! Keychain, Windows Credential Manager, Linux Secret Service, and the
+//! encrypted local vault fallback all work uniformly without interactive
+//! unlock prompts.
 
-use crate::engine::process::{build_capture_command, run_bounded_capped};
-use std::path::Path;
-use std::time::Duration;
+use crate::credentials::store::{validate_secret_key, UnifiedSecretStore};
 use zeroize::Zeroizing;
-
-const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_SECRET_BYTES: usize = 8192;
 
 pub(crate) fn validate_keychain_field(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > 256 || value.chars().any(|c| c.is_control() || c == '\0') {
@@ -18,85 +15,52 @@ pub(crate) fn validate_keychain_field(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Attempts a non-interactive read from the OS Keychain for `(service, account)`.
-/// Returns `Ok(None)` when absent or unavailable on the current platform.
+/// Attempts a non-interactive read from the unified local secret store for
+/// `(service, account)`. Returns `Ok(None)` when absent.
 pub(crate) fn load_non_interactive(
     service: &str,
     account: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     validate_keychain_field(service)?;
     validate_keychain_field(account)?;
+    validate_secret_key(service, account)?;
+    let store = match UnifiedSecretStore::open_system() {
+        Ok(store) => store,
+        Err(_) => return Ok(None),
+    };
+    store.load(service, account)
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        if crate::harness::login_keychain::refusal().is_some() {
-            return Ok(None);
-        }
-        let sec = "/usr/bin/security";
-        if !Path::new(sec).is_file() {
-            return Ok(None);
-        }
-        let cmd = build_capture_command(
-            sec,
-            &["find-generic-password", "-s", service, "-a", account, "-w"],
-            None,
-            &[],
-            None,
-            None,
-        );
-        let out = run_bounded_capped(cmd, "security", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
-            .map_err(|e| format!("Keychain read failed: {}", e.into_message()))?;
-        if !out.success {
-            return Ok(None);
-        }
-        let secret = String::from_utf8(out.stdout)
-            .map_err(|_| "Stored token is not valid UTF-8".to_string())?;
-        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Zeroizing::new(trimmed)))
-        }
-    }
+/// Saves a forge or tracker token into the unified local secret store.
+#[allow(dead_code)]
+pub(crate) fn save_non_interactive(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), String> {
+    validate_keychain_field(service)?;
+    validate_keychain_field(account)?;
+    let store = UnifiedSecretStore::open_system()?;
+    store.save(service, account, secret)
+}
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
-            return Ok(None);
-        };
-        let _ = Path::new(&tool);
-        let cmd = build_capture_command(
-            &tool,
-            &["lookup", "service", service, "account", account],
-            None,
-            &[],
-            None,
-            None,
-        );
-        let out = run_bounded_capped(cmd, "secret-tool", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
-            .map_err(|e| format!("Secret service read failed: {}", e.into_message()))?;
-        if !out.success {
-            return Ok(None);
-        }
-        let secret = String::from_utf8(out.stdout)
-            .map_err(|_| "Stored token is not valid UTF-8".to_string())?;
-        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Zeroizing::new(trimmed)))
-        }
-    }
+/// Deletes a forge or tracker token from the unified local secret store.
+#[allow(dead_code)]
+pub(crate) fn delete_non_interactive(service: &str, account: &str) -> Result<(), String> {
+    validate_keychain_field(service)?;
+    validate_keychain_field(account)?;
+    let store = UnifiedSecretStore::open_system()?;
+    store.delete(service, account)
+}
 
-    #[cfg(not(unix))]
-    {
-        let _ = (
-            KEYCHAIN_TIMEOUT,
-            MAX_SECRET_BYTES,
-            build_capture_command,
-            run_bounded_capped,
-            Path::new(""),
-        );
-        Ok(None)
-    }
+/// Checks non-interactively whether a forge or tracker token exists.
+#[allow(dead_code)]
+pub(crate) fn exists_non_interactive(service: &str, account: &str) -> Result<bool, String> {
+    validate_keychain_field(service)?;
+    validate_keychain_field(account)?;
+    let store = match UnifiedSecretStore::open_system() {
+        Ok(store) => store,
+        Err(_) => return Ok(false),
+    };
+    store.exists(service, account)
 }

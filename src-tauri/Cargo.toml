@@ -117,6 +117,9 @@ tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "n
 # can pin the provider explicitly instead of relying on a process-default install.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Already resolved in Cargo.lock through rustls; direct edge for the local
+# encrypted credential vault (`credentials::vault`, ChaCha20-Poly1305 AEAD).
+ring = "0.17.14"
 rustls-native-certs = "0.8"
 futures-util = "0.3"
 http = "1"
@@ -259,6 +262,7 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Credentials",
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",

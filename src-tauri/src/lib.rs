@@ -26,6 +26,7 @@ pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod credentials;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
@@ -885,6 +886,7 @@ pub fn run() {
             cmd_claude_key_status,
             cmd_claude_key_save,
             cmd_claude_key_delete,
+            cmd_credential_readiness,
             cmd_policy_dry_run,
             cmd_create_capability_grant,
             cmd_revoke_capability_grant,

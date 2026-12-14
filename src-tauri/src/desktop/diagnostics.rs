@@ -474,8 +474,6 @@ fn scrub_json_value(val: &mut Value, ctx: &RedactionContext, tally: &mut ScrubTa
 pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, usize, Vec<String>) {
     static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    static AUTH_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_CRED_RE: OnceLock<Regex> = OnceLock::new();
     static QUERY_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static UNIX_USER_PATH_RE: OnceLock<Regex> = OnceLock::new();
     static WIN_USER_PATH_RE: OnceLock<Regex> = OnceLock::new();
@@ -486,16 +484,6 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     });
     let bearer_re = BEARER_RE.get_or_init(|| {
         Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*").expect("valid bearer regex")
-    });
-    let auth_header_re = AUTH_HEADER_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(x-api-key|x-auth-token|x-access-token|authorization)\s*([:=])\s*[^\s,;]+",
-        )
-        .expect("valid header regex")
-    });
-    let url_cred_re = URL_CRED_RE.get_or_init(|| {
-        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
-            .expect("valid url cred regex")
     });
     let query_secret_re = QUERY_SECRET_RE.get_or_init(|| {
         Regex::new(r"(?i)([?&](?:token|api_key|apikey|access_token|secret|password|auth)=)[^&#\s]+")
@@ -557,7 +545,11 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
         }
     }
 
-    // 4. Strip multi-line PEM blocks, URL basic-auth credentials, Bearer/Basic headers, auth headers, and query tokens.
+    // 4. Strip multi-line PEM blocks, Bearer/Basic headers, and query tokens.
+    // Auth headers (including `PRIVATE-TOKEN`, `X-API-Key`, etc.) and URL
+    // credentials (both `user:pass@` and single-token `<token>@`) are scrubbed
+    // in step 5 by the canonical `dc-redact` crate so diagnostics and ledger
+    // writes share one rule table.
     if pem_block_re.is_match(&text) {
         redactions += pem_block_re.find_iter(&text).count();
         text = pem_block_re
@@ -565,24 +557,10 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
             .into_owned();
         kinds.push("private_key_block".to_owned());
     }
-    if url_cred_re.is_match(&text) {
-        redactions += url_cred_re.find_iter(&text).count();
-        text = url_cred_re
-            .replace_all(&text, "${1}[REDACTED]@")
-            .into_owned();
-        kinds.push("url_credentials".to_owned());
-    }
     if bearer_re.is_match(&text) {
         redactions += bearer_re.find_iter(&text).count();
         text = bearer_re.replace_all(&text, "${1} [REDACTED]").into_owned();
         kinds.push("bearer_token".to_owned());
-    }
-    if auth_header_re.is_match(&text) {
-        redactions += auth_header_re.find_iter(&text).count();
-        text = auth_header_re
-            .replace_all(&text, "${1}${2} [REDACTED]")
-            .into_owned();
-        kinds.push("auth_header".to_owned());
     }
     if query_secret_re.is_match(&text) {
         redactions += query_secret_re.find_iter(&text).count();
@@ -796,6 +774,9 @@ mod tests {
             },
             log_tail: vec![
                 "ERROR auth header x-api-key: secret_api_header_val_999 failed".to_owned(),
+                "ERROR gitlab header PRIVATE-TOKEN: gl_private_header_tok_4242 failed".to_owned(),
+                "ERROR clone https://single_tok_9876543210@gitlab.com/org/repo.git failed"
+                    .to_owned(),
                 "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
                     .to_owned(),
                 "user=/Users/alice_dev/Code/app token=Basic dXNlcjpwYXNz".to_owned(),
@@ -830,6 +811,8 @@ mod tests {
             "xoxb-1234567890-1234567890-abcdefghijklmnop",
             "AKIAIOSFODNN7EXAMPLE",
             "secret_api_header_val_999",
+            "gl_private_header_tok_4242",
+            "single_tok_9876543210",
             "dXNlcjpwYXNz",
             "MIIEowIBAAKCAQEAtest",
         ] {

@@ -146,6 +146,7 @@ export interface DependabotAlertInfo {
 export type GithubUnavailableReason =
   | "not_github_remote"
   | "cli_missing"
+  | "unauthenticated"
   | "product_disabled"
   | "forbidden"
   | "rate_limited"
@@ -226,6 +227,7 @@ function stringArray(value: unknown, label: string): string[] {
 const GITHUB_UNAVAILABLE_REASONS = new Set<GithubUnavailableReason>([
   "not_github_remote",
   "cli_missing",
+  "unauthenticated",
   "product_disabled",
   "forbidden",
   "rate_limited",

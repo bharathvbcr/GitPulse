@@ -220,19 +220,21 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain, or `None` off macOS.
+/// The program and item store of the local credential backend across macOS,
+/// Windows, and Linux (with encrypted local vault fallback).
 fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
-        Some((
-            PathBuf::from("/usr/bin/security"),
-            Arc::new(crate::secitem::SecItems),
-        ))
+        if super::login_keychain::refusal().is_none() {
+            return Some((
+                PathBuf::from("/usr/bin/security"),
+                Arc::new(crate::secitem::SecItems),
+            ));
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+    crate::credentials::store::UnifiedSecretStore::open_system()
+        .ok()
+        .map(|store| (PathBuf::new(), store.as_generic_passwords()))
 }
 
 /// The login Keychain: the app-owned item through an in-process store, and the
@@ -268,10 +270,8 @@ impl Keychain {
                 "The Claude API key cannot use the login Keychain: {why}"
             ));
         }
-        // Keychain storage exists only on macOS; on any other platform every
-        // operation is refused rather than silently storing nothing.
         let (program, items) =
-            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+            backend().ok_or("Could not open a local credential store for the Claude API key.")?;
         Ok(Self { program, items })
     }
 
@@ -309,6 +309,9 @@ impl Keychain {
     }
 
     fn remove_legacy_items(&self, item: Item<'_>) {
+        if self.program.as_os_str().is_empty() {
+            return;
+        }
         for legacy in item.legacy {
             if let Err(error) = self.remove(item, legacy) {
                 log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
@@ -390,6 +393,9 @@ impl Keychain {
                     None => return Ok(None),
                 }
             } else {
+                if self.program.as_os_str().is_empty() {
+                    return Ok(None);
+                }
                 let (ok, stdout, stderr, code) = self.run_with_code(
                     &[
                         "find-generic-password",
@@ -424,6 +430,9 @@ impl Keychain {
     }
 
     /// Whether a key is saved, without handing it to the caller.
+    /// Production callers must use `item_exists` (attribute-only) via
+    /// `crate::credentials`; `present` is retained only for key-owner tests.
+    #[cfg(test)]
     pub(crate) fn present(&self) -> Result<bool, CommandError> {
         self.load().map(|key| key.is_some())
     }
@@ -455,6 +464,9 @@ impl Keychain {
             return self.items.exists(service, item.account).map_err(|e| {
                 format!("Could not check the {} in the Keychain: {e}", item.what).into()
             });
+        }
+        if self.program.as_os_str().is_empty() {
+            return Ok(false);
         }
         let (ok, _, stderr, code) = self.run_with_code(
             &["find-generic-password", "-s", service, "-a", item.account],
@@ -501,6 +513,9 @@ impl Keychain {
             return self.items.delete(service, item.account).map_err(|e| {
                 format!("Could not remove the {} from the Keychain: {e}", item.what).into()
             });
+        }
+        if self.program.as_os_str().is_empty() {
+            return Ok(());
         }
         let (ok, _, stderr, code) = self.run_with_code(
             &["delete-generic-password", "-s", service, "-a", item.account],

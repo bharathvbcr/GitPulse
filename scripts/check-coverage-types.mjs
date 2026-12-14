@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 465 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -114,6 +114,18 @@ export const CONTRACTS = Object.freeze([
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },
   { label: "hygiene", rustPath: rust("storage", "hygiene", "mod.rs"), tsPath: ts("storage", "hygiene", "types.ts"), structs: ["CacheEntry", "CacheInventory", "HygienePlan", "HygieneOutcome"] },
   { label: "workbench", rustPath: rust("workbench.rs"), tsPath: ts("workbench", "client.ts"), structs: ["WorkbenchError"] },
+  {
+    label: "credential-readiness",
+    rustPath: rust("credentials", "mod.rs"),
+    tsPath: ts("stores", "credentialReadinessStore.ts"),
+    structs: [
+      "GithubAuthReadiness",
+      "ClaudeCredentialReadiness",
+      "ForgeCredentialReadiness",
+      "SshReadiness",
+      "CredentialReadinessSnapshot",
+    ],
+  },
   // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.

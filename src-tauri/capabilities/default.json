@@ -109,6 +109,7 @@
     "allow-cmd-conflict-snapshot",
     "allow-cmd-create-branch",
     "allow-cmd-create-tag",
+    "allow-cmd-credential-readiness",
     "allow-cmd-daemon-status",
     "allow-cmd-deadbranch-clean",
     "allow-cmd-deadbranch-list-backups",

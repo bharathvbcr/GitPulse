@@ -326,6 +326,7 @@ pub struct DependabotAlertInfo {
 pub enum GithubUnavailableReason {
     NotGithubRemote,
     CliMissing,
+    Unauthenticated,
     ProductDisabled,
     Forbidden,
     RateLimited,
@@ -1889,9 +1890,21 @@ fn rate_limit_wait_secs(text: &str, now_epoch: u64) -> Option<u64> {
     })
 }
 
+fn is_unauthenticated_message(message: &str) -> bool {
+    let text = message.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    text.contains("gh auth login")
+        || text.contains("not logged into any github hosts")
+        || text.contains("bad credentials")
+        || text.contains("requires authentication")
+        || text.contains("authentication failed")
+}
+
 /// Classify why a Dependabot / code-scanning report is unavailable.
 ///
-/// Order: remote → CLI → HTTP status (+ product-disabled prose for 403/404)
+/// Order: remote → CLI → HTTP status (+ product-disabled / unauthenticated prose)
 /// → unknown. The HTTP code is taken from the already-formatted error string
 /// (see [`gh_api_error_message`]), never from the process exit status.
 pub(crate) fn classify_github_unavailable(
@@ -1910,13 +1923,16 @@ pub(crate) fn classify_github_unavailable(
     };
     let status = http_status_from_gh_text(error);
     let product_disabled = is_product_disabled_message(error);
+    let unauthenticated = is_unauthenticated_message(error);
     match status {
+        Some(401) => GithubUnavailableReason::Unauthenticated,
         Some(429) => GithubUnavailableReason::RateLimited,
         Some(403) if is_rate_limit_message(error) => GithubUnavailableReason::RateLimited,
         Some(403) if product_disabled => GithubUnavailableReason::ProductDisabled,
         Some(404) if product_disabled => GithubUnavailableReason::ProductDisabled,
         Some(403) => GithubUnavailableReason::Forbidden,
         Some(_) => GithubUnavailableReason::Transport,
+        None if unauthenticated => GithubUnavailableReason::Unauthenticated,
         None if product_disabled => GithubUnavailableReason::ProductDisabled,
         None => GithubUnavailableReason::Unknown,
     }
@@ -2438,6 +2454,7 @@ fn classify_gh_mutation_error(err: &CommandError) -> GhMutationOutcome {
                     retryable: true,
                 },
                 GithubUnavailableReason::Forbidden
+                | GithubUnavailableReason::Unauthenticated
                 | GithubUnavailableReason::ProductDisabled
                 | GithubUnavailableReason::NotGithubRemote
                 | GithubUnavailableReason::CliMissing => GhMutationOutcome::DefinitiveFailure {
@@ -5031,6 +5048,20 @@ mod tests {
                 true,
                 Some("Bad Gateway (HTTP 502)"),
                 Transport,
+            ),
+            (
+                "http-401",
+                true,
+                true,
+                Some("Bad credentials (HTTP 401)"),
+                Unauthenticated,
+            ),
+            (
+                "gh-auth-login-prose",
+                true,
+                true,
+                Some("To get started with GitHub CLI, please run:  gh auth login"),
+                Unauthenticated,
             ),
         ];
         for (label, is_remote, cli, error, expected) in cases {

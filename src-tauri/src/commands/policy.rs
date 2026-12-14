@@ -215,7 +215,7 @@ pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError>
             Detection::Found { account, .. } => (Some(account), None),
             Detection::Broken(why) => (None, Some(why)),
         };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.present()?;
+        let key_saved = crate::credentials::claude_key_exists()?;
         Ok(ClaudeCredentialStatus {
             key_saved,
             account,
@@ -237,6 +237,7 @@ pub async fn cmd_claude_key_save(
         crate::harness::claude_key::Keychain::system()?.save(&key)?;
         workbench.retire_claude_worker();
         crate::harness::steward::note_claude_credential_changed();
+        crate::credentials::invalidate_readiness_cache();
         Ok(())
     })
     .await
@@ -252,6 +253,7 @@ pub async fn cmd_claude_key_delete(
         crate::harness::claude_key::Keychain::system()?.delete()?;
         workbench.retire_claude_worker();
         crate::harness::steward::note_claude_credential_changed();
+        crate::credentials::invalidate_readiness_cache();
         Ok(())
     })
     .await

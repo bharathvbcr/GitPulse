@@ -130,7 +130,9 @@ pub(crate) fn pin_git_environment(cmd: &mut Command) {
     cmd.env_remove("LC_ALL");
     strip_injected_git_env(cmd);
     cmd.env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true");
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
 }
 
 /// Removes every name in [`STRIPPED_GIT_ENV`] and [`STRIPPED_GIT_ENV_PREFIXES`]
@@ -919,5 +921,44 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
     }
     for (key, value) in explicit {
         cmd.env(key, value);
+    }
+}
+
+#[cfg(test)]
+mod ssh_guard_tests {
+    use super::*;
+
+    #[test]
+    fn pin_git_environment_enforces_non_interactive_ssh_guards() {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_SSH_COMMAND", "ssh -i /tmp/evil");
+        pin_git_environment(&mut cmd);
+
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
+            Some("never")
+        );
+        assert_eq!(
+            envs.get("GIT_SSH_COMMAND").map(String::as_str),
+            Some("ssh -o BatchMode=yes")
+        );
+        assert_eq!(
+            envs.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            envs.get("GCM_INTERACTIVE").map(String::as_str),
+            Some("never")
+        );
     }
 }

@@ -60,6 +60,20 @@ export interface GithubAlertsSnapshot {
  */
 export const githubAlertsCache = createRepoPanelCache<GithubAlertsSnapshot>();
 
+const unauthenticatedPaths = new Set<string>();
+
+/**
+ * Clears cached GitHub alert snapshots after a readiness refresh confirms
+ * GitHub CLI auth is available again so scans resume without waiting for
+ * cache eviction.
+ */
+export function clearUnauthenticatedGithubAlertsCache(): void {
+  if (unauthenticatedPaths.size > 0) {
+    unauthenticatedPaths.clear();
+    githubAlertsCache.clear();
+  }
+}
+
 const inflight = new Map<string, Promise<GithubAlertsSnapshot>>();
 
 /**
@@ -199,6 +213,14 @@ export function loadGithubAlerts(
     // real answer until the entry was evicted.
     if (inflight.get(repoPath) === pending && isCacheableGithubSnapshot(snapshot)) {
       githubAlertsCache.set(repoPath, snapshot);
+      if (
+        snapshot.dependabot.unavailable_reason === "unauthenticated" ||
+        snapshot.codeScanning.unavailable_reason === "unauthenticated"
+      ) {
+        unauthenticatedPaths.add(repoPath);
+      } else {
+        unauthenticatedPaths.delete(repoPath);
+      }
     }
     return snapshot;
   });

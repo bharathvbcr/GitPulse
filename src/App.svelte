@@ -64,6 +64,10 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
+  import {
+    credentialReadinessStore,
+    isGithubScanPausedByReadiness,
+  } from "./lib/stores/credentialReadinessStore";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
@@ -1498,12 +1502,16 @@
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
     void featureStore.load();
+    void credentialReadinessStore.load();
     const githubScanWanted = () => {
       const features = get(featureStore);
+      const readiness = get(credentialReadinessStore);
       return (
         get(interfaceStore).autoScanGithubAlerts &&
         (features.loaded || features.error !== null) &&
-        !sectionDisabled("insights", "health", features.disabled)
+        !sectionDisabled("insights", "health", features.disabled) &&
+        (readiness.loaded || readiness.error !== null) &&
+        !isGithubScanPausedByReadiness(readiness)
       );
     };
     let githubScanPath = "";
@@ -1548,6 +1556,7 @@
     };
     track(interfaceStore.subscribe(reconsiderGithubScan));
     track(featureStore.subscribe(reconsiderGithubScan));
+    track(credentialReadinessStore.subscribe(reconsiderGithubScan));
 
     // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
     // the preference is off, so the default build never contacts the network
