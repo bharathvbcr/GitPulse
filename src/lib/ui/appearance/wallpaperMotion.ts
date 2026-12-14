@@ -221,8 +221,9 @@ export function motionPlan(backdrop: BackdropId, custom: WallpaperState): Motion
 export const MOTION_ATTRIBUTE = "data-backdrop-motion";
 export const MOTION_LAYER_CLASS = "gp-wallpaper-motion";
 
-/** Only our own data: and blob: URLs reach a style or a src. */
-const SAFE_URL = /^(?:data:image\/svg\+xml,|blob:)[^"\\\s]*$/;
+/** Only our own data:, blob:, and scoped waylode-asset URLs reach a style or a src. */
+const SAFE_URL =
+  /^(?:data:image\/svg\+xml,|blob:|waylode-asset:\/\/localhost\/|http:\/\/waylode-asset\.localhost\/)[^"\\\s]*$/;
 
 function releaseVideo(layer: Element): void {
   for (const video of layer.querySelectorAll("video")) {
@@ -320,7 +321,7 @@ export interface MotionSources {
     /** The app's own Reduce Motion, read here so the gate needs no component to stamp it. */
     readonly reduceMotion: boolean;
   }>;
-  readonly platform: Readable<{ readonly native_material: boolean }>;
+  readonly platform: Readable<{ readonly native_material: boolean; readonly in_app_backdrop?: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
@@ -373,10 +374,11 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     const custom = get(sources.custom);
     const plan = motionPlan(prefs.backdrop, custom);
     const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
-    // Only a window that draws the wallpaper moves it: the main window carries
-    // `html.macos` (main.ts); the menu-bar popover loads these stores but never
-    // draws a wallpaper, and must not decode a video nobody can see.
-    const drawsHere = get(sources.platform).native_material && root.classList.contains("macos");
+    // Only a window that draws the wallpaper moves it: every main/popout window
+    // on platforms with `in_app_backdrop` draws wallpapers; the menu-bar
+    // status popover never installs wallpaperMotion.
+    const plat = get(sources.platform);
+    const drawsHere = (plat.in_app_backdrop ?? plat.native_material) && !root.classList.contains("status-popover");
     if (wanted && plan !== null && drawsHere) sources.startPulse();
     state = decideMotion(state, {
       wanted,

@@ -52,6 +52,12 @@ import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLog
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
+import { isTauri } from "../platform";
+import {
+  pushAppearanceUpdate,
+  subscribeAppearance,
+  type AppearanceSnapshot,
+} from "../desktop/appearanceSync";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
@@ -1108,6 +1114,95 @@ function createInterfaceStore() {
     });
   }
 
+  const APPEARANCE_KEYS: ReadonlyArray<keyof AppearancePrefs> = [
+    "accent",
+    "customAccent",
+    "customTheme",
+    "customThemeByAppearance",
+    "fontUi",
+    "fontMono",
+    "density",
+    "radiusScale",
+    "materialIntensity",
+    "floatBlur",
+    "fieldLevel",
+    "fieldHue",
+    "reduceTransparency",
+    "backdrop",
+    "wallpaperIntensity",
+    "wallpaperMotion",
+    "logoStyle",
+    "logoPalette",
+  ];
+
+  let lastPushedAppearanceJson: string | null = null;
+  function serializeAppearanceSlice(prefs: InterfacePrefs): string {
+    const slice: Record<string, unknown> = {};
+    for (const key of APPEARANCE_KEYS) {
+      slice[key] = prefs[key];
+    }
+    return JSON.stringify(slice);
+  }
+
+  function pushAppearanceToRust(prefs: InterfacePrefs) {
+    if (!isTauri()) return;
+    const json = serializeAppearanceSlice(prefs);
+    if (json === lastPushedAppearanceJson) return;
+    lastPushedAppearanceJson = json;
+    void pushAppearanceUpdate({ appearanceJson: json });
+  }
+
+  function applyRemoteAppearance(snapshot: AppearanceSnapshot) {
+    if (!snapshot.appearanceJson || snapshot.appearanceJson === lastPushedAppearanceJson) return;
+    try {
+      const parsed = JSON.parse(snapshot.appearanceJson) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const sanitized = sanitizeAppearance({ ...current, ...parsed });
+      lastPushedAppearanceJson = snapshot.appearanceJson;
+      current = {
+        ...current,
+        accent: sanitized.accent,
+        customAccent: sanitized.customAccent,
+        customTheme: sanitized.customTheme,
+        customThemeByAppearance: sanitized.customThemeByAppearance,
+        fontUi: sanitized.fontUi,
+        fontMono: sanitized.fontMono,
+        density: sanitized.density,
+        radiusScale: sanitized.radiusScale,
+        materialIntensity: sanitized.materialIntensity,
+        floatBlur: sanitized.floatBlur,
+        fieldLevel: sanitized.fieldLevel,
+        fieldHue: sanitized.fieldHue,
+        reduceTransparency: sanitized.reduceTransparency,
+        backdrop: sanitized.backdrop,
+        wallpaperIntensity: sanitized.wallpaperIntensity,
+        wallpaperMotion: sanitized.wallpaperMotion,
+        logoStyle: sanitized.logoStyle,
+        logoPalette: sanitized.logoPalette,
+      };
+      syncBrandLogoStore(current.logoStyle, current.logoPalette);
+      set(current);
+    } catch {
+      /* ignore malformed remote appearance payload */
+    }
+  }
+
+  let stopNativeAppearanceSync: (() => void) | null = null;
+  function connectNativeAppearanceSync(): () => void {
+    if (!isTauri()) return () => {};
+    if (!stopNativeAppearanceSync) {
+      stopNativeAppearanceSync = subscribeAppearance(applyRemoteAppearance);
+    }
+    return () => {
+      stopNativeAppearanceSync?.();
+      stopNativeAppearanceSync = null;
+    };
+  }
+
+  if (isTauri()) {
+    connectNativeAppearanceSync();
+  }
+
   function commit(next: InterfacePrefs) {
     pendingSave.cancel();
     current = next;
@@ -1115,6 +1210,7 @@ function createInterfaceStore() {
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
+    pushAppearanceToRust(next);
   }
 
   /**
@@ -1140,6 +1236,9 @@ function createInterfaceStore() {
     syncBrandLogoStore(current.logoStyle, current.logoPalette);
     set(current);
     pendingSave.schedule();
+    if (keys.some((key) => (APPEARANCE_KEYS as readonly string[]).includes(key))) {
+      pushAppearanceToRust(current);
+    }
   }
 
   const clampScale = (scale: number) =>
@@ -1502,6 +1601,7 @@ function createInterfaceStore() {
       preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
       commit(freshDefaults());
     },
+    connectNativeAppearanceSync,
   };
 }
 

@@ -1,13 +1,16 @@
 <script lang="ts">
-  import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
+  import { Check, Film, ImagePlus, Trash2 } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { isTauri } from "../platform";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
   import {
     MAX_WALLPAPER_VIDEO_BYTES,
     WALLPAPER_ACCEPT,
+    WALLPAPER_IMAGE_ACCEPT,
     clearWallpaper,
     customWallpaper,
+    pickAndSaveWallpaperVideo,
     saveWallpaper,
   } from "../ui/appearance/wallpaperStore";
   import { BUSY_LOAD, QUIET_LOAD, motionReasonText, wallpaperMotionState } from "../ui/appearance/wallpaperMotion";
@@ -58,6 +61,23 @@
       const result = await saveWallpaper(file);
       if (result.ok) interfaceStore.setBackdrop("custom");
       else failure = result.reason;
+    } finally {
+      busy = false;
+    }
+  }
+
+  const desktop = isTauri();
+
+  async function onPickVideo() {
+    failure = "";
+    busy = true;
+    try {
+      const result = await pickAndSaveWallpaperVideo();
+      if (result.ok) {
+        if (!result.cancelled) interfaceStore.setBackdrop("custom");
+      } else {
+        failure = result.reason;
+      }
     } finally {
       busy = false;
     }
@@ -151,9 +171,9 @@
     <input
       bind:this={picker}
       type="file"
-      accept={WALLPAPER_ACCEPT}
+      accept={desktop ? WALLPAPER_IMAGE_ACCEPT : WALLPAPER_ACCEPT}
       hidden
-      aria-label="Wallpaper image or video"
+      aria-label={desktop ? "Wallpaper image" : "Wallpaper image or video"}
       data-wallpaper-input
       onchange={onPick}
     />
@@ -166,8 +186,26 @@
       onclick={() => picker?.click()}
     >
       <ImagePlus size={12} />
-      {busy ? "Preparing…" : custom.status === "ready" ? "Replace image or video…" : "Choose image or video…"}
+      {#if desktop}
+        {busy ? "Preparing…" : custom.status === "ready" && !isVideo ? "Replace image…" : "Choose image…"}
+      {:else}
+        {busy ? "Preparing…" : custom.status === "ready" ? "Replace image or video…" : "Choose image or video…"}
+      {/if}
     </button>
+    {#if desktop}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="secondary"
+        data-size="sm"
+        disabled={busy}
+        data-wallpaper-video-picker
+        onclick={onPickVideo}
+      >
+        <Film size={12} />
+        {busy ? "Optimizing…" : isVideo ? "Replace video…" : "Choose video…"}
+      </button>
+    {/if}
     {#if custom.status === "ready"}
       <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={removeImage}>
         <Trash2 size={12} />
@@ -209,7 +247,7 @@
   <div class="flex flex-col gap-1.5" data-wallpaper-motion-setting>
     <SettingToggle
       label="Animate"
-      description="Built-in wallpapers drift and glint, and a video plays, only while the Mac is plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
+      description="Built-in wallpapers drift and glint, and a video plays, only while plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
       ariaLabel="Animate the wallpaper when plugged in and the system is quiet"
       checked={prefs.wallpaperMotion}
       onchange={(next) => interfaceStore.setWallpaperMotion(next)}

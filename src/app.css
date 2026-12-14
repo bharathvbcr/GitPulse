@@ -1718,25 +1718,41 @@ html.macos .gp-shell {
 
 /* The wallpaper (Settings → Appearance → Wallpaper). It is painted on `body`,
    BENEATH the shell veil above, so it stands where the desktop would: the
-   material model already proves the stack over a pure white and a pure black
-   desktop, the extremes of any picture, and that proof covers a wallpaper
-   only from down here. Painted on the shell itself it would sit above the
-   veil (an image layer paints over the element's own background colour) and
-   the proof would no longer hold. `--gp-backdrop` is the input written
-   inline by ui/appearance/apply.ts; this rule and the moving layer below are
-   the only places it is drawn. No filter, ever. */
-html.macos[data-backdrop] body {
+   material model (macOS/Windows) or contrast-safe CSS veil (Linux / degraded
+   Windows) proves >= 4.5:1 text contrast over a pure white and pure black
+   extreme, covering any picture from down here. `--gp-backdrop` is the input
+   written inline by ui/appearance/apply.ts; this rule and the moving layer
+   below are the only places it is drawn. No filter, ever. */
+html[data-backdrop] body {
   background-image: var(--gp-backdrop);
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
 }
 
+/* Contrast-safe CSS veil for non-macOS hosts (Windows and Linux) so all 11
+   built-in SVG backdrops and custom wallpapers render visibly behind the shell
+   while preserving >= 4.5:1 text contrast over any pixel. */
+html:not(.macos)[data-backdrop],
+html:not(.macos)[data-backdrop] body {
+  background-color: transparent;
+}
+
+html:not(.macos)[data-backdrop] .gp-shell {
+  --gp-shell-veil: 0.8;
+  background-color: rgb(var(--c-bg) / var(--gp-shell-veil));
+}
+
+html:not(.macos).light[data-backdrop] .gp-shell {
+  --gp-shell-veil: 0.85;
+  background-color: rgb(var(--c-bg) / var(--gp-shell-veil));
+}
+
 /* Wallpaper intensity below 100%: the picture faded toward the ground colour
    by `--gp-backdrop-dim`. Only present when apply.ts writes the attribute, so
    full strength draws exactly the rule above. Fading toward a flat colour
    stays inside the any-desktop proof. */
-html.macos[data-backdrop][data-backdrop-dim] body {
+html[data-backdrop][data-backdrop-dim] body {
   background-image:
     linear-gradient(rgb(var(--c-bg) / var(--gp-backdrop-dim)), rgb(var(--c-bg) / var(--gp-backdrop-dim))),
     var(--gp-backdrop);
@@ -1751,7 +1767,7 @@ html.macos[data-backdrop][data-backdrop-dim] body {
    `opacity`: textures rasterise once and the compositor moves them, so no
    frame repaints a full-window picture. The same fade as the still sits on
    top through `::after`. */
-html.macos[data-backdrop][data-backdrop-motion] body {
+html[data-backdrop][data-backdrop-motion] body {
   background-image: none;
 }
 
@@ -1764,7 +1780,6 @@ html.macos[data-backdrop][data-backdrop-motion] body {
   contain: strict;
 }
 
-html:not(.macos) .gp-wallpaper-motion,
 html:not([data-backdrop]) .gp-wallpaper-motion,
 html:not([data-backdrop-motion]) .gp-wallpaper-motion {
   display: none;
@@ -2484,6 +2499,26 @@ html.macos[data-transparency="reduced"] :is(.gp-scrim, .backdrop-blur-sm) {
 html.macos[data-transparency="reduced"] .gp-liquid-selection {
   background: rgb(var(--c-surface-hover));
   border-color: rgb(var(--c-accent));
+}
+
+/* Non-macOS reduced-transparency fallback: hides in-app backdrops and restores
+   an opaque shell on Windows/Linux without touching the macOS contract pair above. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  html:not(.macos)[data-backdrop] body {
+    background-image: none;
+  }
+
+  html:not(.macos)[data-backdrop][data-backdrop-dim] body {
+    background-image: none;
+  }
+
+  html:not(.macos) .gp-wallpaper-motion {
+    display: none;
+  }
+
+  html:not(.macos)[data-backdrop] .gp-shell {
+    background-color: rgb(var(--c-bg));
+  }
 }
 
 /* The title row and the view bar under it are one band of chrome, and that

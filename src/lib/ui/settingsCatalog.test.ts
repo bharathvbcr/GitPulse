@@ -148,12 +148,17 @@ describe("host-gated settings", () => {
     expect(unsupported.has("apple-intelligence")).toBe(true);
   });
 
-  it("gates the glass material settings by capability, not by OS name", () => {
+  it("gates the glass material settings by nativeMaterial and wallpaper by inAppBackdrop", () => {
     expect(REQUIREMENTS).toContain("nativeMaterial");
+    expect(REQUIREMENTS).toContain("inAppBackdrop");
     const unsupported = unsupportedSettingIds({ ...capabilities(true), nativeMaterial: false });
-    for (const id of ["material-intensity", "float-blur", "background-field", "wallpaper", "transparency"]) {
+    for (const id of ["material-intensity", "float-blur", "background-field", "transparency"]) {
       expect(unsupported.has(id)).toBe(true);
     }
+    // Wallpaper stays available when inAppBackdrop is true even without nativeMaterial (e.g. Linux).
+    expect(unsupported.has("wallpaper")).toBe(false);
+    const noBackdrop = unsupportedSettingIds({ ...capabilities(true), inAppBackdrop: false });
+    expect(noBackdrop.has("wallpaper")).toBe(true);
     // Everything else in Appearance is portable CSS and stays.
     for (const id of [
       "theme",
@@ -201,6 +206,7 @@ describe("search on a host missing a capability", () => {
     appleIntelligence: true,
     macos: true,
     nativeMaterial: true,
+    inAppBackdrop: true,
     liquidGlass: true,
     highRefresh: true,
   });
@@ -233,6 +239,7 @@ describe("search on a host missing a capability", () => {
         appleIntelligence: true,
         macos: true,
         nativeMaterial: true,
+        inAppBackdrop: true,
         liquidGlass: true,
         highRefresh: true,
       }),

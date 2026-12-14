@@ -115,6 +115,7 @@ describe("host OS identity", () => {
       expect(fallback.dock_hiding).toBe(false);
       expect(fallback.browser_sessions).toBe(false);
       expect(fallback.native_material).toBe(false);
+      expect(fallback.in_app_backdrop).toBe(true);
       expect(fallback.liquid_glass).toBe(false);
       expect(fallback.high_refresh).toBe(false);
     });
@@ -142,7 +143,8 @@ describe("host platform envelope", () => {
         os: "windows",
         dock_hiding: false,
         browser_sessions: false,
-        native_material: false,
+        native_material: true,
+        in_app_backdrop: true,
         liquid_glass: false,
         high_refresh: false,
       }),
@@ -150,7 +152,8 @@ describe("host platform envelope", () => {
       os: "windows",
       dock_hiding: false,
       browser_sessions: false,
-      native_material: false,
+      native_material: true,
+      in_app_backdrop: true,
       liquid_glass: false,
       high_refresh: false,
     });
@@ -160,6 +163,7 @@ describe("host platform envelope", () => {
         dock_hiding: true,
         browser_sessions: true,
         native_material: true,
+        in_app_backdrop: true,
         liquid_glass: true,
         high_refresh: true,
       }),
@@ -168,12 +172,13 @@ describe("host platform envelope", () => {
       dock_hiding: true,
       browser_sessions: true,
       native_material: true,
+      in_app_backdrop: true,
       liquid_glass: true,
       high_refresh: true,
     });
   });
 
-  it.each(["liquid_glass", "high_refresh"] as const)(
+  it.each(["liquid_glass", "high_refresh", "in_app_backdrop"] as const)(
     "reads %s as false unless the backend sent exactly true",
     (field) => {
       expect(parseHostPlatform({ os: "macos" })[field]).toBe(false);

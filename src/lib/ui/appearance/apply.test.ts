@@ -73,6 +73,7 @@ describe("planAppearance: defaults", () => {
       "data-float-blur": null,
       "data-backdrop": null,
       "data-backdrop-dim": null,
+      "data-native-material": "true",
     });
   });
 });
@@ -522,20 +523,58 @@ describe("the wallpaper", () => {
     expect(sanitizeAppearance({ savedThemes: [{ name: "x" }] }).savedThemes).toEqual([]);
   });
 
-  it("is painted on body beneath the shell veil, and solid surfaces remove it", () => {
+  it("is painted on body beneath the shell veil on all platforms, and solid surfaces remove it", () => {
     // Beneath the veil is the contrast argument: the material model's
     // white/black-desktop proof covers a picture only from below the veil.
-    const selector = "html.macos[data-backdrop] body {";
+    const selector = "html[data-backdrop] body {";
     const draw = css.indexOf(`${selector}\n  background-image: var(--gp-backdrop);`);
     expect(draw).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-shell[^{]*\{[^}]*--gp-backdrop/);
-    // The solid-surface preferences remove it with the same selector, later in the cascade.
+    // Non-macOS platforms composite a contrast-safe veil over the body backdrop.
+    expect(css).toContain("html:not(.macos)[data-backdrop] .gp-shell {");
+    expect(css).toContain("--gp-shell-veil: 0.8;");
+    expect(css).toContain("--gp-shell-veil: 0.85;");
+    // The solid-surface preferences remove it later in the cascade (macOS + non-macOS).
     const media = css.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {");
-    const hide = css.indexOf(`  ${selector}\n    background-image: none;`, media);
+    const hide = css.indexOf("  html.macos[data-backdrop] body {\n    background-image: none;", media);
     expect(media).toBeGreaterThan(draw);
     expect(hide).toBeGreaterThan(media);
+    expect(css).toContain("html:not(.macos)[data-backdrop] body {\n    background-image: none;");
     // And the in-app choice, keyed on the attribute (more specific, so it wins anywhere).
     expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop] body {\n  background-image: none;');
+  });
+
+  it("renders all 11 built-in backdrops on Windows/Linux when inAppBackdrop is true and nativeMaterial is false", async () => {
+    const { BUILTIN_BACKDROP_IDS } = await import("./backdrops");
+    expect(BUILTIN_BACKDROP_IDS).toHaveLength(11);
+    for (const id of BUILTIN_BACKDROP_IDS) {
+      const plan = planAppearance(prefs({ backdrop: id }), {
+        theme: "dark",
+        nativeMaterial: false,
+        inAppBackdrop: true,
+      });
+      expect(plan.attributes["data-backdrop"], id).toBe(id);
+      expect(plan.vars["--gp-backdrop"], id).toMatch(/^url\("data:image\/svg\+xml,/);
+      expect(plan.attributes["data-native-material"], id).toBeNull();
+    }
+  });
+
+  it("holds >= 4.5:1 contrast for primary text under the Windows/Linux CSS veil over pure white and pure black", async () => {
+    const { inks, over } = await import("./materialModel");
+    const darkBg = SHIPPED_LADDER.dark.bg;
+    const darkText = inks("dark").text;
+    const lightBg = SHIPPED_LADDER.light.bg;
+    const lightText = inks("light").text;
+    const extremes: readonly [number, number, number][] = [
+      [255, 255, 255],
+      [0, 0, 0],
+    ];
+    for (const backdrop of extremes) {
+      const darkComposite = over(darkBg, 0.8, backdrop);
+      expect(contrastRatio(darkText, darkComposite)).toBeGreaterThanOrEqual(TEXT_MIN);
+      const lightComposite = over(lightBg, 0.85, backdrop);
+      expect(contrastRatio(lightText, lightComposite)).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
   });
 
   it("removes the faded and the moving forms under the same preferences", () => {

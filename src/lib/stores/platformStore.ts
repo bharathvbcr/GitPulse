@@ -82,8 +82,10 @@ export function hostPlatformNow(): HostProfile {
 }
 
 /** Test seam: restores the module to its pre-load state. */
-export function resetHostPlatformForTests(next?: HostProfile): void {
+export function resetHostPlatformForTests(
+  next?: Omit<HostProfile, "in_app_backdrop"> & { readonly in_app_backdrop?: boolean },
+): void {
   loaded = next !== undefined;
   inFlight = null;
-  publish(next ?? fallbackHostPlatform());
+  publish(next ? { ...next, in_app_backdrop: next.in_app_backdrop ?? true } : fallbackHostPlatform());
 }

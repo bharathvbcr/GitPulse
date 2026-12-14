@@ -3,6 +3,10 @@
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import { repoStore } from "../stores/repoStore";
+  import { themeStore } from "../stores/themeStore";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { loadHostPlatform } from "../stores/platformStore";
+  import { applyPlatformClass } from "../platform";
   import { parsePopoutQuery } from "../windowing/popout";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
@@ -13,10 +17,18 @@
   );
 
   onMount(() => {
+    applyPlatformClass();
+    void loadHostPlatform();
+    const stopThemeSync = themeStore.connectNativeSync();
+    const stopAppearanceSync = interfaceStore.connectNativeAppearanceSync();
     const repoPath = target?.repoPath;
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
     }
+    return () => {
+      stopThemeSync();
+      stopAppearanceSync();
+    };
   });
 </script>
 

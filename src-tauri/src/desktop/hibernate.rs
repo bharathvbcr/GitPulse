@@ -741,6 +741,10 @@ pub fn build_main_window_with_visibility<R: Runtime>(
     }
 
     super::webview_perf::unlock_window_high_refresh_rate(&window);
+    #[cfg(target_os = "windows")]
+    if std::any::TypeId::of::<R>() == std::any::TypeId::of::<tauri::Wry>() {
+        super::windows_material::apply_to_window(&window);
+    }
     if show_after {
         // `keep_off_screen`: the window stays hidden, the lifecycle still moves.
         if !super::kept_off_screen() {

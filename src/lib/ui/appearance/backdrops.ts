@@ -661,7 +661,8 @@ export function builtinBackdropUrl(id: BuiltinBackdropId): string {
  * URLs and the object URLs `wallpaperStore.ts` mints. Anything else is refused,
  * so a value can never close the `url("…")` it is written into.
  */
-const SAFE_URL = /^(?:data:image\/svg\+xml,|blob:)[^"\\\s]*$/;
+const SAFE_URL =
+  /^(?:data:image\/svg\+xml,|blob:|waylode-asset:\/\/localhost\/|http:\/\/waylode-asset\.localhost\/)[^"\\\s]*$/;
 
 export function isSafeBackdropUrl(url: string): boolean {
   return SAFE_URL.test(url) && url.length < 2_000_000;

@@ -1,5 +1,11 @@
 import { writable } from "svelte/store";
 import { prefersReducedMotion } from "../motion/easing";
+import { isTauri } from "../platform";
+import {
+  pushAppearanceUpdate,
+  subscribeAppearance,
+  type AppearanceSnapshot,
+} from "../desktop/appearanceSync";
 
 export type Theme = "dark" | "light";
 export type ThemePreference = "system" | Theme;
@@ -84,14 +90,40 @@ export function createThemeStore() {
     set(resolved);
   }
 
-  function apply(nextPreference: ThemePreference) {
+  function applyLocal(nextPreference: ThemePreference, broadcastToRust: boolean) {
     preference = nextPreference;
     preferenceState.set(preference);
     // Only an explicit user selection is durable; OS flips re-resolve at
     // runtime through the listener below instead of rewriting "system" on
     // every event.
     persist(preference);
-    resolveTo(preference === "system" ? systemTheme() : preference);
+    const resolved = preference === "system" ? systemTheme() : preference;
+    resolveTo(resolved);
+    if (broadcastToRust && isTauri()) {
+      void pushAppearanceUpdate({
+        themePreference: preference,
+        resolvedTheme: resolved,
+      });
+    }
+  }
+
+  function applySnapshot(snapshot: AppearanceSnapshot) {
+    const nextPref: ThemePreference =
+      snapshot.themePreference === "light" ||
+      snapshot.themePreference === "dark" ||
+      snapshot.themePreference === "system"
+        ? snapshot.themePreference
+        : "system";
+    preference = nextPref;
+    preferenceState.set(preference);
+    persist(preference);
+    const resolved: Theme =
+      nextPref === "system"
+        ? systemTheme()
+        : snapshot.resolvedTheme === "light" || snapshot.resolvedTheme === "dark"
+          ? snapshot.resolvedTheme
+          : nextPref;
+    resolveTo(resolved);
   }
 
   // A module-singleton store lives as long as the webview, so this listener
@@ -100,7 +132,16 @@ export function createThemeStore() {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = () => {
-      if (preference === "system") resolveTo(systemTheme());
+      if (preference === "system") {
+        const resolved = systemTheme();
+        resolveTo(resolved);
+        if (isTauri()) {
+          void pushAppearanceUpdate({
+            themePreference: "system",
+            resolvedTheme: resolved,
+          });
+        }
+      }
     };
     if (typeof media.addEventListener === "function") {
       media.addEventListener("change", onChange);
@@ -109,16 +150,46 @@ export function createThemeStore() {
     }
   }
 
+  // Browser-only fallback: keep secondary tabs/harnesses in sync when Tauri IPC is absent.
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const next = readPreference();
+      if (next !== preference) {
+        applyLocal(next, false);
+      }
+    });
+  }
+
+  let stopNativeSync: (() => void) | null = null;
+  function connectNativeSync(): () => void {
+    if (!isTauri()) return () => {};
+    if (!stopNativeSync) {
+      stopNativeSync = subscribeAppearance(applySnapshot);
+    }
+    return () => {
+      stopNativeSync?.();
+      stopNativeSync = null;
+    };
+  }
+
+  // Auto-connect in Tauri windows so main and auxiliary windows stay synchronized.
+  if (isTauri()) {
+    connectNativeSync();
+  }
+
   return {
     subscribe,
     preferenceState: { subscribe: preferenceState.subscribe },
     toggle: () => {
       const current = preference === "system" ? systemTheme() : preference;
-      apply(current === "dark" ? "light" : "dark");
+      applyLocal(current === "dark" ? "light" : "dark", true);
     },
-    setTheme: (theme: Theme) => apply(theme),
-    setPreference: (next: ThemePreference) => apply(next),
+    setTheme: (theme: Theme) => applyLocal(theme, true),
+    setPreference: (next: ThemePreference) => applyLocal(next, true),
     preference: () => preference,
+    applySnapshot,
+    connectNativeSync,
   };
 }
 

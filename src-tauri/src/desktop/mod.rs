@@ -1,5 +1,6 @@
 pub mod accessibility;
 pub mod actions;
+pub mod appearance;
 pub mod awake;
 pub mod confirm;
 pub mod diagnostics;
@@ -22,15 +23,22 @@ pub mod state;
 #[cfg(target_os = "macos")]
 pub mod terminate;
 mod tray;
+pub mod wallpaper_media;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod windows_material;
 
+pub use appearance::{cmd_get_appearance, cmd_set_appearance, APPEARANCE_CHANGED_EVENT};
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
 pub use state::MenuState;
 pub use tray::build_tray_menu;
+pub use wallpaper_media::{
+    cmd_get_wallpaper_video, cmd_import_wallpaper_video, cmd_pick_wallpaper_video,
+    cmd_remove_wallpaper_video, WALLPAPER_ASSET_SCHEME,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -61,6 +69,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub appearance: appearance::AppearanceCoordinator,
 }
 
 #[derive(Clone, Serialize)]
@@ -130,6 +139,15 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         ) || app
             .try_state::<DesktopState>()
             .is_some_and(|d| d.hibernation.is_hibernated_or_absent()));
+    if matches!(
+        action,
+        NativeAction::ToggleTheme
+            | NativeAction::ThemeSystem
+            | NativeAction::ThemeLight
+            | NativeAction::ThemeDark
+    ) {
+        appearance::handle_theme_menu_action(app, &action);
+    }
     let event_payload = NativeEvent {
         id: action.event_id().to_string(),
         path: action.path().map(str::to_string),
@@ -1494,12 +1512,16 @@ pub const DOCK_HIDING: bool = cfg!(target_os = "macos");
 
 /// Whether the window sits on a native translucent material.
 ///
-/// The `html.macos` glass tokens (material intensity, float blur, the
-/// background field) only mean something over `NSVisualEffectView`; Windows and
-/// Linux paint an opaque window. The frontend gates the Appearance material
-/// settings on this capability, not on the OS name. `host_platform` asserts the
-/// two agree.
-pub const NATIVE_MATERIAL: bool = cfg!(target_os = "macos");
+/// macOS uses `NSVisualEffectView`, and Windows 10/11 supports Mica or Acrylic
+/// (degrading cleanly to an opaque window + CSS veil on older builds or when
+/// reduced transparency is active). Linux paints an opaque window. The frontend
+/// gates native glass controls on this capability, not on the OS name.
+/// `host_platform` asserts the two agree.
+pub const NATIVE_MATERIAL: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+/// Whether in-app ambient backdrops and custom wallpapers can render behind the
+/// shell veil. Supported on macOS, Windows, and Linux.
+pub const IN_APP_BACKDROP: bool = true;
 
 /// Dock visibility for menu-bar-only mode. Pure so MockRuntime tests can pin the matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1570,6 +1592,7 @@ pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result
         .menu_state
         .lock()
         .map_err(|error| error.to_string())? = next.clone();
+    appearance::reconcile_from_menu_state(app, &next.checked);
     hibernate::persist_boot_tray_hint(next.show_status_icon, next.hide_dock_when_closed);
     popover::publish(app, &next)
 }

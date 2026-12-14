@@ -16,6 +16,7 @@ export type SettingRequirement =
   | "appleIntelligence"
   | "macos"
   | "nativeMaterial"
+  | "inAppBackdrop"
   | "liquidGlass"
   | "highRefresh";
 
@@ -309,7 +310,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Wallpaper",
     keywords:
       "wallpaper background image picture photo custom upload behind window desktop backdrop neural reactor hex circuit horizon crt scanlines blueprint nebula stars space orbit planet skyline city warp intensity strength fade dim brightness animate animated animation motion moving live video mp4 webm mov plugged battery",
-    requires: "nativeMaterial",
+    requires: "inAppBackdrop",
   },
   {
     id: "transparency",

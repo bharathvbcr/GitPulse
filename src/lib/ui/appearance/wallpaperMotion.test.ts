@@ -209,6 +209,12 @@ describe("motionPlan", () => {
       src: "blob:video",
       poster: "blob:still",
     });
+    expect(motionPlan("custom", { ...ready, videoUrl: "waylode-asset://localhost/wallpaper-1.mp4" })).toEqual({
+      kind: "video",
+      key: "waylode-asset://localhost/wallpaper-1.mp4",
+      src: "waylode-asset://localhost/wallpaper-1.mp4",
+      poster: "blob:still",
+    });
     expect(motionPlan("custom", { ...ready, videoUrl: null })).toBeNull();
     expect(motionPlan("none", { status: "none" })).toBeNull();
     expect(motionPlan("custom", { status: "loading" })).toBeNull();

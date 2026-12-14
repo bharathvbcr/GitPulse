@@ -154,3 +154,77 @@ describe("IndexedDB downgrade safety", () => {
     }
   });
 });
+
+describe("Tauri disk-backed video wallpaper pipeline", () => {
+  it("imports, hydrates, and removes disk-backed videos via Rust commands without IndexedDB video bytes", async () => {
+    const { vi } = await import("vitest");
+    const { get } = await import("svelte/store");
+    const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const restoreIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+    const invokeMock = vi.fn();
+
+    vi.doMock("@tauri-apps/api/core", () => ({
+      invoke: (...args: unknown[]) => invokeMock(...args),
+    }));
+
+    const sampleAsset = {
+      assetUrl: "waylode-asset://localhost/wallpaper-123.mp4",
+      fileName: "city-loop.mp4",
+      width: 1920,
+      height: 1080,
+      durationSecs: 10,
+      fps: 30,
+      transcoded: true,
+      sizeBytes: 2_000_000,
+    };
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: { __TAURI_INTERNALS__: {} },
+        configurable: true,
+        writable: true,
+      });
+      Reflect.deleteProperty(globalThis, "indexedDB");
+      vi.resetModules();
+
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "cmd_get_wallpaper_video") return sampleAsset;
+        if (cmd === "cmd_import_wallpaper_video") return sampleAsset;
+        if (cmd === "cmd_remove_wallpaper_video") return true;
+        return null;
+      });
+
+      const mod = await import("./wallpaperStore");
+
+      // Refuses raw IndexedDB video storage in Tauri desktop mode.
+      const refused = await mod.saveWallpaper(
+        new File([new Uint8Array(16)], "raw.mp4", { type: "video/mp4" }),
+      );
+      expect(refused.ok).toBe(false);
+
+      // Loads normalized disk asset via cmd_get_wallpaper_video.
+      await mod.loadWallpaper();
+      const ready = get(mod.customWallpaper);
+      expect(ready.status).toBe("ready");
+      if (ready.status === "ready") {
+        expect(ready.videoUrl).toBe(sampleAsset.assetUrl);
+        expect(ready.name).toBe("city-loop.mp4");
+        expect(ready.width).toBe(1920);
+        expect(ready.height).toBe(1080);
+      }
+
+      // Removing wallpaper clears state and deletes disk asset via Rust.
+      const cleared = await mod.clearWallpaper();
+      expect(cleared.ok).toBe(true);
+      expect(get(mod.customWallpaper).status).toBe("none");
+      expect(invokeMock).toHaveBeenCalledWith("cmd_remove_wallpaper_video");
+    } finally {
+      vi.doUnmock("@tauri-apps/api/core");
+      if (restoreWindow) Object.defineProperty(globalThis, "window", restoreWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      if (restoreIdb) Object.defineProperty(globalThis, "indexedDB", restoreIdb);
+      else Reflect.deleteProperty(globalThis, "indexedDB");
+      vi.resetModules();
+    }
+  });
+});

@@ -21,7 +21,25 @@
  * whenever it is not allowed to move. It plays from an object URL
  * (`media-src 'self' blob:`), muted, only when wallpaperMotion.ts says so.
  */
+import { invoke } from "@tauri-apps/api/core";
 import { readable, writable, type Readable } from "svelte/store";
+import { isTauri } from "../../platform";
+
+/** Normalized video wallpaper metadata returned by Rust (`desktop::wallpaper_media`). */
+export interface NormalizedWallpaperVideo {
+  assetUrl: string;
+  fileName: string;
+  width: number;
+  height: number;
+  durationSecs: number;
+  fps: number;
+  transcoded: boolean;
+  sizeBytes: number;
+}
+
+/** Fallback dark still used when a disk-backed video has no decoded poster frame yet. */
+const FALLBACK_VIDEO_STILL_URL =
+  "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%229%22%3E%3Crect%20width%3D%2216%22%20height%3D%229%22%20fill%3D%22%230b0d12%22%2F%3E%3C%2Fsvg%3E";
 
 /** Largest file accepted before decoding. Big photos are fine; this bounds the decode. */
 export const MAX_WALLPAPER_SOURCE_BYTES = 40 * 1024 * 1024;
@@ -43,6 +61,8 @@ const SEEK_TIMEOUT_MS = 3_000;
 export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 15_000;
 /** What the file picker offers: every image and video type above. */
 export const WALLPAPER_ACCEPT = [...WALLPAPER_TYPES, ...WALLPAPER_VIDEO_TYPES].join(",");
+/** What the image-only file picker offers in desktop mode (videos go through Rust). */
+export const WALLPAPER_IMAGE_ACCEPT = [...WALLPAPER_TYPES].join(",");
 
 const DB_NAME = "gitpulse-wallpaper";
 const DB_VERSION = 1;
@@ -155,8 +175,7 @@ async function reencode(file: Blob): Promise<{ blob: Blob; width: number; height
  * as the still. Rejects when this window cannot decode the video at all, or
  * cannot within `VIDEO_FIRST_FRAME_TIMEOUT_MS`.
  */
-async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; height: number }> {
-  const url = URL.createObjectURL(file);
+async function firstFrameFromUrl(url: string): Promise<{ blob: Blob; width: number; height: number }> {
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
@@ -202,6 +221,14 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
     // Release the decoder before the URL.
     video.removeAttribute("src");
     video.load();
+  }
+}
+
+async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; height: number }> {
+  const url = URL.createObjectURL(file);
+  try {
+    return await firstFrameFromUrl(url);
+  } finally {
     URL.revokeObjectURL(url);
   }
 }
@@ -284,11 +311,15 @@ const state = writable<WallpaperState>({ status: "loading" });
 let currentUrl: string | null = null;
 let currentVideoUrl: string | null = null;
 
-function publish(stored: StoredWallpaper | null): void {
-  if (currentUrl !== null) URL.revokeObjectURL(currentUrl);
-  if (currentVideoUrl !== null) URL.revokeObjectURL(currentVideoUrl);
+function revokeActiveUrls(): void {
+  if (currentUrl !== null && currentUrl.startsWith("blob:")) URL.revokeObjectURL(currentUrl);
+  if (currentVideoUrl !== null && currentVideoUrl.startsWith("blob:")) URL.revokeObjectURL(currentVideoUrl);
   currentUrl = null;
   currentVideoUrl = null;
+}
+
+function publish(stored: StoredWallpaper | null): void {
+  revokeActiveUrls();
   if (stored === null) {
     state.set({ status: "none" });
     return;
@@ -307,23 +338,68 @@ function publish(stored: StoredWallpaper | null): void {
   });
 }
 
+function publishDiskVideo(video: NormalizedWallpaperVideo, still: StoredWallpaper | null): void {
+  revokeActiveUrls();
+  if (still) {
+    currentUrl = URL.createObjectURL(
+      still.blob instanceof Blob ? still.blob : new Blob([still.blob], { type: still.blobType }),
+    );
+  } else {
+    currentUrl = FALLBACK_VIDEO_STILL_URL;
+  }
+  currentVideoUrl = video.assetUrl;
+  state.set({
+    status: "ready",
+    url: currentUrl,
+    name: video.fileName,
+    width: video.width,
+    height: video.height,
+    videoUrl: currentVideoUrl,
+  });
+}
+
 function message(error: unknown): string {
   return error instanceof Error && error.message !== "" ? error.message : String(error);
 }
 
 let loaded: Promise<void> | null = null;
 
-/** Reads the stored image once per page. Safe to call again; it returns the same load. */
+/** Reads the stored image or disk-backed video once per page. Safe to call again; returns the same load. */
 export function loadWallpaper(): Promise<void> {
   if (loaded) return loaded;
-  if (typeof window === "undefined" || typeof indexedDB === "undefined") {
+  if (typeof window === "undefined") {
     state.set({ status: "unavailable", reason: "This window has no IndexedDB." });
     loaded = Promise.resolve();
     return loaded;
   }
-  loaded = withStore<unknown>("readonly", (store) => store.get(KEY))
-    .then((value) => publish(isStored(value) ? value : null))
-    .catch((error: unknown) => state.set({ status: "unavailable", reason: message(error) }));
+  loaded = (async () => {
+    if (isTauri()) {
+      try {
+        const video = await invoke<NormalizedWallpaperVideo | null>("cmd_get_wallpaper_video");
+        if (video) {
+          let still: StoredWallpaper | null = null;
+          if (typeof indexedDB !== "undefined") {
+            const raw = await withStore<unknown>("readonly", (store) => store.get(KEY)).catch(() => null);
+            if (isStored(raw) && raw.video === undefined) still = raw;
+          }
+          publishDiskVideo(video, still);
+          return;
+        }
+      } catch {
+        // Fall through to IndexedDB image lookup if the native video command fails.
+      }
+    }
+    if (typeof indexedDB === "undefined") {
+      state.set({ status: "unavailable", reason: "This window has no IndexedDB." });
+      return;
+    }
+    try {
+      const value = await withStore<unknown>("readonly", (store) => store.get(KEY));
+      publish(isStored(value) ? value : null);
+    } catch (error: unknown) {
+      state.set({ status: "unavailable", reason: message(error) });
+    }
+  })();
   return loaded;
 }
 
@@ -335,12 +411,85 @@ export const customWallpaper: Readable<WallpaperState> = readable<WallpaperState
 });
 
 /**
+ * Imports a video from a local filesystem path through the Rust off-thread
+ * probe/transcode pipeline, serving it via `waylode-asset` without storing raw
+ * video bytes in IndexedDB.
+ */
+export async function importWallpaperVideo(
+  sourcePath: string,
+): Promise<{ readonly ok: true; readonly video: NormalizedWallpaperVideo } | WallpaperRefusal> {
+  if (!isTauri()) {
+    return { ok: false, reason: "Native video optimization is only available in the desktop app." };
+  }
+  let video: NormalizedWallpaperVideo;
+  try {
+    video = await invoke<NormalizedWallpaperVideo>("cmd_import_wallpaper_video", { sourcePath });
+  } catch (error) {
+    return { ok: false, reason: `Couldn't prepare the video wallpaper: ${message(error)}` };
+  }
+  let stillRecord: StoredWallpaper | null = null;
+  if (typeof document !== "undefined") {
+    try {
+      const frame = await firstFrameFromUrl(video.assetUrl);
+      const stillBytes = await frame.blob.arrayBuffer();
+      stillRecord = {
+        blob: stillBytes,
+        blobType: frame.blob.type || "image/jpeg",
+        name: video.fileName,
+        width: video.width,
+        height: video.height,
+        savedAt: Date.now(),
+      };
+      if (typeof indexedDB !== "undefined") {
+        await withStore("readwrite", (store) => store.put(stillRecord, KEY)).catch(() => {});
+      }
+    } catch {
+      // Decoding the poster frame is best-effort; the normalized disk video still plays.
+      if (typeof indexedDB !== "undefined") {
+        await withStore("readwrite", (store) => store.delete(KEY)).catch(() => {});
+      }
+    }
+  }
+  publishDiskVideo(video, stillRecord);
+  return { ok: true, video };
+}
+
+/**
+ * Opens the native file dialog for a video wallpaper and imports it via the
+ * Rust pipeline (`cmd_pick_wallpaper_video` -> `cmd_import_wallpaper_video`).
+ */
+export async function pickAndSaveWallpaperVideo(): Promise<
+  { readonly ok: true; readonly cancelled?: boolean } | WallpaperRefusal
+> {
+  if (!isTauri()) {
+    return { ok: false, reason: "Native video picker is only available in the desktop app." };
+  }
+  let picked: string | null;
+  try {
+    picked = await invoke<string | null>("cmd_pick_wallpaper_video");
+  } catch (error) {
+    return { ok: false, reason: `Couldn't open the video picker: ${message(error)}` };
+  }
+  if (!picked) return { ok: true, cancelled: true };
+  const result = await importWallpaperVideo(picked);
+  return result.ok ? { ok: true } : result;
+}
+
+/**
  * Re-encodes and stores `file`, then publishes it. Resolves with a refusal the
  * settings row can show; it only throws for a defect, never for a bad file.
+ * In Tauri desktop mode, videos must go through `pickAndSaveWallpaperVideo()`
+ * so raw video bytes are never written to IndexedDB.
  */
 export async function saveWallpaper(file: File): Promise<{ readonly ok: true } | WallpaperRefusal> {
   const allowed = checkWallpaperFile(file);
   if (!allowed.ok) return allowed;
+  if (allowed.kind === "video" && isTauri()) {
+    return {
+      ok: false,
+      reason: "Use “Choose video…” so Waylode can optimize and store the video on disk instead of IndexedDB.",
+    };
+  }
   let encoded: { blob: Blob; width: number; height: number };
   try {
     encoded = allowed.kind === "video" ? await firstFrame(file) : await reencode(file);
@@ -379,17 +528,31 @@ export async function saveWallpaper(file: File): Promise<{ readonly ok: true } |
   } catch (error) {
     return { ok: false, reason: `Couldn't save the wallpaper: ${message(error)}` };
   }
+  if (isTauri()) {
+    // Replacing a previous disk-backed video with an image removes the disk asset.
+    await invoke<boolean>("cmd_remove_wallpaper_video").catch(() => {});
+  }
   publish(stored);
   return { ok: true };
 }
 
-/** Forgets the stored image. */
+/** Forgets the stored image/video, releases video decoders, and deletes disk video assets. */
 export async function clearWallpaper(): Promise<{ readonly ok: true } | WallpaperRefusal> {
-  try {
-    await withStore("readwrite", (store) => store.delete(KEY));
-  } catch (error) {
-    return { ok: false, reason: `Couldn't remove the wallpaper: ${message(error)}` };
-  }
+  // Publish none first so wallpaperMotion immediately pauses and releases any active <video> decoder.
   publish(null);
+  if (isTauri()) {
+    try {
+      await invoke<boolean>("cmd_remove_wallpaper_video");
+    } catch (error) {
+      return { ok: false, reason: `Couldn't remove the video wallpaper: ${message(error)}` };
+    }
+  }
+  if (typeof indexedDB !== "undefined") {
+    try {
+      await withStore("readwrite", (store) => store.delete(KEY));
+    } catch (error) {
+      return { ok: false, reason: `Couldn't remove the wallpaper: ${message(error)}` };
+    }
+  }
   return { ok: true };
 }

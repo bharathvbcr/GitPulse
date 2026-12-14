@@ -670,6 +670,10 @@ pub fn run() {
         // the processes it started keep running here. Detached before the new
         // page's script runs, so nothing it spawns is caught up in it.
         .on_page_load(desktop::handle_page_load)
+        .register_uri_scheme_protocol(
+            desktop::WALLPAPER_ASSET_SCHEME,
+            desktop::wallpaper_media::handle_asset_protocol,
+        )
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_send,
@@ -1146,6 +1150,12 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            desktop::appearance::cmd_get_appearance,
+            desktop::appearance::cmd_set_appearance,
+            desktop::wallpaper_media::cmd_pick_wallpaper_video,
+            desktop::wallpaper_media::cmd_import_wallpaper_video,
+            desktop::wallpaper_media::cmd_get_wallpaper_video,
+            desktop::wallpaper_media::cmd_remove_wallpaper_video,
         ])
         .build(context())
         .expect("error while building Waylode")

@@ -58,6 +58,7 @@ export interface HostPlatform {
   readonly dock_hiding: boolean;
   readonly browser_sessions: boolean;
   readonly native_material: boolean;
+  readonly in_app_backdrop: boolean;
   readonly liquid_glass: boolean;
   readonly high_refresh: boolean;
 }
@@ -71,6 +72,8 @@ export interface HostProfile {
   readonly browser_sessions: boolean;
   /** Whether the window sits on a native translucent material the glass settings tune. */
   readonly native_material: boolean;
+  /** Whether in-app ambient backdrops and custom wallpapers render behind the shell veil. */
+  readonly in_app_backdrop: boolean;
   /** Whether this build can apply macOS Liquid Glass; the macOS version is answered when it is applied. */
   readonly liquid_glass: boolean;
   /** Whether this build can lift the webview's 60 Hz frame-rate cap; WebKit's answer comes when it is applied. */
@@ -116,6 +119,7 @@ export function fallbackHostPlatform(): HostProfile {
     dock_hiding: false,
     browser_sessions: false,
     native_material: false,
+    in_app_backdrop: true,
     liquid_glass: false,
     high_refresh: false,
   };
@@ -134,6 +138,7 @@ export function parseHostPlatform(value: unknown): HostProfile {
     dock_hiding: raw.dock_hiding === true,
     browser_sessions: raw.browser_sessions === true,
     native_material: raw.native_material === true,
+    in_app_backdrop: raw.in_app_backdrop === true,
     liquid_glass: raw.liquid_glass === true,
     high_refresh: raw.high_refresh === true,
   };

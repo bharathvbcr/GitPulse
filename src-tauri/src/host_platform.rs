@@ -31,11 +31,14 @@ pub struct HostPlatform {
     /// hosting exists only on macOS so far.
     pub browser_sessions: bool,
     /// Whether the window is drawn on a native translucent material (macOS
-    /// `NSVisualEffectView`) that the `html.macos` glass tokens sit on. See
-    /// [`crate::desktop::NATIVE_MATERIAL`]. Windows and Linux paint an opaque
-    /// window, so material intensity, float blur, the background field and
-    /// the transparency preference would be dead knobs there.
+    /// `NSVisualEffectView` or Windows Mica / Acrylic). See
+    /// [`crate::desktop::NATIVE_MATERIAL`]. Linux paints an opaque window, so
+    /// native glass material controls stay hidden there.
     pub native_material: bool,
+    /// Whether in-app ambient backdrops and custom wallpapers can be rendered
+    /// behind the shell veil. True on macOS, Windows, and Linux. See
+    /// [`crate::desktop::IN_APP_BACKDROP`].
+    pub in_app_backdrop: bool,
     /// Whether this binary can apply macOS Liquid Glass to the window. See
     /// [`crate::native_rendering::LIQUID_GLASS`]. Compile-time only, like the
     /// rest of this struct: the macOS *version* is a runtime fact, reported by
@@ -54,6 +57,7 @@ impl HostPlatform {
             dock_hiding: crate::desktop::DOCK_HIDING,
             browser_sessions: crate::browser::SUPPORTED,
             native_material: crate::desktop::NATIVE_MATERIAL,
+            in_app_backdrop: crate::desktop::IN_APP_BACKDROP,
             liquid_glass: crate::native_rendering::LIQUID_GLASS,
             high_refresh: crate::native_rendering::HIGH_REFRESH,
         }
@@ -102,14 +106,20 @@ mod tests {
         );
     }
 
-    /// The material settings are offered exactly where the translucent window
-    /// material is compiled in.
+    /// The material settings are offered where native translucent window
+    /// material is compiled in (macOS NSVisualEffectView, Windows Mica/Acrylic).
     #[test]
-    fn native_material_tracks_the_macos_window_material() {
+    fn native_material_tracks_the_platform_window_material() {
         assert_eq!(
             HostPlatform::detect().native_material,
-            cfg!(target_os = "macos")
+            cfg!(any(target_os = "macos", target_os = "windows"))
         );
+    }
+
+    /// In-app ambient backdrops are supported across macOS, Windows, and Linux.
+    #[test]
+    fn in_app_backdrop_is_enabled_on_all_desktop_targets() {
+        assert!(HostPlatform::detect().in_app_backdrop);
     }
 
     /// The two native-rendering switches are advertised exactly where their
@@ -142,6 +152,10 @@ mod tests {
             "missing native_material: {json}"
         );
         assert!(
+            object.contains_key("in_app_backdrop"),
+            "missing in_app_backdrop: {json}"
+        );
+        assert!(
             object.contains_key("liquid_glass"),
             "missing liquid_glass: {json}"
         );
@@ -149,6 +163,6 @@ mod tests {
             object.contains_key("high_refresh"),
             "missing high_refresh: {json}"
         );
-        assert_eq!(object.len(), 6, "unexpected extra fields: {json}");
+        assert_eq!(object.len(), 7, "unexpected extra fields: {json}");
     }
 }

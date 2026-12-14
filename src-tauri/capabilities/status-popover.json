@@ -9,6 +9,8 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-cmd-get-accessibility-display",
+    "allow-cmd-get-appearance",
+    "allow-cmd-host-platform",
     "allow-cmd-get-status-state",
     "allow-cmd-status-action",
     "allow-cmd-resize-status"

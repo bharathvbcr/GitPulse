@@ -169,6 +169,7 @@ describe("host platform store inside Tauri", () => {
       dock_hiding: false,
       browser_sessions: false,
       native_material: false,
+      in_app_backdrop: true,
       liquid_glass: false,
       high_refresh: false,
     } as const;

@@ -350,6 +350,8 @@
       // By capability: the glass tokens mean something only over a native
       // translucent window, which the backend reports; the OS name does not.
       nativeMaterial: $hostPlatform.native_material,
+      // In-app ambient backdrops work on macOS, Windows, and Linux.
+      inAppBackdrop: $hostPlatform.in_app_backdrop,
       // The build has the code; whether this Mac's OS and WebKit allow it is
       // answered when it is switched on, and shown on the row.
       liquidGlass: $hostPlatform.liquid_glass,

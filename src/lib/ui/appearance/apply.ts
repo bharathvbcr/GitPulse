@@ -375,8 +375,10 @@ export type CustomBackdrop =
 
 export interface AppearanceContext {
   readonly theme: Appearance;
-  /** `HostProfile.native_material`: whether the glass tokens mean anything here. */
+  /** `HostProfile.native_material`: whether native OS translucency (macOS NSVisualEffectView, Windows Mica/Acrylic) is available. */
   readonly nativeMaterial: boolean;
+  /** `HostProfile.in_app_backdrop`: whether in-app ambient backdrops can render behind the shell veil. Defaults to `nativeMaterial` when omitted. */
+  readonly inAppBackdrop?: boolean;
   /** The reader's own wallpaper; only read while `backdrop` is `custom`. */
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
@@ -413,6 +415,7 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   "data-float-blur",
   "data-backdrop",
   "data-backdrop-dim",
+  "data-native-material",
 ];
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
@@ -579,14 +582,19 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           }),
         ).floor;
 
-  // Material, float blur, background field: the `html.macos` tokens.
+  // Material, float blur, background field: gated on `nativeMaterial`.
+  // In-app ambient backdrops: gated on `inAppBackdrop` (supported on macOS, Windows, and Linux).
+  const supportsBackdrop = context.inAppBackdrop ?? context.nativeMaterial;
   attributes["data-float-blur"] = null;
   attributes["data-backdrop"] = null;
   attributes["data-backdrop-dim"] = null;
+  attributes["data-native-material"] = context.nativeMaterial ? "true" : null;
+
+  let intensity = 0;
   if (context.nativeMaterial) {
     const floor = materialFloor;
     const wanted = prefs.materialIntensity[theme];
-    const intensity = clamp(wanted, floor, 1);
+    intensity = clamp(wanted, floor, 1);
     if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
     if (wanted < floor) {
       notes.push({
@@ -607,9 +615,12 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         vars[names[index]] = formatTriplet(rotateHue(hue as Rgb, prefs.fieldHue));
       });
     }
+  }
 
-    // Wallpaper. Painted beneath the shell veil (app.css), where the material
-    // model's white/black-desktop proof already covers any picture.
+  if (supportsBackdrop) {
+    // Wallpaper. Painted beneath the shell veil (app.css), where either the
+    // native material model (macOS/Windows) or the contrast-safe CSS veil
+    // (Linux / degraded Windows) proves >= 4.5:1 text contrast over any image.
     const url = backdropUrl(prefs.backdrop, context.customBackdrop);
     const css = url === null ? null : backdropCssValue(url);
     if (css !== null) {
@@ -622,13 +633,13 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         vars["--gp-backdrop-dim"] = String(dim);
         attributes["data-backdrop-dim"] = "";
       }
-      if (prefs.reduceTransparency) {
+      if (context.nativeMaterial && prefs.reduceTransparency) {
         notes.push({
           id: "backdrop-hidden",
           tone: "info",
           text: "Transparency is reduced, so surfaces are solid and the wallpaper is hidden.",
         });
-      } else if (intensity >= 0.95) {
+      } else if (context.nativeMaterial && intensity >= 0.95) {
         notes.push({
           id: "backdrop-hidden",
           tone: "info",
@@ -717,7 +728,10 @@ const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run(
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
   readonly theme: Readable<Appearance>;
-  readonly platform: Readable<{ readonly native_material: boolean }>;
+  readonly platform: Readable<{
+    readonly native_material: boolean;
+    readonly in_app_backdrop?: boolean;
+  }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
   readonly target?: AppearanceTarget | null;
@@ -737,11 +751,12 @@ export function installAppearance(sources: AppearanceSources): () => void {
       prefs,
       theme,
       nativeMaterial: platform.native_material,
+      inAppBackdrop: platform.in_app_backdrop ?? platform.native_material,
       customBackdrop,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+  return combined.subscribe(({ prefs, theme, nativeMaterial, inAppBackdrop, customBackdrop }) => {
+    const plan = planAppearance(prefs, { theme, nativeMaterial, inAppBackdrop, customBackdrop });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
