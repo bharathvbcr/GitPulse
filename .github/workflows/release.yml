@@ -328,6 +328,32 @@ jobs:
         # their deadlines. Four-way fan-out still starves them locally.
         run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
 
+      - name: Cache pinned CI:local calibration corpora
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/waylode-ci-local-replay-corpora
+          key: waylode-ci-local-replay-corpora-${{ hashFiles('scripts/ci-local-replay-corpora.json') }}
+          restore-keys: |
+            waylode-ci-local-replay-corpora-
+
+      - name: CI:local Git-Replay Calibration Gate
+        run: |
+          set -euo pipefail
+          mkdir -p calibration-out
+          node scripts/ci-local-replay-bench.mjs \
+            --corpora scripts/ci-local-replay-corpora.json \
+            --cache-dir "${HOME}/.cache/waylode-ci-local-replay-corpora" \
+            --output calibration-out/ci-local-replay-calibration.json
+          sha256sum calibration-out/ci-local-replay-calibration.json > calibration-out/ci-local-replay-calibration.json.sha256
+
+      - name: Upload Release Calibration Report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: release-ci-local-calibration
+          path: calibration-out/
+          if-no-files-found: ignore
+
   prepare:
     name: Prepare Verified Draft
     # The first job that can write to the release. It waits for the tests, and it

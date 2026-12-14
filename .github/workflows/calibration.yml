@@ -1,0 +1,99 @@
+name: Calibration
+
+# Scheduled weekly and tag-triggered git-replay CI:local calibration across
+# pinned Go, Rust, and TypeScript/TSX corpora. Enforces <=5% defect escape,
+# <=30% fallback rate, and >=20% wall-time savings.
+#
+# Intentionally NOT triggered on pull_request so multi-repo replay suites do
+# not block per-commit PR feedback.
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+
+jobs:
+  calibrate-ci-local:
+    name: CI:local git-replay calibration (Go, Rust, TS/TSX)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Cache pinned calibration corpora
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/waylode-ci-local-replay-corpora
+          key: waylode-ci-local-replay-corpora-${{ hashFiles('scripts/ci-local-replay-corpora.json') }}
+          restore-keys: |
+            waylode-ci-local-replay-corpora-
+
+      - name: Build pinned devmap CLI
+        env:
+          DEVMAP_REV: ${{ env.DEVMAP_REV }}
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/bharathvbcr/DevCouncil.git "${RUNNER_TEMP}/DevCouncil"
+          git -C "${RUNNER_TEMP}/DevCouncil" checkout --detach "${DEVMAP_REV}"
+          cargo build --release --locked --manifest-path "${RUNNER_TEMP}/DevCouncil/rust/Cargo.toml" -p devmap-cli --bin devmap
+          echo "DEVMAP_BIN=${RUNNER_TEMP}/DevCouncil/rust/target/release/devmap" >> "$GITHUB_ENV"
+
+      - name: Run CI:local git-replay calibration benchmark
+        run: |
+          set -euo pipefail
+          mkdir -p calibration-out
+          node scripts/ci-local-replay-bench.mjs \
+            --corpora scripts/ci-local-replay-corpora.json \
+            --cache-dir "${HOME}/.cache/waylode-ci-local-replay-corpora" \
+            --devmap-bin "${DEVMAP_BIN}" \
+            --output calibration-out/ci-local-replay-calibration.json
+          sha256sum calibration-out/ci-local-replay-calibration.json > calibration-out/ci-local-replay-calibration.json.sha256
+
+      - name: Upload calibration report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: waylode-ci-local-calibration
+          path: calibration-out/
+          if-no-files-found: ignore

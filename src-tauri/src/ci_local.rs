@@ -1765,7 +1765,213 @@ fn finish_run(
         record_verification_for(repo, &report, &tested, attempt_task);
     report.recorded_commit = recorded_commit;
     report.not_recorded_reason = not_recorded_reason;
+    maybe_record_local_telemetry(&report);
     report
+}
+
+/// Opt-in environment flag for local-only `CI:local` JSONL telemetry.
+/// Strictly off by default to preserve Waylode's offline-first contract.
+const CI_LOCAL_TELEMETRY_ENV: &str = "WAYLODE_CI_LOCAL_TELEMETRY";
+/// Optional local file override for `CI:local` telemetry (used by tests and CLI tooling).
+const CI_LOCAL_TELEMETRY_PATH_ENV: &str = "WAYLODE_CI_LOCAL_TELEMETRY_PATH";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CiStepTelemetry {
+    /// Fixed sanitized step category — never raw commands, args, or file paths.
+    pub category: String,
+    pub status: String,
+    pub duration_ms: u64,
+}
+
+/// Redacted local-only telemetry record for a single `CI:local` run.
+/// Contains zero file paths, symbol names, or repository URLs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CiLocalTelemetryRecord {
+    pub schema_version: u32,
+    pub timestamp_epoch_ms: u64,
+    pub mode: String,
+    pub fail_closed: bool,
+    pub fallback_reason: Option<String>,
+    pub seed_count: usize,
+    pub affected_test_count: usize,
+    pub total_duration_ms: u64,
+    pub verdict: String,
+    pub steps: Vec<CiStepTelemetry>,
+}
+
+fn telemetry_enabled() -> bool {
+    matches!(
+        std::env::var(CI_LOCAL_TELEMETRY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn default_telemetry_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os(CI_LOCAL_TELEMETRY_PATH_ENV) {
+        if !override_path.is_empty() {
+            return Some(PathBuf::from(override_path));
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|base| {
+                PathBuf::from(base)
+                    .join("waylode")
+                    .join("telemetry")
+                    .join("ci_local.jsonl")
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(xdg)
+                    .join("waylode")
+                    .join("telemetry")
+                    .join("ci_local.jsonl"),
+            );
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("waylode")
+                    .join("telemetry")
+                    .join("ci_local.jsonl")
+            })
+    }
+}
+
+/// Maps free-form `test_scope.reason` strings to fixed, path-free categories so
+/// file paths or error messages never leak into local telemetry.
+pub fn classify_fallback_reason(scope: &CiTestScope) -> Option<&'static str> {
+    if scope.mode == "affected" && !scope.fail_closed {
+        return None;
+    }
+    let r = scope.reason.to_ascii_lowercase();
+    if r.contains("no changed files") || r.contains("no seeds") {
+        Some("no_seeds")
+    } else if r.contains("git status") {
+        Some("git_status_error")
+    } else if r.contains("affected tests unavailable") || r.contains("untrusted") {
+        Some("graph_untrusted")
+    } else if r.contains("reached no test files") {
+        Some("no_affected_tests")
+    } else if r.contains("no planned runner") {
+        Some("uncovered_runner")
+    } else if r.contains("no matching ci runner") {
+        Some("missing_ci_runner")
+    } else if r.contains("rust")
+        || r.contains("cargo")
+        || r.contains("unit")
+        || r.contains("integration")
+        || r.contains("stem")
+    {
+        Some("rust_scope_unsupported")
+    } else {
+        Some("other")
+    }
+}
+
+/// Sanitizes step display names to fixed categories without paths or counts.
+fn sanitize_step_category(step_name: &str) -> &'static str {
+    let base = base_test_step_name(step_name);
+    match base {
+        "Frontend unit tests" => "frontend_tests",
+        "Rust tests" => "rust_tests",
+        "Go tests" => "go_tests",
+        "Python tests" => "python_tests",
+        _ => {
+            let lower = step_name.to_ascii_lowercase();
+            if lower.contains("clippy") {
+                "rust_clippy"
+            } else if lower.contains("fmt") || lower.contains("format") {
+                "format"
+            } else if lower.contains("lint") {
+                "lint"
+            } else if lower.contains("typecheck") || lower.contains("tsc") {
+                "typecheck"
+            } else if lower.contains("build") || lower.contains("check") {
+                "build"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+/// Builds a strictly redacted telemetry record from a completed `CiLocalReport`.
+pub fn build_local_telemetry_record(report: &CiLocalReport) -> CiLocalTelemetryRecord {
+    let timestamp_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let mode = if report.test_scope.is_narrowed() {
+        "affected".to_string()
+    } else {
+        "full_suite".to_string()
+    };
+    let steps = report
+        .steps
+        .iter()
+        .map(|s| CiStepTelemetry {
+            category: sanitize_step_category(&s.name).to_string(),
+            status: s.status.clone(),
+            duration_ms: s.duration_ms,
+        })
+        .collect();
+    CiLocalTelemetryRecord {
+        schema_version: 1,
+        timestamp_epoch_ms,
+        mode,
+        fail_closed: report.test_scope.fail_closed,
+        fallback_reason: classify_fallback_reason(&report.test_scope).map(str::to_string),
+        seed_count: report.test_scope.seeds.len(),
+        affected_test_count: report.test_scope.test_files.len(),
+        total_duration_ms: report.total_duration_ms,
+        verdict: run_verdict(report).to_string(),
+        steps,
+    }
+}
+
+/// Appends one redacted JSONL telemetry record to `path` (local machine only).
+pub fn append_local_telemetry_record(
+    path: &Path,
+    record: &CiLocalTelemetryRecord,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let line = serde_json::to_string(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{line}")
+}
+
+/// Best-effort local-only telemetry writer. Strictly no-op unless explicitly
+/// opted in via `WAYLODE_CI_LOCAL_TELEMETRY=1`.
+fn maybe_record_local_telemetry(report: &CiLocalReport) {
+    if !telemetry_enabled() {
+        return;
+    }
+    let Some(path) = default_telemetry_path() else {
+        return;
+    };
+    let record = build_local_telemetry_record(report);
+    let _ = append_local_telemetry_record(&path, &record);
 }
 
 /// Walk the plan, stopping at the first step that does not pass.
@@ -3347,5 +3553,106 @@ command = "go test ./integration/..."
                 "{bad_toml:?} must be rejected fail-closed"
             );
         }
+    }
+
+    #[test]
+    fn local_telemetry_is_redacted_and_opt_in_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("ci_local.jsonl");
+
+        let report_fallback = CiLocalReport {
+            steps: vec![CiStepResult {
+                name: "Rust tests (full suite)".into(),
+                command: "cargo test --manifest-path /Users/secret/private-repo/Cargo.toml".into(),
+                status: "passed".into(),
+                detail: String::new(),
+                duration_ms: 4200,
+            }],
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            total_duration_ms: 4200,
+            recorded_commit: String::new(),
+            not_recorded_reason: String::new(),
+            signal_error: String::new(),
+            test_scope: CiTestScope::full_suite(
+                "affected test file(s) have no planned runner: src/secret/MyPrivateSymbol.xyz — running the full suite",
+                vec!["src/secret/MyPrivateSymbol.rs".into()],
+            ),
+        };
+
+        let rec = build_local_telemetry_record(&report_fallback);
+        assert_eq!(rec.schema_version, 1);
+        assert_eq!(rec.mode, "full_suite");
+        assert!(rec.fail_closed);
+        assert_eq!(rec.fallback_reason.as_deref(), Some("uncovered_runner"));
+        assert_eq!(rec.seed_count, 1);
+        assert_eq!(rec.affected_test_count, 0);
+        assert_eq!(rec.total_duration_ms, 4200);
+        assert_eq!(rec.steps.len(), 1);
+        assert_eq!(rec.steps[0].category, "rust_tests");
+        assert_eq!(rec.steps[0].duration_ms, 4200);
+
+        append_local_telemetry_record(&log_path, &rec).unwrap();
+
+        let report_scoped = CiLocalReport {
+            steps: vec![CiStepResult {
+                name: "Frontend unit tests (2 affected)".into(),
+                command: "npm test -- src/components/SecretWidget.test.tsx".into(),
+                status: "passed".into(),
+                detail: String::new(),
+                duration_ms: 900,
+            }],
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            total_duration_ms: 900,
+            recorded_commit: String::new(),
+            not_recorded_reason: String::new(),
+            signal_error: String::new(),
+            test_scope: CiTestScope::affected(
+                vec![
+                    "src/components/SecretWidget.test.tsx".into(),
+                    "src/components/Other.test.tsx".into(),
+                ],
+                vec!["src/components/SecretWidget.tsx".into()],
+            ),
+        };
+        let rec_scoped = build_local_telemetry_record(&report_scoped);
+        assert_eq!(rec_scoped.mode, "affected");
+        assert!(!rec_scoped.fail_closed);
+        assert_eq!(rec_scoped.fallback_reason, None);
+        assert_eq!(rec_scoped.affected_test_count, 2);
+        assert_eq!(rec_scoped.verdict, "passed-affected");
+        append_local_telemetry_record(&log_path, &rec_scoped).unwrap();
+
+        let raw = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(raw.lines().count(), 2);
+        // Verify zero leakage of paths, filenames, or symbol names.
+        for forbidden in [
+            "/Users/secret",
+            "private-repo",
+            "MyPrivateSymbol",
+            "SecretWidget",
+            "Cargo.toml",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "telemetry leaked forbidden substring {forbidden:?} in: {raw}"
+            );
+        }
+
+        // Verify default-off contract when WAYLODE_CI_LOCAL_TELEMETRY is unset.
+        let _guard = crate::test_support::EnvGuard::new();
+        std::env::remove_var(CI_LOCAL_TELEMETRY_ENV);
+        assert!(!telemetry_enabled());
+        let off_path = dir.path().join("must_not_exist.jsonl");
+        std::env::set_var(CI_LOCAL_TELEMETRY_PATH_ENV, &off_path);
+        maybe_record_local_telemetry(&report_scoped);
+        assert!(
+            !off_path.exists(),
+            "telemetry must not write when WAYLODE_CI_LOCAL_TELEMETRY is unset"
+        );
+        std::env::remove_var(CI_LOCAL_TELEMETRY_PATH_ENV);
     }
 }

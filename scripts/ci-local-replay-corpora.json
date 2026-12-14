@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "description": "Pinned public Go, Rust, and TypeScript/TSX repositories for git-replay CI:local calibration benchmarking.",
+  "thresholds": {
+    "max_escape_rate": 0.05,
+    "max_fallback_rate": 0.30,
+    "min_wall_time_savings": 0.20
+  },
+  "corpora": [
+    {
+      "name": "cobra",
+      "language": "go",
+      "repo_url": "https://github.com/spf13/cobra.git",
+      "ref": "v1.9.1",
+      "commit": "a08b7251e92a1e2f1e1f3a6d8e1a6765319f847c",
+      "replay_commits": 5,
+      "full_test_cmd": ["go", "test", "./..."]
+    },
+    {
+      "name": "ripgrep",
+      "language": "rust",
+      "repo_url": "https://github.com/BurntSushi/ripgrep.git",
+      "ref": "14.1.1",
+      "commit": "cb6672756455264f9860495461482480366c85f7",
+      "replay_commits": 5,
+      "full_test_cmd": ["cargo", "test", "--workspace"]
+    },
+    {
+      "name": "zod",
+      "language": "typescript",
+      "repo_url": "https://github.com/colinhacks/zod.git",
+      "ref": "v3.24.2",
+      "commit": "417b09d12475617317415c9a71c51500f8892887",
+      "replay_commits": 5,
+      "setup_cmd": ["npm", "ci", "--ignore-scripts"],
+      "full_test_cmd": ["npm", "test"]
+    }
+  ]
+}

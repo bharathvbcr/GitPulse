@@ -57,6 +57,7 @@
     "release:notes": "node scripts/release-notes.mjs",
     "release:ready": "node scripts/release-state.mjs ready",
     "ci:local": "node scripts/ci-local.mjs",
+    "telemetry:ci-local": "node scripts/ci-local-telemetry-summary.mjs",
     "test": "vitest run",
     "test:tz": "node scripts/test-timezones.mjs",
     "coverage": "vitest run --coverage",
