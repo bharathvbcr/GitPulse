@@ -1,5 +1,6 @@
 import { writable, get, derived } from "svelte/store";
 import { invoke, readIpcError } from "../ipc/invoke";
+import { settingsStore } from "./settingsStore";
 import { askConfirm, type ConfirmPromptOptions } from "./modalStore";
 import { clean } from "../terminal/sessionActivity";
 import { formatDisplayFailure } from "../diagnostics/report";
@@ -457,6 +458,7 @@ function savePreferred(selection: AiSelection | null) {
   } catch {
     /* ignore quota / private-mode failures */
   }
+  void settingsStore.patch({ aiModel: selection });
 }
 
 export interface HarnessStoreDeps {

@@ -54,6 +54,7 @@ import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appea
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
+import { settingsStore } from "./settingsStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
@@ -1066,17 +1067,21 @@ function readPrefs(): InterfacePrefs {
   }
 }
 
-function persist(prefs: InterfacePrefs) {
-  if (typeof window === "undefined" || !window.localStorage) return;
-  try {
-    const payload = {
-      ...preservedUnknownKeys,
-      ...prefs,
-      schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
-    };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-  } catch {
-    /* ignore quota / private-mode failures */
+function persist(prefs: InterfacePrefs, syncBackend = true) {
+  if (typeof window !== "undefined" && window.localStorage) {
+    try {
+      const payload = {
+        ...preservedUnknownKeys,
+        ...prefs,
+        schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      /* ignore quota / private-mode failures */
+    }
+  }
+  if (syncBackend) {
+    void settingsStore.patch({ interface: prefs as unknown as Record<string, unknown> });
   }
 }
 
@@ -1108,10 +1113,10 @@ function createInterfaceStore() {
     });
   }
 
-  function commit(next: InterfacePrefs) {
+  function commit(next: InterfacePrefs, syncBackend = true) {
     pendingSave.cancel();
     current = next;
-    persist(next);
+    persist(next, syncBackend);
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
@@ -1229,9 +1234,17 @@ function createInterfaceStore() {
     setDiffSyntaxHighlight: (on: boolean) => patch({ diffSyntaxHighlight: on }),
     setDiffIgnoreWhitespace: (ignore: boolean) => patch({ diffIgnoreWhitespace: ignore }),
     setTabWidth: (width: TabWidth) => patch({ tabWidth: width }),
-    setShowLanguageBar: (show: boolean) => patch({ showLanguageBar: show }),
+    setShowLanguageBar: (show: boolean) =>
+      patch((prefs) => ({
+        showLanguageBar: show,
+        statusBarWidgets: { ...prefs.statusBarWidgets, language: show },
+      })),
     setCodePercentageMode: (mode: CodePercentageMode) => patch({ codePercentageMode: mode }),
-    setShowHarnessBadges: (show: boolean) => patch({ showHarnessBadges: show }),
+    setShowHarnessBadges: (show: boolean) =>
+      patch((prefs) => ({
+        showHarnessBadges: show,
+        statusBarWidgets: { ...prefs.statusBarWidgets, manvi: show },
+      })),
     setShowGraphAvatars: (show: boolean) => patch({ showGraphAvatars: show }),
     setShowGithubAvatars: (show: boolean) => patch({ showGithubAvatars: show }),
     setGraphWidthMode: (mode: GraphWidthMode) => patch({ graphWidthMode: mode }),
@@ -1450,6 +1463,8 @@ function createInterfaceStore() {
     setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>
       patch((prefs) => ({
         statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
+        ...(id === "language" ? { showLanguageBar: shown } : {}),
+        ...(id === "manvi" ? { showHarnessBadges: shown } : {}),
       })),
     setKeymapOverride: (actionId: string, chord: string | null) =>
       patch((prefs) => {
@@ -1477,6 +1492,10 @@ function createInterfaceStore() {
         activeProfileId: prefs.activeProfileId === id ? null : prefs.activeProfileId,
       })),
     applySettingsPatch: (partial: Partial<InterfacePrefs>) => patch(partial),
+    hydrateFromSettings: (raw: Record<string, unknown>) => {
+      const merged = { ...current, ...raw } as InterfacePrefs;
+      commit(merged, false);
+    },
     /** Resets only the keys belonging to a Settings section without touching user libraries. */
     resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) =>
       patch(() => {
@@ -1506,6 +1525,13 @@ function createInterfaceStore() {
 }
 
 export const interfaceStore = createInterfaceStore();
+
+settingsStore.registerHydrator((settings) => {
+  const iface = settings.interface;
+  if (iface && typeof iface === "object" && !Array.isArray(iface)) {
+    interfaceStore.hydrateFromSettings(iface as Record<string, unknown>);
+  }
+});
 
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as

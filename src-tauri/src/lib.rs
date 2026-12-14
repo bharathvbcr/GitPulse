@@ -90,6 +90,7 @@ pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
+pub mod settings;
 pub mod singleflight;
 pub mod stack;
 pub mod storage;
@@ -582,6 +583,12 @@ pub fn run() {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         *guard = Some(w);
                     }
+                }
+            }
+            if let Some(cfg_dir) = tool_config::default_config_dir() {
+                if let Ok(w) = settings::watcher::SettingsWatcher::start(app.handle().clone(), &cfg_dir) {
+                    use tauri::Manager as _;
+                    app.manage(w);
                 }
             }
             crate::tool_install::set_app_handle(app.handle().clone());
@@ -1083,6 +1090,10 @@ pub fn run() {
             cmd_mods_safe_mode,
             cmd_config_export,
             cmd_config_import,
+            cmd_settings_get,
+            cmd_settings_patch,
+            cmd_settings_reset,
+            cmd_settings_export_json,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)

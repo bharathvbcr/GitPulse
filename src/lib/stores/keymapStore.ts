@@ -1,5 +1,6 @@
 import { get, writable } from "svelte/store";
 import { isMacOS, type HostOS } from "../platform";
+import { settingsStore } from "./settingsStore";
 
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
@@ -516,7 +517,7 @@ function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; l
   }
 }
 
-function persistState(state: KeymapState): void {
+function persistState(state: KeymapState, syncBackend = true): void {
   try {
     globalThis.localStorage?.setItem(
       STORAGE_KEY,
@@ -528,6 +529,15 @@ function persistState(state: KeymapState): void {
     );
   } catch {
     // Ignore storage quota / restricted context errors.
+  }
+  if (syncBackend) {
+    void settingsStore.patch({
+      keymap: {
+        preset: state.preset,
+        leaderKey: state.leaderKey,
+        keys: state.keys,
+      },
+    });
   }
 }
 
@@ -775,10 +785,48 @@ function createKeymapStore() {
     },
     chordTokensForAction,
     conflicts: (mac = isMacOS()) => detectKeybindingConflicts(state.keys, mac),
+    hydrateFromSettings: (raw: Record<string, unknown>) => {
+      const preset: KeymapPresetId = raw.preset === "vim-triage" ? "vim-triage" : "default";
+      const leaderKey = typeof raw.leaderKey === "string" && raw.leaderKey.trim()
+        ? raw.leaderKey
+        : state.leaderKey;
+      const keysObj = raw.keys;
+      const nextKeys: UserKeysConfig =
+        keysObj && typeof keysObj === "object" && !Array.isArray(keysObj)
+          ? {
+              version: typeof (keysObj as Record<string, unknown>).version === "number"
+                ? ((keysObj as Record<string, unknown>).version as number)
+                : 2,
+              global: { ...DEFAULT_KEYS.global, ...((keysObj as Record<string, Record<string, string>>).global ?? {}) },
+              terminal: { ...DEFAULT_KEYS.terminal, ...((keysObj as Record<string, Record<string, string>>).terminal ?? {}) },
+              tasks: { ...DEFAULT_KEYS.tasks, ...((keysObj as Record<string, Record<string, string>>).tasks ?? {}) },
+              diff: { ...DEFAULT_KEYS.diff, ...((keysObj as Record<string, Record<string, string>>).diff ?? {}) },
+              views: { ...((keysObj as Record<string, Record<string, Record<string, string>>>).views ?? {}) },
+              leader: { ...DEFAULT_KEYS.leader, ...((keysObj as Record<string, Record<string, string>>).leader ?? {}) },
+            }
+          : state.keys;
+      const next: KeymapState = {
+        ...state,
+        preset,
+        leaderKey,
+        keys: nextKeys,
+        revision: state.revision + 1,
+      };
+      state = next;
+      persistState(next, false);
+      set(next);
+    },
   };
 }
 
 export const keymapStore = createKeymapStore();
+
+settingsStore.registerHydrator((settings) => {
+  const km = settings.keymap;
+  if (km && typeof km === "object" && !Array.isArray(km)) {
+    keymapStore.hydrateFromSettings(km as Record<string, unknown>);
+  }
+});
 
 export const KEYMAP_ACTION_EVENT = "waylode:keymap-action";
 

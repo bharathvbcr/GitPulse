@@ -16,6 +16,7 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
+  import { settingsStore } from "./lib/stores/settingsStore";
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
@@ -240,7 +241,11 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import {
+    isSettingsSectionId,
+    resolveSettingsSectionId,
+    type SettingsSectionId,
+  } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -288,12 +293,13 @@
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
-    requestedSettingsSection = section;
+  async function openSettingsSection(section: SettingsSectionId | string) {
+    const resolved = resolveSettingsSectionId(section);
+    requestedSettingsSection = resolved;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: resolved } }));
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -833,7 +839,7 @@
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
       if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
+      const typed = resolveSettingsSectionId(section);
       requestedSettingsSection = typed;
       if (!isSettingsModalOpen) {
         void openSettingsSection(typed);
@@ -854,6 +860,7 @@
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
     void refreshToolsStatus();
     void refreshToolConfig();
+    void settingsStore.init();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1455,7 +1462,9 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      void openSettingsSection(
+        isSettingsSectionId(event.payload) ? event.payload : resolveSettingsSectionId(event.payload, "system"),
+      );
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),

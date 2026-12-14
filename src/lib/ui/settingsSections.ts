@@ -1,30 +1,21 @@
 import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
 
 /**
- * The Settings modal's category rail.
+ * The Settings modal's flattened 7-section domain rail.
  *
- * One catalog so the rail, the panel switch and the contract test all derive
- * from the same list: adding a category here and its panel branch is the whole
- * change, and a category without a panel fails the test rather than rendering
- * an empty pane.
+ * One catalog so the rail, the panel switch, the schema registry, and the
+ * contract tests all derive from the same list: adding a category here and its
+ * panel branch is the whole change, and a category without a panel fails the
+ * test rather than rendering an empty pane.
  */
 export const SETTINGS_SECTION_IDS = [
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
+  "workspace",
   "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
-  "keybindings",
+  "code",
   "agents",
-  "permissions",
-  "hygiene",
-  "awake",
-  "updates",
+  "keybindings",
+  "system",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
@@ -40,28 +31,15 @@ export interface SettingsSection {
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "appearance",
-    label: "Appearance",
-    summary: "Theme, colors, type, shape, material, motion and density.",
+    label: "Appearance & Layout",
+    summary:
+      "Theme, colors, typography, material, motion, window chrome, status bar, and repository tabs.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
-  },
-  {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    id: "workspace",
+    label: "Workspace & Views",
+    summary:
+      "Header view visibility, section order, global surfaces, feature enablement, and installed mods.",
   },
   {
     id: "terminal",
@@ -69,62 +47,65 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
   },
   {
-    id: "profiles",
-    label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
-  },
-  {
-    id: "keybindings",
-    label: "Keybindings",
-    summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
+    id: "code",
+    label: "Code & Git",
+    summary: "Commit graph layout, default diff behavior, code formatting, external editor, and repository analysis.",
   },
   {
     id: "agents",
-    label: "Agents",
+    label: "Agents & AI",
     summary:
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+      "Agent defaults, concurrency limits, notifications, models, Manvi policy, local models, and host load.",
   },
   {
-    id: "permissions",
-    label: "Privacy & Permissions",
-    summary: PRIVACY_PERMISSIONS_SUMMARY,
-  },
-  {
-    id: "hygiene",
-    label: "Repository hygiene",
+    id: "keybindings",
+    label: "Keybindings & Sync",
     summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
+      "Custom keymaps, Vim triage preset, tmux leader key, workspace profiles, and portable settings.json sync.",
   },
   {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    id: "system",
+    label: "System & Security",
+    summary: `${PRIVACY_PERMISSIONS_SUMMARY} Repository hygiene, ${KEEP_AWAKE_SUMMARY.toLowerCase()} and software updates.`,
   },
 ];
 
+/**
+ * Maps retired 16-section deep-link IDs onto their consolidated 7-section
+ * destinations so existing palette commands, tray events, and links keep working.
+ */
+export const LEGACY_SECTION_ALIASES: Readonly<Record<string, SettingsSectionId>> = {
+  layout: "appearance",
+  views: "workspace",
+  features: "workspace",
+  mods: "workspace",
+  graph: "code",
+  diff: "code",
+  analysis: "code",
+  profiles: "keybindings",
+  permissions: "system",
+  hygiene: "system",
+  awake: "system",
+  updates: "system",
+};
+
+const SECTION_ID_SET = new Set<string>(SETTINGS_SECTION_IDS);
+
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
-  return (
-    typeof value === "string" &&
-    (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && SECTION_ID_SET.has(value);
+}
+
+/**
+ * Resolves either a canonical 7-section ID or a legacy 16-section alias to a
+ * valid `SettingsSectionId`.
+ */
+export function resolveSettingsSectionId(
+  value: unknown,
+  fallback: SettingsSectionId = "appearance",
+): SettingsSectionId {
+  if (isSettingsSectionId(value)) return value;
+  if (typeof value === "string" && value in LEGACY_SECTION_ALIASES) {
+    return LEGACY_SECTION_ALIASES[value];
+  }
+  return fallback;
 }

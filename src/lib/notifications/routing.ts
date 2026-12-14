@@ -15,6 +15,7 @@
 
 import { writable } from "svelte/store";
 import type { ToastKind } from "../stores/toastStore";
+import { settingsStore } from "../stores/settingsStore";
 
 export type NotificationSeverity = "blocking" | "error" | "complete";
 
@@ -86,11 +87,14 @@ function readPrefs(): NotificationRoutingPrefs {
   }
 }
 
-function writePrefs(prefs: NotificationRoutingPrefs): void {
+function writePrefs(prefs: NotificationRoutingPrefs, syncBackend = true): void {
   try {
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     /* ignore storage failures */
+  }
+  if (syncBackend) {
+    void settingsStore.patch({ notificationsRouting: prefs as unknown as Record<string, unknown> });
   }
 }
 
@@ -209,7 +213,29 @@ function createNotificationRoutingStore() {
       current = readPrefs();
       set(current);
     },
+    hydrateFromSettings(raw: Record<string, unknown>): void {
+      const next: NotificationRoutingPrefs = {
+        focusDnd: raw.focusDnd === true,
+        allowBlockingInFocus: raw.allowBlockingInFocus === true,
+        mutedRepos: Array.isArray(raw.mutedRepos)
+          ? raw.mutedRepos.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map(normalizeId)
+          : [],
+        mutedLanes: Array.isArray(raw.mutedLanes)
+          ? raw.mutedLanes.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+          : [],
+      };
+      current = next;
+      writePrefs(current, false);
+      set(current);
+    },
   };
 }
 
 export const notificationRoutingStore = createNotificationRoutingStore();
+
+settingsStore.registerHydrator((settings) => {
+  const routing = settings.notificationsRouting;
+  if (routing && typeof routing === "object" && !Array.isArray(routing)) {
+    notificationRoutingStore.hydrateFromSettings(routing as Record<string, unknown>);
+  }
+});

@@ -22,13 +22,9 @@
     Palette,
     PanelsTopLeft,
     Eye,
-    ToggleRight,
-    GitBranch,
     FileCode,
-    FlaskConical,
     RefreshCw,
     Plug,
-    Lock,
     Copy,
     Check,
     AlertTriangle,
@@ -36,13 +32,10 @@
     Search,
     Keyboard,
     X,
-    Puzzle,
     SquareTerminal,
-    Sliders,
     ArrowUp,
     ArrowDown,
     EyeOff,
-    Moon,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -71,15 +64,20 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
+    resolveSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
+    SETTINGS_CATALOG,
+    buildModifiedJsonDiff,
+    getModifiedSettings,
     matchSettings,
     unsupportedSettingIds,
     SECTION_RESET_FIELDS,
     isSectionModified,
+    type SettingEntry,
   } from "../ui/settingsCatalog";
+  import { settingsStore } from "../stores/settingsStore";
   import {
     groupTooltip,
     sectionTooltip,
@@ -103,11 +101,7 @@
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
   import type { CodePercentageMode } from "../language/barStats";
-  import {
-    TAB_WIDTHS,
-    type DiffLayout,
-    type TabWidth,
-  } from "../ui/codeDisplay";
+  import type { DiffLayout, TabWidth } from "../ui/codeDisplay";
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
@@ -156,6 +150,9 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import SchemaSettingRow from "./settings/SchemaSettingRow.svelte";
+  import SettingsJsonInspector from "./settings/SettingsJsonInspector.svelte";
+  import SettingsJsonEditor from "./settings/SettingsJsonEditor.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -196,23 +193,44 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+  let editorMode = $state<"visual" | "json">("visual");
+  let exportedJson = $state("");
+
+  const CATALOG_BY_ID = new Map<string, SettingEntry>(
+    SETTINGS_CATALOG.map((entry) => [entry.id, entry]),
+  );
+  function entryById(id: string): SettingEntry {
+    return CATALOG_BY_ID.get(id)!;
+  }
+
+  async function openJsonEditor() {
+    editorMode = "json";
+    const exported = await settingsStore.exportJson();
+    if (exported?.json) {
+      exportedJson = exported.json;
+    } else {
+      exportedJson = JSON.stringify(modifiedJsonDiff, null, 2);
+    }
+  }
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
+      if (typeof section !== "string" || section.length === 0) return;
       query = "";
-      activeSection = section;
+      editorMode = "visual";
+      activeSection = resolveSettingsSectionId(section);
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    if (isOpen && requestedSection) {
       untrack(() => {
         query = "";
-        activeSection = requestedSection;
+        editorMode = "visual";
+        activeSection = resolveSettingsSectionId(requestedSection);
       });
     }
   });
@@ -358,14 +376,21 @@
   );
   const filter = $derived(matchSettings(query, unsupported));
   const matchedSettings = $derived(new Set(filter.settings));
+  const modifiedEntries = $derived(
+    getModifiedSettings($interfaceStore, themePreference, unsupported),
+  );
+  const modifiedIds = $derived(new Set(modifiedEntries.map((entry) => entry.id)));
+  const modifiedJsonDiff = $derived(
+    buildModifiedJsonDiff($interfaceStore, themePreference),
+  );
   const railSections = $derived(
     SETTINGS_SECTIONS.filter(
       (entry) =>
         filter.sections.includes(entry.id) &&
-        (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
+        (!modifiedOnly || isSectionModified(entry.id, $interfaceStore, themePreference)),
     ),
   );
-  const noMatches = $derived(!filter.all && railSections.length === 0);
+  const noMatches = $derived((!filter.all || modifiedOnly) && railSections.length === 0);
 
   /** Whether one control survives the filter; `data-setting` ids match the catalog. */
   // One gate for both reasons a control is not on screen: the reader filtered it
@@ -373,7 +398,9 @@
   // `hidden`, exactly as filtered rows do, so the row and its catalog entry
   // remain paired.
   const shown = (id: string): boolean =>
-    !unsupported.has(id) && (filter.all || matchedSettings.has(id));
+    !unsupported.has(id) &&
+    (filter.all || matchedSettings.has(id)) &&
+    (!modifiedOnly || modifiedIds.has(id));
 
   /**
    * Whether a group card has any row left to show. A card is a wrapper, not a
@@ -793,25 +820,17 @@
     if (!confirmed) return;
     interfaceStore.restoreUserDefaults();
     setTheme("system");
+    void settingsStore.reset();
   }
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
-    layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
-    mods: Puzzle,
+    workspace: PanelsTopLeft,
     terminal: SquareTerminal,
-    profiles: Sliders,
-    graph: GitBranch,
-    diff: FileCode,
-    analysis: FlaskConical,
-    keybindings: Keyboard,
+    code: FileCode,
     agents: Plug,
-    permissions: Lock,
-    hygiene: ShieldCheck,
-    awake: Moon,
-    updates: RefreshCw,
+    keybindings: Keyboard,
+    system: ShieldCheck,
   };
 
   const SIDEBAR_SIDE_OPTIONS = [
@@ -842,27 +861,6 @@
     order.splice(target, 0, moved);
     interfaceStore.setViewOrder(order);
   }
-
-  const GRAPH_WIDTH_OPTIONS: readonly { value: GraphWidthMode; label: string; title: string }[] = [
-    { value: "balanced", label: "Balanced", title: "Balanced width keeps commit messages prominent" },
-    { value: "wide", label: "Wide", title: "Wide graph viewport with more visible branch lanes" },
-    { value: "full", label: "Full", title: "Use all safe graph space while preserving commit details" },
-  ];
-
-  const REF_SCOPE_OPTIONS: readonly { value: RefScope; label: string; title: string }[] = [
-    {
-      value: "named",
-      label: "Named refs",
-      title:
-        "Branches, remote-tracking branches, tags and HEAD — every lane carries a name you can read",
-    },
-    {
-      value: "all",
-      label: "All refs",
-      title:
-        "Also walk custom namespaces (agent checkpoints, prefetch mirrors, CI pull refs); they are labelled by their full ref path",
-    },
-  ];
 
   const STATUS_BAR_OPTIONS: readonly { value: StatusBarMode; label: string; title: string }[] = [
     { value: "full", label: "Full", title: "Branch, changes, commit cadence and shortcut hints" },
@@ -909,26 +907,6 @@
     },
   ];
 
-  const DIFF_LAYOUT_OPTIONS: readonly { value: DiffLayout; label: string; title: string }[] = [
-    {
-      value: "unified",
-      label: "Unified",
-      title: "One column of +/- rows; best for reading long lines",
-    },
-    {
-      value: "split",
-      label: "Split",
-      title: "Old beside new; best for comparing two versions side by side",
-    },
-  ];
-
-  const TAB_WIDTH_OPTIONS: readonly { value: string; label: string; title: string }[] =
-    TAB_WIDTHS.map((width) => ({
-      value: String(width),
-      label: String(width),
-      title: `Render a tab as ${width} columns`,
-    }));
-
 </script>
 
 {#if isOpen}
@@ -956,7 +934,7 @@
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
+      class="w-full max-w-6xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
     >
       <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
         <div
@@ -1008,11 +986,37 @@
             class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
             data-size="sm"
             aria-pressed={modifiedOnly}
-            title="Show only sections modified from defaults"
+            title="Show only settings modified from defaults"
             onclick={() => (modifiedOnly = !modifiedOnly)}
           >
-            Modified
+            Modified{#if modifiedEntries.length > 0}&nbsp;({modifiedEntries.length}){/if}
           </button>
+          <div
+            role="group"
+            aria-label="Editor mode"
+            class="inline-flex items-center rounded-lg border border-edge bg-surfaceHover/40 p-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              aria-pressed={editorMode === "visual"}
+              onclick={() => (editorMode = "visual")}
+              class="px-2.5 py-1 rounded-md text-micro font-medium transition-colors {editorMode === 'visual'
+                ? 'bg-surface text-textPrimary shadow-xs'
+                : 'text-textMuted hover:text-textPrimary'}"
+            >
+              Visual
+            </button>
+            <button
+              type="button"
+              aria-pressed={editorMode === "json"}
+              onclick={() => void openJsonEditor()}
+              class="px-2.5 py-1 rounded-md text-micro font-medium transition-colors {editorMode === 'json'
+                ? 'bg-surface text-textPrimary shadow-xs'
+                : 'text-textMuted hover:text-textPrimary'}"
+            >
+              JSON
+            </button>
+          </div>
           <button
             type="button"
             class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
@@ -1048,7 +1052,7 @@
           {#each railSections as entry (entry.id)}
             {@const Icon = SECTION_ICONS[entry.id]}
             {@const active = activeSection === entry.id}
-            {@const modified = isSectionModified(entry.id, $interfaceStore)}
+            {@const modified = isSectionModified(entry.id, $interfaceStore, themePreference)}
             <button
               type="button"
               role="tab"
@@ -1077,6 +1081,13 @@
           {/if}
         </div>
 
+        {#if editorMode === "json"}
+          <SettingsJsonEditor
+            path={$settingsStore.path}
+            initialJson={exportedJson || JSON.stringify(modifiedJsonDiff, null, 2)}
+          />
+        {:else}
+        <div class="flex min-h-0 min-w-0 flex-1">
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">
         <!-- What the open page holds, outside the scroller so it stays in view
              (a sticky bar would sit under the scroller's edge fade). The pill
@@ -1123,12 +1134,15 @@
                   <h2 class="gp-surface-title">{entry.label}</h2>
                   <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
                 </div>
-                {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
+                {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore, themePreference)}
                   <button
                     type="button"
                     class="gp-btn shrink-0"
                     data-size="sm"
-                    onclick={() => interfaceStore.resetSection(SECTION_RESET_FIELDS[entry.id]!)}
+                    onclick={() => {
+                      interfaceStore.resetSection(SECTION_RESET_FIELDS[entry.id]!);
+                      if (entry.id === "appearance") setTheme("system");
+                    }}
                   >
                     <RotateCcw size={11} />
                     <span>Reset section</span>
@@ -1137,16 +1151,16 @@
               </div>
 
               {#if entry.id === "appearance"}
+                <div class="flex flex-col gap-4">
                 <AppearanceSettings
                   {shown}
-                  filtering={!filter.all}
+                  filtering={!filter.all || modifiedOnly}
                   {themePreference}
                   onTheme={setTheme}
                   {tipsStatus}
                   onResetTips={resetTips}
                   onReplayTour={replayWalkthrough}
                 />
-              {:else if entry.id === "layout"}
                 <div class="flex flex-col gap-4">
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
@@ -1375,7 +1389,8 @@
                     </div>
                   </section>
                 </div>
-              {:else if entry.id === "views"}
+                </div>
+              {:else if entry.id === "workspace"}
                 <div class="flex flex-col gap-4">
                 <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
                   <p class="text-textMuted text-micro leading-relaxed">
@@ -1472,7 +1487,6 @@
                   </div>
                 </div>
                 </div>
-              {:else if entry.id === "features"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
                     <FeatureSettings group="views" />
@@ -1490,9 +1504,8 @@
                     <FeatureSettings group="background" />
                   </div>
                 </div>
-              {:else if entry.id === "mods"}
                 <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
-                  {#if isOpen && activeSection === "mods"}
+                  {#if isOpen && activeSection === "workspace"}
                     <LazyMount load={loadModsSection} name="Mods manager" />
                   {/if}
                 </div>
@@ -1516,206 +1529,125 @@
                     {/if}
                   </div>
                 </div>
-              {:else if entry.id === "profiles"}
+              {:else if entry.id === "code"}
                 <div class="flex flex-col gap-4">
-                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
-                    {#if isOpen && activeSection === "profiles"}
-                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
-                    {#if isOpen && activeSection === "profiles"}
-                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
-                    {/if}
-                  </div>
-                </div>
-              {:else if entry.id === "graph"}
-                <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
-                    <h3 class="gp-label">Graph</h3>
-                  <div data-setting="graph-width" hidden={!shown("graph-width")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
-                    <SettingSegment
-                      ariaLabel="Graph width"
-                      options={GRAPH_WIDTH_OPTIONS}
-                      value={$interfaceStore.graphWidthMode}
-                      onselect={(mode) => interfaceStore.setGraphWidthMode(mode)}
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "graph-avatars", "github-avatars"])}>
+                    <h3 class="gp-label">Commit Graph</h3>
+                    <SchemaSettingRow
+                      entry={entryById("graph-width")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("graph-width")}
+                      onchange={(v) => interfaceStore.setGraphWidthMode(v as GraphWidthMode)}
                     />
-                  </div>
-                  <div data-setting="ref-scope" hidden={!shown("ref-scope")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Refs drawn</div>
-                    <SettingSegment
-                      ariaLabel="Refs drawn"
-                      options={REF_SCOPE_OPTIONS}
-                      value={$interfaceStore.graphRefScope}
-                      onselect={(scope) => interfaceStore.setGraphRefScope(scope)}
+                    <SchemaSettingRow
+                      entry={entryById("ref-scope")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("ref-scope")}
+                      onchange={(v) => interfaceStore.setGraphRefScope(v as RefScope)}
                     />
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Namespaces outside branches, remotes and tags — agent turn
-                      checkpoints, prefetch mirrors, CI pull refs — can add dozens of
-                      branches nothing in the UI can name. They are left out by default,
-                      and whatever is left out is named above the graph rather than
-                      silently dropped.
-                    </p>
-                  </div>
+                    <SchemaSettingRow
+                      entry={entryById("graph-avatars")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("graph-avatars")}
+                      onchange={(v) => interfaceStore.setShowGraphAvatars(Boolean(v))}
+                    />
+                    <SchemaSettingRow
+                      entry={entryById("github-avatars")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("github-avatars")}
+                      onchange={(v) => interfaceStore.setShowGithubAvatars(Boolean(v))}
+                    />
                   </section>
-                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["graph-avatars", "github-avatars"])}>
-                    <h3 class="gp-label mb-1">Authors</h3>
-                  <div data-setting="graph-avatars" hidden={!shown("graph-avatars")}>
-                    <SettingToggle
-                      label="Author avatars"
-                      description="Initial badges beside the branches in the graph."
-                      ariaLabel="Show author avatars in the commit graph"
-                      checked={$interfaceStore.showGraphAvatars}
-                      onchange={(next) => interfaceStore.setShowGraphAvatars(next)}
-                    />
-                  </div>
-                  <div data-setting="github-avatars" hidden={!shown("github-avatars")}>
-                    <SettingToggle
-                      label="Show GitHub profile pictures"
-                      description="On by default. When a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to, and loads profile pictures from avatars.githubusercontent.com. Commits made with a GitHub noreply address load their picture directly from there. Off shows initials only and makes no requests."
-                      ariaLabel="Show GitHub profile pictures for commit authors"
-                      checked={$interfaceStore.showGithubAvatars}
-                      onchange={(next) => interfaceStore.setShowGithubAvatars(next)}
-                    />
-                  </div>
-                  </section>
-                </div>
-              {:else if entry.id === "diff"}
-                <div class="flex flex-col gap-4">
                   <section
                     class="gp-card p-4 flex flex-col gap-3"
-                    hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"])}
+                    hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace", "tab-width", "preferred-editor"])}
                   >
-                    <div>
-                      <h3 class="gp-label">Opening a diff</h3>
-                      <p class="text-textMuted text-micro mt-1">
-                        These set what a diff <em>opens</em> as. The toolbar above each diff
-                        still switches the file in front of you; what changes here is where it
-                        starts, which used to reset on every file.
+                    <h3 class="gp-label">Diff & Code</h3>
+                    <SchemaSettingRow
+                      entry={entryById("diff-layout")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("diff-layout")}
+                      onchange={(v) => interfaceStore.setDiffLayout(v as DiffLayout)}
+                    />
+                    <SchemaSettingRow
+                      entry={entryById("diff-wrap")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("diff-wrap")}
+                      onchange={(v) => interfaceStore.setDiffWordWrap(Boolean(v))}
+                    />
+                    <SchemaSettingRow
+                      entry={entryById("diff-syntax")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("diff-syntax")}
+                      onchange={(v) => interfaceStore.setDiffSyntaxHighlight(Boolean(v))}
+                    />
+                    <SchemaSettingRow
+                      entry={entryById("diff-whitespace")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("diff-whitespace")}
+                      onchange={(v) => interfaceStore.setDiffIgnoreWhitespace(Boolean(v))}
+                    />
+                    <SchemaSettingRow
+                      entry={entryById("tab-width")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("tab-width")}
+                      onchange={(v) => interfaceStore.setTabWidth(Number(v) as TabWidth)}
+                    />
+                    <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
+                      <select
+                        aria-label="External editor"
+                        data-testid="preferred-editor-select"
+                        class="gp-select"
+                        value={selectedEditorSegment}
+                        onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
+                      >
+                        {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
+                          <option value={option.value}>{option.label}</option>
+                        {/each}
+                      </select>
+                      {#if selectedEditorSegment === "custom"}
+                        <div class="mt-2 space-y-1">
+                          <input
+                            type="text"
+                            aria-label="Custom editor command template"
+                            data-testid="preferred-editor-custom-input"
+                            class="gp-field w-full font-mono text-meta"
+                            placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
+                            value={customEditorTemplate}
+                            oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
+                          />
+                          <p class="text-textMuted text-micro">
+                            Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
+                          </p>
+                        </div>
+                      {/if}
+                      <p class="text-textMuted text-micro mt-1.5">
+                        Where Open in editor sends a file, at the selected line when there is
+                        one. Auto tries installed editors in order; a chosen editor that is not installed
+                        returns an error rather than substituting another.
                       </p>
                     </div>
-
-                  <div data-setting="diff-layout" hidden={!shown("diff-layout")} class="pb-1">
-                    <div class="text-textPrimary text-meta font-medium mb-2">Default layout</div>
-                    <SettingSegment
-                      ariaLabel="Default diff layout"
-                      options={DIFF_LAYOUT_OPTIONS}
-                      value={$interfaceStore.diffLayout}
-                      onselect={(layout) => interfaceStore.setDiffLayout(layout)}
-                    />
-                  </div>
-
-                  <div class="flex flex-col gap-1">
-                    <div data-setting="diff-wrap" hidden={!shown("diff-wrap")}>
-                      <SettingToggle
-                        label="Wrap long lines"
-                        description="Reflows instead of scrolling sideways. Wrapping is only offered on diffs under 4,000 rows — beyond that the rows stay fixed-height so the list can stay windowed."
-                        ariaLabel="Open diffs with word wrap on"
-                        checked={$interfaceStore.diffWordWrap}
-                        onchange={(next) => interfaceStore.setDiffWordWrap(next)}
-                      />
-                    </div>
-                    <div data-setting="diff-syntax" hidden={!shown("diff-syntax")}>
-                      <SettingToggle
-                        label="Syntax highlighting"
-                        description="Language coloring inside diff rows. Turning it off makes very large diffs cheaper to scroll."
-                        ariaLabel="Open diffs with syntax highlighting on"
-                        checked={$interfaceStore.diffSyntaxHighlight}
-                        onchange={(next) => interfaceStore.setDiffSyntaxHighlight(next)}
-                      />
-                    </div>
-                    <div data-setting="diff-whitespace" hidden={!shown("diff-whitespace")}>
-                      <SettingToggle
-                        label="Ignore whitespace"
-                        description="Hides whitespace-only changes in newly opened repositories. Staging still applies the real bytes, so a hidden change is hidden from reading, never from the commit."
-                        ariaLabel="Open repositories with whitespace-only changes ignored"
-                        checked={$interfaceStore.diffIgnoreWhitespace}
-                        onchange={(next) => interfaceStore.setDiffIgnoreWhitespace(next)}
-                      />
-                    </div>
-                  </div>
                   </section>
-
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["tab-width", "preferred-editor"])}>
-                    <h3 class="gp-label">Code display</h3>
-                  <div data-setting="tab-width" hidden={!shown("tab-width")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Tab width</div>
-                    <SettingSegment
-                      ariaLabel="Tab width"
-                      options={TAB_WIDTH_OPTIONS}
-                      value={String($interfaceStore.tabWidth)}
-                      onselect={(width) =>
-                        interfaceStore.setTabWidth(Number(width) as TabWidth)}
+                  <section
+                    class="gp-card p-4 flex flex-col gap-2"
+                    hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                  >
+                    <h3 class="gp-label">Repository Analysis</h3>
+                    <SchemaSettingRow
+                      entry={entryById("auto-github-alerts")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("auto-github-alerts")}
+                      onchange={(v) => interfaceStore.setAutoScanGithubAlerts(Boolean(v))}
                     />
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Columns a literal tab advances to, in the diff, the file viewer,
-                      blame and the conflict editor. Display only — Waylode never
-                      rewrites the bytes in the file.
-                    </p>
-                  </div>
-                  <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
-                    <select
-                      aria-label="External editor"
-                      data-testid="preferred-editor-select"
-                      class="gp-select"
-                      value={selectedEditorSegment}
-                      onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
-                    >
-                      {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
-                        <option value={option.value}>{option.label}</option>
-                      {/each}
-                    </select>
-                    {#if selectedEditorSegment === "custom"}
-                      <div class="mt-2 space-y-1">
-                        <input
-                          type="text"
-                          aria-label="Custom editor command template"
-                          data-testid="preferred-editor-custom-input"
-                          class="gp-field w-full font-mono text-meta"
-                          placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
-                          value={customEditorTemplate}
-                          oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
-                        />
-                        <p class="text-textMuted text-micro">
-                          Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
-                        </p>
-                      </div>
-                    {/if}
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Where Open in editor sends a file, at the selected line when there is
-                      one. Auto tries installed editors in order; a chosen editor that is not installed
-                      returns an error rather than substituting another.
-                    </p>
-                  </div>
+                    <SchemaSettingRow
+                      entry={entryById("auto-coverage")}
+                      prefs={$interfaceStore}
+                      hidden={!shown("auto-coverage")}
+                      onchange={(v) => interfaceStore.setAutoRunCoverage(Boolean(v))}
+                    />
                   </section>
                 </div>
-              {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
-                >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
-                  </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
-                  </div>
-                </section>
               {:else if entry.id === "keybindings"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
@@ -1723,6 +1655,16 @@
                       <KeybindingsSettings mode="editor" />
                     </div>
                   </section>
+                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
+                    {#if isOpen && activeSection === "keybindings"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
+                    {#if isOpen && activeSection === "keybindings"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
+                    {/if}
+                  </div>
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
                     <div data-setting="config-portability" hidden={!shown("config-portability")}>
                       <KeybindingsSettings mode="portability" />
@@ -2124,26 +2066,24 @@
                   </div>
                 </section>
                 </div>
-              {:else if entry.id === "permissions"}
+              {:else if entry.id === "system"}
+                <div class="flex flex-col gap-4">
                 <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
+                  active={isOpen && activeSection === "system"}
                   {shown}
-                  filtering={!filter.all}
+                  filtering={!filter.all || modifiedOnly}
                 />
-              {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
-                    {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
+                    {#if isOpen && activeSection === "system"}<HygieneDefaultsPanel />{/if}
                   </div>
-                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
+                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "system"} /></div>
                 </div>
-              {:else if entry.id === "awake"}
                 <AwakeSettings
                   {shown}
-                  filtering={!filter.all}
-                  active={isOpen && activeSection === "awake"}
+                  filtering={!filter.all || modifiedOnly}
+                  active={isOpen && activeSection === "system"}
                 />
-              {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"
                   hidden={!any(["update-check", "update-betas", "update-now"])}
@@ -2156,25 +2096,18 @@
                       <span>Last checked: {lastCheckedLabel}</span>
                     </div>
                   </div>
-                  <div data-setting="update-check" hidden={!shown("update-check")}>
-                    <SettingToggle
-                      label="Check for new releases"
-                      description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
-                      ariaLabel="Automatically check for new Waylode releases"
-                      checked={$interfaceStore.checkForUpdates}
-                      onchange={(next) => interfaceStore.setCheckForUpdates(next)}
-                    />
-                  </div>
-
-                  <div data-setting="update-betas" hidden={!shown("update-betas")}>
-                    <SettingToggle
-                      label="Include beta releases"
-                      description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
-                      ariaLabel="Include beta releases in update checks"
-                      checked={$interfaceStore.includeBetaUpdates}
-                      onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
-                    />
-                  </div>
+                  <SchemaSettingRow
+                    entry={entryById("update-check")}
+                    prefs={$interfaceStore}
+                    hidden={!shown("update-check")}
+                    onchange={(v) => interfaceStore.setCheckForUpdates(Boolean(v))}
+                  />
+                  <SchemaSettingRow
+                    entry={entryById("update-betas")}
+                    prefs={$interfaceStore}
+                    hidden={!shown("update-betas")}
+                    onchange={(v) => interfaceStore.setIncludeBetaUpdates(Boolean(v))}
+                  />
 
                   <div
                     data-setting="update-now"
@@ -2284,11 +2217,22 @@
                     </div>
                   {/if}
                 </section>
+                </div>
               {/if}
             </div>
           {/each}
         </div>
         </div>
+        <div class="hidden lg:flex min-h-0">
+          <SettingsJsonInspector
+            path={$settingsStore.path}
+            diff={modifiedJsonDiff}
+            modifiedCount={modifiedEntries.length}
+            onEditJson={() => void openJsonEditor()}
+          />
+        </div>
+        </div>
+        {/if}
       </div>
 
       <div

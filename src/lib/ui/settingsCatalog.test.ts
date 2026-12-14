@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { get } from "svelte/store";
 import {
   SETTINGS_CATALOG,
+  buildModifiedJsonDiff,
+  getModifiedSettings,
+  isSettingModified,
   matchSettings,
   unsupportedSettingIds,
   type SettingRequirement,
 } from "./settingsCatalog";
+import { interfaceStore } from "../stores/interfaceStore";
 import { SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
 
 describe("the settings catalog", () => {
@@ -72,11 +77,11 @@ describe("matchSettings", () => {
   });
 
   it("keeps a whole category when the category's own name matches", () => {
-    // Searching "graph" should hand back the Graph panel intact, not just the
+    // Searching "code" should hand back the Code & Git panel intact, not just the
     // rows that happen to repeat the word.
-    const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
-      expect.arrayContaining(graph.map((entry) => entry.id)),
+    const code = SETTINGS_CATALOG.filter((entry) => entry.section === "code");
+    expect(matchSettings("code").settings).toEqual(
+      expect.arrayContaining(code.map((entry) => entry.id)),
     );
   });
 
@@ -238,13 +243,13 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("appearance");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {
-    // "layout" matches the section by name, which keeps all of its controls —
+    // "appearance" matches the section by name, which keeps all of its controls —
     // that shortcut must still not resurrect a gated one.
-    const result = matchSettings("layout", WITHOUT_DOCK);
+    const result = matchSettings("appearance", WITHOUT_DOCK);
     expect(result.settings).not.toContain("hide-dock");
   });
 
@@ -252,5 +257,42 @@ describe("search on a host missing a capability", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
     expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+  });
+});
+
+describe("schema registry invariants and diff helpers", () => {
+  it("contains zero duplicate terminal controls inside the appearance section", () => {
+    const appearanceIds = SETTINGS_CATALOG.filter((e) => e.section === "appearance").map((e) => e.id);
+    for (const retired of [
+      "terminal-font-size",
+      "terminal-line-height",
+      "terminal-cursor-style",
+      "terminal-cursor-blink",
+      "terminal-scrollback",
+      "terminal-bell",
+      "terminal-mac-option-meta",
+    ]) {
+      expect(appearanceIds).not.toContain(retired);
+    }
+  });
+
+  it("tracks modified settings and builds a structured settings.json diff", () => {
+    const defaults = { ...get(interfaceStore) };
+    expect(getModifiedSettings(defaults, "system")).toHaveLength(0);
+    expect(buildModifiedJsonDiff(defaults, "system")).toEqual({});
+
+    const edited = { ...defaults, tabWidth: 4 as const, diffWordWrap: true };
+    const tabEntry = SETTINGS_CATALOG.find((e) => e.id === "tab-width")!;
+    expect(isSettingModified(tabEntry, edited, "system")).toBe(true);
+    const modified = getModifiedSettings(edited, "dark");
+    expect(modified.map((e) => e.id)).toEqual(
+      expect.arrayContaining(["theme", "tab-width", "diff-wrap"]),
+    );
+
+    const diff = buildModifiedJsonDiff(edited, "dark");
+    expect(diff).toMatchObject({
+      theme: { mode: "dark" },
+      interface: { tabWidth: 4, diffWordWrap: true },
+    });
   });
 });

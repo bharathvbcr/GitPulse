@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { settingsStore } from "../stores/settingsStore";
 import {
   clampSplitRatio,
   leaf,
@@ -191,11 +192,14 @@ function readRecipes(): SavedSplitRecipe[] {
   }
 }
 
-function writeRecipes(recipes: readonly SavedSplitRecipe[]): void {
+function writeRecipes(recipes: readonly SavedSplitRecipe[], syncBackend = true): void {
   try {
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(recipes));
   } catch {
     // Ignore storage failures.
+  }
+  if (syncBackend) {
+    void settingsStore.patch({ terminalSplitRecipes: recipes as unknown as unknown[] });
   }
 }
 
@@ -227,7 +231,19 @@ function createSplitRecipesStore() {
     clear(): void {
       publish([]);
     },
+    hydrateFromSettings(raw: unknown): void {
+      const clean = sanitizeSavedSplitRecipes(raw);
+      list = clean.slice(0, MAX_SAVED_SPLIT_RECIPES);
+      writeRecipes(list, false);
+      set(list);
+    },
   };
 }
 
 export const splitRecipesStore = createSplitRecipesStore();
+
+settingsStore.registerHydrator((settings) => {
+  if (Array.isArray(settings.terminalSplitRecipes)) {
+    splitRecipesStore.hydrateFromSettings(settings.terminalSplitRecipes);
+  }
+});

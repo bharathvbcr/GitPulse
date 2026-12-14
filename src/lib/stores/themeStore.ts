@@ -1,5 +1,6 @@
 import { writable } from "svelte/store";
 import { prefersReducedMotion } from "../motion/easing";
+import { settingsStore } from "./settingsStore";
 
 export type Theme = "dark" | "light";
 export type ThemePreference = "system" | Theme;
@@ -84,13 +85,16 @@ export function createThemeStore() {
     set(resolved);
   }
 
-  function apply(nextPreference: ThemePreference) {
+  function apply(nextPreference: ThemePreference, syncBackend = true) {
     preference = nextPreference;
     preferenceState.set(preference);
     // Only an explicit user selection is durable; OS flips re-resolve at
     // runtime through the listener below instead of rewriting "system" on
     // every event.
     persist(preference);
+    if (syncBackend) {
+      void settingsStore.patchKey("theme.mode", preference);
+    }
     resolveTo(preference === "system" ? systemTheme() : preference);
   }
 
@@ -118,8 +122,21 @@ export function createThemeStore() {
     },
     setTheme: (theme: Theme) => apply(theme),
     setPreference: (next: ThemePreference) => apply(next),
+    hydrateFromSettings: (next: ThemePreference) => {
+      if (next !== preference) apply(next, false);
+    },
     preference: () => preference,
   };
 }
 
 export const themeStore = createThemeStore();
+
+settingsStore.registerHydrator((settings) => {
+  const themeObj = settings.theme;
+  if (themeObj && typeof themeObj === "object" && !Array.isArray(themeObj)) {
+    const mode = (themeObj as Record<string, unknown>).mode;
+    if (mode === "system" || mode === "light" || mode === "dark") {
+      themeStore.hydrateFromSettings(mode);
+    }
+  }
+});
