@@ -170,7 +170,7 @@ pub(crate) struct HumanIssuanceLedger {
 }
 
 impl HumanIssuanceLedger {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -275,7 +275,7 @@ pub(crate) struct LedgerHumanVerifier {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl LedgerHumanVerifier {
-    pub(crate) fn new(ledger: Arc<HumanIssuanceLedger>) -> Self {
+    pub fn new(ledger: Arc<HumanIssuanceLedger>) -> Self {
         Self { ledger }
     }
 }
@@ -315,7 +315,7 @@ impl HumanIssuanceVerifier for RejectAllHumanVerifier {
 
 /// Why a mailbox call did not do what was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MailboxError {
+pub enum MailboxError {
     /// The input is not acceptable: a bad session id, request id or text.
     Invalid(String),
     /// A cap was reached.
@@ -553,7 +553,7 @@ impl ExpiredPeerNotice {
 
 /// Where one deposited message stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Delivery {
+pub enum Delivery {
     /// Waiting for a hook to take it.
     Pending,
     /// A hook took it. Not a statement that the agent read it.
@@ -807,7 +807,7 @@ impl Drop for AdvisoryLock {
 
 /// The mailbox rooted at one directory.
 #[derive(Clone)]
-pub(crate) struct Mailbox {
+pub struct Mailbox {
     root: PathBuf,
     /// Optional explicit in-memory issuance ledger (defaults to
     /// [`process_human_issuance_ledger`]).
@@ -832,7 +832,7 @@ impl std::fmt::Debug for Mailbox {
 
 impl Mailbox {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf) -> Self {
         Self {
             root,
             ledger: None,
@@ -868,7 +868,7 @@ impl Mailbox {
 
     /// The mailbox beside the notification socket, in GitPulse's configuration
     /// directory.
-    pub(crate) fn at_default() -> Result<Self, MailboxError> {
+    pub fn at_default() -> Result<Self, MailboxError> {
         crate::tool_config::default_config_dir()
             .map(|dir| Self {
                 root: dir.join("agent-mailbox"),
@@ -2121,7 +2121,7 @@ impl Mailbox {
     }
 
     /// Where a deposited message stands.
-    pub(crate) fn status(&self, session: &str, request_id: &str) -> Delivery {
+    pub fn status(&self, session: &str, request_id: &str) -> Delivery {
         let Ok(dir) = self.session_path(session) else {
             return Delivery::Absent;
         };

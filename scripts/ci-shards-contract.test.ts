@@ -267,9 +267,9 @@ describe("ci shards contract", () => {
 
   it("runs nothing in the macOS archive that compiles or reads an unpacked build output on a shard", () => {
     const root = new URL("../", import.meta.url);
-    const tracked = execFileSync("git", ["ls-files", "src-tauri"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean);
+    const tracked = execFileSync("git", ["ls-files", "src-tauri", "crates"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean);
     const sources = tracked
-      .filter((path) => /^src-tauri\/(src|tests)\/.*\.rs$/.test(path))
+      .filter((path) => /^(?:src-tauri|crates\/waylode-core|crates\/waylode-cli)\/(src|tests)\/.*\.rs$/.test(path))
       .map((path) => ({ path, text: read(path) }));
     expect(sources.length, "the scan found the src-tauri sources").toBeGreaterThan(500);
     const packed = /\n\s+tar -cf tauri-gen-macos\.tar -C src-tauri ([^\n]+)/.exec(jobText(ci, "rust-build-macos"))?.[1]?.trim().split(/\s+/) ?? [];

@@ -30,7 +30,7 @@ pub(super) struct InputFeed<'a> {
 }
 
 impl<'a> InputFeed<'a> {
-    pub(super) fn new(pipe: Option<ChildStdin>, bytes: &'a [u8]) -> io::Result<Self> {
+    pub fn new(pipe: Option<ChildStdin>, bytes: &'a [u8]) -> io::Result<Self> {
         if let Some(pipe) = &pipe {
             nonblocking(pipe)?;
         }
@@ -77,7 +77,7 @@ impl<'a> InputFeed<'a> {
         self.pipe = None;
     }
 
-    pub(super) fn finish(self) -> Result<(), String> {
+    pub fn finish(self) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -182,7 +182,7 @@ impl OutputDrains {
             cursors[0] = 0;
         }
     }
-    pub(super) fn new(
+    pub fn new(
         stdout: Option<ChildStdout>,
         stderr: Option<ChildStderr>,
         cap: usize,
@@ -238,7 +238,7 @@ impl OutputDrains {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, deadline: Instant) -> (Drained, Drained) {
+    pub fn finish(mut self, deadline: Instant) -> (Drained, Drained) {
         loop {
             // Read before checking time: a descheduled waiter must still
             // consume available bytes and observe EOF when it resumes.

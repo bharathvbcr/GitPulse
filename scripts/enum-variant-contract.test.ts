@@ -457,25 +457,30 @@ interface RustEnum {
   tag?: string;
 }
 
-function rustEnums(root = RUST_ROOT): Map<string, RustEnum> {
+const CORE_RUST_ROOT = fileURLToPath(new URL("../crates/waylode-core/src/", import.meta.url));
+
+function rustEnums(root?: string): Map<string, RustEnum> {
+  const roots = root ? [root] : [RUST_ROOT, CORE_RUST_ROOT];
   const found = new Map<string, RustEnum>();
-  for (const { source } of readTree(root, [".rs"])) {
-    for (const match of source.matchAll(/((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{/g)) {
-      // `Deserialize` does not contain `Serialize` (capital S), so both are named.
-      if (!/\b(?:Serialize|Deserialize)\b/.test(match[1])) continue;
-      const rule = /rename_all\s*=\s*"([^"]+)"/.exec(match[1])?.[1];
-      const tag = /\btag\s*=\s*"([^"]+)"/.exec(match[1])?.[1];
-      const body = balanced(source, match.index ?? 0);
-      const unit: string[] = [];
-      const withData: string[] = [];
-      for (const variant of body.matchAll(/^\s*([A-Z]\w*)(\s*[({])?/gm)) {
-        // An internally tagged enum puts every variant's name in the tag
-        // field as a plain string, so all of them are compared as unit
-        // variants regardless of the data they carry alongside.
-        const carriesData = Boolean(variant[2]) && tag === undefined;
-        (carriesData ? withData : unit).push(serializedName(variant[1], rule));
+  for (const r of roots) {
+    for (const { source } of readTree(r, [".rs"])) {
+      for (const match of source.matchAll(/((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{/g)) {
+        // `Deserialize` does not contain `Serialize` (capital S), so both are named.
+        if (!/\b(?:Serialize|Deserialize)\b/.test(match[1])) continue;
+        const rule = /rename_all\s*=\s*"([^"]+)"/.exec(match[1])?.[1];
+        const tag = /\btag\s*=\s*"([^"]+)"/.exec(match[1])?.[1];
+        const body = balanced(source, match.index ?? 0);
+        const unit: string[] = [];
+        const withData: string[] = [];
+        for (const variant of body.matchAll(/^\s*([A-Z]\w*)(\s*[({])?/gm)) {
+          // An internally tagged enum puts every variant's name in the tag
+          // field as a plain string, so all of them are compared as unit
+          // variants regardless of the data they carry alongside.
+          const carriesData = Boolean(variant[2]) && tag === undefined;
+          (carriesData ? withData : unit).push(serializedName(variant[1], rule));
+        }
+        found.set(match[2], { unit, withData, tag });
       }
-      found.set(match[2], { unit, withData, tag });
     }
   }
   return found;

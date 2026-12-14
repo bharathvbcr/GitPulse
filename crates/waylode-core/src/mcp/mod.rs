@@ -51,7 +51,7 @@ pub mod devmap_parity;
 mod git_argv_injection_tests;
 #[cfg(test)]
 mod handoff_tests;
-pub(crate) mod handoff_tools;
+pub mod handoff_tools;
 pub mod inspector;
 #[cfg(test)]
 mod kickoff_placement_tests;
@@ -16632,7 +16632,10 @@ mod tests {
                     "devmap_parity.rs",
                     production(include_str!("devmap_parity.rs")),
                 ),
-                ("bin/waylode-mcp.rs", include_str!("../../../waylode-cli/src/mcp_bin.rs")),
+                (
+                    "bin/waylode-mcp.rs",
+                    include_str!("../../../waylode-cli/src/mcp_bin.rs"),
+                ),
             ] {
                 for needle in [
                     "handle_tool_call(",

@@ -49,7 +49,7 @@ const DEFINITIVE: &[&str] = &[
 /// How the observed process ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ObservedExit {
+pub struct ObservedExit {
     pub exit_code: Option<i32>,
     pub signal: String,
     pub error: Option<String>,
@@ -70,7 +70,7 @@ impl From<&TerminalExitPayload> for ObservedExit {
 /// Everything one native observer has seen of its run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Observed {
+pub struct Observed {
     pub run_id: String,
     pub owner: String,
     pub session: String,
@@ -179,10 +179,7 @@ fn finish(
 /// Brings the store up to date with `observed`: the start alone while the
 /// process runs, the ending once it has one. Returns every response written,
 /// for the caller to announce.
-pub(super) fn apply(
-    store: &StoreCall<'_>,
-    observed: &Observed,
-) -> Result<Vec<Value>, WorkbenchError> {
+pub fn apply(store: &StoreCall<'_>, observed: &Observed) -> Result<Vec<Value>, WorkbenchError> {
     let mut written = Vec::new();
     if observed.exit.is_none() && observed.spawn_failure.is_none() {
         record_start(store, observed, &mut written)?;
@@ -203,7 +200,7 @@ fn journal_dir(state: &WorkbenchState) -> Result<PathBuf, WorkbenchError> {
 /// Durably keeps an observation the store would not take: synced temporary
 /// file, rename, synced directory. One file per run; a later observation of
 /// the same run replaces an earlier one, because it contains it.
-pub(super) fn journal(state: &WorkbenchState, observed: &Observed) -> Result<(), String> {
+pub fn journal(state: &WorkbenchState, observed: &Observed) -> Result<(), String> {
     if !super::is_record_id(&observed.run_id) {
         return Err(format!(
             "run id {:?} cannot name a receipt",
@@ -241,7 +238,7 @@ pub(super) fn journal(state: &WorkbenchState, observed: &Observed) -> Result<(),
 }
 
 /// Removes a run's journaled observation once the store holds it.
-pub(super) fn retire(state: &WorkbenchState, run_id: &str) {
+pub fn retire(state: &WorkbenchState, run_id: &str) {
     if !super::is_record_id(run_id) {
         return;
     }

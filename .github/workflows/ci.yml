@@ -511,7 +511,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-linux-shard-${{ matrix.shard }}
-          path: src-tauri/target/nextest/ci/junit.xml
+          path: target/nextest/ci/junit.xml
           if-no-files-found: error
 
   rust-test-linux-extras:
@@ -662,7 +662,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: .
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -800,7 +800,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-windows-shard-${{ matrix.shard }}
-          path: src-tauri/target/nextest/ci/junit.xml
+          path: target/nextest/ci/junit.xml
           if-no-files-found: error
 
   rust-test-windows-extras:
@@ -825,7 +825,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: .
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1144,7 +1144,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-macos-shard-${{ matrix.shard }}
-          path: src-tauri/target/nextest/ci/junit.xml
+          path: target/nextest/ci/junit.xml
           if-no-files-found: error
 
   # What nextest does not run, once: doctests, the worktree crate and the
@@ -1384,7 +1384,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: .
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
@@ -1421,7 +1421,7 @@ jobs:
       - name: Verify waylode-ptyd Release Symbols
         if: matrix.platform == 'ubuntu-22.04-arm'
         shell: bash
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
+        run: node scripts/check-ptyd-release.mjs --binary target/release/waylode-ptyd
 
   # go/ is GitPulse's Go import of the shared Gusset engine. Its go.mod
   # replaces DevCouncil and gusset with ../../DevCouncil and ../../gusset, so

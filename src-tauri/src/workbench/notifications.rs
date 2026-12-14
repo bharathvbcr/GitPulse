@@ -63,6 +63,52 @@ pub(super) struct Coordinator {
     sender: mpsc::SyncSender<Event>,
     status: Arc<Mutex<Status>>,
 }
+
+impl waylode_core::workbench::NativeNotificationsHost for Coordinator {
+    fn wake(&self) {
+        let _ = self.sender.try_send(Event::Wake);
+    }
+
+    fn native_request(
+        &self,
+        host: &WorkbenchState,
+        method: &str,
+        input: &str,
+    ) -> Result<serde_json::Value, WorkbenchError> {
+        self.handle_native_request(host, method, input)
+    }
+}
+
+impl Coordinator {
+    fn handle_native_request(
+        &self,
+        host: &WorkbenchState,
+        method: &str,
+        _input: &str,
+    ) -> Result<serde_json::Value, WorkbenchError> {
+        let _ = host;
+        let available = self
+            .status
+            .lock()
+            .map_err(|_| WorkbenchError::new("worker_error", "Notification status lock failed."))?
+            .available;
+        if available {
+            let authorization =
+                platform::authorization(method == "notifications.native.authorize")?;
+            let mut status = self.status.lock().map_err(|_| {
+                WorkbenchError::new("worker_error", "Notification status lock failed.")
+            })?;
+            status.authorization = authorization;
+        }
+        let current = self
+            .status
+            .lock()
+            .map_err(|_| WorkbenchError::new("worker_error", "Notification status lock failed."))?
+            .clone();
+        serde_json::to_value(current)
+            .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))
+    }
+}
 pub(super) enum Event {
     Wake,
     /// macOS notification center delivers this. Other targets never construct
@@ -520,7 +566,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
         sender: sender.clone(),
         status: status.clone(),
     };
-    if host.0.notifications.set(coordinator).is_err() {
+    if host.0.notifications.set(Arc::new(coordinator)).is_err() {
         return;
     }
     let installed = platform::install(sender, status.clone());
@@ -1098,27 +1144,7 @@ pub(super) fn native_request(
             "Native notifications require the desktop application.",
         )
     })?;
-    let available = coordinator
-        .status
-        .lock()
-        .map_err(|_| WorkbenchError::new("worker_error", "Notification status lock failed."))?
-        .available;
-    if available {
-        {
-            let authorization =
-                platform::authorization(method == "notifications.native.authorize")?;
-            let mut status = coordinator.status.lock().map_err(|_| {
-                WorkbenchError::new("worker_error", "Notification status lock failed.")
-            })?;
-            status.authorization = authorization;
-        }
-    }
-    let current = coordinator
-        .status
-        .lock()
-        .map_err(|_| WorkbenchError::new("worker_error", "Notification status lock failed."))?
-        .clone();
-    serde_json::to_value(current).map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))
+    coordinator.native_request(host, method, input)
 }
 
 #[cfg(test)]

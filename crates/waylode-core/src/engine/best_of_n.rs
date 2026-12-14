@@ -981,7 +981,7 @@ fn parse_numstat_into(stdout: &str, files: &mut HashSet<String>, totals: &mut Di
     }
 }
 
-fn shared_coordinator() -> &'static BestOfNCoordinator {
+pub fn shared_coordinator() -> &'static BestOfNCoordinator {
     static COORDINATOR: OnceLock<BestOfNCoordinator> = OnceLock::new();
     COORDINATOR.get_or_init(BestOfNCoordinator::new)
 }

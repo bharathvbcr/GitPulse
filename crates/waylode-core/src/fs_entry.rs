@@ -15,7 +15,7 @@ mod private_group;
 /// compares bytes, and the cut it returns sits in front of a tail that matched
 /// ASCII bytes, so it is always a character boundary. `suffix` must be ASCII;
 /// anything else never matches.
-pub(crate) fn strip_suffix_ascii_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+pub fn strip_suffix_ascii_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
     let cut = text.len().checked_sub(suffix.len())?;
     if !suffix.is_ascii() || !text.as_bytes()[cut..].eq_ignore_ascii_case(suffix.as_bytes()) {
         return None;

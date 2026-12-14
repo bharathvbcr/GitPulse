@@ -23,7 +23,7 @@ import { FAIL_VERDICTS, NARROWED_VERDICTS, PASS_VERDICTS } from "../src/lib/prov
  */
 // `fileURLToPath`, never `URL.pathname`: on Windows the latter yields
 // "/D:/a/..." and joining it back onto a path produces "D:\D:\a\...".
-const RUST_ROOT = fileURLToPath(new URL("../src-tauri/src/", import.meta.url));
+const RUST_ROOT = fileURLToPath(new URL("../crates/waylode-core/src/", import.meta.url));
 const KNOWN = new Set([...PASS_VERDICTS, ...FAIL_VERDICTS, ...NARROWED_VERDICTS]);
 
 function rustFiles(dir: string): string[] {

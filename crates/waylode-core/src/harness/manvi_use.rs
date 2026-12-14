@@ -92,7 +92,7 @@ pub struct ManviStatus {
     pub selection: Option<Value>,
     /// The same selection, typed, for the host's own use; never serialized.
     #[serde(skip)]
-    pub(crate) typed: Option<ModelSelection>,
+    pub typed: Option<ModelSelection>,
 }
 
 impl ManviStatus {
@@ -210,7 +210,7 @@ pub(crate) const NOT_CHOSEN_DETAIL: &str = "Manvi's model has not been chosen ye
 /// diffs to the Claude API for a person who never picked it. The fields still
 /// say what Manvi would run, but no selection is offered, so every reader
 /// falls back to GitPulse's own loopback client and its consent dialog.
-pub(crate) fn present(status: &UseStatus) -> ManviStatus {
+pub fn present(status: &UseStatus) -> ManviStatus {
     if status.provider_from == PROVIDER_FROM_DEFAULT {
         return ManviStatus {
             state: "not_chosen".into(),

@@ -348,7 +348,7 @@ fn refusal(rule: &str, target: &str, reason: String) -> Box<super::PolicyVerdict
 
 /// The key the review gate setting is stored under: the repository's
 /// canonical common Git directory, shared by every linked worktree.
-pub(crate) fn common_dir(repo: &Path) -> Result<String, CommandError> {
+pub fn common_dir(repo: &Path) -> Result<String, CommandError> {
     let dir = git_cli::resolve_git_common_dir(repo)?;
     let dir = dir.canonicalize().unwrap_or(dir);
     Ok(dir.to_string_lossy().into_owned())

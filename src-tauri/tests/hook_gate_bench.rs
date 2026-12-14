@@ -30,7 +30,7 @@
 
 #![cfg(target_os = "macos")]
 
-#[path = "../src/test_support/env.rs"]
+#[path = "../../crates/waylode-core/src/test_support/env.rs"]
 mod hermetic_env;
 
 use std::io::Write;

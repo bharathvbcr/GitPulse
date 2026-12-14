@@ -46,7 +46,7 @@ pub(super) struct ScratchDir {
 }
 
 impl ScratchDir {
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self {
             path: Mutex::new(Some(path)),
         }

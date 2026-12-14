@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
  * the terminal at all. A single import would reverse that quietly, so the
  * direction is asserted rather than assumed.
  */
-const SRC = fileURLToPath(new URL("../src-tauri/src", import.meta.url));
+const SRC = fileURLToPath(new URL("../crates/waylode-core/src", import.meta.url));
 
 function rustFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((entry) => {

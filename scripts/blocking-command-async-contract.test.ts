@@ -16,8 +16,8 @@ import { describe, expect, it } from "vitest";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const OFF_THE_GUI_THREAD: { file: string; command: string }[] = [
-  { file: "src-tauri/src/logging.rs", command: "cmd_diagnostic_log_tail" },
-  { file: "src-tauri/src/daemon_lock.rs", command: "cmd_daemon_status" },
+  { file: "src-tauri/src/core_commands.rs", command: "cmd_diagnostic_log_tail" },
+  { file: "src-tauri/src/core_commands.rs", command: "cmd_daemon_status" },
 ];
 
 function attributeOf(source: string, command: string): string {

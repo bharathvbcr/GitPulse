@@ -103,7 +103,7 @@ describe("the frontend reaches the write from one place", () => {
 
 describe("the backend exposes the write to the webview only", () => {
   it("no MCP source, snapshot or resource names it", () => {
-    for (const file of sources("src-tauri/src/mcp", () => true)) {
+    for (const file of sources("crates/waylode-core/src/mcp", () => true)) {
       expect(read(file), `${file} must not reach the commit-graph writer`).not.toMatch(
         /commit_graph_write|commit-graph write/,
       );
@@ -112,7 +112,7 @@ describe("the backend exposes the write to the webview only", () => {
 
   it("neither ingest, hooks, the timers nor the harness name it", () => {
     for (const dir of ["ingest", "hooks", "harness", "terminal", "alerts", "insights"]) {
-      for (const file of sources(`src-tauri/src/${dir}`, (name) => name.endsWith(".rs") && !isTest(name))) {
+      for (const file of sources(`crates/waylode-core/src/${dir}`, (name) => name.endsWith(".rs") && !isTest(name))) {
         expect(read(file), `${file} must not reach the commit-graph writer`).not.toMatch(
           /commit_graph_write|CommitGraphWrite/,
         );
@@ -136,7 +136,7 @@ describe("the backend exposes the write to the webview only", () => {
   });
 
   it("the writer and its argv name no git config write", () => {
-    const writer = read("src-tauri/src/engine/git_writer.rs");
+    const writer = read("crates/waylode-core/src/engine/git_writer.rs");
     const argv = /COMMIT_GRAPH_WRITE_ARGV: \[&str; \d+\] = \[([^\]]*)\]/.exec(writer);
     expect(argv?.[1].replace(/\s+/g, "")).toBe(
       '"git","commit-graph","write","--reachable","--changed-paths",',
@@ -157,7 +157,7 @@ describe("the backend exposes the write to the webview only", () => {
   });
 
   it("the writer never deletes a lock file", () => {
-    const writer = read("src-tauri/src/engine/git_writer.rs");
+    const writer = read("crates/waylode-core/src/engine/git_writer.rs");
     const start = writer.indexOf("const COMMIT_GRAPH_LOCKS");
     const end = writer.indexOf("fn commit_graph_lock_remedy");
     expect(start).toBeGreaterThan(0);
@@ -167,7 +167,7 @@ describe("the backend exposes the write to the webview only", () => {
   });
 
   it("the write runs with lazy fetch off, and a partial clone is refused first", () => {
-    const writer = read("src-tauri/src/engine/git_writer.rs");
+    const writer = read("crates/waylode-core/src/engine/git_writer.rs");
     expect(fnBody(writer, "commit_graph_write_run")).toContain("without_lazy_fetch(");
     expect(fnBody(writer, "commit_graph_write_refusal")).toContain("is_partial_clone(");
     expect(fnBody(writer, "commit_graph_write_plan_with")).toContain("commit_graph_write_refusal(");

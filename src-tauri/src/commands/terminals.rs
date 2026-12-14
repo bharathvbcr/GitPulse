@@ -466,7 +466,7 @@ pub async fn cmd_terminal_kill(
     })
     .await?;
     if outcome == crate::terminal::KillOutcome::Killed && ledger.mark_user_closed(&session_id) {
-        crate::terminal_gui::emit_session_ledger_view(ledger, &app);
+        crate::terminal_gui::emit_session_ledger_view(&ledger, &app);
     }
     Ok(outcome)
 }

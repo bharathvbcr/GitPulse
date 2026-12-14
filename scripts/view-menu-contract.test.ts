@@ -18,7 +18,7 @@ import { nativeTabMenuId, REGISTERED_VIEWS } from "../src/lib/views/viewRegistry
  * cannot be missed", but nothing called it: the Rust ids are hand-written
  * constants. This asserts the correspondence the helper implied.
  */
-const actions = readFileSync(new URL("../src-tauri/src/desktop/actions.rs", import.meta.url), "utf8");
+const actions = readFileSync(new URL("../crates/waylode-core/src/desktop/actions.rs", import.meta.url), "utf8");
 const menu = readFileSync(new URL("../src-tauri/src/desktop/menu.rs", import.meta.url), "utf8");
 
 /**

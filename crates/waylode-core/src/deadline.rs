@@ -214,7 +214,7 @@ pub(crate) mod tests {
     pub(crate) struct ExpireAfterChecks;
 
     impl ExpireAfterChecks {
-        pub(crate) fn new(checks: usize) -> Self {
+        pub fn new(checks: usize) -> Self {
             FORCED_AFTER.with(|c| c.set(Some(checks)));
             Self
         }

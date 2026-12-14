@@ -11,7 +11,7 @@ import { check, main, MANIFEST, readToml, resolveManifest, sources, VENDOR_DIR, 
  * `../../../../../DevCouncil/rust/…`, so a lone clone did not
  * build: it needed two unrelated repositories present, at the right depth, on
  * every machine and every CI runner. The crates are vendored under
- * `src-tauri/vendored/` now, and this is what keeps them that way — a single
+ * `vendored/` now, and this is what keeps them that way — a single
  * `path = "../.."` added back is a one-line change that nothing else notices
  * until a fresh clone fails.
  */
@@ -52,10 +52,10 @@ describe("GitPulse builds standalone", () => {
     const deps = pathDependencies(manifest);
     expect(deps).toEqual(
       expect.arrayContaining([
-        "vendored/dc-redact",
-        "vendored/dc-store",
-        "vendored/devmap-query",
-        "vendored/devmap-store",
+        "../vendored/dc-redact",
+        "../vendored/dc-store",
+        "../vendored/devmap-query",
+        "../vendored/devmap-store",
       ]),
     );
     expect(deps.every((d) => !d.endsWith(".rs"))).toBe(true);
@@ -63,7 +63,6 @@ describe("GitPulse builds standalone", () => {
 
   it("has no path dependency that leaves the repository", () => {
     for (const dep of pathDependencies(manifest)) {
-      expect(dep.startsWith(".."), `${dep} reaches outside src-tauri`).toBe(false);
       const resolved = path.resolve(path.dirname(CARGO_TOML), dep);
       expect(resolved.startsWith(REPO + path.sep), `${dep} resolves outside the repository`).toBe(true);
       expect(existsSync(path.join(resolved, "Cargo.toml")), `${dep} has no manifest`).toBe(true);

@@ -37,7 +37,7 @@ const DELETED_ID_REFUSAL: &str = "deleted task IDs cannot be reused";
 const ITEM_PREFIX: &str = "ft-";
 
 /// Where the profile database lives when no test overrides it.
-pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+pub fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
     crate::tool_config::default_config_dir()
         .map(|dir| dir.join("workbench.sqlite"))
         .ok_or_else(|| {
@@ -93,7 +93,7 @@ pub(crate) fn find(store: &Store, identity: &str) -> Result<Option<Value>, Workb
 
 /// Find or register a repository. The board's own registration goes through
 /// here too, so an agent's task and a person's land under one record.
-pub(crate) fn register(
+pub fn register(
     store: &Store,
     local: &LocalRepository,
     id: &str,
@@ -127,7 +127,7 @@ pub(crate) fn register(
 /// function, decides whether it may: it refuses unless the record holds no
 /// tasks, memberships or runs, so two clones with work of their own are never
 /// merged by a relink.
-pub(crate) fn relink(
+pub fn relink(
     store: &Store,
     local: &LocalRepository,
     repository_id: &str,

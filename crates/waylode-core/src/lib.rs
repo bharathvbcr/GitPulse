@@ -5,11 +5,11 @@
 //! dependencies. Desktop-only capabilities integrate through explicit traits
 //! and hook callbacks registered by `src-tauri` at startup.
 
+pub mod acp;
 #[cfg(test)]
 mod adv_b2073_tests;
 #[cfg(all(test, unix))]
 mod adv_w3gb2_tests;
-pub mod acp;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]

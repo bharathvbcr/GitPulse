@@ -20,7 +20,7 @@ import { FLEET_ACTION_ID } from "../src/lib/desktop/nativeActions";
 const repo = (relative: string): string =>
   readFileSync(new URL(`../${relative}`, import.meta.url), "utf8");
 
-const actions = repo("src-tauri/src/desktop/actions.rs");
+const actions = repo("crates/waylode-core/src/desktop/actions.rs");
 const menu = repo("src-tauri/src/desktop/menu.rs");
 const nativeActions = repo("src/lib/desktop/nativeActions.ts");
 const tabBar = repo("src/lib/components/RepoTabBar.svelte");

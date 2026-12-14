@@ -99,7 +99,7 @@ pub(crate) struct EventFilter {
 }
 
 impl EventFilter {
-    pub(crate) fn new(
+    pub fn new(
         root: Option<&Path>,
         internal_roots: Vec<PathBuf>,
         root_mode: RecursiveMode,

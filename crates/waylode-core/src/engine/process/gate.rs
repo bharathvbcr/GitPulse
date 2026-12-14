@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// and matcher both go through this constant, so the two sides of the
 /// stringly-typed seam cannot drift apart silently; the regression test
 /// additionally pins the whole behavior end to end.
-pub(crate) const TIMEOUT_MARKER: &str = " timed out after ";
+pub const TIMEOUT_MARKER: &str = " timed out after ";
 
 /// The phrase a [`Refusal::Refused`] or [`Refusal::Shed`] error carries, and
 /// the only thing [`is_deferred_under_load`] matches. A deferral is the app
@@ -42,7 +42,7 @@ pub(super) fn strip_code_prefix(err: &str) -> &str {
 /// program and subcommand, never a path or a quote), [`DEFERRED_MARKER`], then
 /// the wait as `<seconds>s:`. The label ends at the FIRST marker, so a hostile
 /// path that carries a complete refusal later in the text cannot qualify.
-pub(crate) fn is_deferred_under_load(err: &str) -> bool {
+pub fn is_deferred_under_load(err: &str) -> bool {
     let body = strip_code_prefix(err);
     let Some((label, after)) = body.split_once(DEFERRED_MARKER) else {
         return false;
@@ -62,7 +62,7 @@ pub(crate) fn is_deferred_under_load(err: &str) -> bool {
 
 /// True when `err` is a child that never got a concurrency slot inside its
 /// own deadline — as opposed to one that started and then ran out of time.
-pub(crate) fn is_slot_wait_timeout(err: &str) -> bool {
+pub fn is_slot_wait_timeout(err: &str) -> bool {
     err.contains(TIMEOUT_MARKER) && err.contains(SLOT_WAIT_SUFFIX)
 }
 
@@ -250,7 +250,7 @@ const SPAWN_LIMIT_CEILING: usize = 16;
 /// because the gate could not tell the two apart. The class is the answer to
 /// "what may be refused": a refresh can be deferred, a click must not be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Admission {
+pub enum Admission {
     /// A user action: a mutation behind the command guard. Concurrency-limited
     /// only. It never waits for, and never spends, a rate token, so no amount
     /// of refresh traffic can refuse the action that caused it.
@@ -423,7 +423,7 @@ pub(in crate::engine::process) fn marked_repo_is_none() -> bool {
 /// The class the current thread's spawns are admitted under. A new thread
 /// starts in [`thread_default_admission`]; a body that hops threads carries
 /// this value across with [`with_admission`].
-pub(crate) fn current_admission() -> Admission {
+pub fn current_admission() -> Admission {
     ADMISSION.get()
 }
 
@@ -440,7 +440,7 @@ pub fn current_admission_name() -> &'static str {
 /// at UTILITY QoS for the span (macOS; see `pools::UtilityScope`). The class is
 /// the one decision about whether work may be starved, so it drives the
 /// thread's scheduling class as well as the children's ([`runs_in_background_band`]).
-pub(crate) fn with_admission<T>(class: Admission, body: impl FnOnce() -> T) -> T {
+pub fn with_admission<T>(class: Admission, body: impl FnOnce() -> T) -> T {
     let previous = ADMISSION.replace(class);
     let _restore = std::mem::DropGuard::new(previous, |prev| {
         ADMISSION.set(prev);
@@ -481,7 +481,7 @@ pub(in crate::engine::process) fn current_spawn_source() -> &'static str {
 /// Runs `body` with its spawns attributed to `source` (a fixed call-site name,
 /// never user data), restoring the previous source on return, error and
 /// unwinding. The innermost scope wins.
-pub(crate) fn with_spawn_source<T>(source: &'static str, body: impl FnOnce() -> T) -> T {
+pub fn with_spawn_source<T>(source: &'static str, body: impl FnOnce() -> T) -> T {
     let _restore = std::mem::DropGuard::new(SPAWN_SOURCE.replace(source), |prev| {
         SPAWN_SOURCE.set(prev);
     });
@@ -547,7 +547,7 @@ pub(crate) fn with_disk_only_answer<T>(answer: bool, body: impl FnOnce() -> T) -
 /// never makes a spawn cheaper: the slot and rate budgets still apply. The
 /// caller must only spawn one read-only check inside it, never a scan: any
 /// other spawn on the same thread inside the body would be admitted too.
-pub(crate) fn with_disk_relief<T>(body: impl FnOnce() -> T) -> T {
+pub fn with_disk_relief<T>(body: impl FnOnce() -> T) -> T {
     let _restore = std::mem::DropGuard::new(DISK_RELIEF.replace(true), |prev| {
         DISK_RELIEF.set(prev);
     });
@@ -585,7 +585,7 @@ pub(super) fn with_exec_probe<T>(body: impl FnOnce() -> T) -> T {
 /// sees it: a devmap read that spawns git of its own (a stacked lane) has to
 /// bound itself, as `devmap::cli`'s read budget does. Not for anything that
 /// runs git, or whose rate is not otherwise bounded.
-pub(crate) fn with_unmetered_spawn_rate<T>(body: impl FnOnce() -> T) -> T {
+pub fn with_unmetered_spawn_rate<T>(body: impl FnOnce() -> T) -> T {
     let _restore = std::mem::DropGuard::new(UNMETERED.replace(true), |prev| {
         UNMETERED.set(prev);
     });
@@ -595,7 +595,7 @@ pub(crate) fn with_unmetered_spawn_rate<T>(body: impl FnOnce() -> T) -> T {
 /// A deferral for a refusal that is not the git budget's: the same sentence
 /// shape and typed kind every reader of a deferral matches on
 /// ([`is_deferred_under_load`]), with `why` naming what refused.
-pub(crate) fn deferred_under_load_error(label: &str, waited: Duration, why: &str) -> CommandError {
+pub fn deferred_under_load_error(label: &str, waited: Duration, why: &str) -> CommandError {
     CommandError::typed(
         crate::ipc_error::IpcErrorKind::DeferredUnderLoad,
         format!(
@@ -626,7 +626,7 @@ fn pressure_refusal(class: Admission) -> Option<Refusal> {
 /// The advisory a spawn result carries when the host is shedding any class:
 /// the gate's own verdict (`pressure_refusal`), so the notice and the refusals
 /// cannot disagree. `None` when neither class would be refused.
-pub(crate) fn load_warning() -> Option<String> {
+pub fn load_warning() -> Option<String> {
     let refusal = pressure_refusal(Admission::Background)
         .or_else(|| pressure_refusal(Admission::Reactive))?;
     Some(match refusal {
@@ -642,7 +642,7 @@ pub(crate) fn load_warning() -> Option<String> {
 /// For a caller that must decide before it starts work: it asks the gate's own
 /// judgement, so "the work waits" and "its checks would be refused" cannot
 /// disagree.
-pub(crate) fn background_deferral_cause() -> Option<&'static str> {
+pub fn background_deferral_cause() -> Option<&'static str> {
     match with_disk_relief(|| pressure_refusal(Admission::Background)) {
         Some(Refusal::Pressure { cause, .. }) => Some(
             cause
@@ -656,7 +656,7 @@ pub(crate) fn background_deferral_cause() -> Option<&'static str> {
 /// Applies the spawn gate's host-load shedding verdict to an in-process read
 /// before it starts work, keeping `sysload::shed` single-owned in
 /// [`pressure_refusal`].
-pub(crate) fn check_in_process_admission(label: &str) -> Result<(), CommandError> {
+pub fn check_in_process_admission(label: &str) -> Result<(), CommandError> {
     #[cfg(test)]
     if super::runner::forced_deferral_active() {
         return Err(refusal_message(label, Refusal::Shed));
@@ -696,7 +696,7 @@ pub fn carry_admission<T>(body: impl FnOnce() -> T) -> impl FnOnce() -> T {
 }
 
 /// Applies only inside a synchronous blocking operation.
-pub(crate) fn with_background_processes<T>(body: impl FnOnce() -> T) -> T {
+pub fn with_background_processes<T>(body: impl FnOnce() -> T) -> T {
     with_admission(Admission::Background, body)
 }
 
@@ -709,7 +709,7 @@ pub(crate) fn mark_interactive() {
 
 /// [`mark_interactive`] for a mutation on `repo_path`, which also names the
 /// repository whose follow-up refresh [`run_command_scope`] credits.
-pub(crate) fn mark_user_action(repo_path: &str) {
+pub fn mark_user_action(repo_path: &str) {
     mark_interactive();
     let repo = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
     MARKED_REPO.with(|slot| *slot.borrow_mut() = Some(repo));
@@ -730,7 +730,7 @@ pub(crate) fn mark_user_action(repo_path: &str) {
 ///   frontend asks for next is admitted like the action that caused it,
 ///   rather than deferred behind the refresh traffic the action itself set
 ///   off. See [`POST_ACTION_CREDIT_SPAWNS`].
-pub(crate) fn run_command_scope<T>(
+pub fn run_command_scope<T>(
     body: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let _scope = std::mem::DropGuard::new(
@@ -822,7 +822,7 @@ pub(super) fn grant_post_action_credit(repo: &Path, now: Instant) {
 
 /// Grants a short interactive credit window for `repo` using the default
 /// process gate's clock.
-pub(crate) fn grant_post_action_credit_now(repo: &Path) {
+pub fn grant_post_action_credit_now(repo: &Path) {
     spawn_gate().grant_credit(repo);
 }
 
@@ -1112,7 +1112,7 @@ pub(super) fn report_label(label: &str) -> String {
 }
 
 impl SpawnGate {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self::with_rate(limit, u32::MAX, u32::MAX)
     }
 
@@ -1874,7 +1874,7 @@ const SPAWN_PER_SEC: u32 = 8;
 /// How long a caller may block once the burst is spent. Longer than one
 /// refill interval, short enough that a saturated storm does not pin the
 /// blocking pool until the 90s git deadline.
-pub(crate) const SPAWN_QUEUE_BUDGET: Duration = Duration::from_secs(2);
+pub const SPAWN_QUEUE_BUDGET: Duration = Duration::from_secs(2);
 
 /// The longest a waiter sleeps before it re-checks for cancellation.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
@@ -1882,7 +1882,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// cannot spin the loop.
 const MIN_TOKEN_NAP: Duration = Duration::from_millis(1);
 
-pub(crate) fn production_spawn_rate() -> (u32, u32) {
+pub fn production_spawn_rate() -> (u32, u32) {
     (SPAWN_BURST, SPAWN_PER_SEC)
 }
 

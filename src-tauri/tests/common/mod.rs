@@ -22,7 +22,7 @@ use waylode_lib::procguard::LockedSpawn;
 /// the one environment lock, and the scoped `bind_env` guard. Declaring `common`
 /// is what makes a crate hermetic, so a new suite gets it with the helpers it
 /// already needs; `tests/hermetic_contract.rs` fails a suite that has neither.
-#[path = "../../src/test_support/env.rs"]
+#[path = "../../../crates/waylode-core/src/test_support/env.rs"]
 pub mod env;
 use std::process::Command;
 

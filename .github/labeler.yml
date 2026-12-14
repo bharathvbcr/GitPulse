@@ -54,5 +54,5 @@
           - "package.json"
           - "bun.lock"
           - "src-tauri/Cargo.toml"
-          - "src-tauri/Cargo.lock"
+          - "Cargo.lock"
           - "src-tauri/deny.toml"

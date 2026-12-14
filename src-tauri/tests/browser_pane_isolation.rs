@@ -47,7 +47,7 @@
 //! release mode is not exercised here; nothing in `browser::open` depends on
 //! the build mode (`browser/pane.rs`).
 
-#[path = "../src/test_support/env.rs"]
+#[path = "../../crates/waylode-core/src/test_support/env.rs"]
 mod hermetic_env;
 
 #[path = "common/nextest_list.rs"]

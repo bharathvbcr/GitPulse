@@ -111,7 +111,7 @@ pub(crate) struct EntryBudget {
 }
 
 impl EntryBudget {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             remaining: capacity,
             dropped: false,

@@ -24,7 +24,7 @@ static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 /// was a read the agent had to ask for — or, under `dontAsk`, was refused —
 /// before it knew what the task was. Granting the temp root itself would hand
 /// it every other program's scratch files.
-pub(super) struct BriefFile {
+pub struct BriefFile {
     pub dir: PathBuf,
     pub path: PathBuf,
     _file: File,
@@ -277,7 +277,7 @@ pub(crate) const MODEL_FIELDS: [&str; 4] = ["model", "effort", "fallback", "advi
 /// `--help`, and [`advertises`] proves the chosen level against the build's
 /// own list before a task launch — a build that offers fewer refuses rather
 /// than reading an unknown level however it likes.
-pub(crate) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The most fallback models one launch may name. Claude Code tries them in
 /// order on each overloaded turn; a longer list is a typo, not a plan.
@@ -339,7 +339,7 @@ pub(crate) fn model_fields(provider: &str) -> Vec<&'static str> {
 }
 
 /// Every launcher that takes at least one model control, with its fields.
-pub(crate) fn model_launchers() -> std::collections::BTreeMap<String, Vec<String>> {
+pub fn model_launchers() -> std::collections::BTreeMap<String, Vec<String>> {
     crate::terminal::AGENT_LAUNCHERS
         .iter()
         .filter(|launcher| is_terminal_provider(launcher))
@@ -363,7 +363,7 @@ pub(crate) fn model_launchers() -> std::collections::BTreeMap<String, Vec<String
 /// (`--fallback-model` splits on it), whitespace, or a control character.
 /// It allows what real ids use: `opus[1m]`, `claude-opus-4-1@20250805`,
 /// `arn:aws:bedrock:…:inference-profile/…`.
-pub(crate) fn validate_model_id(what: &str, id: &str) -> Result<(), String> {
+pub fn validate_model_id(what: &str, id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err(format!("The {what} is empty."));
     }
@@ -498,9 +498,7 @@ pub(crate) fn model_choice_record(choice: &ModelChoice) -> Result<serde_json::Va
 /// The run's recorded choice back as a [`ModelChoice`]; `None` for a run that
 /// recorded none. A record this build cannot read is refused rather than
 /// launched without the model it names.
-pub(crate) fn model_choice_from_record(
-    record: &serde_json::Value,
-) -> Result<Option<ModelChoice>, String> {
+pub fn model_choice_from_record(record: &serde_json::Value) -> Result<Option<ModelChoice>, String> {
     if record.is_null() {
         return Ok(None);
     }
@@ -768,7 +766,7 @@ pub(crate) fn build_container_spawn_spec(
 
 /// Applies Waylode's configured isolation posture (`Native` / `Contained` / `Container`)
 /// onto already-built launcher arguments without double-sandboxing providers.
-pub(crate) fn apply_isolation_posture(
+pub fn apply_isolation_posture(
     provider: Option<&str>,
     permission_mode: Option<&str>,
     repo_root: &Path,
@@ -1286,7 +1284,7 @@ pub(crate) fn interactive_args_with(
 
 /// What a task attempt adds to its provider's argv beyond policy and prompt.
 #[derive(Default)]
-pub(super) struct Extras<'a> {
+pub struct Extras<'a> {
     /// The attempt's id, passed to Claude Code as `--session-id` when it is a
     /// canonical UUID so the conversation can be found and resumed by the id
     /// GitPulse already holds. Any other shape is omitted, never reshaped: a
@@ -1321,7 +1319,7 @@ pub(super) fn is_managed_provider(provider: &str) -> bool {
     matches!(provider, "codex" | "claude" | "agy")
 }
 
-pub(super) fn program(provider: &str) -> Result<String, WorkbenchError> {
+pub fn program(provider: &str) -> Result<String, WorkbenchError> {
     if !is_terminal_provider(provider) {
         return Err(error("invalid_input", "Unsupported terminal provider."));
     }
@@ -1337,7 +1335,7 @@ pub(super) fn program(provider: &str) -> Result<String, WorkbenchError> {
     Ok(resolved)
 }
 
-pub(super) fn check(
+pub fn check(
     program: &str,
     cwd: &str,
     provider: &str,
@@ -1518,7 +1516,7 @@ fn advertised_option(help: &str, flag: &str, value: Option<&str>) -> bool {
 /// list drifts from this one. The frontend needs the *names* to render a
 /// chooser and to say which mode a tab will start in; it must never carry the
 /// flags, because a transcribed flag table is a table that drifts.
-pub(crate) const PERMISSION_MODES: [&str; 6] = [
+pub const PERMISSION_MODES: [&str; 6] = [
     "inspect",
     "ask",
     "edit",
@@ -1539,7 +1537,7 @@ pub(crate) const BYPASS_MODE: &str = "bypass";
 /// a hand-kept list — is the thing that goes stale when a provider gains or
 /// loses a policy, and a stale list here is a chooser offering a mode that
 /// refuses at spawn.
-pub(crate) fn permission_launchers() -> Vec<String> {
+pub fn permission_launchers() -> Vec<String> {
     crate::terminal::AGENT_LAUNCHERS
         .iter()
         .filter(|launcher| {
@@ -1594,7 +1592,7 @@ pub(crate) fn validate_permission_default(launcher: &str, mode: &str) -> Result<
 ///   `acknowledged: true` would fail on its very first ordinary launch, rather
 ///   than working until the day someone stores `bypass` and silently getting
 ///   the session nobody agreed to.
-pub(crate) fn apply_permission_mode(
+pub fn apply_permission_mode(
     program: Option<&str>,
     mode: Option<&str>,
     acknowledged: bool,
@@ -1634,7 +1632,7 @@ pub(crate) fn apply_permission_mode(
 /// Enforces the same `(mode == BYPASS_MODE) == acknowledged` symmetry as
 /// [`apply_permission_mode`], and normalizes the CLI flag `"manual"` to the
 /// canonical control-wire mode `"default"`.
-pub(crate) fn claude_control_permission_mode(
+pub fn claude_control_permission_mode(
     mode: &str,
     acknowledged: bool,
 ) -> Result<&'static str, String> {
@@ -1659,7 +1657,7 @@ pub(crate) fn claude_control_permission_mode(
 
 /// Maps a Claude Code wire or `system/status` `permissionMode` value back to
 /// Mavi's canonical permission mode id. Returns `None` for unrecognized values.
-pub(crate) fn mavi_mode_from_claude_wire(wire_mode: &str) -> Option<&'static str> {
+pub fn mavi_mode_from_claude_wire(wire_mode: &str) -> Option<&'static str> {
     match wire_mode.trim() {
         "plan" => Some("inspect"),
         "default" | "manual" => Some("ask"),
@@ -1747,7 +1745,7 @@ pub(crate) fn launch_env(run_id: Option<&str>) -> [(&'static str, Option<String>
 /// in `serve.managedTurn`.
 pub(crate) const COMPLETION: &str = "Carry out the saved task within the selected permission mode. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool, using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains.";
 
-pub(super) fn arguments(
+pub fn arguments(
     provider: &str,
     mode: &str,
     acknowledged: bool,

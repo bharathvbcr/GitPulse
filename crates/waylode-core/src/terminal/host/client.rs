@@ -700,7 +700,7 @@ impl HostClient {
     }
 
     /// How a task run whose observer died with an earlier app is observed.
-    pub(crate) fn set_adopter(&self, adopter: Adopter) {
+    pub fn set_adopter(&self, adopter: Adopter) {
         *lock(&self.inner.adopter) = Some(adopter);
     }
 
@@ -2761,7 +2761,7 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
 ///
 /// Its natural home is beside `tracks_run` in `terminal/mod.rs`; it lives here
 /// because a descendant module can read that file's private `host` field.
-pub(crate) fn registry_holds(state: &crate::terminal::TerminalSessions, key: &str) -> Option<bool> {
+pub fn registry_holds(state: &crate::terminal::TerminalSessions, key: &str) -> Option<bool> {
     state.host.holds_session(key)
 }
 

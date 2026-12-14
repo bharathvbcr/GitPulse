@@ -42,10 +42,7 @@ fn main() {
         };
         waylode_core::procguard::exit(code);
     }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--cleaner-due")
-    {
+    if args.first().is_some_and(|arg| arg == "--cleaner-due") {
         waylode_core::logging::init_for_headless_tick();
         if let Err(reason) = waylode_core::tool_config::migrate_profile_dir(None, |_| false) {
             log::error!("Background cleanup skipped, profile migration blocked: {reason}");
@@ -62,10 +59,7 @@ fn main() {
         }
         waylode_core::procguard::exit(if outcome.is_ok() { 0 } else { 1 });
     }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--awake-backstop")
-    {
+    if args.first().is_some_and(|arg| arg == "--awake-backstop") {
         waylode_core::logging::init_for_headless_tick();
         let _signals = waylode_core::procguard::install_signal_handlers();
         let force = args.iter().skip(1).any(|a| a == "--force");

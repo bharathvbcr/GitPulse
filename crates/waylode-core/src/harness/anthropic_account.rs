@@ -48,7 +48,7 @@ pub struct Account {
 
 /// What the home directory holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Detection {
+pub enum Detection {
     /// No registry: GitPulse's own saved key applies.
     Absent,
     /// The registry's chosen account, and the launcher that applies it.
@@ -72,7 +72,7 @@ struct WhichReport {
 }
 
 /// Detects the registry for this process's user.
-pub(crate) fn detect() -> Detection {
+pub fn detect() -> Detection {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path = std::env::var_os("PATH");
     detect_with(home.as_deref(), path.as_deref())

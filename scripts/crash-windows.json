@@ -1,17 +1,17 @@
 {
   "scope": {
     "dirs": [
-      "src-tauri/src/ledger"
+      "crates/waylode-core/src/ledger"
     ],
     "files": [
-      "src-tauri/src/engine/git_writer.rs",
-      "src-tauri/src/engine/git_writer_adv_l1_tests.rs",
-      "src-tauri/src/engine/git_writer_adv_tests.rs",
-      "src-tauri/src/engine/git_writer_commit_graph_adv_tests.rs",
-      "src-tauri/src/engine/git_writer_commit_graph_tests.rs",
-      "src-tauri/src/engine/worktree.rs",
-      "src-tauri/src/engine/merge_tree.rs",
-      "src-tauri/src/engine/object_quarantine.rs"
+      "crates/waylode-core/src/engine/git_writer.rs",
+      "crates/waylode-core/src/engine/git_writer_adv_l1_tests.rs",
+      "crates/waylode-core/src/engine/git_writer_adv_tests.rs",
+      "crates/waylode-core/src/engine/git_writer_commit_graph_adv_tests.rs",
+      "crates/waylode-core/src/engine/git_writer_commit_graph_tests.rs",
+      "crates/waylode-core/src/engine/worktree.rs",
+      "crates/waylode-core/src/engine/merge_tree.rs",
+      "crates/waylode-core/src/engine/object_quarantine.rs"
     ]
   },
   "paths": [
@@ -23,49 +23,49 @@
     {
       "kind": "fn",
       "name": "clone_repo_with",
-      "file": "src-tauri/src/engine/git_writer.rs",
+      "file": "crates/waylode-core/src/engine/git_writer.rs",
       "reason": "takes a progress callback, not a fault seam; cloning is none of the three write paths"
     },
     {
       "kind": "fn",
       "name": "identity_with",
-      "file": "src-tauri/src/engine/git_writer.rs",
+      "file": "crates/waylode-core/src/engine/git_writer.rs",
       "reason": "takes an environment lookup to read a commit identity; a read, no durable step"
     },
     {
       "kind": "fn",
       "name": "active_commit_hooks_with",
-      "file": "src-tauri/src/engine/merge_tree.rs",
+      "file": "crates/waylode-core/src/engine/merge_tree.rs",
       "reason": "takes the policy gate for a read-only probe of git hooks; no durable step"
     },
     {
       "kind": "fn",
       "name": "adopt_with",
-      "file": "src-tauri/src/ledger/anchor.rs",
+      "file": "crates/waylode-core/src/ledger/anchor.rs",
       "reason": "injects the approval and the path prober of a ledger adoption. Per its doc comment the re-anchor record and the audit row are written in one transaction, and a ledger that moved during the probe retries (STALE_PROBE): a race, not a kill between two durable steps. Inferred from the doc comment, not from a test."
     },
     {
       "kind": "env",
       "name": "GITPULSE_TEST_MUTATION_REPO",
-      "file": "src-tauri/src/engine/git_writer.rs",
+      "file": "crates/waylode-core/src/engine/git_writer.rs",
       "reason": "test-only child-process selector for repo_mutation_lock_hold_child and repo_mutation_lock_race_child to verify cross-process mutation lock serialization, not a crash-window fault seam"
     },
     {
       "kind": "env",
       "name": "GITPULSE_TEST_MUTATION_READY",
-      "file": "src-tauri/src/engine/git_writer.rs",
+      "file": "crates/waylode-core/src/engine/git_writer.rs",
       "reason": "test-only readiness marker path for repo_mutation_lock_hold_child to signal lock acquisition to the parent test, not a crash-window fault seam"
     },
     {
       "kind": "env",
       "name": "GITPULSE_TEST_MUTATION_RELEASE",
-      "file": "src-tauri/src/engine/git_writer.rs",
+      "file": "crates/waylode-core/src/engine/git_writer.rs",
       "reason": "test-only release marker path for repo_mutation_lock_hold_child to unblock child exit after testing lock contention, not a crash-window fault seam"
     },
     {
       "kind": "env",
       "name": "GITPULSE_TEST_MUTATION_TAG",
-      "file": "src-tauri/src/engine/git_writer.rs",
+      "file": "crates/waylode-core/src/engine/git_writer.rs",
       "reason": "test-only worker label for repo_mutation_lock_race_child to name distinct files committed concurrently under the mutation lock, not a crash-window fault seam"
     }
   ],
@@ -84,18 +84,18 @@
           {
             "kind": "env",
             "name": "GITPULSE_TEST_KILL_AFTER_RECORDED",
-            "file": "src-tauri/src/ledger/mod.rs"
+            "file": "crates/waylode-core/src/ledger/mod.rs"
           },
           {
             "kind": "fn",
             "name": "crash_point",
-            "file": "src-tauri/src/ledger/mod.rs"
+            "file": "crates/waylode-core/src/ledger/mod.rs"
           }
         ]
       },
       "tests": [
         {
-          "file": "src-tauri/src/ingest/reflog_replay_tests.rs",
+          "file": "crates/waylode-core/src/ingest/reflog_replay_tests.rs",
           "name": "a_replay_killed_mid_pass_leaves_no_duplicates_and_no_gaps",
           "cfg": [
             "unix"
@@ -119,19 +119,19 @@
           {
             "kind": "env",
             "name": "GITPULSE_TEST_KILL_AFTER_RECORDED",
-            "file": "src-tauri/src/ledger/mod.rs"
+            "file": "crates/waylode-core/src/ledger/mod.rs"
           },
           {
             "kind": "fn",
             "name": "crash_point",
-            "file": "src-tauri/src/ledger/mod.rs"
+            "file": "crates/waylode-core/src/ledger/mod.rs"
           }
         ]
       },
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/ingest/reflog_replay_tests.rs",
+          "file": "crates/waylode-core/src/ingest/reflog_replay_tests.rs",
           "name": "a_replay_killed_mid_pass_leaves_no_duplicates_and_no_gaps",
           "cfg": [
             "unix"
@@ -156,11 +156,11 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/ledger/schema_bump_tests.rs",
+          "file": "crates/waylode-core/src/ledger/schema_bump_tests.rs",
           "name": "a_migration_interrupted_midway_leaves_the_old_ledger_and_the_next_open_finishes"
         },
         {
-          "file": "src-tauri/src/ledger/schema_bump_adv_tests.rs",
+          "file": "crates/waylode-core/src/ledger/schema_bump_adv_tests.rs",
           "name": "a_failed_migration_leaves_stamp_1_and_the_old_shape_and_both_generations_can_write"
         }
       ],
@@ -182,7 +182,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/ledger/schema_bump_adv_tests.rs",
+          "file": "crates/waylode-core/src/ledger/schema_bump_adv_tests.rs",
           "name": "a_child_killed_mid_migration_leaves_a_ledger_the_next_open_finishes"
         }
       ],
@@ -204,11 +204,11 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/ingest/mod.rs",
+          "file": "crates/waylode-core/src/ingest/mod.rs",
           "name": "an_advance_overtaken_by_another_pass_records_nothing"
         },
         {
-          "file": "src-tauri/src/ingest/codex_tests/adv_w4l1.rs",
+          "file": "crates/waylode-core/src/ingest/codex_tests/adv_w4l1.rs",
           "name": "a2c_the_stored_identity_is_the_drafted_identity_under_redaction_and_caps"
         }
       ],
@@ -229,19 +229,19 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/ledger/bindings/adversarial2_tests.rs",
+          "file": "crates/waylode-core/src/ledger/bindings/adversarial2_tests.rs",
           "name": "crash_at_page_two_start_keeps_the_legacy_binding"
         },
         {
-          "file": "src-tauri/src/ledger/bindings/adversarial2_tests.rs",
+          "file": "crates/waylode-core/src/ledger/bindings/adversarial2_tests.rs",
           "name": "crash_mid_page_two_keeps_the_legacy_binding"
         },
         {
-          "file": "src-tauri/src/ledger/bindings/adversarial2_tests.rs",
+          "file": "crates/waylode-core/src/ledger/bindings/adversarial2_tests.rs",
           "name": "crash_at_page_three_start_keeps_the_legacy_binding"
         },
         {
-          "file": "src-tauri/src/ledger/bindings/adversarial2_tests.rs",
+          "file": "crates/waylode-core/src/ledger/bindings/adversarial2_tests.rs",
           "name": "crash_at_page_two_start_with_only_a_late_bind_keeps_the_binding_and_the_fence"
         }
       ],
@@ -262,7 +262,7 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/ledger/bindings/adversarial2_tests.rs",
+          "file": "crates/waylode-core/src/ledger/bindings/adversarial2_tests.rs",
           "name": "crash_between_siblings_keeps_both_legacy_bindings"
         }
       ],
@@ -284,7 +284,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/ledger/bindings/adversarial_tests.rs",
+          "file": "crates/waylode-core/src/ledger/bindings/adversarial_tests.rs",
           "name": "forgery_first_import_after_a_crash_of_a_post_anchor_sibling_is_history_only"
         }
       ],
@@ -306,11 +306,11 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/ledger/reliability_tests.rs",
+          "file": "crates/waylode-core/src/ledger/reliability_tests.rs",
           "name": "an_unfinished_prune_pass_does_not_defer_the_next"
         },
         {
-          "file": "src-tauri/src/ledger/reliability_tests.rs",
+          "file": "crates/waylode-core/src/ledger/reliability_tests.rs",
           "name": "a_failing_prune_is_surfaced_on_the_catch_up_report"
         }
       ],
@@ -332,7 +332,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/ledger/reliability_tests.rs",
+          "file": "crates/waylode-core/src/ledger/reliability_tests.rs",
           "name": "an_unfinished_prune_pass_does_not_defer_the_next"
         }
       ],
@@ -354,13 +354,13 @@
           {
             "kind": "fn",
             "name": "inject_next_op_snapshot_failure_for_test",
-            "file": "src-tauri/src/engine/git_writer.rs"
+            "file": "crates/waylode-core/src/engine/git_writer.rs"
           }
         ]
       },
       "tests": [
         {
-          "file": "src-tauri/src/hooks/mod.rs",
+          "file": "crates/waylode-core/src/hooks/mod.rs",
           "name": "failed_or_unreachable_snapshot_logs_unsnapshotted_row_and_emits_non_silent_warning",
           "cfg": [
             "target_os=\"macos\""
@@ -401,31 +401,31 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "a_deadline_that_passed_before_the_lock_refuses_with_no_ref_and_no_snapshotted_row"
         },
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "the_lock_held_past_the_deadline_leaves_no_snapshot_when_it_is_released"
         },
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "a_deadline_that_passed_after_the_state_was_read_writes_no_ref_and_no_snapshotted_row"
         },
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "an_answer_exactly_at_the_deadline_has_missed_it"
         },
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "a_second_request_that_waited_out_the_first_is_refused_while_the_first_stands"
         },
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "serving_a_request_received_too_long_ago_answers_the_deadline_and_logs_it_under_the_id"
         },
         {
-          "file": "src-tauri/src/hooks/mod.rs",
+          "file": "crates/waylode-core/src/hooks/mod.rs",
           "name": "a_sent_but_unanswered_snapshot_is_unknown_and_the_apps_late_refusal_settles_it",
           "cfg": [
             "target_os=\"macos\""
@@ -449,7 +449,7 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+          "file": "crates/waylode-core/src/engine/git_writer_op_deadline_tests.rs",
           "name": "state_captured_in_time_is_a_normal_snapshot_however_late_the_write_finishes"
         }
       ],
@@ -470,14 +470,14 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/git_writer.rs",
+          "file": "crates/waylode-core/src/engine/git_writer.rs",
           "name": "a_prune_failure_after_the_snapshot_ref_is_written_still_reports_the_snapshot",
           "cfg": [
             "all(test,unix)"
           ]
         },
         {
-          "file": "src-tauri/src/engine/git_writer.rs",
+          "file": "crates/waylode-core/src/engine/git_writer.rs",
           "name": "serve_op_record_answers_snapshotted_when_only_the_prune_failed",
           "cfg": [
             "all(test,unix)",
@@ -520,7 +520,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/engine/git_writer.rs",
+          "file": "crates/waylode-core/src/engine/git_writer.rs",
           "name": "op_log_undo_restores_refs_atomically_via_cas_refuses_moved_ref_and_logs_before_after_refs",
           "cfg": [
             "all(test,unix)"
@@ -580,7 +580,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "test_merge_worktree_pipeline_preserves_divergent_target_and_refuses_dirty_or_conflicting_lanes"
         }
       ],
@@ -604,7 +604,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "test_merge_worktree_pipeline_preserves_divergent_target_and_refuses_dirty_or_conflicting_lanes"
         }
       ],
@@ -664,14 +664,14 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/object_quarantine_tests.rs",
+          "file": "crates/waylode-core/src/engine/object_quarantine_tests.rs",
           "name": "a_sweep_removes_only_old_directories_named_as_a_quarantine_names_them",
           "cfg": [
             "unix"
           ]
         },
         {
-          "file": "src-tauri/src/engine/object_quarantine_tests.rs",
+          "file": "crates/waylode-core/src/engine/object_quarantine_tests.rs",
           "name": "one_sweep_removes_a_bounded_number_and_the_next_continues",
           "cfg": [
             "unix"
@@ -695,11 +695,11 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_recovers_after_a_crash_between_merge_and_teardown"
         },
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_recovers_after_a_squash_commit_that_landed_before_teardown"
         }
       ],
@@ -721,7 +721,7 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_a_crash_mid_merge_makes_the_next_call_refuse_without_touching_it"
         }
       ],
@@ -743,21 +743,21 @@
           {
             "kind": "fn",
             "name": "try_rename_aside_with",
-            "file": "src-tauri/src/engine/worktree.rs"
+            "file": "crates/waylode-core/src/engine/worktree.rs"
           }
         ]
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_crash_between_rename_and_record_removal_recovers"
         },
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_the_same_removal_retried_after_a_crash_finishes"
         },
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "a_failed_put_back_keeps_the_files_from_the_sweep"
         }
       ],
@@ -779,11 +779,11 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_crash_after_record_removal_leaves_only_an_aside_the_sweep_takes"
         },
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_a_partially_deleted_tree_is_swept"
         }
       ],
@@ -805,22 +805,22 @@
           {
             "kind": "fn",
             "name": "merge_and_teardown_with_seams",
-            "file": "src-tauri/src/engine/worktree.rs"
+            "file": "crates/waylode-core/src/engine/worktree.rs"
           },
           {
             "kind": "fn",
             "name": "remove_worktree_with",
-            "file": "src-tauri/src/engine/worktree.rs"
+            "file": "crates/waylode-core/src/engine/worktree.rs"
           }
         ]
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "a_failed_delete_is_reported_and_swept_by_the_next_teardown"
         },
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_panel_removal_with_a_failing_delete_reports_the_path"
         }
       ],
@@ -842,7 +842,7 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_branch_delete_refused_after_removal"
         }
       ],
@@ -865,13 +865,13 @@
           {
             "kind": "fn",
             "name": "merge_and_teardown_with",
-            "file": "src-tauri/src/engine/worktree.rs"
+            "file": "crates/waylode-core/src/engine/worktree.rs"
           }
         ]
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv_a_locked_lane_is_reported_after_bounded_retries"
         }
       ],
@@ -893,17 +893,17 @@
           {
             "kind": "fn",
             "name": "delete_dir_tree_with",
-            "file": "src-tauri/src/engine/worktree.rs"
+            "file": "crates/waylode-core/src/engine/worktree.rs"
           }
         ]
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "deleting_an_aside_survives_children_vanishing_mid_walk"
         },
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "adv22_a_walk_that_keeps_vanishing_is_bounded_and_returns_an_error"
         }
       ],
@@ -925,19 +925,19 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/merge_tree_adversarial_tests.rs",
+          "file": "crates/waylode-core/src/engine/merge_tree_adversarial_tests.rs",
           "name": "dirt_after_the_check_is_never_clobbered"
         },
         {
-          "file": "src-tauri/src/engine/merge_tree_adversarial_tests.rs",
+          "file": "crates/waylode-core/src/engine/merge_tree_adversarial_tests.rs",
           "name": "the_revert_never_overwrites_another_actors_ref_move"
         },
         {
-          "file": "src-tauri/src/engine/merge_tree_adversarial_tests.rs",
+          "file": "crates/waylode-core/src/engine/merge_tree_adversarial_tests.rs",
           "name": "a_holder_that_cannot_be_moved_back_is_reported_and_its_work_kept"
         },
         {
-          "file": "src-tauri/src/engine/merge_tree_adversarial_tests.rs",
+          "file": "crates/waylode-core/src/engine/merge_tree_adversarial_tests.rs",
           "name": "a_restore_is_byte_identical_for_every_holder"
         }
       ],
@@ -960,7 +960,7 @@
       "tests": [],
       "nearestTests": [
         {
-          "file": "src-tauri/src/engine/merge_tree_adversarial_tests.rs",
+          "file": "crates/waylode-core/src/engine/merge_tree_adversarial_tests.rs",
           "name": "a_restore_is_byte_identical_for_every_holder"
         }
       ],
@@ -1020,7 +1020,7 @@
       },
       "tests": [
         {
-          "file": "src-tauri/src/engine/worktree.rs",
+          "file": "crates/waylode-core/src/engine/worktree.rs",
           "name": "a_failed_post_merge_hook_is_reported_after_a_completed_teardown",
           "cfg": [
             "unix"

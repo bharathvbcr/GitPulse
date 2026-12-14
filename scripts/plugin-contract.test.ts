@@ -131,7 +131,7 @@ describe("plugin hooks", () => {
     // A WorktreeCreate hook that cannot start fails closed: Claude Code gets no
     // worktree. The launcher runs plain git instead when the binary is absent,
     // too old, or hands the job back (exit 75).
-    const rust = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "worktree.rs"), "utf8");
+    const rust = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "hooks", "worktree.rs"), "utf8");
     const declared = /pub const LAUNCHER_PREFIX: &str = "((?:[^"\\]|\\.)*)";/.exec(rust)?.[1];
     expect(declared, "LAUNCHER_PREFIX is no longer a plain string in hooks/worktree.rs").toBeTruthy();
     expect(JSON.parse(`"${declared}"`)).toBe(WORKTREE_LAUNCHER_PREFIX);
@@ -226,7 +226,7 @@ describe("plugin hooks", () => {
   });
 
   it("advertises the build-lease wrapper on the --version line without declaring it a hook", () => {
-    const source = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"), "utf8");
+    const source = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "hooks", "mod.rs"), "utf8");
     const modes = source.match(/pub const BINARY_MODES: \[&str; \d+\] = \[([^\]]*)\]/)?.[1] ?? "";
     expect([...modes.matchAll(/"([a-z-]+)"/g)].map((m) => m[1])).toEqual(["lease"]);
     // `identity()` is what `--version` prints: it must put the modes on the
@@ -265,7 +265,7 @@ describe("plugin hooks", () => {
     // Derived from the Rust source rather than listed here, so a subcommand
     // renamed on one side fails instead of silently going unhandled.
     const source = readFileSync(
-      path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"),
+      path.join(ROOT, "crates", "waylode-core", "src", "hooks", "mod.rs"),
       "utf8",
     );
     const known = source.match(/pub const SUBCOMMANDS: \[&str; \d+\] = \[([^\]]*)\]/)?.[1] ?? "";
@@ -578,11 +578,11 @@ describe("the package's executables are installable", () => {
  * stated. Both sides are parsed rather than repeated.
  */
 const hookSource = readFileSync(
-  path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"),
+  path.join(ROOT, "crates", "waylode-core", "src", "hooks", "mod.rs"),
   "utf8",
 );
 const notifyInputSource = readFileSync(
-  path.join(ROOT, "src-tauri", "src", "hooks", "notify_input.rs"),
+  path.join(ROOT, "crates", "waylode-core", "src", "hooks", "notify_input.rs"),
   "utf8",
 );
 
@@ -608,7 +608,7 @@ function hookBudgetSeconds(): number {
  * copy and the repository's approved post_create hooks, and Claude Code waits.
  */
 function worktreeBudgetSeconds(): number {
-  const source = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "worktree.rs"), "utf8");
+  const source = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "hooks", "worktree.rs"), "utf8");
   const declared = /pub const WORKTREE_BUDGET: Duration = Duration::from_secs\((\d+)\)/.exec(source);
   expect(declared, "WORKTREE_BUDGET is no longer a whole number of seconds; update this contract").toBeTruthy();
   return Number(declared![1]);
@@ -622,7 +622,7 @@ function worktreeBudgetSeconds(): number {
  * kills the waiter mid-wait and a message claimed in that instant is lost.
  */
 function deliverWaitSeconds(): number {
-  const source = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "deliver.rs"), "utf8");
+  const source = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "hooks", "deliver.rs"), "utf8");
   const declared = /pub const DELIVER_WAIT: Duration = Duration::from_secs\((\d+)\)/.exec(source);
   expect(declared, "DELIVER_WAIT is no longer a whole number of seconds; update this contract").toBeTruthy();
   return Number(declared![1]);
@@ -630,7 +630,7 @@ function deliverWaitSeconds(): number {
 
 function permissionBridgeWaitSeconds(): number {
   const source = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "hooks", "permission_bridge.rs"),
+    path.join(ROOT, "crates", "waylode-core", "src", "hooks", "permission_bridge.rs"),
     "utf8",
   );
   const declared = /pub const PERMISSION_BRIDGE_WAIT: Duration = Duration::from_secs\((\d+)\)/.exec(source);
@@ -869,7 +869,7 @@ describe("hook budgets sit inside the host's timeouts", () => {
     // Narrow carve-out is documented in hooks/mod.rs and permission_bridge.rs never models updatedInput/updatedPermissions.
     expect(hookSource).toContain("permission_bridge");
     const bridgeRust = readFileSync(
-      path.join(ROOT, "src-tauri", "src", "hooks", "permission_bridge.rs"),
+      path.join(ROOT, "crates", "waylode-core", "src", "hooks", "permission_bridge.rs"),
       "utf8",
     );
     const decisionEnum = /enum ClaudePermissionDecision\s*\{([\s\S]*?)\n\}/.exec(bridgeRust)?.[1] ?? "";
@@ -926,7 +926,7 @@ describe("hook budgets sit inside the host's timeouts", () => {
     const hostTimeout = Number(declared![1]);
     expect(hostTimeout).toBeLessThanOrEqual(DEFAULT_SESSION_END_BUDGET_S);
     const marginMs = /const EXIT_MARGIN: Duration = Duration::from_millis\((\d+)\)/.exec(
-      readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "notify_input_tests.rs"), "utf8"),
+      readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "hooks", "notify_input_tests.rs"), "utf8"),
     );
     expect(marginMs, "EXIT_MARGIN is no longer plain milliseconds; update this contract").toBeTruthy();
     expect(Number(marginMs![1])).toBeGreaterThanOrEqual(250);
@@ -960,7 +960,7 @@ describe("notify routes", () => {
     routes: Array<{ hook: string; matcher: string | null; event: string; injected: boolean }>;
   };
   const shipped = (JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as { hooks: Hooks }).hooks;
-  const bridge = readFileSync(path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"), "utf8");
+  const bridge = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "alerts", "bridge.rs"), "utf8");
   const table = bridge.slice(bridge.indexOf("pub const EVENTS"), bridge.indexOf("];", bridge.indexOf("pub const EVENTS")));
   const EVENTS = [...table.matchAll(/name: "([a-z_]+)"/g)].map((match) => match[1]);
 
@@ -1017,7 +1017,7 @@ describe("notify routes", () => {
   });
 
   it("injects exactly the table's flagged hooks (plus PreToolUse's guards and SessionStart peer-inbox)", () => {
-    const claudeHook = readFileSync(path.join(ROOT, "src-tauri", "src", "workbench", "claude_hook.rs"), "utf8");
+    const claudeHook = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "workbench", "claude_hook.rs"), "utf8");
     const list = /const INJECTED_EVENTS: \[&str; \d+\] = \[([^\]]*)\]/.exec(claudeHook)?.[1] ?? "";
     const injected = [...list.matchAll(/"([A-Za-z]+)"/g)].map((match) => match[1]);
     const flagged = [...new Set(fixture.routes.filter((row) => row.injected).map((row) => row.hook))];
@@ -1057,17 +1057,17 @@ describe("waylode:terminal plugin skill contract", () => {
     path.join(PLUGIN, "skills", "terminal", "SKILL.md"),
     "utf8",
   );
-  const mcpModRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "mod.rs"), "utf8");
+  const mcpModRs = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "mcp", "mod.rs"), "utf8");
   const alertsBridgeRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"),
+    path.join(ROOT, "crates", "waylode-core", "src", "alerts", "bridge.rs"),
     "utf8",
   );
   const terminalModRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "terminal", "mod.rs"),
+    path.join(ROOT, "crates", "waylode-core", "src", "terminal", "mod.rs"),
     "utf8",
   );
   const orchestrateRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "terminal", "orchestrate.rs"),
+    path.join(ROOT, "crates", "waylode-core", "src", "terminal", "orchestrate.rs"),
     "utf8",
   );
 
@@ -1131,7 +1131,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
   const known = hookSource.match(/pub const SUBCOMMANDS: \[&str; \d+\] = \[([^\]]*)\]/)?.[1] ?? "";
   const implemented = new Set([...known.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]));
 
-  const bridge = readFileSync(path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"), "utf8");
+  const bridge = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "alerts", "bridge.rs"), "utf8");
   const bridgeTable = bridge.slice(
     bridge.indexOf("pub const EVENTS"),
     bridge.indexOf("];", bridge.indexOf("pub const EVENTS")),
@@ -1372,10 +1372,10 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
 });
 
 describe("all Waylode skills stay in lockstep with Rust MCP tools and prompts", () => {
-  const mcpModRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "mod.rs"), "utf8");
-  const promptsRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "prompts.rs"), "utf8");
+  const mcpModRs = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "mcp", "mod.rs"), "utf8");
+  const promptsRs = readFileSync(path.join(ROOT, "crates", "waylode-core", "src", "mcp", "prompts.rs"), "utf8");
   const devmapParityRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "mcp", "devmap_parity.rs"),
+    path.join(ROOT, "crates", "waylode-core", "src", "mcp", "devmap_parity.rs"),
     "utf8",
   );
 

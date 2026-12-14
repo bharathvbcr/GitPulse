@@ -1598,7 +1598,7 @@ fn not_installed_message() -> String {
 /// The model the host selected for this Manvi session. Frozen into the
 /// child's environment at spawn; changing it requires retiring the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ModelSelection {
+pub enum ModelSelection {
     /// A model on an OpenAI-compatible server on this machine.
     Local { base_url: String, model: String },
     /// A Claude model through Anthropic's API, billed to the account the
@@ -2787,7 +2787,7 @@ pub fn managed_hosting() -> hosted::ManagedHosting {
 }
 
 /// The quit's choice for hosted managed runs (see `cmd_exit_app`).
-pub(crate) fn set_managed_exit(choice: hosted::ExitChoice) {
+pub fn set_managed_exit(choice: hosted::ExitChoice) {
     hosted::set_exit_choice(choice);
 }
 
@@ -3220,10 +3220,7 @@ pub(crate) struct ProfileConnection {
 
 impl ProfileConnection {
     #[cfg(test)]
-    pub(crate) fn new(
-        profile: PathBuf,
-        selection: Option<ModelSelection>,
-    ) -> Result<Self, HarnessError> {
+    pub fn new(profile: PathBuf, selection: Option<ModelSelection>) -> Result<Self, HarnessError> {
         Self::new_hosting(profile, selection, None)
     }
 

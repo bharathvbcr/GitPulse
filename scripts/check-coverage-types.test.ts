@@ -257,7 +257,7 @@ describe("check:types coverage contract", () => {
   });
 
   it("defaults point at this repo's real coverage type sources", () => {
-    expect(DEFAULT_RUST_SOURCE).toMatch(/[\\/]src-tauri[\\/]src[\\/]analyzer[\\/]coverage\.rs$/);
+    expect(DEFAULT_RUST_SOURCE).toMatch(/[\\/]crates[\\/]waylode-core[\\/]src[\\/]analyzer[\\/]coverage\.rs$/);
     expect(DEFAULT_TS_SOURCE).toMatch(/[\\/]src[\\/]lib[\\/]coverage[\\/]types\.ts$/);
   });
 });

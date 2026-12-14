@@ -570,7 +570,8 @@ fn dispatch(
 ) {
     dispatch_with(
         |work| {
-            waylode_core::supervisor::spawn_once("mcp-request", "mcp request worker", work).map(drop)
+            waylode_core::supervisor::spawn_once("mcp-request", "mcp request worker", work)
+                .map(drop)
         },
         ready,
         wire,

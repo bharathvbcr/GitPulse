@@ -447,7 +447,7 @@ pub(crate) struct MockRepoTrustChecker {
 
 #[cfg(test)]
 impl MockRepoTrustChecker {
-    pub(crate) fn new(trusted: bool) -> Self {
+    pub fn new(trusted: bool) -> Self {
         Self {
             trusted: AtomicBool::new(trusted),
         }

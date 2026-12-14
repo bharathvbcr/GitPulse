@@ -24,7 +24,7 @@ import { readCommandsSource } from "./commands-source";
  */
 const COMMANDS = readCommandsSource();
 const WRITER = readFileSync(
-  new URL("../src-tauri/src/engine/git_writer.rs", import.meta.url),
+  new URL("../crates/waylode-core/src/engine/git_writer.rs", import.meta.url),
   "utf8",
 );
 

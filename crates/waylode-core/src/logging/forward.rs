@@ -62,7 +62,7 @@ pub(super) struct Admission {
 }
 
 impl RateLimit {
-    pub(super) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             window_start: None,
             admitted: 0,
@@ -184,7 +184,7 @@ pub(super) fn forward_into(
 }
 
 /// [`forward_into`] on the process-wide logger and limit.
-pub(super) fn forward(entries: Vec<FrontendLogEntry>) -> ForwardOutcome {
+pub fn forward(entries: Vec<FrontendLogEntry>) -> ForwardOutcome {
     let logger = super::LOGGER.get_or_init(super::build_logger);
     let mut limit = LIMIT.lock().unwrap_or_else(PoisonError::into_inner);
     forward_into(logger, &mut limit, Instant::now(), entries)

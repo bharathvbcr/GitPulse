@@ -757,7 +757,7 @@ impl Drop for ReadPermit<'_> {
 }
 
 impl ReadBudget {
-    pub(crate) const fn new(slots: usize, background_slots: usize) -> Self {
+    pub const fn new(slots: usize, background_slots: usize) -> Self {
         Self {
             slots,
             background_slots,

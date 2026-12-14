@@ -47,7 +47,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 /// The dc-store evidence type Manvi stores a verification record under.
-pub(crate) const EVIDENCE_TYPE: &str = "work.verify.task";
+pub const EVIDENCE_TYPE: &str = "work.verify.task";
 /// The state the host's own record carries when verification could not be
 /// started or never answered. Manvi never writes it; it is a different thing
 /// from a `failed` or `degraded` verdict, which Manvi reached by running.
@@ -57,7 +57,7 @@ const MAX_SUMMARY_CHARS: usize = 1500;
 
 /// One acceptance criterion's finding, as Manvi recorded it.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, serde::Serialize)]
-pub(crate) struct Criterion {
+pub struct Criterion {
     #[serde(default)]
     pub index: i64,
     #[serde(default)]
@@ -70,7 +70,7 @@ pub(crate) struct Criterion {
 
 /// The fields of Manvi's `VerifyRecord` the board needs.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, serde::Serialize)]
-pub(crate) struct Record {
+pub struct Record {
     #[serde(default)]
     pub request_id: String,
     #[serde(default)]

@@ -43,7 +43,7 @@
 #![allow(dead_code)]
 
 /// The hermetic home, git config and trust store (pre-`main` constructor).
-#[path = "../../src/test_support/env.rs"]
+#[path = "../../../crates/waylode-core/src/test_support/env.rs"]
 pub mod env;
 
 pub mod fixture;

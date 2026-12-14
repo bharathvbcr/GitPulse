@@ -127,10 +127,10 @@ where
     Ok(())
 }
 
-pub(crate) struct VerifiedFloor {
-    pub(crate) floor: EnterprisePostureFloor,
-    pub(crate) org_id: String,
-    pub(crate) trust_level: FloorTrustLevel,
+pub struct VerifiedFloor {
+    pub floor: EnterprisePostureFloor,
+    pub org_id: String,
+    pub trust_level: FloorTrustLevel,
 }
 
 pub(crate) fn read_and_verify_floor_in_dir(
@@ -205,7 +205,7 @@ pub(crate) fn read_and_verify_floor_in_dir(
     }))
 }
 
-pub(crate) fn load_active_verified_floor(
+pub fn load_active_verified_floor(
     user_config_dir: Option<&Path>,
 ) -> Result<Option<VerifiedFloor>, String> {
     for dir in managed_enterprise_dirs() {

@@ -360,7 +360,7 @@ impl Watcher {
     /// and a profile is open, and a health report either way. Reporting only
     /// beside an open profile left "turned off" listed in Diagnostics after
     /// the watcher was turned back on while no profile could be opened.
-    pub(crate) fn tick(
+    pub fn tick(
         &mut self,
         enabled: bool,
         store: Option<&Store>,
@@ -764,7 +764,7 @@ pub(crate) fn failure_block(
 
 /// The agent attempt a checkout is the worktree of.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Attempt {
+pub struct Attempt {
     pub task_id: String,
     pub run_id: String,
     pub branch: String,
@@ -826,7 +826,7 @@ pub(crate) fn attempt_in(
 /// The attempt `repo_path` is the worktree of, for CI:local. `Ok(None)` when it
 /// is not one: no attempt branch checked out, or no task profile yet. A profile
 /// is never created by asking.
-pub(crate) fn attempt_of(
+pub fn attempt_of(
     host: &WorkbenchState,
     repo_path: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
@@ -849,7 +849,7 @@ pub(crate) fn attempt_of(
 /// `Ok(true)` when it made a new notice. The commit is the one the run's
 /// verification note attests, so the signal never describes a tree the run did
 /// not test.
-pub(crate) fn record_local(
+pub fn record_local(
     host: &WorkbenchState,
     attempt: &Attempt,
     kind: &str,
@@ -1053,7 +1053,7 @@ pub(crate) fn watcher_store<'a>(
 
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
-pub(crate) fn install(host: WorkbenchState) {
+pub fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
         let backend = HostBackend(host.clone());
         let mut watcher = Watcher::default();

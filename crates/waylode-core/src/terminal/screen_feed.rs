@@ -120,7 +120,7 @@ pub(super) struct ScreenFeed {
 
 impl ScreenFeed {
     /// Starts (or restarts, empty) the feed for a tracked session.
-    pub(super) fn register(&self, session: &str) {
+    pub fn register(&self, session: &str) {
         let mut st = lock_or_recover(&self.state);
         let epoch = match st.sessions.remove(session) {
             Some(old) => {

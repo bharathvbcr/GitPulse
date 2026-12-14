@@ -2334,9 +2334,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                                 waylode_core::engine::land_queue::LandError::CommitHooks {
                                     ..
                                 } => ("commit_hooks", Vec::new()),
-                                waylode_core::engine::land_queue::LandError::Rejected { .. } => {
-                                    ("rejected", Vec::new())
-                                }
+                                waylode_core::engine::land_queue::LandError::Rejected {
+                                    ..
+                                } => ("rejected", Vec::new()),
                                 waylode_core::engine::land_queue::LandError::CasExhausted {
                                     ..
                                 } => ("cas_exhausted", Vec::new()),

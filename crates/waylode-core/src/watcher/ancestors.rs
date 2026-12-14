@@ -81,10 +81,7 @@ pub(crate) struct AncestorWatch {
 impl AncestorWatch {
     /// Opens a kqueue and starts watching `dirs`. Fails (so the caller registers
     /// the whole worktree) when the kqueue or the thread cannot be made.
-    pub(crate) fn start(
-        registration: Weak<Registration>,
-        dirs: Vec<PathBuf>,
-    ) -> Result<Self, String> {
+    pub fn start(registration: Weak<Registration>, dirs: Vec<PathBuf>) -> Result<Self, String> {
         // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
         let raw = unsafe { libc::kqueue() };
         if raw < 0 {

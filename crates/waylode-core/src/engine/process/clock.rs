@@ -64,7 +64,7 @@ pub(crate) struct FakeClock {
 
 #[cfg(test)]
 impl FakeClock {
-    pub(crate) fn new(start: Instant) -> Self {
+    pub fn new(start: Instant) -> Self {
         Self {
             now: Mutex::new(start),
             stepping: false,

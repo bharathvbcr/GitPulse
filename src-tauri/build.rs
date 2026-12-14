@@ -52,17 +52,19 @@ fn emit_build_id() {
 /// cannot read fails the build: an engine label that quietly said "unknown"
 /// would be a report naming no rules.
 fn emit_engine_label() {
-    println!("cargo:rerun-if-changed=vendored/VENDOR.json");
-    println!("cargo:rerun-if-changed=vendored/dc-redact/Cargo.toml");
-    let manifest = std::fs::read_to_string("vendored/dc-redact/Cargo.toml")
-        .unwrap_or_else(|error| panic!("cannot read vendored/dc-redact/Cargo.toml: {error}"));
+    println!("cargo:rerun-if-changed=../vendored/VENDOR.json");
+    println!("cargo:rerun-if-changed=../vendored/dc-redact/Cargo.toml");
+    let manifest = std::fs::read_to_string("../vendored/dc-redact/Cargo.toml")
+        .unwrap_or_else(|error| panic!("cannot read ../vendored/dc-redact/Cargo.toml: {error}"));
     let version = manifest
         .lines()
         .find_map(|line| line.strip_prefix("version = \""))
         .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("vendored/dc-redact/Cargo.toml has no `version = \"...\"` line"));
-    let vendor = std::fs::read_to_string("vendored/VENDOR.json")
-        .unwrap_or_else(|error| panic!("cannot read vendored/VENDOR.json: {error}"));
+        .unwrap_or_else(|| {
+            panic!("../vendored/dc-redact/Cargo.toml has no `version = \"...\"` line")
+        });
+    let vendor = std::fs::read_to_string("../vendored/VENDOR.json")
+        .unwrap_or_else(|error| panic!("cannot read ../vendored/VENDOR.json: {error}"));
     let entry = vendor
         .split_once("\"name\": \"dc-redact\"")
         .unwrap_or_else(|| panic!("vendored/VENDOR.json has no dc-redact entry"))

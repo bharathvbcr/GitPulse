@@ -102,7 +102,7 @@ async function scratchTree(
     `[dependencies]\nserde = { version = "1.0.203" }\n\n[package]\nname = "${CRATE_NAME}"\nversion = "${v.cargoToml}"\nedition = "2021"\n`,
   );
   await writeFile(
-    path.join(dir, "src-tauri", "Cargo.lock"),
+    path.join(dir, "Cargo.lock"),
     `version = 3\n\n[[package]]\nname = "serde"\nversion = "1.0.203"\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${v.cargoLock}"\ndependencies = [\n "serde",\n]\n`,
   );
   await writeFile(
@@ -129,10 +129,7 @@ describe("release version gate", () => {
       "package.json",
       "src-tauri/tauri.conf.json",
       "src-tauri/Cargo.toml",
-      `src-tauri/Cargo.lock (${CRATE_NAME})`,
-      `crates/waylode-worktree/Cargo.lock (${CRATE_NAME})`,
-      "crates/waylode-worktree/Cargo.toml",
-      "crates/waylode-worktree/Cargo.lock (waylode-worktree)",
+      `Cargo.lock (${CRATE_NAME})`,
       "crates/waylode-gate-proxy/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.lock (waylode-gate-proxy)",
       "plugins/waylode/plugin.json",
@@ -165,7 +162,7 @@ describe("release version gate", () => {
     const dir = await scratchTree("lock-lag", { cargoLock: "0.4.1" });
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(new RegExp(`src-tauri/Cargo\\.lock \\(${CRATE_NAME}\\) = "0\\.4\\.1"`));
+    expect(stdout).toMatch(new RegExp(`Cargo\\.lock \\(${CRATE_NAME}\\) = "0\\.4\\.1"`));
   });
 
   it("fails when a crates/<name>/Cargo.lock that records the app crate lags", async () => {
@@ -251,7 +248,7 @@ describe("release version gate", () => {
     },
   );
 
-  it("fails when an internal crate under src-tauri/crates/ disagrees with its lockfile or src-tauri/Cargo.lock", async () => {
+  it("fails when an internal crate under src-tauri/crates/ disagrees with its lockfile or Cargo.lock", async () => {
     const dir = await scratchTree("internal-crate-lock-drift");
     await mkdir(path.join(dir, "src-tauri", "crates", "waylode-protocol"), { recursive: true });
     await writeFile(

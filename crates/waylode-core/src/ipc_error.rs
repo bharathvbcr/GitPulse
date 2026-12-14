@@ -199,7 +199,7 @@ impl CommandError {
 
     /// [`CommandError::typed`] with structured detail the frontend can read,
     /// such as which repository a refusal is about.
-    pub(crate) fn typed_with_detail(
+    pub fn typed_with_detail(
         kind: IpcErrorKind,
         message: impl Into<String>,
         detail: serde_json::Value,
@@ -254,7 +254,7 @@ impl CommandError {
     }
 
     /// The kind of this exact text: the origin while nobody has wrapped it.
-    pub(crate) fn kind(&self) -> IpcErrorKind {
+    pub fn kind(&self) -> IpcErrorKind {
         match &self.origin {
             Some((kind, _)) if !self.wrapped => *kind,
             _ => IpcErrorKind::Unclassified,
@@ -389,7 +389,7 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
 
 /// The `cmd_*` function a command body's closure belongs to, from the closure's
 /// type name (`waylode_lib::commands::inspect::cmd_get_status::{{closure}}`).
-pub(crate) fn command_name(type_name: &str) -> Option<&str> {
+pub fn command_name(type_name: &str) -> Option<&str> {
     type_name
         .split("::")
         .find(|segment| segment.starts_with("cmd_"))
@@ -410,7 +410,7 @@ pub(crate) fn run_command<T, E: Into<CommandError>>(
 /// remembered on the pool thread between commands. `command` is the command's
 /// name when it has one; it decides whether the loose deferral rule may apply
 /// (see [`REPLAY_SAFE_READS`]).
-pub(crate) fn run_command_as<T, E: Into<CommandError>>(
+pub fn run_command_as<T, E: Into<CommandError>>(
     command: Option<&str>,
     body: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, IpcError> {

@@ -62,8 +62,8 @@
 //! thinner than the first run suggested (1.45x, not 1.7x, and one set crossed
 //! 1%), the rate is not a WKWebView figure and the full invoke-to-host path is
 //! unpriced, so that case is undecided, not passed.
-use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use super::{init_test_repo, wait_until};
+use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use crate::terminal::*;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};

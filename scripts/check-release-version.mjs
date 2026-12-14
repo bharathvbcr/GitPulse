@@ -66,7 +66,7 @@ export function defaultSources(root) {
     packagePath: path.join(root, "package.json"),
     tauriConfPath: path.join(root, "src-tauri", "tauri.conf.json"),
     cargoTomlPath: path.join(root, "src-tauri", "Cargo.toml"),
-    cargoLockPath: path.join(root, "src-tauri", "Cargo.lock"),
+    cargoLockPath: path.join(root, "Cargo.lock"),
     // Discovery needs the root itself; the plugin manifests are not a fixed
     // set of paths.
     root,
@@ -535,7 +535,7 @@ export function collectVersions(sources) {
   add("src-tauri/Cargo.toml", sources.cargoTomlPath, () =>
     parseCargoTomlVersion(readFileSync(sources.cargoTomlPath, "utf8")),
   );
-  add(`src-tauri/Cargo.lock (${CRATE_NAME})`, sources.cargoLockPath, () =>
+  add(`Cargo.lock (${CRATE_NAME})`, sources.cargoLockPath, () =>
     parseCargoLockVersion(readFileSync(sources.cargoLockPath, "utf8"), CRATE_NAME),
   );
   // A crate under crates/ that depends on the app by path records the app's

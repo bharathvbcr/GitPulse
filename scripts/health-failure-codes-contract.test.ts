@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { AUDIT_FAILURE_LABELS } from "../src/lib/health/report";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const DEPS_RS = join(REPO_ROOT, "src-tauri", "src", "analyzer", "deps.rs");
+const DEPS_RS = join(REPO_ROOT, "crates", "waylode-core", "src", "analyzer", "deps.rs");
 
 /**
  * The `failure_codes` array inside `audit_is_complete`, read from the Rust

@@ -11,35 +11,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-pub(crate) mod agent_models;
+pub mod agent_models;
 #[doc(hidden)]
 pub mod agent_worktree;
-pub(crate) mod agy_plugin;
+pub mod agy_plugin;
 #[doc(hidden)]
-pub(crate) mod ci_watch;
-pub(crate) mod claude_hook;
+pub mod ci_watch;
+pub mod claude_hook;
 pub mod conversation;
 mod github_sync;
 mod in_flight;
-pub(crate) mod intake;
+pub mod intake;
 mod lineage;
-pub(crate) mod managed_run;
+pub mod managed_run;
 mod organize;
-pub(crate) mod process_birth;
+pub mod process_birth;
 mod queue_driver;
-pub(crate) mod rate_governor;
-mod receipts;
+pub mod rate_governor;
+pub mod receipts;
 mod reconcile;
-pub(crate) mod retention;
+pub mod retention;
 pub mod review;
 mod send_to_agent;
-pub(crate) mod store_probe;
+pub mod store_probe;
 mod suggest;
 pub mod terminal_command;
 pub mod terminal_launch;
-pub(crate) mod verification_driver;
-pub(crate) mod verification_gate;
-pub(crate) mod verify_status;
+pub mod verification_driver;
+pub mod verification_gate;
+pub mod verify_status;
 
 /// Host-supplied desktop notification coordinator (registered by `src-tauri` at startup).
 pub trait NativeNotificationsHost: Send + Sync {
@@ -90,7 +90,7 @@ pub(crate) const MAX_RECORD_ID_BYTES: usize = 128;
 ///
 /// The single owner of the identifier shape every workbench request validates
 /// before it reaches a query or a path.
-pub(crate) fn is_record_id_within(id: &str, max_len: usize) -> bool {
+pub fn is_record_id_within(id: &str, max_len: usize) -> bool {
     !id.is_empty()
         && id.len() <= max_len
         && id
@@ -99,7 +99,7 @@ pub(crate) fn is_record_id_within(id: &str, max_len: usize) -> bool {
 }
 
 /// [`is_record_id_within`] at the standard [`MAX_RECORD_ID_BYTES`].
-pub(crate) fn is_record_id(id: &str) -> bool {
+pub fn is_record_id(id: &str) -> bool {
     is_record_id_within(id, MAX_RECORD_ID_BYTES)
 }
 
@@ -110,7 +110,7 @@ pub struct WorkbenchError {
 }
 
 impl WorkbenchError {
-    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -125,15 +125,15 @@ impl From<dc_store::workbench::Error> for WorkbenchError {
 }
 
 #[derive(Default)]
-struct Inner {
+pub struct Inner {
     store: Mutex<Option<Store>>,
     closed: AtomicBool,
     admission: Mutex<Admission>,
     /// Signalled when a slot frees, and on shutdown.
     admitted: Condvar,
     // Only tests supply a path. IPC cannot select a repository lease database.
-    path: Option<PathBuf>,
-    notifications: OnceLock<Arc<dyn NativeNotificationsHost>>,
+    pub path: Option<PathBuf>,
+    pub notifications: OnceLock<Arc<dyn NativeNotificationsHost>>,
     // Arc so callers release the slot lock before a long generate round-trip.
     worker: Mutex<
         Option<(
@@ -142,13 +142,13 @@ struct Inner {
         )>,
     >,
     /// Attempts whose launch is in flight, per lane (see `in_flight.rs`).
-    managed_launches: in_flight::Attempts,
-    terminal_launches: in_flight::Attempts,
+    pub managed_launches: in_flight::Attempts,
+    pub terminal_launches: in_flight::Attempts,
     /// Attempts whose preparation is in flight: held across building a task
     /// worktree, whose `post_create` hook may run for many minutes, and
     /// across cancelling one. Its own set, because a launch waits on its
     /// lane's place (30s) and would otherwise queue behind a whole setup.
-    preparations: in_flight::Attempts,
+    pub preparations: in_flight::Attempts,
     /// Stands in for the open-file scan when a test needs a verdict that
     /// does not depend on `lsof` being installed.
     #[cfg(test)]
@@ -156,14 +156,14 @@ struct Inner {
     /// How many attempts may be live at once. Only tests supply one; the app
     /// reads the user's setting at each launch, so a change applies to the
     /// next launch without a restart.
-    live_runs: Option<u32>,
+    pub live_runs: Option<u32>,
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
-    terminals: OnceLock<crate::terminal::TerminalSessions>,
+    pub terminals: OnceLock<crate::terminal::TerminalSessions>,
 }
 
 #[derive(Clone, Default)]
-pub struct WorkbenchState(Arc<Inner>);
+pub struct WorkbenchState(pub Arc<Inner>);
 
 /// Store requests running, and waiting to run.
 #[derive(Default)]
@@ -172,7 +172,7 @@ struct Admission {
     queued: usize,
 }
 
-struct Reservation(Arc<Inner>);
+pub struct Reservation(Arc<Inner>);
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut slots = self
@@ -188,7 +188,7 @@ impl Drop for Reservation {
 
 impl WorkbenchState {
     /// Gives run reconciliation the PTY registry. Set once at startup.
-    pub(crate) fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
+    pub fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
         let _ = self.0.terminals.set(terminals);
     }
 
@@ -221,7 +221,7 @@ impl WorkbenchState {
     /// This path does not: the person's remove dialog is the confirmation an
     /// MCP call has no channel for, and a stale claim must not make the app
     /// unable to remove a worktree.
-    pub(crate) fn refuse_if_in_use(&self, worktree_path: &str) -> Result<(), String> {
+    pub fn refuse_if_in_use(&self, worktree_path: &str) -> Result<(), String> {
         self.refuse_if_run_working_in(worktree_path)?;
         let target = std::path::Path::new(worktree_path);
         let target = target
@@ -301,7 +301,7 @@ impl WorkbenchState {
     /// Runs at startup, which is when a crash's stranded attempts are first
     /// visible. Does nothing to a profile that does not exist yet: a sweep is
     /// a read first, and reads never create task storage.
-    pub(crate) fn reconcile_stale_runs(&self) -> Result<usize, WorkbenchError> {
+    pub fn reconcile_stale_runs(&self) -> Result<usize, WorkbenchError> {
         reconcile::sweep_briefs();
         if !self.profile_path()?.exists() {
             return Ok(0);
@@ -315,7 +315,7 @@ impl WorkbenchState {
         released
     }
 
-    fn check_open(&self) -> Result<(), WorkbenchError> {
+    pub fn check_open(&self) -> Result<(), WorkbenchError> {
         if self.0.closed.load(Ordering::Acquire) {
             return Err(WorkbenchError::new(
                 "closed",
@@ -333,7 +333,7 @@ impl WorkbenchState {
             .or_else(|| intake::default_profile_path().ok())
             .unwrap_or_default()
     }
-    fn profile_path(&self) -> Result<PathBuf, WorkbenchError> {
+    pub fn profile_path(&self) -> Result<PathBuf, WorkbenchError> {
         let path = match &self.0.path {
             Some(path) => path.clone(),
             None => intake::default_profile_path()?,
@@ -364,7 +364,7 @@ impl WorkbenchState {
     /// Stops a worker that was spawned with the Claude key, so the next call
     /// spawns one with whatever key is saved now. A worker on a local model
     /// holds no key and is left alone.
-    pub(crate) fn retire_claude_worker(&self) {
+    pub fn retire_claude_worker(&self) {
         let previous = {
             let mut guard = crate::supervisor::lock_or_recover(&self.0.worker);
             match guard.as_ref() {
@@ -645,7 +645,7 @@ impl WorkbenchState {
     /// Only the native observer of an already claimed process uses this path.
     /// Shutdown refuses new requests, but must retain that process's receipts.
     /// Never lazily creates profile state or accepts an IPC method here.
-    fn with_run_receipt<T>(
+    pub fn with_run_receipt<T>(
         &self,
         body: impl FnOnce(&Store) -> Result<T, WorkbenchError>,
     ) -> Result<T, WorkbenchError> {
@@ -1000,7 +1000,7 @@ impl WorkbenchState {
     /// this selection, so explaining a commit never retires a live enhancement
     /// worker. Manvi serves the op on a lane of its own. The selection is
     /// Manvi's own choice (`manvi use`), cloud or local.
-    pub(crate) fn assist_route(
+    pub fn assist_route(
         &self,
         selection: crate::harness::sidecar::ModelSelection,
     ) -> crate::ai::ManviRoute {
@@ -1090,7 +1090,7 @@ impl WorkbenchState {
     /// (its handshake lists the op). Builds that worker, which is the one the
     /// call would use anyway. An error is the worker not starting (Manvi not
     /// installed, a credential problem), never "the op is missing".
-    pub(crate) fn assist_served(
+    pub fn assist_served(
         &self,
         selection: &crate::harness::sidecar::ModelSelection,
     ) -> Result<bool, WorkbenchError> {
@@ -1107,7 +1107,7 @@ impl WorkbenchState {
     /// Stops the live profile worker whatever it was spawned with, so the next
     /// call spawns one for Manvi's choice as it is now. Called after the model
     /// choice is written.
-    pub(crate) fn retire_worker(&self) {
+    pub fn retire_worker(&self) {
         let previous = crate::supervisor::lock_or_recover(&self.0.worker).take();
         if let Some((_, worker)) = previous {
             if !worker.retire() {
@@ -1225,7 +1225,7 @@ impl WorkbenchState {
         Ok(worker)
     }
 
-    fn register(
+    pub fn register(
         &self,
         repo_path: &str,
         id: &str,
@@ -1236,7 +1236,7 @@ impl WorkbenchState {
         self.with_store(|store| intake::register(store, &local, id, request_id))
     }
 
-    fn relink(
+    pub fn relink(
         &self,
         repository_id: &str,
         expected_revision: i64,
@@ -1471,7 +1471,7 @@ fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> Workbenc
     }
 }
 
-pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+pub fn query(store: &Store, method: &str, input: &str) -> Result<Value, WorkbenchError> {
     let response = store.workbench_request(method, input)?;
     serde_json::from_str(&response)
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))

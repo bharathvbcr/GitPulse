@@ -20,7 +20,7 @@ import { describe, expect, it } from "vitest";
  * can hold them together, so it matches on the source text.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TRUST_RS = path.join(ROOT, "src-tauri", "src", "repository_trust.rs");
+const TRUST_RS = path.join(ROOT, "crates", "waylode-core", "src", "repository_trust.rs");
 const TRUST_TS = path.join(ROOT, "src", "lib", "repos", "repositoryTrust.ts");
 const SECURITY = path.join(ROOT, "docs", "SECURITY.md");
 

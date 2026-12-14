@@ -59,7 +59,7 @@ fn send(
 
 /// What one offer needs, from the MCP tool or from the app's IPC command: one function builds the
 /// envelope, takes the snapshot, writes the record and the offer row, and delivers it.
-pub(crate) struct OfferParams {
+pub struct OfferParams {
     pub repo_path: String,
     pub origin: MessageOrigin,
     pub from_peer: String,
@@ -83,7 +83,7 @@ pub(crate) struct OfferParams {
 }
 
 /// An offer that is on the bus and on the record.
-pub(crate) struct Offered {
+pub struct Offered {
     pub record: agent_bus::AgentWorkHandoff,
     pub message: agent_bus::AgentBusMessage,
     pub envelope: HandoffEnvelope,
@@ -96,7 +96,7 @@ pub(crate) struct Offered {
 /// ([`agent_bus::create_work_handoff`]); a failure after the snapshot drops the ref, so no
 /// snapshot is kept for a handoff nobody received. Delivery is [`offer_handoff`]'s: the app's
 /// command leaves it to the app.
-pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
+pub fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     crate::repository_trust::require(Path::new(&p.repo_path))
         .map_err(CommandError::into_message)?;
     let agent = p.origin == MessageOrigin::Agent;

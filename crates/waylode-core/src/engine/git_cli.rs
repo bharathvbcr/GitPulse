@@ -1588,7 +1588,7 @@ fn subcommand_index(args: &[&str]) -> Option<usize> {
 /// at. The same bounded credit keeps a scripted stream of activations from
 /// becoming unmetered: [`POST_ACTION_CREDIT_SPAWNS`] per activation, for
 /// [`POST_ACTION_CREDIT_WINDOW`], and only in that one repository.
-pub(crate) fn note_tab_activated(repo_path: &str) -> Result<(), CommandError> {
+pub fn note_tab_activated(repo_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
     grant_post_action_credit_now(&repo);
     Ok(())

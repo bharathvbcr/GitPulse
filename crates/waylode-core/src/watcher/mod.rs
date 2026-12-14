@@ -7,7 +7,7 @@ pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
 mod registration_timing;
-pub(crate) mod scan_watch;
+pub mod scan_watch;
 pub(crate) mod scope;
 pub(crate) mod skip;
 #[cfg(all(test, unix))]
@@ -57,7 +57,7 @@ pub(crate) struct StopSignal {
 }
 
 impl StopSignal {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             stopped: AtomicBool::new(false),
             wake: Mutex::new(None),
@@ -1867,7 +1867,7 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
 /// A read is always kept when the watch can vouch, whoever asked, so a refresh
 /// that followed an event also serves the poll that comes after it; only a
 /// caller that says `may_reuse` is ever served one.
-pub(crate) fn status_through_watch<F>(
+pub fn status_through_watch<F>(
     state: &WatcherState,
     repo_path: &str,
     may_reuse: bool,

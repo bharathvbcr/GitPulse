@@ -195,7 +195,7 @@ const REPO = path.resolve(HERE, "..");
 
 /** Where the copies live. Deliberately not `vendor/`, which by convention
  *  means `cargo vendor` source replacement — a different mechanism entirely. */
-export const VENDOR_DIR = path.join(REPO, "src-tauri", "vendored");
+export const VENDOR_DIR = path.join(REPO, "vendored");
 export const MANIFEST = path.join(VENDOR_DIR, "VENDOR.json");
 
 /** Where the shared cross-product contracts live: verdict, ledger event and
@@ -1035,8 +1035,8 @@ export function check(env = process.env) {
   // Framework ports have pinned upstream provenance and reviewed local patches.
   // Their refresh policy differs from sibling snapshots, but file integrity is
   // the same contract and must remain part of the canonical vendor check.
-  const frameworkDir = path.join(REPO, "src-tauri", "framework");
-  const appManifest = path.join(REPO, "src-tauri", "Cargo.toml");
+  const frameworkDir = path.join(REPO, "framework");
+  const appManifest = path.join(REPO, "Cargo.toml");
   const requiresFramework = existsSync(appManifest) && /\bpath\s*=\s*["']framework\//.test(readManifest(appManifest));
   const snapshots = [{ dir: VENDOR_DIR, manifest }];
   if (existsSync(frameworkDir) || requiresFramework) {
@@ -1236,7 +1236,7 @@ export function main(argv = process.argv.slice(2)) {
           const c = manifest.contracts;
           console.log(`  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`);
         }
-        console.log(`\nOK: vendored ${manifest.crates.length} crates into src-tauri/vendored${manifest.contracts ? " and the shared contracts into contracts/" : ""}`);
+        console.log(`\nOK: vendored ${manifest.crates.length} crates into vendored${manifest.contracts ? " and the shared contracts into contracts/" : ""}`);
       }
       return 0;
     }

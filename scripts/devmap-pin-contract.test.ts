@@ -93,7 +93,7 @@ describe("devmap pin contract", () => {
   it("builds from the commit the vendored devmap-store schema number comes from", () => {
     // The pin's schema is not readable here (DevCouncil is a different repository),
     // so the number the workflow comment states is held against the vendored one.
-    const vendored = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(read("src-tauri/vendored/devmap-store/src/schema.rs"))?.[1];
+    const vendored = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(read("vendored/devmap-store/src/schema.rs"))?.[1];
     const stated = /DevCouncil commit `devmap` is built from[\s\S]*?store schema (\d+)/.exec(ci)?.[1];
     expect(vendored, "vendored schema number not found").toBeDefined();
     expect(stated, `ci.yml states schema ${stated}, the vendored crates are at ${vendored}`).toBe(vendored);
@@ -106,7 +106,7 @@ describe("devmap pin contract", () => {
     // writes hashes the vendored reader rejects, and every overlay fixture
     // reads as changed since its index was built. So every pin names the
     // vendored commit itself.
-    const vendor = JSON.parse(read("src-tauri/vendored/VENDOR.json")) as {
+    const vendor = JSON.parse(read("vendored/VENDOR.json")) as {
       crates: { name: string; origin: { repo: string; commit: string } }[];
     };
     const devmapCommits = new Set(

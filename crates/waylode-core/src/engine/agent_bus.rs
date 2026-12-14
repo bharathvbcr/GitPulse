@@ -897,7 +897,7 @@ fn scan_worktree_overlays_within(
     out
 }
 
-pub(crate) fn now_epoch_ms() -> u64 {
+pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

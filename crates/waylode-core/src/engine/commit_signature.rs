@@ -522,7 +522,7 @@ pub(crate) struct VerifyCache {
 }
 
 impl VerifyCache {
-    pub(crate) fn new(ttl: Duration, capacity: usize) -> Self {
+    pub fn new(ttl: Duration, capacity: usize) -> Self {
         Self {
             verdicts: HashMap::new(),
             flights: HashMap::new(),

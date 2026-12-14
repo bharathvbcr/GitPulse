@@ -624,7 +624,7 @@ pub(crate) fn antigravity_homes_in(agy_home: Option<PathBuf>, home: Option<&Path
 /// conventions), `~/.claude`, the XDG `claude` directory, every `~/.claude-*`
 /// directory, and every seat target declared in `~/.claude-accounts`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ClaudeConfigDirs {
+pub struct ClaudeConfigDirs {
     pub dirs: Vec<PathBuf>,
     /// Set when the home directory could not be listed for `~/.claude-*`:
     /// directories may exist that are not in `dirs`, so the list is not
@@ -632,7 +632,7 @@ pub(crate) struct ClaudeConfigDirs {
     pub error: Option<String>,
 }
 
-pub(crate) fn claude_config_dirs() -> ClaudeConfigDirs {
+pub fn claude_config_dirs() -> ClaudeConfigDirs {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let home = var("HOME")
         .or_else(|| var("USERPROFILE"))
@@ -741,7 +741,7 @@ pub(crate) fn config_dirs_in(
 /// own project directory or another checkout's project directory (relevant for
 /// cross-worktree `--fork-session`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClaudeTranscriptLocation {
+pub enum ClaudeTranscriptLocation {
     Found {
         path: PathBuf,
         in_checkout_project: bool,
@@ -770,7 +770,7 @@ fn checkout_project_names(checkout: Option<&Path>) -> Vec<String> {
 /// encoded project directory (`in_checkout_project: true`), falling back to
 /// any sibling checkout's project directory (`in_checkout_project: false`) and
 /// preserving `Unknown` if any store could not be read and no match was found.
-pub(crate) fn locate_claude_transcript_in(
+pub fn locate_claude_transcript_in(
     configs: &ClaudeConfigDirs,
     session: &str,
     checkout: Option<&Path>,
@@ -960,7 +960,7 @@ pub(crate) fn search_claude_configs(configs: &ClaudeConfigDirs, session: &str) -
     }
 }
 
-pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTranscript>, String> {
+pub fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTranscript>, String> {
     if session_ids.len() > MAX_TRANSCRIPT_QUERIES {
         return Err(format!(
             "At most {MAX_TRANSCRIPT_QUERIES} conversations can be checked at once."

@@ -85,7 +85,7 @@ export const SCHEMAS = Object.freeze({
  */
 
 const OWNER_PREFIX = "rust";
-const VENDORED_PREFIX = path.join("src-tauri", "vendored");
+const VENDORED_PREFIX = "vendored";
 const ALL_KEYS = /** @type {SchemaKey[]} */ (Object.keys(SCHEMAS));
 
 /**
@@ -268,7 +268,7 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
-const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+const GITPULSE_TOOLS_FILE = path.join("crates", "waylode-core", "src", "mcp", "devmap_parity.rs");
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when

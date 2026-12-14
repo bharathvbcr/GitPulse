@@ -424,7 +424,7 @@ pub(crate) fn post_for_task(
 
 /// The desktop command's body: the repository's opt-in from settings, the
 /// store the app already holds open, and the real `gh`.
-pub(crate) fn post_via_app(
+pub fn post_via_app(
     state: &super::WorkbenchState,
     repo_path: &str,
     item_id: &str,
@@ -466,13 +466,13 @@ pub(crate) fn post_via_app(
 }
 
 /// Whether `repo_path`'s repository has opted in.
-pub(crate) fn enabled_for(repo_path: &str) -> Result<bool, CommandError> {
+pub fn enabled_for(repo_path: &str) -> Result<bool, CommandError> {
     let dir = crate::harness::review::common_dir(Path::new(repo_path))?;
     crate::tool_config::verify_status_enabled(&dir).map_err(CommandError::from)
 }
 
 /// Opts `repo_path`'s repository in or out.
-pub(crate) fn set_enabled(repo_path: &str, enabled: bool) -> Result<(), CommandError> {
+pub fn set_enabled(repo_path: &str, enabled: bool) -> Result<(), CommandError> {
     let dir = crate::harness::review::common_dir(Path::new(repo_path))?;
     crate::tool_config::set_verify_status(&dir, enabled).map_err(CommandError::from)
 }

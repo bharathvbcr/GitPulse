@@ -162,7 +162,7 @@ const TERMINAL_HOST_SKILLS = new Set([
 const REPO_GUIDE_COVERED_SKILLS = new Set(["a2a", "parallel-tasks", "worktrees"]);
 const agentsGuideText = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
 const terminalLaunchSource = readFileSync(
-  new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url),
+  new URL("../crates/waylode-core/src/workbench/terminal_command.rs", import.meta.url),
   "utf8",
 );
 /** "devmap" must match on its own, not inside "devmap-impact". */
@@ -230,14 +230,14 @@ describe("the agent guidance every task handoff carries", () => {
     // terminal and managed lanes deliver that brief. The copy lane renders the
     // same file for unsaved drafts, under the heading the store declares, so a
     // draft and a saved brief cannot drift apart.
-    const vendored = new URL("../src-tauri/vendored/dc-store/src/workbench/", import.meta.url);
+    const vendored = new URL("../vendored/dc-store/src/workbench/", import.meta.url);
     const text = readFileSync(new URL("agent_guidance.md", vendored), "utf8").trim();
     expect(text.length).toBeGreaterThan(1000);
     const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(readFileSync(new URL("briefs.rs", vendored), "utf8"))?.[1];
     expect(heading).toBeDefined();
     expect(GUIDANCE).toBe(`${heading}\n${text}`);
     // No GitPulse-side copy may come back beside the store's.
-    expect(readFileSync(new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url), "utf8")).not.toMatch(/include_str!\([^)]*guidance/i);
+    expect(readFileSync(new URL("../crates/waylode-core/src/workbench/terminal_command.rs", import.meta.url), "utf8")).not.toMatch(/include_str!\([^)]*guidance/i);
     // Shared by every permission mode, so the completion rule stays per lane:
     // an inspect launch is told not to change the task's status.
     expect(text).not.toMatch(/(?:waylode|gitpulse)_complete_task/);

@@ -114,7 +114,7 @@ impl UpdateCheck {
         Self::failed_on(Channel::Stable, error)
     }
 
-    pub(crate) fn failed_on(channel: Channel, error: String) -> Self {
+    pub fn failed_on(channel: Channel, error: String) -> Self {
         Self {
             current_version: CURRENT_VERSION.to_string(),
             latest_version: String::new(),

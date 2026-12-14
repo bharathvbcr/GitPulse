@@ -25,10 +25,10 @@ use std::time::Duration;
 /// Windows cannot delete or replace a database another connection holds open,
 /// so there the identity is unknown and nothing counts as replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileId(Option<(u64, u64)>);
+pub struct FileId(Option<(u64, u64)>);
 
 impl FileId {
-    pub(crate) fn of_metadata(metadata: &std::fs::Metadata) -> Self {
+    pub fn of_metadata(metadata: &std::fs::Metadata) -> Self {
         Self(identity(metadata))
     }
 
@@ -40,7 +40,7 @@ impl FileId {
     }
 
     /// True when `self` is a known file and `now` is another one.
-    pub(crate) fn replaced_by(&self, now: &Self) -> bool {
+    pub fn replaced_by(&self, now: &Self) -> bool {
         self.0.is_some() && self != now
     }
 }
@@ -57,7 +57,7 @@ fn identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
 }
 
 /// A connection to a store file that only asks whether the file changed.
-pub(crate) struct ChangeProbe {
+pub struct ChangeProbe {
     connection: Connection,
     opened_as: FileId,
 }
@@ -65,7 +65,7 @@ pub(crate) struct ChangeProbe {
 impl ChangeProbe {
     /// Opens `path` with `flags` (never with `SQLITE_OPEN_CREATE`: asking about
     /// a store must not create one).
-    pub(crate) fn open(path: &Path, flags: OpenFlags, busy: Duration) -> Result<Self, String> {
+    pub fn open(path: &Path, flags: OpenFlags, busy: Duration) -> Result<Self, String> {
         let opened_as = FileId::at(path)
             .ok_or_else(|| format!("cannot open {}: it is not there", path.display()))?;
         let connection = Connection::open_with_flags(path, flags)
@@ -80,7 +80,7 @@ impl ChangeProbe {
     }
 
     /// The file this connection was opened on.
-    pub(crate) fn opened_as(&self) -> FileId {
+    pub fn opened_as(&self) -> FileId {
         self.opened_as
     }
 
@@ -89,7 +89,7 @@ impl ChangeProbe {
     }
 
     /// `PRAGMA data_version` on this connection.
-    pub(crate) fn data_version(&self) -> Result<i64, String> {
+    pub fn data_version(&self) -> Result<i64, String> {
         self.connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(|error| format!("cannot read the profile's change counter: {error}"))

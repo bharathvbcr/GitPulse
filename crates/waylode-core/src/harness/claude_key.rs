@@ -119,7 +119,7 @@ Set up ~/.anthropic-accounts, or run this from the app.";
 /// Declares this process the Waylode app, the one owner of the Claude key.
 /// Called once, by the app's entry point, and by nothing else (a contract test
 /// holds that), so a process that never reaches it cannot obtain a [`Keychain`].
-pub(crate) fn declare_key_owner() {
+pub fn declare_key_owner() {
     KEY_OWNER.store(true, Ordering::SeqCst);
 }
 
@@ -237,7 +237,7 @@ fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
 
 /// The login Keychain: the app-owned item through an in-process store, and the
 /// legacy items through one `security` program.
-pub(crate) struct Keychain {
+pub struct Keychain {
     program: PathBuf,
     items: Arc<dyn GenericPasswords>,
 }
@@ -248,7 +248,7 @@ impl Keychain {
     /// Keychain or spawns `security`. This is the one constructor of a system
     /// [`Keychain`], so every caller (the spawn path, the status probes, the
     /// settings commands) is gated here and nowhere else.
-    pub(crate) fn system() -> Result<Self, String> {
+    pub fn system() -> Result<Self, String> {
         Self::system_as(is_key_owner(), system_backend)
     }
 
@@ -292,7 +292,7 @@ impl Keychain {
     }
 
     /// Stores `raw` (validated first), replacing any key already saved.
-    pub(crate) fn save(&self, raw: &str) -> Result<(), CommandError> {
+    pub fn save(&self, raw: &str) -> Result<(), CommandError> {
         let key = validate(raw)?;
         self.save_item(API_KEY, key)
     }
@@ -424,7 +424,7 @@ impl Keychain {
     }
 
     /// Whether a key is saved, without handing it to the caller.
-    pub(crate) fn present(&self) -> Result<bool, CommandError> {
+    pub fn present(&self) -> Result<bool, CommandError> {
         self.load().map(|key| key.is_some())
     }
 
@@ -477,7 +477,7 @@ impl Keychain {
     /// Removes the saved key, under all service names: a key removed from the
     /// new item alone would come back from a legacy one. Removing a key that is
     /// not there succeeds.
-    pub(crate) fn delete(&self) -> Result<(), CommandError> {
+    pub fn delete(&self) -> Result<(), CommandError> {
         self.delete_item(API_KEY)
     }
 

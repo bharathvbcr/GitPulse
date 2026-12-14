@@ -1,11 +1,11 @@
 //! How the reader cuts a program's output into messages, measured on a real
 //! PTY child that prints Claude-Code-like DEC 2026 frames
 //! (`ESC[?2026h ESC[H <text> ESC[?2026l`).
-use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use super::{init_test_repo, wait_until};
 use crate::alerts::bridge::order_stamp_ns;
 use crate::procguard::LockedSpawn;
 use crate::terminal::sync_scan::SYNC_MAX_HOLD;
+use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use crate::terminal::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -113,7 +113,7 @@ pub(crate) fn lc_ctype_from_inherited(
 /// a result. `true` exits 0 immediately, so git accepts the message it
 /// prepared. Every message-bearing call here already passes `-m` or
 /// `--no-edit`, so no existing caller's behaviour changes.
-pub(crate) fn pin_git_environment(cmd: &mut Command) {
+pub fn pin_git_environment(cmd: &mut Command) {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -210,7 +210,7 @@ pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<Pa
 /// meaningless: a scan told "cargo-deny is not on this PATH" still found
 /// `/opt/homebrew/bin/cargo-deny` on any host that had one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathSource {
+pub enum PathSource {
     /// Read from the process environment: searched first, then the fallback
     /// dirs, and the child's PATH is extended the same way.
     Inherited,
@@ -255,7 +255,7 @@ fn tool_search_dirs(
 /// - on Windows the suffixed spellings are tried BEFORE the bare name, in the
 ///   order the OS itself uses, and a name that already carries one of those
 ///   suffixes is never double-suffixed.
-pub(crate) fn find_in_dirs(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+pub fn find_in_dirs(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     let names = spawn_candidate_names(program);
     dirs.iter().filter(|dir| dir.is_absolute()).find_map(|dir| {
         names
@@ -432,7 +432,7 @@ pub(super) const MAX_INHERITED_PATH_BYTES: usize = 64 * 1024;
 /// [`MAX_INHERITED_PATH_BYTES`]; the caller then leaves the inherited PATH
 /// untouched rather than degrading the child to an empty one — or to one the
 /// kernel refuses to exec.
-pub(crate) fn extended_child_path(
+pub fn extended_child_path(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Option<std::ffi::OsString> {
@@ -550,7 +550,7 @@ pub(super) fn default_child_path_with_env(
 /// Crate-visible so the dependency scanner can quote the resolved location of
 /// a tool that exists but fails to run, under the same injectable seams its
 /// spawns use.
-pub(crate) fn resolve_spawn_program_with(
+pub fn resolve_spawn_program_with(
     program: &str,
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -560,7 +560,7 @@ pub(crate) fn resolve_spawn_program_with(
 
 /// [`resolve_spawn_program_with`] for a `path_var` of known [`PathSource`]:
 /// an explicit one is searched alone.
-pub(crate) fn resolve_spawn_program_in(
+pub fn resolve_spawn_program_in(
     program: &str,
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -581,7 +581,7 @@ pub(crate) fn resolve_spawn_program_in(
 /// message site: a hand-written list silently goes stale the moment a
 /// directory is added here, and a "we looked in X" that omits where we
 /// actually looked is a wrong answer, not a terse one.
-pub(crate) fn external_tool_fallback_dirs() -> Vec<PathBuf> {
+pub fn external_tool_fallback_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     gui_launch_fallback_dirs(home.as_deref())
 }
@@ -590,7 +590,7 @@ pub(crate) fn external_tool_fallback_dirs() -> Vec<PathBuf> {
 /// spawning it (the harness sidecar's `manvi`, presence checks that want the
 /// resolved path). Single owner of PATH + GUI-fallback resolution semantics;
 /// bare names only — anything with a separator is not searched.
-pub(crate) fn find_external_tool(program: &str) -> Option<String> {
+pub fn find_external_tool(program: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     find_external_tool_with(program, path_var.as_deref(), home.as_deref())
@@ -693,7 +693,7 @@ pub fn canonicalize_plain(path: &Path) -> std::io::Result<PathBuf> {
 ///
 /// The same string reaches the command gate and the spawn, so both judge one
 /// spelling. Identity off Windows, where a backslash is a filename character.
-pub(crate) fn plain_path_text(path: &str) -> String {
+pub fn plain_path_text(path: &str) -> String {
     #[cfg(windows)]
     if let Some(simplified) = simplified_windows_path(path) {
         return simplified;
@@ -711,7 +711,7 @@ pub(crate) fn plain_path_text(path: &str) -> String {
 /// are appended to the child's PATH too — non-Windows only, where setting
 /// "PATH" via `.env()` cannot collide with the case-insensitive "Path"
 /// variable in the Windows environment block.
-pub(crate) fn build_capture_command(
+pub fn build_capture_command(
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
@@ -851,7 +851,7 @@ const CREDENTIAL_ENV_NAME_SUFFIXES: &[&str] =
 /// [`SCRUBBED_ENV_ALLOWLIST`], used where a terminal must keep most of its
 /// inherited environment (`TERM`, `SHELL`, `EDITOR`, toolchain homes) but not
 /// the ambient tokens.
-pub(crate) fn is_credential_env_name(name: &str) -> bool {
+pub fn is_credential_env_name(name: &str) -> bool {
     if crate::ledger::redact::is_secret_field_name(name) {
         return true;
     }

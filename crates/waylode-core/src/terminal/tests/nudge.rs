@@ -1,8 +1,8 @@
 //! When a view that takes a session over makes the program redraw by changing
 //! the PTY's size (`repaint`): a program that handles `SIGWINCH` by printing
 //! `winch` shows which attaches did.
-use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use super::{init_test_repo, recording, wait_until};
+use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use crate::terminal::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

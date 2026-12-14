@@ -10,13 +10,13 @@ import { describe, expect, it } from "vitest";
  * the project's own upstream URL, and the published-release HEAD probe must
  * disable `~/.curlrc` and confine every hop to HTTPS.
  */
-const updates = readFileSync(new URL("../src-tauri/src/updates/mod.rs", import.meta.url), "utf8");
+const updates = readFileSync(new URL("../crates/waylode-core/src/updates/mod.rs", import.meta.url), "utf8");
 const processEnv = readFileSync(
-  new URL("../src-tauri/src/engine/process/env.rs", import.meta.url),
+  new URL("../crates/waylode-core/src/engine/process/env.rs", import.meta.url),
   "utf8",
 );
 const release = readFileSync(
-  new URL("../src-tauri/src/tool_install/release.rs", import.meta.url),
+  new URL("../crates/waylode-core/src/tool_install/release.rs", import.meta.url),
   "utf8",
 );
 

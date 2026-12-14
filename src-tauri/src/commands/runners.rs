@@ -208,7 +208,9 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
         state: state.inner().clone(),
         rows,
         cols,
-        output: std::sync::Mutex::new(Some(crate::terminal_gui::output_sink_from_channel(on_output))),
+        output: std::sync::Mutex::new(Some(crate::terminal_gui::output_sink_from_channel(
+            on_output,
+        ))),
     };
     off_thread(move || {
         RunnerService::global()
@@ -245,7 +247,9 @@ pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
         state: state.inner().clone(),
         rows,
         cols,
-        output: std::sync::Mutex::new(Some(crate::terminal_gui::output_sink_from_channel(on_output))),
+        output: std::sync::Mutex::new(Some(crate::terminal_gui::output_sink_from_channel(
+            on_output,
+        ))),
     };
     off_thread(move || {
         RunnerService::global()

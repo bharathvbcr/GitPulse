@@ -63,7 +63,7 @@ export function defaultAppBinary(platform = process.platform, env = process.env,
   const exe = platform === "win32" ? "waylode.exe" : "waylode";
   const targetDir = env.CARGO_TARGET_DIR
     ? path.resolve(repoRoot, env.CARGO_TARGET_DIR)
-    : path.join(repoRoot, "src-tauri", "target");
+    : path.join(repoRoot, "target");
   return path.join(targetDir, "debug", exe);
 }
 
@@ -77,7 +77,7 @@ export function defaultSeedBinary(platform = process.platform, env = process.env
   const exe = platform === "win32" ? "e2e_seed_trust.exe" : "e2e_seed_trust";
   const targetDir = env.CARGO_TARGET_DIR
     ? path.resolve(repoRoot, env.CARGO_TARGET_DIR)
-    : path.join(repoRoot, "src-tauri", "target");
+    : path.join(repoRoot, "target");
   return path.join(targetDir, "debug", "examples", exe);
 }
 

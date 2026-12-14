@@ -39,7 +39,7 @@ pub(crate) struct FsmonitorDaemon {
 
 impl FsmonitorDaemon {
     /// Guards `root`, a repository the test has already trusted.
-    pub(crate) fn new(root: &Path) -> Self {
+    pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
         }

@@ -14,7 +14,7 @@ import { outgoingText, type CrashMarker, type CrashReportView } from "../src/lib
  * path, and the web-content termination handler. A refactor that drops one
  * leaves the feature compiling and silent, so this test reads the source and
  * fails instead. It does not run the app: that the hooks fire is covered by
- * the Rust tests in `src-tauri/src/logging/crash.rs` and `logging.rs`.
+ * the Rust tests in `crates/waylode-core/src/logging/crash.rs` and `logging.rs`.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relative: string): string => readFileSync(path.join(ROOT, relative), "utf8");
@@ -34,7 +34,7 @@ const code = (source: string): string => source.replace(/\/\/.*$/gm, "");
 
 describe("crash marker writers", () => {
   it("the one panic hook records the crash marker after it has logged", () => {
-    const logging = code(read("src-tauri/src/logging.rs"));
+    const logging = code(read("crates/waylode-core/src/logging.rs"));
     const hook = logging.indexOf("std::panic::set_hook(");
     expect(hook).toBeGreaterThanOrEqual(0);
     expect(logging.indexOf("crash::record_panic(", hook)).toBeGreaterThan(hook);
@@ -69,7 +69,7 @@ describe("crash marker writers", () => {
   });
 
   it("a clean exit is recorded as the quit begins, before any teardown step can wedge", () => {
-    const run = bodyOf(read("src-tauri/src/teardown.rs"), "pub fn run(");
+    const run = bodyOf(read("crates/waylode-core/src/teardown.rs"), "pub fn run(");
     const mark = run.search(call("crate::logging::crash::mark_clean_exit"));
     expect(mark).toBeGreaterThanOrEqual(0);
     expect(mark).toBeLessThan(run.search(call("steps")));
@@ -95,7 +95,7 @@ describe("the report body both sides handle", () => {
   it("the frontend leaves the shared fixture exactly as the Rust gate expects it", () => {
     const id = "0123456789abcdef0123456789abcdef";
     const sig = "c103b7e27fb93ffb";
-    const fixture = read("src-tauri/src/logging/crash_report_body.fixture.txt")
+    const fixture = read("crates/waylode-core/src/logging/crash_report_body.fixture.txt")
       .replace("{{ID}}", id)
       .replace("{{SIG}}", sig);
     const marker = { build: "release", build_id: "0123456789ab-aarch64-apple-darwin" } as CrashMarker;

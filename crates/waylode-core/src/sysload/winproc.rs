@@ -186,7 +186,7 @@ pub(crate) struct UnicodeString {
 
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 impl UnicodeString {
-    pub(crate) fn new(length: u16, maximum_length: u16, buffer: u64) -> Self {
+    pub fn new(length: u16, maximum_length: u16, buffer: u64) -> Self {
         Self {
             length,
             maximum_length,

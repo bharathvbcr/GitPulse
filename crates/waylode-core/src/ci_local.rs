@@ -1822,7 +1822,7 @@ fn summarize(
 /// recorded: a result about a tree that was dirty, or that moved while the
 /// steps ran, is not a result about any commit, and `not_recorded_reason`
 /// already says so.
-pub(crate) fn attempt_signal(report: &CiLocalReport) -> Option<(&'static str, &'static str)> {
+pub fn attempt_signal(report: &CiLocalReport) -> Option<(&'static str, &'static str)> {
     if report.recorded_commit.is_empty() {
         return None;
     }

@@ -34,7 +34,7 @@ const MANVI_ROOT = process.env.GITPULSE_MANVI_ROOT || path.join(ROOT, "..", "Man
 
 /** Providers the Rust workbench admits, read from the function that decides. */
 function rustManagedProviders(): string[] {
-  const source = readFileSync(path.join(ROOT, "src-tauri/src/workbench/terminal_command.rs"), "utf8");
+  const source = readFileSync(path.join(ROOT, "crates/waylode-core/src/workbench/terminal_command.rs"), "utf8");
   const fn = source.slice(source.indexOf("fn is_managed_provider"));
   const body = fn.slice(0, fn.indexOf("\n}"));
   const match = body.match(/matches!\(\s*provider\s*,([^)]*)\)/);
@@ -141,7 +141,7 @@ describe("managed provider parity", () => {
     // A managed provider is always also a terminal provider: the terminal lane
     // is the fallback every launch path can reach, so a provider that only had
     // a managed one would have no way to recover from a harness failure.
-    const terminal = readFileSync(path.join(ROOT, "src-tauri/src/workbench/terminal_command.rs"), "utf8");
+    const terminal = readFileSync(path.join(ROOT, "crates/waylode-core/src/workbench/terminal_command.rs"), "utf8");
     const fn = terminal.slice(terminal.indexOf("fn is_terminal_provider"));
     const body = fn.slice(0, fn.indexOf("\n}"));
     const terminalProviders = [...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]);

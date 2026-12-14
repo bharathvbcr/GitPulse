@@ -21,7 +21,7 @@ import { describe, expect, it } from "vitest";
  * message disagreed.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TRUST_RS = path.join(ROOT, "src-tauri", "src", "repository_trust.rs");
+const TRUST_RS = path.join(ROOT, "crates", "waylode-core", "src", "repository_trust.rs");
 // The button lives in the banner, not the panel it started in: it was hoisted
 // above the branch list so it cannot scroll out of sight. This pin followed it
 // — and caught the move, which is the point of naming a file rather than

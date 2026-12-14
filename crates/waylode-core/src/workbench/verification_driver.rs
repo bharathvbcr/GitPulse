@@ -583,11 +583,7 @@ fn start(
 /// `state` is one of `none`, `running`, `passed`, `failed`, `degraded`,
 /// `could_not_run`. `stale` says the verdict was reached for a commit the
 /// worktree has since moved past.
-pub(crate) fn status(
-    store: &Store,
-    backend: &dyn Backend,
-    id: &str,
-) -> Result<Value, WorkbenchError> {
+pub fn status(store: &Store, backend: &dyn Backend, id: &str) -> Result<Value, WorkbenchError> {
     let record = backend
         .memo()
         .latest(store, id)
@@ -826,7 +822,7 @@ pub(crate) fn run_at(
 /// `scratch`. A missing or invalid task, a start that fails, a settled
 /// non-pass, or the wait expiring refuses. The caller adds that nothing was
 /// merged; this does not. An older pass of a different commit does not count.
-pub(crate) fn judge_candidate(
+pub fn judge_candidate(
     host: &WorkbenchState,
     task_id: &str,
     scratch: &Path,
@@ -1146,7 +1142,7 @@ pub(crate) fn driver_store(
 
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
-pub(crate) fn install(host: WorkbenchState) {
+pub fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
         let backend = HostBackend(host.clone());
         let mut driver = Driver::default();

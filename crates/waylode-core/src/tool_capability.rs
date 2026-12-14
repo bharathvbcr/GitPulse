@@ -247,7 +247,7 @@ pub(crate) struct BinaryProbeCache<T> {
 const MAX_PROBED_BINARIES: usize = 16;
 
 impl<T: Clone> BinaryProbeCache<T> {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             entries: OnceLock::new(),
         }

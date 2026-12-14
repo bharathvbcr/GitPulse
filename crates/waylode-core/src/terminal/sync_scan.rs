@@ -38,7 +38,7 @@ pub(super) struct SyncScan {
 }
 
 impl SyncScan {
-    pub(super) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             matched: 0,
             open: false,

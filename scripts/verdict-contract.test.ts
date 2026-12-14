@@ -22,7 +22,7 @@ import { describe, expect, it } from "vitest";
 
 const contractsUrl = (name: string) => new URL(`../contracts/${name}`, import.meta.url);
 
-const rust = readFileSync(new URL("../src-tauri/src/harness/policy.rs", import.meta.url), "utf8");
+const rust = readFileSync(new URL("../crates/waylode-core/src/harness/policy.rs", import.meta.url), "utf8");
 const store = readFileSync(new URL("../src/lib/stores/harnessStore.ts", import.meta.url), "utf8");
 
 describe("vendored contracts are unmodified", () => {

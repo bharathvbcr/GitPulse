@@ -382,7 +382,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   });
 
   it("names `waylode-mcp trust` in the agent files and the cloud doc once the trust CLI exists in the tree", () => {
-    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
+    expect(existsSync(path.join(root, "crates/waylode-core/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
     for (const file of ["AGENTS.md", "CLAUDE.md", "docs/CLOUD_SESSIONS.md"]) {
       const text = readFileSync(path.join(root, file), "utf8");
       expect(text, file).toMatch(/waylode-mcp trust/);
@@ -618,7 +618,7 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
   });
 
   it("the vendored framework tree holds no WebAssembly binary and PATCHES.json records its removal", () => {
-    const framework = path.join(root, "src-tauri/framework");
+    const framework = path.join(root, "framework");
     const found: string[] = [];
     const walk = (dir: string) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {

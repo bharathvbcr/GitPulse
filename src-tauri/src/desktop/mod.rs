@@ -1,17 +1,12 @@
 pub mod accessibility;
-pub mod actions;
 pub mod awake;
 pub mod confirm;
 pub mod diagnostics;
 pub mod editor;
 pub mod exit;
 pub mod hibernate;
-pub mod identity_migration;
-#[cfg(target_os = "macos")]
-pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod launch;
-pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
@@ -25,6 +20,10 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+
+#[cfg(target_os = "macos")]
+pub use waylode_core::desktop::instance;
+pub use waylode_core::desktop::{actions, identity_migration, launch_agent};
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,

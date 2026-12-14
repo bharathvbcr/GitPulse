@@ -1,7 +1,7 @@
 //! Exercise inherited OS streams at the real executable boundary.
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.
-#[path = "../src/test_support/env.rs"]
+#[path = "../../crates/waylode-core/src/test_support/env.rs"]
 mod hermetic_env;
 
 use std::fs::{self, File};

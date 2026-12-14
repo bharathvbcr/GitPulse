@@ -367,7 +367,7 @@ describe("the MCP server's documented surface matches its code", () => {
   ] as const;
 
   it("states the real number of devmap_* tools", () => {
-    const names = [...read("src-tauri/src/mcp/devmap_parity.rs")
+    const names = [...read("crates/waylode-core/src/mcp/devmap_parity.rs")
       .match(/TOOL_NAMES: &\[&str\] = &\[([^\]]*)\]/)![1]
       .matchAll(/"(devmap_\w+)"/g)];
     expect(names.length).toBeGreaterThan(0);
@@ -380,7 +380,7 @@ describe("the MCP server's documented surface matches its code", () => {
 
   it("names every write tool the server defines across task-board and worktree surfaces", () => {
     const skill = read(SKILL);
-    const server = read("src-tauri/src/mcp/mod.rs");
+    const server = read("crates/waylode-core/src/mcp/mod.rs");
     for (const name of WRITE_TOOLS) {
       expect(skill, `${SKILL} omits ${name}`).toContain(name);
       expect(server, `${name} is not defined by the MCP server`).toContain(`"${name}"`);
@@ -457,7 +457,7 @@ describe("cross-boundary caps", () => {
    * person just opened whenever a slot leaked.
    */
   it("gives the watch table more slots than the watch pool holds", () => {
-    const watcher = read("src-tauri/src/watcher/mod.rs");
+    const watcher = read("crates/waylode-core/src/watcher/mod.rs");
     const rustCap = /pub const MAX_WATCHES:\s*usize\s*=\s*(\d+)/.exec(watcher);
     expect(rustCap, "MAX_WATCHES must be findable in the watcher").toBeTruthy();
 
@@ -479,13 +479,13 @@ describe("cross-boundary caps", () => {
     const tabs = read("src/lib/repos/tabModel.ts");
     const tsCap = /export const MAX_OPEN_TABS\s*=\s*(\d+)/.exec(tabs);
     expect(tsCap, "MAX_OPEN_TABS must be findable in the tab model").toBeTruthy();
-    const watcher = read("src-tauri/src/watcher/mod.rs");
+    const watcher = read("crates/waylode-core/src/watcher/mod.rs");
     const rustCap = Number(/pub const MAX_WATCHES:\s*usize\s*=\s*(\d+)/.exec(watcher)![1]);
     expect(Number(tsCap![1])).toBeGreaterThan(rustCap);
   });
 
   it("keeps the renderer's live-run bounds equal to dc-store's", () => {
-    const runs = read("src-tauri/vendored/dc-store/src/workbench/runs.rs");
+    const runs = read("vendored/dc-store/src/workbench/runs.rs");
     const defaultMatch = /^pub const DEFAULT_ACTIVE_RUNS: i64 = (\d+);$/m.exec(runs);
     expect(defaultMatch, "DEFAULT_ACTIVE_RUNS must be findable in runs.rs").toBeTruthy();
     const ceilingMatch = /^pub const MAX_ACTIVE_RUNS_CEILING: i64 = (\d+);$/m.exec(runs);

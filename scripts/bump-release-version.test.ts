@@ -79,7 +79,7 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
     `[package]\nname = "${CRATE_NAME}"\nversion = "${initial}"\nedition = "2021"\n\n[dependencies]\nserde = "1.0"\n`,
   );
   await writeFile(
-    path.join(dir, "src-tauri", "Cargo.lock"),
+    path.join(dir, "Cargo.lock"),
     `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${initial}"\ndependencies = [\n "waylode-protocol",\n]\n\n[[package]]\nname = "waylode-protocol"\nversion = "0.1.0"\n`,
   );
   await writeFile(

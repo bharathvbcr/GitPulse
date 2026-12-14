@@ -50,11 +50,7 @@ function emittedEvents(): string[] {
  * Each names the one file allowed to emit it, so an allowance cannot quietly
  * become a production emit nobody hears.
  */
-const PROCESS_LOCAL: Record<string, string> = {
-  // Session output travels on a per-session Channel. `OutputSink::events` re-emits
-  // it as this event so the tests and benches that count messages can listen.
-  "terminal-output": "src-tauri/src/terminal/sink.rs",
-};
+const PROCESS_LOCAL: Record<string, string> = {};
 
 describe("cross-language event contract", () => {
   const emitted = emittedEvents();

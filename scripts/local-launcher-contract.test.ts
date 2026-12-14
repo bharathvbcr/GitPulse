@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
 
 function agentKindNames(): string[] {
-  const source = read("../src-tauri/src/sysload/procscan.rs");
+  const source = read("../crates/waylode-core/src/sysload/procscan.rs");
   const start = source.indexOf("pub fn name(self) -> &'static str {");
   expect(start, "AgentKind::name not found in procscan.rs").toBeGreaterThan(0);
   const body = source.slice(start, source.indexOf("\n    }\n", start));
@@ -45,7 +45,7 @@ describe("local launcher contract", () => {
   });
 
   it("says 'not a local agent' in the same words on both sides", () => {
-    expect(read("../src-tauri/src/terminal/mod.rs")).toContain(
+    expect(read("../crates/waylode-core/src/terminal/mod.rs")).toContain(
       'pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";',
     );
     expect(read("../src/lib/terminal/dockAgents.ts")).toContain('export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";');

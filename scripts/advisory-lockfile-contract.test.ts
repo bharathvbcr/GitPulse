@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
  * would notice until the next Health scan.
  */
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
-const LOCK = readFileSync(join(REPO, "src-tauri", "Cargo.lock"), "utf8");
+const LOCK = readFileSync(join(REPO, "Cargo.lock"), "utf8");
 const PKG = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as {
   scripts: Record<string, string>;
   dependencies?: Record<string, string>;
@@ -63,7 +63,7 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
   // scanned by Scorecard's OSV check separately from src-tauri.
   it("keeps every Cargo.lock off heapless 0.8 and rustix below 1.1.6", () => {
     const locks: Array<[string, string]> = [
-      ["src-tauri/Cargo.lock", LOCK],
+      ["Cargo.lock", LOCK],
       ["crates/waylode-worktree/Cargo.lock", readFileSync(join(REPO, "crates", "waylode-worktree", "Cargo.lock"), "utf8")],
     ];
     for (const [label, text] of locks) {
@@ -86,7 +86,7 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
   // curve25519-dalek 5.1, so a roll-back of snow brings both back.
   it("keeps every Cargo.lock on snow 0.10.3 or later and off curve25519-dalek 4", () => {
     const locks = [
-      "src-tauri/Cargo.lock",
+      "Cargo.lock",
       "crates/waylode-worktree/Cargo.lock",
       "src-tauri/crates/waylode-protocol/Cargo.lock",
       "src-tauri/crates/waylode-protocol/fuzz/Cargo.lock",
@@ -364,13 +364,13 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
   );
 
   it("finds lockfiles, configs and exceptions, so it cannot pass vacuously", () => {
-    expect(lockfiles).toContain("src-tauri/Cargo.lock");
+    expect(lockfiles).toContain("Cargo.lock");
     expect(lockfiles).toContain("apps/mobile/bun.lock");
     expect(configs).toContain("src-tauri/osv-scanner.toml");
     expect(denyIds.length).toBeGreaterThan(0);
     expect(auditIds.length).toBeGreaterThan(0);
-    expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wry")).toBe(true);
-    expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wr")).toBe(false);
+    expect(lockHasPackage(LOCK, "Cargo.lock", "wry")).toBe(true);
+    expect(lockHasPackage(LOCK, "Cargo.lock", "wr")).toBe(false);
     const bunLock = '{ "patchedDependencies": { "left@1.0.0": "p.patch", }, "packages": { "kept": ["kept@2.0.0", "", {}], }, }';
     expect(lockHasPackage(bunLock, "x/bun.lock", "kept")).toBe(true);
     expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);

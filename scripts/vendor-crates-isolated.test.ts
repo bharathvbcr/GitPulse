@@ -67,7 +67,7 @@ function snapshotTree(root: string) {
 function fixture() {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "gitpulse-vendor-regression-")));
   const scripts = path.join(root, "scripts");
-  const vendorDir = path.join(root, "src-tauri", "vendored");
+  const vendorDir = path.join(root, "vendored");
   mkdirSync(scripts, { recursive: true });
   mkdirSync(vendorDir, { recursive: true });
   for (const file of ["vendor-crates.mjs", "usage.mjs", "columns.mjs"]) {
@@ -267,7 +267,7 @@ describe("vendor refresh integrity", { timeout: 30_000 }, () => {
     try {
       const manifest = path.join(f.vendorDir, "VENDOR.json");
       const before = readFileSync(manifest, "utf8");
-      mkdirSync(path.join(f.root, "src-tauri", ".vendor-lock"));
+      mkdirSync(path.join(f.root, ".vendor-lock"));
       const result = f.run();
       expect(result.status).toBe(2);
       expect(result.stderr).toContain("vendor-lock");

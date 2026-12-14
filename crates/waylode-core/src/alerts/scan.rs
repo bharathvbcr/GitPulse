@@ -1000,7 +1000,7 @@ fn host_is_local_with(
 /// host and `localhost` local, as [`osc7_host_is_local`] does. The terminal
 /// frontend asks for these (`cmd_terminal_local_hostnames`), so its OSC 7
 /// parser and this scanner hold one definition of "this machine".
-pub(crate) fn local_host_names() -> Vec<String> {
+pub fn local_host_names() -> Vec<String> {
     let mut cached = SEEN_NAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

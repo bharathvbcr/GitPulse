@@ -37,7 +37,7 @@ mod screen_feed;
 pub mod session_identity;
 pub mod session_ledger;
 pub mod shell_integration;
-mod sink;
+pub mod sink;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
@@ -330,7 +330,7 @@ pub struct TerminalExitPayload {
 
 /// Task-run bookkeeping at the existing PTY boundary. The observer cannot
 /// replace argv or execute a second child. A refused claim prevents spawning.
-pub(crate) trait SessionObserver: Send + Sync {
+pub trait SessionObserver: Send + Sync {
     fn run_id(&self) -> &str;
     fn before_spawn(&self, session_id: &str) -> Result<(), String>;
     /// The process started: its id and creation identity, read right after
@@ -1492,7 +1492,9 @@ impl TerminalSessions {
     pub fn bind_orchestration_sinks(
         &self,
         child_emitter: Arc<dyn orchestrate::ChildStateEmitter>,
-        parent_exit_ui_factory: Arc<dyn Fn() -> Arc<dyn orchestrate::OrchestrateUiSink> + Send + Sync>,
+        parent_exit_ui_factory: Arc<
+            dyn Fn() -> Arc<dyn orchestrate::OrchestrateUiSink> + Send + Sync,
+        >,
     ) {
         self.orchestration.set_child_state_emitter(child_emitter);
         let registry = self.orchestration.clone();
@@ -1631,7 +1633,9 @@ impl TerminalSessions {
         &self,
         events: Arc<dyn SessionEvents>,
         child_emitter: Arc<dyn orchestrate::ChildStateEmitter>,
-        parent_exit_ui_factory: Arc<dyn Fn() -> Arc<dyn orchestrate::OrchestrateUiSink> + Send + Sync>,
+        parent_exit_ui_factory: Arc<
+            dyn Fn() -> Arc<dyn orchestrate::OrchestrateUiSink> + Send + Sync,
+        >,
     ) {
         self.host.set_events(events);
         self.bind_orchestration_sinks(child_emitter, parent_exit_ui_factory);
@@ -1639,7 +1643,7 @@ impl TerminalSessions {
 
     /// How a task run whose terminal outlived the app that launched it is
     /// observed when it ends. Only a host has such runs.
-    pub(crate) fn set_adopter(&self, adopter: host::client::Adopter) {
+    pub fn set_adopter(&self, adopter: host::client::Adopter) {
         self.host.set_adopter(adopter);
     }
 
@@ -1821,7 +1825,9 @@ impl TerminalSessions {
         &self,
         _events: Arc<dyn SessionEvents>,
         child_emitter: Arc<dyn orchestrate::ChildStateEmitter>,
-        parent_exit_ui_factory: Arc<dyn Fn() -> Arc<dyn orchestrate::OrchestrateUiSink> + Send + Sync>,
+        parent_exit_ui_factory: Arc<
+            dyn Fn() -> Arc<dyn orchestrate::OrchestrateUiSink> + Send + Sync,
+        >,
     ) {
         self.bind_orchestration_sinks(child_emitter, parent_exit_ui_factory);
     }
@@ -4308,7 +4314,7 @@ pub(in crate::terminal) fn engine_attach_session(
 ///
 /// Taken over by the calling view's channel, whether the page that held it was
 /// reloaded or the launch response was lost in the same page.
-pub(crate) fn attach_tracked_session(
+pub fn attach_tracked_session(
     state: &TerminalSessions,
     run_id: &str,
     rows: u16,
@@ -8423,7 +8429,7 @@ pub(crate) mod test_app {
     }
 
     impl TestApp {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             Self::default()
         }
 
@@ -8431,7 +8437,11 @@ pub(crate) mod test_app {
             self
         }
 
-        pub(crate) fn listen(&self, event: &str, handler: impl Fn(TestEvent) + Send + Sync + 'static) {
+        pub(crate) fn listen(
+            &self,
+            event: &str,
+            handler: impl Fn(TestEvent) + Send + Sync + 'static,
+        ) {
             self.listeners
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8440,7 +8450,11 @@ pub(crate) mod test_app {
                 .push(Arc::new(handler));
         }
 
-        pub(crate) fn listen_any(&self, event: &str, handler: impl Fn(TestEvent) + Send + Sync + 'static) {
+        pub(crate) fn listen_any(
+            &self,
+            event: &str,
+            handler: impl Fn(TestEvent) + Send + Sync + 'static,
+        ) {
             self.listen(event, handler);
         }
 
@@ -8469,7 +8483,7 @@ pub(crate) mod test_app {
     }
 
     impl TestSessionEvents {
-        pub(crate) fn new(
+        pub fn new(
             app: &TestApp,
             incidents: Arc<incident::Recorder>,
             session_ledger: Arc<session_ledger::SessionLedger>,
@@ -8527,7 +8541,7 @@ pub(crate) mod test_app {
     }
 
     impl TestOrchestrateUiSink {
-        pub(crate) fn new(app: TestApp) -> Self {
+        pub fn new(app: TestApp) -> Self {
             Self { app }
         }
     }
@@ -8593,22 +8607,28 @@ pub(crate) mod test_app {
     pub(crate) struct TestAlertsHost(Option<TerminalSessions>);
 
     impl TestAlertsHost {
-        pub(crate) fn new(sessions: Option<TerminalSessions>) -> Arc<dyn crate::alerts::Host> {
+        pub fn new(sessions: Option<TerminalSessions>) -> Arc<dyn crate::alerts::Host> {
             Arc::new(Self(sessions))
         }
     }
 
     impl crate::alerts::Host for TestAlertsHost {
-        fn submit(&self, _native: &str, _heading: &str, _body: &str, _sound: bool) -> Result<bool, String> {
+        fn submit(
+            &self,
+            _native: &str,
+            _heading: &str,
+            _body: &str,
+            _sound: bool,
+        ) -> Result<bool, String> {
             Ok(true)
         }
         fn attended(&self, _key: &str) -> bool {
             false
         }
         fn knows(&self, session_id: &str) -> bool {
-            self.0
-                .as_ref()
-                .map_or(true, |s| s.list_sessions().iter().any(|x| x.id == session_id))
+            self.0.as_ref().map_or(true, |s| {
+                s.list_sessions().iter().any(|x| x.id == session_id)
+            })
         }
     }
 
@@ -8704,19 +8724,8 @@ pub(crate) mod test_app {
             state.session_ledger_arc(),
         ));
         spawn_session_with_events(
-            state,
-            repo_path,
-            start_dir,
-            rows,
-            cols,
-            program,
-            args,
-            env,
-            output,
-            events,
-            None,
-            hints,
-            isolation,
+            state, repo_path, start_dir, rows, cols, program, args, env, output, events, None,
+            hints, isolation,
         )
     }
 }
@@ -9156,7 +9165,7 @@ mod tests {
         // that the rest was not kept.
         let losses: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
         {
-                let losses = losses.clone();
+            let losses = losses.clone();
             app.listen_any("terminal-loss", move |event| {
                 losses
                     .lock()
@@ -10152,8 +10161,8 @@ mod tests {
         app.listen("terminal-loss", move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        let failing = OutputSink::from_fn(|_, _| Err("webview not found".to_string()))
-            .relayed_to_views();
+        let failing =
+            OutputSink::from_fn(|_, _| Err("webview not found".to_string())).relayed_to_views();
         let spawned = spawn_session_inner(
             app.handle(),
             &state,

@@ -78,7 +78,7 @@ describe("architecture documentation contract", () => {
     const line = /^tokio\s*=.*$/m.exec(cargo)?.[0] ?? "";
     const pinned = /version\s*=\s*"=([0-9][^"]*)"/.exec(line)?.[1];
     expect(pinned, "tokio must carry an exact '=' version pin").toBeDefined();
-    const lock = readFileSync(new URL("../src-tauri/Cargo.lock", import.meta.url), "utf8");
+    const lock = readFileSync(new URL("../Cargo.lock", import.meta.url), "utf8");
     const resolved = [
       ...lock.matchAll(/\[\[package\]\]\nname = "tokio"\nversion = "([^"]+)"/g),
     ].map((match) => match[1]);

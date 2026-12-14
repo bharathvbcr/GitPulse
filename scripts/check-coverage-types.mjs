@@ -37,17 +37,29 @@
  *   --rust <path>  alternate coverage.rs to parse
  *   --ts <path>    alternate types.ts to parse
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { alignRows } from "./columns.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const DEFAULT_RUST_SOURCE = path.join(REPO_ROOT, "src-tauri", "src", "analyzer", "coverage.rs");
+/** @param {...string} parts */
+const rust = (...parts) => {
+  for (const base of [
+    path.join(REPO_ROOT, "src-tauri", "src"),
+    path.join(REPO_ROOT, "crates", "waylode-core", "src"),
+    path.join(REPO_ROOT, "crates", "waylode-cli", "src"),
+  ]) {
+    const candidate = path.join(base, ...parts);
+    if (existsSync(candidate)) return candidate;
+  }
+  return path.join(REPO_ROOT, "src-tauri", "src", ...parts);
+};
+export const DEFAULT_RUST_SOURCE = rust("analyzer", "coverage.rs");
 export const DEFAULT_TS_SOURCE = path.join(REPO_ROOT, "src", "lib", "coverage", "types.ts");
 
-export const TERMINAL_RUST_SOURCE = path.join(REPO_ROOT, "src-tauri", "src", "terminal", "mod.rs");
+export const TERMINAL_RUST_SOURCE = rust("terminal", "mod.rs");
 export const TERMINAL_TS_SOURCE = path.join(REPO_ROOT, "src", "lib", "terminal", "runResult.ts");
 
 /**
@@ -103,8 +115,6 @@ export const CHECKED_STRUCTS = Object.freeze([
  * in check-ipc-contract's ORPHAN_ALLOWLIST, which have no TypeScript type to
  * compare against because nothing invokes them.
  */
-/** @param {...string} parts */
-const rust = (...parts) => path.join(REPO_ROOT, "src-tauri", "src", ...parts);
 /** @param {...string} parts */
 const ts = (...parts) => path.join(REPO_ROOT, "src", "lib", ...parts);
 
@@ -360,7 +370,7 @@ export const CONTRACTS = Object.freeze([
   // The query envelope's freshness object lives in the vendored query model
   // and is serialized as-is. Listing it here is what stops a field rename
   // from looking like a verified bool on the TypeScript side.
-  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
+  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
   { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness"] },
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.
@@ -383,7 +393,7 @@ export const CONTRACTS = Object.freeze([
   { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },
   { label: "agent-peer-listing", rustPath: rust("mcp", "a2a.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["HiddenPeerCounts"] },
   { label: "agent-inbox-decompose", rustPath: rust("workbench.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxDecomposeSubtask", "InboxDecomposeReceipt"] },
-  { label: "browser", rustPath: rust("browser", "mod.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["BrowserSnapshotPreview", "BrowserElementRect", "BrowserElementPick"] },
+  { label: "browser", rustPath: path.join(REPO_ROOT, "crates", "waylode-core", "src", "browser", "mod.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["BrowserSnapshotPreview", "BrowserElementRect", "BrowserElementPick"] },
   // The browser pane's empty state offers these servers and the run script's preview
   // URL; a renamed field would read as "nothing is listening".
   { label: "browser-local-servers", rustPath: rust("browser", "local_servers.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["LocalServerDiscovery", "LocalServerInfo", "RunScriptInfo"] },

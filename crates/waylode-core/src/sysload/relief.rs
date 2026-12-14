@@ -2477,7 +2477,7 @@ pub(crate) struct Relief {
 }
 
 impl Relief {
-    pub(crate) fn new(
+    pub fn new(
         dir: PathBuf,
         actuator: Box<dyn Actuator>,
         probe: Box<dyn Probe>,
@@ -2722,7 +2722,7 @@ impl Relief {
     /// itself under the action lock, then the published status file once that
     /// lock is released (the write is synced to disk, which must never happen
     /// under [`ACT`] or the ledger). See [`Relief::tick_locked`].
-    pub(crate) fn tick(
+    pub fn tick(
         &mut self,
         now: Instant,
         input: &GovernorInput,

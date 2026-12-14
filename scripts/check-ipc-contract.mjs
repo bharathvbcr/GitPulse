@@ -631,19 +631,20 @@ export function scanHostRequestConsumerReachability(files, invoked) {
  */
 export function unimplementedHostWorkbenchMethods(libPath, declaredMethods) {
   const crateSrc = path.dirname(libPath);
-  const workbenchRs = path.join(crateSrc, "workbench.rs");
-  if (!existsSync(workbenchRs)) return null;
+  const workspaceRoot = path.resolve(crateSrc, "..", "..");
+  const workbenchCandidates = [
+    path.join(crateSrc, "workbench.rs"),
+    path.join(workspaceRoot, "crates", "waylode-core", "src", "workbench.rs"),
+  ];
+  const workbenchRs = workbenchCandidates.find((p) => existsSync(p));
+  if (!workbenchRs) return null;
   const sources = [readFileSync(workbenchRs, "utf8")];
-  const dcStoreWorkbench = path.resolve(
-    crateSrc,
-    "..",
-    "vendored",
-    "dc-store",
-    "src",
-    "workbench",
-    "mod.rs",
-  );
-  if (existsSync(dcStoreWorkbench)) {
+  const dcStoreCandidates = [
+    path.resolve(crateSrc, "..", "vendored", "dc-store", "src", "workbench", "mod.rs"),
+    path.join(workspaceRoot, "vendored", "dc-store", "src", "workbench", "mod.rs"),
+  ];
+  const dcStoreWorkbench = dcStoreCandidates.find((p) => existsSync(p));
+  if (dcStoreWorkbench) {
     sources.push(readFileSync(dcStoreWorkbench, "utf8"));
   }
   const combined = sources.join("\n");

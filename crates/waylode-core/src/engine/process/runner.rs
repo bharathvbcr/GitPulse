@@ -60,7 +60,7 @@ pub const DEFAULT_KILL_GRACE: Duration = crate::procguard::CHILD_GRACE;
 /// `String::from_utf8_lossy(&bytes).into_owned()` copies a buffer it just
 /// proved valid, which for a 100k-row graph window or a large diff is one
 /// extra memcpy of up to the whole stream.
-pub(crate) fn text_from_bytes(bytes: Vec<u8>) -> String {
+pub fn text_from_bytes(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned())
 }
@@ -157,7 +157,7 @@ pub fn capture_command(
 /// process's, so `NPM_TOKEN`, `GITHUB_TOKEN`, `AWS_*` and the like cannot be
 /// expanded into a request. Git variables are still pinned as for any capture.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_command_scrubbed(
+pub fn capture_command_scrubbed(
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
@@ -185,7 +185,7 @@ pub(crate) fn capture_command_scrubbed(
 /// without mutating process-global state. `source` says which of those two
 /// `path_var` is; see [`PathSource`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_command_with_env(
+pub fn capture_command_with_env(
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
@@ -388,7 +388,7 @@ pub fn is_spawn_not_found(err: &str) -> bool {
 /// observed: GitPulse told a user with `gh` on PATH to install it, because
 /// its probe had been shed while the machine was busy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ToolProbe {
+pub enum ToolProbe {
     /// Exited 0 and printed a non-empty first stdout line.
     Present(String),
     /// The OS found nothing at that name; carries the spawn error text.
@@ -411,7 +411,7 @@ impl ToolProbe {
 
 /// Classifies one probe run. `result` is what [`capture_command`] (or a
 /// seam over it) returned for `program`.
-pub(crate) fn classify_tool_probe(
+pub fn classify_tool_probe(
     program: &str,
     result: Result<CapturedOutput, CommandError>,
 ) -> ToolProbe {
@@ -529,7 +529,7 @@ pub(super) fn wait_for_exit_within(child: &std::process::Child, limit: Duration)
 /// True when `err` says a command ended because its own timeout elapsed,
 /// whether it ran out of time while running or while waiting for a process
 /// slot. A load deferral never carries the marker, so it is not one.
-pub(crate) fn is_timed_out(err: &str) -> bool {
+pub fn is_timed_out(err: &str) -> bool {
     err.contains(TIMEOUT_MARKER)
 }
 
@@ -573,7 +573,7 @@ fn is_runner_seconds(tail: &str) -> bool {
 /// a deferral and a slot-wait refusal both read like a timeout to a bare
 /// substring match, and neither one ran the child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunError {
+pub enum RunError {
     /// The gate declined to start the child under load; asking again later may
     /// succeed. See [`is_deferred_under_load`].
     Deferred,
@@ -644,7 +644,7 @@ fn is_runner_timeout_shape(body: &str) -> bool {
 
 /// What [`time_exec_probe`] saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExecProbeRun {
+pub enum ExecProbeRun {
     /// The child was admitted, ran and exited zero; this long from admission
     /// to reaped.
     Ran(Duration),
@@ -667,7 +667,7 @@ pub(crate) enum ExecProbeRun {
 /// at standard QoS whatever its class: the signal stands for the reactive reads
 /// a person is waiting on, and a background-band child is throttled by design.
 /// The wait for a slot is not part of the time.
-pub(crate) fn time_exec_probe(program: &Path, deadline: Duration) -> ExecProbeRun {
+pub fn time_exec_probe(program: &Path, deadline: Duration) -> ExecProbeRun {
     let Some(program) = program.to_str() else {
         return ExecProbeRun::Failed;
     };
@@ -703,7 +703,7 @@ pub(crate) fn time_exec_probe(program: &Path, deadline: Duration) -> ExecProbeRu
 
 /// True when `err` is a child that started and ran past its deadline: not a
 /// deferral, not a refused slot wait, not a spawn failure.
-pub(crate) fn is_run_timeout(err: &str) -> bool {
+pub fn is_run_timeout(err: &str) -> bool {
     RunError::classify(err) == RunError::Timeout
 }
 
@@ -823,7 +823,7 @@ fn over_cap_phrase(cap: usize) -> String {
 
 /// What [`run_bounded`] observed, before a caller shapes its own errors.
 #[derive(Clone, Debug)]
-pub(crate) struct BoundedRun {
+pub struct BoundedRun {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub success: bool,
@@ -846,7 +846,7 @@ pub(crate) struct BoundedRun {
 /// Nothing here is inferred: each field is read from the wait status, from a
 /// branch the runner took, or from the process-wide shutdown flag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ExitFacts {
+pub struct ExitFacts {
     /// The raw wait status word (`wait(2)`) on Unix, the exit code elsewhere.
     /// `None` when the child was never waited on to a status: a deadline that
     /// ended it.
@@ -928,14 +928,14 @@ impl BoundedRun {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum OutputStream {
+pub enum OutputStream {
     Stdout,
     Stderr,
 }
 
 /// Callbacks run on the waiter, must return promptly, and receive only the
 /// bounded captured prefix. They never run on a pipe worker.
-pub(crate) trait ProcessObserver {
+pub trait ProcessObserver {
     fn cancelled(&self) -> bool {
         false
     }
@@ -992,7 +992,7 @@ pub(super) fn observe_output(
 /// own wording for truncation). When `stdin_bytes` is set, the child gets a
 /// piped stdin pumped without blocking the deadline loop, even while megabytes
 /// are still being pushed into the child.
-pub(crate) fn run_bounded(
+pub fn run_bounded(
     cmd: Command,
     label: &str,
     timeout: Duration,
@@ -1009,7 +1009,7 @@ pub(crate) fn run_bounded(
 /// ~330 MiB once the webview holds the string and its parsed rows. Callers
 /// whose output lands in the UI pass the budget their surface can actually
 /// render, and tell the user when they hit it.
-pub(crate) fn run_bounded_capped(
+pub fn run_bounded_capped(
     mut cmd: Command,
     label: &str,
     timeout: Duration,
@@ -1045,7 +1045,7 @@ impl RunOptions {
     }
 }
 
-pub(crate) fn run_observed(
+pub fn run_observed(
     cmd: &mut Command,
     label: &str,
     timeout: Duration,
@@ -1164,7 +1164,7 @@ thread_local! {
 /// Comparing this counter across a computation tells them whether it saw
 /// the repository or saw the gate, so a cache never keeps an answer that
 /// was really a refusal.
-pub(crate) fn process_failures() -> u64 {
+pub fn process_failures() -> u64 {
     PROCESS_FAILURES.get()
 }
 
@@ -1172,11 +1172,11 @@ pub(crate) fn process_failures() -> u64 {
 /// that compared the counter and found a failure it swallowed can report the
 /// cause instead of an empty field — and keep its kind, so the frontend knows
 /// a deferred answer is worth asking for again.
-pub(crate) fn last_process_failure() -> Option<CommandError> {
+pub fn last_process_failure() -> Option<CommandError> {
     LAST_PROCESS_FAILURE.with(|slot| slot.borrow().clone())
 }
 
-pub(crate) fn note_process_failure(error: &CommandError) {
+pub fn note_process_failure(error: &CommandError) {
     PROCESS_FAILURES.set(PROCESS_FAILURES.get().wrapping_add(1));
     LAST_PROCESS_FAILURE.with(|slot| *slot.borrow_mut() = Some(error.clone()));
 }
@@ -1186,7 +1186,7 @@ pub(crate) fn note_process_failure(error: &CommandError) {
 /// those bytes. [`git_run_inner`] is the only production holder: pulse and
 /// the other capped git reads can show what git already printed, and a
 /// command that must see the whole stream still fails.
-pub(crate) struct KeepDeadlinePrefix;
+pub struct KeepDeadlinePrefix;
 
 impl KeepDeadlinePrefix {
     pub(crate) fn enter() -> Self {
@@ -1432,7 +1432,7 @@ fn admit_and_spawn(
 /// Consumes one concurrency slot and one rate token from [`SpawnGate`] for its
 /// entire lifetime. Dropping it closes stdin and kills + reaps the process
 /// group via [`crate::procguard::Registration`] before releasing the permit.
-pub(crate) struct StreamingChild {
+pub struct StreamingChild {
     child: std::process::Child,
     guard: crate::procguard::Registration,
     reaped: bool,
@@ -1514,7 +1514,7 @@ impl Drop for StreamingChild {
 
 /// Spawns `cmd` through the admission gate for interactive lockstep streaming
 /// over piped stdin/stdout/stderr.
-pub(crate) fn spawn_streaming(
+pub fn spawn_streaming(
     cmd: &mut Command,
     label: &str,
     timeout: Duration,

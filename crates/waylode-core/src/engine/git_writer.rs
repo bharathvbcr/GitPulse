@@ -35,12 +35,12 @@ impl Drop for AdvisoryFileLock {
     }
 }
 
-pub(crate) struct RepoMutationLock {
+pub struct RepoMutationLock {
     in_proc: Mutex<()>,
     cross_proc_path: Option<PathBuf>,
 }
 
-pub(crate) struct RepoMutationGuard<'a> {
+pub struct RepoMutationGuard<'a> {
     // Drop the cross-process flock before releasing the in-process mutex so
     // another thread in this process never wakes into a self-contended flock.
     _cross_proc: Option<AdvisoryFileLock>,
@@ -136,7 +136,7 @@ fn acquire_mutation_file_lock(
 }
 
 impl RepoMutationLock {
-    pub(crate) fn lock(
+    pub fn lock(
         &self,
     ) -> Result<RepoMutationGuard<'_>, std::sync::PoisonError<RepoMutationGuard<'_>>> {
         let (in_proc, poisoned) = match self.in_proc.lock() {
@@ -234,7 +234,7 @@ impl RepoMutationLock {
     }
 }
 
-pub(crate) fn repo_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
+pub fn repo_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RepoMutationLock>>>> = OnceLock::new();
     let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     let common = resolve_git_common_dir(canon).ok();
@@ -1865,7 +1865,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// The add argv [`GitWriter::quick_commit`] runs. The command layer must
     /// judge `git` plus these args, never a paraphrased `-A` / pathspec form.
-    pub(crate) const QUICK_COMMIT_ADD_ARGV: &'static [&'static str] = &["add", "--all"];
+    pub const QUICK_COMMIT_ADD_ARGV: &'static [&'static str] = &["add", "--all"];
 
     /// Stage every tracked change and untracked non-ignored file, then commit,
     /// under one mutation-lock acquisition.
@@ -4765,7 +4765,7 @@ pub(crate) fn checked_out_branches(repo: &Path) -> Result<HashSet<String>, Comma
 /// must compose the very message this writer will pass to git, so it calls
 /// this rather than mirroring it — a second copy could drift and make the
 /// gate approve an argv that differs from the one executed.
-pub(crate) fn reworded_message(original: &str, new_subject: &str) -> String {
+pub fn reworded_message(original: &str, new_subject: &str) -> String {
     match original.split_once('\n') {
         Some((_, rest)) => format!("{new_subject}\n{rest}"),
         None => new_subject.to_string(),
@@ -6139,7 +6139,7 @@ pub(crate) struct AskerDeadline {
 
 impl AskerDeadline {
     /// `budget` from `start`, on the real clock.
-    pub(crate) fn new(start: Instant, budget: Duration) -> Self {
+    pub fn new(start: Instant, budget: Duration) -> Self {
         Self {
             expires_at: start + budget,
             now: Instant::now,
@@ -6565,7 +6565,7 @@ impl GitWriter {
     /// multi-step operation is parked, the working tree is dirty without
     /// `confirm_dirty`, or any expected ref moved since review (naming every
     /// moved ref). Appends a `git.op.undo` ledger row with `before_ref`/`after_ref`.
-    pub(crate) fn undo_op_snapshot_with_gate(
+    pub fn undo_op_snapshot_with_gate(
         repo_path: &str,
         plan: &OpUndoPlan,
         gate: crate::engine::worktree::GitWriteGate<'_>,

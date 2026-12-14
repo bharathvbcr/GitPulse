@@ -104,7 +104,7 @@ pub(crate) fn listing_kind(launcher: &str) -> Option<&'static str> {
 }
 
 /// Every launcher with a catalog, for the settings view.
-pub(crate) fn listing_launchers() -> std::collections::BTreeMap<String, String> {
+pub fn listing_launchers() -> std::collections::BTreeMap<String, String> {
     crate::terminal::AGENT_LAUNCHERS
         .iter()
         .filter_map(|launcher| {
@@ -284,7 +284,7 @@ const FAILURE_TTL: Duration = Duration::from_secs(5);
 /// [`FAILURE_TTL`]) unless `refresh`. The cache lock is held only to read or
 /// write an entry, never across the CLI: concurrent requests for one launcher
 /// share a single run, and a slow listing blocks nothing else.
-pub(crate) fn models_for(launcher: &str, refresh: bool) -> Result<AgentModelCatalog, CommandError> {
+pub fn models_for(launcher: &str, refresh: bool) -> Result<AgentModelCatalog, CommandError> {
     // `crate::terminal::AGENT_HOME_ENV` moves an agent CLI Waylode runs
     // itself to the person's real home; Claude's settings are read from that
     // same home, so both catalogs describe one account.

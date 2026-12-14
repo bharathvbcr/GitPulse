@@ -38,7 +38,7 @@
 
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.
-#[path = "../src/test_support/env.rs"]
+#[path = "../../crates/waylode-core/src/test_support/env.rs"]
 mod hermetic_env;
 
 // The same reading of `generate_handler!` that `build.rs` turns into the app

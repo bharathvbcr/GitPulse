@@ -32,7 +32,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const buildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "build.rs"), "utf8");
 const swift = readFileSync(path.join(REPO_ROOT, "src-tauri", "swift", "AppleIntelligence.swift"), "utf8");
 /** The two validators that reject an unknown drafting kind before the bridge runs. */
-const appleRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "src", "ai", "apple.rs"), "utf8");
+const appleRs = readFileSync(path.join(REPO_ROOT, "crates", "waylode-core", "src", "ai", "apple.rs"), "utf8");
 const appleTs = readFileSync(path.join(REPO_ROOT, "src", "lib", "ai", "appleIntelligence.ts"), "utf8");
 /** Only the lines build.rs actually prints to cargo; comments are not rules. */
 const directives = [...buildRs.matchAll(/println!\("(cargo:[^"]*)"/g)].map((match) => match[1]);

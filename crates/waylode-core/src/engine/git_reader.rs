@@ -3425,7 +3425,7 @@ pub(crate) fn is_unborn_head_error(error: &str) -> bool {
 /// commits yet" would present a fault as a repository fact. Any probe that
 /// cannot answer (detached HEAD, git refusing) counts as "not unborn": the
 /// caller then reports the original error.
-pub(crate) fn head_is_unborn(repo: &Path, error: &str) -> bool {
+pub fn head_is_unborn(repo: &Path, error: &str) -> bool {
     is_unborn_head_error(error) && head_ref_is_absent(repo)
 }
 
@@ -3977,7 +3977,7 @@ fn names_a_remote(
 /// The effective config as `git config --list -z` prints it, last value of a
 /// key winning as it does for `git config --get`. Section and variable names
 /// arrive lowercased; a subsection keeps its case (`branch.Feature.remote`).
-pub(crate) fn config_snapshot(repo: &Path) -> Result<HashMap<String, String>, CommandError> {
+pub fn config_snapshot(repo: &Path) -> Result<HashMap<String, String>, CommandError> {
     config_snapshot_with(repo, Reads::Cached)
 }
 
@@ -4675,7 +4675,7 @@ pub(crate) fn symbolic_ref_target(
 /// to the shortest *unambiguous* name, which is `heads/main` when a tag is
 /// also called `main`. The canonical owner of the question: a failed read is
 /// an `Err` (see [`symbolic_ref_target`]) and never "detached".
-pub(crate) fn head_branch(repo: &Path) -> Result<Option<String>, CommandError> {
+pub fn head_branch(repo: &Path) -> Result<Option<String>, CommandError> {
     let branch = head_branch_name(repo)?;
     if let Some(name) = &branch {
         validate_ref_name(name)?;

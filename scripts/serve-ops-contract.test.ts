@@ -36,12 +36,12 @@ interface ServeContract {
 }
 
 const contract: ServeContract = JSON.parse(read("contracts", "serve.ops.schema.json"));
-const policyRs = read("src-tauri", "src", "harness", "policy.rs");
-const protocolRs = read("src-tauri", "src", "harness", "protocol.rs");
-const sidecarRs = read("src-tauri", "src", "harness", "sidecar.rs");
-const gateRs = read("src-tauri", "src", "workbench", "verification_gate.rs");
-const proposalsRs = read("src-tauri", "src", "workbench", "intake_proposals.rs");
-const workbenchRs = read("src-tauri", "src", "workbench.rs");
+const policyRs = read("crates", "waylode-core", "src", "harness", "policy.rs");
+const protocolRs = read("crates", "waylode-core", "src", "harness", "protocol.rs");
+const sidecarRs = read("crates", "waylode-core", "src", "harness", "sidecar.rs");
+const gateRs = read("crates", "waylode-core", "src", "workbench", "verification_gate.rs");
+const proposalsRs = read("crates", "waylode-core", "src", "workbench", "intake_proposals.rs");
+const workbenchRs = read("crates", "waylode-core", "src", "workbench.rs");
 
 /**
  * Where the Rust literal, comment or char starting at `i` ends, or `i` when
@@ -163,7 +163,7 @@ function withoutTestItems(text: string): string {
  * literals on purpose, to talk to fakes, and `*_tests.rs` files are skipped.
  */
 function harnessProduction(): Map<string, string> {
-  const dir = path.join(REPO, "src-tauri", "src", "harness");
+  const dir = path.join(REPO, "crates", "waylode-core", "src", "harness");
   const files = new Map<string, string>();
   for (const name of readdirSync(dir).filter((f) => f.endsWith(".rs") && !/_tests?\.rs$/.test(f))) {
     files.set(name, withoutTestItems(readFileSync(path.join(dir, name), "utf8")));
@@ -340,7 +340,7 @@ describe("the ops GitPulse names are served", () => {
   });
 
   it("what GitPulse sends work.runs.managed.continue is declared, and the op it names is the served one", () => {
-    const managedRs = read("src-tauri", "src", "workbench", "managed_run.rs");
+    const managedRs = read("crates", "waylode-core", "src", "workbench", "managed_run.rs");
     const at = managedRs.indexOf("pub(crate) fn continue_params(");
     expect(at, "continue_params not found").toBeGreaterThanOrEqual(0);
     const rest = managedRs.slice(at);
@@ -382,7 +382,7 @@ describe("the ops GitPulse names are served", () => {
   });
 
   it("what GitPulse sends work.assist.complete is declared, and max_output_tokens is always sent", () => {
-    const aiRs = read("src-tauri", "src", "ai", "mod.rs");
+    const aiRs = read("crates", "waylode-core", "src", "ai", "mod.rs");
     expect(aiRs).toContain('pub const OP_ASSIST_COMPLETE: &str = "work.assist.complete";');
     expect(contract.ops.optional).toContain("work.assist.complete");
     // Both the capability call and the real call, from run_cloud.
@@ -399,7 +399,7 @@ describe("the ops GitPulse names are served", () => {
   });
 
   it("the evidence type the completion gate reads is the one Manvi stores a verification under", () => {
-    const type = /pub\(crate\) const EVIDENCE_TYPE: &str = "([^"]+)";/.exec(gateRs);
+    const type = /pub(?:\(crate\))? const EVIDENCE_TYPE: &str = "([^"]+)";/.exec(gateRs);
     expect(type).not.toBeNull();
     expect(contract.ops.optional).toContain(type![1]);
   });
@@ -491,7 +491,7 @@ describe("every op the harness sends is a named, contract-checked constant", () 
     expect(declared("ServeStopAllParams")).toContain("wait_ms");
     expect(sidecarRs).toMatch(/OP_SERVE_STOP_ALL,\s*Some\(serde_json::json!\(\{"wait_ms":/);
     // What it reads back of serve.status ...
-    const hostedRs = read("src-tauri", "src", "harness", "hosted.rs");
+    const hostedRs = read("crates", "waylode-core", "src", "harness", "hosted.rs");
     const status = structFields(hostedRs, "ServeStatus");
     expect(status).toEqual(expect.arrayContaining(["protocol", "owner_id", "process_id", "controller", "jobs"]));
     expect(undeclared(status, "ServeStatusResult")).toEqual([]);

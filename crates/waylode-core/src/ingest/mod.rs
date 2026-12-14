@@ -209,7 +209,7 @@ pub const CATCH_UP_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// The `CatchUp::error` of a pass with no home directory to look for
 /// transcripts in. There is nothing to read, which is not a failure to read:
 /// callers that count failures leave it out, and callers that show errors keep it.
-pub(crate) const NO_TRANSCRIPT_ROOT: &str = "no home directory, so transcripts cannot be located";
+pub const NO_TRANSCRIPT_ROOT: &str = "no home directory, so transcripts cannot be located";
 
 /// Every place each transcript source looks, by name, one entry per root (a
 /// source with none is listed once, with `None`), for the hermetic canary that

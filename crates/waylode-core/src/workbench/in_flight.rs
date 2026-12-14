@@ -18,7 +18,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub(super) struct Attempts {
+pub struct Attempts {
     held: Mutex<HashSet<String>>,
     freed: Condvar,
     #[cfg(test)]
@@ -26,7 +26,7 @@ pub(super) struct Attempts {
 }
 
 /// One attempt's place, given back on drop — including by unwinding.
-pub(super) struct Held<'a> {
+pub struct Held<'a> {
     attempts: &'a Attempts,
     id: String,
 }
@@ -50,11 +50,7 @@ impl Attempts {
     /// Takes `id`'s place once the launch holding it ends, waiting at most
     /// `limit`. A launch that outlasts the limit is reported as such, never
     /// waited on forever.
-    pub(super) fn enter_within(
-        &self,
-        id: &str,
-        limit: Duration,
-    ) -> Result<Held<'_>, WorkbenchError> {
+    pub fn enter_within(&self, id: &str, limit: Duration) -> Result<Held<'_>, WorkbenchError> {
         let deadline = Instant::now() + limit;
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]

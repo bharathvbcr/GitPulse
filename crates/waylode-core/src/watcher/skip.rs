@@ -304,7 +304,7 @@ pub(crate) struct PollSkip {
 }
 
 impl PollSkip {
-    pub(crate) fn new(root: Option<&Path>, recursive: bool) -> Self {
+    pub fn new(root: Option<&Path>, recursive: bool) -> Self {
         Self {
             recursive,
             has_root: root.is_some(),

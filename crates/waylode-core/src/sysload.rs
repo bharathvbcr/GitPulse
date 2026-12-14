@@ -48,8 +48,8 @@ mod probe;
 pub(crate) mod procscan;
 mod profile;
 pub mod relief;
-pub(crate) mod relief_status;
-pub(crate) mod sampler;
+pub mod relief_status;
+pub mod sampler;
 mod sensor;
 mod snapshot;
 mod thresholds;
@@ -147,7 +147,7 @@ pub(crate) mod no_clock {
     pub(crate) struct NoClock;
 
     impl NoClock {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             FORCED.with(|forced| forced.set(true));
             SKIPPED.with(|skipped| skipped.borrow_mut().clear());
             Self

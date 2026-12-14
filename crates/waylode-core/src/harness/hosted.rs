@@ -472,12 +472,7 @@ impl Record {
         }
     }
 
-    pub(crate) fn new(
-        paths: &HostPaths,
-        status: &ServeStatus,
-        selection: &str,
-        profile: &Path,
-    ) -> Self {
+    pub fn new(paths: &HostPaths, status: &ServeStatus, selection: &str, profile: &Path) -> Self {
         Self {
             version: RECORD_VERSION,
             socket: paths.socket.display().to_string(),
@@ -854,7 +849,7 @@ const EXIT_STOP: u8 = 2;
 static EXIT_CHOICE: AtomicU8 = AtomicU8::new(EXIT_UNSET);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExitChoice {
+pub enum ExitChoice {
     /// Disconnect and leave the runs going. Also what an exit nobody was asked
     /// about does — a signal, a crash: the person opted into keeping runs.
     Leave,
@@ -883,7 +878,7 @@ pub(crate) fn exit_choice() -> ExitChoice {
 /// approved; a quit that was then prevented or cancelled must not leave it
 /// behind, or a later exit nobody was asked about (a signal, a crash handler)
 /// would stop runs the person only agreed to stop on that quit.
-pub(crate) fn reset_exit_choice() {
+pub fn reset_exit_choice() {
     EXIT_CHOICE.store(EXIT_UNSET, Ordering::Release);
 }
 

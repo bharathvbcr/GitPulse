@@ -836,7 +836,7 @@ impl HiddenPeerCounts {
 /// Applies the default listing to `peers`: drops every peer [`default_hide_reason`] hides and
 /// counts what it dropped, so a caller can say what is not shown rather than drop it silently.
 /// The one place the MCP listing and the app's inbox/peers commands decide what is listed.
-pub(crate) fn retain_default_visible_peers(
+pub fn retain_default_visible_peers(
     peers: &mut Vec<ReconciledPeer>,
     now_ms: u64,
 ) -> HiddenPeerCounts {

@@ -12,7 +12,7 @@ mod gate;
 #[cfg(unix)]
 mod pipe_drain;
 mod qos;
-pub(crate) mod read_cancel;
+pub mod read_cancel;
 mod runner;
 mod shared_budget;
 mod shared_read;
@@ -44,7 +44,7 @@ pub use env::find_external_tool_with;
 pub(crate) use env::simplified_windows_path;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use env::XCRUN_GIT_SHIM;
-pub(crate) use env::{
+pub use env::{
     build_capture_command, extended_child_path, external_tool_fallback_dirs, find_external_tool,
     find_in_dirs, is_credential_env_name, pin_git_environment, plain_path_text,
     resolve_spawn_program_in, resolve_spawn_program_with, PathSource,
@@ -68,7 +68,7 @@ pub use gate::run_process_with_shared_spawn_budget;
 pub(crate) use gate::with_disk_only_answer;
 #[cfg(any(not(unix), test))]
 pub(in crate::engine::process) use gate::SpawnPermit;
-pub(crate) use gate::{
+pub use gate::{
     background_deferral_cause, check_in_process_admission, current_admission,
     deferred_under_load_error, grant_post_action_credit_now, is_deferred_under_load,
     is_slot_wait_timeout, load_warning, mark_user_action, production_spawn_rate, run_command_scope,
@@ -118,7 +118,7 @@ pub use runner::{
     CapturedRun, Incomplete, RunOptions, RunOutcome, DEFAULT_DRAIN_GRACE, DEFAULT_KILL_GRACE,
     DEFAULT_TIMEOUT, MAX_DRAINED_OUTPUT_BYTES, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
 };
-pub(crate) use runner::{
+pub use runner::{
     capture_command_scrubbed, capture_command_with_env, classify_tool_probe, is_run_timeout,
     is_timed_out, last_process_failure, note_process_failure, process_failures, run_bounded,
     run_bounded_capped, run_observed, spawn_streaming, text_from_bytes, time_exec_probe,

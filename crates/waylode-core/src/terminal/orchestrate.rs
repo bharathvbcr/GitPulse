@@ -132,7 +132,7 @@ fn is_canonical_uuid(s: &str) -> bool {
 /// The owner key for a Mavi thread's children, or `None` when the thread key
 /// is not a UUID (an older fallback key, or anything a page made up). Upper
 /// case is folded so the key is one spelling per thread.
-pub(crate) fn mavi_owner_key(thread_key: &str) -> Option<String> {
+pub fn mavi_owner_key(thread_key: &str) -> Option<String> {
     let lower = thread_key.trim().to_ascii_lowercase();
     is_canonical_uuid(&lower).then(|| format!("{MAVI_OWNER_PREFIX}{lower}"))
 }
@@ -235,7 +235,7 @@ pub(crate) fn owner_is_dead(key: &str) -> bool {
 
 /// What [`close_owner_children`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OwnerCloseSummary {
+pub struct OwnerCloseSummary {
     pub closed: usize,
     pub skipped_protected: usize,
 }
@@ -244,7 +244,7 @@ pub(crate) struct OwnerCloseSummary {
 /// user's "stop children" does: a protected session is left running and
 /// counted. Only the app calls this (the user forgot the thread); no MCP
 /// caller reaches it, and children of any other owner are never touched.
-pub(crate) fn close_owner_children(
+pub fn close_owner_children(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
     owner_key: &str,
@@ -1500,7 +1500,7 @@ impl OrchestrationRegistry {
     }
 
     /// `set_split_child_grids` with the seqs the view has laid out above `seen_seq`.
-    pub(crate) fn set_split_child_grids_seen(
+    pub fn set_split_child_grids_seen(
         &self,
         session_id: &str,
         grids: &[(u16, u16)],
@@ -1864,7 +1864,7 @@ impl OrchestrationRegistry {
 
     /// Explicitly grants an existing user-opened terminal session to a live
     /// parent session inside the same repository family (with optional alias).
-    pub(crate) fn grant_session_to_parent(
+    pub fn grant_session_to_parent(
         &self,
         session_id: &str,
         parent_session_id: &str,
@@ -3653,7 +3653,7 @@ const SPLIT_GRID_UNSEEN_TTL: Duration = Duration::from_secs(5);
 
 /// How many split children a session counts as not laid out at once; the
 /// oldest are forgotten past it.
-pub(crate) const MAX_SPLIT_GRID_UNSEEN: usize = 64;
+pub const MAX_SPLIT_GRID_UNSEEN: usize = 64;
 
 /// A split child the latest report does not count (`SessionRecord::split_grid_unseen`).
 struct SplitGridUnseen {

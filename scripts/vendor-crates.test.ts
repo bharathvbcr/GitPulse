@@ -48,12 +48,12 @@ function invoke(cli: VendorCli, args: string[], env: Record<string, string>): In
 async function fixture() {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "gitpulse-vendor-regression-")));
   const upstream = path.join(root, "upstream");
-  for (const dir of ["scripts", "src-tauri/vendored", "upstream/rust/dc-redact/src"]) mkdirSync(path.join(root, dir), { recursive: true });
+  for (const dir of ["scripts", "vendored", "upstream/rust/dc-redact/src"]) mkdirSync(path.join(root, dir), { recursive: true });
   for (const file of ["vendor-crates.mjs", "usage.mjs", "columns.mjs"]) cpSync(new URL(file, import.meta.url), path.join(root, "scripts", file));
   writeFileSync(path.join(upstream, "rust/Cargo.toml"), '[workspace]\n[workspace.package]\nversion = "1.0.0"\n');
   writeFileSync(path.join(upstream, "rust/dc-redact/Cargo.toml"), '[package]\nname = "dc-redact"\nversion.workspace = true\n');
   writeFileSync(path.join(upstream, "rust/dc-redact/src/lib.rs"), "pub const VALUE: u8 = 7;\n");
-  const manifest = path.join(root, "src-tauri/vendored/VENDOR.json");
+  const manifest = path.join(root, "vendored/VENDOR.json");
   writeFileSync(manifest, '{"crates":[]}');
   const cli = await loadCli(root);
   const env = { GITPULSE_ALLOW_DRIFT: "0", GITPULSE_DEVCOUNCIL_ROOT: upstream, GITPULSE_MARKDEV_ROOT: "/missing" };
@@ -145,11 +145,11 @@ it.each(["5000", "30000", "600000"])("accepts GITPULSE_VENDOR_GIT_TIMEOUT_MS=%s"
 it.each(["edited", "missing", "extra"])("checks locally maintained framework snapshots for %s files", async (mode) => {
   const f = await fixture();
   try {
-    const dir = path.join(f.root, "src-tauri/framework/gtk-consumer");
+    const dir = path.join(f.root, "framework/gtk-consumer");
     mkdirSync(dir, { recursive: true });
     const original = "pub const VERSION: u8 = 1;\n";
     writeFileSync(path.join(dir, "lib.rs"), original);
-    writeFileSync(path.join(f.root, "src-tauri/framework/PATCHES.json"), JSON.stringify({ crates: [{
+    writeFileSync(path.join(f.root, "framework/PATCHES.json"), JSON.stringify({ crates: [{
       name: "gtk-consumer", origin: { repo: "https://example.com/upstream", commit: "pinned" },
       files: { "lib.rs": createHash("sha256").update(original).digest("hex") },
     }] }));
@@ -168,7 +168,7 @@ it.each(["edited", "missing", "extra"])("checks locally maintained framework sna
 it("refuses a missing framework tree required by the application manifest", async () => {
   const f = await fixture();
   try {
-    writeFileSync(path.join(f.root, "src-tauri/Cargo.toml"), '[dependencies]\ntauri = { path = "framework/tauri" }\n');
+    writeFileSync(path.join(f.root, "Cargo.toml"), '[dependencies]\ntauri = { path = "framework/tauri" }\n');
     const result = f.run("--check", "--allow-drift");
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("PATCHES.json");
@@ -179,7 +179,7 @@ it.each(["--crate=dc-redact", "full"])("preserves every old byte when %s prepara
   const f = await fixture();
   try {
     const oldManifest = readFileSync(f.manifest, "utf8");
-    const library = path.join(f.root, "src-tauri/vendored/dc-redact/src/lib.rs");
+    const library = path.join(f.root, "vendored/dc-redact/src/lib.rs");
     const oldLibrary = readFileSync(library, "utf8");
     writeFileSync(path.join(f.upstream, "rust/dc-redact/src/lib.rs"), "changed bytes\n");
     if (mode !== "full") writeFileSync(path.join(f.upstream, "rust/dc-redact/Cargo.toml"), '[package]\nname = "dc-redact"\nmissing.workspace = true\n');
@@ -194,7 +194,7 @@ it("refuses a concurrent refresh and leaves the old snapshot intact", async () =
   const f = await fixture();
   try {
     const oldManifest = readFileSync(f.manifest, "utf8");
-    mkdirSync(path.join(f.root, "src-tauri/.vendor-lock"));
+    mkdirSync(path.join(f.root, ".vendor-lock"));
     const result = f.run("--crate=dc-redact");
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("vendor-lock");
@@ -256,14 +256,14 @@ it("excludes local state and upstream tests from both snapshot and comparison", 
 it("updates one crate without reading or rewriting unrelated upstreams", async () => {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "gitpulse-vendor-scope-")));
   try {
-    for (const dir of ["scripts", "src-tauri/vendored/untouched", "upstream/rust/dc-redact/src"]) mkdirSync(path.join(root, dir), { recursive: true });
+    for (const dir of ["scripts", "vendored/untouched", "upstream/rust/dc-redact/src"]) mkdirSync(path.join(root, dir), { recursive: true });
     for (const file of ["vendor-crates.mjs", "usage.mjs", "columns.mjs"]) cpSync(new URL(file, import.meta.url), path.join(root, "scripts", file));
     writeFileSync(path.join(root, "upstream/rust/Cargo.toml"), "[workspace]\n[workspace.package]\nversion = \"1.0.0\"\n");
     writeFileSync(path.join(root, "upstream/rust/dc-redact/Cargo.toml"), "[package]\nname = \"dc-redact\"\nversion.workspace = true\n");
     writeFileSync(path.join(root, "upstream/rust/dc-redact/src/lib.rs"), "pub const VALUE: u8 = 7;\n");
     const untouched = { name: "untouched", origin: { commit: "preserved" }, files: { "lib.rs": "preserved" } };
-    writeFileSync(path.join(root, "src-tauri/vendored/untouched/lib.rs"), "original bytes");
-    const manifestPath = path.join(root, "src-tauri/vendored/VENDOR.json");
+    writeFileSync(path.join(root, "vendored/untouched/lib.rs"), "original bytes");
+    const manifestPath = path.join(root, "vendored/VENDOR.json");
     writeFileSync(manifestPath, JSON.stringify({ crates: [untouched] }));
     const cli = await loadCli(root);
     const run = (crate: string) => invoke(cli, [`--crate=${crate}`, "--json"], {
@@ -271,10 +271,10 @@ it("updates one crate without reading or rewriting unrelated upstreams", async (
     });
     const result = run("dc-redact");
     expect(result.status, result.stderr).toBe(0);
-    expect(readFileSync(path.join(root, "src-tauri/vendored/untouched/lib.rs"), "utf8")).toBe("original bytes");
+    expect(readFileSync(path.join(root, "vendored/untouched/lib.rs"), "utf8")).toBe("original bytes");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     expect(manifest.crates.find((c: {name: string}) => c.name === "untouched")).toEqual(untouched);
-    expect(readFileSync(path.join(root, "src-tauri/vendored/dc-redact/src/lib.rs"), "utf8")).toContain("VALUE: u8 = 7");
+    expect(readFileSync(path.join(root, "vendored/dc-redact/src/lib.rs"), "utf8")).toContain("VALUE: u8 = 7");
     const before = readFileSync(manifestPath, "utf8");
     expect(run("../escape").status).toBe(2);
     expect(readFileSync(manifestPath, "utf8")).toBe(before);

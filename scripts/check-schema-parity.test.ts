@@ -450,7 +450,7 @@ pub const TOOL_NAMES: &[&str] = &[
   // The real list, parsed from the file GitPulse serves it from. Properties
   // only: a legitimate tool addition must not turn these red.
   const realNames = gitpulseToolNames(
-    readFileSync(fileURLToPath(new URL("../src-tauri/src/mcp/devmap_parity.rs", import.meta.url)), "utf8"),
+    readFileSync(fileURLToPath(new URL("../crates/waylode-core/src/mcp/devmap_parity.rs", import.meta.url)), "utf8"),
   );
   // A fixture upstream built from the real list plus tools GitPulse does not serve.
   const upstreamFixture = `const TOOLS: &[(&str, &str)] = &[${[...(realNames ?? []), "devmap_not_served_here"]

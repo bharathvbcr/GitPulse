@@ -1145,7 +1145,7 @@ fn note_hook_prompt(notice: &Notice) {
 }
 
 /// The channel of a notice an agent's hook reported.
-pub(crate) const HOOK_CHANNEL: &str = "hook";
+pub const HOOK_CHANNEL: &str = "hook";
 
 /// The channel of a notice read off a terminal screen (see [`screen_prompt_notice`]).
 pub(crate) const SCREEN_CHANNEL: &str = "screen";
@@ -1179,7 +1179,7 @@ pub(crate) fn screen_prompt_notice(
     }
 }
 
-pub(crate) fn valid_key(value: &str) -> bool {
+pub fn valid_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 96
         && value

@@ -115,7 +115,7 @@ const HOOK_NAME: &str = "waylode-hook";
 
 /// What a launch does about the hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HookInjection {
+pub enum HookInjection {
     /// Put the hook on this launch, run from this binary.
     Inject(PathBuf),
     /// The provider takes no hooks.
@@ -127,7 +127,7 @@ pub(crate) enum HookInjection {
 
 impl HookInjection {
     /// The binary to inject, if this launch injects.
-    pub(crate) fn binary(&self) -> Option<&Path> {
+    pub fn binary(&self) -> Option<&Path> {
         match self {
             Self::Inject(path) => Some(path),
             _ => None,
@@ -196,7 +196,7 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
-pub(crate) fn for_launch(provider: &str) -> HookInjection {
+pub fn for_launch(provider: &str) -> HookInjection {
     if provider != "claude" {
         return HookInjection::NotApplicable;
     }

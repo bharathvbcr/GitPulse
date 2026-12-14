@@ -22,7 +22,8 @@ fn the_engine_names_the_vendored_table_version() {
         .and_then(|v| v.strip_suffix('"'))
         .expect("dc-redact manifest has a version");
     let vendor: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../vendored/VENDOR.json")).expect("VENDOR.json");
+        serde_json::from_str(include_str!("../../../../vendored/VENDOR.json"))
+            .expect("VENDOR.json");
     let commit = vendor["crates"]
         .as_array()
         .and_then(|crates| crates.iter().find(|c| c["name"] == "dc-redact"))

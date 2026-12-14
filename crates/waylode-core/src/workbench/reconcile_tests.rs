@@ -419,10 +419,11 @@ fn a_worktree_with_a_live_run_in_it_is_not_torn_down() {
     );
     let (repo_path, lane_path) = (root.to_str().unwrap(), lane.to_str().unwrap());
     let gate = |repo: &str, argv: &[&str]| crate::harness::guard_command(repo, argv);
-    let removal =
-        crate::engine::worktree_guarded::remove_worktree_guarded(&state, repo_path, lane_path, true, &gate)
-            .expect_err("a worktree was removed under a running agent")
-            .into_message();
+    let removal = crate::engine::worktree_guarded::remove_worktree_guarded(
+        &state, repo_path, lane_path, true, &gate,
+    )
+    .expect_err("a worktree was removed under a running agent")
+    .into_message();
     let merge = crate::engine::worktree_guarded::merge_teardown_guarded(
         &state, repo_path, lane_path, None, false, None, false, None, &gate,
     )
@@ -441,7 +442,10 @@ fn a_worktree_with_a_live_run_in_it_is_not_torn_down() {
     assert!(git_text(&root, &["rev-parse", "--verify", "refs/heads/feature"]).is_ok());
     drop(agent.stdin.take());
     agent.wait().unwrap();
-    crate::engine::worktree_guarded::remove_worktree_guarded(&state, repo_path, lane_path, true, &gate).unwrap();
+    crate::engine::worktree_guarded::remove_worktree_guarded(
+        &state, repo_path, lane_path, true, &gate,
+    )
+    .unwrap();
     assert!(!lane.exists());
 }
 
@@ -693,8 +697,9 @@ fn a_worktree_with_any_process_in_it_is_not_removed_even_without_a_profile() {
     let wait_seen = |expect: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let refused =
-                crate::engine::worktree_guarded::remove_worktree_guarded(&state, repo_path, lane_path, true, &gate);
+            let refused = crate::engine::worktree_guarded::remove_worktree_guarded(
+                &state, repo_path, lane_path, true, &gate,
+            );
             if refused.is_err() == expect || std::time::Instant::now() > deadline {
                 return refused;
             }
@@ -713,7 +718,10 @@ fn a_worktree_with_any_process_in_it_is_not_removed_even_without_a_profile() {
     assert!(lane.is_dir());
     drop(tab.stdin.take());
     tab.wait().unwrap();
-    crate::engine::worktree_guarded::remove_worktree_guarded(&state, repo_path, lane_path, true, &gate).unwrap();
+    crate::engine::worktree_guarded::remove_worktree_guarded(
+        &state, repo_path, lane_path, true, &gate,
+    )
+    .unwrap();
     assert!(!lane.exists());
 }
 

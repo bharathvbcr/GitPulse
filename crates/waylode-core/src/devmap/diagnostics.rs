@@ -33,9 +33,7 @@ static PROGRESS_EMITTER: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// Wired once at startup by the desktop shell, beside the other emitters.
-pub fn set_progress_emitter(
-    emitter: std::sync::Arc<dyn Fn(DevmapBuildProgress) + Send + Sync>,
-) {
+pub fn set_progress_emitter(emitter: std::sync::Arc<dyn Fn(DevmapBuildProgress) + Send + Sync>) {
     let _ = PROGRESS_EMITTER.set(emitter);
 }
 
@@ -59,7 +57,7 @@ pub(super) struct CommandLog {
 }
 
 impl CommandLog {
-    pub(super) fn start(
+    pub fn start(
         binary: &ResolvedDevmap,
         repo: &Path,
         args: &[String],
@@ -131,7 +129,7 @@ impl CommandLog {
         }
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         mut self,
         result: &Result<BoundedRun, crate::ipc_error::CommandError>,
         protocol_error: Option<&str>,

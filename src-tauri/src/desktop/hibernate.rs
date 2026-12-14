@@ -931,7 +931,8 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
 
     let trim_app = app.clone();
     if let Err(error) = crate::supervisor::spawn_once("idle-trim", "idle memory trim", move || {
-        let report = crate::idle_trim::run_idle_trim(&trim_app);
+        let workbench = trim_app.try_state::<crate::workbench::WorkbenchState>();
+        let report = crate::idle_trim::run_idle_trim_with(workbench.as_deref());
         if let Some(state) = trim_app.try_state::<super::DesktopState>() {
             state.hibernation.record_trim_report(report);
         }

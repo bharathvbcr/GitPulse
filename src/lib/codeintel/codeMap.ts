@@ -1,6 +1,6 @@
 /**
  * The one seam through which GitPulse consumes DevCouncil's shared code-map
- * package (vendored at `src-tauri/vendored/devmap-query/assets/code-map/src`).
+ * package (vendored at `vendored/devmap-query/assets/code-map/src`).
  *
  * The package owns the pure map logic (payload layout, navigation, globe
  * projection, area tree, label disambiguation, the canvas renderer) so the
@@ -24,7 +24,7 @@ import {
   type CodeGraphGlobeFrame,
   type CodeGraphHit,
   type CodeGraphPaintRequest,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
+} from "../../../vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
 import {
   buildCodeGraphModel as packageBuildCodeGraphModel,
   CODE_GRAPH_LAYOUT_HEIGHT,
@@ -32,13 +32,13 @@ import {
   layoutNodes as packageLayoutNodes,
   type CodeGraphModel,
   type LaidOutNode,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-import type { GraphVizLink, GraphVizNode } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/types";
+} from "../../../vendored/devmap-query/assets/code-map/src/graphPayload";
+import type { GraphVizLink, GraphVizNode } from "../../../vendored/devmap-query/assets/code-map/src/types";
 
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTree";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTreeNav";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/globeLayout";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphNavigation";
+export * from "../../../vendored/devmap-query/assets/code-map/src/areaTree";
+export * from "../../../vendored/devmap-query/assets/code-map/src/areaTreeNav";
+export * from "../../../vendored/devmap-query/assets/code-map/src/globeLayout";
+export * from "../../../vendored/devmap-query/assets/code-map/src/graphNavigation";
 export {
   CODE_GRAPH_LAYOUT_HEIGHT,
   CODE_GRAPH_LAYOUT_WIDTH,
@@ -52,9 +52,9 @@ export {
   type GraphCommunity,
   type LaidOutNode,
   type TruncationLegend,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/nodeLabel";
+} from "../../../vendored/devmap-query/assets/code-map/src/graphPayload";
+export * from "../../../vendored/devmap-query/assets/code-map/src/labelDisambiguation";
+export * from "../../../vendored/devmap-query/assets/code-map/src/nodeLabel";
 export {
   DEFAULT_CODE_GRAPH_THEME,
   GLOBE_LABEL_MIN_DEPTH,
@@ -63,7 +63,7 @@ export {
   type CodeGraphHitKind,
   type CodeGraphPaintRequest,
   type CodeGraphTheme,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
+} from "../../../vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
 
 let layoutCount = 0;
 let hitTestCount = 0;

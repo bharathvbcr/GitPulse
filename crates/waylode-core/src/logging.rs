@@ -910,7 +910,7 @@ pub(crate) struct RingLogger {
 static LOGGER: OnceLock<RingLogger> = OnceLock::new();
 
 impl RingLogger {
-    pub(crate) fn new(max_level: LevelFilter) -> Self {
+    pub fn new(max_level: LevelFilter) -> Self {
         Self {
             max_level: Arc::new(AtomicUsize::new(max_level as usize)),
             entries: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
@@ -1201,7 +1201,7 @@ fn note_reentrant_drops(log: &mut PersistedLog, dropped: u64) {
 /// entry, so the diagnostics export (ring and durable log) carries them on a
 /// healthy host too. Called when the export is read, so it adds no timer and
 /// no log site of its own; a line is written only when the counters changed.
-pub(crate) fn record_poll_skip() {
+pub fn record_poll_skip() {
     if let Some(line) = crate::watcher::skip::summary_if_changed() {
         record_poll_skip_into(LOGGER.get_or_init(build_logger), &line);
     }

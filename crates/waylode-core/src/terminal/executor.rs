@@ -93,7 +93,7 @@ impl Executor {
     /// `capacity` is how many jobs may wait for a thread; one already running
     /// does not count. Threads start with the first job and end after
     /// `idle_after` without one, so an unused executor costs nothing.
-    pub(crate) fn new(
+    pub fn new(
         name: &'static str,
         max_threads: usize,
         capacity: usize,

@@ -4,4 +4,4 @@
 # WRY cookie builders copy Secure from the webview rather than minting cookies.
 name: GitPulse CodeQL
 paths-ignore:
-  - src-tauri/framework/**
+  - framework/**

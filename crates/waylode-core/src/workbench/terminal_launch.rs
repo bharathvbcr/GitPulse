@@ -13,7 +13,7 @@ use std::path::Path;
 /// claim or a managed preparation always names this one, and naming it — not
 /// the row's current revision — is what keeps a retried request identical
 /// to the original after the claim moved the row on.
-pub(super) const PREPARED_REVISION: u64 = 1;
+pub const PREPARED_REVISION: u64 = 1;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -826,7 +826,7 @@ struct Claim {
     session_id: String,
 }
 
-pub(super) fn claim(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
+pub fn claim(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
     if input.len() > 4096 || !input.trim_start().starts_with('{') {
         return Err(WorkbenchError::new(
             "invalid_input",

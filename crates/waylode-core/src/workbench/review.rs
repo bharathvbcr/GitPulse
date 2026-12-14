@@ -295,7 +295,7 @@ pub struct AttemptReview {
 
 /// Reads one attempt's review — and, with `decision`, records the person's
 /// decision on its current range first.
-pub(crate) fn attempt_review(
+pub fn attempt_review(
     state: &WorkbenchState,
     run_id: &str,
     decision: Option<(&str, Option<&str>)>,

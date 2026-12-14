@@ -295,7 +295,7 @@ pub(crate) struct Wake {
 impl Wake {
     /// Fails if the pipe cannot be made. Callers must not fall back to polling
     /// on a timeout, which is the cost this type exists to remove.
-    pub(crate) fn new() -> std::io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         let (reader, writer) = crate::procguard::wake_pipe()?;
         Ok(Self { reader, writer })
     }

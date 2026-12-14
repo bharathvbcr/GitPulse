@@ -387,7 +387,7 @@ pub(crate) fn flush() {
     }
 }
 
-pub(crate) struct CommandTiming {
+pub struct CommandTiming {
     watch: &'static Watch,
     operation: &'static str,
     id: Option<u64>,
@@ -399,7 +399,7 @@ pub(crate) struct CommandTiming {
 impl CommandTiming {
     /// Registers a call before it waits for a blocking worker, so a saturated
     /// pool is visible as calls waiting, not only as late completions.
-    pub(crate) fn queue(operation: &'static str) -> Self {
+    pub fn queue(operation: &'static str) -> Self {
         Self::queue_on(watch(), operation)
     }
 
@@ -426,7 +426,7 @@ impl CommandTiming {
         }
     }
 
-    pub(crate) fn start(&mut self) {
+    pub fn start(&mut self) {
         self.started = Instant::now();
         if let Some(id) = self.id {
             self.watch
@@ -437,7 +437,7 @@ impl CommandTiming {
         }
     }
 
-    pub(crate) fn finish<T, E>(&mut self, result: &Result<T, E>) {
+    pub fn finish<T, E>(&mut self, result: &Result<T, E>) {
         if result.is_err() {
             self.outcome = "error";
         }

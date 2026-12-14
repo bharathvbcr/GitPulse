@@ -3296,7 +3296,7 @@ mod test_apps {
     }
 
     /// Registers `profile` for `repo` until the returned guard drops.
-    pub(crate) fn register(repo: &Path, profile: &Path) -> impl Drop {
+    pub fn register(repo: &Path, profile: &Path) -> impl Drop {
         APPS.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((repo.to_path_buf(), profile.to_path_buf()));

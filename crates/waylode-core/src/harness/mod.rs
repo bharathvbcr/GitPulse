@@ -9,8 +9,8 @@
 //! Everything here degrades: with no harness installed Waylode still commits,
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
-pub(crate) mod anthropic_account;
-pub(crate) mod claude_key;
+pub mod anthropic_account;
+pub mod claude_key;
 pub mod hosted;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -18,7 +18,7 @@ pub(crate) mod login_keychain;
 pub mod manvi_use;
 pub mod policy;
 pub mod protocol;
-pub(crate) mod review;
+pub mod review;
 mod scratch;
 #[cfg(all(test, unix))]
 mod scratch_attack_tests;
@@ -1805,11 +1805,7 @@ pub(crate) struct ScopedVerdict {
 }
 
 /// Evaluates one file write, on the same terms as [`guard_command`].
-pub(crate) fn guard_file(
-    repo_path: &str,
-    file_path: &str,
-    op: &str,
-) -> Result<PolicyVerdict, String> {
+pub fn guard_file(repo_path: &str, file_path: &str, op: &str) -> Result<PolicyVerdict, String> {
     let action = format!("file.{}", if op.is_empty() { "write" } else { op });
     let address = settled(|| crate::ledger::bindings::repository_address(repo_path));
     let scope = match scope_at(&address) {
@@ -1860,7 +1856,7 @@ const GUARD_FILES_CONCURRENCY: usize = 8;
 ///
 /// A scope that cannot be resolved blocks every file alike; that case hands
 /// the list to [`guard_file`] unchanged so its classification is the one used.
-pub(crate) fn guard_files(
+pub fn guard_files(
     repo_path: &str,
     files: &[&str],
     op: &str,

@@ -20,7 +20,6 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCHEMA_RS = path.join(
   REPO,
-  "src-tauri",
   "vendored",
   "devmap-store",
   "src",

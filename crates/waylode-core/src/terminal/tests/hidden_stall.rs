@@ -1,9 +1,9 @@
 //! How long the reader blocks a program on a full tty for a view that is not
 //! looking. A hidden session's own stall allowance is minutes long; a view
 //! that has already lagged must not be given all of it again.
-use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use super::{init_test_repo, recording, wait_until};
 use crate::terminal::flow::{Route, OUTPUT_WINDOW};
+use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use crate::terminal::*;
 use std::time::Duration;
 

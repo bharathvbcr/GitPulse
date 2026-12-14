@@ -403,7 +403,7 @@ impl RequestCut {
     }
 
     /// What is still held back, at the end of the output.
-    pub(super) fn finish(&mut self) -> Vec<u8> {
+    pub fn finish(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.held)
     }
 }

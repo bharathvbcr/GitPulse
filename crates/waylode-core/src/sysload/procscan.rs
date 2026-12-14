@@ -912,7 +912,7 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    pub(crate) fn new(
+    pub fn new(
         name: String,
         exec: Option<String>,
         argv: Vec<String>,
@@ -1230,7 +1230,7 @@ pub struct Scanner {
 const UNSEEN: Option<u32> = None;
 
 impl Scanner {
-    pub(crate) fn new(source: Box<dyn ProcSource>) -> Self {
+    pub fn new(source: Box<dyn ProcSource>) -> Self {
         Self {
             source,
             facts: Vec::with_capacity(4096),
@@ -4479,7 +4479,7 @@ mod os {
     }
 
     impl OsSource {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 pids: Vec::with_capacity(4096),
                 args: vec![0u8; argmax()],
@@ -4575,7 +4575,7 @@ mod os {
 
     #[allow(dead_code)]
     impl AncestorCtx {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 me: uid(),
                 args_buf: vec![0u8; argmax()],
@@ -5095,7 +5095,7 @@ mod os {
     }
 
     impl OsSource {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 pids: Vec::with_capacity(4096),
                 me: uid(),
@@ -5274,7 +5274,7 @@ mod os {
     }
 
     impl AncestorCtx {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 me: uid(),
                 ticks: clock_ticks().max(1),
@@ -5771,7 +5771,7 @@ mod os {
     }
 
     impl OsSource {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 cache: HashMap::with_capacity(512),
             }
@@ -5845,7 +5845,7 @@ mod os {
     }
 
     impl AncestorCtx {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             let mut by_pid = HashMap::new();
             if let Ok(entries) = snapshot() {
                 for entry in entries {
@@ -6002,7 +6002,7 @@ mod os {
     pub(super) struct OsSource;
 
     impl OsSource {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self
         }
     }
@@ -6028,7 +6028,7 @@ mod os {
     pub(super) struct AncestorCtx;
 
     impl AncestorCtx {
-        pub(super) fn new() -> Self {
+        pub fn new() -> Self {
             Self
         }
     }

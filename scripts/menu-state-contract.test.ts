@@ -26,7 +26,7 @@ import type { MenuState } from "../src/lib/desktop/menuState";
  * mirror. Drift on either side fails, and the failure names the value.
  */
 const state = readFileSync(new URL("../src-tauri/src/desktop/state.rs", import.meta.url), "utf8");
-const actions = readFileSync(new URL("../src-tauri/src/desktop/actions.rs", import.meta.url), "utf8");
+const actions = readFileSync(new URL("../crates/waylode-core/src/desktop/actions.rs", import.meta.url), "utf8");
 const mirror = readFileSync(new URL("../src/lib/desktop/menuContract.ts", import.meta.url), "utf8");
 
 /** `pub const NAME: &str = "value";` — the vocabulary both halves share. */

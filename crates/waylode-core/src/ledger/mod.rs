@@ -938,7 +938,7 @@ impl std::fmt::Display for LedgerError {
 }
 
 impl LedgerError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         LedgerError {
             code,
             message: message.into(),
@@ -1329,7 +1329,7 @@ fn record_dropped_append(repo_path: &str) {
 /// recorded are still owed to a later pass. It is counted apart from dropped
 /// appends ([`LedgerStatus::catch_up_failures`]), so it never reads as a lost
 /// write, and never as a clean bind.
-pub(crate) fn record_catch_up_failure(repo_path: &str) {
+pub fn record_catch_up_failure(repo_path: &str) {
     let mut failures = catch_up_failure_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

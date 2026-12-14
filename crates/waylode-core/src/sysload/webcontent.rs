@@ -80,7 +80,7 @@ pub(crate) struct Dump {
 
 #[cfg(any(target_os = "macos", test))]
 impl Ring {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             ticks: VecDeque::new(),
             taken: 0,

@@ -15,7 +15,7 @@ import { headerLine, isConventionalCommit } from "../src/lib/pulse/metrics";
  * this extracts the pattern from the Rust source and asserts the frontend
  * agrees with it across a corpus. Change either side and this fails.
  */
-const RUST_SOURCE = "src-tauri/src/analyzer/conventional.rs";
+const RUST_SOURCE = "crates/waylode-core/src/analyzer/conventional.rs";
 
 function rustHeaderPattern(): RegExp {
   const source = readFileSync(new URL(`../${RUST_SOURCE}`, import.meta.url), "utf8");

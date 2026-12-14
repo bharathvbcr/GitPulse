@@ -725,7 +725,7 @@ mod deadline_timer {
     }
 
     impl DeadlineTimer {
-        pub(super) fn start() -> std::io::Result<Self> {
+        pub fn start() -> std::io::Result<Self> {
             let shared = Arc::new(Shared::default());
             let worker = Arc::clone(&shared);
             let thread =
@@ -741,11 +741,7 @@ mod deadline_timer {
 
         /// Trip `cancel` after `after`. Errors, rather than leaving the query
         /// untimed, when the timer cannot honour the deadline.
-        pub(super) fn register(
-            &self,
-            cancel: &Cancel,
-            after: Duration,
-        ) -> Result<TimerKey, String> {
+        pub fn register(&self, cancel: &Cancel, after: Duration) -> Result<TimerKey, String> {
             if !self.is_running() {
                 return Err("the deadline timer thread has stopped".into());
             }

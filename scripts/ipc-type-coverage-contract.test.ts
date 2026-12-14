@@ -58,7 +58,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ],
   [
     "ApprovalView",
-    { reason: "its tier field is the Rust runner::approval::Tier (src-tauri/src/runner/approval.rs), mirrored in src/lib/runners/client.ts as ApprovalTier; the struct checker compares type names, and the TS name Tier is already taken by the host-load union in src/lib/stores/hostLoadStore.ts, which enum-variant-contract resolves by name, so a CONTRACTS row would report the rename as drift" },
+    { reason: "its tier field is the Rust runner::approval::Tier (crates/waylode-core/src/runner/approval.rs), mirrored in src/lib/runners/client.ts as ApprovalTier; the struct checker compares type names, and the TS name Tier is already taken by the host-load union in src/lib/stores/hostLoadStore.ts, which enum-variant-contract resolves by name, so a CONTRACTS row would report the rename as drift" },
   ],
   [
     "AutoFetchOutcome",
@@ -93,7 +93,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["DeadbranchScanResult", { reason: "deadbranch scan result; mirrored in src/lib/branches/types.ts" }],
   ["Graph", { reason: "MarkDev vault graph JSON; pending CONTRACTS row" }],
   ["InstallOutcome", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
-  ["IpcError", { reason: "the command error payload; TypeScript reads it as the IpcError class in src/lib/ipc/invoke.ts, pinned per kind by src-tauri/src/ipc_error/wire_cases.json (Rust ipc_error tests and ipcError.test.ts) and by enum-variant-contract" }],
+  ["IpcError", { reason: "the command error payload; TypeScript reads it as the IpcError class in src/lib/ipc/invoke.ts, pinned per kind by crates/waylode-core/src/ipc_error/wire_cases.json (Rust ipc_error tests and ipcError.test.ts) and by enum-variant-contract" }],
   ["LegacyHostReport", { reason: "carries the internally tagged enum LegacyStatus (`state`), which the struct checker does not model; read at the boundary by parseLegacyHosts in src/lib/terminal/legacySessions.ts, which validates every field and turns any state but `listed` into an unlisted host, pinned by legacySessions.test.ts and the Rust legacy tests" }],
   ["FileWriteError", { reason: "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/files/types.ts and read by src/lib/files/fileWrite.ts, pinned by the Rust contract test file_write_error_serializes_to_the_contract_shape" }],
   ["KillOutcome", { reason: "unit enum (`killed` / `skipped_protected`), not a struct; the TypeScript union of the same name in src/lib/terminal/killOrigin.ts is held to its variants by enum-variant-contract.test.ts, and settleKill reads it by value, pinned by killOrigin.test.ts" }],
@@ -117,6 +117,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["WorkspaceLinksResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSearchResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSnapshot", { reason: "workspace registry IPC; pending CONTRACTS row" }],
+  ["WorkspaceImportPreview", { reason: "workspace import preview returned by cmd_workspace_import_preview in core_commands.rs" }],
   ["WorktreeRouteInfo", { reason: "worktree route scanner result; mirrored in src/lib/branches/types.ts" }],
 ]);
 

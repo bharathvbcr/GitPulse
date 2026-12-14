@@ -27,7 +27,7 @@ import { readCommandsSource } from "./commands-source";
  */
 const COMMANDS = readCommandsSource();
 const WRITER = readFileSync(
-  new URL("../src-tauri/src/engine/git_writer.rs", import.meta.url),
+  new URL("../crates/waylode-core/src/engine/git_writer.rs", import.meta.url),
   "utf8",
 );
 
@@ -252,7 +252,7 @@ describe("the command gate judges the command that actually runs", () => {
     expect(folded).toContain("conflict_session::save_with_gate");
     expect(folded).toContain("fold.record(judge_file(file, op)?)");
     expect(folded).toContain("fold.record(judge_command(argv)?)");
-    const session = readFileSync(new URL("../src-tauri/src/diff/conflict_session.rs", import.meta.url), "utf8");
+    const session = readFileSync(new URL("../crates/waylode-core/src/diff/conflict_session.rs", import.meta.url), "utf8");
     const mutation = fnBody(session, "mutation");
     expect(mutation).not.toBeNull();
     expect(mutation).toContain("judge(&argv)?");

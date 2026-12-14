@@ -39,7 +39,7 @@ use crate::engine::process::{self, Incomplete};
 const RACY_WINDOW: Duration = Duration::from_secs(3);
 
 /// Upper bound on how long any answer is served, whatever its stamp says.
-pub(crate) const TTL: Duration = Duration::from_secs(60);
+pub const TTL: Duration = Duration::from_secs(60);
 
 /// Files and directories one stamp may cover. A repository with more loose
 /// refs than this is answered by git every time, as it was before.
@@ -292,7 +292,7 @@ impl RefStamp {
 /// that was inside the window at read time pass as old enough by the time a
 /// later answer is stored. Equality is the state alone.
 #[derive(Clone, Debug)]
-pub(crate) struct Stamp(RefStamp, bool);
+pub struct Stamp(RefStamp, bool);
 
 impl PartialEq for Stamp {
     fn eq(&self, other: &Self) -> bool {
@@ -311,7 +311,7 @@ impl Stamp {
 /// [`Stamp`] of `namespaces`; `None` when the walk cannot describe the state
 /// (a symlink, an unreadable entry, too many refs), which is never equal to
 /// anything.
-pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
+pub fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
     RefStamp::read(repo, namespaces).map(Stamp::new)
 }
 
@@ -322,7 +322,7 @@ impl Stamp {
     /// value cannot tell two states apart that the stamp could not, so an
     /// unsettled stamp yields nothing to keep, as it yields nothing to store.
     /// A hash is not an identity: use it to short-circuit, never to prove.
-    pub(crate) fn settled_fingerprint(&self) -> Option<u64> {
+    pub fn settled_fingerprint(&self) -> Option<u64> {
         self.0.settled(wall_now()).then(|| self.0.fingerprint())
     }
 }
@@ -689,7 +689,7 @@ pub(crate) fn mono_now() -> Instant {
 /// reading beside [`mono_now`] because the two clocks are different types; a
 /// [`ManualClock`] moves both together.
 #[cfg(not(test))]
-pub(crate) fn wall_now() -> SystemTime {
+pub fn wall_now() -> SystemTime {
     SystemTime::now()
 }
 

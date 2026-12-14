@@ -5597,7 +5597,7 @@ pub fn merge_and_teardown_requiring(
 /// set, sees a detached scratch of the candidate and may reject it before
 /// the target ref moves. The wait is not held under the repository lock.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn merge_and_teardown_verified(
+pub fn merge_and_teardown_verified(
     repo_path: &str,
     worktree_path: &str,
     target_branch: Option<&str>,

@@ -234,7 +234,7 @@ pub fn repository_address_readonly(repo_path: &str) -> Result<BindingAddress, Le
 /// Status is the one family entrypoint that can still return a useful object
 /// when an old sibling ledger is unreadable. Reads and binding resolution fail
 /// closed; status names the canonical destination and loudly marks it degraded.
-pub(crate) fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, LedgerError> {
+pub fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, LedgerError> {
     let family = resolve_address(repo_path, repo_path)?;
     match super::consolidate_worktree_ledgers(&family.address.anchor, &family.members) {
         Ok(_) => {
@@ -267,7 +267,7 @@ pub(crate) fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, 
 /// must be an approval the person gave, `actor` names who gave it, and the
 /// caller has already checked repository trust. Returns the earlier locations
 /// the ledger now accepts. See `anchor::adopt` for the rule and the audit row.
-pub(crate) fn adopt_ledger(
+pub fn adopt_ledger(
     repo_path: &str,
     actor: &str,
     confirm: &dyn Fn(&[String]) -> bool,

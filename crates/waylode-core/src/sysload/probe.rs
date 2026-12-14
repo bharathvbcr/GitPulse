@@ -1150,7 +1150,7 @@ mod imp {
     }
 
     impl HostProbe {
-        pub(crate) fn new(disk_path: &std::path::Path) -> Self {
+        pub fn new(disk_path: &std::path::Path) -> Self {
             use std::os::unix::ffi::OsStrExt;
             // SAFETY: no preconditions. Deprecated in `libc` in favour of the
             // `mach2` crate, which this build does not depend on.
@@ -1590,7 +1590,7 @@ mod imp {
     }
 
     impl HostProbe {
-        pub(crate) fn new(disk_path: &std::path::Path) -> Self {
+        pub fn new(disk_path: &std::path::Path) -> Self {
             use std::os::unix::ffi::OsStrExt;
             let logical = std::thread::available_parallelism()
                 .map(|n| u16::try_from(n.get()).unwrap_or(u16::MAX))
@@ -1772,7 +1772,7 @@ mod imp {
     pub(crate) struct HostProbe;
 
     impl HostProbe {
-        pub(crate) fn new(_disk_path: &std::path::Path) -> Self {
+        pub fn new(_disk_path: &std::path::Path) -> Self {
             Self
         }
 

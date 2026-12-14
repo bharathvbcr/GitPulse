@@ -89,7 +89,7 @@ impl OutputSink {
 pub(super) struct OutputSlot(Mutex<OutputSink>);
 
 impl OutputSlot {
-    pub(super) fn new(sink: OutputSink) -> Self {
+    pub fn new(sink: OutputSink) -> Self {
         Self(Mutex::new(sink))
     }
 

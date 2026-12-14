@@ -225,7 +225,7 @@ pub(crate) struct CollisionMemo {
 }
 
 impl CollisionMemo {
-    pub(crate) fn new(ttl: Duration) -> Self {
+    pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
             lists: Memo::new(MAX_LISTS),

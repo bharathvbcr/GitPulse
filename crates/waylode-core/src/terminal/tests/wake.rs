@@ -1,7 +1,7 @@
 //! A hidden session's reader sits on what it has gathered for up to
 //! `HIDDEN_MAX_HOLD`. A tab that is shown meanwhile must not wait that out.
-use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use super::{init_test_repo, recording, wait_until};
+use crate::terminal::test_app::{spawn_session_inner, TestApp};
 use crate::terminal::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

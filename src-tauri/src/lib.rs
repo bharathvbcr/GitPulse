@@ -1,16 +1,16 @@
 // The desktop shell (`src-tauri`) layers Tauri IPC commands, native windows/menus,
 // and desktop adapters on top of the pure-Rust `waylode-core` crate.
-pub use waylode_core::{
-    acp, agent_env, ai, alerts, analyzer, ci_local, codeintel, daemon, daemon_lock, devmap, diff,
-    docs, engine, env_compat, firebase, github, grants, graph, harness, host_mode, hooks,
-    idle_trim, ingest, insights, ipc_error, isolation, lappi, leak_scan, ledger, limits,
-    listeners, logging, lru_map, markdown, mcp, ndjson, ops, output, pools, procguard, remote,
-    repository_trust, runner, secrets, singleflight, stack, storage, supervisor, syntax, sysload,
-    task_source, tasks, teardown, terminal, tool_capability, tool_config, tool_install, updates,
-    workspace, workspace_registry,
-};
 #[cfg(unix)]
 pub use waylode_core::local_socket;
+pub use waylode_core::{
+    acp, agent_connect, agent_env, agent_mailbox, ai, alerts, analyzer, ci_local, codeintel,
+    daemon, daemon_lock, deadline, devmap, diff, docs, engine, env_compat, firebase, fs_entry,
+    github, grants, graph, harness, hooks, host_mode, idle_trim, ingest, insights, ipc_error,
+    isolation, lappi, leak_scan, ledger, limits, listeners, logging, lru_map, markdown, mcp,
+    ndjson, ops, output, pools, procguard, remote, repository_trust, runner, secrets, singleflight,
+    stack, storage, supervisor, syntax, sysload, task_source, tasks, teardown, tool_capability,
+    tool_config, tool_install, updates, workspace, workspace_registry,
+};
 
 pub mod browser;
 pub mod campaigns;
@@ -30,6 +30,13 @@ pub mod mods;
 pub mod native_rendering;
 #[cfg(feature = "gui")]
 pub mod terminal_gui;
+#[cfg(feature = "gui")]
+pub mod terminal {
+    pub use crate::terminal_gui::*;
+    pub use waylode_core::terminal::*;
+}
+#[cfg(not(feature = "gui"))]
+pub use waylode_core::terminal;
 #[cfg(feature = "gui")]
 pub mod watcher_gui;
 #[cfg(feature = "gui")]
@@ -171,28 +178,31 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 pub fn run() {
     waylode_core::host_mode::set_desktop_mode();
     // Register desktop hooks on waylode-core before any subsystem runs.
-    runner::service::set_default_confirm(|title, detail, accept, cancel| {
-        desktop::confirm::confirm_action(title, detail, accept, cancel)
-    });
-    logging::crash::set_safe_mode_hook(|active, reason| {
+    runner::service::set_default_confirm(std::sync::Arc::new(|title, detail| {
+        desktop::confirm::native(title, detail)
+    }));
+    logging::crash::set_safe_mode_hook(std::sync::Arc::new(|active, reason| {
         mods::set_safe_mode(active, reason);
-    });
-    workbench::set_external_changes_wake(|| {
+    }));
+    workbench::set_external_changes_wake(std::sync::Arc::new(|| {
         workbench::external_changes::wake();
-    });
+    }));
     #[cfg(target_os = "macos")]
     teardown::set_pre_teardown_hook(|| {
         desktop::launch::shutdown();
     });
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
-    let async_note = match pools::build_async_runtime() {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let async_note = match pools::build_async_runtime(cpus) {
         Ok(rt) => {
             tauri::async_runtime::set(rt.handle().clone());
             std::mem::forget(rt);
             None
         }
-        Err(note) => Some(note),
+        Err(err) => Some(format!("could not build bounded async runtime: {err}")),
     };
     let pool_notes = [async_note, pools::install_rayon_pool()];
     // Only the app keeps branch churn on disk; agent servers, hooks and test
@@ -504,7 +514,7 @@ pub fn run() {
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                     app.state::<watcher::WatcherState>().inner().clone(),
                     std::sync::Arc::new(move |status| {
-                        let _ = steward_app.emit("manvi-steward-status", status);
+                        let _ = steward_app.emit("manvi-steward-updated", status);
                     }),
                 );
                 // The tab watches, and watches the app keeps on the worktrees
@@ -540,7 +550,7 @@ pub fn run() {
                 use tauri::Emitter as _;
                 let tool_app = app.handle().clone();
                 crate::tool_install::set_progress_emitter(std::sync::Arc::new(move |progress| {
-                    let _ = tool_app.emit("external-tool-install-progress", progress);
+                    let _ = tool_app.emit("tool-install-progress", progress);
                 }));
                 let devmap_app = app.handle().clone();
                 crate::devmap::diagnostics::set_progress_emitter(std::sync::Arc::new(
@@ -649,11 +659,11 @@ pub fn run() {
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
-            workbench::cmd_workbench_request,
-            workbench::cmd_workbench_register_repository,
-            workbench::cmd_workbench_relink_repository,
-            workbench::cmd_workbench_launch_terminal,
-            workbench::cmd_inbox_decompose_task,
+            core_commands::cmd_workbench_request,
+            core_commands::cmd_workbench_register_repository,
+            core_commands::cmd_workbench_relink_repository,
+            core_commands::cmd_workbench_launch_terminal,
+            core_commands::cmd_inbox_decompose_task,
             host_platform::cmd_host_platform,
             native_rendering::cmd_native_rendering_apply,
             browser::commands::cmd_browser_open,

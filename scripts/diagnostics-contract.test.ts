@@ -22,9 +22,9 @@ const repo = (relative: string): string =>
   readFileSync(fileURLToPath(new URL(`../${relative}`, import.meta.url)), "utf8");
 
 const CARGO = repo("src-tauri/Cargo.toml");
-const LOGGING = repo("src-tauri/src/logging.rs");
+const LOGGING = repo("crates/waylode-core/src/logging.rs");
 const LIB_RS = repo("src-tauri/src/lib.rs");
-const REDACT_RS = repo("src-tauri/src/ledger/redact.rs");
+const REDACT_RS = repo("crates/waylode-core/src/ledger/redact.rs");
 const DIAGNOSTICS_TS = repo("src/lib/diagnostics/diagnostics.ts");
 
 /**
@@ -66,7 +66,12 @@ describe("every shipped binary is wired for diagnostics", () => {
       const entry = production(repo(`src-tauri/${path}`));
       // main.rs delegates to lib.rs's `run()`; follow that one hop rather
       // than demanding the calls sit in a file that only forwards.
-      const source = /waylode_lib::run\(\)/.test(entry) ? production(LIB_RS) : entry;
+      const cliHop = /waylode_cli::(\w+)::main_entry\(\)/.exec(entry);
+      const source = /waylode_lib::run\(\)/.test(entry)
+        ? production(LIB_RS)
+        : cliHop
+          ? production(repo(`crates/waylode-cli/src/${cliHop[1]}.rs`))
+          : entry;
       expect(source, `${name} never calls logging::init()`).toMatch(/logging::init\(\)/);
       expect(source, `${name} never installs a panic hook`).toMatch(
         /logging::install_panic_hook\(\)/,

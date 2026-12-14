@@ -13,7 +13,7 @@ pub(in crate::sysload) struct Gate {
 }
 
 impl Gate {
-    pub(in crate::sysload) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             open: Mutex::new(false),
             changed: Condvar::new(),

@@ -76,7 +76,7 @@ mod sys {
     }
 
     impl Signal {
-        pub(super) fn new() -> io::Result<Self> {
+        pub fn new() -> io::Result<Self> {
             let mut fds = [0; 2];
             // SAFETY: `fds` has room for the two descriptors `pipe` writes.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -296,7 +296,7 @@ mod sys {
     pub(super) struct Signal(usize);
 
     impl Signal {
-        pub(super) fn new() -> io::Result<Self> {
+        pub fn new() -> io::Result<Self> {
             // SAFETY: null attributes and name are documented as valid.
             let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
             if event.is_null() {
@@ -495,7 +495,7 @@ mod sys {
     pub(super) struct Signal;
 
     impl Signal {
-        pub(super) fn new() -> io::Result<Self> {
+        pub fn new() -> io::Result<Self> {
             Ok(Self)
         }
 
@@ -687,7 +687,7 @@ pub(super) struct OutputDrains {
 }
 
 impl OutputDrains {
-    pub(super) fn new(
+    pub fn new(
         stdout: Option<ChildStdout>,
         stderr: Option<ChildStderr>,
         cap: usize,
@@ -717,7 +717,7 @@ impl OutputDrains {
         }
     }
 
-    pub(super) fn finish(self, deadline: Instant) -> (Drained, Drained) {
+    pub fn finish(self, deadline: Instant) -> (Drained, Drained) {
         self.stdout.wait_until(deadline);
         self.stderr.wait_until(deadline);
         self.stdout.cancel();
@@ -748,7 +748,7 @@ struct InputState {
 pub(super) struct InputFeed(Option<Worker<InputState>>);
 
 impl InputFeed {
-    pub(super) fn new(
+    pub fn new(
         pipe: Option<ChildStdin>,
         bytes: &[u8],
         permit: Arc<SpawnPermit<'static>>,
@@ -793,7 +793,7 @@ impl InputFeed {
         Ok(Self(Some(worker)))
     }
 
-    pub(super) fn finish(self) -> Result<(), String> {
+    pub fn finish(self) -> Result<(), String> {
         let Some(worker) = self.0 else { return Ok(()) };
         if !worker.finished() {
             worker.cancel();

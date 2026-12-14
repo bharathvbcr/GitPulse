@@ -16,7 +16,7 @@ import { describe, expect, it } from "vitest";
  * them as `string` and passes them through, so a new family degrades to
  * generic handling rather than breaking a union.
  */
-const rust = readFileSync(new URL("../src-tauri/src/harness/policy.rs", import.meta.url), "utf8");
+const rust = readFileSync(new URL("../crates/waylode-core/src/harness/policy.rs", import.meta.url), "utf8");
 const store = readFileSync(new URL("../src/lib/stores/harnessStore.ts", import.meta.url), "utf8");
 
 /** Variants of the Rust enum, lowercased the way serde renames them. */

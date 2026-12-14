@@ -197,7 +197,7 @@ fn debug_path_env_in(
 }
 
 impl FirebaseSpawn {
-    pub(crate) fn new(program: String, args: Vec<String>, cwd: PathBuf, timeout: Duration) -> Self {
+    pub fn new(program: String, args: Vec<String>, cwd: PathBuf, timeout: Duration) -> Self {
         FirebaseSpawn {
             program,
             args,

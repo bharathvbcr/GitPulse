@@ -78,7 +78,7 @@ pub(super) struct Readiness {
 }
 
 impl Readiness {
-    pub(super) fn new(master: RawFd, child: Option<u32>) -> Self {
+    pub fn new(master: RawFd, child: Option<u32>) -> Self {
         Self::with_options(master, child, Options::default())
     }
 
@@ -444,7 +444,7 @@ const EXITS_PER_WAIT: usize = 32;
 impl ExitWatch {
     /// `None` where the platform has no such facility or refused to start it.
     #[cfg(target_os = "macos")]
-    pub(super) fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         match new_kqueue() {
             Ok(kq) => Some(Self { kq }),
             Err(error) => {
@@ -455,7 +455,7 @@ impl ExitWatch {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         use std::os::fd::FromRawFd;
         // SAFETY: epoll_create1 takes flags only; the result is checked below.
         let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -475,7 +475,7 @@ impl ExitWatch {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         None
     }
 

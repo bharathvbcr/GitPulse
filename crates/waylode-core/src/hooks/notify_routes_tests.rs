@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 fn table() -> Vec<(String, String, String, bool)> {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../../../scripts/fixtures/notify-routes.json"))
-            .expect("the routes fixture is JSON");
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../scripts/fixtures/notify-routes.json"
+    ))
+    .expect("the routes fixture is JSON");
     fixture["routes"]
         .as_array()
         .expect("routes")

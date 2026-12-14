@@ -17,10 +17,10 @@
 
 use super::*;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
+use crate::terminal::test_app::{bind_test_app, TestAlertsHost, TestApp};
 use crate::terminal::{Place, TerminalExitPayload, TerminalSessions};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::AtomicBool;
-use crate::terminal::test_app::{bind_test_app, TestAlertsHost, TestApp};
 
 /// What a caller on a bridge worker can afford.
 const PROMPT: Duration = Duration::from_secs(2);

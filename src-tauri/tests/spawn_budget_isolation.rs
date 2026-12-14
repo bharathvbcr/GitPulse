@@ -12,7 +12,7 @@
 //! spawned or read `HOME` would race this one for that first spawn. The
 //! positive case, a process that opts in, is in `tests/process_admission.rs`.
 
-#[path = "../src/test_support/env.rs"]
+#[path = "../../crates/waylode-core/src/test_support/env.rs"]
 mod env;
 
 use std::path::Path;

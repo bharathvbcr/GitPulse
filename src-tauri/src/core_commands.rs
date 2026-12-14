@@ -9,9 +9,7 @@ use std::path::Path;
 use tauri::State;
 
 use waylode_core::daemon_lock::DaemonStatus;
-use waylode_core::engine::best_of_n::{
-    shared_coordinator, BestOfNCandidateSpec, BestOfNRaceView,
-};
+use waylode_core::engine::best_of_n::{shared_coordinator, BestOfNCandidateSpec, BestOfNRaceView};
 use waylode_core::engine::git_cli::validate_repo;
 use waylode_core::ipc_error::{CommandError, IpcError};
 use waylode_core::ledger::transcript_fts::{
@@ -32,12 +30,8 @@ use waylode_core::mcp::inspector::{McpCallInspector, McpInspectorSnapshot};
 use waylode_core::repository_trust::TrustedRepositoryEntry;
 use waylode_core::supervisor::Degraded;
 use waylode_core::tool_config::{custom_launchers, set_custom_launchers, CustomLauncherProfile};
-use waylode_core::workbench::{
-    InboxDecomposeReceipt, WorkbenchError, WorkbenchState,
-};
-use waylode_core::workspace::importers::{
-    preview_workspace_imports, WorkspaceImportPreview,
-};
+use waylode_core::workbench::{InboxDecomposeReceipt, WorkbenchError, WorkbenchState};
+use waylode_core::workspace::importers::{preview_workspace_imports, WorkspaceImportPreview};
 
 async fn on_blocking_pool<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
@@ -79,10 +73,8 @@ pub async fn cmd_custom_launchers_list() -> Result<Vec<CustomLauncherProfile>, I
 pub async fn cmd_custom_launchers_save(
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, IpcError> {
-    crate::commands::off_thread(move || {
-        set_custom_launchers(profiles).map_err(CommandError::plain)
-    })
-    .await
+    crate::commands::off_thread(move || set_custom_launchers(profiles).map_err(CommandError::plain))
+        .await
 }
 
 #[tauri::command(async)]
@@ -166,9 +158,13 @@ pub async fn cmd_mcp_inspector_recent(
 
 #[tauri::command(async)]
 pub async fn cmd_workspace_import_preview(
-    repo_path: Option<String>,
+    source_kind: Option<String>,
+    custom_path: Option<String>,
 ) -> Result<WorkspaceImportPreview, IpcError> {
-    crate::commands::off_thread(move || Ok(preview_workspace_imports(repo_path.as_deref()))).await
+    crate::commands::off_thread(move || {
+        preview_workspace_imports(source_kind.as_deref(), custom_path.as_deref())
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -267,15 +263,21 @@ pub async fn cmd_crash_report_comment(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_crash_report_bundle(app: tauri::AppHandle) -> Result<CrashBundle, String> {
+pub async fn cmd_crash_report_bundle(
+    app: tauri::AppHandle,
+    signature: String,
+) -> Result<CrashBundle, String> {
     on_blocking_pool(move || {
-        let (dir, destination) = prepare_crash_bundle_path()?;
-        let outcome = crate::desktop::diagnostics::export_bundle_to_path(&destination)
-            .map_err(|error| error.message().to_string())?;
+        let (dir, destination) = prepare_crash_bundle_path(&signature)?;
+        let outcome = crate::desktop::diagnostics::export_diagnostics_bundle(
+            None,
+            Some(&destination.to_string_lossy()),
+        )
+        .map_err(|error| error.message().to_string())?;
         prune_crash_bundles(&dir);
         let _ = crate::desktop::shell::open_owned_directory(&app, &dir);
         Ok(CrashBundle {
-            path: outcome.path,
+            path: destination.to_string_lossy().into_owned(),
             redacted_count: outcome.redacted_count,
         })
     })
@@ -284,12 +286,7 @@ pub async fn cmd_crash_report_bundle(app: tauri::AppHandle) -> Result<CrashBundl
 
 #[tauri::command(async)]
 pub async fn cmd_crash_safe_mode_status() -> Result<SafeModeStatus, String> {
-    on_blocking_pool(|| {
-        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-        let requested = crate::mods::safe_mode_requested_in_env_or_args(&args);
-        crash_safe_mode_status(requested.as_deref())
-    })
-    .await?
+    on_blocking_pool(crash_safe_mode_status).await
 }
 
 #[tauri::command(async)]
@@ -297,9 +294,7 @@ pub async fn cmd_crash_safe_mode_clear() -> Result<SafeModeStatus, String> {
     on_blocking_pool(|| {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let requested = crate::mods::safe_mode_requested_in_env_or_args(&args);
-        clear_crash_safe_mode(requested.as_deref(), || {
-            crate::mods::set_safe_mode(false, None);
-        })
+        clear_crash_safe_mode(requested.as_deref())
     })
     .await?
 }
@@ -308,8 +303,19 @@ pub async fn cmd_crash_safe_mode_clear() -> Result<SafeModeStatus, String> {
 // Workbench commands
 // ---------------------------------------------------------------------------
 
-fn announce_workbench(app: &tauri::AppHandle, response: &serde_json::Value) {
-    crate::workbench::notifications::on_workbench_response(app, response);
+pub(crate) fn announce_workbench<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    response: &serde_json::Value,
+) {
+    use tauri::Emitter as _;
+    if let Some(sequence) = response["sequence"].as_u64() {
+        if let Err(error) = app.emit(
+            "workbench-changed",
+            serde_json::json!({ "sequence": sequence }),
+        ) {
+            log::warn!(target: "workbench", "change notification failed: {error}");
+        }
+    }
 }
 
 #[tauri::command]
@@ -318,7 +324,7 @@ pub async fn cmd_workbench_launch_terminal(
     terminals: State<'_, crate::terminal::TerminalSessions>,
     app: tauri::AppHandle,
     input: String,
-    on_output: crate::terminal::OutputChannel,
+    on_output: crate::terminal_gui::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, WorkbenchError> {
     let launch = crate::workbench::terminal_run::parse(&input)?;
     let reservation = state.admit().await?;
@@ -433,7 +439,14 @@ pub async fn cmd_inbox_decompose_task(
     let state = state.inner().clone();
     let (parent_res, receipt) = tauri::async_runtime::spawn_blocking(move || {
         let _reservation = reservation;
-        state.decompose_task(&repo_path, &title, description, subtasks, assign_agent, branch)
+        state.decompose_task(
+            repo_path,
+            title,
+            description,
+            subtasks,
+            assign_agent,
+            branch,
+        )
     })
     .await
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))??;

@@ -136,7 +136,7 @@ describe("what an inert repository admits", () => {
     // `admission_tests.rs` owns the list (`NEEDS_APPROVAL`) and a sweep over every advertised read
     // tool keeps it true; the document must name each entry, so a tool added to that list is a
     // documentation change too. A missing file fails: a rename must update this test, not skip it.
-    const file = "src-tauri/src/repository_trust/admission_tests.rs";
+    const file = "crates/waylode-core/src/repository_trust/admission_tests.rs";
     expect(existsSync(path.join(root, file)), `${file} moved: update this test`).toBe(true);
     const listed = /const NEEDS_APPROVAL: &\[&str\] = &\[([^\]]*)\]/.exec(raw(file))?.[1];
     expect(listed, "NEEDS_APPROVAL not found").toBeDefined();
@@ -178,7 +178,7 @@ describe("trusted folders and the private-group rule", () => {
 
 describe("the kickoff outcome list", () => {
   it("covers every value the spawn_outcome description in the MCP schema names", () => {
-    const schema = raw("src-tauri/src/mcp/mod.rs");
+    const schema = raw("crates/waylode-core/src/mcp/mod.rs");
     const start = schema.indexOf("What the Waylode app answered to the spawn request");
     expect(start).toBeGreaterThan(0);
     const description = schema.slice(start, schema.indexOf("None of these proves a process is running", start));
@@ -279,7 +279,7 @@ describe("specification 004", () => {
   });
 
   it("the index and spec.md say the runner source lands with the train, not that it is absent", () => {
-    for (const file of ["src-tauri/src/runner/mod.rs", "src-tauri/src/commands/runners.rs"]) {
+    for (const file of ["crates/waylode-core/src/runner/mod.rs", "src-tauri/src/commands/runners.rs"]) {
       expect(existsSync(path.join(root, file)), `${file} moved: update this test`).toBe(true);
     }
     const cell = raw("specs/README.md").split("\n").find((l) => l.startsWith("| [004 ")) ?? "";
@@ -329,7 +329,7 @@ describe("user-facing coverage of the new trust behaviour", () => {
   });
 
   it("the trust command's own help still exists for the docs to point at", () => {
-    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
+    expect(existsSync(path.join(root, "crates/waylode-core/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
     expect(read("docs/AGENTS_GUIDE.md")).toMatch(/waylode-mcp trust --folder <dir>/);
   });
 });

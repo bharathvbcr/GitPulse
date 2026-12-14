@@ -56,10 +56,10 @@ const MAX_REGISTERED: usize = 512;
 /// One request's cancel flag, shared between the registry that sets it and the
 /// runner that polls it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadCancel(Arc<AtomicBool>);
+pub struct ReadCancel(Arc<AtomicBool>);
 
 impl ReadCancel {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -81,13 +81,13 @@ thread_local! {
 }
 
 /// The cancel flag of the request the current thread is serving, if any.
-pub(crate) fn current() -> Option<ReadCancel> {
+pub fn current() -> Option<ReadCancel> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
 /// Puts `cancel` in force on this thread until dropped, then restores what was
 /// there, so a pooled thread never carries one request's flag into the next.
-pub(crate) struct ScopeGuard(Option<ReadCancel>);
+pub struct ScopeGuard(Option<ReadCancel>);
 
 impl ScopeGuard {
     fn install(cancel: Option<ReadCancel>) -> Self {
@@ -103,7 +103,7 @@ impl Drop for ScopeGuard {
 
 /// Puts `cancel` in force for the current thread. For a thread a command
 /// spawns itself: the scope is thread-local and does not follow the spawn.
-pub(crate) fn enter(cancel: Option<&ReadCancel>) -> ScopeGuard {
+pub fn enter(cancel: Option<&ReadCancel>) -> ScopeGuard {
     ScopeGuard::install(cancel.cloned())
 }
 
@@ -198,7 +198,7 @@ fn id_is_usable(id: &str) -> bool {
 /// A read's registration under the id its caller named, kept for as long as the
 /// read runs. Dropping it (when the command's body ends, however it ends)
 /// removes the id, so a cancel that arrives afterwards finds nothing.
-pub(crate) struct ReadScope {
+pub struct ReadScope {
     id: Option<String>,
     cancel: Option<ReadCancel>,
 }
@@ -207,7 +207,7 @@ impl ReadScope {
     /// Registers `request_id`. An absent, malformed or duplicate id, or a full
     /// registry, gives a scope with nothing to cancel: the read runs as it
     /// always did.
-    pub(crate) fn open(request_id: Option<&str>) -> Self {
+    pub fn open(request_id: Option<&str>) -> Self {
         let none = Self {
             id: None,
             cancel: None,
@@ -232,7 +232,7 @@ impl ReadScope {
     /// Puts this request's flag in force on the current thread. A thread the
     /// command spawns takes it with [`current`] and [`enter`] (the free
     /// functions), since the scope is thread-local.
-    pub(crate) fn enter(&self) -> ScopeGuard {
+    pub fn enter(&self) -> ScopeGuard {
         enter(self.cancel.as_ref())
     }
 }
@@ -255,7 +255,7 @@ impl Drop for ReadScope {
 /// Asks the read registered under `request_id` to stop. True when a live read
 /// was signalled. An unknown, finished or malformed id changes nothing and is
 /// not an error: the cancel lost a race it was always allowed to lose.
-pub(crate) fn cancel(request_id: &str) -> bool {
+pub fn cancel(request_id: &str) -> bool {
     if !id_is_usable(request_id) {
         return false;
     }

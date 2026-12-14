@@ -643,7 +643,7 @@ fn stored<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Comm
 /// — which has not changed; what a record contains carries its own version.
 /// Renaming this would orphan the approvals [`legacy_record`] deliberately
 /// still reads, which is the whole of the upgrade path.
-pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
+pub fn persistent_root() -> Result<PathBuf, CommandError> {
     #[cfg(test)]
     {
         Ok(crate::test_support::hermetic_config_dir().join("repository-trust-v1"))

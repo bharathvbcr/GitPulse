@@ -17,9 +17,9 @@ import { parseRustStructs } from "./check-coverage-types.mjs";
  * listing, in both directions.
  */
 const SOURCES = {
-  "github/mod.rs": fileURLToPath(new URL("../src-tauri/src/github/mod.rs", import.meta.url)),
-  "github/actions.rs": fileURLToPath(new URL("../src-tauri/src/github/actions.rs", import.meta.url)),
-  "github/pr_worktree.rs": fileURLToPath(new URL("../src-tauri/src/github/pr_worktree.rs", import.meta.url)),
+  "github/mod.rs": fileURLToPath(new URL("../crates/waylode-core/src/github/mod.rs", import.meta.url)),
+  "github/actions.rs": fileURLToPath(new URL("../crates/waylode-core/src/github/actions.rs", import.meta.url)),
+  "github/pr_worktree.rs": fileURLToPath(new URL("../crates/waylode-core/src/github/pr_worktree.rs", import.meta.url)),
 };
 
 /**

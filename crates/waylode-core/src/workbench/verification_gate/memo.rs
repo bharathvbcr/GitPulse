@@ -312,7 +312,7 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_budget(MAX_BYTES)
     }
 

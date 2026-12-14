@@ -4,13 +4,13 @@
 // and main-thread ownership. No second implementation in the test fixture.
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.
-#[path = "../src/test_support/env.rs"]
+#[path = "../../crates/waylode-core/src/test_support/env.rs"]
 mod hermetic_env;
 
 // Vendored TAO source, kept byte-for-byte (scripts/vendor-contract.test.ts):
 // rustfmt must not rewrite it through this module.
 #[rustfmt::skip]
-#[path = "../framework/tao/src/platform_impl/linux/main_context_channel.rs"]
+#[path = "../../framework/tao/src/platform_impl/linux/main_context_channel.rs"]
 mod main_context_channel;
 
 use gtk::glib::{ControlFlow, MainContext};

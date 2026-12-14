@@ -21,14 +21,14 @@ const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Launch {
+pub struct Launch {
     id: String,
     expected_revision: u64,
     rows: u16,
     cols: u16,
 }
 
-pub(super) fn parse(input: &str) -> Result<Launch, WorkbenchError> {
+pub fn parse(input: &str) -> Result<Launch, WorkbenchError> {
     if input.len() > 4096 || !input.trim_start().starts_with('{') {
         return Err(WorkbenchError::new(
             "invalid_input",
@@ -281,7 +281,7 @@ fn prepare_brief_markdown(state: &WorkbenchState, task_id: &str, markdown: &str)
     }
 }
 
-pub(super) fn spawn<R: tauri::Runtime>(
+pub fn spawn<R: tauri::Runtime>(
     app: &AppHandle<R>,
     terminals: &TerminalSessions,
     state: &WorkbenchState,

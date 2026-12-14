@@ -47,7 +47,8 @@ use std::path::{Path, PathBuf};
 const PLUGIN_JSON: &str = include_str!("../../../../plugins/waylode/plugin.json");
 const HOOKS_JSON: &str = include_str!("../../../../plugins/waylode/hooks.json");
 const SKILL_A2A: &str = include_str!("../../../../plugins/waylode/skills/a2a/SKILL.md");
-const SKILL_COLLISIONS: &str = include_str!("../../../../plugins/waylode/skills/collisions/SKILL.md");
+const SKILL_COLLISIONS: &str =
+    include_str!("../../../../plugins/waylode/skills/collisions/SKILL.md");
 const SKILL_COMMIT_AND_MERGE: &str =
     include_str!("../../../../plugins/waylode/skills/commit-and-merge/SKILL.md");
 const SKILL_INSIGHTS: &str = include_str!("../../../../plugins/waylode/skills/insights/SKILL.md");
@@ -949,7 +950,7 @@ pub(crate) fn should_sync_from_settings(
 /// Applies the user's `session_alerts.configure_agents` preference to
 /// `<gemini_config>/plugins/waylode` (honoring `ANTIGRAVITY_HOME`, falling back
 /// to `HOME` / `USERPROFILE`).
-pub(crate) fn apply_from_settings() {
+pub fn apply_from_settings() {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())

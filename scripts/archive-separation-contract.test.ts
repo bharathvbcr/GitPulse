@@ -14,8 +14,8 @@ import { describe, expect, it } from "vitest";
 const url = (path: string) => new URL(`../${path}`, import.meta.url);
 const read = (path: string) => readFileSync(url(path), "utf8");
 
-const STORE = "src-tauri/vendored/dc-store/src/workbench/mod.rs";
-const MIGRATION = "src-tauri/vendored/dc-store/src/workbench/items.sql";
+const STORE = "vendored/dc-store/src/workbench/mod.rs";
+const MIGRATION = "vendored/dc-store/src/workbench/items.sql";
 const record = read("docs/ARCHIVE_SEPARATION.md");
 const store = read(STORE);
 const migration = read(MIGRATION);
@@ -79,7 +79,7 @@ describe("the store the record describes", () => {
   });
 
   it("leaves the vendored commit to VENDOR.json instead of copying it", () => {
-    const vendor = JSON.parse(read("src-tauri/vendored/VENDOR.json"));
+    const vendor = JSON.parse(read("vendored/VENDOR.json"));
     const dcStore = vendor.crates.find((crate: { name: string }) => crate.name === "dc-store");
     expect(dcStore, "VENDOR.json must describe dc-store").toBeDefined();
     const commit: string = dcStore.origin.commit;

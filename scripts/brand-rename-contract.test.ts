@@ -32,9 +32,9 @@ describe("scripts/brand-rename.mjs contract", () => {
 
     // Explicit allowlist: internal storage/profile directories and stress fixtures stay untouched.
     for (const [path, snippet] of [
-      ["src-tauri/src/tool_config.rs", 'PathBuf::from(base).join("GitPulse")'],
-      ["src-tauri/src/logging.rs", 'PathBuf::from(home).join("Library").join("Logs").join("GitPulse")'],
-      ["src-tauri/src/alerts/stress.rs", 'place: Some("GitPulse".into())'],
+      ["crates/waylode-core/src/tool_config.rs", 'PathBuf::from(base).join("GitPulse")'],
+      ["crates/waylode-core/src/logging.rs", 'PathBuf::from(home).join("Library").join("Logs").join("GitPulse")'],
+      ["crates/waylode-core/src/alerts/stress.rs", 'place: Some("GitPulse".into())'],
       ["src/lib/ui/copy/sentenceCase.ts", 'export const PROPER_NOUNS = ["GitPulse"];'],
     ] as const) {
       const scan = readerRanges(snippet, kindOf(path), path);
@@ -62,7 +62,7 @@ fn unix_test_helper() -> &'static str {
     "GitPulse test helper"
 }
 `;
-    const out = applyRename(src, "rust", "src-tauri/src/workbench/review.rs");
+    const out = applyRename(src, "rust", "crates/waylode-core/src/workbench/review.rs");
     expect(out).toContain('"Welcome to Waylode"');
     expect(out).toContain('"Blocked by GitPulse"');
     expect(out).toContain('"GitPulse test helper"');
@@ -80,7 +80,7 @@ pub(super) fn arguments() -> Vec<String> {
     vec!["In this GitPulse terminal, read the brief.".into()]
 }
 `;
-    const renamedTerm = applyRename(termCmd, "rust", "src-tauri/src/workbench/terminal_command.rs");
+    const renamedTerm = applyRename(termCmd, "rust", "crates/waylode-core/src/workbench/terminal_command.rs");
     expect(renamedTerm).toContain('"Provider does not support resuming from Waylode."');
     expect(renamedTerm).toContain('COMPLETION: &str = "Call gitpulse_complete_task on GitPulse."');
     expect(renamedTerm).toContain('"In this GitPulse terminal, read the brief."');
@@ -95,7 +95,7 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
     format!("{{\\"reason\\":\\"GitPulse safety hook binary is missing\\"}}")
 }
 `;
-    const renamedAgy = applyRename(agyPlugin, "rust", "src-tauri/src/workbench/agy_plugin.rs");
+    const renamedAgy = applyRename(agyPlugin, "rust", "crates/waylode-core/src/workbench/agy_plugin.rs");
     expect(renamedAgy).toContain('"Open Waylode settings."');
     expect(renamedAgy).toContain('GitPulse safety hook binary is missing');
   });
@@ -182,10 +182,10 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
   it("scopes the rename to app copy and user docs", () => {
     expect(kindOf("src/lib/ui/formatError.ts")).toBe("ts");
     expect(kindOf("src/lib/ui/formatError.test.ts")).toBeNull();
-    expect(kindOf("src-tauri/src/mcp/mod.rs")).toBeNull();
-    expect(kindOf("src-tauri/src/hooks/mod.rs")).toBeNull();
+    expect(kindOf("crates/waylode-core/src/mcp/mod.rs")).toBeNull();
+    expect(kindOf("crates/waylode-core/src/hooks/mod.rs")).toBeNull();
     expect(kindOf("src-tauri/src/desktop/tray.rs")).toBe("rust");
-    expect(kindOf("src-tauri/vendored/dc-store/src/lib.rs")).toBeNull();
+    expect(kindOf("vendored/dc-store/src/lib.rs")).toBeNull();
     expect(kindOf("CHANGELOG.md")).toBeNull();
     expect(kindOf("docs/RELEASE_NOTES_v0.2.0.md")).toBeNull();
     expect(kindOf("CLAUDE.md")).toBeNull();

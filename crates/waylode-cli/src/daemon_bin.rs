@@ -564,8 +564,9 @@ pub fn main_entry() {
 }
 
 fn write_output(bytes: &[u8]) {
-    static OUTPUT: std::sync::OnceLock<Result<waylode_core::output::BoundedOutput, std::io::Error>> =
-        std::sync::OnceLock::new();
+    static OUTPUT: std::sync::OnceLock<
+        Result<waylode_core::output::BoundedOutput, std::io::Error>,
+    > = std::sync::OnceLock::new();
     let result = OUTPUT.get_or_init(|| {
         waylode_core::output::BoundedOutput::new(
             std::io::stdout(),
