@@ -305,6 +305,11 @@ impl Env for Live {
         path.and_then(|path| self.watcher.poll(&path))
     }
     fn announce(&self) -> Result<(), String> {
+        if let Some(desktop) = self.app.try_state::<crate::desktop::DesktopState>() {
+            desktop
+                .scheduler
+                .notify_event(crate::desktop::scheduler::WakeEvent::WorkbenchWrite);
+        }
         self.app
             .emit(
                 "workbench-changed",

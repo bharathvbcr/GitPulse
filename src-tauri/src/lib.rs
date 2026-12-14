@@ -439,13 +439,16 @@ pub fn run() {
             // this starts that verification and settles the card.
             {
                 use tauri::Manager as _;
+                let scheduler = app.state::<desktop::DesktopState>().scheduler.clone();
                 workbench::verification_driver::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    &scheduler,
                 );
                 // CI results on an agent's branch reach its task and the
                 // inbox; delivery is the notification coordinator above.
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    &scheduler,
                 );
             }
             // A crash or force-quit leaves its task runs holding their
@@ -539,9 +542,12 @@ pub fn run() {
             // The status item and the banner for a build the relief
             // supervisor paused. Native and read-only: it works when the web
             // view is gone, and the supervisor itself is not started here.
-            if let Some(pressure) = desktop::pressure::start(app.handle()) {
+            {
                 use tauri::Manager as _;
-                app.manage(pressure);
+                let scheduler = app.state::<desktop::DesktopState>().scheduler.clone();
+                if let Some(pressure) = desktop::pressure::start(app.handle(), &scheduler) {
+                    app.manage(pressure);
+                }
             }
             {
                 use tauri::Manager as _;

@@ -17,6 +17,7 @@ pub mod peer_wake;
 pub mod permissions;
 pub mod popover;
 pub mod pressure;
+pub mod scheduler;
 pub mod shell;
 pub mod state;
 #[cfg(target_os = "macos")]
@@ -61,6 +62,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub scheduler: scheduler::DesktopScheduler,
 }
 
 #[derive(Clone, Serialize)]
@@ -425,6 +427,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             if route_exit_requested(app, *code) != exit::Begin::Proceed {
                 api.prevent_exit();
             } else {
+                if let Some(desktop) = app.try_state::<DesktopState>() {
+                    desktop.scheduler.shutdown();
+                }
                 if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                     workbench.shutdown();
                 }
@@ -436,6 +441,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
             launch::shutdown();
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.scheduler.shutdown();
+            }
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }

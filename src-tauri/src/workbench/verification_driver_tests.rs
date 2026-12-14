@@ -2309,3 +2309,86 @@ fn attack_a_base_that_spells_the_head_another_way_is_still_an_empty_range() {
     }
     assert!(breaks.is_empty(), "BREAKS:\n{}", breaks.join("\n"));
 }
+
+#[test]
+fn held_cards_batches_multiple_review_cards_and_excludes_unheld_items() {
+    let (_d, store, repo, id_a) = setup();
+    let id_b = filed(&store, &repo, "gp-drv-batch-b", "Second held card");
+    let id_unheld = filed(&store, &repo, "gp-drv-batch-c", "Unheld card");
+    claim(&store, &repo, &id_a);
+    claim(&store, &repo, &id_b);
+
+    let cards = super::verification_driver::held_cards(&store).unwrap();
+    let ids: Vec<&str> = cards.iter().filter_map(|c| c["id"].as_str()).collect();
+    assert!(
+        ids.contains(&id_a.as_str()),
+        "missing first held card: {ids:?}"
+    );
+    assert!(
+        ids.contains(&id_b.as_str()),
+        "missing second held card: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&id_unheld.as_str()),
+        "unheld card must not appear in batched held_cards: {ids:?}"
+    );
+    assert_eq!(cards.len(), 2);
+}
+
+#[test]
+fn settled_cards_skip_backend_head_of_on_subsequent_sweeps() {
+    struct CountingHead {
+        fake: Fake,
+        head_calls: std::cell::Cell<usize>,
+    }
+
+    impl Backend for CountingHead {
+        fn start(&self, params: Value) -> Result<Value, WorkbenchError> {
+            self.fake.start(params)
+        }
+        fn head_of(&self, worktree: &str) -> Result<String, CommandError> {
+            self.head_calls.set(self.head_calls.get() + 1);
+            self.fake.head_of(worktree)
+        }
+        fn base_of(&self, worktree: &str, head: &str) -> Result<String, CommandError> {
+            self.fake.base_of(worktree, head)
+        }
+        fn now(&self) -> Instant {
+            self.fake.now()
+        }
+        fn cancelled(&self) -> bool {
+            self.fake.cancelled()
+        }
+        fn memo(&self) -> &Memo {
+            self.fake.memo()
+        }
+    }
+
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let backend = CountingHead {
+        fake: Fake::new(),
+        head_calls: std::cell::Cell::new(0),
+    };
+    let mut driver = Driver::default();
+
+    // First sweep reads head_of to start verification.
+    let first = driver.sweep(&store, &backend);
+    assert_eq!(first.started, 1);
+    assert!(backend.head_calls.get() >= 1);
+
+    // Record a settled fail verdict and let the driver annotate it so the card
+    // remains held in review with a settled verdict.
+    verdict(&store, &repo, &id, "fail", &backend.fake);
+    let _ = driver.sweep(&store, &backend);
+
+    // Subsequent sweeps over the already-settled card must skip `backend.head_of()`.
+    backend.head_calls.set(0);
+    let settled_sweep = driver.sweep(&store, &backend);
+    assert_eq!(settled_sweep.started, 0);
+    assert_eq!(
+        backend.head_calls.get(),
+        0,
+        "backend.head_of() must be skipped for settled cards"
+    );
+}

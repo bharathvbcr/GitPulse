@@ -20,6 +20,9 @@ pub mod setup;
 pub mod sleep_guard;
 pub mod store;
 
+#[cfg(feature = "gui")]
+use tauri::Manager as _;
+
 use self::app_nap::{apply_app_nap_overrides, restore_app_nap_overrides, PlatformAppNapPrefs};
 use self::audio::{
     dismiss_waiting_device, mute_default_output, restore_connected_outputs, waiting_devices_dto,
@@ -113,6 +116,9 @@ pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<Awake
 
     manager.reconcile_on_startup();
     manager.ensure_monitor_started();
+    if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+        manager.register_idle_auto_agents_task(&desktop.scheduler);
+    }
     manager.publish_summary();
     manager
 }
@@ -1232,52 +1238,49 @@ impl AwakeManager {
         }
     }
 
-    fn monitor_loop(self: Arc<Self>) {
-        let config_dir = { self.lock_inner().config_dir.clone() };
-        let mut sensor = OsSensor::new(&config_dir);
-        while !self.shutdown_flag.load(Ordering::Acquire) {
-            if self.audio_reconnect_pending.swap(false, Ordering::AcqRel) {
-                self.restore_reconnected_audio();
-            }
-            let active = self.lock_inner().session.is_some();
-            if active {
-                self.monitor_tick(&mut sensor);
-            } else {
-                self.idle_tick();
-            }
-
-            let still_active = self.lock_inner().session.is_some();
-            let timeout = if still_active {
-                MONITOR_TICK
-            } else if crate::tool_config::awake_settings().auto_agents_enabled {
-                IDLE_AUTO_AGENTS_TICK
-            } else {
-                IDLE_TICK
-            };
-            let guard = self
-                .wake_lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.wake_cvar.wait_timeout(guard, timeout);
+    /// Registers the idle auto-agents check on the central idle-aware
+    /// scheduler so hibernation parks it with zero scheduled timer wakeups.
+    #[cfg(feature = "gui")]
+    pub fn register_idle_auto_agents_task(
+        self: &Arc<Self>,
+        scheduler: &crate::desktop::scheduler::DesktopScheduler,
+    ) {
+        use crate::desktop::scheduler::{HibernationPolicy, TaskSpec, WakeEvent};
+        let manager = Arc::clone(self);
+        let registered = scheduler.register(
+            TaskSpec {
+                id: "waylode-awake-monitor",
+                active_interval: Some(IDLE_AUTO_AGENTS_TICK),
+                hibernation_policy: HibernationPolicy::Park,
+                wake_events: vec![
+                    WakeEvent::WorkbenchWrite,
+                    WakeEvent::MainReady,
+                    WakeEvent::AwakeChanged,
+                ],
+                wake_on_resume: true,
+                run_immediately: false,
+            },
+            move || {
+                if manager.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                manager.check_idle_auto_agents();
+            },
+        );
+        if !registered {
+            log::warn!(
+                target: "awake",
+                "waylode-awake-monitor idle auto-agents task did not register with scheduler"
+            );
         }
     }
 
-    fn idle_tick(self: &Arc<Self>) {
-        self.restore_reconnected_audio();
-        let display = PlatformDisplayDimmer::default();
-        let keyboard = PlatformKeyboardBacklight::default();
-        let outcome = {
-            let mut inner = self.lock_inner();
-            inner
-                .brightness
-                .reassert_if_due(Instant::now(), &display, &keyboard)
-        };
-        if let Some(o) = outcome {
-            for w in o.warnings {
-                self.push_warning(w);
-            }
+    /// Runs the idle auto-agents check: if `auto_agents_enabled` is on and
+    /// active agent work is present, starts an auto-awake session.
+    pub(crate) fn check_idle_auto_agents(self: &Arc<Self>) {
+        if self.lock_inner().session.is_some() {
+            return;
         }
-
         let config = crate::tool_config::awake_settings();
         if config.auto_agents_enabled && cfg!(target_os = "macos") {
             let config_dir = { self.lock_inner().config_dir.clone() };
@@ -1295,6 +1298,62 @@ impl AwakeManager {
                 if let Err(err) = self.start(None, Some(true), None) {
                     self.push_warning(format!("Auto-awake start failed: {err}"));
                 }
+            }
+        }
+    }
+
+    fn monitor_loop(self: Arc<Self>) {
+        let config_dir = { self.lock_inner().config_dir.clone() };
+        let mut sensor = OsSensor::new(&config_dir);
+        while !self.shutdown_flag.load(Ordering::Acquire) {
+            if self.audio_reconnect_pending.swap(false, Ordering::AcqRel) {
+                self.restore_reconnected_audio();
+            }
+            let active = self.lock_inner().session.is_some();
+            if active {
+                self.monitor_tick(&mut sensor);
+            } else {
+                self.idle_tick();
+            }
+
+            let (still_active, has_waiting_audio) = {
+                let inner = self.lock_inner();
+                (
+                    inner.session.is_some(),
+                    !inner.waiting_audio_devices.is_empty(),
+                )
+            };
+            let guard = self
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if still_active {
+                let _ = self.wake_cvar.wait_timeout(guard, MONITOR_TICK);
+            } else if has_waiting_audio {
+                let _ = self.wake_cvar.wait_timeout(guard, IDLE_TICK);
+            } else {
+                // Idle with no active session and no pending audio recovery:
+                // block indefinitely until woken by `start()`, audio reconnect,
+                // or shutdown. Auto-agents polling is managed by the central
+                // idle-aware `DesktopScheduler`.
+                drop(self.wake_cvar.wait(guard));
+            }
+        }
+    }
+
+    fn idle_tick(self: &Arc<Self>) {
+        self.restore_reconnected_audio();
+        let display = PlatformDisplayDimmer::default();
+        let keyboard = PlatformKeyboardBacklight::default();
+        let outcome = {
+            let mut inner = self.lock_inner();
+            inner
+                .brightness
+                .reassert_if_due(Instant::now(), &display, &keyboard)
+        };
+        if let Some(o) = outcome {
+            for w in o.warnings {
+                self.push_warning(w);
             }
         }
     }

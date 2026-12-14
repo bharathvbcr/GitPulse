@@ -105,25 +105,141 @@ fn active_workbench_runs_present(db_path: &Path) -> bool {
     if !db_path.is_file() {
         return false;
     }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(50));
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0i64, |d| d.as_secs() as i64);
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
-        rusqlite::params![now_s],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    crate::workbench::readonly_pool::shared_readonly_pool()
+        .with_connection(db_path, |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
+                rusqlite::params![now_s],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+/// Incremental JSONL reader for `terminal-sessions.v1.jsonl` that tracks file
+/// identity (inode/dev) and byte offset so unchanged polls read zero bytes and
+/// appends parse only newly written lines.
+#[derive(Default)]
+pub(crate) struct IncrementalSessionLedger {
+    file_id: Option<crate::workbench::store_probe::FileId>,
+    offset: u64,
+    latest: std::collections::HashMap<String, (String, String)>,
+    #[cfg(test)]
+    last_bytes_read: usize,
+}
+
+impl IncrementalSessionLedger {
+    pub(crate) fn refresh_and_has_active(&mut self, ledger_path: &Path) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+
+        #[cfg(test)]
+        {
+            self.last_bytes_read = 0;
+        }
+
+        let Ok(meta) = std::fs::metadata(ledger_path) else {
+            self.reset();
+            return false;
+        };
+        let current_id = crate::workbench::store_probe::FileId::of_metadata(&meta);
+        let file_len = meta.len();
+
+        let rotated = self
+            .file_id
+            .as_ref()
+            .is_none_or(|prev| prev.replaced_by(&current_id));
+        if rotated || file_len < self.offset {
+            self.reset();
+            self.file_id = Some(current_id);
+        }
+
+        if file_len > self.offset {
+            let Ok(mut file) = std::fs::File::open(ledger_path) else {
+                return self.has_active_agent();
+            };
+            if file.seek(SeekFrom::Start(self.offset)).is_err() {
+                return self.has_active_agent();
+            }
+            let to_read = (file_len - self.offset).min(512 * 1024);
+            let mut buf = Vec::with_capacity(to_read as usize);
+            if file.take(to_read).read_to_end(&mut buf).is_err() {
+                return self.has_active_agent();
+            }
+
+            // Only consume up to the last complete newline so a partial
+            // concurrent append is retried on the next check.
+            let consumed = match buf.iter().rposition(|&b| b == b'\n') {
+                Some(pos) => pos + 1,
+                None if self.offset == 0 && file_len <= 512 * 1024 => buf.len(),
+                None => 0,
+            };
+            if consumed > 0 {
+                #[cfg(test)]
+                {
+                    self.last_bytes_read = consumed;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..consumed]);
+                for line in chunk.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        continue;
+                    };
+                    let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let end_state = val
+                        .get("end_state")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let launcher = val
+                        .get("launcher")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    self.latest
+                        .insert(row_id.to_string(), (end_state, launcher));
+                }
+                self.offset += consumed as u64;
+            }
+        }
+
+        self.has_active_agent()
+    }
+
+    fn reset(&mut self) {
+        self.file_id = None;
+        self.offset = 0;
+        self.latest.clear();
+    }
+
+    fn has_active_agent(&self) -> bool {
+        self.latest.values().any(|(state, launcher)| {
+            state == "running" && launcher != "shell" && !launcher.is_empty()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_bytes_read(&self) -> usize {
+        self.last_bytes_read
+    }
+}
+
+fn shared_session_ledgers(
+) -> &'static Mutex<std::collections::HashMap<PathBuf, IncrementalSessionLedger>> {
+    static LEDGERS: OnceLock<Mutex<std::collections::HashMap<PathBuf, IncrementalSessionLedger>>> =
+        OnceLock::new();
+    LEDGERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
-    use std::io::Read;
     #[cfg(unix)]
     {
         let host_dir = dir.join("pty-host");
@@ -136,41 +252,11 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
         }
     }
     let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    let Ok(file) = std::fs::File::open(&ledger_path) else {
-        return false;
-    };
-    let mut text = String::new();
-    if file.take(512 * 1024).read_to_string(&mut text).is_err() {
-        return false;
-    }
-    let mut latest: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let end_state = val
-            .get("end_state")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let launcher = val
-            .get("launcher")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        latest.insert(row_id.to_string(), (end_state, launcher));
-    }
-    latest
-        .values()
-        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty())
+    let mut ledgers = shared_session_ledgers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let entry = ledgers.entry(ledger_path.clone()).or_default();
+    entry.refresh_and_has_active(&ledger_path)
 }
 
 fn active_work_present(dir: &Path, procs: Option<&ProcView>) -> bool {
@@ -2698,5 +2784,51 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn incremental_session_ledger_parses_only_newly_appended_bytes() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.v1.jsonl");
+        let line1 = "{\"row_id\":\"s1\",\"end_state\":\"running\",\"launcher\":\"claude\"}\n";
+        std::fs::write(&path, line1).unwrap();
+
+        let mut ledger = IncrementalSessionLedger::default();
+        assert!(ledger.refresh_and_has_active(&path));
+        assert_eq!(ledger.last_bytes_read(), line1.len());
+
+        // Unchanged poll reads zero bytes.
+        assert!(ledger.refresh_and_has_active(&path));
+        assert_eq!(
+            ledger.last_bytes_read(),
+            0,
+            "unchanged JSONL ledger must read 0 bytes"
+        );
+
+        // Appending an exit record reads only the newly appended bytes.
+        let line2 = "{\"row_id\":\"s1\",\"end_state\":\"exited\",\"launcher\":\"claude\"}\n";
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(line2.as_bytes()).unwrap();
+        }
+        assert!(!ledger.refresh_and_has_active(&path));
+        assert_eq!(
+            ledger.last_bytes_read(),
+            line2.len(),
+            "appended JSONL ledger must parse only newly appended bytes"
+        );
+
+        // Atomic replacement (new inode) resets offset and parses the new file cleanly.
+        let replacement = "{\"row_id\":\"s2\",\"end_state\":\"running\",\"launcher\":\"codex\"}\n";
+        let tmp = dir.path().join("terminal-sessions.v1.jsonl.tmp");
+        std::fs::write(&tmp, replacement).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(ledger.refresh_and_has_active(&path));
+        assert_eq!(ledger.last_bytes_read(), replacement.len());
     }
 }

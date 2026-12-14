@@ -41,6 +41,7 @@ mod organize;
 pub(crate) mod process_birth;
 mod queue_driver;
 pub(crate) mod rate_governor;
+pub mod readonly_pool;
 mod receipts;
 mod reconcile;
 pub(crate) mod retention;
@@ -600,6 +601,7 @@ impl WorkbenchState {
     /// handle refuses workbench schema upgrades so background threads can never
     /// race or bypass [`upgrade_owned_profile`]. Returns `Ok(None)` when no
     /// profile file exists yet.
+    #[cfg(test)]
     pub(crate) fn open_existing_upgraded(&self) -> Result<Option<Store>, WorkbenchError> {
         if !self.ensure_existing_profile_upgraded()? {
             return Ok(None);
@@ -648,7 +650,7 @@ impl WorkbenchState {
     }
 
     /// Best-effort, non-blocking idle trim of the already-open workbench SQLite
-    /// connection (`PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);`).
+    /// connection (`PRAGMA shrink_memory;` + bounded WAL checkpoint).
     pub(crate) fn trim_idle(&self) -> bool {
         let Ok(guard) = self.0.store.try_lock() else {
             return false;
@@ -656,10 +658,7 @@ impl WorkbenchState {
         let Some(store) = guard.as_ref() else {
             return false;
         };
-        store
-            .connection()
-            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")
-            .is_ok()
+        crate::idle_trim::trim_sqlite_connection(store.connection())
     }
 
     pub(crate) fn request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
@@ -1469,6 +1468,12 @@ fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
         // reload/focus; returning a write failure here would invite duplication.
         if let Err(error) = app.emit("workbench-changed", json!({"sequence":sequence})) {
             log::warn!(target: "workbench", "change notification failed: {error}");
+        }
+        use tauri::Manager as _;
+        if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+            desktop
+                .scheduler
+                .notify_event(crate::desktop::scheduler::WakeEvent::WorkbenchWrite);
         }
     }
 }

@@ -21,9 +21,6 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tauri::AppHandle;
 
-/// How often the status file and the verdict are read.
-const POLL: Duration = Duration::from_secs(5);
-
 /// A cap resume older than this is history, not news: an app that starts
 /// after one has nothing to announce.
 const CAP_NEWS_MS: u64 = 2 * 60_000;
@@ -419,13 +416,29 @@ impl Poller {
     }
 }
 
-/// Stops the poller [`start`] began.
-#[derive(Clone, Debug)]
-pub struct PressureHandle(Arc<AtomicBool>);
+/// Stops the watcher and unregisters `relief-surfaces` from the scheduler.
+#[derive(Clone)]
+pub struct PressureHandle {
+    stop: Arc<AtomicBool>,
+    scheduler: super::scheduler::DesktopScheduler,
+    _watcher: Arc<std::sync::Mutex<Option<notify::RecommendedWatcher>>>,
+}
+
+impl std::fmt::Debug for PressureHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PressureHandle")
+            .field("stopped", &self.stop.load(Ordering::Acquire))
+            .finish()
+    }
+}
 
 impl PressureHandle {
     pub fn stop(&self) {
-        self.0.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut guard) = self._watcher.lock() {
+            *guard = None;
+        }
+        self.scheduler.unregister("relief-surfaces");
     }
 }
 
@@ -443,24 +456,33 @@ fn apply_on_main(app: &AppHandle, pressure: HostPressure) -> Result<(), String> 
         .map_err(|_| "the main thread did not answer in time".to_string())?
 }
 
-/// Starts the service that keeps the status item and the banner current. It is
-/// restarted with backoff if it panics (so the status item is not left at its
-/// last state), carries its memory across the restart, and ends when the
-/// returned handle is stopped. It only reads.
-pub fn start(app: &AppHandle) -> Option<PressureHandle> {
+/// Starts watching `relief_status` on disk and registers `relief-surfaces` on
+/// the central idle-aware scheduler. Produces zero periodic timer wakeups:
+/// runs on file changes to `host-relief.v1.json` and as a fallback check when
+/// exiting hibernation (`MainReady`).
+pub fn start(
+    app: &AppHandle,
+    scheduler: &super::scheduler::DesktopScheduler,
+) -> Option<PressureHandle> {
+    use super::scheduler::{HibernationPolicy, TaskSpec, WakeEvent};
+    use notify::{RecursiveMode, Watcher as _};
+
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = PressureHandle(stop.clone());
-    let app = app.clone();
+    let stop_for_task = Arc::clone(&stop);
+    let app_for_task = app.clone();
     let mut poller = Poller::default();
-    let spawned = crate::supervisor::spawn_service("relief-surfaces", move || {
-        while !stop.load(Ordering::Acquire) {
-            // Slept in slices so a stop is heard within a second.
-            let mut waited = Duration::ZERO;
-            while waited < POLL && !stop.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_secs(1));
-                waited += Duration::from_secs(1);
-            }
-            if stop.load(Ordering::Acquire) {
+
+    let registered = scheduler.register(
+        TaskSpec {
+            id: "relief-surfaces",
+            active_interval: None,
+            hibernation_policy: HibernationPolicy::Park,
+            wake_events: vec![WakeEvent::ReliefStatusChanged, WakeEvent::MainReady],
+            wake_on_resume: true,
+            run_immediately: true,
+        },
+        move || {
+            if stop_for_task.load(Ordering::Acquire) {
                 return;
             }
             let outcome = match relief_status::default_dir() {
@@ -474,10 +496,10 @@ pub fn start(app: &AppHandle) -> Option<PressureHandle> {
                 &outcome,
                 severity_now(),
                 relief_status::now_ms(),
-                &mut |pressure| apply_on_main(&app, pressure),
+                &mut |pressure| apply_on_main(&app_for_task, pressure),
                 &mut |notice| {
                     match crate::workbench::notifications::post_relief(
-                        &app,
+                        &app_for_task,
                         &notice.native_id(),
                         notice.heading,
                         &notice.body,
@@ -493,15 +515,55 @@ pub fn start(app: &AppHandle) -> Option<PressureHandle> {
                     }
                 },
             );
-        }
-    });
-    match spawned {
-        Ok(_) => Some(handle),
-        Err(error) => {
-            log::warn!(target: "desktop", "pressure relief surfaces did not start: {error}");
-            None
-        }
+        },
+    );
+    if !registered {
+        log::warn!(target: "desktop", "pressure relief surfaces did not register with scheduler");
+        return None;
     }
+
+    // Watch the relief status directory for atomic writes/renames of
+    // `host-relief.v1.json`. When no directory exists yet, the hibernation-exit
+    // (`MainReady`) fallback check still refreshes surfaces cleanly.
+    let watcher = relief_status::default_dir().and_then(|dir| {
+        if !dir.is_dir() {
+            return None;
+        }
+        let watch_scheduler = scheduler.clone();
+        let stop_for_watch = Arc::clone(&stop);
+        let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if stop_for_watch.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(event) = res {
+                let touches_status = event.paths.is_empty()
+                    || event.paths.iter().any(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| name == relief_status::STATUS_FILE_NAME)
+                    });
+                if touches_status {
+                    watch_scheduler.notify_event(WakeEvent::ReliefStatusChanged);
+                }
+            }
+        })
+        .ok()?;
+        if let Err(err) = w.watch(&dir, RecursiveMode::NonRecursive) {
+            log::warn!(
+                target: "desktop",
+                "could not watch relief_status dir {}: {err}",
+                dir.display()
+            );
+            return None;
+        }
+        Some(w)
+    });
+
+    Some(PressureHandle {
+        stop,
+        scheduler: scheduler.clone(),
+        _watcher: Arc::new(std::sync::Mutex::new(watcher)),
+    })
 }
 
 #[cfg(test)]

@@ -105,8 +105,13 @@ const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// drain, and the concurrency ceiling. Both are off the hot path.
 const SLOT_POLL: Duration = Duration::from_millis(2);
 
+/// How long an idle worker thread in the bounded MCP worker pool waits for
+/// another request before retiring so idle servers hold zero worker threads.
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How often an idle server checks whether its binary on disk was replaced or
-/// its parent process died so stale `waylode-mcp` PIDs do not accumulate.
+/// its parent process died when running in timer fallback mode (non-Unix or
+/// when OS-native watchers are unavailable).
 const DEFAULT_IDLE_POLL: Duration = Duration::from_secs(2);
 const IDLE_POLL_ENV: &str = "WAYLODE_MCP_IDLE_POLL_MS";
 
@@ -301,6 +306,10 @@ struct Wire {
     /// The input loop's channel, poked when the wire breaks so a reader
     /// blocked waiting for the host wakes at once instead of polling the flag.
     input_wake: Mutex<Option<mpsc::SyncSender<io::Result<Vec<u8>>>>>,
+    /// Write end of the OS multiplexer's self-pipe (`-1` when unset), poked
+    /// when the wire breaks so `poll`/`kevent` wakes immediately.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    input_wake_fd: std::sync::atomic::AtomicI32,
 }
 
 impl Wire {
@@ -323,6 +332,8 @@ impl Wire {
             cap,
             broken: AtomicBool::new(false),
             input_wake: Mutex::new(None),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            input_wake_fd: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 
@@ -338,6 +349,14 @@ impl Wire {
                     io::ErrorKind::BrokenPipe,
                     "stdout unavailable; input cancelled",
                 )));
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let fd = self.input_wake_fd.load(Ordering::Acquire);
+            if fd >= 0 {
+                let byte: u8 = 1;
+                let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
             }
         }
     }
@@ -560,8 +579,151 @@ fn spawn_watchdog(watchlist: Arc<Watchlist>, wire: Arc<Wire>) {
     });
 }
 
-/// Run one accepted request on its own thread, under a panic guard.
+struct WorkerPoolState {
+    queue: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
+    total_workers: usize,
+    idle_workers: usize,
+    spawned_threads: usize,
+    shutdown: bool,
+}
+
+/// Bounded worker pool capped at `max_workers` (`MAX_IN_FLIGHT`) that reuses
+/// warm threads across bursty requests and retires idle threads after
+/// `idle_timeout` so idle servers hold zero worker threads.
+struct WorkerPool {
+    max_workers: usize,
+    idle_timeout: Duration,
+    inner: Arc<(Mutex<WorkerPoolState>, Condvar)>,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize, idle_timeout: Duration) -> Self {
+        Self {
+            max_workers: max_workers.max(1),
+            idle_timeout,
+            inner: Arc::new((
+                Mutex::new(WorkerPoolState {
+                    queue: std::collections::VecDeque::new(),
+                    total_workers: 0,
+                    idle_workers: 0,
+                    spawned_threads: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn submit(&self, work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.shutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mcp worker pool shut down",
+            ));
+        }
+        state.queue.push_back(work);
+        if state.idle_workers > 0 {
+            cvar.notify_one();
+            return Ok(());
+        }
+        if state.total_workers < self.max_workers {
+            state.total_workers += 1;
+            state.spawned_threads += 1;
+            let shared = Arc::clone(&self.inner);
+            let idle_timeout = self.idle_timeout;
+            drop(state);
+            if let Err(error) = waylode_lib::supervisor::spawn_once(
+                "mcp-request",
+                "mcp request worker",
+                move || worker_pool_loop(shared, idle_timeout),
+            ) {
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.total_workers = state.total_workers.saturating_sub(1);
+                if state.total_workers == 0 {
+                    let _ = state.queue.pop_back();
+                    return Err(error);
+                }
+                cvar.notify_one();
+            }
+            return Ok(());
+        }
+        cvar.notify_one();
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.shutdown = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize, usize) {
+        let (lock, _) = &*self.inner;
+        let state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            state.total_workers,
+            state.idle_workers,
+            state.spawned_threads,
+        )
+    }
+}
+
+fn worker_pool_loop(shared: Arc<(Mutex<WorkerPoolState>, Condvar)>, idle_timeout: Duration) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let work = {
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(work) = state.queue.pop_front() {
+                    break Some(work);
+                }
+                if state.shutdown {
+                    state.total_workers = state.total_workers.saturating_sub(1);
+                    return;
+                }
+                state.idle_workers += 1;
+                let (next_state, wait_res) = cvar
+                    .wait_timeout(state, idle_timeout)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = next_state;
+                state.idle_workers = state.idle_workers.saturating_sub(1);
+                if let Some(work) = state.queue.pop_front() {
+                    break Some(work);
+                }
+                if state.shutdown || wait_res.timed_out() {
+                    state.total_workers = state.total_workers.saturating_sub(1);
+                    return;
+                }
+            }
+        };
+        if let Some(work) = work {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        }
+    }
+}
+
+/// Fast metadata methods answered inline without occupying a worker thread.
+fn is_inline_method(ready: &Ready) -> bool {
+    matches!(ready.method(), "ping" | "tools/list")
+}
+
+/// Run one accepted request on the bounded worker pool, under a panic guard.
 fn dispatch(
+    pool: &WorkerPool,
     ready: Ready,
     wire: Arc<Wire>,
     watchlist: Arc<Watchlist>,
@@ -569,9 +731,7 @@ fn dispatch(
     budget: Duration,
 ) {
     dispatch_with(
-        |work| {
-            waylode_lib::supervisor::spawn_once("mcp-request", "mcp request worker", work).map(drop)
-        },
+        |work| pool.submit(work),
         ready,
         wire,
         watchlist,
@@ -882,21 +1042,623 @@ impl Read for HostInput {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsWaitEvent {
+    StdinReady,
+    WakePipe,
+    ParentGone,
+    BinaryReplaced,
+}
+
+#[cfg(target_os = "linux")]
+struct OsEventWaiter {
+    stdin_fd: i32,
+    wake_read_fd: i32,
+    wake_write_fd: i32,
+    pidfd: Option<i32>,
+    inotify_fd: i32,
+    binary: Option<BinaryIdentity>,
+    parent_exited_early: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl OsEventWaiter {
+    fn new(stdin_fd: i32, parent_pid: i32, binary: Option<BinaryIdentity>) -> io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut pipe_fds = [-1i32; 2];
+        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake_read_fd = pipe_fds[0];
+        let wake_write_fd = pipe_fds[1];
+
+        let mut parent_exited_early = false;
+        let pidfd = if parent_pid > 1 {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, parent_pid, 0 as libc::c_uint) };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    parent_exited_early = true;
+                    None
+                } else {
+                    unsafe {
+                        libc::close(wake_read_fd);
+                        libc::close(wake_write_fd);
+                    }
+                    return Err(err);
+                }
+            } else {
+                // Close FD on exec.
+                unsafe {
+                    libc::fcntl(fd as i32, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Some(fd as i32)
+            }
+        } else {
+            None
+        };
+
+        let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if inotify_fd < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(wake_read_fd);
+                libc::close(wake_write_fd);
+                if let Some(pfd) = pidfd {
+                    libc::close(pfd);
+                }
+            }
+            return Err(err);
+        }
+
+        if let Some(ref bin) = binary {
+            if let Some(parent_dir) = bin.path.parent() {
+                if let Ok(c_dir) = CString::new(parent_dir.as_os_str().as_bytes()) {
+                    let mask = libc::IN_MOVED_TO
+                        | libc::IN_CREATE
+                        | libc::IN_DELETE
+                        | libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF;
+                    unsafe {
+                        libc::inotify_add_watch(inotify_fd, c_dir.as_ptr(), mask);
+                    }
+                }
+            }
+            if let Ok(c_bin) = CString::new(bin.path.as_os_str().as_bytes()) {
+                let mask = libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF
+                    | libc::IN_ATTRIB
+                    | libc::IN_CLOSE_WRITE
+                    | libc::IN_MODIFY;
+                unsafe {
+                    libc::inotify_add_watch(inotify_fd, c_bin.as_ptr(), mask);
+                }
+            }
+        }
+
+        Ok(Self {
+            stdin_fd,
+            wake_read_fd,
+            wake_write_fd,
+            pidfd,
+            inotify_fd,
+            binary,
+            parent_exited_early,
+        })
+    }
+
+    fn wake_write_fd(&self) -> i32 {
+        self.wake_write_fd
+    }
+
+    fn wait(&self) -> io::Result<OsWaitEvent> {
+        if self.parent_exited_early {
+            return Ok(OsWaitEvent::ParentGone);
+        }
+        loop {
+            let mut fds = Vec::with_capacity(4);
+            fds.push(libc::pollfd {
+                fd: self.stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.push(libc::pollfd {
+                fd: self.wake_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.push(libc::pollfd {
+                fd: self.inotify_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if let Some(pfd) = self.pidfd {
+                fds.push(libc::pollfd {
+                    fd: pfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+
+            // Infinite timeout (-1): zero periodic timer wakeups while idle.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+
+            if fds[1].revents != 0 {
+                let mut sink = [0u8; 64];
+                while unsafe { libc::read(self.wake_read_fd, sink.as_mut_ptr().cast(), sink.len()) }
+                    > 0
+                {}
+                return Ok(OsWaitEvent::WakePipe);
+            }
+            if self.pidfd.is_some() && fds[3].revents != 0 {
+                return Ok(OsWaitEvent::ParentGone);
+            }
+            if fds[2].revents != 0 {
+                let mut sink = [0u8; 4096];
+                while unsafe { libc::read(self.inotify_fd, sink.as_mut_ptr().cast(), sink.len()) }
+                    > 0
+                {}
+                if self
+                    .binary
+                    .as_ref()
+                    .is_some_and(BinaryIdentity::changed_on_disk)
+                {
+                    return Ok(OsWaitEvent::BinaryReplaced);
+                }
+                // Unrelated file event in the same directory; keep waiting if
+                // stdin is not readable.
+                if fds[0].revents == 0 {
+                    continue;
+                }
+            }
+            if fds[0].revents != 0 {
+                return Ok(OsWaitEvent::StdinReady);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OsEventWaiter {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.wake_read_fd);
+            libc::close(self.wake_write_fd);
+            if let Some(pfd) = self.pidfd {
+                libc::close(pfd);
+            }
+            libc::close(self.inotify_fd);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct OsEventWaiter {
+    kq: i32,
+    stdin_fd: i32,
+    wake_read_fd: i32,
+    wake_write_fd: i32,
+    binary_fd: Option<i32>,
+    parent_dir_fd: Option<i32>,
+    binary: Option<BinaryIdentity>,
+    parent_exited_early: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl OsEventWaiter {
+    fn new(stdin_fd: i32, parent_pid: i32, binary: Option<BinaryIdentity>) -> io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut pipe_fds = [-1i32; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake_read_fd = pipe_fds[0];
+        let wake_write_fd = pipe_fds[1];
+        for fd in [wake_read_fd, wake_write_fd] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(wake_read_fd);
+                libc::close(wake_write_fd);
+            }
+            return Err(err);
+        }
+        unsafe {
+            libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+
+        let mut binary_fd = None;
+        let mut parent_dir_fd = None;
+        if let Some(ref bin) = binary {
+            if let Ok(c_bin) = CString::new(bin.path.as_os_str().as_bytes()) {
+                let fd = unsafe { libc::open(c_bin.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+                if fd >= 0 {
+                    binary_fd = Some(fd);
+                }
+            }
+            if let Some(dir) = bin.path.parent() {
+                if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+                    let fd =
+                        unsafe { libc::open(c_dir.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+                    if fd >= 0 {
+                        parent_dir_fd = Some(fd);
+                    }
+                }
+            }
+        }
+
+        let mut changes = Vec::with_capacity(5);
+        changes.push(libc::kevent {
+            ident: stdin_fd as libc::uintptr_t,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        });
+        changes.push(libc::kevent {
+            ident: wake_read_fd as libc::uintptr_t,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        });
+        if let Some(fd) = binary_fd {
+            changes.push(libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_VNODE,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: libc::NOTE_DELETE
+                    | libc::NOTE_WRITE
+                    | libc::NOTE_RENAME
+                    | libc::NOTE_REVOKE
+                    | libc::NOTE_ATTRIB,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            });
+        }
+        if let Some(fd) = parent_dir_fd {
+            changes.push(libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_VNODE,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: libc::NOTE_WRITE | libc::NOTE_RENAME | libc::NOTE_DELETE,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            });
+        }
+
+        let reg_rc = unsafe {
+            libc::kevent(
+                kq,
+                changes.as_ptr(),
+                changes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if reg_rc < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(kq);
+                libc::close(wake_read_fd);
+                libc::close(wake_write_fd);
+                if let Some(fd) = binary_fd {
+                    libc::close(fd);
+                }
+                if let Some(fd) = parent_dir_fd {
+                    libc::close(fd);
+                }
+            }
+            return Err(err);
+        }
+
+        let mut parent_exited_early = false;
+        if parent_pid > 1 {
+            let proc_ev = libc::kevent {
+                ident: parent_pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let rc =
+                unsafe { libc::kevent(kq, &proc_ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    parent_exited_early = true;
+                } else {
+                    unsafe {
+                        libc::close(kq);
+                        libc::close(wake_read_fd);
+                        libc::close(wake_write_fd);
+                        if let Some(fd) = binary_fd {
+                            libc::close(fd);
+                        }
+                        if let Some(fd) = parent_dir_fd {
+                            libc::close(fd);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(Self {
+            kq,
+            stdin_fd,
+            wake_read_fd,
+            wake_write_fd,
+            binary_fd,
+            parent_dir_fd,
+            binary,
+            parent_exited_early,
+        })
+    }
+
+    fn wake_write_fd(&self) -> i32 {
+        self.wake_write_fd
+    }
+
+    fn wait(&self) -> io::Result<OsWaitEvent> {
+        if self.parent_exited_early {
+            return Ok(OsWaitEvent::ParentGone);
+        }
+        let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
+        loop {
+            // NULL timeout: infinite kernel wait = zero periodic timer wakeups.
+            let n = unsafe {
+                libc::kevent(
+                    self.kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as i32,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            let mut stdin_ready = false;
+            for ev in &events[..n as usize] {
+                if ev.filter == libc::EVFILT_READ && ev.ident == self.wake_read_fd as usize {
+                    let mut sink = [0u8; 64];
+                    while unsafe {
+                        libc::read(self.wake_read_fd, sink.as_mut_ptr().cast(), sink.len())
+                    } > 0
+                    {}
+                    return Ok(OsWaitEvent::WakePipe);
+                }
+                if ev.filter == libc::EVFILT_PROC {
+                    return Ok(OsWaitEvent::ParentGone);
+                }
+                if ev.filter == libc::EVFILT_VNODE
+                    && self
+                        .binary
+                        .as_ref()
+                        .is_some_and(BinaryIdentity::changed_on_disk)
+                {
+                    return Ok(OsWaitEvent::BinaryReplaced);
+                }
+                if ev.filter == libc::EVFILT_READ && ev.ident == self.stdin_fd as usize {
+                    stdin_ready = true;
+                }
+            }
+            if stdin_ready {
+                return Ok(OsWaitEvent::StdinReady);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for OsEventWaiter {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.kq);
+            libc::close(self.wake_read_fd);
+            libc::close(self.wake_write_fd);
+            if let Some(fd) = self.binary_fd {
+                libc::close(fd);
+            }
+            if let Some(fd) = self.parent_dir_fd {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// OS-native multiplexed input reader for Linux (`pidfd_open` + `inotify` +
+/// `poll`) and macOS (`kqueue` `EVFILT_PROC` + `EVFILT_VNODE`). Produces zero
+/// periodic timer wakeups while idle.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct OsHostInput {
+    waiter: OsEventWaiter,
+    stdin_fd: i32,
+    wire: Arc<Wire>,
+    lifecycle: LifecycleGuard,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl OsHostInput {
+    fn new(wire: Arc<Wire>, lifecycle: LifecycleGuard) -> io::Result<Self> {
+        let parent_pid = unsafe { libc::getppid() };
+        let binary = BinaryIdentity::current();
+        Self::from_parts(libc::STDIN_FILENO, parent_pid, binary, wire, lifecycle)
+    }
+
+    fn from_parts(
+        stdin_fd: i32,
+        parent_pid: i32,
+        binary: Option<BinaryIdentity>,
+        wire: Arc<Wire>,
+        lifecycle: LifecycleGuard,
+    ) -> io::Result<Self> {
+        let waiter = OsEventWaiter::new(stdin_fd, parent_pid, binary)?;
+        wire.input_wake_fd
+            .store(waiter.wake_write_fd(), Ordering::Release);
+        // Close the registration race: if the parent died or the binary was
+        // replaced before the watcher registered, `lifecycle.check_now()`
+        // catches it on the first `read_loop` boundary.
+        Ok(Self {
+            waiter,
+            stdin_fd,
+            wire,
+            lifecycle,
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for OsHostInput {
+    fn drop(&mut self) {
+        self.wire.input_wake_fd.store(-1, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Read for OsHostInput {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.wire.broken.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "stdout unavailable; input cancelled",
+                ));
+            }
+            match self.waiter.wait()? {
+                OsWaitEvent::WakePipe => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stdout unavailable; input cancelled",
+                    ));
+                }
+                OsWaitEvent::ParentGone => {
+                    if self.lifecycle.at_frame_boundary.load(Ordering::Acquire) {
+                        self.lifecycle.note_retire(&Stop::ParentGone);
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "server retiring cleanly",
+                        ));
+                    }
+                }
+                OsWaitEvent::BinaryReplaced => {
+                    if self.lifecycle.at_frame_boundary.load(Ordering::Acquire) {
+                        self.lifecycle.note_retire(&Stop::BinaryReplaced);
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "server retiring cleanly",
+                        ));
+                    }
+                }
+                OsWaitEvent::StdinReady => {
+                    let rc = unsafe {
+                        libc::read(self.stdin_fd, bytes.as_mut_ptr().cast(), bytes.len())
+                    };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let count = rc as usize;
+                    if count > 0 {
+                        self.lifecycle
+                            .at_frame_boundary
+                            .store(false, Ordering::Release);
+                    }
+                    return Ok(count);
+                }
+            }
+        }
+    }
+}
+
+enum LiveInput {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Os(OsHostInput),
+    Fallback(HostInput),
+}
+
+impl LiveInput {
+    fn new(wire: Arc<Wire>, lifecycle: LifecycleGuard) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            match OsHostInput::new(Arc::clone(&wire), lifecycle.clone()) {
+                Ok(os) => return Ok(Self::Os(os)),
+                Err(err) => {
+                    log::debug!(
+                        target: "mcp",
+                        "OS-native event multiplexer unavailable ({err}); falling back to timer poll"
+                    );
+                }
+            }
+        }
+        Ok(Self::Fallback(HostInput::new(wire, lifecycle)?))
+    }
+}
+
+impl Read for LiveInput {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Os(os) => os.read(bytes),
+            Self::Fallback(fb) => fb.read(bytes),
+        }
+    }
+}
+
 fn serve(wire: Arc<Wire>) -> Stop {
     let mut era = Era::Unknown;
     let budget = call_budget();
     let watchlist = Arc::new(Watchlist::default());
     let in_flight = Arc::new(AtomicUsize::new(0));
     let lifecycle = LifecycleGuard::live();
+    let pool = WorkerPool::new(MAX_IN_FLIGHT, WORKER_IDLE_TIMEOUT);
     spawn_watchdog(Arc::clone(&watchlist), Arc::clone(&wire));
 
-    let input = match HostInput::new(Arc::clone(&wire), lifecycle.clone()) {
+    let input = match LiveInput::new(Arc::clone(&wire), lifecycle.clone()) {
         Ok(input) => input,
         Err(error) => return Stop::StreamFault(format!("stdin worker could not start: {error}")),
     };
     let mut reader = BufReader::new(input);
 
-    let stop = read_loop(
+    let stop = read_loop_with_pool(
         &mut reader,
         &wire,
         &mut era,
@@ -904,8 +1666,10 @@ fn serve(wire: Arc<Wire>) -> Stop {
         &in_flight,
         budget,
         &lifecycle,
+        &pool,
     );
     if wire.broken.load(Ordering::Relaxed) {
+        pool.shutdown();
         return Stop::ClientGone;
     }
     // Closing stdin (or retiring cleanly) means "no more requests", not
@@ -914,6 +1678,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
     // never got its answer — which the stress suite caught as fourteen missing
     // responses.
     drain_in_flight(&in_flight, budget);
+    pool.shutdown();
     stop
 }
 
@@ -948,6 +1713,7 @@ fn drain_in_flight(in_flight: &AtomicUsize, budget: Duration) {
     }
 }
 
+#[cfg(test)]
 fn read_loop<R: std::io::BufRead>(
     reader: &mut R,
     wire: &Arc<Wire>,
@@ -956,6 +1722,26 @@ fn read_loop<R: std::io::BufRead>(
     in_flight: &Arc<AtomicUsize>,
     budget: Duration,
     lifecycle: &LifecycleGuard,
+) -> Stop {
+    let pool = WorkerPool::new(MAX_IN_FLIGHT, WORKER_IDLE_TIMEOUT);
+    let stop = read_loop_with_pool(
+        reader, wire, era, watchlist, in_flight, budget, lifecycle, &pool,
+    );
+    drain_in_flight(in_flight, budget);
+    pool.shutdown();
+    stop
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_loop_with_pool<R: std::io::BufRead>(
+    reader: &mut R,
+    wire: &Arc<Wire>,
+    era: &mut Era,
+    watchlist: &Arc<Watchlist>,
+    in_flight: &Arc<AtomicUsize>,
+    budget: Duration,
+    lifecycle: &LifecycleGuard,
+    pool: &WorkerPool,
 ) -> Stop {
     loop {
         if let Some(stop) = lifecycle.check_now() {
@@ -1010,6 +1796,18 @@ fn read_loop<R: std::io::BufRead>(
                 }
             }
             Accepted::Ready(ready) => {
+                // Fast metadata calls (`ping`, `tools/list`) execute inline
+                // without consuming a worker thread or watchlist slot.
+                if is_inline_method(&ready) {
+                    let panicked = ready.panicked();
+                    let response =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)))
+                            .unwrap_or(panicked);
+                    if !wire.send(&response) {
+                        return Stop::ClientGone;
+                    }
+                    continue;
+                }
                 // At capacity, wait for a slot rather than refusing outright:
                 // a client pipelining a burst of cheap reads is doing nothing
                 // wrong, and blocking here is ordinary flow control — its
@@ -1032,6 +1830,7 @@ fn read_loop<R: std::io::BufRead>(
                     continue;
                 }
                 dispatch(
+                    pool,
                     ready,
                     Arc::clone(wire),
                     Arc::clone(watchlist),
@@ -3606,5 +4405,179 @@ mod cli_tests {
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn os_event_waiter_wakes_immediately_on_parent_exit_binary_replace_and_wake_pipe() {
+        // 1. Parent exit wakes OsEventWaiter immediately without any timer.
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (pipe_fds[0], pipe_fds[1]);
+
+        use waylode_lib::procguard::LockedSpawn as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn_locked()
+            .expect("spawn sleep child");
+        let child_pid = child.id() as i32;
+
+        let waiter = OsEventWaiter::new(read_fd, child_pid, None).expect("create OsEventWaiter");
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || waiter.wait());
+
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let event = handle.join().unwrap().expect("waiter must return event");
+        assert_eq!(event, OsWaitEvent::ParentGone);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "parent exit must wake immediately via kernel event"
+        );
+
+        // 2. Binary replacement on disk wakes OsEventWaiter immediately, while
+        //    unrelated sibling writes in the same directory do not cause false retirement.
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("waylode-mcp");
+        std::fs::write(&bin_path, b"v1-binary").unwrap();
+        let identity = BinaryIdentity::from_path(bin_path.clone()).unwrap();
+
+        let waiter = OsEventWaiter::new(read_fd, 0, Some(identity)).expect("create binary waiter");
+        let handle = std::thread::spawn(move || waiter.wait());
+
+        std::thread::sleep(Duration::from_millis(25));
+        // Unrelated sibling file write should be ignored by the waiter.
+        std::fs::write(dir.path().join("unrelated.tmp"), b"noise").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !handle.is_finished(),
+            "unrelated file write must not retire"
+        );
+
+        // Atomic rename replacement over the watched binary must wake immediately.
+        let replacement = dir.path().join("waylode-mcp.new");
+        std::fs::write(&replacement, b"v2-binary").unwrap();
+        std::fs::rename(&replacement, &bin_path).unwrap();
+
+        let event = handle.join().unwrap().expect("waiter must return event");
+        assert_eq!(event, OsWaitEvent::BinaryReplaced);
+
+        // 3. Wake pipe (used by Wire::mark_broken) wakes OsEventWaiter immediately.
+        let waiter = OsEventWaiter::new(read_fd, 0, None).expect("create wake waiter");
+        let wake_fd = waiter.wake_write_fd();
+        let handle = std::thread::spawn(move || waiter.wait());
+
+        std::thread::sleep(Duration::from_millis(20));
+        let byte = [1u8];
+        let _ = unsafe { libc::write(wake_fd, byte.as_ptr().cast(), 1) };
+        let event = handle.join().unwrap().expect("waiter must return wake");
+        assert_eq!(event, OsWaitEvent::WakePipe);
+
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+    }
+
+    #[test]
+    fn worker_pool_reuses_threads_enforces_max_in_flight_answers_inline_and_drains_on_eof() {
+        // 1. Thread reuse across sequential/pipelined jobs + idle thread retirement.
+        let pool = WorkerPool::new(4, Duration::from_millis(80));
+        let completed = Arc::new(AtomicUsize::new(0));
+        for _ in 0..20 {
+            let done = Arc::clone(&completed);
+            let (tx, rx) = mpsc::channel();
+            pool.submit(Box::new(move || {
+                done.fetch_add(1, Ordering::AcqRel);
+                let _ = tx.send(());
+            }))
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        assert_eq!(completed.load(Ordering::Acquire), 20);
+        let (_total, _idle, spawned) = pool.stats();
+        assert!(
+            spawned <= 4,
+            "worker pool must reuse warm threads across requests (spawned={spawned})"
+        );
+        // Idle worker threads retire automatically after idle_timeout.
+        let retired = std::time::Instant::now();
+        while pool.stats().0 > 0 && retired.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            pool.stats().0,
+            0,
+            "idle worker threads must retire after idle_timeout"
+        );
+        pool.shutdown();
+
+        // 2. Inline ping & tools/list execution spawns zero worker threads.
+        let inline_pool = WorkerPool::new(MAX_IN_FLIGHT, Duration::from_secs(5));
+        let reqs = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"ping"}
+"#;
+        let captured = CaptureBuf::default();
+        let wire = Arc::new(Wire::to(captured.clone()));
+        let watchlist = Arc::new(Watchlist::default());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut era = Era::Legacy;
+        let lifecycle = LifecycleGuard::with_check(Duration::from_secs(60), || None);
+        let mut cursor = io::Cursor::new(&reqs[..]);
+        let stop = read_loop_with_pool(
+            &mut cursor,
+            &wire,
+            &mut era,
+            &watchlist,
+            &in_flight,
+            Duration::from_secs(5),
+            &lifecycle,
+            &inline_pool,
+        );
+        assert_eq!(stop, Stop::EndOfInput);
+        assert_eq!(
+            inline_pool.stats().2,
+            0,
+            "ping and tools/list must be answered inline without spawning pool threads"
+        );
+        let out = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            out.lines().count(),
+            3,
+            "all three inline responses written: {out}"
+        );
+        inline_pool.shutdown();
+
+        // 3. MAX_IN_FLIGHT backpressure + clean drain on stdin EOF.
+        let bounded_pool = WorkerPool::new(MAX_IN_FLIGHT, Duration::from_secs(5));
+        let saturated_in_flight = Arc::new(AtomicUsize::new(MAX_IN_FLIGHT));
+        let busy_req = br#"{"jsonrpc":"2.0","id":99,"method":"resources/list"}
+"#;
+        let busy_out = CaptureBuf::default();
+        let busy_wire = Arc::new(Wire::to(busy_out.clone()));
+        let mut cursor = io::Cursor::new(&busy_req[..]);
+        let stop = read_loop_with_pool(
+            &mut cursor,
+            &busy_wire,
+            &mut era,
+            &watchlist,
+            &saturated_in_flight,
+            Duration::from_secs(5),
+            &lifecycle,
+            &bounded_pool,
+        );
+        assert_eq!(stop, Stop::EndOfInput);
+        let resp_str = String::from_utf8(busy_out.0.lock().unwrap().clone()).unwrap();
+        let resp: Value = serde_json::from_str(resp_str.trim()).unwrap();
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32603),
+            "requests beyond MAX_IN_FLIGHT must be rejected with busy error: {resp}"
+        );
+        assert_eq!(resp["error"]["data"]["maxInFlight"], json!(MAX_IN_FLIGHT));
+        bounded_pool.shutdown();
     }
 }

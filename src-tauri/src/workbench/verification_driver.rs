@@ -46,6 +46,7 @@
 //! - A host that is shutting down stops the sweep without writing.
 
 use super::intake::{self, HELD_MARKER};
+#[cfg(test)]
 use super::store_probe::FileId;
 use super::verification_gate::{
     self as gate, Gate, Memo, Record, EVIDENCE_TYPE, STATE_COULD_NOT_RUN,
@@ -130,6 +131,32 @@ pub(crate) trait Backend {
     fn memo(&self) -> &Memo {
         Memo::shared()
     }
+    /// Annotates a task card (and optionally moves its status). Tests using a
+    /// writable `Store` fall through to the default; `HostBackend` routes
+    /// writes through `WorkbenchState` so the polling reader stays read-only.
+    fn write_annotate(
+        &self,
+        store: &Store,
+        id: &str,
+        revision: i64,
+        status: Option<&str>,
+        block: &str,
+    ) -> Result<Value, WorkbenchError> {
+        intake::annotate_task(store, id, revision, status, block)
+    }
+    /// Appends a verification evidence row. `HostBackend` routes writes
+    /// through `WorkbenchState` so the polling reader stays read-only.
+    fn write_evidence(
+        &self,
+        store: &Store,
+        item_id: &str,
+        record_json: &str,
+    ) -> Result<(), WorkbenchError> {
+        store
+            .evidence_append(EVIDENCE_TYPE, Some(item_id), None, None, record_json)
+            .map(|_| ())
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+    }
 }
 
 /// A verification this process started or adopted.
@@ -165,6 +192,33 @@ pub(crate) struct Facts<'a> {
     pub latest: Result<Option<Record>, String>,
     pub attempt: Option<(Duration, i64)>,
     pub item_id: &'a str,
+}
+
+/// Fast-path decision that depends only on the stored verdict and card logs,
+/// avoiding a git `head_of()` call for cards that are already settled or
+/// terminally `could_not_run`.
+pub(crate) fn decide_without_head(
+    latest: &Result<Option<Record>, String>,
+    logs: &str,
+    target: &Target,
+    item_id: &str,
+) -> Option<Step> {
+    let record = match latest {
+        Err(_) => return Some(Step::Skip),
+        Ok(record) => record
+            .as_ref()
+            .filter(|r| r.head == target.head && r.item_id == item_id),
+    };
+    let r = record?;
+    if r.state == "settled" && logs.contains(&recorded_marker(&r.request_id)) {
+        return Some(Step::Skip);
+    }
+    if r.state == STATE_COULD_NOT_RUN
+        && !r.degraded.iter().any(|line| stored_question_unasked(line))
+    {
+        return Some(Step::Skip);
+    }
+    None
 }
 
 /// The state machine. Pure: every input is in `facts`.
@@ -284,29 +338,47 @@ fn request_id(item_id: &str, head: &str) -> String {
     format!("auto-{item_id}-{head}")
 }
 
-fn held_cards(store: &Store) -> Result<Vec<Value>, WorkbenchError> {
+pub(super) fn held_cards(store: &Store) -> Result<Vec<Value>, WorkbenchError> {
+    let limit = (MAX_PAGES * 200) as i64;
+    let mut stmt = store
+        .connection()
+        .prepare(
+            "SELECT id, revision, primary_repository_id, body
+             FROM work_items
+             WHERE deleted = 0
+               AND status = 'review'
+               AND COALESCE(json_extract(body, '$.archived'), 0) = 0
+             ORDER BY position, id
+             LIMIT ?1",
+        )
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+    let rows = stmt
+        .query_map([limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+
     let mut cards = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES {
-        let mut input = json!({"status": "review", "archived": false, "limit": 200});
-        if let Some(cursor) = &cursor {
-            input["cursor"] = json!(cursor);
+    for row in rows {
+        let (id, revision, primary_repo_id, body) =
+            row.map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        let mut value: Value = serde_json::from_str(&body).map_err(|e| {
+            WorkbenchError::new("protocol_error", format!("Invalid task body: {e}"))
+        })?;
+        if let Value::Object(ref mut map) = value {
+            map.insert("id".into(), Value::String(id));
+            map.insert("revision".into(), json!(revision));
+            map.insert(
+                "primary_repository_id".into(),
+                Value::String(primary_repo_id),
+            );
         }
-        let page = query(store, "items.list", &input.to_string())?;
-        let items = page["items"]
-            .as_array()
-            .ok_or_else(|| WorkbenchError::new("protocol_error", "Invalid task page."))?;
-        for card in items {
-            let id = card["id"].as_str().unwrap_or_default();
-            // The list view omits logs; the claim lives there.
-            if let Some(full) = intake::get_item(store, id)? {
-                cards.push(full);
-            }
-        }
-        match page["next_cursor"].as_str() {
-            Some(next) if page["has_more"] == true => cursor = Some(next.into()),
-            _ => break,
-        }
+        cards.push(value);
     }
     Ok(cards)
 }
@@ -394,6 +466,11 @@ impl Driver {
     ) {
         let revision = card["revision"].as_i64().unwrap_or_default();
         let logs = card["logs"].as_str().unwrap_or_default();
+        // Defer `backend.head_of()` until after checking whether the stored
+        // record already settles or terminally skips this card.
+        if let Some(Step::Skip) = decide_without_head(&latest, logs, target, id) {
+            return;
+        }
         let now = backend.now();
         let facts = Facts {
             revision,
@@ -435,7 +512,7 @@ impl Driver {
                     // read, so there is no verdict to store.
                     Err(why) if git_question_unasked(why.message()) => {}
                     Err(why) => {
-                        self.could_not_run(store, card, id, target, why.message(), report);
+                        self.could_not_run(store, backend, card, id, target, why.message(), report);
                     }
                 }
             }
@@ -457,7 +534,9 @@ impl Driver {
                             "--- Verification passed; moved to done ({}) ---\n{verdict}",
                             intake::timestamp(intake::now_millis())
                         );
-                        if intake::annotate_task(store, id, revision, Some("done"), &block).is_ok()
+                        if backend
+                            .write_annotate(store, id, revision, Some("done"), &block)
+                            .is_ok()
                         {
                             report.promoted += 1;
                         }
@@ -496,21 +575,26 @@ impl Driver {
                         recorded_marker(&record.request_id)
                     )
                 };
-                if intake::annotate_task(store, id, revision, None, &note).is_ok() {
+                if backend
+                    .write_annotate(store, id, revision, None, &note)
+                    .is_ok()
+                {
                     report.parked += 1;
                 }
                 self.attempts.remove(key);
             }
             Step::CouldNotRun(why) => {
-                self.could_not_run(store, card, id, target, &why, report);
+                self.could_not_run(store, backend, card, id, target, &why, report);
                 self.attempts.remove(key);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn could_not_run(
         &mut self,
         store: &Store,
+        backend: &dyn Backend,
         card: &Value,
         id: &str,
         target: &Target,
@@ -520,8 +604,8 @@ impl Driver {
         let record = could_not_run_record(id, &request_id(id, &target.head), target, why);
         // The evidence row first: it is what stops the next sweep trying
         // again. If it cannot be written nothing is claimed.
-        if store
-            .evidence_append(EVIDENCE_TYPE, Some(id), None, None, &record.to_string())
+        if backend
+            .write_evidence(store, id, &record.to_string())
             .is_err()
         {
             return;
@@ -531,7 +615,7 @@ impl Driver {
             intake::timestamp(intake::now_millis())
         );
         let revision = card["revision"].as_i64().unwrap_or_default();
-        let _ = intake::annotate_task(store, id, revision, None, &block);
+        let _ = backend.write_annotate(store, id, revision, None, &block);
         report.could_not_run += 1;
     }
 }
@@ -1103,15 +1187,34 @@ impl Backend for HostBackend {
     fn cancelled(&self) -> bool {
         self.0.check_open().is_err()
     }
+    fn write_annotate(
+        &self,
+        _store: &Store,
+        id: &str,
+        revision: i64,
+        status: Option<&str>,
+        block: &str,
+    ) -> Result<Value, WorkbenchError> {
+        self.0
+            .with_store(|store| intake::annotate_task(store, id, revision, status, block))
+    }
+    fn write_evidence(
+        &self,
+        _store: &Store,
+        item_id: &str,
+        record_json: &str,
+    ) -> Result<(), WorkbenchError> {
+        self.0.with_store(|store| {
+            store
+                .evidence_append(EVIDENCE_TYPE, Some(item_id), None, None, record_json)
+                .map(|_| ())
+                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+        })
+    }
 }
 
-/// The driver's own connection to the profile at `path`, kept for as long as
-/// the file there is the file it opened.
-///
-/// A profile replaced on disk (restored, or a new file moved over it) leaves a
-/// long-lived connection reading the old file, and a verdict read through it
-/// would be an answer about a store that is gone. The file's identity is
-/// checked on every call, which is one `stat`.
+/// Retained for unit tests covering inode-replacement detection.
+#[cfg(test)]
 pub(crate) fn driver_store(
     path: Option<std::path::PathBuf>,
     held: &mut Option<(Store, FileId)>,
@@ -1144,30 +1247,56 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
-/// Start the driver thread. A thread that fails to start costs automatic
-/// verification only: the Verify action still works.
-pub(crate) fn install(host: WorkbenchState) {
-    if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
-        let backend = HostBackend(host.clone());
-        let mut driver = Driver::default();
-        // Its own connection: a sweep waits on the sidecar, and the
-        // board's reads must not queue behind that.
-        let mut own: Option<(Store, FileId)> = None;
-        while host.check_open().is_ok() {
+/// Register the verification driver on the central idle-aware scheduler.
+/// Uses the shared read-only SQLite pool for sweeps and routes rare writes
+/// through `WorkbenchState`.
+#[cfg(feature = "gui")]
+pub(crate) fn install(
+    host: WorkbenchState,
+    scheduler: &crate::desktop::scheduler::DesktopScheduler,
+) {
+    use crate::desktop::scheduler::{HibernationPolicy, TaskSpec, WakeEvent};
+    let backend = HostBackend(host.clone());
+    let mut driver = Driver::default();
+    let registered = scheduler.register(
+        TaskSpec {
+            id: "workbench-verification",
+            active_interval: Some(SWEEP_PERIOD),
+            hibernation_policy: HibernationPolicy::Park,
+            wake_events: vec![WakeEvent::WorkbenchWrite, WakeEvent::MainReady],
+            wake_on_resume: true,
+            run_immediately: true,
+        },
+        move || {
+            if host.check_open().is_err() {
+                return;
+            }
             match host.ensure_existing_profile_upgraded() {
                 Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                        let report = driver.sweep(open, &backend);
-                        if report != Report::default() {
-                            log::info!(target: "workbench", "verification driver: {report:?}");
+                    let Ok(path) = host.profile_path() else {
+                        return;
+                    };
+                    match super::readonly_pool::shared_readonly_pool()
+                        .with_store(&path, |open| Ok::<_, ()>(driver.sweep(open, &backend)))
+                    {
+                        Ok(report) => {
+                            if report != Report::default() {
+                                log::info!(target: "workbench", "verification driver: {report:?}");
+                            }
                         }
+                        Err(super::readonly_pool::ReadOnlyPoolError::Missing) => {}
+                        Err(super::readonly_pool::ReadOnlyPoolError::Open(error)) => {
+                            log::warn!(
+                                target: "workbench",
+                                "verification driver could not open profile {}: {error}",
+                                path.display()
+                            );
+                        }
+                        Err(super::readonly_pool::ReadOnlyPoolError::Inner(())) => {}
                     }
                 }
-                Ok(false) => {
-                    own = None;
-                }
+                Ok(false) => {}
                 Err(error) => {
-                    own = None;
                     log::warn!(
                         target: "workbench",
                         "verification driver waiting on profile gate: {}: {}",
@@ -1176,10 +1305,10 @@ pub(crate) fn install(host: WorkbenchState) {
                     );
                 }
             }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
-    }) {
-        log::warn!(target: "workbench", "verification driver did not start: {error}");
+        },
+    );
+    if !registered {
+        log::warn!(target: "workbench", "verification driver did not register with scheduler");
     }
 }
 

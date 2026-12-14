@@ -372,18 +372,19 @@ fn a_signal_never_names_a_branch_the_run_was_not_on() {
     let candidate =
         candidate_of(&run_row(json!({"id":"run-a","task_id":"task-a"})), 1_000).unwrap();
 
+    let fake = Fake::new();
     let elsewhere = ci_run(41, "completed", "failure", "main");
-    let refused = record(&world.store, &candidate, &elsewhere).unwrap();
+    let refused = record(&world.store, &fake, &candidate, &elsewhere).unwrap();
     assert!(matches!(refused, Recorded::Unrecordable(_)), "{refused:?}");
     let unnamed = ci_run(42, "completed", "failure", "");
-    let refused = record(&world.store, &candidate, &unnamed).unwrap();
+    let refused = record(&world.store, &fake, &candidate, &unnamed).unwrap();
     assert!(matches!(refused, Recorded::Unrecordable(_)), "{refused:?}");
     assert!(world.inbox().is_empty());
     assert!(world.logs("a").is_empty());
 
     let on_branch = ended(43, "failure");
     assert_eq!(
-        record(&world.store, &candidate, &on_branch).unwrap(),
+        record(&world.store, &fake, &candidate, &on_branch).unwrap(),
         Recorded::New
     );
     assert_eq!(world.inbox()[0]["signal"]["branch"], BRANCH);
@@ -1128,4 +1129,32 @@ fn an_enabled_watcher_still_sweeps() {
     assert!(watcher
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
+}
+
+#[test]
+fn unchanged_database_fingerprint_skips_repeated_watch_set_scans() {
+    let world = world();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+
+    // First sweep on an idle store scans the watch set once.
+    let _ = sweep(&mut watcher, &world, &fake);
+    assert_eq!(watcher.watch_scans, 1, "first sweep must scan watch_set");
+
+    // Second sweep (even after ACTIVE_POLL elapses) with no DB writes reuses
+    // the cached empty watch_set without rescanning 600 rows.
+    let _ = sweep(&mut watcher, &world, &fake);
+    assert_eq!(
+        watcher.watch_scans, 1,
+        "unchanged DB fingerprint must skip repeated watch_set scans"
+    );
+
+    // Adding a new attempt changes the DB fingerprint and triggers a fresh scan.
+    let _repo = world.attempt("a", Some(BRANCH));
+    fake.say(listing(vec![]));
+    let _ = sweep(&mut watcher, &world, &fake);
+    assert_eq!(
+        watcher.watch_scans, 2,
+        "new work_runs row must invalidate cached watch_set fingerprint"
+    );
 }

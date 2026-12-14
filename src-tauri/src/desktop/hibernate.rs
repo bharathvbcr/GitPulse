@@ -928,6 +928,7 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     }
     crate::workbench::external_changes::note_main_window_on_screen(false);
     crate::sysload::sampler::set_app_hibernated(true);
+    desktop.scheduler.set_hibernated(true);
 
     let trim_app = app.clone();
     if let Err(error) = crate::supervisor::spawn_once("idle-trim", "idle memory trim", move || {
@@ -1029,7 +1030,11 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
     let on_screen = visible && !minimized;
     let (payload, drained) = app
         .try_state::<super::DesktopState>()
-        .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
+        .map(|desktop| {
+            let res = desktop.hibernation.finish_wake(!tray_hidden);
+            desktop.scheduler.set_hibernated(false);
+            res
+        })
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
@@ -1516,5 +1521,125 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_boot_tray_hint_from(&v1), Some((true, true)));
+    }
+
+    #[test]
+    fn complete_hibernated_transition_parks_all_four_tasks_and_trims_shared_sqlite_pool() {
+        use crate::desktop::scheduler::{HibernationPolicy, TaskSpec};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+
+        // Register all four desktop background tasks on the central scheduler.
+        let names = [
+            "workbench-verification",
+            "workbench-ci-watch",
+            "relief-surfaces",
+            "waylode-awake-monitor",
+        ];
+        let counters: Vec<Arc<AtomicUsize>> = names
+            .iter()
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        for (idx, name) in names.iter().enumerate() {
+            let counter = Arc::clone(&counters[idx]);
+            desktop.scheduler.register(
+                TaskSpec {
+                    id: name,
+                    active_interval: if *name == "relief-surfaces" {
+                        None
+                    } else {
+                        Some(Duration::from_millis(25))
+                    },
+                    hibernation_policy: HibernationPolicy::Park,
+                    wake_events: Vec::new(),
+                    wake_on_resume: *name == "relief-surfaces",
+                    run_immediately: false,
+                },
+                move || {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+        }
+
+        // Warm a read-only connection in the shared SQLite pool.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workbench.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        }
+        let val: i64 = crate::workbench::readonly_pool::shared_readonly_pool()
+            .with_connection(&db_path, |conn| {
+                conn.query_row("SELECT id FROM t LIMIT 1", [], |row| row.get(0))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(val, 1);
+
+        // Transition to hibernated: all four tasks must park and shared SQLite pool must trim.
+        desktop
+            .hibernation
+            .set_lifecycle(MainWindowLifecycle::Visible);
+        complete_hibernated_transition(app.handle());
+
+        assert!(desktop.scheduler.is_hibernated());
+        let snap = desktop.scheduler.task_snapshots();
+        assert_eq!(snap.len(), 4, "all four desktop tasks must be registered");
+        assert!(
+            snap.iter().all(|task| task.parked),
+            "all four desktop tasks must be parked while hibernated: {snap:?}"
+        );
+
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(2), || {
+                desktop.hibernation.status().last_trim_report.is_some()
+            }),
+            "hibernation transition must record an idle trim report"
+        );
+        let report = desktop
+            .hibernation
+            .status()
+            .last_trim_report
+            .expect("hibernation transition must record an idle trim report");
+        assert!(
+            report.sqlite_trimmed >= 1,
+            "shared SQLite read-only pool connections must be trimmed on hibernation: {report:?}"
+        );
+
+        // Allow any in-flight tick started before hibernation to settle, then verify zero ticks.
+        std::thread::sleep(Duration::from_millis(40));
+        let counts_at_park: Vec<usize> =
+            counters.iter().map(|c| c.load(Ordering::Acquire)).collect();
+        std::thread::sleep(Duration::from_millis(90));
+        let counts_after_wait: Vec<usize> =
+            counters.iter().map(|c| c.load(Ordering::Acquire)).collect();
+        assert_eq!(
+            counts_at_park, counts_after_wait,
+            "parked tasks must not fire while hibernated"
+        );
+
+        // Resume via main_ready: tasks unpark and wake_on_resume fires relief-surfaces.
+        let _ = main_ready(app.handle());
+        assert!(!desktop.scheduler.is_hibernated());
+        let resumed = crate::test_support::wait_until(Duration::from_secs(2), || {
+            counters[2].load(Ordering::Acquire) >= 1
+                && counters[0].load(Ordering::Acquire) > counts_at_park[0]
+        });
+        assert!(
+            resumed,
+            "resuming from hibernation must unpark tasks and run relief-surfaces"
+        );
+
+        desktop.scheduler.shutdown();
     }
 }

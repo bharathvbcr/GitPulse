@@ -204,6 +204,22 @@ pub(crate) trait Backend {
     fn now(&self) -> Instant;
     fn unix_now(&self) -> i64;
     fn cancelled(&self) -> bool;
+    /// Records a CI signal row. Tests using a writable `Store` fall through to
+    /// the default; `HostBackend` routes writes through `WorkbenchState` so
+    /// polling readers remain read-only.
+    fn record_signal(&self, store: &Store, input: &str) -> Result<Value, WorkbenchError> {
+        query(store, "signals.record", input)
+    }
+    /// Appends a failure log block to a task. `HostBackend` routes writes
+    /// through `WorkbenchState` so polling readers remain read-only.
+    fn annotate_task(
+        &self,
+        store: &Store,
+        task_id: &str,
+        block: &str,
+    ) -> Result<(), WorkbenchError> {
+        leave_block(store, task_id, block)
+    }
 }
 
 /// Why a repository is in the state it is in.
@@ -272,6 +288,38 @@ struct Pending {
     attempts: u8,
 }
 
+/// Lightweight O(1) database fingerprint used to skip unchanged 600-row
+/// `runs.list` scans when no runs or workbench events were written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchFingerprint {
+    runs_count: i64,
+    max_run_rowid: i64,
+    max_event_seq: i64,
+}
+
+fn read_watch_fingerprint(store: &Store) -> Option<WatchFingerprint> {
+    let conn = store.connection();
+    let (runs_count, max_run_rowid): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM work_runs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    let max_event_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM work_events",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    Some(WatchFingerprint {
+        runs_count,
+        max_run_rowid,
+        max_event_seq,
+    })
+}
+
 /// The run table as last read. It is up to `MAX_PAGES` × 200 run bodies and
 /// nothing in it changes second by second, so it is read on the beat of a
 /// busy repository's ask ([`ACTIVE_POLL`]) while finishes are acted on every sweep.
@@ -279,6 +327,7 @@ struct WatchSet {
     read_at: Instant,
     candidates: Vec<Candidate>,
     capped: bool,
+    fingerprint: Option<WatchFingerprint>,
 }
 
 /// The watcher's memory between sweeps.
@@ -296,6 +345,8 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    #[cfg(test)]
+    watch_scans: usize,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -391,14 +442,29 @@ impl Watcher {
             return report;
         }
         let now = backend.now();
+        let current_fp = read_watch_fingerprint(store);
         let set = match self.watch.take() {
-            Some(set) if now.saturating_duration_since(set.read_at) < ACTIVE_POLL => set,
+            Some(set)
+                if now.saturating_duration_since(set.read_at) < ACTIVE_POLL
+                    || (set.candidates.is_empty()
+                        && set.fingerprint.is_some()
+                        && set.fingerprint == current_fp) =>
+            {
+                set
+            }
             _ => match watch_set(store, backend.unix_now()) {
-                Ok((candidates, capped)) => WatchSet {
-                    read_at: now,
-                    candidates,
-                    capped,
-                },
+                Ok((candidates, capped)) => {
+                    #[cfg(test)]
+                    {
+                        self.watch_scans += 1;
+                    }
+                    WatchSet {
+                        read_at: now,
+                        candidates,
+                        capped,
+                        fingerprint: current_fp,
+                    }
+                }
                 Err(error) => {
                     log::warn!(target: "workbench", "ci watch could not list runs: {}", error.message);
                     return report;
@@ -659,7 +725,7 @@ impl Watcher {
                 report.unmatched += 1;
                 continue;
             };
-            match record(store, candidate, &item.finished.run) {
+            match record(store, backend, candidate, &item.finished.run) {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
@@ -879,6 +945,7 @@ pub(crate) fn record_local(
 /// Tell the store, and on a new failure leave the log block.
 fn record(
     store: &Store,
+    backend: &dyn Backend,
     candidate: &Candidate,
     run: &crate::github::WorkflowRunInfo,
 ) -> Result<Recorded, WorkbenchError> {
@@ -936,13 +1003,13 @@ fn record(
     {
         input["url"] = json!(run.url);
     }
-    let answer = query(store, "signals.record", &input.to_string())?;
+    let answer = backend.record_signal(store, &input.to_string())?;
     if answer["recorded"] != true {
         return Ok(Recorded::Repeat);
     }
     if run.outcome == RunOutcome::Failed {
         let block = failure_block(&branch, &workflow, run, intake::now_millis());
-        if let Err(error) = leave_block(store, &candidate.task_id, &block) {
+        if let Err(error) = backend.annotate_task(store, &candidate.task_id, &block) {
             // The notice exists; only the card's log is missing. Retrying the
             // signal would find it recorded and skip the block, so say so here.
             log::warn!(target: "workbench", "ci watch recorded the failure of task {} but could not write its log block: {}", candidate.task_id, error.message);
@@ -1011,12 +1078,23 @@ impl Backend for HostBackend {
     fn cancelled(&self) -> bool {
         self.0.check_open().is_err()
     }
+    fn record_signal(&self, _store: &Store, input: &str) -> Result<Value, WorkbenchError> {
+        self.0
+            .with_store(|store| query(store, "signals.record", input))
+    }
+    fn annotate_task(
+        &self,
+        _store: &Store,
+        task_id: &str,
+        block: &str,
+    ) -> Result<(), WorkbenchError> {
+        self.0
+            .with_store(|store| leave_block(store, task_id, block))
+    }
 }
 
-/// The watcher's own connection to the profile owned by `host`, kept only as
-/// long as the file at `host.profile_path()` is still the same inode it opened.
-/// If `workbench.sqlite` is restored or replaced on disk, the stale handle is
-/// dropped and reopened cleanly through `host.open_existing_upgraded()`.
+/// Retained for unit tests covering inode-replacement detection.
+#[cfg(test)]
 pub(crate) fn watcher_store<'a>(
     host: &WorkbenchState,
     held: &'a mut Option<(Store, super::store_probe::FileId)>,
@@ -1051,26 +1129,71 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
-/// Start the watcher thread. A thread that fails to start costs automatic CI
-/// news only: the Remote panel still shows runs.
-pub(crate) fn install(host: WorkbenchState) {
-    if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
-        let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
-        // Its own connection, like the verification driver's: a sweep waits on
-        // `gh`, and the board's reads must not queue behind that.
-        let mut held: Option<(Store, super::store_probe::FileId)> = None;
-        while host.check_open().is_ok() {
+/// Register the CI watcher on the central idle-aware scheduler.
+/// Uses the shared read-only SQLite pool for sweeps and routes rare writes
+/// through `WorkbenchState`.
+#[cfg(feature = "gui")]
+pub(crate) fn install(
+    host: WorkbenchState,
+    scheduler: &crate::desktop::scheduler::DesktopScheduler,
+) {
+    use crate::desktop::scheduler::{HibernationPolicy, TaskSpec, WakeEvent};
+    let backend = HostBackend(host.clone());
+    let mut watcher = Watcher::default();
+    let registered = scheduler.register(
+        TaskSpec {
+            id: "workbench-ci-watch",
+            active_interval: Some(SWEEP_PERIOD),
+            hibernation_policy: HibernationPolicy::Park,
+            wake_events: vec![WakeEvent::WorkbenchWrite, WakeEvent::MainReady],
+            wake_on_resume: true,
+            run_immediately: true,
+        },
+        move || {
+            if host.check_open().is_err() {
+                return;
+            }
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
-            let report = watcher.tick(enabled, open, &backend);
+            let report = match host.ensure_existing_profile_upgraded() {
+                Ok(true) => match host.profile_path() {
+                    Ok(path) => match super::readonly_pool::shared_readonly_pool()
+                        .with_store(&path, |open| {
+                            Ok::<_, ()>(watcher.tick(enabled, Some(open), &backend))
+                        }) {
+                        Ok(report) => report,
+                        Err(super::readonly_pool::ReadOnlyPoolError::Missing) => {
+                            watcher.tick(enabled, None, &backend)
+                        }
+                        Err(super::readonly_pool::ReadOnlyPoolError::Open(error)) => {
+                            log::warn!(
+                                target: "workbench",
+                                "ci watch could not open profile {}: {error}",
+                                path.display()
+                            );
+                            watcher.tick(enabled, None, &backend)
+                        }
+                        Err(super::readonly_pool::ReadOnlyPoolError::Inner(())) => None,
+                    },
+                    Err(_) => watcher.tick(enabled, None, &backend),
+                },
+                Ok(false) => watcher.tick(enabled, None, &backend),
+                Err(error) => {
+                    log::warn!(
+                        target: "workbench",
+                        "ci watch could not open profile: {}: {}",
+                        error.code,
+                        error.message
+                    );
+                    watcher.tick(enabled, None, &backend)
+                }
+            };
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
-    }) {
-        log::warn!(target: "workbench", "ci watch did not start: {error}");
+        },
+    );
+    if !registered {
+        log::warn!(target: "workbench", "ci watch did not register with scheduler");
     }
 }
 
