@@ -69,18 +69,25 @@ describe("gusset:check GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
 describe("gusset:check checkout resolution", () => {
   const goDir = "/Code/devtools/GitPulse/go";
 
-  it("overrides nothing when DevCouncil and gusset sit where go.mod points", () => {
-    expect(
-      workspaceFor({ goDir, devcouncil: "/Code/devtools/DevCouncil", gusset: "/Code/devtools/gusset", goVersion: "1.26.6" }),
-    ).toBeNull();
+  it("points go/ at the unified DevCouncil checkout through a go.work replace", () => {
+    const work = workspaceFor({ goDir, devcouncil: "/Code/devtools/DevCouncil", goVersion: "1.26.6" });
+    expect(work).toBe(
+      [
+        "go 1.26.6",
+        "",
+        `use "${goDir}"`,
+        "",
+        'replace github.com/bharathvbcr/DevCouncil => "/Code/devtools/DevCouncil"',
+        "",
+      ].join("\n"),
+    );
   });
 
-  it("points a nested worktree's go/ at the checkouts actually found, through go.work replaces", () => {
+  it("points a nested worktree's go/ at the unified DevCouncil checkout through a go.work replace", () => {
     const nested = "/Code/devtools/GitPulse/.claude/worktrees/lane/go";
     const work = workspaceFor({
       goDir: nested,
       devcouncil: "/Code/devtools/DevCouncil",
-      gusset: "/Code/devtools/gusset",
       goVersion: "1.26.6",
     });
     expect(work).toBe(
@@ -89,10 +96,7 @@ describe("gusset:check checkout resolution", () => {
         "",
         `use "${nested}"`,
         "",
-        // The module directory is joined with the host's separator, as go.work
-        // takes it on each platform; the checkout roots pass through as given.
-        `replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ${JSON.stringify(join("/Code/devtools/DevCouncil", "backend", "go_orchestrator"))}`,
-        'replace github.com/bharathvbcr/gusset => "/Code/devtools/gusset"',
+        'replace github.com/bharathvbcr/DevCouncil => "/Code/devtools/DevCouncil"',
         "",
       ].join("\n"),
     );

@@ -95,15 +95,15 @@ describe("linux-podman harness", () => {
     const bunVersion = String(pkg.packageManager).replace(/^bun@/, "");
     const nextestVersion = /cargo-nextest@(\d+\.\d+\.\d+)/.exec(ci)?.[1];
     const devmapRev = /^\s*DEVMAP_REV:\s*([0-9a-f]{40})\b/m.exec(ci)?.[1];
-    const manviRev = /^\s*MANVI_REV:\s*([0-9a-f]{40})\b/m.exec(ci)?.[1];
+    const manviTag = /^\s*MANVI_TAG:\s*(v\d+\.\d+\.\d+\S*)$/m.exec(ci)?.[1];
     expect(cf).toContain("FROM ubuntu:22.04");
     expect(cf).toContain(`ARG BUN_VERSION=${bunVersion}`);
     expect(nextestVersion).toBeTruthy();
     expect(cf).toContain(`ARG NEXTEST_VERSION=${nextestVersion}`);
     expect(devmapRev).toBeTruthy();
     expect(cf).toContain(`ARG DEVMAP_REV=${devmapRev}`);
-    expect(manviRev).toBeTruthy();
-    expect(cf).toContain(`ARG MANVI_REV=${manviRev}`);
+    expect(manviTag).toBeTruthy();
+    expect(cf).toContain(`ARG MANVI_TAG=${manviTag}`);
     for (const tool of ["libwebkit2gtk-4.1-dev", "webkit2gtk-driver", "xvfb", "weston", "dbus-x11", "tauri-driver", "openssh-client", "lsof", "sqlite3", "git-core/ppa", "worktree list --porcelain -z", "devmap --version", "manvi --version"]) {
       expect(cf).toContain(tool);
     }

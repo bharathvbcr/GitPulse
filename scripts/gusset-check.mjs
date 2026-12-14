@@ -2,13 +2,11 @@
 /**
  * Run go/cmd/gusset-check against DevCouncil's umbrella archive.
  *
- * go/go.mod replaces DevCouncil and gusset with ../../DevCouncil and
- * ../../gusset, so both must be checked out next to this repository. A linked
- * worktree under `.claude/worktrees/<name>` sits deeper than that, so the
- * checkouts are found the way the vendoring script finds them (environment,
- * then ancestors, then the canonical checkout's siblings) and, when they are
- * not where go.mod points, handed to go through a temporary go.work whose
- * replaces take precedence over the module's.
+ * go/go.mod requires the unified github.com/bharathvbcr/DevCouncil module.
+ * For local engine verification against an uncommitted or sibling checkout,
+ * DevCouncil is found the way the vendoring script finds it (environment,
+ * then ancestors, then the canonical checkout's siblings) and handed to go
+ * through a temporary go.work whose replace points at that checkout.
  * DevCouncil's rust/gusset-engine/cgo-env.sh builds the archive and prints
  * the cgo environment, including the archive-hash key without which Go
  * relinks a stale archive from its cache.
@@ -63,12 +61,11 @@ export function parseEnvLines(text) {
 }
 
 /**
- * The go.work that points go/ at the DevCouncil and gusset checkouts actually
- * found, or null when they are exactly where go.mod's relative replaces
- * already point (a plain sibling checkout, and CI), so nothing is overridden.
+ * The go.work that points go/ at the unified DevCouncil checkout actually
+ * found, overriding go.mod's tagged requirement with the local checkout.
  *
- * @param {{ goDir: string, devcouncil: string, gusset: string, goVersion: string }} roots
- * @returns {string | null}
+ * @param {{ goDir: string, devcouncil: string, goVersion: string }} roots
+ * @returns {string}
  */
 export function workspaceFor({ goDir, devcouncil, goVersion }) {
   return [
@@ -97,42 +94,31 @@ function main() {
 
 function check() {
   const devcouncil = process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil", REPO_ROOT);
-  const gusset = process.env.GITPULSE_GUSSET_ROOT ?? findSibling("gusset", REPO_ROOT);
   const envScript = path.join(devcouncil, "rust", "gusset-engine", "cgo-env.sh");
-  for (const [sibling, variable] of [
-    [envScript, "GITPULSE_DEVCOUNCIL_ROOT"],
-    [path.join(gusset, "go.mod"), "GITPULSE_GUSSET_ROOT"],
-  ]) {
-    if (!existsSync(sibling)) {
-      console.error(
-        `gusset-check: ${sibling} is missing; check out DevCouncil and gusset next to this repository or set ${variable}`,
-      );
-      return 2;
-    }
+  if (!existsSync(envScript)) {
+    console.error(
+      `gusset-check: ${envScript} is missing; check out DevCouncil next to this repository or set GITPULSE_DEVCOUNCIL_ROOT`,
+    );
+    return 2;
   }
   let workspace;
   try {
     workspace = workspaceFor({
       goDir: GO_DIR,
       devcouncil,
-      gusset,
       goVersion: goVersionOf(readFileSync(path.join(GO_DIR, "go.mod"), "utf8")),
     });
   } catch (error) {
     console.error(`gusset-check: ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
-  const scratch = workspace === null ? null : mkdtempSync(path.join(os.tmpdir(), "gitpulse-gusset-"));
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "gitpulse-gusset-"));
   try {
-    /** @type {Record<string, string>} */
-    const goWork = {};
-    if (scratch !== null && workspace !== null) {
-      goWork.GOWORK = path.join(scratch, "go.work");
-      writeFileSync(goWork.GOWORK, workspace);
-    }
+    const goWork = { GOWORK: path.join(scratch, "go.work") };
+    writeFileSync(goWork.GOWORK, workspace);
     return run(envScript, goWork);
   } finally {
-    if (scratch !== null) rmSync(scratch, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
