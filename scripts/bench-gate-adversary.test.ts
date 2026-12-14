@@ -29,10 +29,12 @@ const perf = readFileSync(join(root, "docs", "PERFORMANCE.md"), "utf8");
 const workflow = readFileSync(join(root, ".github", "workflows", "benches.yml"), "utf8");
 
 describe("docs/PERFORMANCE.md says what benches.yml does", () => {
-  it("does not say the scheduled job fails on a runner with no committed baseline", () => {
-    // The compare step prints a notice and exits 0 when the file is absent (4797eb40).
-    expect(workflow).toMatch(/Bench baseline not committed[\s\S]*?exit 0/);
-    expect(perf).not.toMatch(/scheduled job fails loudly on those classes/);
+  it("says the scheduled job fails closed (exit 2) on a runner with no committed baseline", () => {
+    // The compare step always invokes bench-compare.mjs without an exit-0 bypass
+    // when the baseline file is absent, so missing baselines fail closed (exit 2).
+    expect(workflow).not.toMatch(/Bench baseline not committed[\s\S]*?exit 0/);
+    expect(workflow).toMatch(/node scripts\/bench-compare\.mjs --results bench-results --baseline "\$baseline"/);
+    expect(perf).toMatch(/fails closed with exit code 2/);
   });
 
   it("gives the notify bench the card its own section is filed under", () => {
