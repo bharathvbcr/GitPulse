@@ -177,9 +177,17 @@ mod imp {
             "process-wide counters over a {window:?} idle window with N idle `cat` sessions; per-thread \
              attribution is not available from the kernel interface, the per-session cost is the slope"
         ));
+        /// Absolute domain floor (wakeups/s or voluntary ctx switches/s) below
+        /// which small changes do not fail the statistical regression gate.
+        const WAKEUP_GATE_FLOOR: f64 = 2.0;
+
         let cases: Vec<Case> = [0usize, 1, 8, 32]
             .into_iter()
-            .map(|n| Case::new(format!("idle {n} sessions"), move || idle_with(n)).ungated())
+            .map(|n| {
+                Case::new(format!("idle {n} sessions"), move || idle_with(n))
+                    .ungated()
+                    .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR)
+            })
             .collect();
         let repos: Vec<String> = (0..24)
             .map(|n| {
@@ -355,27 +363,49 @@ mod imp {
                 .elapsed(elapsed)
         };
         let mut cases = cases;
-        cases.push(Case::new("idle 1 child wait", idle_child_wait).ungated());
+        cases.push(
+            Case::new("idle 1 child wait", idle_child_wait)
+                .ungated()
+                .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
+        );
         cases.push(
             Case::new("idle external_changes (hidden)", move || {
                 idle_external(false)
             })
-            .ungated(),
+            .ungated()
+            .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
         );
         cases.push(
             Case::new("idle external_changes (visible)", move || {
                 idle_external(true)
             })
-            .ungated(),
+            .ungated()
+            .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
         );
         #[cfg(target_os = "macos")]
-        cases.push(Case::new("idle mailbox", idle_mailbox).ungated());
-        cases.push(Case::new("idle alerts bridge", idle_alerts_bridge).ungated());
-        cases.push(Case::new("idle host-load sampler", idle_host_load).ungated());
+        cases.push(
+            Case::new("idle mailbox", idle_mailbox)
+                .ungated()
+                .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
+        );
+        cases.push(
+            Case::new("idle alerts bridge", idle_alerts_bridge)
+                .ungated()
+                .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
+        );
+        cases.push(
+            Case::new("idle host-load sampler", idle_host_load)
+                .ungated()
+                .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
+        );
         for n in [8usize, 24] {
-            cases.push(Case::new(format!("idle {n} watches"), move || idle_watches(n)).ungated());
+            cases.push(
+                Case::new(format!("idle {n} watches"), move || idle_watches(n))
+                    .ungated()
+                    .gated_metric(NAMES.0, WAKEUP_GATE_FLOOR),
+            );
         }
-        let rows = interleave(cases, report.opts.samples(3), 0);
+        let rows = interleave(cases, report.opts.samples(7), 0);
         let wake = |name: &str| {
             rows.iter()
                 .find(|r| r.name == name)

@@ -30,9 +30,12 @@
 // touches none of it. Ungated, all of it is dead code on Windows and fails
 // clippy's `-D warnings` there.
 #[cfg(unix)]
+mod common;
+
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 #[cfg(unix)]
 use waylode_lib::procguard::LockedSpawn;
 
@@ -40,14 +43,6 @@ use waylode_lib::procguard::LockedSpawn;
 const SAMPLES: usize = 200;
 #[cfg(unix)]
 const WARMUP: usize = 20;
-
-#[cfg(unix)]
-struct Row {
-    name: &'static str,
-    p50: Duration,
-    p95: Duration,
-    worst: Duration,
-}
 
 #[cfg(unix)]
 fn trivial() -> Command {
@@ -67,90 +62,83 @@ fn spawn_and_reap(cmd: &mut Command) {
 }
 
 #[cfg(unix)]
-fn measure(name: &'static str, mut build: impl FnMut() -> Command) -> Row {
-    for _ in 0..WARMUP {
-        spawn_and_reap(&mut build());
-    }
-    let mut samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-        let mut cmd = build();
-        let started = Instant::now();
-        spawn_and_reap(&mut cmd);
-        samples.push(started.elapsed());
-    }
-    samples.sort_unstable();
-    Row {
-        name,
-        p50: samples[samples.len() / 2],
-        p95: samples[samples.len() * 95 / 100],
-        worst: *samples.last().expect("samples"),
-    }
-}
-
-#[cfg(unix)]
 fn main() {
+    use common::{interleave, Case, Report, Sample};
     use std::os::unix::process::CommandExt;
 
-    let rows = vec![
-        measure("plain spawn (no process group)", trivial),
-        measure("process_group(0)  [what procguard does]", || {
-            let mut cmd = trivial();
-            cmd.process_group(0);
-            cmd
-        }),
-        measure("pre_exec setpgid  [the slow spelling]", || {
-            let mut cmd = trivial();
-            // SAFETY: the closure calls only `setpgid`, which is
-            // async-signal-safe, and touches no shared memory.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            cmd
-        }),
-        // What process admission now costs. `repository_trust::check_command`
-        // re-anchors the child onto a pinned descriptor, because
-        // `current_dir` stores a path the OS resolves again at spawn and a
-        // substituted component would otherwise run the child in a checkout
-        // that was never approved. `fchdir` is cheap; the price is the
-        // `pre_exec` closure itself, which is the row above measured again on
-        // the syscall admission actually makes.
-        measure("process_group(0) + pre_exec fchdir  [admission]", || {
-            let mut cmd = trivial();
-            cmd.process_group(0);
-            let dir = std::fs::File::open("/").expect("pin /");
-            // SAFETY: `fchdir` is async-signal-safe and the closure touches no
-            // shared memory; the descriptor stays open until exec.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if libc::fchdir(std::os::fd::AsRawFd::as_raw_fd(&dir)) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            cmd
-        }),
-    ];
+    let mut report = Report::new("process_spawn");
+    let samples = report.opts.samples(SAMPLES);
+    let warmup = report.opts.warmup(WARMUP);
 
-    println!("\n{SAMPLES} samples per row, {WARMUP} warmup\n");
-    println!("{:<42}  {:>10}  {:>10}  {:>10}", "", "p50", "p95", "worst");
-    let baseline = rows[0].p50;
-    for row in &rows {
-        println!(
-            "{:<42}  {:>10.3?}  {:>10.3?}  {:>10.3?}   {:+.1}% vs plain",
-            row.name,
-            row.p50,
-            row.p95,
-            row.worst,
-            (row.p50.as_secs_f64() / baseline.as_secs_f64() - 1.0) * 100.0
-        );
-    }
-    println!();
+    let spawn_case =
+        |name: &'static str, mut build: Box<dyn FnMut() -> Command>| -> Case<'static> {
+            Case::new(name, move || {
+                let mut cmd = build();
+                let started = Instant::now();
+                spawn_and_reap(&mut cmd);
+                Sample::default().elapsed(started.elapsed())
+            })
+        };
+
+    let rows = interleave(
+        vec![
+            spawn_case("plain spawn (no process group)", Box::new(trivial)),
+            spawn_case(
+                "process_group(0)  [what procguard does]",
+                Box::new(|| {
+                    let mut cmd = trivial();
+                    cmd.process_group(0);
+                    cmd
+                }),
+            ),
+            spawn_case(
+                "pre_exec setpgid  [the slow spelling]",
+                Box::new(|| {
+                    let mut cmd = trivial();
+                    // SAFETY: the closure calls only `setpgid`, which is
+                    // async-signal-safe, and touches no shared memory.
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            if libc::setpgid(0, 0) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                    cmd
+                }),
+            ),
+            // What process admission now costs. `repository_trust::check_command`
+            // re-anchors the child onto a pinned descriptor, because
+            // `current_dir` stores a path the OS resolves again at spawn and a
+            // substituted component would otherwise run the child in a checkout
+            // that was never approved. `fchdir` is cheap; the price is the
+            // `pre_exec` closure itself, which is the row above measured again on
+            // the syscall admission actually makes.
+            spawn_case(
+                "process_group(0) + pre_exec fchdir  [admission]",
+                Box::new(|| {
+                    let mut cmd = trivial();
+                    cmd.process_group(0);
+                    let dir = std::fs::File::open("/").expect("pin /");
+                    // SAFETY: `fchdir` is async-signal-safe and the closure touches no
+                    // shared memory; the descriptor stays open until exec.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if libc::fchdir(std::os::fd::AsRawFd::as_raw_fd(&dir)) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                    cmd
+                }),
+            ),
+        ],
+        samples,
+        warmup,
+    );
+    report.extend(rows);
 
     // Match the GUI's actual Git launch shape. A changed PATH with a bare
     // executable also disqualifies Rust's posix_spawn path, even with the
@@ -169,68 +157,61 @@ fn main() {
             .process_group(0);
         cmd
     };
-    let bare = measure("changed PATH + bare executable", || build("true"));
-    let resolved = measure("changed PATH + absolute executable", || {
-        build("/usr/bin/true")
-    });
-    for row in [&bare, &resolved] {
-        println!(
-            "{:<42} p50={:.3?} p95={:.3?} worst={:.3?}",
-            row.name, row.p50, row.p95, row.worst
-        );
-    }
-    println!(
-        "resolved p50 change: {:+.1}%",
-        (resolved.p50.as_secs_f64() / bare.p50.as_secs_f64() - 1.0) * 100.0
+    let path_rows = interleave(
+        vec![
+            Case::new("changed PATH + bare executable", || {
+                let mut cmd = build("true");
+                let started = Instant::now();
+                spawn_and_reap(&mut cmd);
+                Sample::default().elapsed(started.elapsed())
+            }),
+            Case::new("changed PATH + absolute executable", || {
+                let mut cmd = build("/usr/bin/true");
+                let started = Instant::now();
+                spawn_and_reap(&mut cmd);
+                Sample::default().elapsed(started.elapsed())
+            }),
+        ],
+        samples,
+        warmup,
     );
+    report.extend(path_rows);
     std::hint::black_box(&resident);
 
     #[cfg(target_os = "macos")]
-    git_binaries(&cwd);
+    git_binaries(&cwd, &mut report);
     #[cfg(target_os = "macos")]
-    background_band(&resident);
+    background_band(&resident, &mut report);
     drop(resident);
     // Again with nothing held, the cheapest `fork` this process can make.
     #[cfg(target_os = "macos")]
-    background_band(&[]);
+    background_band(&[], &mut report);
+
+    report.finish();
 }
 
 /// What a spawn costs a child that must run in the macOS background band, and
 /// what each way of putting it there costs. Rows are interleaved, one spawn of
-/// each per round, and `min` is the least load-sensitive figure on a shared
-/// host. `spawn` is the time `spawn` itself holds the inheritance lock (every
-/// child waits behind it); `total` adds the child's run and its reap.
-///
-/// * `procguard::spawn`: a foreground child through the production seam. It is
-///   first in each round, so it always follows the previous round's
-///   background spawn, and a spawn right after a background spawn is slower
-///   than one after a foreground spawn. Read it as "foreground after a
-///   background spawn", not as the foreground cost alone.
-/// * `procguard::spawn_background`: a background child through the production
-///   seam, which enters the band in a `pre_exec` hook before the exec and pays
-///   for losing `std`'s `posix_spawn` fast path.
-/// * `process_group(0) + setpriority(pid) after spawn`: the band applied from
-///   the parent after the spawn, as it used to be, but bare: no registry and no
-///   trust check. It kept the fast path and missed any child that exec'd at
-///   once. The percentage column compares against this cheaper row, so it
-///   overstates the cost of the fix; the cost against the old production path
-///   is the base-vs-new comparison in the ft-b597add5 review.
+/// each per round, and `p50` + `mad` are recorded by the shared harness.
+/// `spawn` is the time `spawn` itself holds the inheritance lock (every child
+/// waits behind it); `total` adds the child's run and its reap.
 ///
 /// Run twice: with the parent holding a 128 MiB resident block, because `fork`
 /// copies the page tables of the process it runs in and a GUI process is far
 /// larger than this one would otherwise be, and with nothing held.
 #[cfg(target_os = "macos")]
-fn background_band(resident: &[u8]) {
+fn background_band(resident: &[u8], report: &mut common::Report) {
+    use common::{interleave, Case, Sample};
     use std::os::unix::process::CommandExt;
     use waylode_lib::procguard;
 
     std::hint::black_box(resident);
+    let mib = resident.len() / (1024 * 1024);
     let trivial_in = |cmd: &mut Command| {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     };
-    type Round<'a> = Box<dyn FnMut() -> (Duration, Duration) + 'a>;
     let timed =
         |spawn: &mut dyn FnMut() -> (std::process::Child, Option<procguard::Registration>)| {
             let started = Instant::now();
@@ -242,12 +223,14 @@ fn background_band(resident: &[u8]) {
                 Some(registration) => registration.reap(|| child.wait()),
                 None => child.wait(),
             };
-            (spawned, started.elapsed())
+            Sample::default()
+                .elapsed(spawned)
+                .metric("total_us", started.elapsed().as_secs_f64() * 1e6)
         };
-    let mut rows: Vec<(&str, Round)> = vec![
-        (
-            "procguard::spawn  [foreground, after a bg spawn]",
-            Box::new(|| {
+    let cases = vec![
+        Case::new(
+            format!("procguard::spawn ({mib} MiB)  [foreground, after a bg spawn]"),
+            move || {
                 timed(&mut || {
                     let mut cmd = Command::new("/usr/bin/true");
                     trivial_in(&mut cmd);
@@ -259,11 +242,11 @@ fn background_band(resident: &[u8]) {
                     .expect("spawn");
                     (child, Some(registration))
                 })
-            }),
+            },
         ),
-        (
-            "process_group(0) + setpriority(pid) after  [bare]",
-            Box::new(|| {
+        Case::new(
+            format!("process_group(0) + setpriority(pid) after ({mib} MiB)  [bare]"),
+            move || {
                 timed(&mut || {
                     let mut cmd = Command::new("/usr/bin/true");
                     trivial_in(&mut cmd);
@@ -283,11 +266,11 @@ fn background_band(resident: &[u8]) {
                     );
                     (child, None)
                 })
-            }),
+            },
         ),
-        (
-            "procguard::spawn_background  [background, pre_exec]",
-            Box::new(|| {
+        Case::new(
+            format!("procguard::spawn_background ({mib} MiB)  [background, pre_exec]"),
+            move || {
                 timed(&mut || {
                     let mut cmd = Command::new("/usr/bin/true");
                     trivial_in(&mut cmd);
@@ -299,58 +282,25 @@ fn background_band(resident: &[u8]) {
                     .expect("spawn");
                     (child, Some(registration))
                 })
-            }),
+            },
         ),
     ];
-    for (_, round) in rows.iter_mut() {
-        for _ in 0..WARMUP {
-            round();
-        }
-    }
-    let mut samples: Vec<Vec<(Duration, Duration)>> = vec![Vec::with_capacity(SAMPLES); rows.len()];
-    for _ in 0..SAMPLES {
-        for (index, (_, round)) in rows.iter_mut().enumerate() {
-            samples[index].push(round());
-        }
-    }
-    println!(
-        "\nbackground-band spawn cost, {SAMPLES} interleaved rounds, {} MiB held by the parent\n",
-        resident.len() / (1024 * 1024)
+    let rows = interleave(
+        cases,
+        report.opts.samples(SAMPLES),
+        report.opts.warmup(WARMUP),
     );
-    println!(
-        "{:<56}  {:>10}  {:>10}  {:>10}  {:>10}",
-        "", "spawn min", "spawn p50", "total min", "total p50"
-    );
-    let figures = |pick: fn(&(Duration, Duration)) -> Duration, row: &[(Duration, Duration)]| {
-        let mut sorted: Vec<Duration> = row.iter().map(pick).collect();
-        sorted.sort_unstable();
-        (sorted[0], sorted[sorted.len() / 2])
-    };
-    let (old_min, old_p50) = figures(|s| s.0, &samples[1]);
-    for ((name, _), row) in rows.iter().zip(&samples) {
-        let (spawn_min, spawn_p50) = figures(|s| s.0, row);
-        let (total_min, total_p50) = figures(|s| s.1, row);
-        println!(
-            "{:<56}  {:>10.3?}  {:>10.3?}  {:>10.3?}  {:>10.3?}   spawn min {:+.1}% / p50 {:+.1}% vs bare setpriority",
-            name,
-            spawn_min,
-            spawn_p50,
-            total_min,
-            total_p50,
-            (spawn_min.as_secs_f64() / old_min.as_secs_f64() - 1.0) * 100.0,
-            (spawn_p50.as_secs_f64() / old_p50.as_secs_f64() - 1.0) * 100.0
-        );
-    }
-    println!();
+    report.extend(rows);
 }
 
 /// Apple's `/usr/bin/git` against the binaries `git_command` now picks past
 /// it. Samples are interleaved — one spawn of each candidate per round — so
 /// load that drifts during the run lands on every row alike instead of on
-/// whichever ran last; `min` is reported because it is the least
-/// load-sensitive figure on a shared host.
+/// whichever ran last.
 #[cfg(target_os = "macos")]
-fn git_binaries(cwd: &std::path::Path) {
+fn git_binaries(cwd: &std::path::Path, report: &mut common::Report) {
+    use common::{interleave, Case, Sample};
+
     let candidates: Vec<&str> = [
         "/usr/bin/git",
         "/opt/homebrew/bin/git",
@@ -361,59 +311,38 @@ fn git_binaries(cwd: &std::path::Path) {
     .into_iter()
     .filter(|path| std::path::Path::new(path).is_file())
     .collect();
-    // The environment `git_command` gives every child. `LC_ALL=C` is not
-    // incidental here: without it Homebrew's git initialises gettext from its
-    // own `libintl`, and measured that way it looked barely faster than the
-    // shim — a cost the app never pays.
-    let spawn = |program: &str| {
-        let mut cmd = Command::new(program);
-        cmd.args(["-c", "core.quotepath=false", "rev-parse", "HEAD"])
-            .env("LC_ALL", "C")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = cmd.output_locked().expect("spawn git");
-        assert!(out.status.success(), "{program} rev-parse HEAD failed");
-    };
-    for program in &candidates {
-        for _ in 0..WARMUP / 4 {
-            spawn(program);
-        }
+    if candidates.is_empty() {
+        return;
     }
-    let mut samples: Vec<Vec<Duration>> = vec![Vec::with_capacity(SAMPLES); candidates.len()];
-    for _ in 0..SAMPLES / 2 {
-        for (index, program) in candidates.iter().enumerate() {
-            let started = Instant::now();
-            spawn(program);
-            samples[index].push(started.elapsed());
-        }
-    }
-    println!(
-        "\n`git rev-parse HEAD`, {} interleaved rounds\n",
-        SAMPLES / 2
+    let cwd = cwd.to_path_buf();
+    let cases: Vec<Case<'_>> = candidates
+        .into_iter()
+        .map(|program| {
+            let cwd = cwd.clone();
+            Case::new(format!("git rev-parse HEAD ({program})"), move || {
+                let mut cmd = Command::new(program);
+                cmd.args(["-c", "core.quotepath=false", "rev-parse", "HEAD"])
+                    .env("LC_ALL", "C")
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let started = Instant::now();
+                let out = cmd.output_locked().expect("spawn git");
+                let elapsed = started.elapsed();
+                assert!(out.status.success(), "{program} rev-parse HEAD failed");
+                Sample::default().elapsed(elapsed)
+            })
+        })
+        .collect();
+    let rows = interleave(
+        cases,
+        report.opts.samples(SAMPLES / 2),
+        report.opts.warmup(WARMUP / 4),
     );
-    println!("{:<58}  {:>10}  {:>10}  {:>10}", "", "min", "p50", "p95");
-    let shim_p50 = {
-        let mut shim = samples[0].clone();
-        shim.sort_unstable();
-        shim[shim.len() / 2]
-    };
-    for (program, mut row) in candidates.iter().zip(samples) {
-        row.sort_unstable();
-        let p50 = row[row.len() / 2];
-        println!(
-            "{:<58}  {:>10.3?}  {:>10.3?}  {:>10.3?}   {:+.1}% p50 vs /usr/bin/git",
-            program,
-            row[0],
-            p50,
-            row[row.len() * 95 / 100],
-            (p50.as_secs_f64() / shim_p50.as_secs_f64() - 1.0) * 100.0
-        );
-    }
-    println!();
+    report.extend(rows);
 }
 
 #[cfg(not(unix))]

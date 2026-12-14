@@ -20,7 +20,11 @@
 //! * `bg`: the background spawn call itself.
 
 #[cfg(target_os = "macos")]
+mod common;
+
+#[cfg(target_os = "macos")]
 fn main() {
+    use common::{interleave, Case, Report, Sample};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use waylode_lib::procguard;
@@ -127,43 +131,37 @@ fn main() {
         );
         return;
     }
-    let mut fg_after_fg = Vec::with_capacity(ROUNDS);
-    let mut fg_after_bg = Vec::with_capacity(ROUNDS);
-    let mut fg_after_bg_later = Vec::with_capacity(ROUNDS);
-    let mut bg = Vec::with_capacity(ROUNDS);
-    for round in 0..ROUNDS + WARMUP {
-        spawn_timed(false);
-        let a = spawn_timed(false);
-        let b_spawn = spawn_timed(true);
-        let b = spawn_timed(false);
-        spawn_timed(true);
-        std::thread::sleep(Duration::from_millis(5));
-        let c = spawn_timed(false);
-        if round >= WARMUP {
-            fg_after_fg.push(a);
-            bg.push(b_spawn);
-            fg_after_bg.push(b);
-            fg_after_bg_later.push(c);
-        }
-    }
-    let figures = |mut v: Vec<Duration>| {
-        v.sort_unstable();
-        (v[0], v[v.len() / 2], v[v.len() * 95 / 100])
-    };
-    println!(
-        "\nforeground spawn call after a background fork, {ROUNDS} interleaved rounds, {mib} MiB held\n"
+    let mut report = Report::new("adv_w4b_fork_aftermath");
+    let rounds = report.opts.samples(ROUNDS);
+    let warmup = report.opts.warmup(WARMUP);
+    report.note(format!(
+        "{mib} MiB held, {entries} VM entries, no_bg={no_bg}"
+    ));
+    let rows = interleave(
+        vec![
+            Case::new("fg after fg", || {
+                spawn_timed(false);
+                Sample::default().elapsed(spawn_timed(false))
+            }),
+            Case::new("fg after bg", || {
+                spawn_timed(true);
+                Sample::default().elapsed(spawn_timed(false))
+            }),
+            Case::new("fg after bg, 5 ms later", || {
+                spawn_timed(true);
+                std::thread::sleep(Duration::from_millis(5));
+                Sample::default().elapsed(spawn_timed(false))
+            }),
+            Case::new("bg spawn call", || {
+                Sample::default().elapsed(spawn_timed(true))
+            }),
+        ],
+        rounds,
+        warmup,
     );
-    println!("{:<34} {:>10} {:>10} {:>10}", "", "min", "p50", "p95");
-    for (name, series) in [
-        ("fg after fg", fg_after_fg),
-        ("fg after bg", fg_after_bg),
-        ("fg after bg, 5 ms later", fg_after_bg_later),
-        ("bg spawn call", bg),
-    ] {
-        let (min, p50, p95) = figures(series);
-        println!("{name:<34} {min:>10.3?} {p50:>10.3?} {p95:>10.3?}");
-    }
+    report.extend(rows);
     std::hint::black_box(&resident);
+    report.finish();
 }
 
 #[cfg(not(target_os = "macos"))]

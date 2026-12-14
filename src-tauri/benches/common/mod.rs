@@ -55,9 +55,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 /// Samples per row in `--smoke` mode.
-pub const SMOKE_SAMPLES: usize = 3;
+pub const SMOKE_SAMPLES: usize = 7;
 /// Warmup rounds in `--smoke` mode.
-pub const SMOKE_WARMUP: usize = 1;
+pub const SMOKE_WARMUP: usize = 2;
 
 /// Parsed command line.
 pub struct Opts {
@@ -136,10 +136,14 @@ impl Sample {
 
 /// One thing to measure. `time_gated: false` keeps the row in the report and
 /// its counters in the gate but exempts its wall clock (a row whose time is a
-/// property of the OS scheduler, not of the code).
+/// property of the OS scheduler, not of the code). Non-wall-clock metrics can
+/// still opt into upper-bound regression gating via [`Case::gated_metric`].
 pub struct Case<'a> {
     pub name: String,
     pub time_gated: bool,
+    /// Metrics opted into upper-bound regression gating, mapped to their
+    /// absolute domain floor (changes smaller than the floor do not fail).
+    pub gated_metrics: BTreeMap<&'static str, f64>,
     pub run: Box<dyn FnMut() -> Sample + 'a>,
 }
 
@@ -148,12 +152,25 @@ impl<'a> Case<'a> {
         Self {
             name: name.into(),
             time_gated: true,
+            gated_metrics: BTreeMap::new(),
             run: Box::new(run),
         }
     }
 
     pub fn ungated(mut self) -> Self {
         self.time_gated = false;
+        self
+    }
+
+    /// Opts a metric reported by this case into upper-bound regression gating
+    /// with an absolute domain `floor` (changes smaller than `floor` do not
+    /// fail).
+    pub fn gated_metric(mut self, name: &'static str, floor: f64) -> Self {
+        assert!(
+            floor >= 0.0 && floor.is_finite(),
+            "gated metric floor must be finite and non-negative"
+        );
+        self.gated_metrics.insert(name, floor);
         self
     }
 }
@@ -167,9 +184,14 @@ pub struct Row {
     pub counters: BTreeMap<&'static str, u64>,
     /// Median of each metric across samples.
     pub metrics: BTreeMap<&'static str, f64>,
+    /// Median absolute deviation of each metric across samples.
+    pub metric_mad: BTreeMap<&'static str, f64>,
     /// Smallest and largest sample of each metric, so a median is never read
     /// without its spread.
     pub metric_ranges: BTreeMap<&'static str, (f64, f64)>,
+    /// Metrics opted into upper-bound regression gating, mapped to their
+    /// absolute domain floor.
+    pub gated_metrics: BTreeMap<&'static str, f64>,
 }
 
 impl Row {
@@ -189,6 +211,10 @@ impl Row {
         Duration::from_nanos(*self.ns.last().expect("a row has samples"))
     }
 
+    pub fn mad(&self) -> Duration {
+        Duration::from_nanos(mad_u64(&self.ns))
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "n": self.ns.len(),
@@ -197,9 +223,13 @@ impl Row {
             "p50_ns": percentile(&self.ns, 0.50),
             "p95_ns": percentile(&self.ns, 0.95),
             "max_ns": self.ns.last(),
+            "mad_ns": mad_u64(&self.ns),
+            "samples_ns": self.ns,
             "counters": self.counters,
             "metrics": self.metrics,
+            "metric_mad": self.metric_mad,
             "metric_ranges": self.metric_ranges,
+            "gated_metrics": self.gated_metrics,
         })
     }
 }
@@ -211,9 +241,26 @@ pub fn percentile(sorted: &[u64], q: f64) -> u64 {
     sorted[rank.min(sorted.len() - 1)]
 }
 
+/// Median absolute deviation of an ascending nanosecond slice.
+pub fn mad_u64(sorted: &[u64]) -> u64 {
+    assert!(!sorted.is_empty(), "mad of no samples");
+    let p50 = percentile(sorted, 0.50);
+    let mut devs: Vec<u64> = sorted.iter().map(|&v| v.abs_diff(p50)).collect();
+    devs.sort_unstable();
+    percentile(&devs, 0.50)
+}
+
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(|a, b| a.total_cmp(b));
     values[values.len() / 2]
+}
+
+fn mad_f64(values: &[f64], med: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut devs: Vec<f64> = values.iter().map(|&v| (v - med).abs()).collect();
+    median(&mut devs)
 }
 
 /// Runs every case `warmup` times (untimed), then `rounds` times with one
@@ -268,16 +315,23 @@ pub fn interleave(cases: Vec<Case<'_>>, rounds: usize, warmup: usize) -> Vec<Row
                     (*name, (low, high))
                 })
                 .collect();
+            let mut metric_medians = BTreeMap::new();
+            let mut metric_mad = BTreeMap::new();
+            for (name, mut values) in metrics {
+                let med = median(&mut values);
+                let mad = mad_f64(&values, med);
+                metric_medians.insert(name, med);
+                metric_mad.insert(name, mad);
+            }
             Row {
                 name: case.name,
                 time_gated: case.time_gated,
                 ns,
                 counters: counters.unwrap_or_default(),
-                metrics: metrics
-                    .into_iter()
-                    .map(|(name, mut values)| (name, median(&mut values)))
-                    .collect(),
+                metrics: metric_medians,
+                metric_mad,
                 metric_ranges,
+                gated_metrics: case.gated_metrics,
             }
         })
         .collect()
@@ -521,7 +575,7 @@ impl Report {
             .map(|row| (row.name.as_str(), row.to_json()))
             .collect();
         let report = json!({
-            "schema": 1,
+            "schema": 2,
             "bench": self.bench,
             "commit": commit,
             "dirty": dirty,

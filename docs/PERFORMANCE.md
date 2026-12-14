@@ -1116,29 +1116,35 @@ uploaded by `.github/workflows/benches.yml` (nightly 05:37 UTC and
   once per run (`common/fixture.rs`) with fixed content, names, dates and
   identities. `GITPULSE_BENCH_REPO=<path>` points `mcp_protocol` at a real
   checkout instead, explicitly, and the report says so.
-* **Interleaved, min-of-N.** `interleave` runs one sample of every case per
-  round and rotates which goes first, so drift in host load lands on every case
-  alike. `min` is the figure to compare between builds; p50, p95 and max are
-  reported because they are what a user feels. An A/B between two *builds* is two
-  JSON files from two binaries run back to back (A B A B) and compared with
-  `scripts/bench-compare.mjs`: one process cannot hold two builds of the library.
-* **Work counters vs metrics.** A counter (rows laid out, segments emitted, git
-  processes started, events admitted, bytes received) is deterministic for a
-  fixed fixture and is asserted equal across every sample of a row; a quantity
-  that legitimately varies (bytes with a duration in them, MB/s, wakeups/s,
-  messages under a race) is a *metric*: reported, never gated. Git process
-  counts come from git's own `trace2` (`trace2.eventTarget` in the hermetic global
-  config; `GIT_TRACE*` is stripped from every child Waylode starts, the config
-  key is not), in a separate untimed pass, because the log append would add to
-  every process.
+* **Interleaved, schema-2 statistical summary (`p50` + `MAD`).** `interleave`
+  runs one sample of every case per round and rotates which goes first, so drift
+  in host load lands on every case alike. Schema-2 reports record `min_ns`,
+  `p50_ns`, `p95_ns`, `max_ns`, `mad_ns`, `samples_ns`, `metric_mad`, and
+  `gated_metrics`. `p50` combined with its Median Absolute Deviation (`MAD`) is
+  the statistical gate signal; `min`, `p95`, and `max` are reported alongside
+  it. An A/B between two *builds* is two JSON files from two binaries run back
+  to back (A B A B) and compared with `scripts/bench-compare.mjs`: one process
+  cannot hold two builds of the library.
+* **Work counters vs metrics (and gated metrics).** A counter (rows laid out,
+  segments emitted, git processes started, events admitted, bytes received) is
+  deterministic for a fixed fixture and is asserted equal across every sample of
+  a row; a quantity that legitimately varies (bytes with a duration in them,
+  MB/s, wakeups/s, messages under a race) is a *metric*. Metrics are ungated by
+  default, but a case can opt specific non-wall-clock metrics into upper-bound
+  statistical gating via `Case::gated_metric(name, floor)` (for example,
+  `idle_wakeups` gates `interrupt_wkups_per_s` on macOS and `ctx_switches_per_s`
+  on Linux with a `2.0/s` floor). Git process counts come from git's own
+  `trace2` (`trace2.eventTarget` in the hermetic global config; `GIT_TRACE*` is
+  stripped from every child Waylode starts, the config key is not), in a
+  separate untimed pass, because the log append would add to every process.
 * **Host-load snapshot with every run.** `host.start` and `host.end` are the
   repo's own `sysload` sensor (load average, cores, memory pressure, thermal,
   power), plus `cpu_count`, `commit`, `dirty`, `os`, `arch`, `runner_class`, and
   `smoke`. The table header prints the load ratio and says when it is above 1.
-  `--smoke` cuts every row to 3 samples; fixtures keep their size, so counters
-  are identical to a full run's. The `--json` path is relative to `src-tauri`
-  (cargo runs a bench from the package root); the workflow passes an absolute
-  `GITPULSE_BENCH_JSON_DIR`.
+  `--smoke` runs 7 samples and 2 warmup rounds per row; fixtures keep their
+  size, so counters are identical to a full run's. The `--json` path is relative
+  to `src-tauri` (cargo runs a bench from the package root); the workflow passes
+  an absolute `GITPULSE_BENCH_JSON_DIR`.
 * **A degraded answer is never timed.** `mcp_protocol`, `command_timings` abort,
   naming the tool and the facet path, on `isError`, on any `"ok": false` object
   in a payload, on a deadline-expired insights snapshot, a truncated language
@@ -1158,31 +1164,37 @@ uploaded by `.github/workflows/benches.yml` (nightly 05:37 UTC and
 `scripts/bench-compare.mjs --results <dir> --baseline src-tauri/benches/baselines/<runner class>.json`
 (self-test: `scripts/bench-compare.test.ts`, run by `npx vitest run scripts/bench-compare.test.ts`):
 
+* **24-bench coverage:** `.github/workflows/benches.yml` runs all 23
+  Linux-compatible `[[bench]]` targets on `ubuntu-latest` and all 24 targets
+  (adding macOS-only `adv_w4b_fork_aftermath`) on `macos-latest` in 7-sample
+  smoke mode (`SMOKE_SAMPLES = 7`, `SMOKE_WARMUP = 2`).
 * any **work counter** that changed (or appeared or vanished) fails;
-* a row whose **min-of-N exceeds the baseline's by more than 1.5x and by more
-  than 50 us** fails (the floor keeps a sub-microsecond row from failing on
-  scheduler jitter); rows marked `time_gated: false` (the PTY and wakeup rows,
-  whose time is a property of the OS scheduler) keep their counters in the gate
-  and their wall clock out of it;
+* a time-gated row fails when its **`p50_ns` exceeds `baseline.p50_ns * 1.20`**,
+  **exceeds `baseline.p50_ns + 3.0 * combined_mad`** (`hypot(base_mad, run_mad)`),
+  **and grows by more than 50 us** (the MAD noise floor suppresses shared-runner
+  jitter and the 50 us floor protects sub-microsecond rows); rows marked
+  `time_gated: false` keep their counters and any `gated_metrics` in the gate
+  and their wall clock out of it (schema-1 reports/baselines remain supported
+  via a `min_ns` compatibility fallback);
+* any **gated metric** (such as `interrupt_wkups_per_s` on macOS or
+  `ctx_switches_per_s` on Linux in `idle_wakeups`, with a `2.0/s` absolute
+  floor) fails under the same `1.20x`, `3.0 * combined_mad`, and domain-floor
+  rule, or when the metric is missing from the run;
 * a baselined bench or row missing from the run fails;
 * a run from another runner class is refused (exit 2), never compared; times are
   only comparable within one class;
-* **no baseline for the class is exit 2, never 0**: a check that could not run is
-  not a check that passed. Seed a class by running `benches.yml` by hand,
-  downloading the `bench-<runner>` artifact and
-  `node scripts/bench-compare.mjs --results <dir> --write-baseline src-tauri/benches/baselines/<runner>.json`.
+* **fail-closed baseline policy (no baseline is exit 2, never 0):**
+  `.github/workflows/benches.yml` always invokes `scripts/bench-compare.mjs` and
+  fails closed with exit code 2 if `src-tauri/benches/baselines/<runner>.json`
+  is absent. Refresh a baseline from a clean `bench-<runner>` artifact with
+  `node scripts/bench-compare.mjs --results <dir> --write-baseline src-tauri/benches/baselines/<runner>.json --max-load-ratio 1.0`
+  (`--write-baseline` rejects captures whose `load1 / cpu_count` exceeds
+  `--max-load-ratio`, default `1.0`, unless explicitly overridden).
 
 Exit codes: 0 no regression, 1 a regression, 2 the comparison could not run. The
 report prints the host-load ratio next to every bench; **a time failure on a host
 the JSON shows loaded (ratio above 1) is a reason to re-run, not a finding**.
 Counter failures are not load-dependent.
-
-Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit Waves 1 and 2). `ubuntu-latest` and
-`macos-latest` have **no committed baseline yet**; until the first
-`workflow_dispatch` seeds them, the scheduled job runs every bench in smoke mode
-(which has to pass), prints a notice that no baseline is committed, and compares
-nothing (`benches.yml`, `4797eb40`). The `bench-<runner>` artifact is that run's
-measurement.
 
 ### What each bench measures, and the audit card it is the baseline for
 

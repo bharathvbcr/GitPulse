@@ -1,24 +1,23 @@
 name: Benchmarks
 
-# Runs the benches in src-tauri/benches in smoke mode (3 samples per row) on
-# each runner class, uploads their JSON reports, and fails when a work counter
-# changes or a row's min-of-N time regresses past the ratio documented in
-# docs/PERFORMANCE.md ("Benchmark harness"), against the committed baseline for
-# that runner class (src-tauri/benches/baselines/<runner>.json).
+# Runs all 24 benches in src-tauri/benches (23 on ubuntu-latest, all 24
+# including macOS-only adv_w4b_fork_aftermath on macos-latest) in smoke mode
+# (7 samples per row, 2 warmup), uploads their JSON reports, and fails when a
+# work counter changes, a time-gated row's p50 regresses past both the ratio
+# (1.20x) and MAD noise floor (3.0x combined MAD, 50 us absolute floor), or a
+# gated metric (e.g. idle wakeups/s) regresses, against the committed baseline
+# for that runner class (src-tauri/benches/baselines/<runner>.json).
 #
 # Scheduled and manual only, never on a pull request: a wall-clock comparison on
 # a shared runner is a trend, not a gate for a change that did not touch the
 # measured code, and a flaky required check is worse than none. A separate
 # workflow so a red result here is its own check, as deep-checks.yml is.
 #
-# Seeding a baseline: a runner class with no committed baseline does not fail
-# the job and does not compare. Smoke still has to pass. The `bench-<runner>`
-# artifact is that run's measurements. Commit one with:
+# Fail-closed baseline policy: a missing runner baseline exits 2 (never 0).
+# Refresh a committed baseline from a clean `bench-<runner>` artifact with:
 #   node scripts/bench-compare.mjs --results <unzipped dir> \
-#        --write-baseline src-tauri/benches/baselines/<runner>.json
-# After that file exists, this job fails on a work-counter change or a
-# regression. Invoking bench-compare without a baseline still exits 2; only
-# this workflow treats "no file yet" as bootstrap.
+#        --write-baseline src-tauri/benches/baselines/<runner>.json \
+#        --max-load-ratio 1.0
 on:
   schedule:
     # Nightly, off the hour and off the other scheduled runs (03:17, 04:41).
@@ -33,6 +32,11 @@ concurrency:
 # Fail closed: this job only checks out, builds and measures.
 permissions:
   contents: read
+
+env:
+  # The DevCouncil commit `devmap` is built from (for worktree_create), matching
+  # ci.yml and test-parallel.yml.
+  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
 
 jobs:
   benches:
@@ -100,6 +104,30 @@ jobs:
           test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
 
+      # worktree_create builds a fixture DevMap store with the real `devmap` CLI.
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/devmap" --version
+
+      - name: Keep the verified devmap build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       # Every bench runs even if one fails (the loop collects the failures), so
       # a bench that never ran cannot read like one that passed: the compare
       # step below refuses a baselined bench with no report.
@@ -108,15 +136,42 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          benches="$BENCHES"
+          if [[ "${{ matrix.os }}" == "macos-latest" ]]; then
+            benches="$benches adv_w4b_fork_aftermath"
+          fi
           failed=0
-          for bench in $BENCHES; do
+          for bench in $benches; do
             echo "::group::cargo bench --bench $bench"
             cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
             echo "::endgroup::"
           done
           exit "$failed"
         env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          BENCHES: >-
+            admission
+            alerts_worker_throughput
+            analyzer_scans
+            churn_spawns
+            command_timings
+            commit_graph_history
+            git_inprocess_reads
+            graph_diff
+            graph_hit_path
+            graph_spawns
+            graph_window
+            host_load
+            idle_wakeups
+            leak_scan
+            live_index
+            mcp_protocol
+            notify_stdin_bench
+            process_spawn
+            repo_read
+            terminal_pty
+            watcher
+            worktree_create
+            worktree_teardown
 
       - name: Upload bench reports
         if: always()
@@ -126,17 +181,11 @@ jobs:
           path: bench-results/*.json
           if-no-files-found: error
 
-      # No committed baseline yet: the artifact from the step above is the
-      # measurement. Comparing would exit 2 (bench-compare refuses to call a
-      # missing file a pass). Say so and let smoke stand. A committed baseline
-      # is compared, and a regression fails the job.
+      # Fail closed: bench-compare exits 2 when the runner baseline is missing,
+      # 1 on any regression or work-counter change, and 0 only when all rows pass.
       - name: Compare against the committed baseline
         shell: bash
         run: |
           set -euo pipefail
           baseline="src-tauri/benches/baselines/${{ matrix.os }}.json"
-          if [[ ! -f "$baseline" ]]; then
-            echo "::notice title=Bench baseline not committed::No ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
-            exit 0
-          fi
           node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
