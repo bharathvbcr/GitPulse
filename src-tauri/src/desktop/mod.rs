@@ -635,7 +635,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                     },
                 );
             }
-            sessions.session_ledger().emit_view(&handle);
+            crate::terminal_gui::emit_session_ledger_view(sessions.session_ledger(), &handle);
             let payload = crate::terminal::TerminalAgentMetaPayload {
                 id: terminal_id,
                 agent,
@@ -784,7 +784,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         let terminals = app
             .try_state::<crate::terminal::TerminalSessions>()
             .ok_or("terminal sessions state is unavailable")?;
-        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
+        let ui = crate::terminal_gui::AppOrchestrateUiSink::new(app.clone());
         return crate::terminal::orchestrate::close_repo_session(
             terminals.inner(),
             &ui,
@@ -801,7 +801,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         let terminals = app
             .try_state::<crate::terminal::TerminalSessions>()
             .ok_or("terminal sessions state is unavailable")?;
-        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
+        let ui = crate::terminal_gui::AppOrchestrateUiSink::new(app.clone());
         return crate::terminal::orchestrate::teardown_idle_repo_sessions(
             terminals.inner(),
             &ui,

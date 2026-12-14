@@ -362,7 +362,7 @@ pub async fn cmd_host_load_park(
         .map_err(CommandError::from)
     })
     .await?;
-    ledger.emit_view(&app);
+    crate::terminal_gui::emit_session_ledger_view(ledger, &app);
     Ok(message)
 }
 

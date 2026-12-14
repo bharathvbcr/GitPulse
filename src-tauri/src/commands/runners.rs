@@ -8,7 +8,8 @@ use crate::runner::types::{
     ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted,
     RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
-use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
+use crate::terminal::{TerminalSessions, TerminalSpawned};
+use crate::terminal_gui::OutputChannel;
 
 struct TauriSpawner<R: tauri::Runtime> {
     app: AppHandle<R>,
@@ -207,7 +208,7 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
         state: state.inner().clone(),
         rows,
         cols,
-        output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
+        output: std::sync::Mutex::new(Some(crate::terminal_gui::output_sink_from_channel(on_output))),
     };
     off_thread(move || {
         RunnerService::global()
@@ -244,7 +245,7 @@ pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
         state: state.inner().clone(),
         rows,
         cols,
-        output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
+        output: std::sync::Mutex::new(Some(crate::terminal_gui::output_sink_from_channel(on_output))),
     };
     off_thread(move || {
         RunnerService::global()

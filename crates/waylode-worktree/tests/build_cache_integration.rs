@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use waylode_lib::procguard::LockedSpawn;
+use waylode_core::procguard::LockedSpawn;
 
 fn worktree_bin() -> &'static str {
     env!("CARGO_BIN_EXE_waylode-worktree")
@@ -58,8 +58,8 @@ fn approve_in_isolated_home(repo: &Path, home: &Path) {
 #[ignore = "subprocess helper invoked by approve_in_isolated_home"]
 fn approve_build_cache_fixture_helper() {
     let repo = std::env::var("GITPULSE_E2E_GRANT_REPO").expect("fixture repository");
-    let view = waylode_lib::repository_trust::inspect(&repo).unwrap();
-    waylode_lib::repository_trust::grant(&repo, &view.identity, true).unwrap();
+    let view = waylode_core::repository_trust::inspect(&repo).unwrap();
+    waylode_core::repository_trust::grant(&repo, &view.identity, true).unwrap();
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {

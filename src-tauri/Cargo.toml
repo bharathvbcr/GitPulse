@@ -69,6 +69,8 @@ name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
 
 [dependencies]
+waylode-core = { path = "../crates/waylode-core", default-features = false }
+waylode-cli = { path = "../crates/waylode-cli", default-features = false }
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
 # and the gate is deeper than the name suggests: it forwards `wry/transparent`,
 # and wry compiles its `setOpaque(false)` call only behind that feature. Without
@@ -95,7 +97,7 @@ path = "src/bin/waylode-ptyd.rs"
 # "macos-private-api")`), so declaring it everywhere costs nothing.
 # Based on the pinned Tauri revision below, locally ported to GTK3 0.19 /
 # GLib 0.22. Upstream provenance and local changes: framework/PATCHES.json.
-tauri = { path = "framework/tauri", features = ["macos-private-api", "tray-icon"], optional = true }
+tauri = { path = "../framework/tauri", features = ["macos-private-api", "tray-icon"], optional = true }
 tauri-plugin-opener = { version = "2.7.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -154,17 +156,17 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 # table, re-vendored, never a reimplementation. dc-redact has no dependencies;
 # dc-verify, where the table used to live, links tree-sitter 0.25 and cannot
 # resolve beside markdev-highlight's 0.26.
-dc-redact = { path = "vendored/dc-redact" }
+dc-redact = { path = "../vendored/dc-redact" }
 # Test-path classification shared with DevCouncil (`dc_glob::test_paths::is_test_path`
 # against `protocols/test-paths/v1.json`), used by commit-brief role tallying.
-dc-glob = { path = "vendored/dc-glob" }
+dc-glob = { path = "../vendored/dc-glob" }
 
 # DevCouncil's dc-store owns the storage schemas (`SCHEMA_VERSION`,
 # `WORKBENCH_SCHEMA`); Manvi's `work.*` ops are a client of it, not its owner.
 # Repository execution tasks and leases remain read-only in GitPulse; profile
 # workspaces/items use the separate workbench database and its CRUD API. The UI
 # never takes an execution lease.
-dc-store = { path = "vendored/dc-store" }
+dc-store = { path = "../vendored/dc-store" }
 
 # Code-graph queries, answered in-process against DevCouncil's persisted map.
 #
@@ -177,12 +179,12 @@ dc-store = { path = "vendored/dc-store" }
 # Linked rather than reached through the devmap daemon: the query engine is a
 # library call, and the socket, the daemon lifecycle and its 30-minute idle
 # self-retirement are all things not to have.
-devmap-query = { path = "vendored/devmap-query", default-features = false }
-devmap-store = { path = "vendored/devmap-store", default-features = false }
-devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
+devmap-query = { path = "../vendored/devmap-query", default-features = false }
+devmap-store = { path = "../vendored/devmap-store", default-features = false }
+devmap-resolve = { path = "../vendored/devmap-resolve", default-features = false }
 # Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
 # Keep `default-features = false` — this must not pull tree-sitter grammars.
-devmap-extract = { path = "vendored/devmap-extract", default-features = false }
+devmap-extract = { path = "../vendored/devmap-extract", default-features = false }
 
 # "Which commits could have caused this symptom": git blame joined to the code
 # graph, so only the lines belonging to symbols the symptom actually depends on
@@ -196,8 +198,8 @@ devmap-extract = { path = "vendored/devmap-extract", default-features = false }
 # cone runs, and that direction was already wrong once.
 #
 # Neither needs a grammar: both read a map and shell out to git.
-dc-regress = { path = "vendored/dc-regress" }
-dc-regress-store = { path = "vendored/dc-regress-store" }
+dc-regress = { path = "../vendored/dc-regress" }
+dc-regress-store = { path = "../vendored/dc-regress-store" }
 
 # MarkDev's module crates — only the modules GitPulse uses, never MarkDev.app's
 # C ABI. The renderer the Markdown viewer and commit bodies embed
@@ -206,9 +208,9 @@ dc-regress-store = { path = "vendored/dc-regress-store" }
 # (`markdev-highlight`), and the docs vault (`markdev-vault`). The parse model
 # (`markdev-md`) is vendored for the renderer and the vault; nothing here
 # calls it directly.
-markdev-html = { path = "vendored/markdev-html", default-features = false }
-markdev-highlight = { path = "vendored/markdev-highlight" }
-markdev-vault = { path = "vendored/markdev-vault" }
+markdev-html = { path = "../vendored/markdev-html", default-features = false }
+markdev-highlight = { path = "../vendored/markdev-highlight" }
+markdev-vault = { path = "../vendored/markdev-vault" }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
 # Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
@@ -335,7 +337,7 @@ proptest = { version = "1.11", default-features = false, features = ["std"] }
 # dependency — it enables a feature of the tauri crate already in
 # [dependencies] — and it is what lets tests drive commands through the real
 # IPC bridge instead of calling the functions directly.
-tauri = { path = "framework/tauri", features = ["test"] }
+tauri = { path = "../framework/tauri", features = ["test"] }
 # Native-engine regression runner (`examples/webview_regressions.rs`) and
 # Windows runtime smoke test (`tests/windows_runtime.rs`) drive the exact same
 # vendored `framework/tao` and `framework/wry` crates Tauri links (via
@@ -532,65 +534,6 @@ test = false
 name = "notify_stdin_bench"
 harness = false
 test = false
-
-[profile.dev]
-# File:line debug info only: backtraces and lldb breakpoints keep working, but
-# lldb cannot print locals or types. Measured on an 18-core Apple silicon Mac
-# (2026-11-03, private targets, edits interleaved): cold `--all-targets` build
-# 131 s -> 110 s (one run each), edit-then-`cargo build` 12.4 s -> 11.1 s and
-# edit-then-`cargo test --no-run` 32.4 s -> 30.5 s (min of 5, faster in 5/5
-# pairs), target dir 14.3 GB -> 11.1 GB. For a debugging session that needs
-# locals: `CARGO_PROFILE_DEV_DEBUG=full cargo build`. The test profile inherits
-# this. `split-debuginfo` is left alone: Cargo already defaults to `unpacked`
-# on macOS.
-debug = "line-tables-only"
-
-[profile.release]
-# Thin LTO: cross-crate optimization at a fraction of fat-LTO link time.
-lto = "thin"
-# Strip DWARF, keep the symbol table. `true` strips both, which left every
-# frame of a shipped panic's backtrace as a bare address — a stack trace that
-# names nothing is not a stack trace. "debuginfo" drops the bulk (the debug
-# info) and keeps the names the panic hook's capture is written to produce.
-strip = "debuginfo"
-# One codegen unit: LLVM sees each crate whole, so it inlines and drops dead
-# code across what were 16 partitions — a smaller, faster binary for the
-# shipped build. It costs release compile time: measured 2026-12-06 on the
-# macOS release runner (cold), the universal build took about 139 minutes at one
-# unit against 78 at 16, and release.yml's macOS limit is sized for it. Not
-# `panic = "abort"`: workbench/managed_run.rs and in_flight.rs `catch_unwind`.
-codegen-units = 1
-
-# urlpattern 0.3 (unic-ucd-ident and friends, RUSTSEC-2025-0075/0080/0081/0098/0100)
-# is still what crates.io tauri-utils 2.9.3 declares. urlpattern 0.6 dropped those
-# crates and was merged into Tauri `dev` as PR #15660 (2026-07-06) but has not
-# shipped as tauri-utils 2.10 / tauri 2.12. Patch the parent crate from that
-# unpublished line rather than spoofing a leaf version.
-#
-# GTK3 0.19 uses maintained GLib 0.22 and removes proc-macro-error. Carry the
-# consumer port until Tauri/WRY/TAO adopt that line. Keep a single Runtime trait
-# and a single GTK/GLib native links graph for the app and registry plugins.
-# javascriptcore-rs 2.0 published the GLib 0.22 line, so it comes from crates.io.
-# These are source patches, not republished crates or advisory exclusions.
-[patch.crates-io]
-tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-codegen = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-macros = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-plugin = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-utils = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-libappindicator-sys = { path = "framework/libappindicator-sys" }
-muda = { path = "framework/muda" }
-notify = { path = "framework/notify" }
-tao = { path = "framework/tao" }
-tauri = { path = "framework/tauri" }
-tauri-runtime = { path = "framework/tauri-runtime" }
-tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
-wry = { path = "framework/wry" }
-
-[patch."https://github.com/tauri-apps/tauri"]
-tauri = { path = "framework/tauri" }
-tauri-runtime = { path = "framework/tauri-runtime" }
-tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
 
 [[bench]]
 name = "worktree_create"

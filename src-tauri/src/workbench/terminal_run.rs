@@ -1220,7 +1220,7 @@ mod tests {
         {
             let app = tauri::test::mock_builder().build(crate::context()).unwrap();
             let terminals = TerminalSessions::with_host(config.clone());
-            terminals.bind_app(app.handle());
+            crate::terminal_gui::bind_app(&terminals, app.handle());
             start(
                 app.handle(),
                 &terminals,
@@ -1263,7 +1263,7 @@ mod tests {
 
         let app = tauri::test::mock_builder().build(crate::context()).unwrap();
         let terminals = TerminalSessions::with_host(config);
-        terminals.bind_app(app.handle());
+        crate::terminal_gui::bind_app(&terminals, app.handle());
         {
             let (handle, runs) = (app.handle().clone(), state.clone());
             terminals.set_adopter(Arc::new(move |run_id: &str| {

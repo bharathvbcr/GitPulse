@@ -34,7 +34,7 @@ pub async fn cmd_terminal_spawn(
     session_id: Option<String>,
     reopen_row_id: Option<String>,
     purpose: Option<String>,
-    on_output: crate::terminal::OutputChannel,
+    on_output: crate::terminal_gui::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
@@ -95,7 +95,7 @@ pub async fn cmd_terminal_spawn(
                         .record_reopen_failure(row_id, message.clone())
                         .is_some()
                     {
-                        state.session_ledger().emit_view(&app);
+                        crate::terminal_gui::emit_session_ledger_view(state.session_ledger(), &app);
                     }
                 }
                 return Err(CommandError::plain(message));
@@ -128,7 +128,7 @@ pub async fn cmd_terminal_spawn(
             program.clone(),
             args,
             env,
-            crate::terminal::OutputSink::channel(on_output),
+            crate::terminal_gui::output_sink_from_channel(on_output),
             crate::terminal::session_ledger::SpawnHints {
                 native_id,
                 mode: permission_mode,
@@ -151,7 +151,7 @@ pub async fn cmd_terminal_spawn(
                         .record_reopen_failure(row_id, error.message().to_owned())
                         .is_some()
                     {
-                        state.session_ledger().emit_view(&app);
+                        crate::terminal_gui::emit_session_ledger_view(state.session_ledger(), &app);
                     }
                 }
                 return Err(error);
@@ -246,7 +246,7 @@ pub async fn cmd_terminal_attach(
     session_id: String,
     rows: u16,
     cols: u16,
-    on_output: crate::terminal::OutputChannel,
+    on_output: crate::terminal_gui::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
         crate::terminal::attach_session(
@@ -254,7 +254,7 @@ pub async fn cmd_terminal_attach(
             &session_id,
             rows,
             cols,
-            crate::terminal::OutputSink::channel(on_output),
+            crate::terminal_gui::output_sink_from_channel(on_output),
         )
     })
     .await
@@ -466,7 +466,7 @@ pub async fn cmd_terminal_kill(
     })
     .await?;
     if outcome == crate::terminal::KillOutcome::Killed && ledger.mark_user_closed(&session_id) {
-        ledger.emit_view(&app);
+        crate::terminal_gui::emit_session_ledger_view(ledger, &app);
     }
     Ok(outcome)
 }
@@ -494,7 +494,7 @@ pub async fn cmd_mavi_close_thread_children(
 ) -> Result<MaviThreadChildrenClosed, String> {
     let owner = crate::terminal::orchestrate::mavi_owner_key(&thread_key)
         .ok_or_else(|| "That is not a Mavi thread key.".to_string())?;
-    let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app);
+    let ui = crate::terminal_gui::AppOrchestrateUiSink::new(app);
     let summary =
         crate::terminal::control_async(&state, "mavi_close_thread_children", move |state| {
             crate::terminal::orchestrate::close_owner_children(state, &ui, &owner)
@@ -782,7 +782,7 @@ pub async fn cmd_terminal_session_ledger_dismiss(
         let changed = state.session_ledger().dismiss(&row_id);
         let view = state.session_ledger().view();
         if changed {
-            state.session_ledger().emit_view(&app);
+            crate::terminal_gui::emit_session_ledger_view(state.session_ledger(), &app);
         }
         Ok(view)
     })
@@ -805,7 +805,7 @@ pub async fn cmd_terminal_session_ledger_reopen_check(
             .check_reopen(&row_id)
             .map_err(CommandError::plain)?;
         if !checked.offer.resumable {
-            state.session_ledger().emit_view(&app);
+            crate::terminal_gui::emit_session_ledger_view(state.session_ledger(), &app);
         }
         Ok(checked)
     })
@@ -863,7 +863,7 @@ pub async fn cmd_terminal_set_title(
             user_named.unwrap_or(false),
         );
         if offer_changed {
-            state.session_ledger().emit_view(&app);
+            crate::terminal_gui::emit_session_ledger_view(state.session_ledger(), &app);
         }
         Ok(changed)
     })

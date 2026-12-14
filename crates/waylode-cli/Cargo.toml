@@ -1,0 +1,54 @@
+[package]
+name = "waylode-cli"
+version = "0.2.0-beta.2"
+description = "Headless CLI, MCP server, hook runner, workspace daemon, and PTY host for Waylode"
+authors = ["Waylode Team"]
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/GitPulse"
+default-run = "waylode"
+
+[features]
+# Standalone headless builds enable `waylode-mcp trust`. Desktop builds depend on
+# `waylode-cli` with `default-features = false` so the desktop-bundled `waylode-mcp`
+# refuses `trust` and points users to the Waylode desktop app instead.
+default = ["trust-cli"]
+trust-cli = ["waylode-core/trust-cli"]
+
+[lib]
+name = "waylode_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "waylode"
+path = "src/bin/waylode.rs"
+
+[[bin]]
+name = "wayloded"
+path = "src/bin/wayloded.rs"
+
+[[bin]]
+name = "waylode-mcp"
+path = "src/bin/waylode-mcp.rs"
+
+[[bin]]
+name = "waylode-hook"
+path = "src/bin/waylode-hook.rs"
+
+[[bin]]
+name = "waylode-ptyd"
+path = "src/bin/waylode-ptyd.rs"
+
+[dependencies]
+waylode-core = { path = "../waylode-core", default-features = false }
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27"
+rusqlite = { version = "0.41.1", features = ["bundled"] }

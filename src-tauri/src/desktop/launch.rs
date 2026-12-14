@@ -175,7 +175,7 @@ pub fn attach(app: &tauri::AppHandle) {
             use tauri::Manager as _;
             let terminals = orchestrate_app.state::<crate::terminal::TerminalSessions>();
             let ui =
-                crate::terminal::orchestrate::AppOrchestrateUiSink::new(orchestrate_app.clone());
+                crate::terminal_gui::AppOrchestrateUiSink::new(orchestrate_app.clone());
             crate::terminal::orchestrate::execute(&terminals, &ui, call)
         }));
         let forwarded = app.clone();

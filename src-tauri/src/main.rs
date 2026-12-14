@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cli;
+use waylode_cli::cli;
 
 /// Usage text for `--help` / `-h`. Without this the flag falls through to
 /// `waylode_lib::run()`, whose single-instance handoff raises the running
@@ -40,6 +40,7 @@ fn write_usage(out: &mut impl std::io::Write, text: &str) {
 }
 
 fn main() {
+    waylode_core::host_mode::set_desktop_mode();
     // The app spends the per-user spawn budget its agent servers and hooks
     // share. First, ahead of the headless cleanup branch below, which spawns
     // git too and never reaches `run()`. Opting in spawns nothing, so
@@ -237,7 +238,7 @@ mod tests {
             assert!(USAGE.contains(name), "{name}");
         }
         // Every one-shot command the text names is in waylode-mcp's CLI_COMMANDS.
-        let mcp = include_str!("bin/waylode-mcp.rs");
+        let mcp = include_str!("../../crates/waylode-cli/src/mcp_bin.rs");
         assert!(mcp.contains(
             r#"const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];"#
         ));

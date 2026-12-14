@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use waylode_lib::procguard::LockedSpawn;
+use waylode_core::procguard::LockedSpawn;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_waylode-worktree")
@@ -43,15 +43,15 @@ fn approve_in_isolated_home(repo: &Path, home: &Path) {
 #[ignore = "subprocess helper invoked by approve_in_isolated_home"]
 fn approve_subprocess_fixture_helper() {
     let repo = std::env::var("GITPULSE_E2E_GRANT_REPO").expect("fixture repository");
-    let view = waylode_lib::repository_trust::inspect(&repo).unwrap();
-    waylode_lib::repository_trust::grant(&repo, &view.identity, true).unwrap();
+    let view = waylode_core::repository_trust::inspect(&repo).unwrap();
+    waylode_core::repository_trust::grant(&repo, &view.identity, true).unwrap();
 }
 
 #[test]
 #[ignore = "subprocess helper invoked by exhaust_budget_in_isolated_home"]
 fn exhaust_budget_subprocess_helper() {
     // Zero is fine: the record may already be spent (see with_budget_kept_spent).
-    waylode_lib::engine::process::exhaust_per_user_record().expect("spend the record");
+    waylode_core::engine::process::exhaust_per_user_record().expect("spend the record");
 }
 
 /// Leaves the isolated profile's per-user git spawn budget empty, as a storm
@@ -61,7 +61,7 @@ fn try_exhaust_budget_in_isolated_home(home: &Path) -> bool {
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "exhaust_budget_subprocess_helper", "--ignored"])
         .envs(profile_env(home))
-        .env(waylode_lib::engine::process::EXHAUST_RECORD_MARKER, home)
+        .env(waylode_core::engine::process::EXHAUST_RECORD_MARKER, home)
         .status_locked();
     matches!(status, Ok(status) if status.success())
 }
@@ -718,7 +718,7 @@ fn cli_create_that_fails_to_add_the_worktree_still_exits_one() {
 /// test (a gate run against a devmap newer than the installed one); otherwise
 /// the installed binary.
 fn real_devmap_binary() -> PathBuf {
-    waylode_lib::env_compat::var_os_compat("WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_BIN")
+    waylode_core::env_compat::var_os_compat("WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| {
@@ -731,7 +731,7 @@ fn real_devmap_binary() -> PathBuf {
         })
         .unwrap_or_else(|| {
             PathBuf::from(
-                waylode_lib::devmap::cli::resolve_binary()
+                waylode_core::devmap::cli::resolve_binary()
                     .expect("installed devmap binary")
                     .path,
             )

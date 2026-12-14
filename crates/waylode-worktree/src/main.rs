@@ -20,25 +20,25 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use waylode_lib::codeintel::{
+use waylode_core::codeintel::{
     load_worktree_overlay, provision_worktree_devmap, provision_worktree_devmap_zero_copy,
     sync_worktree_overlay,
 };
-use waylode_lib::engine::agent_bus::{
+use waylode_core::engine::agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
     register_or_update_lane_with_conflicts, release_lane, scan_parallel_agent_radar, MessageOrigin,
 };
-use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
-use waylode_lib::engine::git_reader::compute_default_base;
-use waylode_lib::engine::process::capture_command;
-use waylode_lib::engine::worktree::{
+use waylode_core::engine::cow_clone::{clone_ignored_caches, CacheSelection};
+use waylode_core::engine::git_reader::compute_default_base;
+use waylode_core::engine::process::capture_command;
+use waylode_core::engine::worktree::{
     add_sparse_worktree_zero_copy, add_worktree, add_worktree_argv, add_worktree_with_devmap,
     expand_sparse_cone_with_devmap, list_worktrees, merge_worktree_pipeline, prune_worktree,
     reap_processes_in_dir, remove_worktree, remove_worktree_argv, resolve_worktree_family,
     resolve_worktree_path_for_branch, user_changed_paths, verify_branch_integration, DevmapMode,
     DevmapOutcome,
 };
-use waylode_lib::ipc_error::CommandError;
+use waylode_core::ipc_error::CommandError;
 use waylode_worktree::build_cache::{
     inspect_or_prune_cache, resolve_build_cache_dir, resolve_repo_build_cache_dir,
     resolve_waylode_rustc_bin, ENV_BUILD_CACHE_DIR, ENV_WORKTREE_ROOT, LEGACY_ENV_BUILD_CACHE_DIR,
@@ -1214,7 +1214,7 @@ fn execute_admitted(cmd: Subcommand) -> Result<Value, String> {
             | Subcommand::LandBatch { .. }
             | Subcommand::CheckpointRestore { .. }
     ) {
-        waylode_lib::engine::process::run_as_user_action(|| execute_subcommand(cmd))
+        waylode_core::engine::process::run_as_user_action(|| execute_subcommand(cmd))
     } else {
         execute_subcommand(cmd)
     }
@@ -1234,7 +1234,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             exec,
             agent,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let target_buf = resolve_worktree_path_for_branch(&repo, &branch, target.as_deref())
                 .map_err(CommandError::into_message)?;
@@ -1243,7 +1243,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 .ok_or_else(|| "target worktree path is not valid UTF-8".to_string())?;
             let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            waylode_lib::harness::guard_command(&repo, &argv_refs)?;
+            waylode_core::harness::guard_command(&repo, &argv_refs)?;
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
 
             // Only the inline refresh of a copied store reports an outcome.
@@ -1258,7 +1258,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 let mut gate = |args: &[&str]| -> Result<(), CommandError> {
                     let argv: Vec<&str> =
                         std::iter::once("git").chain(args.iter().copied()).collect();
-                    waylode_lib::harness::guard_command(&repo, &argv)
+                    waylode_core::harness::guard_command(&repo, &argv)
                         .map(|_| ())
                         .map_err(CommandError::plain)
                 };
@@ -1293,7 +1293,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         let selection = CacheSelection::default();
                         let (_, dev_res) = std::thread::scope(|scope| {
                             let c =
-                                scope.spawn(waylode_lib::engine::process::carry_admission(|| {
+                                scope.spawn(waylode_core::engine::process::carry_admission(|| {
                                     if share_cache {
                                         let _ = clone_ignored_caches(
                                             &family.anchor,
@@ -1303,7 +1303,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                                     }
                                 }));
                             let d =
-                                scope.spawn(waylode_lib::engine::process::carry_admission(|| {
+                                scope.spawn(waylode_core::engine::process::carry_admission(|| {
                                     provision_worktree_devmap_zero_copy(
                                         &family.anchor,
                                         &family.worktree,
@@ -1387,7 +1387,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 let (prog, prog_args): (&str, [&str; 2]) = ("cmd", ["/C", cmd_str.as_str()]);
                 let mut guard_argv = vec![prog];
                 guard_argv.extend_from_slice(&prog_args);
-                waylode_lib::harness::guard_command(&worktree_path, &guard_argv)?;
+                waylode_core::harness::guard_command(&worktree_path, &guard_argv)?;
                 let output = capture_command(
                     prog,
                     &prog_args,
@@ -1436,7 +1436,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             zero_copy,
             devmap_mode,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let worktrees = list_worktrees(&repo).map_err(CommandError::into_message)?;
             if let Some(wt) = worktrees
@@ -1462,7 +1462,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     .ok_or_else(|| "invalid target path".to_string())?;
                 let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
                 let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                waylode_lib::harness::guard_command(&repo, &argv_refs)?;
+                waylode_core::harness::guard_command(&repo, &argv_refs)?;
                 let selection = CacheSelection::default();
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
                 let created = add_worktree_with_devmap(
@@ -1498,11 +1498,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             devmap_mode,
             include_venv,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &worktree).map_err(CommandError::into_message)?;
-            waylode_lib::harness::guard_command(&repo, &["git", "worktree", "list"])?;
+            waylode_core::harness::guard_command(&repo, &["git", "worktree", "list"])?;
             let selection = CacheSelection {
                 include_virtualenvs: include_venv,
                 ..Default::default()
@@ -1513,10 +1513,10 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let (cache_res, devmap_res) = std::thread::scope(|scope| {
                 // New threads start in the process default (background); both
                 // are part of the command the user asked for.
-                let c = scope.spawn(waylode_lib::engine::process::carry_admission(|| {
+                let c = scope.spawn(waylode_core::engine::process::carry_admission(|| {
                     clone_ignored_caches(anchor, target, &selection)
                 }));
-                let d = scope.spawn(waylode_lib::engine::process::carry_admission(|| {
+                let d = scope.spawn(waylode_core::engine::process::carry_admission(|| {
                     match effective_mode {
                         CliDevmapMode::Stacked => {
                             provision_worktree_devmap_zero_copy(anchor, target).map(Some)
@@ -1588,7 +1588,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             })))
         }
         Subcommand::CompileOverlay { worktree } => {
-            waylode_lib::repository_trust::require(Path::new(&worktree))
+            waylode_core::repository_trust::require(Path::new(&worktree))
                 .map_err(CommandError::into_message)?;
             let report = sync_worktree_overlay(&worktree).map_err(CommandError::into_message)?;
             let stack_lease = devmap_query::stacked::StackLease::read_from(
@@ -1603,7 +1603,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }))
         }
         Subcommand::ExpandCone { repo, paths } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
@@ -1617,7 +1617,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }))
         }
         Subcommand::Status { repo } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let worktrees = list_worktrees(&repo).map_err(CommandError::into_message)?;
             let lanes = list_lanes(&repo).map_err(CommandError::into_message)?;
@@ -1683,7 +1683,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             files,
             symbols,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let (claim, claim_conflicts) = register_or_update_lane_with_conflicts(
                 &repo,
@@ -1702,7 +1702,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }))
         }
         Subcommand::Release { repo, agent } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let released = release_lane(&repo, &agent).map_err(CommandError::into_message)?;
             Ok(json!({
@@ -1719,7 +1719,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             body,
             branch,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let message = post_message(
                 &repo,
@@ -1741,7 +1741,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             agent,
             since_seq,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let inbox = read_messages(&repo, agent.as_deref(), since_seq)
                 .map_err(CommandError::into_message)?;
@@ -1751,7 +1751,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }))
         }
         Subcommand::Radar { repo } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
             Ok(json!({
@@ -1764,7 +1764,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             branch,
             target,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
@@ -1791,7 +1791,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             message,
             remove_wt,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let res = merge_worktree_pipeline(
                 &repo,
@@ -1811,7 +1811,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             force,
             reap,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
@@ -1850,7 +1850,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 if prunable {
                     let remove_argv = remove_worktree_argv(&wt.path, force);
                     let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-                    waylode_lib::harness::guard_command(&repo, &remove_refs)?;
+                    waylode_core::harness::guard_command(&repo, &remove_refs)?;
                     if reap {
                         let r = reap_processes_in_dir(Path::new(&wt.path), dry_run)
                             .map_err(CommandError::into_message)?;
@@ -1881,7 +1881,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             rustc_wrapper,
             cargo_args,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let wt_lookup = worktree.as_deref().unwrap_or(&repo);
             let family =
@@ -1896,7 +1896,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             for arg in &cargo_args {
                 guard_argv.push(arg.as_str());
             }
-            waylode_lib::harness::guard_command(wt_str, &guard_argv)?;
+            waylode_core::harness::guard_command(wt_str, &guard_argv)?;
 
             let cache_dir = resolve_build_cache_dir(&family.worktree)?;
             let cache_dir_str = cache_dir
@@ -2007,7 +2007,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             prune,
             max_bytes,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
@@ -2034,7 +2034,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 proposal_id,
                 verified,
             } = *camp;
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
@@ -2194,7 +2194,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             message,
             verify_in_scratch,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
@@ -2210,11 +2210,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     .and_then(|d| d.base.map(|(n, _)| n))
                     .unwrap_or_else(|| "main".to_string()),
             };
-            waylode_lib::engine::git_writer::validate_ref_name(&target_branch)
+            waylode_core::engine::git_writer::validate_ref_name(&target_branch)
                 .map_err(CommandError::into_message)?;
 
             let target_ref = format!("refs/heads/{target_branch}");
-            let before_oid = waylode_lib::engine::git_cli::git_text(
+            let before_oid = waylode_core::engine::git_cli::git_text(
                 &anchor,
                 &["rev-parse", "--verify", &target_ref],
             )
@@ -2228,7 +2228,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let mut requests = Vec::new();
 
             for (idx, branch) in branches.iter().enumerate() {
-                if waylode_lib::engine::git_writer::validate_ref_name(branch).is_err() {
+                if waylode_core::engine::git_writer::validate_ref_name(branch).is_err() {
                     outcomes[idx] = Some(json!({
                         "branch": branch,
                         "ok": false,
@@ -2246,13 +2246,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     }));
                     continue;
                 }
-                waylode_lib::harness::guard_command(
+                waylode_core::harness::guard_command(
                     anchor_str,
                     &["git", "merge", merge_flag, branch],
                 )?;
 
                 let rev_spec = format!("refs/heads/{branch}^{{commit}}");
-                let source_oid = match waylode_lib::engine::git_cli::git_text(
+                let source_oid = match waylode_core::engine::git_cli::git_text(
                     &anchor,
                     &["rev-parse", "--verify", &rev_spec],
                 ) {
@@ -2268,7 +2268,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     }
                 };
 
-                let mut req = waylode_lib::engine::land_queue::LandRequest::new(
+                let mut req = waylode_core::engine::land_queue::LandRequest::new(
                     &anchor,
                     branch,
                     &target_branch,
@@ -2282,7 +2282,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }
 
             if !requests.is_empty() {
-                let results = waylode_lib::engine::land_queue::global_land_queue()
+                let results = waylode_core::engine::land_queue::global_land_queue()
                     .submit_batch_static(requests);
                 for (idx, res) in queued_indices.into_iter().zip(results) {
                     outcomes[idx] = Some(match res {
@@ -2318,32 +2318,32 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         }),
                         Err(err) => {
                             let (code, paths) = match &err {
-                                waylode_lib::engine::land_queue::LandError::Conflict {
+                                waylode_core::engine::land_queue::LandError::Conflict {
                                     paths,
                                     ..
                                 } => ("conflict", paths.clone()),
-                                waylode_lib::engine::land_queue::LandError::PermissionDenied {
+                                waylode_core::engine::land_queue::LandError::PermissionDenied {
                                     ..
                                 } => ("permission_denied", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::InvalidArgument {
+                                waylode_core::engine::land_queue::LandError::InvalidArgument {
                                     ..
                                 } => ("invalid_argument", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Held { .. } => {
+                                waylode_core::engine::land_queue::LandError::Held { .. } => {
                                     ("held", Vec::new())
                                 }
-                                waylode_lib::engine::land_queue::LandError::CommitHooks {
+                                waylode_core::engine::land_queue::LandError::CommitHooks {
                                     ..
                                 } => ("commit_hooks", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Rejected { .. } => {
+                                waylode_core::engine::land_queue::LandError::Rejected { .. } => {
                                     ("rejected", Vec::new())
                                 }
-                                waylode_lib::engine::land_queue::LandError::CasExhausted {
+                                waylode_core::engine::land_queue::LandError::CasExhausted {
                                     ..
                                 } => ("cas_exhausted", Vec::new()),
-                                waylode_lib::engine::land_queue::LandError::Canceled => {
+                                waylode_core::engine::land_queue::LandError::Canceled => {
                                     ("canceled", Vec::new())
                                 }
-                                waylode_lib::engine::land_queue::LandError::Failed { .. } => {
+                                waylode_core::engine::land_queue::LandError::Failed { .. } => {
                                     ("failed", Vec::new())
                                 }
                             };
@@ -2359,7 +2359,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 }
             }
 
-            let after_oid = waylode_lib::engine::git_cli::git_text(
+            let after_oid = waylode_core::engine::git_cli::git_text(
                 &anchor,
                 &["rev-parse", "--verify", &target_ref],
             )
@@ -2411,14 +2411,14 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             ttl_secs,
             max_per_branch,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
             let anchor = family.anchor;
             match action.as_str() {
                 "list" => {
-                    let report = waylode_lib::engine::land_proposals::list_proposals_report(
+                    let report = waylode_core::engine::land_proposals::list_proposals_report(
                         &anchor,
                         branch.as_deref(),
                     )
@@ -2440,15 +2440,15 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                             .and_then(|d| d.base.map(|(n, _)| n))
                             .unwrap_or_else(|| "main".to_string()),
                     };
-                    let sweeper = waylode_lib::engine::land_proposals::ProposalSweeper::new(
+                    let sweeper = waylode_core::engine::land_proposals::ProposalSweeper::new(
                         Duration::from_secs(
                             ttl_secs
-                                .unwrap_or(waylode_lib::engine::land_proposals::PROPOSAL_TTL_SECS),
+                                .unwrap_or(waylode_core::engine::land_proposals::PROPOSAL_TTL_SECS),
                         ),
                         max_per_branch.unwrap_or(
-                            waylode_lib::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH,
+                            waylode_core::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH,
                         ),
-                        waylode_lib::engine::land_proposals::PROPOSAL_SWEEP_TIMEOUT,
+                        waylode_core::engine::land_proposals::PROPOSAL_SWEEP_TIMEOUT,
                     );
                     let report = sweeper
                         .sweep_branch(&anchor, &target_branch)
@@ -2469,18 +2469,18 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             checkpoint_ref,
             force,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let wt_str = worktree
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&repo);
-            waylode_lib::harness::guard_command(
+            waylode_core::harness::guard_command(
                 &repo,
                 &["git", "read-tree", "--reset", "-u", &checkpoint_ref],
             )?;
-            let restore = waylode_lib::engine::turn_checkpoint::restore_turn_checkpoint(
+            let restore = waylode_core::engine::turn_checkpoint::restore_turn_checkpoint(
                 Path::new(&repo),
                 Path::new(wt_str),
                 &checkpoint_ref,
@@ -2492,9 +2492,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }))
         }
         Subcommand::RefInventory { repo } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
+            waylode_core::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let inventory = waylode_lib::ops::non_standard_ref_inventory(&repo)
+            let inventory = waylode_core::ops::non_standard_ref_inventory(&repo)
                 .map_err(CommandError::into_message)?;
             let summary = if inventory.namespaces.is_empty() {
                 "No non-standard refs found".to_string()
@@ -2532,9 +2532,9 @@ struct SeededRefreshReport {
 /// exits when its command returns, so a background build would die with it),
 /// and keeps the outcome instead of dropping it.
 fn refresh_seeded_inline(path: &str) -> SeededRefreshReport {
-    let outcome = waylode_lib::devmap::live::refresh_seeded_worktree(
+    let outcome = waylode_core::devmap::live::refresh_seeded_worktree(
         path,
-        waylode_lib::devmap::live::SeededRefresh::Inline,
+        waylode_core::devmap::live::SeededRefresh::Inline,
     );
     let kind = outcome.kind();
     SeededRefreshReport {
@@ -2602,9 +2602,9 @@ fn emit_error(json_mode: bool, error: &str) {
 const EXIT_INCOMPLETE: i32 = 3;
 
 fn main() {
-    waylode_lib::engine::process::run_process_as_background();
-    waylode_lib::engine::process::run_process_awaiting_background_budget();
-    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    waylode_core::engine::process::run_process_as_background();
+    waylode_core::engine::process::run_process_awaiting_background_budget();
+    waylode_core::engine::process::run_process_with_shared_spawn_budget();
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (json_mode, cmd) = match parse_cli(&argv) {
@@ -2632,14 +2632,14 @@ fn main() {
         }
     };
 
-    waylode_lib::logging::init();
-    waylode_lib::logging::install_panic_hook();
+    waylode_core::logging::init();
+    waylode_core::logging::install_panic_hook();
     log::info!(
         target: "setup",
         "{}",
-        waylode_lib::limits::raise_open_file_limit().describe()
+        waylode_core::limits::raise_open_file_limit().describe()
     );
-    let signals = waylode_lib::procguard::install_signal_handlers();
+    let signals = waylode_core::procguard::install_signal_handlers();
     if signals.is_armed() {
         log::info!(target: "setup", "{}", signals.describe());
     } else {
@@ -2678,13 +2678,13 @@ fn main() {
         }
     };
 
-    let sweep = waylode_lib::procguard::reap_all(waylode_lib::procguard::CHILD_GRACE);
+    let sweep = waylode_core::procguard::reap_all(waylode_core::procguard::CHILD_GRACE);
     if sweep.is_complete() {
         log::info!(target: "shutdown", "{}", sweep.describe());
     } else {
         log::warn!(target: "shutdown", "{}", sweep.describe());
     }
-    waylode_lib::procguard::exit(exit_code);
+    waylode_core::procguard::exit(exit_code);
 }
 
 #[cfg(test)]
@@ -3003,8 +3003,8 @@ mod tests {
 
     impl SessionTrustGuard {
         fn grant(repo_str: &str) -> Self {
-            let view = waylode_lib::repository_trust::inspect(repo_str).expect("inspect trust");
-            waylode_lib::repository_trust::grant(repo_str, &view.identity, false)
+            let view = waylode_core::repository_trust::inspect(repo_str).expect("inspect trust");
+            waylode_core::repository_trust::grant(repo_str, &view.identity, false)
                 .expect("grant session trust");
             Self(repo_str.to_string())
         }
@@ -3012,7 +3012,7 @@ mod tests {
 
     impl Drop for SessionTrustGuard {
         fn drop(&mut self) {
-            let _ = waylode_lib::repository_trust::revoke(&self.0);
+            let _ = waylode_core::repository_trust::revoke(&self.0);
         }
     }
 
@@ -3210,15 +3210,15 @@ mod tests {
 
         run_git(repo, &["checkout", "-q", "main"]);
         for oid in [&p1_oid, &p2_oid] {
-            waylode_lib::engine::land_proposals::create_proposal(
+            waylode_core::engine::land_proposals::create_proposal(
                 repo,
-                &waylode_lib::engine::land_proposals::CreateProposalRequest {
+                &waylode_core::engine::land_proposals::CreateProposalRequest {
                     branch: "main".to_string(),
                     tip_oid: base_oid.clone(),
                     source_commit_oid: oid.clone(),
                     resolver: "cli-test".to_string(),
                     requested_by: "tester".to_string(),
-                    files: vec![waylode_lib::engine::land_proposals::ProposedFileInput {
+                    files: vec![waylode_core::engine::land_proposals::ProposedFileInput {
                         path: "prop.txt".to_string(),
                         mode: "100644".to_string(),
                         bytes: b"resolved\n".to_vec(),
@@ -3253,14 +3253,14 @@ mod tests {
 
         // 3. checkpoint-restore
         std::fs::write(repo.join("base.txt"), "checkpoint-state\n").unwrap();
-        let cap = waylode_lib::engine::turn_checkpoint::capture_turn_checkpoint(
+        let cap = waylode_core::engine::turn_checkpoint::capture_turn_checkpoint(
             &repo_str,
-            &waylode_lib::engine::turn_checkpoint::CaptureRequest {
-                event: waylode_lib::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            &waylode_core::engine::turn_checkpoint::CaptureRequest {
+                event: waylode_core::engine::turn_checkpoint::TurnEvent::TurnEnd,
                 session_id: Some("cli-sess"),
                 label: Some("cli checkpoint"),
             },
-            &waylode_lib::engine::turn_checkpoint::CaptureConfig::production(),
+            &waylode_core::engine::turn_checkpoint::CaptureConfig::production(),
         );
         let cp_ref = cap.ref_name.expect("checkpoint ref");
 

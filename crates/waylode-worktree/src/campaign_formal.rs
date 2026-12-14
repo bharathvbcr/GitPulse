@@ -1,9 +1,9 @@
 //! Formal state-machine model and runtime invariant verifier for multi-agent
-//! `Waylode` worktree campaigns, re-exported from [`waylode_lib::engine::campaign_formal`]
+//! `Waylode` worktree campaigns, re-exported from [`waylode_core::engine::campaign_formal`]
 //! so the CLI (`waylode-worktree`) and MCP server (`waylode-mcp`) share one
 //! canonical owner.
 
-pub use waylode_lib::engine::campaign_formal::*;
+pub use waylode_core::engine::campaign_formal::*;
 
 // Bounded model-checking harnesses for the Kani Rust Verifier (`cargo kani --manifest-path crates/waylode-worktree/Cargo.toml`).
 #[cfg(kani)]

@@ -1,124 +1,55 @@
-// The headless build (`--no-default-features`) compiles the whole library but not the
-// desktop shell that calls much of it, so a lot is unreachable there by design.
-#![cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]
-#[cfg(test)]
-mod adv_b2073_tests;
-// Unix only: it writes `#!/bin/sh` wrappers and sets `PermissionsExt` modes.
-#[cfg(all(test, unix))]
-mod adv_w3gb2_tests;
-// macOS only: the QoS classes and the `ps -o pri` band readings it asserts are
-// Darwin's, and `pools::current_thread_qos` exists only there.
-pub mod acp;
-#[cfg(all(test, target_os = "macos"))]
-mod adv_w3l2_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod adv_w4b_tests;
-mod agent_connect;
-pub mod agent_env;
-mod agent_mailbox;
-pub mod ai;
-pub mod alerts;
-pub mod analyzer;
+// The desktop shell (`src-tauri`) layers Tauri IPC commands, native windows/menus,
+// and desktop adapters on top of the pure-Rust `waylode-core` crate.
+pub use waylode_core::{
+    acp, agent_env, ai, alerts, analyzer, ci_local, codeintel, daemon, daemon_lock, devmap, diff,
+    docs, engine, env_compat, firebase, github, grants, graph, harness, host_mode, hooks,
+    idle_trim, ingest, insights, ipc_error, isolation, lappi, leak_scan, ledger, limits,
+    listeners, logging, lru_map, markdown, mcp, ndjson, ops, output, pools, procguard, remote,
+    repository_trust, runner, secrets, singleflight, stack, storage, supervisor, syntax, sysload,
+    task_source, tasks, teardown, terminal, tool_capability, tool_config, tool_install, updates,
+    workspace, workspace_registry,
+};
+#[cfg(unix)]
+pub use waylode_core::local_socket;
+
 pub mod browser;
 pub mod campaigns;
-pub mod ci_local;
-pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
-pub(crate) mod coverage_toolchain;
-pub mod daemon;
-pub mod daemon_lock;
-pub(crate) mod deadline;
+#[cfg(feature = "gui")]
+pub mod core_commands;
 #[cfg(feature = "gui")]
 pub mod desktop;
-#[cfg(not(feature = "gui"))]
-#[path = "desktop_headless.rs"]
-pub mod desktop;
-pub mod devmap;
-pub mod diff;
-pub mod docs;
-pub mod engine;
-pub mod env_compat;
-pub mod firebase;
-mod fs_entry;
-pub mod github;
-pub mod grants;
-pub mod graph;
-pub mod harness;
-pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
-// Both builds: `ledger::transcript_fts` checkpoints its WAL through
-// `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
-pub mod idle_trim;
-pub mod ingest;
-pub mod insights;
-pub mod ipc_error;
-pub mod isolation;
-pub mod lappi;
-pub mod leak_scan;
-pub mod ledger;
-pub mod limits;
-pub mod listeners;
-#[cfg(unix)]
-pub mod local_socket;
-pub mod logging;
-pub mod lru_map;
-pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
-pub mod mcp;
-// Declarative mods are a desktop customization surface: the watcher emits to the
-// Tauri webview, and every caller is the desktop shell. Headless builds have no
-// Tauri in the graph (spec 004 T-25).
 #[cfg(feature = "gui")]
 pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
-pub mod ndjson;
-pub mod ops;
-pub mod output;
-mod pools;
-// Linux only: the group-of-one rule it exercises is applied there only, and it
-// reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
-#[cfg(all(test, unix))]
-mod private_group_live_tests;
-pub mod procguard;
-pub mod remote;
-pub mod repository_trust;
-pub(crate) mod rt;
-pub mod runner;
-pub(crate) mod secitem;
-pub mod secrets;
-pub mod singleflight;
-pub mod stack;
-pub mod storage;
-pub mod supervisor;
-pub mod syntax;
-pub mod sysload;
-pub mod task_source;
-pub mod tasks;
-pub mod teardown;
-pub mod terminal;
-#[cfg(test)]
-pub(crate) mod test_support;
-pub mod tool_capability;
-pub mod tool_config;
-pub mod tool_install;
-// The CLI grant path exists only where there is no desktop to grant: the
-// headless build ships it, and the desktop build compiles it for its tests
-// alone, so the shipped app carries no second way to grant trust.
-#[cfg(any(test, not(feature = "gui")))]
-pub mod trust_cli;
-pub mod updates;
-pub mod watcher;
-pub(crate) mod win_private;
+#[cfg(feature = "gui")]
+pub mod terminal_gui;
+#[cfg(feature = "gui")]
+pub mod watcher_gui;
+#[cfg(feature = "gui")]
+pub use watcher_gui as watcher;
+#[cfg(feature = "gui")]
 pub mod workbench;
-pub mod workspace;
-pub mod workspace_registry;
 
 #[cfg(feature = "gui")]
 use commands::*;
+#[cfg(feature = "gui")]
+use core_commands::{
+    cmd_best_of_n_list, cmd_best_of_n_promote, cmd_best_of_n_start, cmd_crash_report_bundle,
+    cmd_crash_report_comment, cmd_crash_report_pending, cmd_crash_report_post,
+    cmd_crash_report_preflight, cmd_crash_report_resolve, cmd_crash_safe_mode_clear,
+    cmd_crash_safe_mode_status, cmd_custom_launchers_list, cmd_custom_launchers_save,
+    cmd_daemon_status, cmd_degraded_subsystems, cmd_diagnostic_log_files,
+    cmd_diagnostic_log_forward, cmd_diagnostic_log_tail, cmd_diagnostic_persisted_log,
+    cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed, cmd_list_trusted_repositories,
+    cmd_mcp_inspector_recent, cmd_transcript_fts_search, cmd_workspace_import_preview,
+};
 #[cfg(feature = "gui")]
 use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
 #[cfg(feature = "gui")]
@@ -126,17 +57,6 @@ use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
     cmd_take_pending_open, cmd_webview_idle_hint,
-};
-#[cfg(feature = "gui")]
-use logging::crash::{
-    cmd_crash_report_bundle, cmd_crash_report_comment, cmd_crash_report_pending,
-    cmd_crash_report_post, cmd_crash_report_preflight, cmd_crash_report_resolve,
-    cmd_crash_safe_mode_clear, cmd_crash_safe_mode_status,
-};
-#[cfg(feature = "gui")]
-use logging::{
-    cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
-    cmd_diagnostic_persisted_log, cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed,
 };
 
 /// The application's Tauri context, generated once.
@@ -249,9 +169,32 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    waylode_core::host_mode::set_desktop_mode();
+    // Register desktop hooks on waylode-core before any subsystem runs.
+    runner::service::set_default_confirm(|title, detail, accept, cancel| {
+        desktop::confirm::confirm_action(title, detail, accept, cancel)
+    });
+    logging::crash::set_safe_mode_hook(|active, reason| {
+        mods::set_safe_mode(active, reason);
+    });
+    workbench::set_external_changes_wake(|| {
+        workbench::external_changes::wake();
+    });
+    #[cfg(target_os = "macos")]
+    teardown::set_pre_teardown_hook(|| {
+        desktop::launch::shutdown();
+    });
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
-    let pool_notes = [pools::install_async_runtime(), pools::install_rayon_pool()];
+    let async_note = match pools::build_async_runtime() {
+        Ok(rt) => {
+            tauri::async_runtime::set(rt.handle().clone());
+            std::mem::forget(rt);
+            None
+        }
+        Err(note) => Some(note),
+    };
+    let pool_notes = [async_note, pools::install_rayon_pool()];
     // Only the app keeps branch churn on disk; agent servers, hooks and test
     // processes, which never reach `run()`, keep it in memory.
     engine::churn_store::persist_in_this_process();
@@ -430,7 +373,13 @@ pub fn run() {
             }
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
-            crate::ledger::set_app_handle(app.handle().clone());
+            {
+                use tauri::Emitter as _;
+                let ledger_app = app.handle().clone();
+                crate::ledger::set_appended_emitter(std::sync::Arc::new(move |payload| {
+                    let _ = ledger_app.emit("ledger-appended", payload);
+                }));
+            }
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -461,7 +410,7 @@ pub fn run() {
                 state.attach_terminals(terminals.clone());
                 // Sessions a terminal host kept from an earlier app report
                 // here, and a task run among them is observed again.
-                terminals.bind_app(app.handle());
+                terminal_gui::bind_app(&terminals, app.handle());
                 #[cfg(unix)]
                 {
                     let (handle, runs) = (app.handle().clone(), state.clone());
@@ -480,7 +429,7 @@ pub fn run() {
                     }
                     // Always: the ledger opened unreconciled, and a window
                     // that read it before now would otherwise keep saying so.
-                    terminals.session_ledger().emit_view(app.handle());
+                    terminal_gui::emit_session_ledger_view(terminals.session_ledger(), app.handle());
                 }
                 let ledger_app = app.handle().clone();
                 // Safe mode (a crash loop) leaves what an earlier session held
@@ -509,7 +458,7 @@ pub fn run() {
                             // opened unreconciled, so a window that read it
                             // before now shows "could not check" until it is
                             // told otherwise, and a failed reconcile must say so.
-                            terminals.session_ledger().emit_view(&ledger_app);
+                            terminal_gui::emit_session_ledger_view(terminals.session_ledger(), &ledger_app);
                         }
                         match state.reconcile_stale_runs() {
                         Ok(0) => {}
@@ -549,11 +498,14 @@ pub fn run() {
                 app.manage(awake);
             }
             {
-                use tauri::Manager as _;
-                harness::steward::install(
-                    app.handle(),
+                use tauri::{Emitter as _, Manager as _};
+                let steward_app = app.handle().clone();
+                harness::steward::install_with_emitter(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                     app.state::<watcher::WatcherState>().inner().clone(),
+                    std::sync::Arc::new(move |status| {
+                        let _ = steward_app.emit("manvi-steward-status", status);
+                    }),
                 );
                 // The tab watches, and watches the app keeps on the worktrees
                 // its insights and collision answers read, may vouch that a
@@ -584,8 +536,19 @@ pub fn run() {
                     }
                 }
             }
-            crate::tool_install::set_app_handle(app.handle().clone());
-            crate::devmap::set_build_progress_handle(app.handle().clone());
+            {
+                use tauri::Emitter as _;
+                let tool_app = app.handle().clone();
+                crate::tool_install::set_progress_emitter(std::sync::Arc::new(move |progress| {
+                    let _ = tool_app.emit("external-tool-install-progress", progress);
+                }));
+                let devmap_app = app.handle().clone();
+                crate::devmap::diagnostics::set_progress_emitter(std::sync::Arc::new(
+                    move |progress| {
+                        let _ = devmap_app.emit("devmap-build-progress", progress);
+                    },
+                ));
+            }
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
@@ -848,7 +811,7 @@ pub fn run() {
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,
-            repository_trust::cmd_list_trusted_repositories,
+            cmd_list_trusted_repositories,
             cmd_inspect_trusted_folder,
             cmd_grant_trusted_folder,
             cmd_list_trusted_folders,
@@ -1083,8 +1046,8 @@ pub fn run() {
             cmd_mods_safe_mode,
             cmd_config_export,
             cmd_config_import,
-            supervisor::cmd_degraded_subsystems,
-            daemon_lock::cmd_daemon_status,
+            cmd_degraded_subsystems,
+            cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,
             cmd_forge_load_context,
@@ -1115,17 +1078,17 @@ pub fn run() {
             cmd_get_cloud_vms_config,
             cmd_save_cloud_vms_config,
             // Wave-3 endpoints (12)
-            tool_config::cmd_custom_launchers_list,
-            tool_config::cmd_custom_launchers_save,
-            engine::best_of_n::cmd_best_of_n_list,
-            engine::best_of_n::cmd_best_of_n_start,
-            engine::best_of_n::cmd_best_of_n_promote,
+            cmd_custom_launchers_list,
+            cmd_custom_launchers_save,
+            cmd_best_of_n_list,
+            cmd_best_of_n_start,
+            cmd_best_of_n_promote,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
-            ledger::transcript_fts::cmd_transcript_fts_search,
-            mcp::inspector::cmd_mcp_inspector_recent,
-            workspace::importers::cmd_workspace_import_preview,
+            cmd_transcript_fts_search,
+            cmd_mcp_inspector_recent,
+            cmd_workspace_import_preview,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,
