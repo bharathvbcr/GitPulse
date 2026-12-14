@@ -5490,6 +5490,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+        // Emit the unified worktree runtime profile (`PORT`, `COMPOSE_PROJECT_NAME`,
+        // `RUSTC_WRAPPER`, `WAYLODE_BUILD_CACHE_DIR`, `WAYLODE_WORKTREE_ROOT`,
+        // `CARGO_INCREMENTAL=0`) shared with `waylode-worktree build`.
+        let launch_profile =
+            crate::engine::worktree_supervisor::WorktreeLaunchProfile::for_worktree(&repo, None);
+        for (name, value) in launch_profile.env_pairs() {
+            cmd.env(name, value);
+        }
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;

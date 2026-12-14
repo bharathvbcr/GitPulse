@@ -3832,9 +3832,7 @@ pub fn add_worktree(
 ) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock_for("add_worktree")?;
 
     validate_target_path(target_path)?;
     if let Some(branch) = new_branch {
@@ -3854,6 +3852,10 @@ pub fn add_worktree(
         try_add_worktree_cow_macos(&repo, target_path, new_branch, start_point, detach)?
     {
         propagate_claude_account_marker(&repo, Path::new(&created_path));
+        let _ = crate::engine::worktree_supervisor::provision_worktree_runtime(
+            Path::new(&created_path),
+            new_branch,
+        );
         return Ok(created_path);
     }
 
@@ -3870,6 +3872,10 @@ pub fn add_worktree(
     }
     git_text(&repo, &args)?;
     propagate_claude_account_marker(&repo, Path::new(target_path));
+    let _ = crate::engine::worktree_supervisor::provision_worktree_runtime(
+        Path::new(target_path),
+        new_branch,
+    );
     Ok(target_path.to_string())
 }
 
@@ -5817,9 +5823,7 @@ pub(crate) fn merge_and_teardown_configured(
     // and refuses, keeping the worktree and branch, when it moved. A candidate
     // check drops the lock for its wait and takes it again before the ref moves.
     let repo_lock = repo_mutation_lock(&repo);
-    let guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = repo_lock.lock_for("merge_and_teardown_worktree")?;
 
     let (integrated, guard) = integrate_branch_locked(
         IntegrateBranchRequest {
@@ -5914,7 +5918,13 @@ pub(crate) fn merge_and_teardown_configured(
             }),
     };
     let (worktree_removed, removal_error, aside) = match removal {
-        Ok(aside) => (true, None, aside),
+        Ok(aside) => {
+            let _ = crate::engine::worktree_supervisor::release_worktree_runtime(
+                &repo,
+                Path::new(&worktree_text),
+            );
+            (true, None, aside)
+        }
         Err(e) => (false, Some(e.into_message()), None),
     };
 
@@ -6361,9 +6371,7 @@ fn integrate_branch_locked<'a>(
                             let verdict = crate::engine::merge_tree::verify_in_scratch(
                                 repo, &candidate, verify, gate,
                             );
-                            guard = repo_lock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard = repo_lock.lock_for("integrate_branch_reacquire")?;
                             verdict.map_err(map_integrate_failure)?;
                             recheck_after_verify(
                                 repo,
@@ -7790,12 +7798,10 @@ pub fn remove_worktree_with(
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
     let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
-    let sweep_problems = sweep_teardown_asides(&repo).notes();
+    let mut sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("remove_worktree")?;
         validate_target_path(target_path)?;
         // The directory is gone but its record is not: a teardown that was
         // cut short after the rename. Finishing it is removing that record;
@@ -7806,6 +7812,13 @@ pub fn remove_worktree_with(
                 Some(Path::new(&plain_path_text(target_path))),
                 None,
             );
+            let reclaim = crate::engine::worktree_supervisor::release_worktree_runtime(
+                &repo,
+                Path::new(&plain_path_text(target_path)),
+            );
+            if let Some(warning) = reclaim.lingering_warning {
+                sweep_problems.push(warning);
+            }
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
@@ -7822,6 +7835,13 @@ pub fn remove_worktree_with(
         Some(Path::new(&plain_path_text(target_path))),
         None,
     );
+    let reclaim = crate::engine::worktree_supervisor::release_worktree_runtime(
+        &repo,
+        Path::new(&plain_path_text(target_path)),
+    );
+    if let Some(warning) = reclaim.lingering_warning {
+        sweep_problems.push(warning);
+    }
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
@@ -7896,9 +7916,7 @@ pub fn lock_worktree(
 ) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock_for("lock_worktree")?;
 
     validate_target_path(target_path)?;
     let mut args: Vec<&str> = vec!["worktree", "lock"];
@@ -7917,9 +7935,7 @@ pub fn lock_worktree(
 pub fn unlock_worktree(repo_path: &str, target_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock_for("unlock_worktree")?;
 
     validate_target_path(target_path)?;
     git_text(&repo, &["worktree", "unlock", target_path])?;
@@ -7930,11 +7946,10 @@ pub fn unlock_worktree(repo_path: &str, target_path: &str) -> Result<(), Command
 pub fn prune_worktree(repo_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock_for("prune_worktree")?;
 
     git_text(&repo, &["worktree", "prune", "--expire", "now"])?;
+    let _ = crate::engine::worktree_supervisor::prune_worktree_runtime(&repo);
     Ok(())
 }
 
@@ -8875,9 +8890,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
 
     let (source_sha, source_wt_path, squashed_sha, final_sha) = {
         let repo_lock = repo_mutation_lock(&anchor);
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock_for("merge_branch_into_target")?;
 
         let entries = read_worktree_entries(&anchor)?;
         let anchor_id = lane_identity(&anchor);
@@ -9445,9 +9458,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
 
     let head_sha = {
         let _repo_lock = repo_mutation_lock(&anchor);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("add_sparse_worktree")?;
 
         let mut add_args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
         if let Some(branch) = new_branch {
@@ -9499,6 +9510,9 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         match setup {
             Ok(sha) => {
                 propagate_claude_account_marker(&repo, target);
+                let _ = crate::engine::worktree_supervisor::provision_worktree_runtime(
+                    target, new_branch,
+                );
                 sha
             }
             Err(err) => {
@@ -18819,9 +18833,7 @@ some-future-field whatever
         );
 
         let repo_lock = repo_mutation_lock(repo);
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock_for("test_integrate_first").unwrap();
         let (outcome, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -18879,9 +18891,7 @@ some-future-field whatever
         let moved_main = rev(repo, "refs/heads/main");
 
         // Retry `integrate_branch_locked` -> detects AlreadyLanded without re-applying or conflicting.
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock_for("test_integrate_retry").unwrap();
         let (retry_outcome, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -18927,9 +18937,7 @@ some-future-field whatever
         let source_oid = rev(repo, "refs/heads/feature-x");
 
         let repo_lock = repo_mutation_lock(repo);
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock_for("test_integrate_revert_first").unwrap();
         let (outcome, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -18956,9 +18964,7 @@ some-future-field whatever
         crate::test_support::git_in(repo, &["revert", "--no-edit", &landed_oid]);
         let revert_oid = rev(repo, "refs/heads/main");
 
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock_for("test_integrate_revert_retry").unwrap();
         let err = match integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,

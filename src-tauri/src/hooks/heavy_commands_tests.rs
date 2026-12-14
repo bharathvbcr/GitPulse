@@ -523,15 +523,21 @@ fn a_build_by_argv_is_leased_whatever_path_named_the_program() {
         let args: Vec<String> = args.into_iter().map(String::from).collect();
         assert!(leased(program, &args), "{program} {args:?} must lease");
     }
-    // Heavy, but not a lease row: a package script is not something this
-    // wrapper is installed in front of, and a test runner has no slot.
-    for (program, args) in [("npm", vec!["test"]), ("vitest", vec!["run"])] {
+    // JS/TS package scripts and test runners are now lease-gated as well.
+    for (program, args) in [
+        ("npm", vec!["test"]),
+        ("bun", vec!["test"]),
+        ("pnpm", vec!["run", "test:unit"]),
+        ("vitest", vec!["run"]),
+        ("jest", vec!["--runInBand"]),
+        ("node", vec!["node_modules/vitest/vitest.mjs", "run"]),
+    ] {
         let args: Vec<String> = args.into_iter().map(String::from).collect();
         assert!(
             classify_argv(program, &args).heavy.is_some(),
             "{program} stays heavy"
         );
-        assert!(!leased(program, &args), "{program} has no lease row");
+        assert!(leased(program, &args), "{program} {args:?} must lease");
     }
 }
 

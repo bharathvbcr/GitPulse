@@ -502,7 +502,21 @@ fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
 }
 
 /// The programs the app links into [`bin_dir`].
-pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
+/// Single source of truth shared with `hooks::lease_wrapper::PROGRAMS`.
+pub const LINKED_PROGRAMS: [&str; 12] = [
+    "cargo",
+    "go",
+    "bun",
+    "npm",
+    "pnpm",
+    "vitest",
+    "jest",
+    "node",
+    "tsc",
+    "pytest",
+    "cmake",
+    "xcodebuild",
+];
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
 /// unverified. It answers from a constant, so this is only ever spent on a

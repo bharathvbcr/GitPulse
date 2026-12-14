@@ -447,6 +447,13 @@ pub fn detect_worktree_routes(worktree_path: &str, branch: Option<&str>) -> Vec<
     PortlessSnapshot::load().detect(worktree_path, branch)
 }
 
+impl PortlessSnapshot {
+    /// Returns all ports currently recorded in this Portless snapshot.
+    pub(crate) fn occupied_ports(&self) -> HashSet<u16> {
+        self.routes.iter().map(|r| r.port).collect()
+    }
+}
+
 /// Filename written inside each provisioned worktree for isolated `PORT` and
 /// `COMPOSE_PROJECT_NAME` environment variables.
 pub const ENV_WORKTREE_FILE: &str = ".env.worktree";

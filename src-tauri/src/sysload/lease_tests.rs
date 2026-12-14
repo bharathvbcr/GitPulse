@@ -255,7 +255,11 @@ fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at(
     assert_eq!(std::fs::read_link(&cargo).unwrap(), hook);
     assert_eq!(std::fs::read_link(&go).unwrap(), hook);
     let leftovers = std::fs::read_dir(bin_dir(config)).unwrap().count();
-    assert_eq!(leftovers, 2, "no temporary link is left behind");
+    assert_eq!(
+        leftovers,
+        LINKED_PROGRAMS.len(),
+        "no temporary link is left behind"
+    );
 }
 
 #[cfg(unix)]
@@ -602,11 +606,15 @@ fn a_hook_that_is_not_a_lease_wrapper_is_never_linked_and_takes_its_stale_links_
     std::fs::copy(&stale, &other).unwrap();
     let refused = ensure_links(&config, &stale).unwrap_err();
     assert!(
-        refused.contains("removed the cargo and go link(s)"),
+        refused.contains(&format!(
+            "removed the {} link(s)",
+            LINKED_PROGRAMS.join(" and ")
+        )),
         "{refused}"
     );
-    assert!(cargo.symlink_metadata().is_err());
-    assert!(bin_dir(&config).join("go").symlink_metadata().is_err());
+    for name in LINKED_PROGRAMS {
+        assert!(bin_dir(&config).join(name).symlink_metadata().is_err());
+    }
 }
 
 #[cfg(unix)]

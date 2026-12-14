@@ -22,6 +22,98 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const REPO_MUTATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_LOCK_META_BYTES: u64 = 4096;
+
+/// Diagnostic metadata recorded inside `<common_git_dir>/gitpulse/mutation.lock`
+/// while a repository mutation lock is held. Older binaries that acquire the
+/// advisory lock without writing JSON remain fully compatible: missing or
+/// unparseable metadata degrades gracefully to `"holder metadata unavailable"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct MutationLockMeta {
+    pub pid: u32,
+    pub operation: String,
+    pub acquired_at_epoch_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+impl MutationLockMeta {
+    fn current(operation: &str) -> Self {
+        let label = operation.trim();
+        Self {
+            pid: std::process::id(),
+            operation: if label.is_empty() {
+                "repo_mutation".to_string()
+            } else {
+                label.to_string()
+            },
+            acquired_at_epoch_ms: now_epoch_ms(),
+        }
+    }
+
+    fn format_detail(&self) -> String {
+        let now = now_epoch_ms();
+        let age_ms = now.saturating_sub(self.acquired_at_epoch_ms);
+        let age_secs = age_ms / 1000;
+        format!(
+            "held by pid {}, operation '{}', age {}s",
+            self.pid, self.operation, age_secs
+        )
+    }
+}
+
+fn write_mutation_lock_meta(file: &mut std::fs::File, meta: &MutationLockMeta) {
+    use std::io::{Seek, SeekFrom, Write};
+    if let Ok(json) = serde_json::to_string(meta) {
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.set_len(0);
+        let _ = file.write_all(json.as_bytes());
+        let _ = file.write_all(b"\n");
+        let _ = file.flush();
+    }
+}
+
+pub(crate) fn read_mutation_lock_meta(lock_path: &Path) -> Option<MutationLockMeta> {
+    use std::io::Read;
+    let file = std::fs::File::open(lock_path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_LOCK_META_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<MutationLockMeta>(trimmed).ok()
+}
+
+fn format_lock_timeout_error(
+    timeout: std::time::Duration,
+    lock_path: Option<&Path>,
+    in_proc_holder: Option<&MutationLockMeta>,
+) -> CommandError {
+    let meta = in_proc_holder
+        .cloned()
+        .or_else(|| lock_path.and_then(read_mutation_lock_meta));
+    let detail = match meta {
+        Some(m) => m.format_detail(),
+        None => "holder metadata unavailable".to_string(),
+    };
+    let path_label = lock_path
+        .map(|p| format!(" {}", p.display()))
+        .unwrap_or_default();
+    CommandError::from(format!(
+        "timed out after {}s waiting for repository mutation lock{} ({})",
+        timeout.as_secs(),
+        path_label,
+        detail
+    ))
+}
 
 /// Exclusive advisory lock on `<common_git_dir>/gitpulse/mutation.lock` held
 /// for the lifetime of a repository mutation alongside the in-process mutex.
@@ -31,20 +123,35 @@ pub(crate) struct AdvisoryFileLock {
 
 impl Drop for AdvisoryFileLock {
     fn drop(&mut self) {
+        // Clear metadata before unlocking so a legacy binary that does not
+        // write JSON never inherits a stale holder attribution.
+        let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
 }
 
 pub(crate) struct RepoMutationLock {
     in_proc: Mutex<()>,
+    holder: Mutex<Option<MutationLockMeta>>,
     cross_proc_path: Option<PathBuf>,
 }
 
 pub(crate) struct RepoMutationGuard<'a> {
+    holder: &'a Mutex<Option<MutationLockMeta>>,
     // Drop the cross-process flock before releasing the in-process mutex so
     // another thread in this process never wakes into a self-contended flock.
     _cross_proc: Option<AdvisoryFileLock>,
     _in_proc: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for RepoMutationGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+    }
 }
 
 const STACKS_SCHEMA_VERSION: u32 = 1;
@@ -95,8 +202,9 @@ fn acquire_mutation_file_lock(
     lock_path: &Path,
     timeout: std::time::Duration,
     deadline: Option<AskerDeadline>,
+    meta: &MutationLockMeta,
 ) -> Result<AdvisoryFileLock, CommandError> {
-    let file = open_mutation_lock_file(lock_path).map_err(|e| {
+    let mut file = open_mutation_lock_file(lock_path).map_err(|e| {
         CommandError::from(format!(
             "cannot open repository mutation lock {}: {e}",
             lock_path.display()
@@ -106,7 +214,10 @@ fn acquire_mutation_file_lock(
     let mut backoff_ms = 1u64;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(AdvisoryFileLock { file }),
+            Ok(()) => {
+                write_mutation_lock_meta(&mut file, meta);
+                return Ok(AdvisoryFileLock { file });
+            }
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(err))
                 if err.kind() == std::io::ErrorKind::Interrupted =>
@@ -124,11 +235,7 @@ fn acquire_mutation_file_lock(
             return Err(OP_DEADLINE_PASSED.into());
         }
         if Instant::now() >= timeout_deadline {
-            return Err(CommandError::from(format!(
-                "timed out after {}s waiting for repository mutation lock {}",
-                timeout.as_secs(),
-                lock_path.display()
-            )));
+            return Err(format_lock_timeout_error(timeout, Some(lock_path), None));
         }
         std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
         backoff_ms = (backoff_ms * 2).min(25);
@@ -136,34 +243,32 @@ fn acquire_mutation_file_lock(
 }
 
 impl RepoMutationLock {
-    pub(crate) fn lock(
+    /// Fallibly acquires the repository mutation lock for `operation` with the
+    /// default 60-second timeout. Never panics or poisons the mutex; timeout
+    /// errors include the current holder's PID, operation label, and age.
+    pub(crate) fn lock_for(&self, operation: &str) -> Result<RepoMutationGuard<'_>, CommandError> {
+        self.lock_for_timeout(operation, REPO_MUTATION_LOCK_TIMEOUT)
+    }
+
+    /// Fallibly acquires the repository mutation lock for `operation` with a
+    /// caller-specified `timeout`.
+    pub(crate) fn lock_for_timeout(
         &self,
-    ) -> Result<RepoMutationGuard<'_>, std::sync::PoisonError<RepoMutationGuard<'_>>> {
-        let (in_proc, poisoned) = match self.in_proc.lock() {
-            Ok(guard) => (guard, false),
-            Err(poison) => (poison.into_inner(), true),
-        };
-        let cross_proc = self.cross_proc_path.as_ref().map(|path| {
-            acquire_mutation_file_lock(path, REPO_MUTATION_LOCK_TIMEOUT, None).unwrap_or_else(|e| {
-                panic!(
-                    "failed to acquire repository mutation lock: {}",
-                    e.message()
-                )
-            })
-        });
-        let guard = RepoMutationGuard {
-            _cross_proc: cross_proc,
-            _in_proc: in_proc,
-        };
-        if poisoned {
-            Err(std::sync::PoisonError::new(guard))
-        } else {
-            Ok(guard)
-        }
+        operation: &str,
+        timeout: std::time::Duration,
+    ) -> Result<RepoMutationGuard<'_>, CommandError> {
+        self.acquire_fallible(operation, timeout, None)
     }
 
     pub(crate) fn try_lock(
         &self,
+    ) -> Result<RepoMutationGuard<'_>, std::sync::TryLockError<RepoMutationGuard<'_>>> {
+        self.try_lock_for("repo_mutation")
+    }
+
+    pub(crate) fn try_lock_for(
+        &self,
+        operation: &str,
     ) -> Result<RepoMutationGuard<'_>, std::sync::TryLockError<RepoMutationGuard<'_>>> {
         let (in_proc, poisoned) = match self.in_proc.try_lock() {
             Ok(guard) => (guard, false),
@@ -172,19 +277,31 @@ impl RepoMutationLock {
                 return Err(std::sync::TryLockError::WouldBlock);
             }
         };
+        let meta = MutationLockMeta::current(operation);
         let cross_proc = match &self.cross_proc_path {
             None => None,
             Some(path) => {
-                let Ok(file) = open_mutation_lock_file(path) else {
+                let Ok(mut file) = open_mutation_lock_file(path) else {
                     return Err(std::sync::TryLockError::WouldBlock);
                 };
                 match file.try_lock() {
-                    Ok(()) => Some(AdvisoryFileLock { file }),
+                    Ok(()) => {
+                        write_mutation_lock_meta(&mut file, &meta);
+                        Some(AdvisoryFileLock { file })
+                    }
                     Err(_) => return Err(std::sync::TryLockError::WouldBlock),
                 }
             }
         };
+        {
+            let mut slot = self
+                .holder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(meta);
+        }
         let guard = RepoMutationGuard {
+            holder: &self.holder,
             _cross_proc: cross_proc,
             _in_proc: in_proc,
         };
@@ -201,7 +318,24 @@ impl RepoMutationLock {
         &self,
         deadline: Option<AskerDeadline>,
     ) -> Result<RepoMutationGuard<'_>, CommandError> {
-        let fallback_deadline = Instant::now() + REPO_MUTATION_LOCK_TIMEOUT;
+        self.lock_asked_for("repo_mutation", deadline)
+    }
+
+    pub(crate) fn lock_asked_for(
+        &self,
+        operation: &str,
+        deadline: Option<AskerDeadline>,
+    ) -> Result<RepoMutationGuard<'_>, CommandError> {
+        self.acquire_fallible(operation, REPO_MUTATION_LOCK_TIMEOUT, deadline)
+    }
+
+    fn acquire_fallible(
+        &self,
+        operation: &str,
+        timeout: std::time::Duration,
+        deadline: Option<AskerDeadline>,
+    ) -> Result<RepoMutationGuard<'_>, CommandError> {
+        let fallback_deadline = Instant::now() + timeout;
         let mut backoff_ms = 1u64;
         let in_proc = loop {
             match self.in_proc.try_lock() {
@@ -211,23 +345,43 @@ impl RepoMutationLock {
                     if deadline.is_some_and(|d| d.has_passed()) {
                         return Err(OP_DEADLINE_PASSED.into());
                     }
-                    if deadline.is_none() && Instant::now() >= fallback_deadline {
-                        return Err("Timed out waiting for repository mutation lock".into());
+                    if Instant::now() >= fallback_deadline {
+                        let current_holder = self
+                            .holder
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        return Err(format_lock_timeout_error(
+                            timeout,
+                            self.cross_proc_path.as_deref(),
+                            current_holder.as_ref(),
+                        ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(25);
                 }
             }
         };
+        let meta = MutationLockMeta::current(operation);
+        let remaining = fallback_deadline.saturating_duration_since(Instant::now());
         let cross_proc = match &self.cross_proc_path {
             None => None,
             Some(path) => Some(acquire_mutation_file_lock(
                 path,
-                REPO_MUTATION_LOCK_TIMEOUT,
+                remaining.max(std::time::Duration::from_millis(1)),
                 deadline,
+                &meta,
             )?),
         };
+        {
+            let mut slot = self
+                .holder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(meta);
+        }
         Ok(RepoMutationGuard {
+            holder: &self.holder,
             _cross_proc: cross_proc,
             _in_proc: in_proc,
         })
@@ -253,6 +407,7 @@ pub(crate) fn repo_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
         .or_insert_with(|| {
             Arc::new(RepoMutationLock {
                 in_proc: Mutex::new(()),
+                holder: Mutex::new(None),
                 cross_proc_path,
             })
         })
@@ -1143,9 +1298,7 @@ impl GitWriter {
         let repo = validate_repo(repo_path)?;
         let paths = literal_paths(&repo, files)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("change_index_with")?;
         let prefix = action.argv();
         let plans = index_chunks(&prefix, &paths);
         let mut verdicts = Vec::with_capacity(plans.len());
@@ -1234,9 +1387,7 @@ impl GitWriter {
     ) -> Result<MovePlan, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("move_path")?;
         let from = from.trim_end_matches('/');
         let to = to.trim_end_matches('/');
         if from.is_empty() || to.is_empty() {
@@ -1332,9 +1483,7 @@ impl GitWriter {
     ) -> Result<DeleteOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("delete_path")?;
         let path = path.trim_end_matches('/');
         // The repository root, in any spelling, is refused by the same check
         // that resolves the target (`./.` and `.//` used to slip past a
@@ -1811,9 +1960,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         Self::validate_identity(name, email)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("set_identity")?;
         for argv in Self::identity_argv(scope, name.trim(), email.trim()) {
             let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
             git_text(&repo, &args)?;
@@ -1840,9 +1987,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         Self::require_identity(&repo)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("commit_with_policy")?;
         guard_staged_secrets(&repo, &[], secrets)?;
         Self::commit_inner(&repo, message, amend)
     }
@@ -1892,9 +2037,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Commit message must not be empty".into());
         }
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("quick_commit_with_policy")?;
         Self::quick_commit_inner(&repo, message, secrets)
     }
 
@@ -1934,9 +2077,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let paths = literal_paths(&repo, files)?;
         Self::require_commit_identity(&repo)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("commit_files")?;
         Self::refuse_if_parked(&repo, "commit selected files")?;
         let mut input = Vec::new();
         for path in &paths {
@@ -2087,9 +2228,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<CheckoutOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("checkout_branch_locked")?;
         let argv = Self::checkout_branch_argv_in(&repo, branch_name)?;
         if let Some(judged) = judged {
             if judged != argv.as_slice() {
@@ -2124,9 +2263,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::checkout_detached_argv(revision)?;
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("checkout_detached")?;
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
         git_text(&repo, &args)?;
         Self::checkout_outcome(&repo)
@@ -2449,8 +2586,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         mutate: impl FnOnce(&mut StacksFile) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         let (stacks_path, lock_path) = Self::stacks_paths(repo)?;
-        let _lock =
-            acquire_mutation_file_lock(&lock_path, std::time::Duration::from_secs(10), None)?;
+        let stack_meta = MutationLockMeta::current("mutate_stacks_file");
+        let _lock = acquire_mutation_file_lock(
+            &lock_path,
+            std::time::Duration::from_secs(10),
+            None,
+            &stack_meta,
+        )?;
         let mut data = Self::read_stacks_file(&stacks_path)?;
         mutate(&mut data)?;
         if data.branches.is_empty() {
@@ -2557,9 +2699,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("create_branch")?;
         let argv = Self::create_branch_argv(branch_name, start_point)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         let resolved_parent = match start_point {
@@ -2599,9 +2739,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("delete_branch")?;
         let argv = Self::delete_branch_argv(branch_name, force)?;
         if force {
             // `-d` leaves these to git's own safety nets; `-D` bypasses them,
@@ -2665,9 +2803,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("rename_branch")?;
         let argv = Self::rename_branch_argv(old_name, new_name)?;
         let all_meta = Self::read_stack_metadata(&repo)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
@@ -2701,9 +2837,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn apply_patch_to_index(repo_path: &str, patch_content: &str) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("apply_patch_to_index")?;
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
@@ -2716,9 +2850,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("execute_rebase_sequence")?;
         validate_oid_or_revision(onto_commit)?;
         if steps.is_empty() {
             return Err("Rebase sequence is empty".into());
@@ -2912,9 +3044,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("fetch")?;
         if let Some(r) = remote {
             crate::engine::remotes::require_configured(&repo, r)?;
             validate_ref_name(r)?;
@@ -3247,9 +3377,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             validate_agent_ref_name(name)?;
         }
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("pull")?;
         // A pull that does not fast-forward records a merge or replays local
         // commits, and either one writes the configured identity.
         Self::refuse_fixture_identity(&repo, false)?;
@@ -3343,9 +3471,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             validate_push_branch(branch)?;
         }
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("push_planned_with_policy")?;
         // The first word that is not a flag is git's repository slot. It is
         // re-checked here, under the lock, so a planned argv that was edited
         // or went stale between plan and run cannot reach an unconfigured
@@ -3380,9 +3506,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("push_tag_with_policy")?;
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
@@ -3423,9 +3547,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         validate_short_ref_name(branch_name)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("merge_branch")?;
         if mode == MergeMode::Squash {
             return Self::squash_merge_locked(&repo, branch_name, gate)
                 .map(|committed| {
@@ -3971,9 +4093,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn restack(repo_path: &str, branch: &str, onto: &str) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = _repo_lock.lock_for("restack")?;
         let _guard = guard;
         let upstream = Self::prepare_restack(&repo, branch, onto, None)?;
         Self::execute_restack(&repo, branch, onto, &upstream)
@@ -3987,9 +4107,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("create_tag")?;
         let argv = Self::create_tag_argv(tag_name, commit_id, message)?;
         // An annotated tag records the configured identity as its tagger.
         if message.is_some() {
@@ -4002,9 +4120,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn delete_tag(repo_path: &str, tag_name: &str) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("delete_tag")?;
         let argv = Self::delete_tag_argv(tag_name)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
@@ -4021,9 +4137,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn discard_changes(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("discard_changes")?;
         let dest = sandbox_join(&repo, file_path)?;
         // Existence before the fact is what separates "untracked file that
         // clean will remove" from a pathspec that never matched anything.
@@ -4062,9 +4176,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("stash_save_with")?;
         options.validate_paths(&repo)?;
         Self::refuse_if_parked(&repo, "stash")?;
         let argv = options.argv(message);
@@ -4171,9 +4283,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("replay")?;
         Self::refuse_if_parked(&repo, subcommand)?;
         // A replayed commit keeps its author but records the configured
         // committer; `--no-commit` records nothing.
@@ -4199,9 +4309,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         validate_oid_or_revision(target)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock_for("reset")?;
         // A reset mid-merge silently abandons the merge's state instead of
         // ending it; the user wants abort, and the banner offers it.
         Self::refuse_if_parked(&repo, "reset")?;
@@ -6472,9 +6580,7 @@ impl GitWriter {
     ) -> Result<usize, CommandError> {
         let repo = validate_repo(repo_path)?;
         let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock_for("prune_op_snapshots")?;
         prune_op_snapshots_locked(&repo, now_secs, max_ops, expiry_secs, None)
     }
 
@@ -6572,9 +6678,7 @@ impl GitWriter {
     ) -> Result<OpUndoOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock_for("undo_op_snapshot_with_gate")?;
 
         if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
             return Err(format!(
@@ -8802,6 +8906,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repo_mutation_lock_timeout_reports_holder_pid_operation_and_age_without_panicking() {
+        let dir = init_repo_with_commit();
+        let repo = repo_path(&dir);
+        let canon = validate_repo(&repo).unwrap();
+        let common = resolve_git_common_dir(&canon).unwrap();
+        let lock_file = common.join("gitpulse").join("mutation.lock");
+
+        let lock = super::repo_mutation_lock(&canon);
+        let guard = lock
+            .lock_for("merge_and_teardown_worktree")
+            .expect("initial acquire");
+
+        let meta = super::read_mutation_lock_meta(&lock_file)
+            .expect("mutation.lock must contain JSON metadata while held");
+        assert_eq!(meta.pid, std::process::id());
+        assert_eq!(meta.operation, "merge_and_teardown_worktree");
+
+        let lock_clone = Arc::clone(&lock);
+        let err = std::thread::spawn(move || {
+            lock_clone
+                .lock_for_timeout("add_worktree", std::time::Duration::from_millis(40))
+                .err()
+        })
+        .join()
+        .expect("waiting thread must not panic")
+        .expect("second acquire must time out");
+
+        let msg = err.message();
+        assert!(
+            msg.contains(&format!("pid {}", std::process::id())),
+            "timeout error must name holder PID: {msg}"
+        );
+        assert!(
+            msg.contains("merge_and_teardown_worktree"),
+            "timeout error must name holder operation: {msg}"
+        );
+        assert!(
+            msg.contains("age "),
+            "timeout error must report lock age: {msg}"
+        );
+
+        drop(guard);
+        assert!(
+            super::read_mutation_lock_meta(&lock_file).is_none(),
+            "mutation.lock metadata must be cleared on drop"
+        );
+
+        // Re-acquiring after a timeout must succeed without mutex poisoning.
+        let _reacquired = lock
+            .lock_for("post_timeout_acquire")
+            .expect("mutex must remain unpoisoned after timeout");
+    }
+
     const MUTATION_LOCK_HOLD_CHILD: &str =
         "engine::git_writer::tests::repo_mutation_lock_hold_child";
     const MUTATION_LOCK_RACE_CHILD: &str =
@@ -8821,7 +8979,9 @@ mod tests {
         crate::test_support::trust_repo(std::path::Path::new(&repo));
         let canon = validate_repo(&repo).expect("valid repo");
         let lock = super::repo_mutation_lock(&canon);
-        let _guard = lock.lock().expect("acquire lock in child");
+        let _guard = lock
+            .lock_for("repo_mutation_lock_hold_child")
+            .expect("acquire lock in child");
         std::fs::write(&ready, b"locked").expect("write ready marker");
         let wait_limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !std::path::Path::new(&release).exists() {
@@ -11293,7 +11453,7 @@ mod tests {
         let canon = local.path().canonicalize().unwrap();
         {
             let lock = repo_mutation_lock(&canon);
-            let _held = lock.lock().unwrap();
+            let _held = lock.lock_for("test_auto_fetch_lock").unwrap();
             let busy = GitWriter::auto_fetch(&repo_path(&local)).unwrap();
             assert!(matches!(busy, AutoFetchOutcome::Skipped { .. }), "{busy:?}");
             assert_eq!(

@@ -187,7 +187,7 @@ fn the_lock_held_past_the_deadline_leaves_no_snapshot_when_it_is_released() {
     let base = Instant::now();
     let canon = validate_repo(&repo).unwrap();
     let lock = repo_mutation_lock(&canon);
-    let held = lock.lock().unwrap();
+    let held = lock.lock_for("test_op_deadline").unwrap();
 
     let asked = {
         let repo = repo.clone();

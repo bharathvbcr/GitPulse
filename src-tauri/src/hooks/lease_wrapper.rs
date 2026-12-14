@@ -60,19 +60,9 @@ pub const LEGACY_POLL_ENV: &str = "GITPULSE_LEASE_POLL_MS";
 pub const ANNOUNCE_ENV: &str = "WAYLODE_LEASE_ANNOUNCE_MS";
 pub const LEGACY_ANNOUNCE_ENV: &str = "GITPULSE_LEASE_ANNOUNCE_MS";
 
-/// Programs the wrapper is installed in front of.
-pub const PROGRAMS: [&str; 10] = [
-    "cargo",
-    "go",
-    "bun",
-    "npm",
-    "pnpm",
-    "vitest",
-    "tsc",
-    "pytest",
-    "cmake",
-    "xcodebuild",
-];
+/// Programs the wrapper is installed in front of (unified with
+/// [`crate::sysload::lease::LINKED_PROGRAMS`]).
+pub use crate::sysload::lease::LINKED_PROGRAMS as PROGRAMS;
 
 fn first_subcommand<'a>(words: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
     let mut skip_next = false;
@@ -172,6 +162,27 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
                 return false;
             }
             first_subcommand(words, &["--config", "-c", "--root", "-r", "--dir"]) != Some("watch")
+        }
+        "jest" => !has_any_flag(
+            words,
+            &[
+                "--version",
+                "-v",
+                "--watch",
+                "-w",
+                "--watchAll",
+                "--listTests",
+                "--showConfig",
+            ],
+        ),
+        "node" => {
+            if has_any_flag(
+                words,
+                &["--version", "-v", "--watch", "-w", "--watchAll", "--ui"],
+            ) {
+                return false;
+            }
+            leased(program, words)
         }
         "tsc" => !has_any_flag(
             words,
@@ -1454,6 +1465,7 @@ mod universal_lease_tests {
 
     #[test]
     fn programs_list_covers_universal_build_tools() {
+        assert_eq!(PROGRAMS, crate::sysload::lease::LINKED_PROGRAMS);
         for prog in [
             "cargo",
             "go",
@@ -1461,6 +1473,8 @@ mod universal_lease_tests {
             "npm",
             "pnpm",
             "vitest",
+            "jest",
+            "node",
             "tsc",
             "pytest",
             "cmake",
@@ -1485,6 +1499,9 @@ mod universal_lease_tests {
             ("pnpm", &["--filter", "web", "test"][..]),
             ("pnpm", &["run", "check"][..]),
             ("vitest", &["run"][..]),
+            ("jest", &["--runInBand"][..]),
+            ("node", &["node_modules/vitest/vitest.mjs", "run"][..]),
+            ("node", &["node_modules/jest/bin/jest.js", "--ci"][..]),
             ("tsc", &["--noEmit"][..]),
             ("pytest", &["tests/unit"][..]),
             ("cmake", &["--build", "build"][..]),
@@ -1505,6 +1522,13 @@ mod universal_lease_tests {
             ("pnpm", &["add", "lodash"][..]),
             ("pnpm", &["--help"][..]),
             ("vitest", &["--watch"][..]),
+            ("jest", &["--watch"][..]),
+            ("jest", &["--watchAll"][..]),
+            ("jest", &["--version"][..]),
+            ("jest", &["--help"][..]),
+            ("node", &["server.js"][..]),
+            ("node", &["--version"][..]),
+            ("node", &["node_modules/vitest/vitest.mjs", "--watch"][..]),
             ("tsc", &["--watch"][..]),
             ("tsc", &["--version"][..]),
             ("pytest", &["--collect-only"][..]),

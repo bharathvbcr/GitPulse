@@ -39,6 +39,14 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod worktree_supervisor;
+
+pub use worktree_supervisor::{
+    port_registry_path, provision_worktree_runtime, prune_worktree_runtime, read_port_registry,
+    release_worktree_runtime, resolve_build_cache_dir, resolve_waylode_rustc_bin,
+    PortRegistryEntry, PortRegistryFile, WorktreeLaunchProfile, WorktreeReclaimReport,
+    ENV_BUILD_CACHE_DIR, ENV_WORKTREE_ROOT, LEGACY_ENV_BUILD_CACHE_DIR, LEGACY_ENV_WORKTREE_ROOT,
+};
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,

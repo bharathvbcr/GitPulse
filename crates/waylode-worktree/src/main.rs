@@ -41,8 +41,7 @@ use waylode_lib::engine::worktree::{
 use waylode_lib::ipc_error::CommandError;
 use waylode_worktree::build_cache::{
     inspect_or_prune_cache, resolve_build_cache_dir, resolve_repo_build_cache_dir,
-    resolve_waylode_rustc_bin, ENV_BUILD_CACHE_DIR, ENV_WORKTREE_ROOT, LEGACY_ENV_BUILD_CACHE_DIR,
-    LEGACY_ENV_WORKTREE_ROOT,
+    resolve_waylode_rustc_bin,
 };
 use waylode_worktree::campaign_formal::{
     audit_repo_campaign, CampaignController, LaneRole, LeaseMode, LeaseScope,
@@ -1920,14 +1919,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let before = inspect_or_prune_cache(&cache_dir, false, None)?;
 
             let cargo_arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
-            let mut env_pairs: Vec<(&str, String)> = vec![
-                ("RUSTC_WRAPPER", wrapper_str.to_string()),
-                (ENV_BUILD_CACHE_DIR, cache_dir_str.to_string()),
-                (LEGACY_ENV_BUILD_CACHE_DIR, cache_dir_str.to_string()),
-                (ENV_WORKTREE_ROOT, wt_str.to_string()),
-                (LEGACY_ENV_WORKTREE_ROOT, wt_str.to_string()),
-                ("CARGO_INCREMENTAL", "0".to_string()),
-            ];
+            let launch_profile =
+                waylode_lib::engine::WorktreeLaunchProfile::for_worktree(&family.worktree, None)
+                    .with_rustc_wrapper(Some(wrapper_path.clone()))
+                    .with_build_cache_dir(Some(cache_dir.clone()));
+            let mut env_pairs: Vec<(&str, String)> = launch_profile.env_pairs();
             for inherited_key in [
                 "RUSTUP_HOME",
                 "CARGO_HOME",

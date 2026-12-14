@@ -226,9 +226,7 @@ pub(crate) fn stash_create_with_gate(
         .into());
     }
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock_for("stash_create")?;
     gate(&["stash", "create"])?;
     stash_create_in(&repo)
 }
@@ -259,9 +257,7 @@ pub(crate) fn apply_oid_with_gate(
         ));
     }
     let lock = repo_mutation_lock(&worktree);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock_for("stash_apply_oid")?;
 
     gate(&["stash", "apply", "--index", oid])?;
     match git_text(&worktree, &["stash", "apply", "--index", oid]) {
@@ -413,10 +409,7 @@ where
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+    let _guard = lock.lock_for("stash_action")?;
     // Re-read the stack under the lock. Anything the caller believed about it
     // is a claim from before it took the lock.
     let entries = list_in(&repo)?;
