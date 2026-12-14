@@ -37,10 +37,17 @@
   import { requestInboxFocus } from "./lib/agents/inboxFocus";
   import { showsDiagnosticsButton } from "./lib/ui/diagnosticsButton";
   import {
+    subscribeDeepLinks,
     subscribeNativeShell,
     syncRecentMenu,
+    takePendingDeepLink,
     takePendingOpen,
+    type DeepLinkRouteSummaryPayload,
   } from "./lib/desktop/nativeShell";
+  import {
+    pendingPrimaryDeepLink,
+    queuePendingPrimaryDeepLink,
+  } from "./lib/desktop/deepLinkPending";
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
   import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
@@ -170,6 +177,7 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadPrimaryDeepLinkModal = () => import("./lib/components/PrimaryDeepLinkModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -1407,6 +1415,32 @@
       shellHandlers,
     );
 
+    const handleIncomingDeepLink = (summary: DeepLinkRouteSummaryPayload) => {
+      if (summary.kind === "labs_grant" && summary.grant_token) {
+        queuePendingPrimaryDeepLink({
+          kind: "labs_grant",
+          token: summary.grant_token,
+          scheme: summary.scheme,
+        });
+      } else if (summary.kind === "referral" && summary.referral_code) {
+        queuePendingPrimaryDeepLink({
+          kind: "referral",
+          code: summary.referral_code,
+          scheme: summary.scheme,
+        });
+      }
+    };
+    const deepLinkListenReady = subscribeDeepLinks(handleIncomingDeepLink).then(
+      (unlisten) => {
+        track(unlisten);
+        void takePendingDeepLink().then((pending) => {
+          if (pending) handleIncomingDeepLink(pending);
+        });
+      },
+      (error) => diagnostics.warn("boot:deep-link", error),
+    );
+    void deepLinkListenReady;
+
     // Sessions ended together by one external signal: say what ended them and
     // offer to resume their Claude conversations.
     const incidentsListenReady = watchIncidents(listen).then(
@@ -2152,6 +2186,9 @@
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
       <PromptModal />
+      {#if $pendingPrimaryDeepLink}
+        <LazyMount load={loadPrimaryDeepLinkModal} name="The deep-link confirmation" />
+      {/if}
     </svelte:boundary>
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>

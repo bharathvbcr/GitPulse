@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Waylode
+GenericName=Agentic Coding Workspace & Git Client
+Comment=Local-first command centre for coding agents, worktrees, code intelligence, and Git
+Exec=waylode %U
+Icon=waylode
+Terminal=false
+Categories=Development;RevisionControl;IDE;
+Keywords=git;worktree;agents;mcp;code;diff;terminal;
+MimeType=x-scheme-handler/waylode;x-scheme-handler/gitpulse;inode/directory;
+StartupNotify=true
+StartupWMClass=waylode

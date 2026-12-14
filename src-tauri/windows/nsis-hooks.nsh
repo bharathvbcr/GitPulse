@@ -109,3 +109,16 @@
   Pop $R1
   Pop $R0
 !macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  ; Register the waylode:// custom URL protocol for the current user so
+  ; browser deep links (labs-grant, referral) launch Waylode.
+  WriteRegStr HKCU "Software\Classes\waylode" "" "URL:Waylode Protocol"
+  WriteRegStr HKCU "Software\Classes\waylode" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\waylode\DefaultIcon" "" "$INSTDIR\waylode.exe,0"
+  WriteRegStr HKCU "Software\Classes\waylode\shell\open\command" "" '"$INSTDIR\waylode.exe" "%1"'
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegKey HKCU "Software\Classes\waylode"
+!macroend

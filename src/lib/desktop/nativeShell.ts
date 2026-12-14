@@ -12,6 +12,17 @@ import {
 } from "./nativeActions";
 import { createListenerTracker } from "../dom/listenerTracker";
 
+export interface DeepLinkRouteSummaryPayload {
+  kind: string;
+  scheme: string;
+  legacy_scheme?: boolean;
+  grant_token?: string | null;
+  referral_code?: string | null;
+  trusted: boolean;
+  trust_required?: boolean;
+  trust_reason?: string | null;
+}
+
 export async function takePendingOpen(): Promise<string | null> {
   if (!isTauri()) return null;
   try {
@@ -19,6 +30,24 @@ export async function takePendingOpen(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+export async function takePendingDeepLink(): Promise<DeepLinkRouteSummaryPayload | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<DeepLinkRouteSummaryPayload | null>("cmd_take_pending_deep_link");
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeDeepLinks(
+  onDeepLink: (summary: DeepLinkRouteSummaryPayload) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return await listen<DeepLinkRouteSummaryPayload>("gitpulse-deep-link", (event) => {
+    if (event.payload) onDeepLink(event.payload);
+  });
 }
 
 export async function syncRecentMenu(paths: string[]): Promise<void> {

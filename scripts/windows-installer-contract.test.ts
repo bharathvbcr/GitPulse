@@ -87,4 +87,26 @@ describe("Windows installer upgrade continuity", () => {
     expect(execUninst).toBeGreaterThan(clearErrors);
     expect(checkNoErrors).toBeGreaterThan(execUninst);
   });
+
+  it("registers the waylode:// URL protocol in NSIS hooks, macOS Info.plist, and Linux desktop entry", () => {
+    const hookText = readFileSync(
+      path.join(REPO_ROOT, "src-tauri", "windows", "nsis-hooks.nsh"),
+      "utf8",
+    );
+    expect(hookText).toContain("!macro NSIS_HOOK_POSTINSTALL");
+    expect(hookText).toContain('WriteRegStr HKCU "Software\\Classes\\waylode" "URL Protocol" ""');
+    expect(hookText).toContain('WriteRegStr HKCU "Software\\Classes\\waylode\\shell\\open\\command"');
+    expect(hookText).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
+    expect(hookText).toContain('DeleteRegKey HKCU "Software\\Classes\\waylode"');
+
+    const plistText = readFileSync(path.join(REPO_ROOT, "src-tauri", "Info.plist"), "utf8");
+    expect(plistText).toContain("<key>CFBundleURLTypes</key>");
+    expect(plistText).toContain("<string>waylode</string>");
+
+    const desktopPath = path.join(REPO_ROOT, "packaging", "linux", "waylode.desktop");
+    expect(existsSync(desktopPath)).toBe(true);
+    const desktopText = readFileSync(desktopPath, "utf8");
+    expect(desktopText).toContain("Exec=waylode %U");
+    expect(desktopText).toContain("x-scheme-handler/waylode;");
+  });
 });
