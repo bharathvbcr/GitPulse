@@ -208,7 +208,21 @@
             ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
             : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
         );
+      } else {
+        toastStore.error(
+          target === "mavi"
+            ? "Could not open Mavi composer with review comments."
+            : "Could not send review comments to agent.",
+        );
       }
+    } catch (error) {
+      toastStore.error(
+        failure(
+          target === "mavi" ? "open" : "send",
+          target === "mavi" ? "Mavi composer" : "review comments to agent",
+          error,
+        ),
+      );
     } finally {
       sendingComments = false;
     }

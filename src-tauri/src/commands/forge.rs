@@ -35,6 +35,58 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
         })
 }
 
+/// Fetch a cursor-paginated page of open GitHub pull requests via `gh api`.
+#[tauri::command(async)]
+pub async fn cmd_github_list_pull_requests(
+    repo_path: String,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::PullRequestInfo>, IpcError> {
+    off_thread(move || {
+        crate::github::list_pull_requests_page(&repo_path, page_token.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Fetch a cursor-paginated page of open GitHub issues via `gh api`.
+#[tauri::command(async)]
+pub async fn cmd_github_list_issues(
+    repo_path: String,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::IssueInfo>, IpcError> {
+    off_thread(move || {
+        crate::github::list_issues_page(&repo_path, page_token.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Fetch a cursor-paginated page of GitHub Actions workflow runs via `gh api`.
+#[tauri::command(async)]
+pub async fn cmd_github_list_runs(
+    repo_path: String,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::WorkflowRunInfo>, IpcError> {
+    off_thread(move || {
+        crate::github::list_workflow_runs_page(&repo_path, page_token.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Fetch a cursor-paginated page of GitHub releases via `gh api`.
+#[tauri::command(async)]
+pub async fn cmd_github_list_releases(
+    repo_path: String,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::ReleaseInfo>, IpcError> {
+    off_thread(move || {
+        crate::github::list_releases_page(&repo_path, page_token.as_deref(), page_size)
+    })
+    .await
+}
+
 /// The workflow-run listing alone, for the live delivery poll.
 ///
 /// One `gh` call where [`cmd_github_context`] makes four, because this one is

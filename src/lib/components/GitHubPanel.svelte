@@ -29,6 +29,18 @@
   import { invoke } from "../ipc/invoke";
   import { readGitHubContext } from "../ipc/githubContext";
   import {
+    listGitHubIssues,
+    listGitHubPullRequests,
+    listGitHubReleases,
+    listGitHubRuns,
+  } from "../github/pagedClient";
+  import {
+    DEFAULT_MAX_ITEMS,
+    DEFAULT_MAX_PAGES,
+    type ResourceStatus,
+  } from "../resources/remoteResource";
+  import ResourcePane from "./ResourcePane.svelte";
+  import {
     FolderGit2,
     GitPullRequest,
     ExternalLink,
@@ -100,7 +112,6 @@
   import { formatError } from "../ui/formatError";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
-  import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
   import DeliveryTimeline from "./DeliveryTimeline.svelte";
@@ -293,16 +304,6 @@
    */
   const compactWfRows = $derived(useCompactRows(visibleWfs.length));
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
-  /** True when a filter is on and has hidden every row that was fetched. */
-  const prsNarrowedToNothing = $derived(
-    (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
-  );
-  const issuesNarrowedToNothing = $derived(
-    (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
-  );
-  const releasesNarrowedToNothing = $derived(
-    (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
-  );
   const prFilterOn = $derived(prFacet !== "all" || prQuery.trim() !== "");
 
   /** When the context on screen was fetched; drives the staleness stamp. */
@@ -429,6 +430,238 @@
     prQuery = "";
   }
 
+  const GITHUB_PAGE_SIZE = 50;
+
+  let prNextCursor = $state<string | null>(null);
+  let prTotalCount = $state<number | null>(null);
+  let prPagesLoaded = $state(1);
+  let prLoadingMore = $state(false);
+  let prPageError = $state<string | null>(null);
+
+  let issueNextCursor = $state<string | null>(null);
+  let issueTotalCount = $state<number | null>(null);
+  let issuePagesLoaded = $state(1);
+  let issueLoadingMore = $state(false);
+  let issuePageError = $state<string | null>(null);
+
+  let runNextCursor = $state<string | null>(null);
+  let runTotalCount = $state<number | null>(null);
+  let runPagesLoaded = $state(1);
+  let runLoadingMore = $state(false);
+  let runPageError = $state<string | null>(null);
+
+  let releaseNextCursor = $state<string | null>(null);
+  let releaseTotalCount = $state<number | null>(null);
+  let releasePagesLoaded = $state(1);
+  let releaseLoadingMore = $state(false);
+  let releasePageError = $state<string | null>(null);
+
+  const prCapReached = $derived(
+    Boolean(ctx?.prs_truncated) &&
+      (prPagesLoaded >= DEFAULT_MAX_PAGES ||
+        (ctx?.pull_requests.length ?? 0) >= DEFAULT_MAX_ITEMS),
+  );
+  const issueCapReached = $derived(
+    Boolean(ctx?.issues_truncated) &&
+      (issuePagesLoaded >= DEFAULT_MAX_PAGES ||
+        (ctx?.issues.length ?? 0) >= DEFAULT_MAX_ITEMS),
+  );
+  const runCapReached = $derived(
+    runsTruncated &&
+      (runPagesLoaded >= DEFAULT_MAX_PAGES || runs.length >= DEFAULT_MAX_ITEMS),
+  );
+  const releaseCapReached = $derived(
+    Boolean(ctx?.releases_truncated) &&
+      (releasePagesLoaded >= DEFAULT_MAX_PAGES ||
+        (ctx?.releases?.length ?? 0) >= DEFAULT_MAX_ITEMS),
+  );
+
+  function syncPaginationFromContext(next: GitHubContext) {
+    prNextCursor = next.prs_truncated ? "2" : null;
+    prTotalCount = next.prs_truncated ? null : next.pull_requests.length;
+    prPagesLoaded = 1;
+    prPageError = null;
+
+    issueNextCursor = next.issues_truncated ? "2" : null;
+    issueTotalCount = next.issues_truncated ? null : next.issues.length;
+    issuePagesLoaded = 1;
+    issuePageError = null;
+
+    runNextCursor = next.runs_truncated ? "2" : null;
+    runTotalCount = next.runs_truncated ? null : next.workflow_runs.length;
+    runPagesLoaded = 1;
+    runPageError = null;
+
+    const releaseCount = next.releases?.length ?? 0;
+    releaseNextCursor = next.releases_truncated ? "2" : null;
+    releaseTotalCount = next.releases_truncated ? null : releaseCount;
+    releasePagesLoaded = 1;
+    releasePageError = null;
+  }
+
+  function mergeUniqueBy<T>(
+    existing: readonly T[],
+    incoming: readonly T[],
+    keyOf: (item: T) => string | number,
+  ): { items: T[]; hitCap: boolean } {
+    const seen = new Set<string | number>();
+    const out: T[] = [];
+    for (const item of existing) {
+      const k = keyOf(item);
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(item);
+      }
+    }
+    for (const item of incoming) {
+      if (out.length >= DEFAULT_MAX_ITEMS) return { items: out, hitCap: true };
+      const k = keyOf(item);
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(item);
+      }
+    }
+    return { items: out, hitCap: out.length >= DEFAULT_MAX_ITEMS && incoming.length > 0 };
+  }
+
+  async function loadMorePrs() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !prNextCursor || prLoadingMore || prCapReached) return;
+    prLoadingMore = true;
+    prPageError = null;
+    try {
+      const page = await listGitHubPullRequests({
+        repoPath: repo,
+        pageToken: prNextCursor,
+        pageSize: GITHUB_PAGE_SIZE,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      const { items, hitCap } = mergeUniqueBy(ctx.pull_requests, page.items, (p) => p.number);
+      prPagesLoaded += 1;
+      const capped = hitCap || prPagesLoaded >= DEFAULT_MAX_PAGES;
+      prNextCursor = !capped && page.next_cursor ? page.next_cursor : null;
+      prTotalCount = page.total_count ?? prTotalCount;
+      ctx = {
+        ...ctx,
+        pull_requests: items,
+        prs_truncated: Boolean(page.truncated) || Boolean(page.next_cursor) || hitCap,
+      };
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) prPageError = formatError(err);
+    } finally {
+      prLoadingMore = false;
+    }
+  }
+
+  async function loadMoreIssues() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !issueNextCursor || issueLoadingMore || issueCapReached) return;
+    issueLoadingMore = true;
+    issuePageError = null;
+    try {
+      const page = await listGitHubIssues({
+        repoPath: repo,
+        pageToken: issueNextCursor,
+        pageSize: GITHUB_PAGE_SIZE,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      const { items, hitCap } = mergeUniqueBy(ctx.issues, page.items, (i) => i.number);
+      issuePagesLoaded += 1;
+      const capped = hitCap || issuePagesLoaded >= DEFAULT_MAX_PAGES;
+      issueNextCursor = !capped && page.next_cursor ? page.next_cursor : null;
+      issueTotalCount = page.total_count ?? issueTotalCount;
+      ctx = {
+        ...ctx,
+        issues: items,
+        issues_truncated: Boolean(page.truncated) || Boolean(page.next_cursor) || hitCap,
+      };
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) issuePageError = formatError(err);
+    } finally {
+      issueLoadingMore = false;
+    }
+  }
+
+  async function loadMoreRuns() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !runNextCursor || runLoadingMore || runCapReached) return;
+    runLoadingMore = true;
+    runPageError = null;
+    try {
+      const page = await listGitHubRuns({
+        repoPath: repo,
+        pageToken: runNextCursor,
+        pageSize: GITHUB_PAGE_SIZE,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      const { items, hitCap } = mergeUniqueBy(runs, page.items, (r) => r.id);
+      runPagesLoaded += 1;
+      const capped = hitCap || runPagesLoaded >= DEFAULT_MAX_PAGES;
+      runNextCursor = !capped && page.next_cursor ? page.next_cursor : null;
+      runTotalCount = page.total_count ?? runTotalCount;
+      liveRuns = null;
+      ctx = {
+        ...ctx,
+        workflow_runs: items,
+        runs_truncated: Boolean(page.truncated) || Boolean(page.next_cursor) || hitCap,
+      };
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) runPageError = formatError(err);
+    } finally {
+      runLoadingMore = false;
+    }
+  }
+
+  async function loadMoreReleases() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !releaseNextCursor || releaseLoadingMore || releaseCapReached) return;
+    releaseLoadingMore = true;
+    releasePageError = null;
+    try {
+      const page = await listGitHubReleases({
+        repoPath: repo,
+        pageToken: releaseNextCursor,
+        pageSize: GITHUB_PAGE_SIZE,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      const { items, hitCap } = mergeUniqueBy(
+        ctx.releases ?? [],
+        page.items,
+        (r) => `${r.tag_name}:${r.name}`,
+      );
+      releasePagesLoaded += 1;
+      const capped = hitCap || releasePagesLoaded >= DEFAULT_MAX_PAGES;
+      releaseNextCursor = !capped && page.next_cursor ? page.next_cursor : null;
+      releaseTotalCount = page.total_count ?? releaseTotalCount;
+      ctx = {
+        ...ctx,
+        releases: items,
+        releases_truncated: Boolean(page.truncated) || Boolean(page.next_cursor) || hitCap,
+      };
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) releasePageError = formatError(err);
+    } finally {
+      releaseLoadingMore = false;
+    }
+  }
+
+  function paneStatus(params: {
+    loading?: boolean;
+    error?: string | null;
+    warning?: string | null;
+    truncated?: boolean;
+    count: number;
+  }): ResourceStatus {
+    if (params.loading && params.count === 0) return "loading";
+    if (params.error && params.count === 0) return "error";
+    if (params.error || params.warning || params.truncated) return "partial";
+    return "ready";
+  }
+
   function emptyContext(error: string): GitHubContext {
     return {
       available: false,
@@ -475,6 +708,7 @@
         return;
       }
       ctx = next;
+      syncPaginationFromContext(next);
       // The full context is the newer read, so the poll's older snapshot must
       // stop superseding it. Without this, a Refresh after a paused poll shows
       // fresh pull requests beside runs from whenever the poll last managed a
@@ -522,6 +756,7 @@
       }
       backgroundError = null;
       ctx = next;
+      syncPaginationFromContext(next);
       liveRuns = null;
       fetchedAt = Date.now();
       velocityNow = Date.now();
@@ -1118,7 +1353,7 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
-  {#if (loading && !ctx) || (workflowsLoading && !workflows)}
+  {#if loading && !ctx}
     <div class="space-y-4">
       <Skeleton variant="card" count={2} />
       <div class="space-y-2 pt-2">
@@ -1169,24 +1404,46 @@
          together in the rail. -->
     <div class="grid grid-cols-1 @4xl:grid-cols-3 gap-5 items-start">
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
-        <section>
-          <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
-            <div class="flex items-center gap-2">
-              {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
-                </span>
-              {/if}
-              <button
-                type="button"
-                class="gp-btn flex items-center gap-1"
-                data-size="sm"
-                aria-expanded={creatingPr}
-                onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
-            </div>
-          </div>
+        <ResourcePane
+          title="Open pull requests"
+          icon={GitPullRequest}
+          framed={false}
+          status={paneStatus({
+            error: ctx.prs_error,
+            warning: prPageError,
+            truncated: Boolean(ctx.prs_truncated),
+            count: ctx.pull_requests.length,
+          })}
+          loadedCount={ctx.pull_requests.length}
+          visibleCount={visiblePrs.length}
+          totalCount={prTotalCount}
+          truncated={Boolean(ctx.prs_truncated)}
+          capReached={prCapReached}
+          hasMore={Boolean(prNextCursor)}
+          loadingMore={prLoadingMore}
+          error={ctx.prs_error ? `Pull request listing unavailable: ${ctx.prs_error}` : null}
+          warning={prPageError}
+          filtered={prFilterOn}
+          emptyTitle={ctx.prs_truncated ? "No open pull requests shown" : "No open pull requests"}
+          filteredEmptyTitle="No pull request matches this filter"
+          filteredEmptyHint="{ctx.pull_requests.length} open pull requests are loaded."
+          truncationHint="Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage."
+          compact
+          testId="github-prs-pane"
+          onRetry={() => void loadAll()}
+          onLoadMore={() => void loadMorePrs()}
+          onClearFilter={clearPrFilter}
+        >
+          {#snippet headerActions()}
+            <button
+              type="button"
+              class="gp-btn flex items-center gap-1"
+              data-size="sm"
+              aria-expanded={creatingPr}
+              onclick={() => (creatingPr = !creatingPr)}
+            ><Plus size={12} /> New pull request</button>
+          {/snippet}
+
           {#if creatingPr && $repoStore.currentPath}
             <PullRequestCreate
               repoPath={$repoStore.currentPath}
@@ -1197,346 +1454,348 @@
               onCancel={() => (creatingPr = false)}
             />
           {/if}
-          {#if ctx.prs_error && ctx.pull_requests.length === 0}
-            <div class="gp-notice" data-tone="unknown" role="status">
-              Pull request listing unavailable: {ctx.prs_error}
-            </div>
-          {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
-            <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
-          {:else if ctx.pull_requests.length === 0}
-            <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
-          {:else}
-            <!-- Median rather than mean: one PR left open for a year should not
-                 become the headline number for the queue. Drafts are excluded
-                 because they are not waiting on anyone. -->
-            <div class="mb-2 text-meta text-textMuted font-mono flex flex-wrap gap-x-3">
-              <span title="Median time the {velocity.considered} non-draft open pull requests have been open">
-                median open {formatAge(velocity.medianOpenHours)}
-              </span>
-              <span title="Median time from opening to the first submitted review, across pull requests that have one">
-                median to first review {formatAge(velocity.medianFirstReviewHours)}
-              </span>
-              <span title="Longest-open non-draft pull request">
-                oldest {formatAge(velocity.oldestOpenHours)}
-              </span>
-            </div>
 
-            <!-- The queue's own counts, as the way into it. "4 awaiting
-                 review" used to be a number the reader then had to go find. -->
-            <div class="mb-2 flex flex-wrap items-center gap-2">
-              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request filter">
-                {#each PR_FACETS as candidate (candidate)}
+          <!-- Median rather than mean: one PR left open for a year should not
+               become the headline number for the queue. Drafts are excluded
+               because they are not waiting on anyone. -->
+          <div class="text-meta text-textMuted font-mono flex flex-wrap gap-x-3">
+            <span title="Median time the {velocity.considered} non-draft open pull requests have been open">
+              median open {formatAge(velocity.medianOpenHours)}
+            </span>
+            <span title="Median time from opening to the first submitted review, across pull requests that have one">
+              median to first review {formatAge(velocity.medianFirstReviewHours)}
+            </span>
+            <span title="Longest-open non-draft pull request">
+              oldest {formatAge(velocity.oldestOpenHours)}
+            </span>
+          </div>
+
+          <!-- The queue's own counts, as the way into it. "4 awaiting
+               review" used to be a number the reader then had to go find. -->
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request filter">
+              {#each PR_FACETS as candidate (candidate)}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={prFacet === candidate}
+                  data-active={prFacet === candidate ? "true" : "false"}
+                  disabled={candidate !== "all" && prCounts[candidate] === 0}
+                  onclick={() => (prFacet = candidate)}
+                  class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
+                >
+                  {#if macos && prFacet === candidate}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-facet" }}
+                      out:sendSelection={{ key: "pr-facet" }}
+                    ></span>
+                  {/if}
+                  <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                </button>
+              {/each}
+            </div>
+            <label class="relative flex-1 min-w-44">
+              <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+              <input
+                class="gp-field w-full pl-7!"
+                type="search"
+                placeholder="Filter by number, title or branch"
+                aria-label="Filter pull requests"
+                bind:value={prQuery}
+              />
+            </label>
+            {#if prFilterOn}
+              <button type="button" class="gp-btn" data-size="sm" onclick={clearPrFilter}>
+                Clear
+              </button>
+            {/if}
+          </div>
+
+          <div class="space-y-2">
+            {#each visiblePrs as pr (pr.number)}
+              <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
+                    <GitPullRequest size={14} class="text-accent shrink-0" />
+                    <span class="truncate">#{pr.number} {pr.title}</span>
+                    <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
+                    {#if pr.is_draft}
+                      <span class="gp-chip" data-tone="neutral">draft</span>
+                    {/if}
+                  </div>
+                  <div class="mt-1 text-meta text-textMuted font-mono">
+                    {pr.head_ref} → {pr.base_ref}
+                    <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
+                    <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      open {formatAge(openHours(pr, velocityNow))}
+                    </span>
+                    {#if hoursToFirstReview(pr) !== null}
+                      <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                        reviewed +{formatAge(hoursToFirstReview(pr))}
+                      </span>
+                    {:else if !pr.is_draft}
+                      <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                    {/if}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={prFacet === candidate}
-                    data-active={prFacet === candidate ? "true" : "false"}
-                    disabled={candidate !== "all" && prCounts[candidate] === 0}
-                    onclick={() => (prFacet = candidate)}
-                    class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
+                    onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                    class="gp-icon-btn hover:text-accent"
+                    aria-expanded={expandedPr === pr.number}
+                    title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
+                    aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for pull request #${pr.number}`}
                   >
-                    {#if macos && prFacet === candidate}
-                      <span
-                        class="gp-liquid-selection gp-gpu"
-                        aria-hidden="true"
-                        in:receiveSelection={{ key: "pr-facet" }}
-                        out:sendSelection={{ key: "pr-facet" }}
-                      ></span>
-                    {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                   </button>
-                {/each}
+                  <button
+                    type="button"
+                    onclick={() => void openPrWorktree(pr.number)}
+                    disabled={prActionsLocked}
+                    class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
+                    aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
+                  >
+                    <FolderGit2 size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => void checkoutPr(pr.number)}
+                    disabled={prActionsLocked}
+                    class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
+                    aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
+                  >
+                    <GitBranch size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => openExternal(pr.url)}
+                    class="gp-icon-btn"
+                    title="Open on GitHub"
+                    aria-label={`Open PR #${pr.number} on GitHub`}
+                  >
+                    <ExternalLink size={14} />
+                  </button>
+                </div>
               </div>
-              <label class="relative flex-1 min-w-44">
-                <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!"
-                  type="search"
-                  placeholder="Filter by number, title or branch"
-                  aria-label="Filter pull requests"
-                  bind:value={prQuery}
+              {#if expandedPr === pr.number && $repoStore.currentPath}
+                <PullRequestDetail
+                  repoPath={$repoStore.currentPath}
+                  number={pr.number}
+                  slug="{ctx.owner}/{ctx.repo}"
+                  locked={prActionsLocked}
+                  onChanged={(message) => void reloadThenNotice(message)}
+                  onCheckedOut={(message) => void checkedOutInPlace(message)}
+                  onWorktreeOpened={(message) => openedInWorktree(message)}
+                  onBusyChange={(busy) => (detailBusy = busy)}
                 />
-              </label>
-              {#if prFilterOn}
-                <button type="button" class="gp-btn" data-size="sm" onclick={clearPrFilter}>
-                  Clear
-                </button>
               {/if}
-            </div>
+              </div>
+            {/each}
+          </div>
+        </ResourcePane>
 
-            {#if prsNarrowedToNothing}
-              <!-- A filter matching nothing is not a repository with no open
-                   pull requests, and must not borrow its wording. -->
-              <EmptyState
-                icon={Search}
-                title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
-                compact
-                action={{ label: "Clear filter", onClick: clearPrFilter }}
-              />
-            {:else}
-              <div class="space-y-2">
-                {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
-                  <div class="flex items-start justify-between gap-3">
+        <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
+          {#snippet children(rowAction)}
+            <ResourcePane
+              title="Open issues"
+              icon={CircleDot}
+              framed={false}
+              status={paneStatus({
+                error: c.issues_error,
+                warning: issuePageError,
+                truncated: Boolean(c.issues_truncated),
+                count: c.issues.length,
+              })}
+              loadedCount={c.issues.length}
+              visibleCount={visibleIssues.length}
+              totalCount={issueTotalCount}
+              truncated={Boolean(c.issues_truncated)}
+              capReached={issueCapReached}
+              hasMore={Boolean(issueNextCursor)}
+              loadingMore={issueLoadingMore}
+              error={c.issues_error ? `Issue listing unavailable: ${c.issues_error}` : null}
+              warning={issuePageError}
+              filtered={Boolean(issueQuery.trim())}
+              emptyTitle={c.issues_truncated ? "No open issues shown" : "No open issues"}
+              filteredEmptyTitle="No issue matches this filter"
+              filteredEmptyHint="{c.issues.length} open issues are loaded."
+              truncationHint="Showing {c.issues.length} issues; more open issues exist. This is not complete coverage."
+              compact
+              testId="github-issues-pane"
+              onRetry={() => void loadAll()}
+              onLoadMore={() => void loadMoreIssues()}
+              onClearFilter={() => (issueQuery = "")}
+            >
+              {#snippet headerActions()}
+                {#if ctx && ctx.issues.length > 3}
+                  <label class="relative w-48">
+                    <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+                    <input
+                      class="gp-field w-full pl-7!" data-size="sm"
+                      type="search"
+                      placeholder="Filter issues"
+                      aria-label="Filter issues"
+                      bind:value={issueQuery}
+                    />
+                  </label>
+                {/if}
+              {/snippet}
+
+              <div class="grid gap-2 @2xl:grid-cols-2">
+                {#each visibleIssues as issue (issue.number)}
+                  <div class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
-                        <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
-                        <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
-                        {#if pr.is_draft}
-                          <span class="gp-chip" data-tone="neutral">draft</span>
-                        {/if}
+                        <CircleDot size={14} class="text-accent shrink-0" />
+                        <span class="truncate">#{issue.number} {issue.title}</span>
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
-                          open {formatAge(openHours(pr, velocityNow))}
-                        </span>
-                        {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
-                            reviewed +{formatAge(hoursToFirstReview(pr))}
-                          </span>
-                        {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                        {issue.author || "unknown author"}
+                        {#if relativeAge(issue.updated_at, clockTick)}
+                          · updated {relativeAge(issue.updated_at, clockTick)}
+                        {/if}
+                        {#if issue.labels.length > 0}
+                          · {issue.labels.slice(0, 4).join(", ")}
                         {/if}
                       </div>
                     </div>
-                    <div class="flex items-center gap-1 shrink-0">
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      {@render rowAction(issue)}
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
-                        class="gp-icon-btn hover:text-accent"
-                        aria-expanded={expandedPr === pr.number}
-                        title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
-                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for pull request #${pr.number}`}
-                      >
-                        {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => void openPrWorktree(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
-                        aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
-                      >
-                        <FolderGit2 size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => void checkoutPr(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
-                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
-                      >
-                        <GitBranch size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => openExternal(pr.url)}
-                        class="gp-icon-btn"
+                        onclick={() => openExternal(issue.url)}
+                        class="gp-icon-btn shrink-0"
                         title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        aria-label={`Open issue #${issue.number} on GitHub`}
                       >
                         <ExternalLink size={14} />
                       </button>
                     </div>
                   </div>
-                  {#if expandedPr === pr.number && $repoStore.currentPath}
-                    <PullRequestDetail
-                      repoPath={$repoStore.currentPath}
-                      number={pr.number}
-                      slug="{ctx.owner}/{ctx.repo}"
-                      locked={prActionsLocked}
-                      onChanged={(message) => void reloadThenNotice(message)}
-                      onCheckedOut={(message) => void checkedOutInPlace(message)}
-                      onWorktreeOpened={(message) => openedInWorktree(message)}
-                      onBusyChange={(busy) => (detailBusy = busy)}
-                    />
-                  {/if}
-                  </div>
                 {/each}
               </div>
-            {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
-            {/if}
-          {/if}
-        </section>
-
-        <section>
-          <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
-            {#if ctx.issues.length > 3}
-              <label class="relative w-48">
-                <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!" data-size="sm"
-                  type="search"
-                  placeholder="Filter issues"
-                  aria-label="Filter issues"
-                  bind:value={issueQuery}
-                />
-              </label>
-            {/if}
-          </div>
-          <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
-            {#snippet children(rowAction)}
-          {#if c.issues_error}
-            <div class="gp-notice" data-tone="unknown" role="status">
-              Issue listing unavailable: {c.issues_error}
-            </div>
-          {:else if c.issues.length === 0 && !c.issues_truncated}
-            <EmptyState icon={CircleDot} title="No open issues" compact />
-          {:else if c.issues.length === 0}
-            <EmptyState icon={CircleDot} title="No open issues shown" compact />
-          {:else if issuesNarrowedToNothing}
-            <EmptyState
-              icon={Search}
-              title="No issue matches this filter"
-              hint="{c.issues.length} open issues are loaded."
-              compact
-              action={{ label: "Clear filter", onClick: () => (issueQuery = "") }}
-            />
-          {:else}
-            <div class="grid gap-2 @2xl:grid-cols-2">
-              {#each visibleIssues as issue (issue.number)}
-                <div class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
-                      <CircleDot size={14} class="text-accent shrink-0" />
-                      <span class="truncate">#{issue.number} {issue.title}</span>
-                    </div>
-                    <div class="mt-1 text-meta text-textMuted font-mono">
-                      {issue.author || "unknown author"}
-                      {#if relativeAge(issue.updated_at, clockTick)}
-                        · updated {relativeAge(issue.updated_at, clockTick)}
-                      {/if}
-                      {#if issue.labels.length > 0}
-                        · {issue.labels.slice(0, 4).join(", ")}
-                      {/if}
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-1.5 shrink-0">
-                    {@render rowAction(issue)}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(issue.url)}
-                      class="gp-icon-btn shrink-0"
-                      title="Open on GitHub"
-                      aria-label={`Open issue #${issue.number} on GitHub`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
-          {/if}
-            {/snippet}
-          </IssueTaskActions>
-        </section>
+            </ResourcePane>
+          {/snippet}
+        </IssueTaskActions>
       </div>
 
       <!-- The CI rail: what can be dispatched, what it produced, and what was
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
-        <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
-          {#if workflows?.error}
-            <div class="gp-notice" data-tone="unknown" role="status">
-              Workflow listing unavailable: {workflows.error}
-            </div>
-          {:else if !workflows}
-            {#if workflowsLoading}
-              <Skeleton variant="text" count={2} height="2.5rem" />
-            {:else}
-              <EmptyState icon={Workflow} title="No Actions workflows" compact />
-            {/if}
-          {:else if workflows.workflows.length === 0}
-            <EmptyState icon={Workflow} title="No Actions workflows" compact />
-          {:else}
-            <div class="flex items-center gap-2 mb-2">
-              <input
-                class="gp-field flex-1 min-w-0"
-                placeholder="branch or tag (dispatch ref)"
-                bind:value={dispatchRef}
-                aria-label="Dispatch ref"
-              />
-            </div>
-            <div class={compactWfRows ? "space-y-1" : "space-y-2"}>
-              {#each visibleWfs as wf (wf.id)}
-                <!-- The compact row tightens padding and leading only. The
-                     path stays on screen at every density because it is the
-                     dispatch selector and the only thing that tells two
-                     workflows with the same `name:` apart. -->
-                <div class="{compactWfRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap {compactWfRows ? 'text-sm leading-tight' : ''}">
-                      <Workflow size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{wf.name}</span>
-                      <span class="gp-chip" data-tone={isWorkflowDispatchable(wf.state) ? "ok" : "neutral"}>
-                        {workflowStateLabel(wf.state)}
-                      </span>
-                    </div>
-                    <div class="{compactWfRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono truncate">{wf.path}</div>
-                  </div>
-                  <button
-                    type="button"
-                    onclick={() => void triggerWorkflow(wf)}
-                    disabled={!isWorkflowDispatchable(wf.state) || triggering || busyRunAction !== null}
-                    class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
-                    title={isWorkflowDispatchable(wf.state)
-                      ? `Dispatch ${wf.name} at ${dispatchRef.trim() || "<ref>"}`
-                      : "Only active workflows can be dispatched"}
-                    aria-label={isWorkflowDispatchable(wf.state)
-                      ? `Dispatch ${wf.name} at ${dispatchRef.trim() || "<ref>"}`
-                      : `Workflow ${wf.name} cannot be dispatched`}
-                  >
-                    <Play size={14} />
-                  </button>
-                </div>
-              {/each}
-            </div>
-            <!-- Reports the fetched count, which is what this control can
-                 actually reveal. Whether the backend capped the listing is a
-                 separate fact, and the notice below still states it. -->
-            <ListPreviewToggle
-              class="mt-2"
-              total={workflows.workflows.length}
-              noun="workflows"
-              bind:expanded={workflowsExpanded}
+        <ResourcePane
+          title="Workflows"
+          icon={Workflow}
+          framed={false}
+          status={paneStatus({
+            loading: workflowsLoading && !workflows,
+            error: workflows?.error,
+            truncated: Boolean(workflows?.truncated),
+            count: workflows?.workflows.length ?? 0,
+          })}
+          loadedCount={workflows?.workflows.length ?? 0}
+          truncated={Boolean(workflows?.truncated)}
+          error={workflows?.error ? `Workflow listing unavailable: ${workflows.error}` : null}
+          emptyTitle="No Actions workflows"
+          truncationHint="Showing {workflows?.workflows.length ?? 0} workflows; more exist."
+          skeletonVariant="text"
+          skeletonCount={2}
+          compact
+          testId="github-workflows-pane"
+          onRetry={() => void loadAll()}
+        >
+          <div class="flex items-center gap-2">
+            <input
+              class="gp-field flex-1 min-w-0"
+              placeholder="branch or tag (dispatch ref)"
+              bind:value={dispatchRef}
+              aria-label="Dispatch ref"
             />
-            {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
-            {/if}
-          {/if}
-        </section>
+          </div>
+          <div class={compactWfRows ? "space-y-1" : "space-y-2"}>
+            {#each visibleWfs as wf (wf.id)}
+              <!-- The compact row tightens padding and leading only. The
+                   path stays on screen at every density because it is the
+                   dispatch selector and the only thing that tells two
+                   workflows with the same `name:` apart. -->
+              <div class="{compactWfRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap {compactWfRows ? 'text-sm leading-tight' : ''}">
+                    <Workflow size={14} class="text-accent shrink-0" />
+                    <span class="truncate">{wf.name}</span>
+                    <span class="gp-chip" data-tone={isWorkflowDispatchable(wf.state) ? "ok" : "neutral"}>
+                      {workflowStateLabel(wf.state)}
+                    </span>
+                  </div>
+                  <div class="{compactWfRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono truncate">{wf.path}</div>
+                </div>
+                <button
+                  type="button"
+                  onclick={() => void triggerWorkflow(wf)}
+                  disabled={!isWorkflowDispatchable(wf.state) || triggering || busyRunAction !== null}
+                  class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                  title={isWorkflowDispatchable(wf.state)
+                    ? `Dispatch ${wf.name} at ${dispatchRef.trim() || "<ref>"}`
+                    : "Only active workflows can be dispatched"}
+                  aria-label={isWorkflowDispatchable(wf.state)
+                    ? `Dispatch ${wf.name} at ${dispatchRef.trim() || "<ref>"}`
+                    : `Workflow ${wf.name} cannot be dispatched`}
+                >
+                  <Play size={14} />
+                </button>
+              </div>
+            {/each}
+          </div>
+          <!-- Reports the fetched count, which is what this control can
+               actually reveal. Whether the backend capped the listing is a
+               separate fact, and the notice below still states it. -->
+          <ListPreviewToggle
+            total={workflows?.workflows.length ?? 0}
+            noun="workflows"
+            bind:expanded={workflowsExpanded}
+          />
+        </ResourcePane>
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
-             produce them, rather than in a section of their own: a Firebase
-             section would be empty for every repository that does not deploy
-             to Firebase, which is the shape the Insights registry already
-             records as a mistake.
-
-             Above the runs and releases, not below them, because those two are
-             the rail's long listings and this is the only one that is a
-             destination. It used to sit last, which on a repository with
-             twenty runs and ten releases meant a section that loads fine was
-             unreachable without scrolling past everything that does not need
-             reading. Both listings now preview, and this sits above them
-             anyway: a reader who expands one should not lose their deploys. -->
+             produce them, rather than in a section of their own. -->
         <FirebasePanel repoPath={$repoStore.currentPath} />
 
-        <section>
-          <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+        <ResourcePane
+          title="Workflow runs"
+          icon={Play}
+          framed={false}
+          status={paneStatus({
+            error: ctx.runs_error,
+            warning: runPageError,
+            truncated: runsTruncated,
+            count: runs.length,
+          })}
+          loadedCount={runs.length}
+          visibleCount={visibleRuns.length}
+          totalCount={runTotalCount}
+          truncated={runsTruncated}
+          capReached={runCapReached}
+          hasMore={Boolean(runNextCursor)}
+          loadingMore={runLoadingMore}
+          error={ctx.runs_error ? `Run listing unavailable: ${ctx.runs_error}` : null}
+          warning={runPageError}
+          filtered={runsThisBranch}
+          emptyTitle="No recent Actions runs"
+          filteredEmptyTitle="No run on this branch"
+          filteredEmptyHint="{runs.length} recent runs are loaded, none of them for {$repoStore.currentBranch}."
+          truncationHint="Showing the {runs.length} most recent runs; older runs exist."
+          compact
+          testId="github-runs-pane"
+          onRetry={() => void loadAll()}
+          onLoadMore={() => void loadMoreRuns()}
+          onClearFilter={() => (runsThisBranch = false)}
+        >
+          {#snippet headerActions()}
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1549,13 +1808,11 @@
                 this branch
               </button>
             {/if}
-          </div>
+          {/snippet}
+
           {#if failureNotice}
-            <!-- Something went red while we were watching. Dismissible, and
-                 never auto-cleared: a notice that disappears on the next poll
-                 is one nobody standing up from their desk will ever see. -->
             <div
-              class="gp-notice mb-2! justify-between"
+              class="gp-notice justify-between"
               data-tone="danger"
               role="status"
             >
@@ -1572,20 +1829,9 @@
               </button>
             </div>
           {/if}
-          <!--
-            Gated on the same list it measures, not on `runs`.
 
-            `DeliveryTimeline` documents an empty `rows` with `checked: true`
-            as a real, measured absence, and says so on screen: "No runs
-            recorded for this repository." Gating on the unfiltered `runs`
-            while measuring `visibleRuns` hands it a filter artifact instead —
-            with runs fetched but none on this branch it would claim none were
-            recorded, directly above the truthful "No run on this branch" that
-            counts them. The filter case already has its own empty state, with
-            an action to clear the filter, so let that one speak alone.
-          -->
           {#if visibleRuns.length > 0}
-            <div class="mb-2 min-w-0">
+            <div class="min-w-0">
               <DeliveryTimeline
                 title="Run duration and outcome"
                 rows={runRows}
@@ -1599,129 +1845,116 @@
               />
             </div>
           {/if}
-          {#if ctx.runs_error && runs.length === 0}
-            <div class="gp-notice" data-tone="unknown" role="status">
-              Run listing unavailable: {ctx.runs_error}
-            </div>
-          {:else if runs.length === 0}
-            <EmptyState icon={Play} title="No recent Actions runs" compact />
-          {:else if visibleRuns.length === 0}
-            <EmptyState
-              icon={Play}
-              title="No run on this branch"
-              hint="{runs.length} recent runs are loaded, none of them for {$repoStore.currentBranch}."
-              compact
-              action={{ label: "Show all runs", onClick: () => (runsThisBranch = false) }}
-            />
-          {:else}
-            <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
-              {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
-                      <Play size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{run.title || run.name}</span>
-                    </div>
-                    <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
-                      {run.name}
-                      {#if run.head_branch}
-                        · {run.head_branch}
-                      {/if}
-                      {#if relativeAge(run.created_at, clockTick)}
-                        · {relativeAge(run.created_at, clockTick)}
-                      {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
-                    </div>
+
+          <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
+            {#each previewedRuns as run (run.id)}
+              <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
+                    <Play size={14} class="text-accent shrink-0" />
+                    <span class="truncate">{run.title || run.name}</span>
                   </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
-                      >
-                        <Square size={13} />
-                      </button>
-                    {:else if canRerunRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
-                      >
-                        <RotateCcw size={13} />
-                      </button>
+                  <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
+                    {run.name}
+                    {#if run.head_branch}
+                      · {run.head_branch}
                     {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
+                    {#if relativeAge(run.created_at, clockTick)}
+                      · {relativeAge(run.created_at, clockTick)}
+                    {/if}
+                    <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
                   </div>
                 </div>
-              {/each}
-            </div>
-            <!-- Counts what this control can actually reveal: the runs left
-                 after the branch filter, not everything fetched. Whether the
-                 backend withheld older runs is a separate fact, and the
-                 notice below still states it. -->
-            <ListPreviewToggle
-              class="mt-2"
-              total={visibleRuns.length}
-              noun="runs"
-              bind:expanded={runsExpanded}
-            />
-          {/if}
-          {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
-          {/if}
-        </section>
-
-        <section>
-          <div class="flex items-center justify-between gap-2 mb-2">
-            <div class="flex items-center gap-2">
-              <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
-              {/if}
-            </div>
-            {#if (ctx.releases?.length ?? 0) > 0}
-              <button
-                type="button"
-                class="gp-chip cursor-pointer"
-                data-tone={latestReleaseOnly ? "accent" : "neutral"}
-                aria-pressed={latestReleaseOnly}
-                onclick={() => (latestReleaseOnly = !latestReleaseOnly)}
-                title="Only releases marked latest"
-              >
-                latest only
-              </button>
-            {/if}
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if canCancelRun(run)}
+                    <button
+                      type="button"
+                      onclick={() => void cancelRun(run)}
+                      disabled={busyRunAction !== null || triggering}
+                      class="gp-icon-btn" data-tone="danger"
+                      title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                      aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                    >
+                      <Square size={13} />
+                    </button>
+                  {:else if canRerunRun(run)}
+                    <button
+                      type="button"
+                      onclick={() => void rerunRun(run)}
+                      disabled={busyRunAction !== null || triggering}
+                      class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                      title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                      aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    onclick={() => openExternal(run.url)}
+                    class="gp-icon-btn"
+                    title="Open workflow run"
+                    aria-label={`Open workflow run ${run.title || run.name}`}
+                  >
+                    <ExternalLink size={14} />
+                  </button>
+                </div>
+              </div>
+            {/each}
           </div>
-          {#if ctx.releases_error}
-            <div class="gp-notice" data-tone="unknown" role="status">
-              Release listing unavailable: {ctx.releases_error}
-            </div>
-          {:else if !ctx.releases || ctx.releases.length === 0}
-            <EmptyState icon={Tag} title="No releases found" compact />
-          {:else if releasesNarrowedToNothing}
-            <EmptyState
-              icon={Tag}
-              title="No latest release found"
-              hint="{ctx.releases.length} releases are loaded, none of them marked latest."
-              compact
-              action={{ label: "Show all releases", onClick: () => (latestReleaseOnly = false) }}
-            />
-          {:else}
+          <ListPreviewToggle
+            total={visibleRuns.length}
+            noun="runs"
+            bind:expanded={runsExpanded}
+          />
+        </ResourcePane>
+
+        <section class="space-y-2">
+          <ResourcePane
+            title="Releases"
+            icon={Tag}
+            framed={false}
+            status={paneStatus({
+              error: ctx.releases_error,
+              warning: releasePageError,
+              truncated: Boolean(ctx.releases_truncated),
+              count: ctx.releases?.length ?? 0,
+            })}
+            loadedCount={ctx.releases?.length ?? 0}
+            visibleCount={visibleReleases.length}
+            totalCount={releaseTotalCount}
+            truncated={Boolean(ctx.releases_truncated)}
+            capReached={releaseCapReached}
+            hasMore={Boolean(releaseNextCursor)}
+            loadingMore={releaseLoadingMore}
+            error={ctx.releases_error ? `Release listing unavailable: ${ctx.releases_error}` : null}
+            warning={releasePageError}
+            filtered={latestReleaseOnly}
+            emptyTitle="No releases found"
+            filteredEmptyTitle="No latest release found"
+            filteredEmptyHint="{ctx.releases?.length ?? 0} releases are loaded, none of them marked latest."
+            truncationHint="Showing {ctx.releases?.length ?? 0} releases; more releases exist."
+            compact
+            testId="github-releases-pane"
+            onRetry={() => void loadAll()}
+            onLoadMore={() => void loadMoreReleases()}
+            onClearFilter={() => (latestReleaseOnly = false)}
+          >
+            {#snippet headerActions()}
+              {#if ctx && (ctx.releases?.length ?? 0) > 0}
+                <button
+                  type="button"
+                  class="gp-chip cursor-pointer"
+                  data-tone={latestReleaseOnly ? "accent" : "neutral"}
+                  aria-pressed={latestReleaseOnly}
+                  onclick={() => (latestReleaseOnly = !latestReleaseOnly)}
+                  title="Only releases marked latest"
+                >
+                  latest only
+                </button>
+              {/if}
+            {/snippet}
+
             <div class="space-y-2">
               {#each visibleReleases as release, i (`${release.tag_name || release.name || "release"}#${i}`)}
                 <div class="gp-card p-3 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
@@ -1764,10 +1997,7 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
-            {/if}
-          {/if}
+          </ResourcePane>
           <ReleasePublish
             releases={ctx.releases ?? []}
             runs={runs}

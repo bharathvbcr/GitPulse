@@ -4,9 +4,12 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
+    clamp_page_size, extract_link_next_url, forge_http_request, lookup_forge_token,
+    validate_cursor_url, validate_https_api_base, ForgeHttpResponse, ForgeIssue, ForgeKind,
     ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    PagedForgeResult,
 };
+use crate::github::ReleaseInfo;
 use crate::ipc_error::CommandError;
 use http::Method;
 use serde::Deserialize;
@@ -52,8 +55,7 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
-        let url = Self::project_endpoint(repo, suffix)?;
+    fn get_page(&self, repo: &ForgeRepoRef, url: Url) -> Result<ForgeHttpResponse, CommandError> {
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref tok) = token {
@@ -72,7 +74,49 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+
+    fn resolve_page_url(
+        repo: &ForgeRepoRef,
+        base_suffix: &str,
+        page_token: Option<&str>,
+        per_page: usize,
+    ) -> Result<Url, CommandError> {
+        if let Some(raw_token) = page_token.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_token.contains("://") {
+                return validate_cursor_url(raw_token, &repo.host);
+            }
+            let page_num = raw_token.parse::<u32>().map_err(|_| {
+                CommandError::from(
+                    "Invalid GitLab pagination cursor: expected page number or HTTPS URL",
+                )
+            })?;
+            if page_num == 0 {
+                return Err(CommandError::from("GitLab page number must be >= 1"));
+            }
+            let sep = if base_suffix.contains('?') { '&' } else { '?' };
+            return Self::project_endpoint(
+                repo,
+                &format!("{base_suffix}{sep}per_page={per_page}&page={page_num}"),
+            );
+        }
+        let sep = if base_suffix.contains('?') { '&' } else { '?' };
+        Self::project_endpoint(repo, &format!("{base_suffix}{sep}per_page={per_page}"))
+    }
+
+    fn extract_next_cursor(repo: &ForgeRepoRef, resp: &ForgeHttpResponse) -> Option<String> {
+        if let Some(next_page) = resp
+            .next_page
+            .as_deref()
+            .filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0))
+        {
+            return Some(next_page.to_string());
+        }
+        resp.link
+            .as_deref()
+            .and_then(extract_link_next_url)
+            .filter(|u| validate_cursor_url(u, &repo.host).is_ok())
     }
 }
 
@@ -84,19 +128,78 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        page_token: Option<&str>,
+        page_size: Option<usize>,
+    ) -> Result<PagedForgeResult<ForgePullRequest>, CommandError> {
+        let per_page = clamp_page_size(page_size, 30);
+        let url =
+            Self::resolve_page_url(repo, "merge_requests?state=opened", page_token, per_page)?;
+        let resp = self.get_page(repo, url)?;
+        let items = parse_gitlab_mrs(&resp.body)?;
+        let next_cursor = Self::extract_next_cursor(repo, &resp);
+        Ok(PagedForgeResult {
+            items,
+            truncated: next_cursor.is_some(),
+            next_cursor,
+            total_count: resp.total_count,
+        })
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        page_token: Option<&str>,
+        page_size: Option<usize>,
+    ) -> Result<PagedForgeResult<ForgePipelineRun>, CommandError> {
+        let per_page = clamp_page_size(page_size, 20);
+        let url = Self::resolve_page_url(repo, "pipelines", page_token, per_page)?;
+        let resp = self.get_page(repo, url)?;
+        let items = parse_gitlab_pipelines(&resp.body)?;
+        let next_cursor = Self::extract_next_cursor(repo, &resp);
+        Ok(PagedForgeResult {
+            items,
+            truncated: next_cursor.is_some(),
+            next_cursor,
+            total_count: resp.total_count,
+        })
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        page_token: Option<&str>,
+        page_size: Option<usize>,
+    ) -> Result<PagedForgeResult<ForgeIssue>, CommandError> {
+        let per_page = clamp_page_size(page_size, 30);
+        let url = Self::resolve_page_url(repo, "issues?state=opened", page_token, per_page)?;
+        let resp = self.get_page(repo, url)?;
+        let items = parse_gitlab_issues(&resp.body)?;
+        let next_cursor = Self::extract_next_cursor(repo, &resp);
+        Ok(PagedForgeResult {
+            items,
+            truncated: next_cursor.is_some(),
+            next_cursor,
+            total_count: resp.total_count,
+        })
+    }
+
+    fn list_releases(
+        &self,
+        repo: &ForgeRepoRef,
+        page_token: Option<&str>,
+        page_size: Option<usize>,
+    ) -> Result<PagedForgeResult<ReleaseInfo>, CommandError> {
+        let per_page = clamp_page_size(page_size, 20);
+        let url = Self::resolve_page_url(repo, "releases", page_token, per_page)?;
+        let resp = self.get_page(repo, url)?;
+        let items = parse_gitlab_releases(&resp.body, &repo.html_url())?;
+        let next_cursor = Self::extract_next_cursor(repo, &resp);
+        Ok(PagedForgeResult {
+            items,
+            truncated: next_cursor.is_some(),
+            next_cursor,
+            total_count: resp.total_count,
+        })
     }
 
     fn post_note(
@@ -203,6 +306,28 @@ struct GitLabNoteRaw {
     body: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitLabReleaseLinks {
+    #[serde(rename = "self", default)]
+    self_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabReleaseRaw {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    released_at: Option<String>,
+    #[serde(default)]
+    upcoming_release: bool,
+    #[serde(rename = "_links", default)]
+    links: Option<GitLabReleaseLinks>,
+}
+
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
@@ -275,6 +400,49 @@ pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError>
         url: None,
         body: raw.body,
     })
+}
+
+pub fn parse_gitlab_releases(
+    bytes: &[u8],
+    base_html_url: &str,
+) -> Result<Vec<ReleaseInfo>, CommandError> {
+    let raw: Vec<GitLabReleaseRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab release JSON: {e}")))?;
+    Ok(raw
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rel)| {
+            let tag = rel.tag_name.trim().to_string();
+            let name = rel
+                .name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tag.clone());
+            let url = rel
+                .links
+                .and_then(|l| l.self_url)
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if tag.is_empty() {
+                        format!("{base_html_url}/-/releases")
+                    } else {
+                        format!(
+                            "{base_html_url}/-/releases/{}",
+                            crate::github::percent_encode_tag(&tag)
+                        )
+                    }
+                });
+            ReleaseInfo {
+                tag_name: tag,
+                name,
+                is_draft: rel.upcoming_release,
+                is_prerelease: rel.upcoming_release,
+                is_latest: idx == 0 && !rel.upcoming_release,
+                published_at: rel.released_at.unwrap_or_default(),
+                created_at: rel.created_at.unwrap_or_default(),
+                url,
+            }
+        })
+        .collect())
 }
 
 fn normalize_gitlab_mr_state(state: &str) -> String {
@@ -381,5 +549,68 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+
+        let releases_json = br#"[
+            {
+                "tag_name": "v2.14.0",
+                "name": "Release v2.14.0",
+                "created_at": "2026-02-18T00:00:00Z",
+                "released_at": "2026-02-18T01:00:00Z",
+                "upcoming_release": false,
+                "_links": {"self": "https://gitlab.com/acme/app/-/releases/v2.14.0"}
+            },
+            {
+                "tag_name": "v2.13.4",
+                "created_at": "2026-02-11T00:00:00Z",
+                "released_at": "2026-02-11T01:00:00Z"
+            }
+        ]"#;
+        let releases = parse_gitlab_releases(releases_json, "https://gitlab.com/acme/app").unwrap();
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].tag_name, "v2.14.0");
+        assert!(releases[0].is_latest);
+        assert_eq!(
+            releases[0].url,
+            "https://gitlab.com/acme/app/-/releases/v2.14.0"
+        );
+        assert_eq!(releases[1].tag_name, "v2.13.4");
+        assert!(!releases[1].is_latest);
+        assert_eq!(
+            releases[1].url,
+            "https://gitlab.com/acme/app/-/releases/v2.13.4"
+        );
+    }
+
+    #[test]
+    fn resolves_gitlab_pagination_cursors_safely() {
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        let page2 =
+            GitLabProvider::resolve_page_url(&repo, "merge_requests?state=opened", Some("2"), 30)
+                .unwrap();
+        assert_eq!(
+            page2.as_str(),
+            "https://gitlab.com/api/v4/projects/acme%2Fapp/merge_requests?state=opened&per_page=30&page=2"
+        );
+        let link_next = GitLabProvider::resolve_page_url(
+            &repo,
+            "releases",
+            Some("https://gitlab.com/api/v4/projects/acme%2Fapp/releases?page=3"),
+            20,
+        )
+        .unwrap();
+        assert!(link_next.as_str().contains("page=3"));
+        assert!(GitLabProvider::resolve_page_url(
+            &repo,
+            "releases",
+            Some("https://evil.example.com/api/v4/projects/acme%2Fapp/releases?page=3"),
+            20,
+        )
+        .is_err());
     }
 }

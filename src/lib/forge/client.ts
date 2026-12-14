@@ -1,6 +1,15 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PullRequestInfo, ReleaseInfo, WorkflowRunInfo } from "../github/types";
+import type { IssueInfo } from "../ops/model";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+
+/** Mirrors Rust `PagedForgeResult<T>` (`src-tauri/src/github/forge/mod.rs`). */
+export interface PagedForgeResult<T> {
+  items: T[];
+  next_cursor: string | null;
+  total_count: number | null;
+  truncated: boolean;
+}
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
@@ -67,6 +76,52 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export interface ForgePageRequest {
+  repo: ForgeRepoRef;
+  pageToken?: string | null;
+  pageSize?: number | null;
+}
+
+export function listForgePullRequests(
+  params: ForgePageRequest,
+): Promise<PagedForgeResult<PullRequestInfo>> {
+  return invoke<PagedForgeResult<PullRequestInfo>>("cmd_forge_list_pull_requests", {
+    repo: params.repo,
+    pageToken: params.pageToken ?? null,
+    pageSize: params.pageSize ?? null,
+  });
+}
+
+export function listForgeIssues(
+  params: ForgePageRequest,
+): Promise<PagedForgeResult<IssueInfo>> {
+  return invoke<PagedForgeResult<IssueInfo>>("cmd_forge_list_issues", {
+    repo: params.repo,
+    pageToken: params.pageToken ?? null,
+    pageSize: params.pageSize ?? null,
+  });
+}
+
+export function listForgePipelines(
+  params: ForgePageRequest,
+): Promise<PagedForgeResult<WorkflowRunInfo>> {
+  return invoke<PagedForgeResult<WorkflowRunInfo>>("cmd_forge_list_pipelines", {
+    repo: params.repo,
+    pageToken: params.pageToken ?? null,
+    pageSize: params.pageSize ?? null,
+  });
+}
+
+export function listForgeReleases(
+  params: ForgePageRequest,
+): Promise<PagedForgeResult<ReleaseInfo>> {
+  return invoke<PagedForgeResult<ReleaseInfo>>("cmd_forge_list_releases", {
+    repo: params.repo,
+    pageToken: params.pageToken ?? null,
+    pageSize: params.pageSize ?? null,
+  });
 }
 
 export function postForgeNote(

@@ -563,12 +563,127 @@ pub async fn cmd_forge_discover(
     off_thread(move || crate::github::forge::discover_forge_remote(&repo_path)).await
 }
 
-/// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket.
+/// Load pull/merge requests, issues, CI pipelines, and releases (page 1) from GitLab or Bitbucket.
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
 ) -> Result<crate::github::GitHubContext, IpcError> {
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+}
+
+/// Fetch a cursor-paginated page of open pull/merge requests from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_pull_requests(
+    repo: crate::github::forge::ForgeRepoRef,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::PullRequestInfo>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        let page = match repo.kind {
+            ForgeKind::GitLab => {
+                GitLabProvider::new().list_pull_requests(&repo, page_token.as_deref(), page_size)?
+            }
+            ForgeKind::Bitbucket => BitbucketProvider::new().list_pull_requests(
+                &repo,
+                page_token.as_deref(),
+                page_size,
+            )?,
+            ForgeKind::GitHub => {
+                return Err(CommandError::plain(
+                    "Use cmd_github_list_pull_requests for GitHub remotes.",
+                ));
+            }
+        };
+        Ok(page.map_items(crate::github::PullRequestInfo::from))
+    })
+    .await
+}
+
+/// Fetch a cursor-paginated page of open issues from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_issues(
+    repo: crate::github::forge::ForgeRepoRef,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::IssueInfo>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        let page = match repo.kind {
+            ForgeKind::GitLab => {
+                GitLabProvider::new().list_issues(&repo, page_token.as_deref(), page_size)?
+            }
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().list_issues(&repo, page_token.as_deref(), page_size)?
+            }
+            ForgeKind::GitHub => {
+                return Err(CommandError::plain(
+                    "Use cmd_github_list_issues for GitHub remotes.",
+                ));
+            }
+        };
+        Ok(page.map_items(crate::github::IssueInfo::from))
+    })
+    .await
+}
+
+/// Fetch a cursor-paginated page of CI pipelines from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_pipelines(
+    repo: crate::github::forge::ForgeRepoRef,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::WorkflowRunInfo>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        let page = match repo.kind {
+            ForgeKind::GitLab => {
+                GitLabProvider::new().list_pipelines(&repo, page_token.as_deref(), page_size)?
+            }
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().list_pipelines(&repo, page_token.as_deref(), page_size)?
+            }
+            ForgeKind::GitHub => {
+                return Err(CommandError::plain(
+                    "Use cmd_github_list_runs for GitHub remotes.",
+                ));
+            }
+        };
+        Ok(page.map_items(crate::github::WorkflowRunInfo::from))
+    })
+    .await
+}
+
+/// Fetch a cursor-paginated page of releases (or Bitbucket tags) from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_releases(
+    repo: crate::github::forge::ForgeRepoRef,
+    page_token: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::forge::PagedForgeResult<crate::github::ReleaseInfo>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => {
+                GitLabProvider::new().list_releases(&repo, page_token.as_deref(), page_size)
+            }
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().list_releases(&repo, page_token.as_deref(), page_size)
+            }
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use cmd_github_list_releases for GitHub remotes.",
+            )),
+        }
+    })
+    .await
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.

@@ -14,6 +14,7 @@ const mockRepo = vi.hoisted(() => ({
   isBare: false,
   probeFailed: false,
   conflicted: false,
+  error: null as string | null,
 }));
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
@@ -42,6 +43,7 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
             ...value,
             currentPath: mockRepo.currentPath,
             isBare: mockRepo.isBare,
+            error: mockRepo.error,
             statuses: statuses(),
             conflictedCount: mockRepo.conflicted ? 1 : 0,
             operation: {
@@ -55,7 +57,13 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
 });
 
 afterEach(() => {
-  Object.assign(mockRepo, { currentPath: null, isBare: false, probeFailed: false, conflicted: false });
+  Object.assign(mockRepo, {
+    currentPath: null,
+    isBare: false,
+    probeFailed: false,
+    conflicted: false,
+    error: null,
+  });
 });
 
 const source = readFileSync(
@@ -235,7 +243,7 @@ describe("WorkView", () => {
     // The one door navigates and leaves a request the Overview pane takes,
     // which scrolls to the editor whether or not the switch remounted it.
     expect(body).toContain("openConflicts();");
-    expect(source.match(/onclick=\{showConflicts\}/g)).toHaveLength(7);
+    expect(source.match(/onclick=\{showConflicts\}/g)).toHaveLength(5);
   });
 
   it("renders a disabled Conflicts action in the header when no repository is open", () => {
@@ -276,12 +284,20 @@ describe("WorkView", () => {
     expect(headerButtonTag).toContain("aria-label=");
     expect(headerButtonTag).toContain("disabled={!$repoStore.currentPath || $repoStore.isBare}");
 
-    const repoButtons = source.match(/data-testid="overview-repo-conflicts-btn"/g);
-    expect(repoButtons).toHaveLength(2);
+    expect(source).not.toContain('data-testid="overview-repo-conflicts-btn"');
     expect(source).toContain("data-testid=\"overview-probe-failed-conflicts-btn\"");
     expect(source).toContain("data-testid=\"work-row-resolve-current\"");
     expect(source).toContain("const { conflictedCount, statuses } = repoStore;");
     expect(source).toContain("conflictsPanelOpen");
+  });
+
+  it("renders top-level errors inside a danger .gp-notice banner", () => {
+    Object.assign(mockRepo, { currentPath: "/repo", error: "git status failed" });
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="overview-error-notice"');
+    expect(body).toContain("gp-notice");
+    expect(body).toContain('data-tone="danger"');
+    expect(body).toContain("git status failed");
   });
 
   it("refreshes when repository status generation changes", () => {

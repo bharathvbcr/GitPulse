@@ -38,7 +38,8 @@
   import { LAYERS } from "../ui/layers";
   import BranchHealthDot from "./BranchHealthDot.svelte";
   import ScrollCue from "./ScrollCue.svelte";
-  import EmptyState from "./EmptyState.svelte";
+  import ResourcePane from "./ResourcePane.svelte";
+  import type { ResourceStatus } from "../resources/remoteResource";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
   import {
@@ -66,7 +67,6 @@
   import { portal } from "../dom/portal";
   import ChurnBar from "./ChurnBar.svelte";
   import {
-    AlertTriangle,
     ChevronDown,
     ChevronRight,
     Cloud,
@@ -507,6 +507,33 @@
     // against a stale offset and left its row clipped at the edge.
     const top = scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX);
     if (top !== null) containerEl.scrollTo({ top });
+  }
+
+  const branchFilterActive = $derived(Boolean(query.trim()) || activeTab !== "all");
+  const branchPaneStatus = $derived<ResourceStatus>(
+    $repoStore.isLoading && $repoStore.branches.length === 0
+      ? "loading"
+      : $repoStore.error && $repoStore.branches.length === 0
+        ? "error"
+        : $repoStore.error || $repoStore.tagsFailed || $repoStore.tagsTruncated
+          ? "partial"
+          : "ready",
+  );
+  const branchPaneWarning = $derived.by(() => {
+    if ($repoStore.error && $repoStore.branches.length > 0) return $repoStore.error;
+    if ($repoStore.tagsFailed) {
+      return "The tag list couldn't be read, so this may not be complete.";
+    }
+    if ($repoStore.tagsTruncated) {
+      return `Showing the newest ${$repoStore.tags.length} tags. Older tags exist and are not listed.`;
+    }
+    return null;
+  });
+
+  function clearBranchFilter() {
+    query = "";
+    debouncedQuery = "";
+    activeTab = "all";
   }
 
   async function submitCreate() {
@@ -1333,19 +1360,6 @@
     </button>
   </div>
 
-  {#if $repoStore.tagsFailed}
-    <!-- An unreadable tag list must not render as "no tags". -->
-    <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-unknown">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>The tag list couldn't be read, so this may not be complete.</span>
-    </p>
-  {:else if $repoStore.tagsTruncated}
-    <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>Showing the newest {$repoStore.tags.length} tags. Older tags exist and are not listed.</span>
-    </p>
-  {/if}
-
   <!-- Search Box -->
   <div class="px-1 {gapBand}">
     <div class="gp-field flex items-center gap-1 px-2! focus-within:border-(--field-focus-edge)">
@@ -1472,9 +1486,27 @@
     onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
     class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
   >
-    {#if allRows.length === 0}
-      <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
-    {:else}
+    <ResourcePane
+      framed={false}
+      showHeader={false}
+      icon={GitBranch}
+      status={branchPaneStatus}
+      loadedCount={$repoStore.branches.length}
+      visibleCount={allRows.length}
+      filtered={branchFilterActive}
+      error={$repoStore.error}
+      warning={branchPaneWarning}
+      emptyTitle="No branches found"
+      emptyHint="Create a branch or open a repository with commits."
+      filteredEmptyTitle={query ? `No branches match "${query}"` : "No branches match this filter"}
+      filteredEmptyHint="Clear the filter to see all branches."
+      skeletonVariant="tree-row"
+      skeletonCount={6}
+      compact
+      testId="branch-list-pane"
+      onRetry={() => void repoStore.refresh()}
+      onClearFilter={clearBranchFilter}
+    >
       <!-- Total Virtual Spacer -->
       <div style="height: {totalHeight}px; position: relative; width: 100%;">
         <!-- Rendered Slice Container -->
@@ -1496,7 +1528,7 @@
           {/each}
         </div>
       </div>
-    {/if}
+    </ResourcePane>
   </div>
   <ScrollCue target={containerEl} axis="y" />
   </div>

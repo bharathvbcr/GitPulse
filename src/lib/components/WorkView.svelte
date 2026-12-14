@@ -602,7 +602,14 @@
 </PageHeader>
 <div class="work-overview gp-page flex flex-col">
   {#if refreshError || navigationError || $repoStore.error}
-    <p role="alert" class="mb-3 w-full text-warn">{refreshError || navigationError || $repoStore.error}</p>
+    <div
+      role="alert"
+      class="gp-notice mb-3 w-full text-meta"
+      data-tone="danger"
+      data-testid="overview-error-notice"
+    >
+      {refreshError || navigationError || $repoStore.error}
+    </div>
   {/if}
 
   <!-- Where the reader is standing. First, because every other row on this
@@ -621,36 +628,9 @@
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          {#if canResolvePrimary}
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-testid="overview-repo-conflicts-btn"
-              onclick={showConflicts}
-            >
-              <GitMerge size={13} /> {RESOLVE}
-            </button>
-          {:else if here && here.staged + here.unstaged > 0}
+          {#if !canResolvePrimary && here && here.staged + here.unstaged > 0}
             <button type="button" class="gp-btn" data-variant="primary" disabled={$repoStore.isLoading || Boolean($repoStore.error)} onclick={reviewChanges}>
               <FileDiff size={13} /> Review changes <ChevronRight size={12} />
-            </button>
-          {/if}
-          {#if here && !canResolvePrimary}
-            <button
-              type="button"
-              class="gp-btn"
-              data-testid="overview-repo-conflicts-btn"
-              title={conflictsBtn[2]}
-              onclick={showConflicts}
-            >
-              <GitMerge size={13} class={retainedDrafts > 0 ? "text-warn" : "text-textMuted"} />
-              {RESOLVE}
-              {#if retainedDrafts > 0}
-                <span class="gp-chip" data-kind="count" data-size="inline" data-tone="warn">
-                  {retainedDrafts}
-                </span>
-              {/if}
             </button>
           {/if}
           <button type="button" class="gp-btn" onclick={() => repoStore.setActiveTab("code", "explorer")}>

@@ -3386,10 +3386,451 @@ fn assemble_github_context(
     }
 }
 
+/// Parses a 1-based page number cursor for GitHub REST pagination (`"1"`..=`"100"`).
+fn parse_github_page_token(page_token: Option<&str>) -> Result<u32, CommandError> {
+    let Some(raw) = page_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1);
+    };
+    let page = raw.parse::<u32>().map_err(|_| {
+        CommandError::from("Invalid GitHub pagination cursor: expected page number")
+    })?;
+    if page == 0 || page > 100 {
+        return Err(CommandError::from(
+            "GitHub pagination page number must be between 1 and 100",
+        ));
+    }
+    Ok(page)
+}
+
+/// Splits `gh api -i` output into `(headers_str, json_body_bytes)`.
+fn split_gh_api_headers_and_body(raw: &[u8]) -> Result<(String, &[u8]), CommandError> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        let headers = String::from_utf8_lossy(&raw[..pos]).into_owned();
+        return Ok((headers, &raw[pos + 4..]));
+    }
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        let headers = String::from_utf8_lossy(&raw[..pos]).into_owned();
+        return Ok((headers, &raw[pos + 2..]));
+    }
+    Err(CommandError::from(
+        "GitHub API response did not contain HTTP headers",
+    ))
+}
+
+fn gh_link_has_next(headers: &str) -> bool {
+    headers.lines().any(|line| {
+        if let Some((name, value)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("link")
+                && forge::extract_link_next_url(value).is_some()
+        } else {
+            false
+        }
+    })
+}
+
+fn capture_gh_api_with_headers(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<(String, Vec<u8>), CommandError> {
+    let mut args: Vec<String> = vec!["api".to_string(), "-i".to_string(), endpoint.to_string()];
+    args.extend(api_host_flags(remote));
+    let out = capture_gh_args(&args, timeout)?;
+    if !out.success {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(CommandError::from(if msg.is_empty() {
+            format!("GitHub API request failed (exit {})", out.status_code)
+        } else {
+            bounded_error(msg)
+        }));
+    }
+    let (headers, body) = split_gh_api_headers_and_body(&out.stdout)?;
+    Ok((headers, body.to_vec()))
+}
+
+fn require_github_remote(repo_path: &str) -> Result<GitHubRepoRef, CommandError> {
+    let gh = probe_gh_cli();
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return Err(CommandError::from(reason));
+    }
+    Ok(remote)
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestUser {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestRepoOwner {
+    #[serde(default)]
+    owner: Option<GhRestUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestPrBranch {
+    #[serde(rename = "ref", default)]
+    git_ref: String,
+    #[serde(default)]
+    repo: Option<GhRestRepoOwner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestPullRequest {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    head: Option<GhRestPrBranch>,
+    #[serde(default)]
+    base: Option<GhRestPrBranch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestLabel {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestIssue {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    labels: Vec<GhRestLabel>,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    user: Option<GhRestUser>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestWorkflowRun {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    run_started_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestWorkflowRunsPage {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflow_runs: Vec<GhRestWorkflowRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+fn parse_github_rest_prs_page(
+    body: &[u8],
+    headers: &str,
+    page: u32,
+    remote: &GitHubRepoRef,
+) -> Result<forge::PagedForgeResult<PullRequestInfo>, CommandError> {
+    let raw: Vec<GhRestPullRequest> = serde_json::from_slice(body)
+        .map_err(|e| CommandError::from(format!("Invalid GitHub PR page JSON: {e}")))?;
+    let items = raw
+        .into_iter()
+        .map(|pr| {
+            let head_owner = pr
+                .head
+                .as_ref()
+                .and_then(|h| h.repo.as_ref())
+                .and_then(|r| r.owner.as_ref())
+                .map(|o| o.login.clone())
+                .unwrap_or_default();
+            let is_cross_repository =
+                !head_owner.is_empty() && !head_owner.eq_ignore_ascii_case(&remote.owner);
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state.to_ascii_uppercase(),
+                head_ref: pr.head.map(|h| h.git_ref).unwrap_or_default(),
+                base_ref: pr.base.map(|b| b.git_ref).unwrap_or_default(),
+                url: pr.html_url,
+                is_draft: pr.draft,
+                ci_status: "unknown".to_string(),
+                created_at: pr.created_at,
+                updated_at: pr.updated_at,
+                review_decision: String::new(),
+                first_review_at: String::new(),
+                is_cross_repository,
+                head_owner,
+            }
+        })
+        .collect();
+    let has_next = gh_link_has_next(headers);
+    Ok(forge::PagedForgeResult {
+        items,
+        next_cursor: has_next.then(|| (page + 1).to_string()),
+        total_count: None,
+        truncated: has_next,
+    })
+}
+
+fn parse_github_rest_issues_page(
+    body: &[u8],
+    headers: &str,
+    page: u32,
+) -> Result<forge::PagedForgeResult<IssueInfo>, CommandError> {
+    let raw: Vec<GhRestIssue> = serde_json::from_slice(body)
+        .map_err(|e| CommandError::from(format!("Invalid GitHub issue page JSON: {e}")))?;
+    let items = raw
+        .into_iter()
+        .filter(|issue| issue.pull_request.is_none())
+        .map(|issue| IssueInfo {
+            number: issue.number,
+            title: sanitize_gh_title(&issue.title),
+            state: issue.state.to_ascii_uppercase(),
+            url: issue.html_url,
+            labels: issue.labels.into_iter().map(|l| l.name).collect(),
+            updated_at: issue.updated_at,
+            author: issue.user.map(|u| u.login).unwrap_or_default(),
+        })
+        .collect();
+    let has_next = gh_link_has_next(headers);
+    Ok(forge::PagedForgeResult {
+        items,
+        next_cursor: has_next.then(|| (page + 1).to_string()),
+        total_count: None,
+        truncated: has_next,
+    })
+}
+
+fn parse_github_rest_runs_page(
+    body: &[u8],
+    headers: &str,
+    page: u32,
+    per_page: usize,
+) -> Result<forge::PagedForgeResult<WorkflowRunInfo>, CommandError> {
+    let raw: GhRestWorkflowRunsPage = serde_json::from_slice(body)
+        .map_err(|e| CommandError::from(format!("Invalid GitHub workflow runs page JSON: {e}")))?;
+    let items: Vec<WorkflowRunInfo> = raw
+        .workflow_runs
+        .into_iter()
+        .map(|run| {
+            let conclusion = run.conclusion.unwrap_or_default();
+            WorkflowRunInfo {
+                id: run.id,
+                name: run.name,
+                title: run.display_title.unwrap_or_default(),
+                outcome: outcome::classify(&run.status, &conclusion),
+                status: run.status,
+                conclusion,
+                head_branch: run.head_branch.unwrap_or_default(),
+                url: run.html_url,
+                created_at: run.created_at.unwrap_or_default(),
+                started_at: run.run_started_at.unwrap_or_default(),
+                updated_at: run.updated_at.unwrap_or_default(),
+                head_sha: run.head_sha.unwrap_or_default(),
+                event: run.event.unwrap_or_default(),
+            }
+        })
+        .collect();
+    let has_next = gh_link_has_next(headers)
+        || raw
+            .total_count
+            .is_some_and(|total| u64::from(page) * (per_page as u64) < total);
+    Ok(forge::PagedForgeResult {
+        items,
+        next_cursor: has_next.then(|| (page + 1).to_string()),
+        total_count: raw.total_count,
+        truncated: has_next,
+    })
+}
+
+fn parse_github_rest_releases_page(
+    body: &[u8],
+    headers: &str,
+    page: u32,
+    base_html_url: &str,
+) -> Result<forge::PagedForgeResult<ReleaseInfo>, CommandError> {
+    let raw: Vec<GhRestRelease> = serde_json::from_slice(body)
+        .map_err(|e| CommandError::from(format!("Invalid GitHub releases page JSON: {e}")))?;
+    let items = raw
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rel)| {
+            let tag = rel.tag_name.trim().to_string();
+            let name = rel
+                .name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tag.clone());
+            let url = rel
+                .html_url
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if tag.is_empty() {
+                        format!("{base_html_url}/releases")
+                    } else {
+                        format!("{base_html_url}/releases/tag/{}", percent_encode_tag(&tag))
+                    }
+                });
+            ReleaseInfo {
+                tag_name: tag,
+                name,
+                is_draft: rel.draft,
+                is_prerelease: rel.prerelease,
+                is_latest: page == 1 && idx == 0 && !rel.draft && !rel.prerelease,
+                published_at: rel.published_at.unwrap_or_default(),
+                created_at: rel.created_at.unwrap_or_default(),
+                url,
+            }
+        })
+        .collect();
+    let has_next = gh_link_has_next(headers);
+    Ok(forge::PagedForgeResult {
+        items,
+        next_cursor: has_next.then(|| (page + 1).to_string()),
+        total_count: None,
+        truncated: has_next,
+    })
+}
+
+/// Fetches a single cursor-paginated page of open GitHub pull requests via `gh api -i`.
+pub fn list_pull_requests_page(
+    repo_path: &str,
+    page_token: Option<&str>,
+    page_size: Option<usize>,
+) -> Result<forge::PagedForgeResult<PullRequestInfo>, CommandError> {
+    let remote = require_github_remote(repo_path)?;
+    let page = parse_github_page_token(page_token)?;
+    let per_page = forge::clamp_page_size(page_size, PR_DISPLAY_LIMIT);
+    let endpoint = format!(
+        "repos/{}/{}/pulls?state=open&per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    );
+    let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, Duration::from_secs(45))?;
+    parse_github_rest_prs_page(&body, &headers, page, &remote)
+}
+
+/// Fetches a single cursor-paginated page of open GitHub issues via `gh api -i`.
+pub fn list_issues_page(
+    repo_path: &str,
+    page_token: Option<&str>,
+    page_size: Option<usize>,
+) -> Result<forge::PagedForgeResult<IssueInfo>, CommandError> {
+    let remote = require_github_remote(repo_path)?;
+    let page = parse_github_page_token(page_token)?;
+    let per_page = forge::clamp_page_size(page_size, 50);
+    let endpoint = format!(
+        "repos/{}/{}/issues?state=open&per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    );
+    let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, Duration::from_secs(45))?;
+    parse_github_rest_issues_page(&body, &headers, page)
+}
+
+/// Fetches a single cursor-paginated page of GitHub Actions workflow runs via `gh api -i`.
+pub fn list_workflow_runs_page(
+    repo_path: &str,
+    page_token: Option<&str>,
+    page_size: Option<usize>,
+) -> Result<forge::PagedForgeResult<WorkflowRunInfo>, CommandError> {
+    let remote = require_github_remote(repo_path)?;
+    let page = parse_github_page_token(page_token)?;
+    let per_page = forge::clamp_page_size(page_size, RUN_DISPLAY_LIMIT);
+    let endpoint = format!(
+        "repos/{}/{}/actions/runs?per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    );
+    let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, Duration::from_secs(45))?;
+    parse_github_rest_runs_page(&body, &headers, page, per_page)
+}
+
+/// Fetches a single cursor-paginated page of GitHub releases via `gh api -i`.
+pub fn list_releases_page(
+    repo_path: &str,
+    page_token: Option<&str>,
+    page_size: Option<usize>,
+) -> Result<forge::PagedForgeResult<ReleaseInfo>, CommandError> {
+    let remote = require_github_remote(repo_path)?;
+    let page = parse_github_page_token(page_token)?;
+    let per_page = forge::clamp_page_size(page_size, RELEASE_DISPLAY_LIMIT);
+    let endpoint = format!(
+        "repos/{}/{}/releases?per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    );
+    let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, Duration::from_secs(45))?;
+    parse_github_rest_releases_page(&body, &headers, page, &remote.html_url())
+}
+
 #[cfg(test)]
 mod tests {
 
     use crate::procguard::LockedSpawn;
+    #[test]
+    fn parses_github_rest_paginated_responses_and_link_headers() {
+        let raw = b"HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/acme/app/actions/runs?page=2>; rel=\"next\"\r\n\r\n{\"total_count\":86,\"workflow_runs\":[{\"id\":101,\"name\":\"CI\",\"display_title\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\",\"html_url\":\"https://github.com/acme/app/actions/runs/101\",\"created_at\":\"2026-02-01T00:00:00Z\",\"run_started_at\":\"2026-02-01T00:00:05Z\",\"updated_at\":\"2026-02-01T00:02:00Z\",\"head_sha\":\"abc123\",\"event\":\"push\"}]}";
+        let (headers, body) = split_gh_api_headers_and_body(raw).unwrap();
+        let page = parse_github_rest_runs_page(body, &headers, 1, 20).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, 101);
+        assert_eq!(page.total_count, Some(86));
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        assert!(page.truncated);
+
+        assert_eq!(parse_github_page_token(None).unwrap(), 1);
+        assert_eq!(parse_github_page_token(Some("3")).unwrap(), 3);
+        assert!(parse_github_page_token(Some("0")).is_err());
+        assert!(parse_github_page_token(Some("not-a-page")).is_err());
+    }
     #[test]
     fn earliest_review_picks_the_first_submitted_one() {
         let reviews = Some(vec![

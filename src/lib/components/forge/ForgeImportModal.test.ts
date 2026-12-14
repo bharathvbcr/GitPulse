@@ -1,6 +1,9 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import ForgeImportModal from "./ForgeImportModal.svelte";
+
+const source = readFileSync(new URL("./ForgeImportModal.svelte", import.meta.url), "utf8");
 
 describe("ForgeImportModal", () => {
   it("renders nothing when closed", () => {
@@ -28,5 +31,14 @@ describe("ForgeImportModal", () => {
     expect(body).toContain('data-testid="linear-team-input"');
     expect(body).toContain("Linear");
     expect(body).toContain("Jira");
+  });
+
+  it("uses ResourcePane for MRs, pipelines, and releases and removes raw outbox_seed debug copy", () => {
+    expect(source).toContain('testId="forge-prs-pane"');
+    expect(source).toContain('testId="forge-pipelines-pane"');
+    expect(source).toContain('testId="forge-releases-pane"');
+    expect(source).toContain('testId="forge-issues-pane"');
+    expect(source).not.toContain("outbox_seed.state");
+    expect(source).not.toContain("confirmed={String(item.outbox_seed.confirmed)}");
   });
 });
