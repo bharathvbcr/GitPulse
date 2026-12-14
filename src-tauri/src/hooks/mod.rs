@@ -1126,7 +1126,7 @@ fn decision(event: &str, decision: PermissionDecision, reason: String) -> HookSp
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 pub const SESSION_START: &str = "SessionStart";
 
-/// One other worktree holding the same path dirty.
+/// One other worktree holding the same path (uncommitted, committed, or both).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollisionOther {
     pub worktree: String,
@@ -1134,6 +1134,9 @@ pub struct CollisionOther {
     /// The agent session slug when the worktree is an agent checkout.
     pub session: String,
     pub agent_kind: String,
+    /// Whether this worktree holds the path as uncommitted (`Dirty`),
+    /// unmerged commits relative to base (`Committed`), or `Both`.
+    pub state: crate::insights::CollisionHoldState,
 }
 
 /// What the collision scan established about one file.
@@ -1227,9 +1230,25 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
     // A positive finding stands on its own evidence, so it is reported even
     // when the sweep was partial — a partial scan can miss a collision, but it
     // cannot invent one.
+    let all_dirty = facts
+        .others
+        .iter()
+        .all(|o| o.state == crate::insights::CollisionHoldState::Dirty);
+    let all_committed = facts
+        .others
+        .iter()
+        .all(|o| o.state == crate::insights::CollisionHoldState::Committed);
+    let holding_phrase = if all_dirty {
+        "uncommitted changes"
+    } else if all_committed {
+        "unmerged commits"
+    } else {
+        "changes (uncommitted and/or unmerged commits)"
+    };
     let mut reason = format!(
-        "GitPulse: {} already has uncommitted changes in {} other worktree{} of this repository.\n",
+        "GitPulse: {} already has {} in {} other worktree{} of this repository.\n",
         or_unknown(&facts.target),
+        holding_phrase,
         facts.others.len(),
         if facts.others.len() == 1 { "" } else { "s" }
     );
@@ -1237,6 +1256,15 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         reason.push_str(&format!("  - {}", other.worktree));
         if !other.branch.is_empty() {
             reason.push_str(&format!(" [branch {}]", other.branch));
+        }
+        match other.state {
+            crate::insights::CollisionHoldState::Dirty => {}
+            crate::insights::CollisionHoldState::Committed => {
+                reason.push_str(" [unmerged commits]");
+            }
+            crate::insights::CollisionHoldState::Both => {
+                reason.push_str(" [unmerged commits + uncommitted changes]");
+            }
         }
         if !other.session.is_empty() {
             reason.push_str(&format!(" [session {}]", other.session));
@@ -1531,6 +1559,7 @@ pub fn collision_facts(
                     branch: party.branch.clone().unwrap_or_default(),
                     session: sessions(&party.path),
                     agent_kind: party.agent_kind.clone(),
+                    state: party.state,
                 })
                 .collect()
         })
@@ -1573,7 +1602,12 @@ pub fn collision_facts(
     // would remove and which holds no file this edit could collide with. A
     // locked one with no directory (perhaps on an unmounted volume) arrives as
     // a failed worktree instead, and is counted above.
-    if risk.truncated && risk.failed_worktrees == 0 && risk.unscanned_worktrees == 0 {
+    if !risk.ok && risk.failed_worktrees == 0 && risk.unscanned_worktrees == 0 {
+        partial.push(format!(
+            "the scan reported a failure: {}",
+            or_unknown(&risk.error)
+        ));
+    } else if risk.truncated && risk.failed_worktrees == 0 && risk.unscanned_worktrees == 0 {
         partial.push("the overlap list was truncated".to_string());
     }
     // A facet that says it is not ok while naming no cause still must not read
@@ -2292,12 +2326,14 @@ fn classify_incoming_edit(
             path: other.worktree.clone(),
             branch: (!other.branch.is_empty()).then(|| other.branch.clone()),
             agent_kind: other.agent_kind.clone(),
+            state: other.state,
         })
         .collect();
     let here = insights::CollisionParty {
         path: root.to_string(),
         branch: None,
         agent_kind: String::new(),
+        state: insights::CollisionHoldState::Dirty,
     };
     let target = facts.target.clone();
     within_budget(budget, move || {
@@ -7560,6 +7596,7 @@ mod tests {
             path: path.to_string(),
             branch: Some(branch.to_string()),
             agent_kind: "claude".to_string(),
+            state: crate::insights::CollisionHoldState::Dirty,
         }
     }
 
@@ -7962,6 +7999,7 @@ mod tests {
                     branch: "b".into(),
                     session: String::new(),
                     agent_kind: String::new(),
+                    state: crate::insights::CollisionHoldState::Dirty,
                 }],
                 ..Default::default()
             },
@@ -7988,6 +8026,7 @@ mod tests {
                 branch: "claude/feature".to_string(),
                 session: "feature-a1b2".to_string(),
                 agent_kind: "claude".to_string(),
+                state: crate::insights::CollisionHoldState::Dirty,
             }],
             partial: String::new(),
             entity: None,
@@ -8022,6 +8061,7 @@ mod tests {
                 branch: "feature".to_string(),
                 session: String::new(),
                 agent_kind: String::new(),
+                state: crate::insights::CollisionHoldState::Dirty,
             }],
             partial: String::new(),
             entity: Some(crate::insights::EntityCollisionVerdict {
@@ -8058,6 +8098,7 @@ mod tests {
                 branch: "feature".to_string(),
                 session: String::new(),
                 agent_kind: String::new(),
+                state: crate::insights::CollisionHoldState::Dirty,
             }],
             partial: String::new(),
             entity: Some(crate::insights::EntityCollisionVerdict {
@@ -8132,6 +8173,87 @@ mod tests {
         risk.truncated = true;
         let facts = collision_facts(&risk, Path::new("/repo"), "src/lib.rs", &no_sessions);
         assert!(facts.partial.contains("truncated"));
+    }
+
+    #[test]
+    fn collision_decision_reports_incomplete_on_committed_diff_failure() {
+        let mut risk = clean_risk(Vec::new());
+        risk.ok = false;
+        risk.truncated = true;
+        risk.error = "git diff-tree failed: bad object".to_string();
+        let facts = collision_facts(&risk, Path::new("/repo"), "src/lib.rs", &no_sessions);
+        assert!(facts.ok, "worktrees were scanned");
+        assert!(
+            facts.partial.contains("git diff-tree failed: bad object"),
+            "{facts:?}"
+        );
+        let output = collision_decision(&facts);
+        assert!(
+            !output.is_silent(),
+            "failure must not return silent clean pass"
+        );
+        let rendered = output.render().unwrap_or_default();
+        assert!(rendered.contains("INCOMPLETE"), "{rendered}");
+        assert!(rendered.contains("git diff-tree failed"), "{rendered}");
+    }
+
+    #[test]
+    fn collision_guard_warns_on_committed_sibling_and_clears_after_merge_to_base() {
+        let farm = farm_bound(false, false, 2);
+        let wt_a = &farm.sibling_dirs[0];
+        let wt_b = &farm.sibling_dirs[1];
+
+        // Seed foo.rs on main, then update both siblings to include it.
+        std::fs::write(Path::new(&farm.repo).join("foo.rs"), "fn foo() { 1 }\n").unwrap();
+        crate::test_support::git_in(Path::new(&farm.repo), &["add", "foo.rs"]);
+        crate::test_support::git_in(Path::new(&farm.repo), &["commit", "-q", "-m", "add foo"]);
+        crate::test_support::git_in(wt_a, &["merge", "--ff-only", "main"]);
+        crate::test_support::git_in(wt_b, &["merge", "--ff-only", "main"]);
+
+        // Worktree A commits a change to foo.rs (leaving A's working tree clean).
+        std::fs::write(wt_a.join("foo.rs"), "fn foo() { 2 }\n").unwrap();
+        crate::test_support::git_in(wt_a, &["add", "foo.rs"]);
+        crate::test_support::git_in(wt_a, &["commit", "-q", "-m", "wt_a edit foo"]);
+
+        // Worktree B attempts to edit foo.rs -> collision_guard must Ask and label unmerged commits.
+        let mut call = edit_call(
+            wt_b.to_str().unwrap(),
+            wt_b.join("foo.rs").to_str().unwrap(),
+        );
+        call.incoming = Some(insights::IncomingEdit::Replacing(vec![
+            "fn foo() { 1 }".to_string()
+        ]));
+        let output = guard_here(&call);
+        assert!(
+            asks(&output),
+            "committed sibling change must trigger Ask: {:?}",
+            output.render()
+        );
+        let reason = reason_of(&output);
+        assert!(
+            reason.contains("unmerged commits"),
+            "expected committed wording in reason: {reason}"
+        );
+        assert!(
+            reason.contains("[branch "),
+            "expected sibling branch label in reason: {reason}"
+        );
+
+        // Once worktree A's commit lands on main and B updates, collision_guard returns a clean pass.
+        let branch_a =
+            crate::engine::git_cli::git_text(wt_a, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+        crate::test_support::git_in(Path::new(&farm.repo), &["merge", "--ff-only", &branch_a]);
+        crate::test_support::git_in(wt_b, &["merge", "--ff-only", "main"]);
+
+        let clean = guard_here(&call);
+        assert!(
+            clean.is_silent(),
+            "committed collision must clear once base advances: {:?}",
+            clean.render()
+        );
     }
 
     #[test]
@@ -8299,6 +8421,7 @@ mod tests {
                 branch: String::new(),
                 session: String::new(),
                 agent_kind: String::new(),
+                state: crate::insights::CollisionHoldState::Dirty,
             }],
             partial: "1 worktree(s) were not scanned".to_string(),
             entity: None,
@@ -8412,6 +8535,7 @@ mod tests {
                 branch: String::new(),
                 session: String::new(),
                 agent_kind: String::new(),
+                state: crate::insights::CollisionHoldState::Dirty,
             }],
             ..clean
         };

@@ -489,6 +489,9 @@ pub fn classify_parties(
 /// Opens each party's own DevMap store and diffs that worktree against its
 /// own HEAD. Does not run inside [`super::collision_from_list`].
 pub fn classify_overlapping_path(item: &CollisionItem) -> EntityCollisionVerdict {
+    if let Some(verdict) = committed_overlap_verdict(&item.path, &item.worktrees) {
+        return verdict;
+    }
     let (parties, failures) = gather_overlapping(item);
     classify_parties(&item.path, &parties, &failures)
 }
@@ -499,11 +502,48 @@ pub fn classify_overlapping_path(item: &CollisionItem) -> EntityCollisionVerdict
 pub fn try_classify_overlapping_path(
     item: &CollisionItem,
 ) -> Result<EntityCollisionVerdict, CommandError> {
+    if let Some(verdict) = committed_overlap_verdict(&item.path, &item.worktrees) {
+        return Ok(verdict);
+    }
     let (parties, failures) = gather_overlapping(item);
     if failures.iter().any(|failure| failure.cancelled) {
         return Err(read_cancel::cancelled());
     }
     Ok(classify_parties(&item.path, &parties, &failures))
+}
+
+/// When any party holds `path` via unmerged commits relative to base, its
+/// changes live on a different `HEAD` than the editing worktree (and are not
+/// represented by `git diff HEAD`). Never report `DisjointSymbols` based on
+/// mismatched old-side line numbers; stay at a file-level committed overlap.
+fn committed_overlap_verdict(
+    path: &str,
+    parties: &[CollisionParty],
+) -> Option<EntityCollisionVerdict> {
+    let committed: Vec<String> = parties
+        .iter()
+        .filter(|party| party.state.has_committed())
+        .map(|party| match party.branch.as_deref() {
+            Some(branch) if !branch.is_empty() => {
+                format!("{} [branch {branch}]", short_party(party))
+            }
+            _ => short_party(party),
+        })
+        .collect();
+    if committed.is_empty() {
+        return None;
+    }
+    Some(EntityCollisionVerdict {
+        path: path.to_string(),
+        kind: EntityCollisionKind::FileLevel,
+        reason: format!(
+            "{path} has unmerged committed changes in {}; symbol-level comparison requires matching HEADs",
+            committed.join(", ")
+        ),
+        shared_symbols: Vec::new(),
+        contended_lines: Vec::new(),
+        stale: false,
+    })
 }
 
 fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailure>) {
@@ -849,6 +889,9 @@ pub fn classify_incoming(
         }
         IncomingEdit::Replacing(replaced) => replaced.as_slice(),
     };
+    if let Some(verdict) = committed_overlap_verdict(path, others) {
+        return verdict;
+    }
     let mut parties = Vec::new();
     let mut failures = Vec::new();
     for (party, edit) in others
@@ -1170,6 +1213,7 @@ mod tests {
                             path: (*path).to_string(),
                             branch: None,
                             agent_kind: String::new(),
+                            state: crate::insights::CollisionHoldState::Dirty,
                         })
                         .collect(),
                     entity: None,
@@ -1326,6 +1370,7 @@ class C:
             path: dir.path().to_string_lossy().into_owned(),
             branch: None,
             agent_kind: "claude".into(),
+            state: crate::insights::CollisionHoldState::Dirty,
         };
         classify_overlapping_path(&CollisionItem {
             path: FILE.into(),
@@ -1343,6 +1388,7 @@ class C:
             path: dir.path().to_string_lossy().into_owned(),
             branch: None,
             agent_kind: "claude".into(),
+            state: crate::insights::CollisionHoldState::Dirty,
         }
     }
 
@@ -1451,6 +1497,7 @@ class C:
             path: "/nonexistent/gp-write".into(),
             branch: None,
             agent_kind: String::new(),
+            state: crate::insights::CollisionHoldState::Dirty,
         };
         let v = classify_incoming(
             FILE,
@@ -1680,6 +1727,7 @@ class C:
                 branch: String::new(),
                 session: String::new(),
                 agent_kind: String::new(),
+                state: crate::insights::CollisionHoldState::Dirty,
             }],
             partial: String::new(),
             entity: Some(v.clone()),
@@ -1733,6 +1781,7 @@ class C:
                     path: dir.path().to_string_lossy().into_owned(),
                     branch: None,
                     agent_kind: "claude".into(),
+                    state: crate::insights::CollisionHoldState::Dirty,
                 })
                 .collect(),
             entity: None,
@@ -2730,6 +2779,55 @@ class C:
             "the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly",
             the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly,
         );
+    }
+
+    #[test]
+    fn committed_sibling_overlap_stays_file_level_never_disjoint_symbols() {
+        let symbols = rust_symbols();
+        let left = rust_edit(&symbols, &replace_line(RUST_TEXT, 17, "    let x = 99;"));
+        let right = rust_edit(&symbols, &replace_line(RUST_TEXT, 21, "    let y = 99;"));
+        // Sanity: when both parties are Dirty on the same HEAD, edits are DisjointSymbols.
+        assert_eq!(
+            verdict(&left, &right).kind,
+            EntityCollisionKind::DisjointSymbols
+        );
+
+        // When the sibling holds committed changes (Committed or Both), never report DisjointSymbols.
+        for state in [
+            crate::insights::CollisionHoldState::Committed,
+            crate::insights::CollisionHoldState::Both,
+        ] {
+            let mut committed_party = party_of(&left);
+            committed_party.branch = Some("feat/committed".into());
+            committed_party.state = state;
+            let editing_party = party_of(&right);
+
+            let v = classify_overlapping_path(&CollisionItem {
+                path: FILE.into(),
+                worktrees: vec![committed_party.clone(), editing_party.clone()],
+                entity: None,
+            });
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(
+                !v.stale,
+                "committed overlap must not be treated as stale index"
+            );
+            assert!(v.reason.contains("feat/committed"), "{v:?}");
+
+            let incoming = classify_incoming(
+                FILE,
+                std::slice::from_ref(&committed_party),
+                &editing_party,
+                &replacing("    let y = 99;"),
+            );
+            assert_eq!(
+                incoming.kind,
+                EntityCollisionKind::FileLevel,
+                "{incoming:?}"
+            );
+            assert!(!incoming.stale);
+            assert!(hook_asks(&incoming), "committed overlap must Ask");
+        }
     }
 
     mod adv_w6_entity_tests;

@@ -52,11 +52,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    collision_from_list_reading, empty_collisions, entity_collision, live_in, live_sessions,
-    CollisionRisk, CollisionScope, PathsRead,
+    collision_from_list_reading_with_committed, empty_collisions, entity_collision, live_in,
+    live_sessions, read_committed_diffs_batch, CollisionRisk, CollisionScope, CommittedDiffEntry,
+    PathsRead,
 };
+use crate::engine::git_writer::is_full_oid;
 use crate::engine::process::read_cancel;
 use crate::engine::worktree::{self, changed_paths_since, WorktreeInfo};
+use std::path::Path;
 
 /// How long a listing or a worktree's changed paths are served from memory.
 ///
@@ -76,6 +79,8 @@ pub const TTL: Duration = Duration::from_secs(5);
 const MAX_LISTS: usize = 32;
 /// Symbol verdicts kept at once.
 const MAX_VERDICTS: usize = 128;
+/// Immutable `(base_oid, head_oid)` committed diff sets kept at once.
+const MAX_COMMITTED_DIFFS: usize = 256;
 
 /// A collision scan and how old the oldest part of it was.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +180,17 @@ impl<T: Clone> Memo<T> {
         fill: impl FnOnce() -> Result<T, CommandError>,
         retain: impl Fn(&T) -> bool,
     ) -> (Result<T, CommandError>, Duration) {
+        let (result, age, _) = self.get_or_fill_retaining_hit(key, ttl, fill, retain);
+        (result, age)
+    }
+
+    fn get_or_fill_retaining_hit(
+        &self,
+        key: &str,
+        ttl: Duration,
+        fill: impl FnOnce() -> Result<T, CommandError>,
+        retain: impl Fn(&T) -> bool,
+    ) -> (Result<T, CommandError>, Duration, bool) {
         let slot = self.slot_retaining(key, retain);
         // Held across the fill: a second caller for this key waits for the
         // first and then finds its answer, which is the single flight.
@@ -182,7 +198,7 @@ impl<T: Clone> Memo<T> {
         if let Some((at, value)) = held.as_ref() {
             let age = at.elapsed();
             if age < ttl {
-                return (Ok(value.clone()), age);
+                return (Ok(value.clone()), age, true);
             }
         }
         match fill() {
@@ -192,15 +208,15 @@ impl<T: Clone> Memo<T> {
             // else. The next caller of the key fills for itself.
             Ok(value) if read_cancel::current().is_some_and(|flag| flag.is_cancelled()) => {
                 *held = None;
-                (Ok(value), Duration::ZERO)
+                (Ok(value), Duration::ZERO, false)
             }
             Ok(value) => {
                 *held = Some((Instant::now(), value.clone()));
-                (Ok(value), Duration::ZERO)
+                (Ok(value), Duration::ZERO, false)
             }
             Err(error) => {
                 *held = None;
-                (Err(error), Duration::ZERO)
+                (Err(error), Duration::ZERO, false)
             }
         }
     }
@@ -218,10 +234,84 @@ impl<T: Clone> Memo<T> {
     }
 }
 
+/// Bounded LRU cache of immutable committed diff path sets keyed by
+/// `(base_oid, head_oid)`. Entries never expire on a wall-clock TTL because
+/// Git commit OIDs are content-addressed and immutable.
+struct OidDiffCache {
+    cap: usize,
+    entries: Mutex<HashMap<(String, String), (u64, CommittedDiffEntry)>>,
+    touched: AtomicU64,
+}
+
+impl OidDiffCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: Mutex::new(HashMap::new()),
+            touched: AtomicU64::new(0),
+        }
+    }
+
+    fn get_batch(
+        &self,
+        repo: &Path,
+        base_oid: &str,
+        heads: &[String],
+        deadline: Option<&worktree::ScanDeadline>,
+    ) -> Result<HashMap<String, CommittedDiffEntry>, CommandError> {
+        let mut out: HashMap<String, CommittedDiffEntry> = HashMap::new();
+        let mut misses: Vec<String> = Vec::new();
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            for head in heads {
+                if head == base_oid || !is_full_oid(head) || out.contains_key(head) {
+                    continue;
+                }
+                let key = (base_oid.to_string(), head.clone());
+                if let Some((last, entry)) = entries.get_mut(&key) {
+                    *last = self.touched.fetch_add(1, Ordering::Relaxed);
+                    out.insert(head.clone(), entry.clone());
+                } else if !misses.iter().any(|m| m == head) {
+                    misses.push(head.clone());
+                }
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok(out);
+        }
+
+        let fetched = read_committed_diffs_batch(repo, base_oid, &misses, deadline)?;
+        let cancelled = read_cancel::current().is_some_and(|flag| flag.is_cancelled());
+        if !cancelled {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            for (head, entry) in &fetched {
+                let key = (base_oid.to_string(), head.clone());
+                let tick = self.touched.fetch_add(1, Ordering::Relaxed);
+                if !entries.contains_key(&key) && entries.len() >= self.cap && self.cap > 0 {
+                    if let Some(victim) = entries
+                        .iter()
+                        .min_by_key(|(_, (last, _))| *last)
+                        .map(|(k, _)| k.clone())
+                    {
+                        entries.remove(&victim);
+                    }
+                }
+                if self.cap > 0 {
+                    entries.insert(key, (tick, entry.clone()));
+                }
+            }
+        }
+        out.extend(fetched);
+        Ok(out)
+    }
+}
+
 pub(crate) struct CollisionMemo {
     ttl: Duration,
     lists: Memo<Vec<WorktreeInfo>>,
     verdicts: Memo<entity_collision::EntityCollisionVerdict>,
+    committed_diffs: OidDiffCache,
 }
 
 impl CollisionMemo {
@@ -230,6 +320,7 @@ impl CollisionMemo {
             ttl,
             lists: Memo::new(MAX_LISTS),
             verdicts: Memo::new(MAX_VERDICTS),
+            committed_diffs: OidDiffCache::new(MAX_COMMITTED_DIFFS),
         }
     }
 
@@ -243,16 +334,18 @@ impl CollisionMemo {
     ) -> MemoizedCollision {
         let key = memo_key(repo_path);
         let oldest = AtomicU64::new(0);
-        let (mut risk, list_age) = self.assemble(&key, repo_path, focus, observation, &oldest, &[]);
+        let (mut risk, mut list_age, mut list_from_cache) =
+            self.assemble(&key, repo_path, focus, observation, &oldest, &[]);
 
         // A failure beside a listing served from memory may be the listing
         // itself being out of date. One scan from scratch settles it; a failure
         // that survives is real and is reported as it always was.
-        if !risk.ok && list_age > Duration::ZERO {
+        if !risk.ok && (list_age > Duration::ZERO || list_from_cache) {
             self.lists.forget(&key);
-            risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &[])
-                .0;
+            let rerun = self.assemble(&key, repo_path, focus, observation, &oldest, &[]);
+            risk = rerun.0;
+            list_age = rerun.1;
+            list_from_cache = rerun.2;
         }
 
         // A positive is re-read where it was found before it is believed.
@@ -263,6 +356,20 @@ impl CollisionMemo {
             .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
             .collect();
         if !contended.is_empty() {
+            let has_committed_contention = risk.items.iter().any(|item| {
+                item.path == focus
+                    && item
+                        .worktrees
+                        .iter()
+                        .any(|party| party.state.has_committed())
+            });
+            // A committed collision depends on each contended worktree's HEAD
+            // OID from the worktree listing. If that listing came from memory,
+            // refresh it before returning a positive so a freshly reset or
+            // rebased branch never triggers a stale warning.
+            if has_committed_contention && (list_from_cache || list_age > Duration::ZERO) {
+                self.lists.forget(&key);
+            }
             risk = self
                 .assemble(&key, repo_path, focus, observation, &oldest, &contended)
                 .0;
@@ -277,7 +384,11 @@ impl CollisionMemo {
             .iter_mut()
             .find(|item| item.path == focus && item.worktrees.len() > 1)
         {
-            let mut parties: Vec<&str> = item.worktrees.iter().map(|p| p.path.as_str()).collect();
+            let mut parties: Vec<String> = item
+                .worktrees
+                .iter()
+                .map(|p| format!("{}:{:?}", p.path, p.state))
+                .collect();
             parties.sort_unstable();
             let verdict_key = format!("{key}\0{focus}\0{}", parties.join("\0"));
             let (verdict, age) = self.verdicts.get_or_fill(&verdict_key, self.ttl, || {
@@ -303,8 +414,17 @@ impl CollisionMemo {
         key: &str,
         repo_path: &str,
     ) -> (Result<Vec<WorktreeInfo>, CommandError>, Duration) {
+        let (listed, age, _) = self.listing_with_hit(key, repo_path);
+        (listed, age)
+    }
+
+    fn listing_with_hit(
+        &self,
+        key: &str,
+        repo_path: &str,
+    ) -> (Result<Vec<WorktreeInfo>, CommandError>, Duration, bool) {
         let ttl = self.ttl;
-        self.lists.get_or_fill_retaining(
+        self.lists.get_or_fill_retaining_hit(
             key,
             ttl,
             || worktree::list_worktrees_lite(repo_path),
@@ -330,13 +450,19 @@ impl CollisionMemo {
         observation: &live_sessions::Observation,
         oldest: &AtomicU64,
         refresh: &[String],
-    ) -> (CollisionRisk, Duration) {
+    ) -> (CollisionRisk, Duration, bool) {
         let ttl = self.ttl;
-        let (listed, list_age) = self.listing(key, repo_path);
+        let (listed, list_age, list_from_cache) = self.listing_with_hit(key, repo_path);
         oldest.fetch_max(list_age.as_millis() as u64, Ordering::Relaxed);
         let list = match listed {
             Ok(list) => list,
-            Err(error) => return (empty_collisions(error.into_message()), list_age),
+            Err(error) => {
+                return (
+                    empty_collisions(error.into_message()),
+                    list_age,
+                    list_from_cache,
+                )
+            }
         };
         let read = |path: &str, _deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
             // No deadline: a shared read must not end at one caller's clock.
@@ -361,19 +487,29 @@ impl CollisionMemo {
             );
             Ok((paths, read.truncated))
         };
+        let read_committed =
+            |repo: &Path,
+             base_oid: &str,
+             heads: &[String],
+             deadline: Option<&worktree::ScanDeadline>| {
+                self.committed_diffs
+                    .get_batch(repo, base_oid, heads, deadline)
+            };
         let live = live_in(observation, &list);
         (
-            collision_from_list_reading(
+            collision_from_list_reading_with_committed(
                 &list,
                 &live,
                 None,
                 &read,
+                &read_committed,
                 CollisionScope {
                     focus: Some(focus),
                     involving: None,
                 },
             ),
             list_age,
+            list_from_cache,
         )
     }
 }
@@ -552,5 +688,101 @@ mod tests {
             assert_eq!(worker.join().unwrap(), Ok(1));
         }
         assert_eq!(fills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn committed_diff_cache_reuses_unchanged_oids_invalidates_on_change_and_rereads_positives() {
+        use crate::test_support::{git_in, git_repo, trust_repo, write};
+
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "foo.rs", "fn foo() {}\n");
+        write(&root, "bar.rs", "fn bar() {}\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "seed"]);
+
+        let parent = tempfile::tempdir().unwrap();
+        let wt_a = parent.path().join("wt-a");
+        worktree::add_worktree(
+            root.to_str().unwrap(),
+            wt_a.to_str().unwrap(),
+            Some("feat/a"),
+            Some("main"),
+            false,
+        )
+        .expect("add wt_a");
+        trust_repo(&wt_a);
+
+        // Commit a change to foo.rs in wt_a.
+        write(&wt_a, "foo.rs", "fn foo() { /* committed */ }\n");
+        git_in(&wt_a, &["add", "foo.rs"]);
+        git_in(&wt_a, &["commit", "-q", "-m", "edit foo"]);
+
+        let memo = CollisionMemo::new(Duration::from_secs(30));
+        let observation = Vec::new();
+        let repo_str = root.to_str().unwrap();
+
+        // First call populates the OID diff cache and reports foo.rs as Committed.
+        let first = memo.risk_for_path(repo_str, "foo.rs", &observation);
+        assert!(first.risk.ok, "{first:?}");
+        assert!(
+            first.risk.items.iter().any(|item| item.path == "foo.rs"
+                && item
+                    .worktrees
+                    .iter()
+                    .any(|p| p.state == super::super::CollisionHoldState::Committed)),
+            "expected committed collision on foo.rs: {first:?}"
+        );
+
+        // Even after forgetting the worktree listing (simulating expiry past the 5s TTL),
+        // unchanged (base_oid, head_oid) must reuse the OID cache with ZERO git diff-tree spawns.
+        let key = memo_key(repo_str);
+        memo.forget_listing(&key);
+        let before = crate::engine::process::spawn_log::spawns_in(&root);
+        let second = memo.risk_for_path(repo_str, "foo.rs", &observation);
+        let after = crate::engine::process::spawn_log::spawns_in(&root);
+        assert!(after.len() >= before.len());
+        let diff_tree_count = after[before.len()..]
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "diff-tree"))
+            .count();
+        assert_eq!(
+            diff_tree_count,
+            0,
+            "unchanged (base_oid, head_oid) must reuse OID cache: {:?}",
+            &after[before.len()..]
+        );
+        assert!(second.risk.items.iter().any(|item| item.path == "foo.rs"));
+
+        // A new commit in wt_a changes head_oid and invalidates immediately.
+        write(&wt_a, "bar.rs", "fn bar() { /* committed */ }\n");
+        git_in(&wt_a, &["add", "bar.rs"]);
+        git_in(&wt_a, &["commit", "-q", "-m", "edit bar"]);
+        memo.forget_listing(&key);
+        let before = crate::engine::process::spawn_log::spawns_in(&root);
+        let third = memo.risk_for_path(repo_str, "bar.rs", &observation);
+        let after = crate::engine::process::spawn_log::spawns_in(&root);
+        let diff_tree_count = after[before.len()..]
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "diff-tree"))
+            .count();
+        assert_eq!(
+            diff_tree_count,
+            1,
+            "new head_oid must trigger exactly one diff-tree: {:?}",
+            &after[before.len()..]
+        );
+        assert!(third.risk.items.iter().any(|item| item.path == "bar.rs"));
+
+        // Positive re-read guarantee: reset wt_a back to main WITHOUT forgetting the listing.
+        // `risk_for_path` must refresh the cached listing/HEAD before returning a positive
+        // committed collision, so no stale warning is emitted.
+        git_in(&wt_a, &["reset", "--hard", "main"]);
+        let fourth = memo.risk_for_path(repo_str, "foo.rs", &observation);
+        assert!(fourth.risk.ok, "{fourth:?}");
+        assert!(
+            fourth.risk.items.is_empty(),
+            "positive re-read must clear stale committed collision after reset: {fourth:?}"
+        );
     }
 }

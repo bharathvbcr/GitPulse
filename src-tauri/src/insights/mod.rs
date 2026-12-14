@@ -39,9 +39,10 @@ pub use live_sessions::{
 };
 
 use crate::codeintel::{self, CodeintelStatus};
-use crate::engine::git_cli::git_text;
-use crate::engine::git_reader::{FileStatus, GitReader};
-use crate::engine::process::read_cancel::CallerScope;
+use crate::engine::git_cli::{git_captured_with_stdin_timeout, git_text};
+use crate::engine::git_reader::{default_base, FileStatus, GitReader};
+use crate::engine::git_writer::is_full_oid;
+use crate::engine::process::read_cancel::{self, CallerScope};
 use crate::engine::repo_op::{self, RepoOperation};
 use crate::engine::validate_repo_git_safe;
 use crate::engine::worktree::{self, agent_layout, changed_paths_within, StatusRead, WorktreeInfo};
@@ -50,9 +51,17 @@ use crate::ledger::{FleetMetrics, LedgerStatus};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Cap per lane for `git diff-tree --name-only` committed path sets, matching
+/// `merge_conflicts::MAX_DIFF_PATHS_PER_LANE`.
+pub(crate) const MAX_COMMITTED_DIFF_PATHS_PER_LANE: usize = 2048;
+
+/// Wall-clock budget for a batched `git diff-tree` call when the caller did
+/// not supply a [`worktree::ScanDeadline`].
+const COMMITTED_DIFF_DEFAULT_BUDGET: Duration = Duration::from_secs(5);
 
 /// How many worktrees collision detection will porcelain-scan. Aligned with
 /// [`MAX_SNAPSHOT_WORKTREES`] and `worktree::MAX_DIRTY_SCANS` so multi-agent
@@ -314,11 +323,37 @@ pub struct ChangesFacet {
     pub truncated: bool,
 }
 
+/// How a worktree holds an overlapping path: via uncommitted working-tree
+/// edits (`dirty`), unmerged commits relative to the repository base
+/// (`committed`), or both (`both`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollisionHoldState {
+    #[default]
+    Dirty,
+    Committed,
+    Both,
+}
+
+impl CollisionHoldState {
+    pub fn is_dirty(&self) -> bool {
+        matches!(self, Self::Dirty)
+    }
+
+    pub fn has_committed(self) -> bool {
+        matches!(self, Self::Committed | Self::Both)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollisionParty {
     pub path: String,
     pub branch: Option<String>,
     pub agent_kind: String,
+    /// Whether this worktree holds the path as uncommitted (`dirty`),
+    /// unmerged commits relative to base (`committed`), or `both`.
+    #[serde(default, skip_serializing_if = "CollisionHoldState::is_dirty")]
+    pub state: CollisionHoldState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2116,6 +2151,176 @@ struct CollisionScope<'a> {
 /// answer of [`changed_paths_within`], or of a memo standing in for it.
 type PathsRead = Result<(Vec<String>, bool), CommandError>;
 
+/// Committed paths changed between the repository base commit and one lane's
+/// `HEAD`, together with whether the lane hit [`MAX_COMMITTED_DIFF_PATHS_PER_LANE`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CommittedDiffEntry {
+    pub paths: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Batched committed diff lookup for distinct `HEAD` OIDs against `base_oid`.
+type CommittedDiffsReader<'a> = &'a (dyn Fn(
+    &Path,
+    &str,
+    &[String],
+    Option<&worktree::ScanDeadline>,
+) -> Result<HashMap<String, CommittedDiffEntry>, CommandError>
+         + Sync);
+
+/// Resolves the repository's base commit OID for committed collision diffs.
+///
+/// Uses [`default_base`] first, falling back to the main worktree's `HEAD`
+/// when no default base ref exists. Returns `Ok(None)` when no non-bare
+/// worktree carries a full commit OID (e.g. unborn repositories or synthetic
+/// listings).
+pub(crate) fn resolve_base_oid(
+    list: &[WorktreeInfo],
+) -> Result<Option<(PathBuf, String)>, CommandError> {
+    // Fast path: when every non-bare, present worktree shares a single HEAD
+    // commit (for example, idle worktrees all sitting on `main`), no sibling
+    // has diverged from the rest of the family — skip `default_base` and
+    // `diff-tree` completely so idle worktrees add zero process overhead.
+    let mut distinct_heads = list
+        .iter()
+        .filter(|w| {
+            !w.is_bare && is_full_oid(&w.head) && !matches!(w.status_read, StatusRead::Missing)
+        })
+        .map(|w| w.head.as_str());
+    let Some(first_head) = distinct_heads.next() else {
+        return Ok(None);
+    };
+    if distinct_heads.all(|h| h == first_head) {
+        return Ok(None);
+    }
+    let anchor = list
+        .iter()
+        .find(|w| w.is_main && !matches!(w.status_read, StatusRead::Missing))
+        .or_else(|| {
+            list.iter()
+                .find(|w| !w.is_bare && !matches!(w.status_read, StatusRead::Missing))
+        });
+    let Some(anchor) = anchor else {
+        return Ok(None);
+    };
+    let repo = validate_repo_git_safe(&anchor.path)?;
+    let resolved = default_base(&repo).checked()?;
+    let base_oid = resolved
+        .base
+        .map(|(_, oid)| oid)
+        .filter(|oid| is_full_oid(oid))
+        .or_else(|| {
+            list.iter()
+                .find(|w| w.is_main && !w.is_bare && is_full_oid(&w.head))
+                .map(|w| w.head.clone())
+        });
+    Ok(base_oid.map(|oid| (repo, oid)))
+}
+
+/// Collects committed paths changed between `base_oid` and each unique OID in
+/// `heads` (skipping any equal to `base_oid`) using one batched
+/// `git diff-tree --stdin -r --name-only -z`.
+pub(crate) fn read_committed_diffs_batch(
+    repo: &Path,
+    base_oid: &str,
+    heads: &[String],
+    deadline: Option<&worktree::ScanDeadline>,
+) -> Result<HashMap<String, CommittedDiffEntry>, CommandError> {
+    read_committed_diffs_batch_capped(
+        repo,
+        base_oid,
+        heads,
+        deadline,
+        MAX_COMMITTED_DIFF_PATHS_PER_LANE,
+    )
+}
+
+pub(crate) fn read_committed_diffs_batch_capped(
+    repo: &Path,
+    base_oid: &str,
+    heads: &[String],
+    deadline: Option<&worktree::ScanDeadline>,
+    max_paths_per_lane: usize,
+) -> Result<HashMap<String, CommittedDiffEntry>, CommandError> {
+    let mut asked: HashSet<String> = HashSet::new();
+    let mut stdin = String::new();
+    for head in heads {
+        if head == base_oid || !is_full_oid(head) {
+            continue;
+        }
+        if asked.insert(head.clone()) {
+            stdin.push_str(head);
+            stdin.push(' ');
+            stdin.push_str(base_oid);
+            stdin.push('\n');
+        }
+    }
+    if asked.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if deadline.is_some_and(worktree::ScanDeadline::expired) {
+        return Err(CommandError::from(
+            "committed diff scan did not run before the scan deadline expired",
+        ));
+    }
+    let timeout = deadline
+        .map(worktree::ScanDeadline::remaining)
+        .unwrap_or(COMMITTED_DIFF_DEFAULT_BUDGET);
+    if timeout.is_zero() {
+        return Err(CommandError::from(
+            "committed diff scan did not run before the scan deadline expired",
+        ));
+    }
+
+    let args = &["diff-tree", "--stdin", "-r", "--name-only", "-z"];
+    let run = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), timeout)?;
+    if run.cancelled {
+        return Err(read_cancel::cancelled());
+    }
+    if let Some(incomplete) = run.incomplete {
+        return Err(CommandError::from(format!(
+            "git diff-tree was incomplete ({incomplete:?})"
+        )));
+    }
+    if !run.success {
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", run.status_code)
+        } else {
+            stderr
+        };
+        return Err(CommandError::from(format!(
+            "git diff-tree failed: {detail}"
+        )));
+    }
+
+    let mut out: HashMap<String, CommittedDiffEntry> = asked
+        .iter()
+        .map(|head| (head.clone(), CommittedDiffEntry::default()))
+        .collect();
+    let mut current: Option<String> = None;
+    for token in run.stdout.split(|&b| b == 0) {
+        if token.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(token);
+        if asked.contains(text.as_ref()) {
+            current = Some(text.into_owned());
+            continue;
+        }
+        if let Some(head) = &current {
+            if let Some(entry) = out.get_mut(head) {
+                if entry.paths.len() < max_paths_per_lane {
+                    entry.paths.push(text.into_owned());
+                } else {
+                    entry.truncated = true;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// [`collision_from_list`] reading each unread worktree through `read`.
 ///
 /// The only other caller is the memoized scan the app answers hooks with
@@ -2126,6 +2331,24 @@ fn collision_from_list_reading(
     live: &LiveSessionFacet,
     deadline: Option<&worktree::ScanDeadline>,
     read: &(dyn Fn(&str, Option<&worktree::ScanDeadline>) -> PathsRead + Sync),
+    scope: CollisionScope<'_>,
+) -> CollisionRisk {
+    collision_from_list_reading_with_committed(
+        list,
+        live,
+        deadline,
+        read,
+        &read_committed_diffs_batch,
+        scope,
+    )
+}
+
+fn collision_from_list_reading_with_committed(
+    list: &[WorktreeInfo],
+    live: &LiveSessionFacet,
+    deadline: Option<&worktree::ScanDeadline>,
+    read: &(dyn Fn(&str, Option<&worktree::ScanDeadline>) -> PathsRead + Sync),
+    read_committed: CommittedDiffsReader<'_>,
     scope: CollisionScope<'_>,
 ) -> CollisionRisk {
     let shared = shared_paths(live);
@@ -2183,8 +2406,52 @@ fn collision_from_list_reading(
         scans[at].1 = Some(read);
     }
 
-    let mut by_path: HashMap<String, Vec<CollisionParty>> = HashMap::new();
+    // Collect committed diffs for scanned non-bare worktrees whose HEAD differs
+    // from the repository's base commit.
+    let mut committed_by_head: HashMap<String, CommittedDiffEntry> = HashMap::new();
+    let mut committed_failed = false;
     let mut scan_error = String::new();
+    let mut append_error = |reason: String| {
+        if scan_error.is_empty() {
+            scan_error = reason;
+        } else if !reason.is_empty() {
+            scan_error.push_str("; ");
+            scan_error.push_str(&reason);
+        }
+    };
+    match resolve_base_oid(list) {
+        Ok(Some((repo, base_oid))) => {
+            let heads: Vec<String> = scans
+                .iter()
+                .filter_map(|(wt, result)| {
+                    if result.as_ref().is_some_and(Result::is_ok)
+                        && is_full_oid(&wt.head)
+                        && wt.head != base_oid
+                    {
+                        Some(wt.head.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !heads.is_empty() {
+                match read_committed(&repo, &base_oid, &heads, deadline) {
+                    Ok(map) => committed_by_head = map,
+                    Err(error) => {
+                        committed_failed = true;
+                        append_error(error.into_message());
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            committed_failed = true;
+            append_error(error.into_message());
+        }
+    }
+
+    let mut by_path: HashMap<String, Vec<CollisionParty>> = HashMap::new();
     let mut scanned = 0u32;
     let mut failed = 0u32;
     let mut paths_truncated = false;
@@ -2193,30 +2460,49 @@ fn collision_from_list_reading(
     let mut shared_scans: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
     for (wt, result) in scans {
         match result.unwrap_or_else(|| Err("the worktree was not read".to_string().into())) {
-            Ok((paths, truncated)) => {
+            Ok((paths, dirty_truncated)) => {
                 scanned += 1;
-                paths_truncated |= truncated;
-                if truncated {
+                let committed_entry = committed_by_head.get(&wt.head);
+                let committed_truncated = committed_entry.is_some_and(|e| e.truncated);
+                let wt_truncated = dirty_truncated || committed_truncated;
+                paths_truncated |= wt_truncated;
+                if wt_truncated {
                     truncated_worktrees.push(wt.path.clone());
                 }
+                let committed_empty = committed_entry.is_none_or(|e| e.paths.is_empty());
                 if scope
                     .involving
                     .is_some_and(|target| same_path(&wt.path, target))
-                    && !truncated
+                    && !wt_truncated
+                    && !committed_failed
                     && paths.is_empty()
+                    && committed_empty
                 {
                     target_clean_untruncated = true;
                 }
                 if shared.contains(wt.path.as_str()) {
-                    shared_scans.insert(wt.path.as_str(), (paths.clone(), truncated));
+                    shared_scans.insert(wt.path.as_str(), (paths.clone(), dirty_truncated));
                 }
-                let party = CollisionParty {
-                    path: wt.path.clone(),
-                    branch: wt.branch.clone(),
-                    agent_kind: agent_labels(&wt.path).0,
-                };
+                let agent_kind = agent_labels(&wt.path).0;
+                let mut merged: HashMap<String, CollisionHoldState> = HashMap::new();
                 for path in paths {
-                    by_path.entry(path).or_default().push(party.clone());
+                    merged.insert(path, CollisionHoldState::Dirty);
+                }
+                if let Some(entry) = committed_entry {
+                    for path in &entry.paths {
+                        merged
+                            .entry(path.clone())
+                            .and_modify(|state| *state = CollisionHoldState::Both)
+                            .or_insert(CollisionHoldState::Committed);
+                    }
+                }
+                for (path, state) in merged {
+                    by_path.entry(path).or_default().push(CollisionParty {
+                        path: wt.path.clone(),
+                        branch: wt.branch.clone(),
+                        agent_kind: agent_kind.clone(),
+                        state,
+                    });
                 }
             }
             Err(error) => {
@@ -2225,9 +2511,7 @@ fn collision_from_list_reading(
                 // `worktrees_involved`. Counting it is the only thing that
                 // keeps that absence distinguishable from "it had nothing".
                 failed += 1;
-                if scan_error.is_empty() {
-                    scan_error = error.into_message();
-                }
+                append_error(error.into_message());
             }
         }
     }
@@ -2235,11 +2519,7 @@ fn collision_from_list_reading(
     if cut_off > 0 {
         let reason =
             format!("{cut_off} worktree(s) were not read before the snapshot ran out of time");
-        scan_error = if scan_error.is_empty() {
-            reason
-        } else {
-            format!("{scan_error}; {reason}")
-        };
+        append_error(reason);
     }
 
     let mut items: Vec<CollisionItem> = by_path
@@ -2262,7 +2542,11 @@ fn collision_from_list_reading(
     // The focus row is not an overlap unless a second worktree holds it.
     let overlapping_files = items.iter().filter(|item| item.worktrees.len() > 1).count() as u32;
     let truncated = !target_clean_untruncated
-        && (items.len() > MAX_COLLISION_ITEMS || paths_truncated || unscanned > 0 || failed > 0);
+        && (items.len() > MAX_COLLISION_ITEMS
+            || paths_truncated
+            || unscanned > 0
+            || failed > 0
+            || committed_failed);
     if items.len() > MAX_COLLISION_ITEMS {
         // The row the caller asked about outranks the alphabet: moved to the
         // front, it survives the cut however many paths sort before it.
@@ -2322,7 +2606,7 @@ fn collision_from_list_reading(
         // The deadline does: a worktree skipped because the clock ran out is
         // one the caller asked about and did not get an answer for, not one
         // it declined to ask about.
-        ok: failed == 0 && cut_off == 0,
+        ok: failed == 0 && cut_off == 0 && !committed_failed,
         error: scan_error,
         overlapping_files,
         worktrees_involved: involved.len() as u32,
@@ -6937,6 +7221,231 @@ mod tests {
         );
         assert!(slow_snap.deadline_expired, "{slow_snap:?}");
         assert!(!slow_snap.changes.ok, "{:?}", slow_snap.changes);
+    }
+
+    #[test]
+    fn committed_sibling_change_is_reported_and_clears_when_base_advances() {
+        let main = init_repo();
+        let root = main.path().canonicalize().unwrap();
+        let repo = root.to_str().unwrap();
+
+        fs::write(root.join("foo.rs"), "fn main() { println!(\"base\"); }\n").unwrap();
+        git_text(&root, &["add", "foo.rs"]).unwrap();
+        git_text(&root, &["commit", "-q", "-m", "add foo"]).unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let wt_a = parent.path().join("wt-a");
+        let wt_b = parent.path().join("wt-b");
+        worktree::add_worktree(
+            repo,
+            wt_a.to_str().unwrap(),
+            Some("agent/a"),
+            Some("main"),
+            false,
+        )
+        .expect("add wt_a");
+        worktree::add_worktree(
+            repo,
+            wt_b.to_str().unwrap(),
+            Some("agent/b"),
+            Some("main"),
+            false,
+        )
+        .expect("add wt_b");
+        crate::test_support::trust_repo(&wt_a);
+        crate::test_support::trust_repo(&wt_b);
+
+        // Agent A commits a change to `foo.rs` so its working tree is clean.
+        fs::write(
+            wt_a.join("foo.rs"),
+            "fn main() { println!(\"agent-a\"); }\n",
+        )
+        .unwrap();
+        git_text(&wt_a, &["add", "foo.rs"]).unwrap();
+        git_text(&wt_a, &["commit", "-q", "-m", "agent-a edit foo"]).unwrap();
+
+        // Direct `collision_from_list_reading` focused on `foo.rs` sees worktree A as Committed.
+        let list = worktree::list_worktrees_lite(wt_b.to_str().unwrap()).unwrap();
+        let live = live_in(&Vec::new(), &list);
+        let risk = collision_from_list_reading(
+            &list,
+            &live,
+            None,
+            &changed_paths_within,
+            CollisionScope {
+                focus: Some("foo.rs"),
+                involving: None,
+            },
+        );
+        assert!(risk.ok, "{risk:?}");
+        let row = risk
+            .items
+            .iter()
+            .find(|item| item.path == "foo.rs")
+            .expect("foo.rs must be reported from committed diff");
+        assert_eq!(row.worktrees.len(), 1, "{row:?}");
+        assert!(same_path(&row.worktrees[0].path, &wt_a), "{row:?}");
+        assert_eq!(row.worktrees[0].state, CollisionHoldState::Committed);
+
+        // When worktree A also dirties `foo.rs`, it merges into one party with state `Both`.
+        fs::write(
+            wt_a.join("foo.rs"),
+            "fn main() { println!(\"agent-a-dirty\"); }\n",
+        )
+        .unwrap();
+        let both_risk = collision_for_path(wt_b.to_str().unwrap(), "foo.rs", None);
+        assert!(both_risk.ok, "{both_risk:?}");
+        let both_row = both_risk
+            .items
+            .iter()
+            .find(|item| item.path == "foo.rs")
+            .expect("foo.rs must be reported");
+        assert_eq!(both_row.worktrees.len(), 1, "{both_row:?}");
+        assert_eq!(both_row.worktrees[0].state, CollisionHoldState::Both);
+
+        // Clean A's dirty edit, then land A's commit on `main` (base_oid advances).
+        git_text(&wt_a, &["checkout", "--", "foo.rs"]).unwrap();
+        git_text(&root, &["merge", "--ff-only", "agent/a"]).unwrap();
+        // Advance B to updated main as well.
+        git_text(&wt_b, &["merge", "--ff-only", "main"]).unwrap();
+
+        let after_merge = collision_for_path(wt_b.to_str().unwrap(), "foo.rs", None);
+        assert!(after_merge.ok, "{after_merge:?}");
+        assert!(
+            after_merge.items.is_empty(),
+            "committed collision must clear once base_oid advances to include it: {after_merge:?}"
+        );
+    }
+
+    #[test]
+    fn committed_diff_failure_timeout_and_cap_mark_collision_risk_incomplete() {
+        let main = init_repo();
+        let root = main.path().canonicalize().unwrap();
+        let repo = root.to_str().unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let wt_a = parent.path().join("wt-a");
+        worktree::add_worktree(
+            repo,
+            wt_a.to_str().unwrap(),
+            Some("agent/a"),
+            Some("main"),
+            false,
+        )
+        .expect("add wt_a");
+        crate::test_support::trust_repo(&wt_a);
+
+        // Commit 4 files in worktree A so HEAD differs from base.
+        for i in 0..4 {
+            fs::write(wt_a.join(format!("f{i}.rs")), format!("// {i}\n")).unwrap();
+        }
+        git_text(&wt_a, &["add", "."]).unwrap();
+        git_text(&wt_a, &["commit", "-q", "-m", "add four files"]).unwrap();
+
+        let list = worktree::list_worktrees_lite(repo).unwrap();
+        let live = live_in(&Vec::new(), &list);
+        let clean_status =
+            |_: &str, _: Option<&worktree::ScanDeadline>| -> PathsRead { Ok((Vec::new(), false)) };
+
+        // 1. Injected diff-tree failure marks risk incomplete (`ok: false`, `truncated: true`).
+        let failing_committed =
+            |_: &Path,
+             _: &str,
+             _: &[String],
+             _: Option<&worktree::ScanDeadline>|
+             -> Result<HashMap<String, CommittedDiffEntry>, CommandError> {
+                Err(CommandError::from("simulated diff-tree failure"))
+            };
+        let failed = collision_from_list_reading_with_committed(
+            &list,
+            &live,
+            None,
+            &clean_status,
+            &failing_committed,
+            CollisionScope {
+                focus: Some("f0.rs"),
+                involving: None,
+            },
+        );
+        assert!(!failed.ok, "{failed:?}");
+        assert!(failed.truncated, "{failed:?}");
+        assert!(
+            failed.error.contains("simulated diff-tree failure"),
+            "{failed:?}"
+        );
+
+        // 2. Expired deadline fails `read_committed_diffs_batch` honestly.
+        let expired =
+            worktree::ScanDeadline::after(Instant::now() - Duration::from_secs(1), Duration::ZERO);
+        let timed_out = collision_from_list_reading_with_committed(
+            &list,
+            &live,
+            Some(&expired),
+            &clean_status,
+            &read_committed_diffs_batch,
+            CollisionScope {
+                focus: Some("f0.rs"),
+                involving: None,
+            },
+        );
+        assert!(!timed_out.ok, "{timed_out:?}");
+        assert!(timed_out.truncated, "{timed_out:?}");
+
+        // 3. Per-lane path cap marks `truncated: true` and names the truncated worktree.
+        let capped_committed =
+            |repo: &Path,
+             base_oid: &str,
+             heads: &[String],
+             deadline: Option<&worktree::ScanDeadline>| {
+                read_committed_diffs_batch_capped(repo, base_oid, heads, deadline, 2)
+            };
+        let capped = collision_from_list_reading_with_committed(
+            &list,
+            &live,
+            None,
+            &clean_status,
+            &capped_committed,
+            CollisionScope {
+                focus: Some("f0.rs"),
+                involving: None,
+            },
+        );
+        assert!(capped.ok, "{capped:?}");
+        assert!(capped.truncated, "{capped:?}");
+        assert!(
+            capped
+                .truncated_worktrees
+                .iter()
+                .any(|p| same_path(p, &wt_a)),
+            "truncated_worktrees must include wt_a: {:?}",
+            capped.truncated_worktrees
+        );
+    }
+
+    #[test]
+    fn collision_party_serialization_is_backward_compatible() {
+        let legacy: CollisionParty =
+            serde_json::from_str(r#"{"path":"/repo","branch":"main","agent_kind":"claude"}"#)
+                .expect("legacy JSON without state must deserialize");
+        assert_eq!(legacy.state, CollisionHoldState::Dirty);
+
+        let dirty_json = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !dirty_json.contains("\"state\""),
+            "default Dirty state should be omitted for backward compatibility: {dirty_json}"
+        );
+
+        let committed = CollisionParty {
+            state: CollisionHoldState::Committed,
+            ..legacy.clone()
+        };
+        let committed_json = serde_json::to_string(&committed).unwrap();
+        assert!(
+            committed_json.contains("\"state\":\"committed\""),
+            "{committed_json}"
+        );
+        let roundtrip: CollisionParty = serde_json::from_str(&committed_json).unwrap();
+        assert_eq!(roundtrip.state, CollisionHoldState::Committed);
     }
 }
 
