@@ -1477,6 +1477,45 @@ enum Search {
     Incomplete,
 }
 
+/// Computes the canonical `git patch-id --stable` for the diff `merge_base..commit`.
+/// Returns `Ok(None)` when the diff is empty.
+pub fn compute_stable_patch_id(
+    repo: &Path,
+    merge_base: &str,
+    commit: &str,
+) -> Result<Option<String>, CommandError> {
+    let own = git_captured(
+        repo,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            // A repository's `diff.<driver>.textconv` is a program it names,
+            // and its cache writes objects and a notes ref.
+            "--no-textconv",
+            merge_base,
+            commit,
+            "--",
+        ],
+    )?
+    .require_complete("git diff")?;
+    if !own.success || own.stdout.is_empty() {
+        return Ok(None);
+    }
+    let run = git_captured_with_stdin(repo, &["patch-id", "--stable"], &own.stdout)?
+        .require_complete("git patch-id")?;
+    if !run.success {
+        return Err(format!(
+            "git patch-id failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .find_map(|line| line.split_whitespace().next().map(str::to_string)))
+}
+
 /// The base commit whose patch equals the whole of `commit`'s work since
 /// `merge_base`: the commit a squash merge made.
 fn squash_commit(
@@ -1503,25 +1542,7 @@ fn squash_commit(
             })
             .collect())
     };
-    let own = git_captured(
-        repo,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            // A repository's `diff.<driver>.textconv` is a program it names,
-            // and its cache writes objects and a notes ref.
-            "--no-textconv",
-            merge_base,
-            commit,
-            "--",
-        ],
-    )?
-    .require_complete("git diff")?;
-    if !own.success || own.stdout.is_empty() {
-        return Ok(Search::Absent);
-    }
-    let Some((wanted, _)) = patch_id(&own.stdout)?.into_iter().next() else {
+    let Some(wanted) = compute_stable_patch_id(repo, merge_base, commit)? else {
         return Ok(Search::Absent);
     };
     let range = format!("{merge_base}..{base}");

@@ -166,18 +166,41 @@ fn staging_ref(number: u64) -> String {
     )
 }
 
+/// Canonical local/remote PR head ref (`refs/pull/<number>/head`).
+pub fn pr_head_ref(number: u64) -> String {
+    format!("refs/pull/{number}/head")
+}
+
+/// Parses a PR number from a canonical `refs/pull/<number>/head` ref name.
+pub fn parse_pr_head_ref(refname: &str) -> Option<u64> {
+    let rest = refname.strip_prefix("refs/pull/")?;
+    let num_str = rest.strip_suffix("/head")?;
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_str.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Validates that `name` is safe to pass as a git remote name after `--`.
+pub fn validate_fetchable_remote_name(name: &str) -> Result<(), CommandError> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+    {
+        return Err(CommandError::plain(format!(
+            "The remote name {name:?} cannot be fetched from safely"
+        )));
+    }
+    Ok(())
+}
+
 /// A remote name is passed to `git fetch` after `--`, so only the one shape
 /// that survives that, an empty name, or one `git remote` would never have
 /// printed as a name, is refused here. A name starting with `-` is refused
 /// too: older tooling around the gate reads it as an option.
 fn fetchable_remote_name(name: &str) -> Result<(), PrWorktreeError> {
-    if name.is_empty() || name.starts_with('-') {
-        return Err(refused(
-            PrWorktreeRefusalCode::FetchFailed,
-            format!("The remote name {name:?} cannot be fetched from safely"),
-        ));
-    }
-    Ok(())
+    validate_fetchable_remote_name(name)
+        .map_err(|err| refused(PrWorktreeRefusalCode::FetchFailed, err.into_message()))
 }
 
 /// Opens pull request `number` in a new worktree of `repo_path`.

@@ -47,6 +47,7 @@ use waylode_worktree::build_cache::{
 use waylode_worktree::campaign_formal::{
     audit_repo_campaign, CampaignController, LaneRole, LeaseMode, LeaseScope,
 };
+use waylode_worktree::pr::{execute_pr, parse_expected_head_sha, MergeMethod, PrAction, PrArgs};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -203,6 +204,34 @@ SUBCOMMANDS:
 
     ref-inventory        Read-only inventory of non-standard ref namespaces (refs/backup, refs/gitpulse, etc.)
       --repo <path>      Repository checkout path (required)
+
+    pr                   Deterministic local pull-request orchestration (sync | cluster | dry-run | apply)
+      sync               Fetch refs/pull/<n>/head locally without mutating the working tree or index
+        --repo <path>    Repository checkout path (required)
+        --remote <name>  Git remote name (default: origin)
+        --pr <n1,n2>     Optional comma-separated (or repeatable) PR numbers to fetch
+        --offline        Inspect locally fetched PR refs without contacting the remote
+      cluster            Group locally fetched PR refs by canonical git patch-id --stable
+        --repo <path>    Repository checkout path (required)
+        --base <rev>     Base revision / branch (defaults to repo default base)
+        --locked-branch <b1,b2> Protected branch names (comma-separated or repeatable)
+      dry-run            Compute topological merge order, quarantined merge-tree conflict checks & SHA-256 plan_hash
+        --repo <path>    Repository checkout path (required)
+        --base <rev>     Base revision / branch (defaults to repo default base)
+        --method <m>     Merge strategy: squash (default), merge, or rebase
+        --delete-branch  Request branch deletion for non-locked merged PRs
+        --locked-branch <b1,b2> Protected branch names excluded from merge/deletion
+      apply              Verify plan_hash, approval_receipt, and head SHAs before applying mutations (never --admin or force-push)
+        --repo <path>    Repository checkout path (required)
+        --plan-hash <h>  Verified SHA-256 plan_hash from `pr dry-run` (required)
+        --approval-receipt <r> Explicit approval receipt (required)
+        --approved-by <id> Optional approver identifier
+        --base <rev>     Base revision / branch matching the plan
+        --method <m>     Merge strategy matching the plan: squash (default), merge, or rebase
+        --delete-branch  Request branch deletion for non-locked merged PRs
+        --locked-branch <b1,b2> Protected branch names excluded from merge/deletion
+        --expect-head-sha <n=sha> Pin expected PR head SHA (repeatable)
+        --rate-limit-delay-ms <n> Delay in milliseconds between remote mutations
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +401,7 @@ enum Subcommand {
     RefInventory {
         repo: String,
     },
+    Pr(Box<PrArgs>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1185,6 +1215,238 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 repo: require_flag(repo, "--repo", "ref-inventory").map_err(map_err)?,
             }
         }
+        "pr" => {
+            let Some(action_str) = rest.first().map(String::as_str) else {
+                return Err((
+                    json_mode,
+                    "pr requires a subcommand: sync, cluster, dry-run, or apply".to_string(),
+                ));
+            };
+            let pr_rest = &rest[1..];
+            let mut repo = None;
+            let action = match action_str {
+                "sync" => {
+                    let mut remote = "origin".to_string();
+                    let mut pr_numbers = Vec::new();
+                    let mut offline = false;
+                    let mut i = 0;
+                    while i < pr_rest.len() {
+                        match pr_rest[i].as_str() {
+                            "--repo" => {
+                                repo = Some(take_val(pr_rest, &mut i, "--repo").map_err(map_err)?)
+                            }
+                            "--remote" => {
+                                remote = take_val(pr_rest, &mut i, "--remote").map_err(map_err)?
+                            }
+                            "--pr" => {
+                                let v = take_val(pr_rest, &mut i, "--pr").map_err(map_err)?;
+                                let mut parts = Vec::new();
+                                split_csv_into(&v, &mut parts).map_err(map_err)?;
+                                for part in parts {
+                                    let n: u64 = part.parse().map_err(|_| {
+                                        (
+                                            json_mode,
+                                            format!("invalid PR number {part:?} for --pr"),
+                                        )
+                                    })?;
+                                    if n == 0 {
+                                        return Err((
+                                            json_mode,
+                                            "PR number for --pr must be >= 1".to_string(),
+                                        ));
+                                    }
+                                    pr_numbers.push(n);
+                                }
+                            }
+                            "--offline" => offline = true,
+                            other => {
+                                return Err((
+                                    json_mode,
+                                    format!("unknown flag for pr sync: {other}"),
+                                ))
+                            }
+                        }
+                        i += 1;
+                    }
+                    PrAction::Sync {
+                        remote,
+                        pr_numbers,
+                        offline,
+                    }
+                }
+                "cluster" => {
+                    let mut base = None;
+                    let mut locked_branches = Vec::new();
+                    let mut i = 0;
+                    while i < pr_rest.len() {
+                        match pr_rest[i].as_str() {
+                            "--repo" => {
+                                repo = Some(take_val(pr_rest, &mut i, "--repo").map_err(map_err)?)
+                            }
+                            "--base" => {
+                                base = Some(take_val(pr_rest, &mut i, "--base").map_err(map_err)?)
+                            }
+                            "--locked-branch" => {
+                                let v =
+                                    take_val(pr_rest, &mut i, "--locked-branch").map_err(map_err)?;
+                                split_csv_into(&v, &mut locked_branches).map_err(map_err)?;
+                            }
+                            other => {
+                                return Err((
+                                    json_mode,
+                                    format!("unknown flag for pr cluster: {other}"),
+                                ))
+                            }
+                        }
+                        i += 1;
+                    }
+                    PrAction::Cluster {
+                        base,
+                        locked_branches,
+                    }
+                }
+                "dry-run" => {
+                    let mut base = None;
+                    let mut method = MergeMethod::Squash;
+                    let mut delete_branch = false;
+                    let mut locked_branches = Vec::new();
+                    let mut i = 0;
+                    while i < pr_rest.len() {
+                        match pr_rest[i].as_str() {
+                            "--repo" => {
+                                repo = Some(take_val(pr_rest, &mut i, "--repo").map_err(map_err)?)
+                            }
+                            "--base" => {
+                                base = Some(take_val(pr_rest, &mut i, "--base").map_err(map_err)?)
+                            }
+                            "--method" => {
+                                let v = take_val(pr_rest, &mut i, "--method").map_err(map_err)?;
+                                method = MergeMethod::parse(&v).map_err(map_err)?;
+                            }
+                            "--delete-branch" => delete_branch = true,
+                            "--locked-branch" => {
+                                let v =
+                                    take_val(pr_rest, &mut i, "--locked-branch").map_err(map_err)?;
+                                split_csv_into(&v, &mut locked_branches).map_err(map_err)?;
+                            }
+                            other => {
+                                return Err((
+                                    json_mode,
+                                    format!("unknown flag for pr dry-run: {other}"),
+                                ))
+                            }
+                        }
+                        i += 1;
+                    }
+                    PrAction::DryRun {
+                        base,
+                        method,
+                        delete_branch,
+                        locked_branches,
+                    }
+                }
+                "apply" => {
+                    let mut plan_hash = None;
+                    let mut approval_receipt = None;
+                    let mut approved_by = None;
+                    let mut base = None;
+                    let mut method = MergeMethod::Squash;
+                    let mut delete_branch = false;
+                    let mut locked_branches = Vec::new();
+                    let mut expected_head_shas = Vec::new();
+                    let mut rate_limit_delay_ms = 0u64;
+                    let mut i = 0;
+                    while i < pr_rest.len() {
+                        match pr_rest[i].as_str() {
+                            "--repo" => {
+                                repo = Some(take_val(pr_rest, &mut i, "--repo").map_err(map_err)?)
+                            }
+                            "--plan-hash" => {
+                                plan_hash = Some(
+                                    take_val(pr_rest, &mut i, "--plan-hash").map_err(map_err)?,
+                                )
+                            }
+                            "--approval-receipt" => {
+                                approval_receipt = Some(
+                                    take_val(pr_rest, &mut i, "--approval-receipt")
+                                        .map_err(map_err)?,
+                                )
+                            }
+                            "--approved-by" => {
+                                approved_by = Some(
+                                    take_val(pr_rest, &mut i, "--approved-by").map_err(map_err)?,
+                                )
+                            }
+                            "--base" => {
+                                base = Some(take_val(pr_rest, &mut i, "--base").map_err(map_err)?)
+                            }
+                            "--method" => {
+                                let v = take_val(pr_rest, &mut i, "--method").map_err(map_err)?;
+                                method = MergeMethod::parse(&v).map_err(map_err)?;
+                            }
+                            "--delete-branch" => delete_branch = true,
+                            "--locked-branch" => {
+                                let v =
+                                    take_val(pr_rest, &mut i, "--locked-branch").map_err(map_err)?;
+                                split_csv_into(&v, &mut locked_branches).map_err(map_err)?;
+                            }
+                            "--expect-head-sha" => {
+                                let v = take_val(pr_rest, &mut i, "--expect-head-sha")
+                                    .map_err(map_err)?;
+                                expected_head_shas
+                                    .push(parse_expected_head_sha(&v).map_err(map_err)?);
+                            }
+                            "--rate-limit-delay-ms" => {
+                                let v = take_val(pr_rest, &mut i, "--rate-limit-delay-ms")
+                                    .map_err(map_err)?;
+                                rate_limit_delay_ms = v.parse::<u64>().map_err(|_| {
+                                    (
+                                        json_mode,
+                                        format!("invalid integer for --rate-limit-delay-ms: {v:?}"),
+                                    )
+                                })?;
+                            }
+                            other => {
+                                return Err((
+                                    json_mode,
+                                    format!("unknown flag for pr apply: {other}"),
+                                ))
+                            }
+                        }
+                        i += 1;
+                    }
+                    PrAction::Apply {
+                        plan_hash: require_flag(plan_hash, "--plan-hash", "pr apply")
+                            .map_err(map_err)?,
+                        approval_receipt: require_flag(
+                            approval_receipt,
+                            "--approval-receipt",
+                            "pr apply",
+                        )
+                        .map_err(map_err)?,
+                        approved_by,
+                        base,
+                        method,
+                        delete_branch,
+                        locked_branches,
+                        expected_head_shas,
+                        rate_limit_delay_ms,
+                    }
+                }
+                other => {
+                    return Err((
+                        json_mode,
+                        format!(
+                            "unknown pr subcommand {other:?} (expected sync, cluster, dry-run, or apply)"
+                        ),
+                    ))
+                }
+            };
+            Subcommand::Pr(Box::new(PrArgs {
+                repo: require_flag(repo, "--repo", &format!("pr {action_str}")).map_err(map_err)?,
+                action,
+            }))
+        }
         other => {
             return Err((
                 json_mode,
@@ -1213,6 +1475,7 @@ fn execute_admitted(cmd: Subcommand) -> Result<Value, String> {
             | Subcommand::Isolate { .. }
             | Subcommand::LandBatch { .. }
             | Subcommand::CheckpointRestore { .. }
+            | Subcommand::Pr(_)
     ) {
         waylode_lib::engine::process::run_as_user_action(|| execute_subcommand(cmd))
     } else {
@@ -2517,6 +2780,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inventory": inventory,
             }))
         }
+        Subcommand::Pr(args) => execute_pr(*args),
     }
 }
 
@@ -3332,5 +3596,163 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_handles_pr_subcommands_and_fails_closed_on_missing_approval() {
+        let sync = parse_cli(&vec_str(&[
+            "pr",
+            "sync",
+            "--remote",
+            "origin",
+            "--pr",
+            "1,2",
+            "--offline",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ]))
+        .expect("pr sync");
+        assert_eq!(
+            sync,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(Box::new(PrArgs {
+                    repo: "/tmp/repo".to_string(),
+                    action: PrAction::Sync {
+                        remote: "origin".to_string(),
+                        pr_numbers: vec![1, 2],
+                        offline: true,
+                    },
+                })),
+            }
+        );
+
+        let cluster = parse_cli(&vec_str(&[
+            "pr",
+            "cluster",
+            "--base",
+            "main",
+            "--locked-branch",
+            "release/v1,main",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ]))
+        .expect("pr cluster");
+        assert_eq!(
+            cluster,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(Box::new(PrArgs {
+                    repo: "/tmp/repo".to_string(),
+                    action: PrAction::Cluster {
+                        base: Some("main".to_string()),
+                        locked_branches: vec!["release/v1".to_string(), "main".to_string()],
+                    },
+                })),
+            }
+        );
+
+        let dry = parse_cli(&vec_str(&[
+            "pr",
+            "dry-run",
+            "--base",
+            "main",
+            "--method",
+            "rebase",
+            "--delete-branch",
+            "--locked-branch",
+            "release/v1",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ]))
+        .expect("pr dry-run");
+        assert_eq!(
+            dry,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(Box::new(PrArgs {
+                    repo: "/tmp/repo".to_string(),
+                    action: PrAction::DryRun {
+                        base: Some("main".to_string()),
+                        method: MergeMethod::Rebase,
+                        delete_branch: true,
+                        locked_branches: vec!["release/v1".to_string()],
+                    },
+                })),
+            }
+        );
+
+        let apply = parse_cli(&vec_str(&[
+            "pr",
+            "apply",
+            "--plan-hash",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--approval-receipt",
+            "rcpt-42",
+            "--approved-by",
+            "owner",
+            "--base",
+            "main",
+            "--method",
+            "squash",
+            "--delete-branch",
+            "--locked-branch",
+            "release/v1",
+            "--expect-head-sha",
+            "1=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "--rate-limit-delay-ms",
+            "100",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ]))
+        .expect("pr apply");
+        assert_eq!(
+            apply,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(Box::new(PrArgs {
+                    repo: "/tmp/repo".to_string(),
+                    action: PrAction::Apply {
+                        plan_hash: "a".repeat(64),
+                        approval_receipt: "rcpt-42".to_string(),
+                        approved_by: Some("owner".to_string()),
+                        base: Some("main".to_string()),
+                        method: MergeMethod::Squash,
+                        delete_branch: true,
+                        locked_branches: vec!["release/v1".to_string()],
+                        expected_head_shas: vec![(1, "b".repeat(40))],
+                        rate_limit_delay_ms: 100,
+                    },
+                })),
+            }
+        );
+
+        // Missing --approval-receipt must fail closed.
+        assert!(parse_cli(&vec_str(&[
+            "pr",
+            "apply",
+            "--plan-hash",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ]))
+        .is_err());
+
+        // Missing --plan-hash must fail closed.
+        assert!(parse_cli(&vec_str(&[
+            "pr",
+            "apply",
+            "--approval-receipt",
+            "rcpt-42",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ]))
+        .is_err());
     }
 }
