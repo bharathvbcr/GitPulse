@@ -2997,6 +2997,189 @@ pub fn fetch_pull_request_diff(
     Ok(parse_pr_diff(number, &patch))
 }
 
+/// Percent-encodes one URI path segment or query value for GitHub REST API paths.
+fn percent_encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Builds the read-only GitHub Contents API endpoint for `file_path` at `head_oid`.
+fn github_contents_endpoint(
+    remote: &GitHubRepoRef,
+    file_path: &str,
+    head_oid: &str,
+) -> Result<String, CommandError> {
+    let clean = file_path.trim_start_matches('/');
+    if clean.is_empty()
+        || clean.contains('\0')
+        || clean
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("Invalid repository file path".into());
+    }
+    let encoded_path = clean
+        .split('/')
+        .map(percent_encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    let encoded_ref = percent_encode_uri_component(head_oid);
+    Ok(format!(
+        "repos/{}/{}/contents/{encoded_path}?ref={encoded_ref}",
+        percent_encode_uri_component(&remote.owner),
+        percent_encode_uri_component(&remote.name),
+    ))
+}
+
+/// Decodes a GitHub Contents API JSON response, enforcing `budget::MAX_FILE_BYTES`
+/// and binary rejection, then slices the requested 1-based inclusive line range.
+fn decode_github_contents_response(
+    file_path: &str,
+    payload: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<crate::diff::ContextLinesSlice, CommandError> {
+    use base64::Engine as _;
+
+    let json: Value = serde_json::from_str(payload.trim())
+        .map_err(|err| format!("Could not parse GitHub file contents response: {err}"))?;
+    let obj = json
+        .as_object()
+        .ok_or_else(|| "GitHub file contents response must be a JSON object".to_string())?;
+
+    if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+        if kind != "file" {
+            return Err(format!("Cannot expand context for GitHub {kind} entry").into());
+        }
+    }
+
+    if let Some(size) = obj.get("size").and_then(Value::as_u64) {
+        if size > crate::engine::budget::MAX_FILE_BYTES {
+            return Err(format!(
+                "Remote file exceeds the {} MB size limit",
+                crate::engine::budget::MAX_FILE_BYTES / (1024 * 1024)
+            )
+            .into());
+        }
+    }
+
+    let encoding = obj.get("encoding").and_then(Value::as_str).unwrap_or("");
+    if encoding != "base64" {
+        return Err(
+            "GitHub API did not return inline base64 content for this file (file may exceed 1 MB)"
+                .into(),
+        );
+    }
+
+    let raw_content = obj
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "GitHub API response did not include file content".to_string())?;
+
+    let compact: String = raw_content
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    // Base64 expands 3 bytes into 4 chars; reject oversized payloads before decoding.
+    let estimated_bytes = (compact.len() as u64 / 4).saturating_mul(3);
+    if estimated_bytes > crate::engine::budget::MAX_FILE_BYTES {
+        return Err(format!(
+            "Remote file exceeds the {} MB size limit",
+            crate::engine::budget::MAX_FILE_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|err| format!("Could not decode GitHub base64 file content: {err}"))?;
+
+    if bytes.len() as u64 > crate::engine::budget::MAX_FILE_BYTES {
+        return Err(format!(
+            "Remote file exceeds the {} MB size limit",
+            crate::engine::budget::MAX_FILE_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
+
+    if bytes.contains(&0) {
+        return Err("File is binary".into());
+    }
+
+    let text = String::from_utf8(bytes).map_err(|_| CommandError::from("File is binary"))?;
+    Ok(crate::diff::slice_file_lines(
+        file_path,
+        &text,
+        start_line,
+        end_line,
+        crate::diff::MAX_CONTEXT_EXPAND_LINES,
+    ))
+}
+
+/// Reads bounded context lines for a pull request file at `head_oid`.
+///
+/// Tries local Git object storage first (`read_context_lines` at `head_oid`) so
+/// fetched PR commits expand with zero network round trips, and falls back to
+/// `gh api repos/{owner}/{repo}/contents/{path}?ref={head_oid}` when the commit
+/// is not present locally.
+pub fn read_pull_request_context_lines(
+    repo_path: &str,
+    file_path: &str,
+    head_oid: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<crate::diff::ContextLinesSlice, CommandError> {
+    if start_line == 0 {
+        return Err("start_line must be at least 1".into());
+    }
+    if end_line < start_line {
+        return Err("end_line must be greater than or equal to start_line".into());
+    }
+    let head_oid = head_oid.trim();
+    if head_oid.is_empty() || head_oid.contains(':') {
+        return Err("Invalid pull request head revision".into());
+    }
+    crate::engine::git_writer::validate_oid_or_revision(head_oid)?;
+
+    // Local-first lookup: fast and offline-capable when the PR head is fetched.
+    match crate::diff::read_context_lines(
+        repo_path,
+        file_path,
+        Some(head_oid),
+        false,
+        start_line,
+        end_line,
+    ) {
+        Ok(slice) => return Ok(slice),
+        Err(err) if err.message() == "File is binary" => return Err(err),
+        Err(_) => {}
+    }
+
+    validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = github_contents_endpoint(&remote, file_path, head_oid)?;
+    let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(20))?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    decode_github_contents_response(file_path, &out.stdout_text(), start_line, end_line)
+}
+
 /// What a review says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6430,5 +6613,80 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn github_contents_endpoint_encodes_segments_and_rejects_traversal() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let ep =
+            github_contents_endpoint(&remote, "src/my file/a+b.rs", "deadbeef1234567890").unwrap();
+        assert_eq!(
+            ep,
+            "repos/acme/repo/contents/src/my%20file/a%2Bb.rs?ref=deadbeef1234567890"
+        );
+        assert!(github_contents_endpoint(&remote, "../etc/passwd", "deadbeef").is_err());
+        assert!(github_contents_endpoint(&remote, "", "deadbeef").is_err());
+    }
+
+    #[test]
+    fn decode_github_contents_response_decodes_slices_and_enforces_limits() {
+        use base64::Engine as _;
+
+        let raw = "first\r\nsecond\r\nthird\r\nfourth\r\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        // GitHub inserts line breaks into base64 strings.
+        let chunked = format!("{}\n{}", &encoded[..8], &encoded[8..]);
+        let payload = serde_json::json!({
+            "type": "file",
+            "encoding": "base64",
+            "size": raw.len(),
+            "content": chunked,
+        })
+        .to_string();
+
+        let slice = decode_github_contents_response("src/lib.rs", &payload, 2, 3).unwrap();
+        assert_eq!(slice.total_lines, 4);
+        assert_eq!(slice.start_line, 2);
+        assert_eq!(slice.end_line, 3);
+        assert_eq!(slice.lines.len(), 2);
+        assert_eq!(slice.lines[0].text, "second");
+        assert_eq!(slice.lines[1].text, "third");
+
+        // Oversized file is rejected before decoding.
+        let huge_payload = serde_json::json!({
+            "type": "file",
+            "encoding": "base64",
+            "size": crate::engine::budget::MAX_FILE_BYTES + 1,
+            "content": encoded,
+        })
+        .to_string();
+        assert!(decode_github_contents_response("big.txt", &huge_payload, 1, 5).is_err());
+
+        // Binary payload (contains NUL) is rejected.
+        let bin_b64 = base64::engine::general_purpose::STANDARD.encode(b"abc\0def");
+        let bin_payload = serde_json::json!({
+            "type": "file",
+            "encoding": "base64",
+            "size": 7,
+            "content": bin_b64,
+        })
+        .to_string();
+        let bin_err = decode_github_contents_response("img.bin", &bin_payload, 1, 5)
+            .expect_err("binary content should fail");
+        assert!(bin_err.message().contains("binary"));
+
+        // Non-file entries (symlink/submodule) are rejected.
+        let sym_payload = serde_json::json!({
+            "type": "symlink",
+            "encoding": "base64",
+            "size": 4,
+            "content": encoded,
+        })
+        .to_string();
+        assert!(decode_github_contents_response("link", &sym_payload, 1, 2).is_err());
     }
 }

@@ -43,6 +43,18 @@ const TAG_LIST_CAP: usize = 400;
 /// Commit graph ref decoration tag ceiling: newest-first, capped so massive tag histories do not bloat the graph payload.
 pub const REFS_TAG_CAP: usize = 200;
 
+/// Explicit source for reading a repository file blob without overloading
+/// revision strings with colon syntax (`:0:path`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileBlobSource<'a> {
+    /// Working tree file on disk (falling back to index when deleted on disk).
+    WorkingTree,
+    /// Staged stage-0 blob in the Git index.
+    Index,
+    /// Blob at a specific Git commit or revision.
+    Commit(&'a str),
+}
+
 /// Hard ceiling for reading one file from disk or from a Git object.
 ///
 /// `get_file_blob` loads whole files into memory (and base64-expands binaries
@@ -2006,7 +2018,21 @@ impl GitReader {
         file_path: &str,
         commit_id: Option<&str>,
     ) -> Result<String, CommandError> {
-        let blob = Self::get_file_blob_view(repo_path, file_path, commit_id)?;
+        let source = match commit_id {
+            Some(id) => FileBlobSource::Commit(id),
+            None => FileBlobSource::WorkingTree,
+        };
+        Self::get_file_content_from_source(repo_path, file_path, source)
+    }
+
+    /// Reads UTF-8 file text from an explicit source (working tree, staged
+    /// Git index, or a commit) without passing colon-shaped revisions.
+    pub fn get_file_content_from_source(
+        repo_path: &str,
+        file_path: &str,
+        source: FileBlobSource<'_>,
+    ) -> Result<String, CommandError> {
+        let blob = Self::read_file_blob_from_source(repo_path, file_path, source, false)?;
         if let Some(text) = blob.text {
             Ok(text)
         } else {
@@ -2042,17 +2068,32 @@ impl GitReader {
         commit_id: Option<&str>,
         with_base: bool,
     ) -> Result<FileBlob, CommandError> {
+        let source = match commit_id {
+            Some(id) => FileBlobSource::Commit(id),
+            None => FileBlobSource::WorkingTree,
+        };
+        Self::read_file_blob_from_source(repo_path, file_path, source, with_base)
+    }
+
+    fn read_file_blob_from_source(
+        repo_path: &str,
+        file_path: &str,
+        source: FileBlobSource<'_>,
+        with_base: bool,
+    ) -> Result<FileBlob, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         sandbox_join(&repo, file_path)?;
         let mut disk_base = None;
-        let bytes = if let Some(id) = commit_id {
-            crate::engine::git_writer::validate_oid_or_revision(id)?;
-            if id.contains(':') {
-                return Err("Invalid revision".into());
+        let bytes = match source {
+            FileBlobSource::Commit(id) => {
+                crate::engine::git_writer::validate_oid_or_revision(id)?;
+                if id.contains(':') {
+                    return Err("Invalid revision".into());
+                }
+                read_commit_blob(&repo, id, file_path)?
             }
-            read_commit_blob(&repo, id, file_path)?
-        } else {
-            match sandbox_join_canonical(&repo, file_path) {
+            FileBlobSource::Index => read_index_blob(&repo, file_path)?,
+            FileBlobSource::WorkingTree => match sandbox_join_canonical(&repo, file_path) {
                 Ok(dest) if dest.exists() => {
                     let bytes = read_working_tree_file(&dest, MAX_WORKING_TREE_BYTES)?;
                     if with_base {
@@ -2077,7 +2118,7 @@ impl GitReader {
                         .into_encoded_bytes()
                 }
                 Err(err) => return Err(err.into()),
-            }
+            },
         };
 
         Ok(build_file_blob(file_path, &bytes, disk_base))

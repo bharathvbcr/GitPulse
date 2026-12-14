@@ -198,6 +198,25 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Reads a bounded 1-based inclusive slice of surrounding lines for a pull
+/// request file at `head_oid`, preferring local Git objects and falling back
+/// to `gh api repos/{owner}/{repo}/contents/{path}?ref={head_oid}`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_read_context_lines(
+    repo_path: String,
+    file_path: String,
+    head_oid: String,
+    start_line: usize,
+    end_line: usize,
+) -> Result<crate::diff::ContextLinesSlice, IpcError> {
+    off_thread(move || {
+        crate::github::read_pull_request_context_lines(
+            &repo_path, &file_path, &head_oid, start_line, end_line,
+        )
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

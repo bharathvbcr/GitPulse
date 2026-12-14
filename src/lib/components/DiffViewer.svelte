@@ -5,6 +5,17 @@
   import { createParseCache, type AnnotatedDiffLine } from "../diff/wordDiff";
   import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
+  import {
+    CONTEXT_EXPAND_STEP,
+    MAX_CONTEXT_EXPAND_LINES,
+    getCachedLine,
+    getCachedTotalLines,
+    hasAllLinesInRange,
+    mergeContextSlice,
+    type ContextLinesSlice,
+    type FileContextCacheEntry,
+    type FileContextSparseCache,
+  } from "../diff/contextExpand";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
@@ -52,7 +63,7 @@
     return spans;
   }
 
-  export const CONTEXT_EXPAND_STEP = 20;
+  export { CONTEXT_EXPAND_STEP, MAX_CONTEXT_EXPAND_LINES };
 
   export interface HunkExpansionMeta {
     key: string;
@@ -60,16 +71,20 @@
     canExpandAbove: number;
     canExpandBelow: boolean;
     canExpandBelowCount: number | null;
+    aboveEndLine: number;
+    belowStartLine: number;
   }
 
   /**
    * Splices requested extra context lines from `fileLinesByPath` around `@@`
    * hunks and computes per-hunk expansion bounds without mutating `baseLines`.
+   * Tracks remaining gap bounds per adjacent hunk pair so overlapping upward
+   * and downward expansions never duplicate lines.
    */
   export function expandDiffLinesWithContext(
     baseLines: readonly AnnotatedDiffLine[],
     fallbackFilePath: string | null,
-    fileLinesByPath: ReadonlyMap<string, readonly string[]>,
+    fileLinesByPath: ReadonlyMap<string, FileContextCacheEntry>,
     expandedAbove: ReadonlyMap<string, number>,
     expandedBelow: ReadonlyMap<string, number>,
   ): {
@@ -80,94 +95,175 @@
     const hasExpansions = expandedAbove.size > 0 || expandedBelow.size > 0;
     const out: AnnotatedDiffLine[] = [];
 
-    let activePath = fallbackFilePath ?? "";
-    let isDeletedFile = false;
-    let hunkIdxInFile = 0;
-    let prevHunkEndNew = 0;
+    interface RawHunkEntry {
+      headerIndex: number;
+      hunkEnd: number;
+      line: AnnotatedDiffLine;
+      body: AnnotatedDiffLine[];
+      nums: ReturnType<typeof parseHunkHeaderNumbers>;
+      firstNew: number;
+      firstOld: number;
+      lastNew: number;
+      lastOld: number;
+      key: string;
+    }
 
     let i = 0;
+    let activePath = fallbackFilePath ?? "";
+    let isDeletedFile = false;
+
     while (i < baseLines.length) {
-      const line = baseLines[i];
-      if (line.type === "meta" && line.content.startsWith("diff --git ")) {
+      // Collect one file section up to the next `diff --git ` header.
+      const sectionStart = i;
+      if (baseLines[i].type === "meta" && baseLines[i].content.startsWith("diff --git ")) {
         isDeletedFile = false;
-        hunkIdxInFile = 0;
-        prevHunkEndNew = 0;
-        const sides = gitHeaderSides(line.content);
+        const sides = gitHeaderSides(baseLines[i].content);
         if (sides) activePath = sides[1];
-        if (hasExpansions) out.push(line);
+        if (hasExpansions) out.push(baseLines[i]);
         i += 1;
-        continue;
       }
-      if (line.type === "meta" && line.content.startsWith("+++ ")) {
-        const parsed = parseHeaderPath(line.content);
-        if (parsed === "/dev/null") {
-          isDeletedFile = true;
-        } else if (parsed) {
-          activePath = stripSidePrefix(parsed, "b");
+
+      const preHunkLines: AnnotatedDiffLine[] = [];
+      const hunksInFile: RawHunkEntry[] = [];
+      let hunkIdxInFile = 0;
+
+      while (i < baseLines.length) {
+        const line = baseLines[i];
+        if (i > sectionStart && line.type === "meta" && line.content.startsWith("diff --git ")) {
+          break;
         }
-        if (hasExpansions) out.push(line);
+        if (line.type === "meta" && line.content.startsWith("+++ ")) {
+          const parsed = parseHeaderPath(line.content);
+          if (parsed === "/dev/null") {
+            isDeletedFile = true;
+          } else if (parsed) {
+            activePath = stripSidePrefix(parsed, "b");
+          }
+          if (hunksInFile.length === 0) preHunkLines.push(line);
+          i += 1;
+          continue;
+        }
+        if (line.type === "hdr" && line.content.startsWith("@@")) {
+          let hunkEnd = i + 1;
+          while (hunkEnd < baseLines.length) {
+            const next = baseLines[hunkEnd];
+            if (next.type === "meta" && next.content.startsWith("diff --git ")) break;
+            if (next.type === "hdr" && next.content.startsWith("@@")) break;
+            hunkEnd += 1;
+          }
+          const body = baseLines.slice(i + 1, hunkEnd);
+          const nums = parseHunkHeaderNumbers(line.content);
+          const firstBody = body.find((b) => b.type !== "meta");
+          let lastBody: AnnotatedDiffLine | undefined;
+          for (let b = body.length - 1; b >= 0; b -= 1) {
+            if (body[b].type !== "meta") {
+              lastBody = body[b];
+              break;
+            }
+          }
+          const firstNew = firstBody?.newNo ?? nums.new_start;
+          const firstOld = firstBody?.oldNo ?? nums.old_start;
+          const lastNew = lastBody?.newNo ?? nums.new_start + Math.max(0, nums.new_lines - 1);
+          const lastOld = lastBody?.oldNo ?? nums.old_start + Math.max(0, nums.old_lines - 1);
+          hunksInFile.push({
+            headerIndex: i,
+            hunkEnd,
+            line,
+            body,
+            nums,
+            firstNew,
+            firstOld,
+            lastNew,
+            lastOld,
+            key: `${activePath}\u0000${hunkIdxInFile}`,
+          });
+          hunkIdxInFile += 1;
+          i = hunkEnd;
+          continue;
+        }
+        if (hunksInFile.length === 0) {
+          preHunkLines.push(line);
+        } else {
+          hunksInFile[hunksInFile.length - 1].body.push(line);
+        }
         i += 1;
-        continue;
       }
-      if (line.type === "hdr" && line.content.startsWith("@@")) {
-        let hunkEnd = i + 1;
-        let hasNextHunkInFile = false;
-        while (hunkEnd < baseLines.length) {
-          const next = baseLines[hunkEnd];
-          if (next.type === "meta" && next.content.startsWith("diff --git ")) break;
-          if (next.type === "hdr" && next.content.startsWith("@@")) {
-            hasNextHunkInFile = true;
-            break;
+
+      if (hasExpansions) {
+        for (const pre of preHunkLines) out.push(pre);
+      }
+
+      const cacheEntry = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
+      const totalLines = getCachedTotalLines(cacheEntry);
+
+      // Compute non-overlapping actual expansions across all hunks in this file.
+      const actualAboveByIdx: number[] = new Array(hunksInFile.length).fill(0);
+      const actualBelowByIdx: number[] = new Array(hunksInFile.length).fill(0);
+      let prevEndNew = 0;
+
+      for (let h = 0; h < hunksInFile.length; h += 1) {
+        const entry = hunksInFile[h];
+        const minNewAbove = Math.max(1, prevEndNew + 1);
+        const gapAbove = entry.firstNew > 0 ? Math.max(0, entry.firstNew - minNewAbove) : 0;
+        const gapOld = entry.firstOld > 0 ? entry.firstOld - 1 : 0;
+        const reqAbove = !isDeletedFile ? (expandedAbove.get(entry.key) ?? 0) : 0;
+        const maxPossibleAbove = Math.min(reqAbove, gapAbove, gapOld);
+        let actualAbove = 0;
+        if (cacheEntry && maxPossibleAbove > 0) {
+          for (let offset = 1; offset <= maxPossibleAbove; offset += 1) {
+            if (getCachedLine(cacheEntry, entry.firstNew - offset) === undefined) break;
+            actualAbove += 1;
           }
-          hunkEnd += 1;
+        }
+        actualAboveByIdx[h] = actualAbove;
+
+        const hasNext = h + 1 < hunksInFile.length;
+        const nextFirstNew = hasNext ? hunksInFile[h + 1].firstNew : null;
+        const pairGapBelow =
+          hasNext && nextFirstNew !== null && entry.lastNew > 0
+            ? Math.max(0, nextFirstNew - entry.lastNew - 1)
+            : null;
+        const eofGapBelow =
+          totalLines !== null && entry.lastNew > 0 ? Math.max(0, totalLines - entry.lastNew) : null;
+        let maxBelowLimit: number | null;
+        if (pairGapBelow !== null && eofGapBelow !== null) {
+          maxBelowLimit = Math.min(pairGapBelow, eofGapBelow);
+        } else if (pairGapBelow !== null) {
+          maxBelowLimit = pairGapBelow;
+        } else {
+          maxBelowLimit = eofGapBelow;
         }
 
-        const body = baseLines.slice(i + 1, hunkEnd);
-        const nums = parseHunkHeaderNumbers(line.content);
-        const firstBody = body.find((b) => b.type !== "meta");
-        let lastBody: AnnotatedDiffLine | undefined;
-        for (let b = body.length - 1; b >= 0; b -= 1) {
-          if (body[b].type !== "meta") {
-            lastBody = body[b];
-            break;
+        const reqBelow = !isDeletedFile ? (expandedBelow.get(entry.key) ?? 0) : 0;
+        const maxPossibleBelow =
+          maxBelowLimit !== null ? Math.min(reqBelow, maxBelowLimit) : reqBelow;
+        let actualBelow = 0;
+        if (cacheEntry && maxPossibleBelow > 0 && entry.lastNew > 0) {
+          for (let offset = 1; offset <= maxPossibleBelow; offset += 1) {
+            if (getCachedLine(cacheEntry, entry.lastNew + offset) === undefined) break;
+            actualBelow += 1;
           }
         }
-        const firstNew = firstBody?.newNo ?? nums.new_start;
-        const firstOld = firstBody?.oldNo ?? nums.old_start;
-        const lastNew = lastBody?.newNo ?? (nums.new_start + Math.max(0, nums.new_lines - 1));
-        const lastOld = lastBody?.oldNo ?? (nums.old_start + Math.max(0, nums.old_lines - 1));
+        actualBelowByIdx[h] = actualBelow;
+        prevEndNew = Math.max(prevEndNew, entry.lastNew + actualBelow);
+      }
 
-        const key = `${activePath}\u0000${hunkIdxInFile}`;
-        const minNewAbove = Math.max(1, prevHunkEndNew + 1);
-        const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
-        const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
-
-        const gapOld = firstOld > 0 ? firstOld - 1 : 0;
-        const reqAbove = expandedAbove.get(key) ?? 0;
-        const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
-        const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
-
-        const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
-        const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;
-        const actualBelow = !hasNextHunkInFile && fileLines ? Math.min(reqBelow, maxBelow) : 0;
-        const canExpandBelowCount =
-          !hasNextHunkInFile && fileLines ? Math.max(0, maxBelow - actualBelow) : null;
-        const canExpandBelow =
-          !hasNextHunkInFile &&
-          !isDeletedFile &&
-          activePath.length > 0 &&
-          lastNew > 0 &&
-          (canExpandBelowCount === null || canExpandBelowCount > 0);
+      // Emit hunks and compute remaining gap bounds for each adjacent pair.
+      for (let h = 0; h < hunksInFile.length; h += 1) {
+        const entry = hunksInFile[h];
+        const actualAbove = actualAboveByIdx[h];
+        const actualBelow = actualBelowByIdx[h];
 
         const aboveRows: AnnotatedDiffLine[] = [];
-        if (hasExpansions && fileLines && actualAbove > 0) {
+        if (hasExpansions && cacheEntry && actualAbove > 0) {
           for (let offset = actualAbove; offset >= 1; offset -= 1) {
-            const newNo = firstNew - offset;
-            const oldNo = firstOld - offset;
-            if (newNo >= 1 && newNo - 1 < fileLines.length) {
+            const newNo = entry.firstNew - offset;
+            const oldNo = entry.firstOld - offset;
+            const text = getCachedLine(cacheEntry, newNo);
+            if (text !== undefined) {
               aboveRows.push({
                 type: "ctx",
-                content: ` ${fileLines[newNo - 1]}`,
+                content: ` ${text}`,
                 oldNo: oldNo >= 1 ? oldNo : undefined,
                 newNo,
               });
@@ -175,14 +271,15 @@
           }
         }
         const belowRows: AnnotatedDiffLine[] = [];
-        if (hasExpansions && fileLines && actualBelow > 0) {
+        if (hasExpansions && cacheEntry && actualBelow > 0) {
           for (let offset = 1; offset <= actualBelow; offset += 1) {
-            const newNo = lastNew + offset;
-            const oldNo = lastOld + offset;
-            if (newNo >= 1 && newNo - 1 < fileLines.length) {
+            const newNo = entry.lastNew + offset;
+            const oldNo = entry.lastOld + offset;
+            const text = getCachedLine(cacheEntry, newNo);
+            if (text !== undefined) {
               belowRows.push({
                 type: "ctx",
-                content: ` ${fileLines[newNo - 1]}`,
+                content: ` ${text}`,
                 oldNo: oldNo >= 1 ? oldNo : undefined,
                 newNo,
               });
@@ -192,43 +289,73 @@
 
         const addedAbove = aboveRows.length;
         const addedBelow = belowRows.length;
-        let emittedHeader = line;
+        let emittedHeader = entry.line;
         if (hasExpansions && (addedAbove > 0 || addedBelow > 0)) {
-          const suffixMatch = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(.*)$/.exec(line.content);
+          const suffixMatch = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(.*)$/.exec(entry.line.content);
           const suffix = suffixMatch ? suffixMatch[1] : "";
-          const nextOldStart = Math.max(1, nums.old_start - addedAbove);
-          const nextOldLines = nums.old_lines + addedAbove + addedBelow;
-          const nextNewStart = Math.max(1, nums.new_start - addedAbove);
-          const nextNewLines = nums.new_lines + addedAbove + addedBelow;
+          const nextOldStart = Math.max(1, entry.nums.old_start - addedAbove);
+          const nextOldLines = entry.nums.old_lines + addedAbove + addedBelow;
+          const nextNewStart = Math.max(1, entry.nums.new_start - addedAbove);
+          const nextNewLines = entry.nums.new_lines + addedAbove + addedBelow;
           emittedHeader = {
-            ...line,
+            ...entry.line,
             content: `@@ -${nextOldStart},${nextOldLines} +${nextNewStart},${nextNewLines} @@${suffix}`,
           };
         }
 
+        const prevEnd = h > 0 ? hunksInFile[h - 1].lastNew + actualBelowByIdx[h - 1] : 0;
+        const minNewAbove = Math.max(1, prevEnd + 1);
+        const gapAbove = entry.firstNew > 0 ? Math.max(0, entry.firstNew - minNewAbove) : 0;
+        const remainingAbove =
+          isDeletedFile || !activePath || entry.firstOld <= 1
+            ? 0
+            : Math.max(0, gapAbove - actualAbove);
+
+        const hasNext = h + 1 < hunksInFile.length;
+        let canExpandBelowCount: number | null;
+        if (hasNext) {
+          const nextFirstNew = hunksInFile[h + 1].firstNew;
+          const pairGap =
+            entry.lastNew > 0 && nextFirstNew > 0
+              ? Math.max(0, nextFirstNew - entry.lastNew - 1)
+              : 0;
+          const cappedPairGap =
+            totalLines !== null && entry.lastNew > 0
+              ? Math.min(pairGap, Math.max(0, totalLines - entry.lastNew))
+              : pairGap;
+          canExpandBelowCount = Math.max(
+            0,
+            cappedPairGap - actualBelow - actualAboveByIdx[h + 1],
+          );
+        } else if (totalLines !== null && entry.lastNew > 0) {
+          canExpandBelowCount = Math.max(0, totalLines - entry.lastNew - actualBelow);
+        } else {
+          canExpandBelowCount = null;
+        }
+
+        const canExpandBelow =
+          !isDeletedFile &&
+          activePath.length > 0 &&
+          entry.lastNew > 0 &&
+          (canExpandBelowCount === null || canExpandBelowCount > 0);
+
         hunkMetaByHeaderLine.set(emittedHeader, {
-          key,
+          key: entry.key,
           filePath: activePath,
           canExpandAbove: remainingAbove,
           canExpandBelow,
           canExpandBelowCount,
+          aboveEndLine: Math.max(0, entry.firstNew - actualAbove - 1),
+          belowStartLine: entry.lastNew + actualBelow + 1,
         });
 
         if (hasExpansions) {
           out.push(emittedHeader);
           for (const row of aboveRows) out.push(row);
-          for (const b of body) out.push(b);
+          for (const b of entry.body) out.push(b);
           for (const row of belowRows) out.push(row);
         }
-
-        prevHunkEndNew = Math.max(prevHunkEndNew, lastNew + addedBelow);
-        hunkIdxInFile += 1;
-        i = hunkEnd;
-        continue;
       }
-
-      if (hasExpansions) out.push(line);
-      i += 1;
     }
 
     return {
@@ -684,10 +811,11 @@
         : undefined,
   );
   let baseLines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
-  let fileContextCache = $state<Map<string, readonly string[]>>(new Map());
+  let fileContextCache = $state<Map<string, FileContextSparseCache>>(new Map());
   let expandedAbove = $state<Map<string, number>>(new Map());
   let expandedBelow = $state<Map<string, number>>(new Map());
   let expandingHunkKey = $state<string | null>(null);
+  let contextErrorByHunk = $state<Map<string, string>>(new Map());
 
   $effect(() => {
     void allLines;
@@ -695,6 +823,7 @@
       if (fileContextCache.size > 0) fileContextCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
       if (expandedBelow.size > 0) expandedBelow = new Map();
+      if (contextErrorByHunk.size > 0) contextErrorByHunk = new Map();
       expandingHunkKey = null;
     });
   });
@@ -1277,40 +1406,77 @@
     openRailEntry(entry);
   }
 
-  let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
-  );
+  let canExpandContext = $derived(Boolean($currentRepoPath));
 
-  async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
+  async function expandHunkContext(
+    meta: HunkExpansionMeta,
+    direction: "above" | "below",
+    step: number = CONTEXT_EXPAND_STEP,
+  ): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
     const repoPath = $currentRepoPath;
     if (!repoPath) return;
+
+    const cappedStep = Math.max(1, Math.min(step, MAX_CONTEXT_EXPAND_LINES));
+    let startLine: number;
+    let endLine: number;
+    if (direction === "above") {
+      const count = Math.min(cappedStep, meta.canExpandAbove);
+      if (count <= 0 || meta.aboveEndLine < 1) return;
+      endLine = meta.aboveEndLine;
+      startLine = Math.max(1, endLine - count + 1);
+    } else {
+      const count =
+        meta.canExpandBelowCount !== null
+          ? Math.min(cappedStep, meta.canExpandBelowCount)
+          : cappedStep;
+      if (count <= 0 || meta.belowStartLine < 1) return;
+      startLine = meta.belowStartLine;
+      endLine = startLine + count - 1;
+    }
+
     expandingHunkKey = meta.key;
     try {
-      if (!fileContextCache.has(meta.filePath)) {
-        const raw = await invoke<string>("cmd_get_file_content", {
+      const existing = fileContextCache.get(meta.filePath);
+      const needsFetch =
+        !hasAllLinesInRange(existing, startLine, endLine) ||
+        (direction === "below" && meta.canExpandBelowCount === null);
+      let addedCount = endLine - startLine + 1;
+      if (needsFetch) {
+        const slice = await invoke<ContextLinesSlice>("cmd_diff_read_context_lines", {
           repoPath,
           filePath: meta.filePath,
           commitId: currentCommitId || null,
+          staged: isWorkingTreeFile && isStaged,
+          startLine,
+          endLine,
         });
-        const split = raw.split(/\r?\n/);
-        if (split.length > 0 && split[split.length - 1] === "") split.pop();
         const nextCache = new Map(fileContextCache);
-        nextCache.set(meta.filePath, split);
+        nextCache.set(meta.filePath, mergeContextSlice(existing, slice));
         fileContextCache = nextCache;
+        addedCount = slice.lines.length;
       }
-      if (direction === "above") {
-        const next = new Map(expandedAbove);
-        next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
-        expandedAbove = next;
-      } else {
-        const next = new Map(expandedBelow);
-        next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
-        expandedBelow = next;
+      if (contextErrorByHunk.has(meta.key)) {
+        const nextErrors = new Map(contextErrorByHunk);
+        nextErrors.delete(meta.key);
+        contextErrorByHunk = nextErrors;
       }
-      selectedLines = new Set();
+      if (addedCount > 0) {
+        if (direction === "above") {
+          const next = new Map(expandedAbove);
+          next.set(meta.key, (next.get(meta.key) ?? 0) + addedCount);
+          expandedAbove = next;
+        } else {
+          const next = new Map(expandedBelow);
+          next.set(meta.key, (next.get(meta.key) ?? 0) + addedCount);
+          expandedBelow = next;
+        }
+        selectedLines = new Set();
+      }
     } catch (err) {
-      toastStore.error(`Couldn't load context for ${meta.filePath}: ${formatError(err)}`);
+      const nextErrors = new Map(contextErrorByHunk);
+      nextErrors.set(meta.key, `Couldn't load context: ${formatError(err)}`);
+      contextErrorByHunk = nextErrors;
     } finally {
       if (expandingHunkKey === meta.key) expandingHunkKey = null;
     }
@@ -3408,6 +3574,36 @@
               ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
             </button>
           {/if}
+          {#if hunkMeta.canExpandAbove > 0 || hunkMeta.canExpandBelow}
+            <button
+              type="button"
+              onclick={() =>
+                void expandHunkContext(
+                  hunkMeta,
+                  hunkMeta.canExpandAbove > 0 ? "above" : "below",
+                  MAX_CONTEXT_EXPAND_LINES,
+                )}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-all"
+              aria-label="Expand all context lines around hunk"
+              title={`Expand up to ${MAX_CONTEXT_EXPAND_LINES} context lines`}
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Expand all
+            </button>
+          {/if}
+          {#if contextErrorByHunk.has(hunkMeta.key)}
+            <span
+              class="truncate font-sans text-micro text-warn"
+              data-testid="diff-context-notice"
+              role="status"
+              title={contextErrorByHunk.get(hunkMeta.key)}
+            >
+              {contextErrorByHunk.get(hunkMeta.key)}
+            </span>
+          {/if}
         {/if}
         {#if isWorkingTreeFile}
           <button
@@ -3618,6 +3814,36 @@
             >
               ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
             </button>
+          {/if}
+          {#if hunkMeta.canExpandAbove > 0 || hunkMeta.canExpandBelow}
+            <button
+              type="button"
+              onclick={() =>
+                void expandHunkContext(
+                  hunkMeta,
+                  hunkMeta.canExpandAbove > 0 ? "above" : "below",
+                  MAX_CONTEXT_EXPAND_LINES,
+                )}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-all"
+              aria-label="Expand all context lines around hunk"
+              title={`Expand up to ${MAX_CONTEXT_EXPAND_LINES} context lines`}
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Expand all
+            </button>
+          {/if}
+          {#if contextErrorByHunk.has(hunkMeta.key)}
+            <span
+              class="truncate font-sans text-micro text-warn"
+              data-testid="diff-context-notice"
+              role="status"
+              title={contextErrorByHunk.get(hunkMeta.key)}
+            >
+              {contextErrorByHunk.get(hunkMeta.key)}
+            </span>
           {/if}
         {/if}
         {#if isWorkingTreeFile}

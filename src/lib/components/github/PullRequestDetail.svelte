@@ -24,6 +24,7 @@
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
+  import type { ContextLinesSlice } from "../../diff/contextExpand";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
@@ -363,6 +364,7 @@
             </button>
           </div>
         {/if}
+        {@const prHeadOid = detail.head_oid}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}
@@ -371,6 +373,16 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          onReadContextLines={prHeadOid
+            ? (filePath, startLine, endLine) =>
+                invoke<ContextLinesSlice>("cmd_github_pr_read_context_lines", {
+                  repoPath,
+                  filePath,
+                  headOid: prHeadOid,
+                  startLine,
+                  endLine,
+                })
+            : undefined}
         />
       {/if}
     {:else}

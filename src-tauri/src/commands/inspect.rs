@@ -231,6 +231,30 @@ pub async fn cmd_get_file_content(
         .await
 }
 
+/// Reads a bounded 1-based inclusive slice of surrounding lines from a file
+/// (working tree, staged index, or commit) for diff hunk context expansion.
+#[tauri::command(async)]
+pub async fn cmd_diff_read_context_lines(
+    repo_path: String,
+    file_path: String,
+    commit_id: Option<String>,
+    staged: Option<bool>,
+    start_line: usize,
+    end_line: usize,
+) -> Result<crate::diff::ContextLinesSlice, IpcError> {
+    off_thread(move || {
+        crate::diff::read_context_lines(
+            &repo_path,
+            &file_path,
+            commit_id.as_deref(),
+            staged.unwrap_or(false),
+            start_line,
+            end_line,
+        )
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_get_file_blob(
     repo_path: String,

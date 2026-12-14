@@ -1,6 +1,8 @@
 <script lang="ts">
   import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { invoke } from "../ipc/invoke";
+  import type { ContextLinesSlice } from "../diff/contextExpand";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
@@ -234,12 +236,24 @@
           </button>
         </div>
       {:else if diffData}
+        {@const checkpointCommit = diffData.commit}
         <UnifiedPatchView
           patch={diffData.patch}
           truncated={diffData.truncated}
           redacted={diffData.redacted}
           defaultExpandLimit={4}
           emptyMessage="No textual diff recorded for this turn."
+          onReadContextLines={repoPath && checkpointCommit
+            ? (filePath, startLine, endLine) =>
+                invoke<ContextLinesSlice>("cmd_diff_read_context_lines", {
+                  repoPath,
+                  filePath,
+                  commitId: checkpointCommit,
+                  staged: false,
+                  startLine,
+                  endLine,
+                })
+            : undefined}
         />
       {/if}
     </div>

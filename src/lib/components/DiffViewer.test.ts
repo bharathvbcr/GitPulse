@@ -188,4 +188,65 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("uses bounded cmd_diff_read_context_lines with staged flag, downward gaps, and 500-line expand-all cap", () => {
+    expect(source).toContain('invoke<ContextLinesSlice>("cmd_diff_read_context_lines"');
+    expect(source).not.toContain('invoke<string>("cmd_get_file_content"');
+    expect(source).toContain("staged: isWorkingTreeFile && isStaged");
+    expect(source).toContain("let canExpandContext = $derived(Boolean($currentRepoPath));");
+    expect(source).toContain('data-testid="diff-expand-all"');
+    expect(source).toContain('data-testid="diff-context-notice"');
+    expect(source).toContain("MAX_CONTEXT_EXPAND_LINES");
+
+    // Verify downward expansion between adjacent hunks and non-overlapping gap tracking with sparse cache.
+    const raw = [
+      "diff --git a/gap.ts b/gap.ts",
+      "--- a/gap.ts",
+      "+++ b/gap.ts",
+      "@@ -2,2 +2,2 @@",
+      " line2",
+      "+line3",
+      "@@ -10,1 +10,1 @@",
+      " line10",
+    ].join("\n");
+    const base = parseUnifiedDiff(raw);
+    const sparse = new Map([
+      [
+        "gap.ts",
+        {
+          totalLines: 12,
+          lines: new Map<number, string>([
+            [4, "line4"],
+            [5, "line5"],
+            [6, "line6"],
+            [7, "line7"],
+            [8, "line8"],
+            [9, "line9"],
+          ]),
+        },
+      ],
+    ]);
+
+    // Hunk 0 expands 4 lines downward (lines 4..7) and Hunk 1 requests 5 lines upward;
+    // remaining gap is only 2 lines (8..9), so Hunk 1 clamps to 2 and both sides report 0 remaining.
+    const expanded = expandDiffLinesWithContext(
+      base,
+      "gap.ts",
+      sparse,
+      new Map([["gap.ts\u00001", 5]]),
+      new Map([["gap.ts\u00000", 4]]),
+    );
+    const newNos = expanded.lines.filter((l) => l.newNo !== undefined).map((l) => l.newNo);
+    expect(newNos).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    const hdrs = expanded.lines.filter((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    expect(hdrs).toHaveLength(2);
+    const meta0 = expanded.hunkMetaByHeaderLine.get(hdrs[0])!;
+    const meta1 = expanded.hunkMetaByHeaderLine.get(hdrs[1])!;
+    expect(meta0.canExpandBelow).toBe(false);
+    expect(meta0.canExpandBelowCount).toBe(0);
+    expect(meta1.canExpandAbove).toBe(0);
+    expect(meta1.canExpandBelow).toBe(true);
+    expect(meta1.canExpandBelowCount).toBe(2);
+  });
 });
