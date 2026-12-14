@@ -121,7 +121,7 @@ Repository trust is Waylode's own execution boundary, independent of macOS folde
   overrides both an inert Git setup and a trusted folder, so Git and the read tools stop working in it too,
   until you trust it again.
 - **Person-only authority:** `waylode-mcp` and agent hooks never grant repository trust. On macOS the desktop
-  app does. On a host with no desktop (a headless Linux build from source; no Linux build is published) the
+  app does. On a host with no desktop (a headless Linux build from source; no standalone headless Linux bundle is published) the
   person runs `waylode-mcp trust <path>` in a terminal, and an agent must not.
 
 ### 4. Capabilities Waylode Does Not Request

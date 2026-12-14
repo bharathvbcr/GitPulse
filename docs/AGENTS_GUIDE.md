@@ -69,7 +69,7 @@ Manvi, Codex, Grok and Antigravity, plus a Browser tab for local dev servers (ma
 
 **Per-repository trust.** Opening a checkout asks for **Trust and Open**. Trust is per repository (bound to
 its common Git directory), is stored outside the repository, and can be revoked from the tab. On macOS the
-desktop grants it. On a headless Linux host (built from source; no Linux build is published), where there is
+desktop grants it. On a headless Linux host (built from source; no standalone headless Linux bundle is published), where there is
 no desktop, the person who owns the host grants it in a terminal with `waylode-mcp trust <path>`: it shows the
 repository and asks them to type its folder name; `--yes` skips the question for a setup script and is
 recorded as scripted; `--list` shows who recorded each grant; `--revoke <path>` removes one, and the
@@ -118,7 +118,7 @@ cannot override your own permission rules, and a hook failure never blocks a too
 catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Opt-in turn checkpoints
 under `refs/gitpulse/turns/` capture the working tree (macOS only; enabled only by hand-editing `turn_checkpoints.enabled` in `tools.json`, with no setting in the app): Claude Code at a turn's start and end,
-Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; the in-app list and diff are on `main`, not in beta.1; there is no restore button (undo goes through the `refs/gitpulse/ops/` snapshots). Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
+Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; the in-app list, diff, and restore (`waylode_checkpoint_restore` / `waylode-worktree checkpoint-restore`) are on `main`, not in beta.1 (pre-operation undo also uses `refs/gitpulse/ops/` snapshots). Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
 
 ![A commit from Waylode's composer blocked by the secret scan: nothing was committed, and the finding names the file and line](assets/guard-secret-blocked.webp)
 

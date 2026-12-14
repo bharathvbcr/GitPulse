@@ -247,7 +247,9 @@ flowchart TD
   Security impact: it fully trusts repositories added to the folder later,
   which is the trade the owner chose and the confirmation names.
 - **Granting on a host with no desktop.** `waylode-mcp trust` exists only in
-  the headless build (built from source; no Linux build is published): the
+  the headless build (built from source; no standalone headless Linux bundle is
+  published, though `beta.2` ships Linux `.deb` and `.AppImage` desktop
+  installers): the
   copy inside the desktop app says so and exits 1, and the MCP server never
   grants. Its forms are `trust <path>`, `trust --folder <dir>`, `trust --list`
   and `trust --revoke [--folder] <path>`. It is for the person who owns the

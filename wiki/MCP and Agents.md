@@ -71,7 +71,7 @@ Portable MCP config (`plugins/waylode/.mcp.json`):
 | `PermissionRequest`, `PostToolUse` and `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `SessionEnd` | `notify permission_request`, `tool_finished`, `prompt_submitted`, `turn_finished`, `session_ended` (plus `peer-inbox` on `PostToolUse` and `UserPromptSubmit`) | State reports for a running Waylode: an approval is pending or a turn finished, and the resolutions that clear them (the user answered, a tool ran, the session ended), plus synchronous peer-inbox delivery. |
 | `Stop`, a second entry with `asyncRewake` and a 1800 s timeout | `deliver` | Waits, in the background, for a message a person previewed and confirmed in Waylode's **Send to agent**, and wakes the idle session with it (exit 2, text on stderr). |
 
-**Antigravity (`plugins/waylode-agy/hooks.json` and `plugins/waylode/hooks.json`):** Antigravity IDE 2.32.1 denied any `PreToolUse` tool call whose hook returned `{}` without `"decision":"allow"`, and answering `"allow"` would override the user's own approval settings. Waylode therefore registers **no `PreToolUse` hooks** (`collision-guard` or `command-gate`) for Antigravity; Antigravity keeps `SessionStart` (`session-brief`, `peer-inbox`), `PreInvocation` (`peer-inbox`), `PostInvocation` (`peer-inbox`), `PostToolUse` (`notify tool_finished`), and `Stop` (`stop-or-notify`), and informational hook notices without a permission decision render as `{"reason": ...}` rather than `{"decision": "ask"}`.
+**Antigravity (`plugins/waylode/hooks/hooks.json`):** Antigravity IDE 2.32.1 denied any `PreToolUse` tool call whose hook returned `{}` without `"decision":"allow"`, and answering `"allow"` would override the user's own approval settings. Waylode therefore registers **no `PreToolUse` hooks** (`collision-guard` or `command-gate`) for Antigravity; Antigravity keeps `SessionStart` (`session-brief`, `peer-inbox`), `PreInvocation` (`peer-inbox`), `PostInvocation` (`peer-inbox`), `PostToolUse` (`notify tool_finished`), and `Stop` (`stop-or-notify`), and informational hook notices without a permission decision render as `{"reason": ...}` rather than `{"decision": "ask"}`.
 
 The reason travels as the subcommand's argument, not in the payload: the hook reference documents `Notification`'s matchers (`permission_prompt`, `idle_prompt`, `agent_needs_input`, `agent_completed`, `elicitation_dialog`, `elicitation_url_dialog`) but publishes no input field naming which one fired. Registering one entry per matcher makes the reason a fact about which hook the host chose to run rather than a string parsed out of a message.
 
@@ -109,7 +109,7 @@ In a checkout bound to a task, both hooks judge writes against the task's plan. 
 
 ## Package layout
 
-One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPulse/tree/main/plugins/waylode) (and Antigravity bundle under `plugins/waylode-agy/`):
+One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPulse/tree/main/plugins/waylode):
 
 - Codex: `.codex-plugin/plugin.json` + `.mcp.json`
 - Cursor: `.cursor-plugin/plugin.json` (identity and logo only; no hooks entry, because Cursor's documented plugin `hooks/hooks.json` is a different format from ours and the fields ours rely on are undocumented there: [plugin hooks per agent host](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#plugin-hooks-per-agent-host))
@@ -120,6 +120,10 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPu
 ## Tools
 
 Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **86 tools** on `main` (`74 waylode_*` + `12 devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`); all 74 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+
+For the complete, auto-generated tool inventory and input schema reference (generated from `src-tauri/src/mcp/tool_input_schemas.snapshot.json`), see **[MCP Tools Reference](../docs/reference/MCP_TOOLS.md)**. For the full `waylode-hook` and `waylode-worktree` CLI reference, see **[CLI and Binaries Reference](../docs/reference/CLI_AND_BINARIES.md)**.
+
+Key tool highlights:
 
 | Tool | When |
 | --- | --- |

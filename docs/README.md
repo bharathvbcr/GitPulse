@@ -38,6 +38,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Native menus and status icon](MACOS_MENUS.md) | Desktop menus, contextual actions, macOS status popover |
 | [Customization and workspace modes](CUSTOMIZATION.md) | Workspace modes (Minimal, Pure Git, Full Agentic), themes, Mods, keybindings, portable profiles |
 | [Waylode Labs](LABS.md) | Hosted cloud & team features: DevMap on cloud, Space Radar, Cloud A2A, device sync, Enterprise governance |
+| [Mobile companion](../apps/mobile/README.md) | iOS/Android companion app for remote approvals and terminal monitoring |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 
 ## Integrations, privacy, and trust
@@ -68,6 +69,9 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Overview hardening](OVERVIEW_HARDENING.md) | Worktree identity and incomplete-state contracts |
 | [Native notifications](NATIVE_NOTIFICATIONS_ADAPTER.md) | Adapter contract and platform qualification |
 | [Contracts](../contracts/README.md) | Cross-process lease and operation schemas |
+| [MCP tools reference](reference/MCP_TOOLS.md) | Auto-generated canonical inventory of MCP tools and input schemas |
+| [CLI and binaries reference](reference/CLI_AND_BINARIES.md) | Auto-generated workspace binaries, `waylode-worktree`, `waylode-hook`, and `waylode-gate-proxy` CLI reference |
+| [Wire protocols reference](reference/PROTOCOLS.md) | Auto-generated `waylode-ptyd`, MCP, and versioned schema protocol constants |
 | [Specifications](../specs/README.md) | 7-layer Waylode specs (`001` ADE & worktrees, `002` host integration & seams, `003` Primary vs. Labs editions) |
 
 ## Implementation and evidence

@@ -4,7 +4,9 @@ What a Claude Code session can use of Waylode when it is not running on your
 Mac. Short version: DevMap yes (if installed). Waylode Insights only on a host
 where you built the headless `waylode-mcp` from source and a person trusted the
 repository there ([Headless host](#headless-host-build-from-source-unpublished));
-no Linux build is published, so nothing installs it for you.
+no standalone headless Linux bundle is published (while `beta.2` ships Linux
+`.deb` and `.AppImage` desktop installers, headless binaries are built from
+source), so nothing installs it for you.
 
 Platform facts below are cited to the Claude Code documentation as read on
 2026-11-23 (`cloud-environments`, `settings`, `hooks`, `claude-code-on-the-web`
@@ -174,8 +176,9 @@ the person runs it. `waylode-mcp --help` lists every form.
 On a cloud session `waylode-mcp` is not provided at all, and on an SSH host it
 is provided only as above:
 
-- no Linux build is published, so `scripts/cloud/setup.sh` does not install it
-  and says so in its output, and
+- no standalone headless Linux bundle is published (only desktop `.deb` and
+  `.AppImage` installers are published in `beta.2`), so `scripts/cloud/setup.sh`
+  does not install it and says so in its output, and
 - where it is built, it refuses repositories that are not approved, inside a
   trusted folder, or inert. That grant is the person's: the desktop app on
   macOS, `waylode-mcp trust` on a headless host.

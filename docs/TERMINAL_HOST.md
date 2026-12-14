@@ -3,8 +3,9 @@
 Card: *Terminal sessions survive a Waylode app exit or crash: move PTY
 ownership into a separate PTY host process* (`ft-1c36bec1d71ba700f65fbfbb12015e71`,
 lane L6 of the 2026-10-12 terminal crash-resilience audit, wave 11 of the
-audit-2026-10-13 plan). Originally written against `main` at `8026dd7e` and
-updated for `waylode-ptyd` / protocol 5 (`5fcea3dbc`).
+audit-2026-10-13 plan). Originally written against `main` at `8026dd7e`,
+updated for `waylode-ptyd` (currently protocol 6 on `main`; see
+[Wire Protocols and Schema Versions](reference/PROTOCOLS.md) for live constants).
 
 ## The problem
 
