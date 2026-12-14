@@ -235,7 +235,7 @@
     </div>
     {#if tab === "fts" && totalDocs > 0}
       <span class="text-micro font-mono text-textMuted" data-testid="fts-catalog-stats">
-        {totalDocs.toLocaleString()} indexed docs · {indexedRepos.length} {indexedRepos.length === 1 ? "repo" : "repos"}
+        {totalDocs.toLocaleString()} indexed docs · {indexedRepos.length} {indexedRepos.length === 1 ? "repository" : "repositories"}
       </span>
     {/if}
   </header>
@@ -245,19 +245,19 @@
       <input
         type="search"
         class="gp-field flex-1 min-w-56"
-        placeholder="Search across all trusted repos, agent turns, and PTY logs…"
+        placeholder="Search across all trusted repositories, agent turns, and PTY logs…"
         bind:value={query}
         aria-label="Search cross-session transcripts and ledger"
         data-testid="fts-search-input"
       />
       <select
-        class="gp-field text-xs max-w-52"
+        class="gp-select text-xs max-w-52"
         bind:value={repoFilter}
         onchange={handleRepoFilterChange}
         aria-label="Filter by repository"
         data-testid="fts-repo-filter"
       >
-        <option value="all">All trusted repos</option>
+        <option value="all">All trusted repositories</option>
         {#if $currentRepoPath}
           <option value="current">Current: {repoDisplayName($currentRepoPath)}</option>
         {/if}
@@ -385,7 +385,7 @@
           {:else if previewError}
             <div class="gp-notice text-meta" data-tone="danger" role="alert">{previewError}</div>
           {:else if preview}
-            <div class="flex items-start justify-between gap-2 flex-wrap border-b border-border/50 pb-2">
+            <div class="flex items-start justify-between gap-2 flex-wrap pb-1">
               <div class="flex flex-col gap-1 min-w-0">
                 <div class="flex items-center gap-1.5 flex-wrap text-micro">
                   <span class="gp-chip" data-tone="accent">{preview.launcher}</span>
@@ -454,7 +454,7 @@
                   onclick={() => void handleToggleExcludeRepo(preview!.repo_anchor, true)}
                 >
                   <EyeOff size={11} />
-                  <span>Exclude repo</span>
+                  <span>Exclude repository</span>
                 </button>
               </div>
             </div>
@@ -499,7 +499,7 @@
 
     {#if excludedRepos.length > 0}
       <div class="flex items-center gap-1.5 flex-wrap text-micro text-textMuted" data-testid="fts-excluded-repos">
-        <span>Excluded repos:</span>
+        <span>Excluded repositories:</span>
         {#each excludedRepos as repo (repo)}
           <button
             type="button"
