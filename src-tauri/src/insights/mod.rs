@@ -1783,6 +1783,11 @@ fn fleet_log_args(since_as_filter: bool, since_epoch: i64) -> Vec<String> {
     args
 }
 
+/// Granularity for `--since-as-filter` in [`fleet_commit_stats_walking`] so
+/// repeated fleet sweeps within the same hour share a `ref_cache` entry while
+/// [`bucket_commit_log`] still buckets against the exact `anchor_epoch`.
+const FLEET_SINCE_BUCKET_SECS: i64 = 3_600;
+
 fn fleet_commit_stats_walking(
     repo: &Path,
     anchor_epoch: i64,
@@ -1790,15 +1795,18 @@ fn fleet_commit_stats_walking(
     since_as_filter: bool,
 ) -> Result<FleetCommitStats, CommandError> {
     let since_epoch = anchor_epoch.saturating_sub(i64::from(window_days) * BUCKET_SECONDS);
-    let args = fleet_log_args(since_as_filter, since_epoch);
+    let query_since = since_epoch - since_epoch.rem_euclid(FLEET_SINCE_BUCKET_SECS);
+    let args = fleet_log_args(since_as_filter, query_since);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let text = match git_text(repo, &argv) {
+    let text = match crate::engine::ref_cache::git_text_head(repo, &argv) {
         Ok(text) => text,
         Err(error) => {
             // The same discrimination `last_commit_epoch` makes: no HEAD is an
             // empty repository, which is data; anything else is a probe that
             // could not run, which is not.
-            if git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err() {
+            if crate::engine::ref_cache::git_text_head(repo, &["rev-parse", "--verify", "HEAD"])
+                .is_err()
+            {
                 return Ok(empty_commit_stats(anchor_epoch, window_days));
             }
             return Err(error);
@@ -1896,12 +1904,14 @@ fn unreadable_facet(repo_path: &str, error: String) -> FleetRepoFacet {
 /// readable answer — "no commits yet" — rather than a broken probe, so it
 /// comes back as `Ok(0)` and only a genuine failure becomes `Err`.
 fn last_commit_epoch(repo: &Path) -> Result<i64, CommandError> {
-    match git_text(repo, &["log", "-1", "--format=%ct", "--"]) {
+    match crate::engine::ref_cache::git_text_head(repo, &["log", "-1", "--format=%ct", "--"]) {
         Ok(text) => Ok(text.trim().parse::<i64>().unwrap_or(0)),
         Err(error) => {
             // `git rev-parse HEAD` failing the same way confirms there is no
             // commit at all, rather than a git that could not run.
-            if git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err() {
+            if crate::engine::ref_cache::git_text_head(repo, &["rev-parse", "--verify", "HEAD"])
+                .is_err()
+            {
                 Ok(0)
             } else {
                 Err(error)
@@ -2021,7 +2031,13 @@ pub fn fleet_snapshot(repo_paths: &[String], window_days: Option<u32>) -> FleetS
     let mut seen = std::collections::HashSet::new();
     let mut targets: Vec<&String> = Vec::new();
     for path in repo_paths {
-        if path.is_empty() || !seen.insert(path.as_str()) {
+        if path.is_empty() {
+            continue;
+        }
+        // Deduplicate by canonical common git directory so sibling worktree
+        // tabs of the same repository are scanned once per sweep.
+        let key = collision_memo::memo_key(path);
+        if !seen.insert(key) {
             continue;
         }
         targets.push(path);
@@ -2361,7 +2377,32 @@ pub fn collision_for_path(
     path: &str,
     deadline: Option<&worktree::ScanDeadline>,
 ) -> CollisionRisk {
-    entity_collision::enrich_item(scan_holders_of_path(repo_path, path, deadline), Some(path))
+    let mut risk = collision_memo::shared()
+        .risk_for_path_within(
+            repo_path,
+            path,
+            &live_sessions::observe(),
+            deadline,
+            Duration::ZERO,
+        )
+        .risk;
+    risk.items.retain(|item| item.path == path);
+    risk.overlapping_files = risk
+        .items
+        .iter()
+        .filter(|item| item.worktrees.len() > 1)
+        .count() as u32;
+    let mut involved = std::collections::BTreeSet::new();
+    for item in &risk.items {
+        for party in &item.worktrees {
+            involved.insert(party.path.as_str());
+        }
+    }
+    risk.worktrees_involved = involved.len() as u32;
+    risk.truncated = !risk.truncated_worktrees.is_empty()
+        || risk.unscanned_worktrees > 0
+        || risk.failed_worktrees > 0;
+    risk
 }
 
 /// What one other worktree holds dirty, for [`dirty_elsewhere`].
@@ -5092,6 +5133,92 @@ mod tests {
         let snap = fleet_snapshot_default(&[repo.clone(), repo.clone(), String::new()]);
         assert_eq!(snap.requested, 3);
         assert_eq!(snap.repos.len(), 1);
+    }
+
+    #[test]
+    fn fleet_snapshot_deduplicates_sibling_worktrees_and_reuses_ref_cache() {
+        let (main, wt) = repo_with_one_worktree("fleet-sibling");
+        let main_path = main.path().to_str().unwrap().to_string();
+        let wt_path = wt.to_str().unwrap().to_string();
+
+        // Wait past ref_cache's racy-window so the freshly initialized repo's
+        // HEAD stamp is settled and eligible for caching.
+        std::thread::sleep(crate::engine::ref_cache::racy_window() + Duration::from_millis(50));
+
+        let first = fleet_snapshot_default(&[main_path.clone(), wt_path.clone()]);
+        assert_eq!(first.requested, 2);
+        assert_eq!(
+            first.repos.len(),
+            1,
+            "sibling worktrees of one canonical repo collapse to one facet"
+        );
+        assert!(first.repos[0].ok, "{:?}", first.repos[0]);
+
+        let before = crate::engine::process::spawn_log::spawns_in(main.path());
+        let second = fleet_snapshot_default(&[main_path, wt_path]);
+        let after = crate::engine::process::spawn_log::spawns_in(main.path());
+        assert_eq!(second.repos.len(), 1);
+        assert!(second.repos[0].ok, "{:?}", second.repos[0]);
+        assert!(
+            after.len() >= before.len(),
+            "spawn log dropped {:?}",
+            main.path()
+        );
+        let log_spawns = after[before.len()..]
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "log"))
+            .count();
+        assert_eq!(
+            log_spawns,
+            0,
+            "unchanged HEAD must reuse ref_cache instead of spawning git log: {:?}",
+            &after[before.len()..]
+        );
+    }
+
+    #[test]
+    fn collision_for_path_uses_collision_memo_and_status_cell_without_changed_paths_only() {
+        let (main, wt) = repo_with_one_worktree("memo-path");
+        let repo = main.path().to_str().unwrap();
+
+        // Warm once, then run again and verify no pathspec-limited `git status -- <path>`
+        // (the signature of `changed_paths_only`) or redundant worktree list is spawned.
+        let first = collision_for_path(repo, "not-held.txt", None);
+        assert!(first.ok && first.items.is_empty(), "{first:?}");
+
+        let before_main = crate::engine::process::spawn_log::spawns_in(main.path());
+        let before_wt = crate::engine::process::spawn_log::spawns_in(&wt);
+        let second = collision_for_path(repo, "not-held.txt", None);
+        let after_main = crate::engine::process::spawn_log::spawns_in(main.path());
+        let after_wt = crate::engine::process::spawn_log::spawns_in(&wt);
+
+        assert!(second.ok && second.items.is_empty(), "{second:?}");
+        assert!(after_main.len() >= before_main.len());
+        assert!(after_wt.len() >= before_wt.len());
+
+        let new_spawns: Vec<&Vec<String>> = after_main[before_main.len()..]
+            .iter()
+            .chain(after_wt[before_wt.len()..].iter())
+            .collect();
+        let pathspec_status = new_spawns
+            .iter()
+            .filter(|argv| {
+                argv.iter().any(|arg| arg == "status")
+                    && argv.iter().any(|arg| arg == "not-held.txt")
+            })
+            .count();
+        assert_eq!(
+            pathspec_status, 0,
+            "collision_for_path must not invoke pathspec-limited changed_paths_only: {new_spawns:?}"
+        );
+        let worktree_list = new_spawns
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "worktree"))
+            .count();
+        assert_eq!(
+            worktree_list, 0,
+            "collision_for_path must reuse CollisionMemo listing: {new_spawns:?}"
+        );
     }
 
     #[test]

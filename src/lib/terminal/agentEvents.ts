@@ -60,6 +60,8 @@ export interface PanelEventHandlers {
   onTouchedFile?: (payload: TerminalAgentTouchedFilePayload) => void;
 }
 
+export const AGENT_TOUCHED_FILE_EVENT = "terminal-agent-touched-file";
+
 export const MAX_CACHED_AGENT_META = 64;
 
 function validAgentMeta(raw: unknown): TerminalAgentMetaPayload | null {
@@ -267,7 +269,7 @@ export function createAgentEventBus(listenFn: EventListen) {
         }),
       ),
       register(
-        listenFn<unknown>("terminal-agent-touched-file", (event) => {
+        listenFn<unknown>(AGENT_TOUCHED_FILE_EVENT, (event) => {
           const parsed = validTouchedFile(event.payload);
           if (!parsed) return;
           for (const sub of panelSubscribers) sub.onTouchedFile?.(parsed);

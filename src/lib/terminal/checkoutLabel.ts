@@ -26,6 +26,7 @@ import { launcherLabel, type LauncherKind } from "./tabs";
 export interface CheckoutTab {
   path: string;
   label: string;
+  family?: string | null;
   familyRoot?: string | null;
   currentBranch?: string | null;
   changedCount?: number;

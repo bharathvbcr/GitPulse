@@ -62,6 +62,12 @@ export const dependsOnDocuments = dependsOn("documents", "index", "ignore");
 export const dependsOnStorage = dependsOn("worktree", "index", "ignore", "objects", "git_state");
 
 /**
+ * Cross-worktree collision risk: dirty files, index writes, ignore rules, and
+ * ref moves (commits, checkouts, resets, merges) across the repository family.
+ */
+export const dependsOnCollisions = dependsOn("worktree", "index", "ignore", "refs");
+
+/**
  * The payload's change, or null when it carries none this build can trust.
  * Null is not "nothing changed": the router refreshes every view for it.
  */
@@ -82,6 +88,8 @@ export interface RepoChangeTargets {
   metrics(path: string, change: RepoChange | null): void;
   codeIndex(path: string): void;
   docs(path: string): void;
+  /** Cross-worktree collision subscribers for this repository's family. */
+  collisions?(path: string): void;
 }
 
 /**
@@ -99,4 +107,5 @@ export function routeRepoChange(
   targets.metrics(path, change);
   if (!change || dependsOnWorktreeContent(change)) targets.codeIndex(path);
   if (!change || dependsOnDocuments(change)) targets.docs(path);
+  if (!change || dependsOnCollisions(change)) targets.collisions?.(path);
 }

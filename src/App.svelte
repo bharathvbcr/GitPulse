@@ -23,7 +23,8 @@
   import { preflightProblem } from "./lib/repos/gitPreflight";
   import { harnessStore } from "./lib/stores/harnessStore";
   import { applyPlatformClass, isMacOS, isTauri } from "./lib/platform";
-  import { displayName } from "./lib/repos/paths";
+  import { displayName, isCaseInsensitiveFs } from "./lib/repos/paths";
+  import { notifyCollisionRepoChanged, resolveFamilyForPath } from "./lib/insights/collisionRefresh";
   import { formatError, formatErrorRaw } from "./lib/ui/formatError";
   import { LAYERS } from "./lib/ui/layers";
   import { diagnostics } from "./lib/diagnostics/diagnostics";
@@ -1362,12 +1363,17 @@
     // Views derived from the checkout's files. Shared by watcher events and by
     // the status poll, which sees the nested edits the non-recursive worktree
     // watch cannot.
+    const collisionPathOpts = { caseInsensitive: isCaseInsensitiveFs() };
     const fileDerivedTargets = {
       metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
       // Live index: gated incremental `devmap build` when the map is stale
       // (or the watcher dirty signal forces it) and no build is in flight.
       codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
       docs: (repo: string) => onDocsRepoChanged(repo),
+      collisions: (repo: string) => {
+        const family = resolveFamilyForPath(repo, get(repoStore).openTabs, collisionPathOpts);
+        notifyCollisionRepoChanged(repo, family);
+      },
     };
     track(
       repoStore.onPolledChange((repo, polled) => {

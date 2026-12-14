@@ -161,6 +161,7 @@
     offerRows,
     reopenableOffers,
     topLevelOffers,
+    onSessionLedgerEvent,
     sessionLedgerStore,
     subscribeSessionLedger,
   } from "../terminal/sessionLedger";
@@ -178,6 +179,12 @@
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
+  import {
+    createCollisionRefreshController,
+    matchesCollisionFamily,
+    resolveFamilyForPath,
+    subscribeCollisionRepoChanged,
+  } from "../insights/collisionRefresh";
   import type { CollisionRisk } from "../insights/types";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
@@ -1964,27 +1971,41 @@
     if (session) void goToSession(session);
   }
 
+  let scheduleCollisionRefresh: (() => void) | null = null;
+
   $effect(() => {
     const here = repoPath;
     if (!visible || !here) {
+      scheduleCollisionRefresh = null;
       collisionSummary = null;
       return;
     }
-    let cancelled = false;
-    const poll = () => {
-      void getCollisionRisk(here)
-        .then((risk) => {
-          if (!cancelled) collisionSummary = risk;
-        })
-        .catch(() => {
-          if (!cancelled) collisionSummary = null;
-        });
-    };
-    poll();
-    const stopTimer = createAdaptiveTimer(poll, 15_000);
+    const controller = createCollisionRefreshController({
+      repoPath: here,
+      fetchRisk: getCollisionRisk,
+      onResult: (risk) => {
+        collisionSummary = risk;
+      },
+    });
+    scheduleCollisionRefresh = controller.schedule;
+    const unsubRepoChanged = subscribeCollisionRepoChanged(
+      {
+        repoPath: here,
+        getFamily: () => untrack(() => resolveFamilyForPath(here, checkouts, pathOpts)),
+        pathOpts,
+      },
+      controller.schedule,
+    );
+    const unsubLedgerEvent = onSessionLedgerEvent(() => {
+      controller.schedule();
+    });
     return () => {
-      cancelled = true;
-      stopTimer();
+      if (scheduleCollisionRefresh === controller.schedule) {
+        scheduleCollisionRefresh = null;
+      }
+      unsubRepoChanged();
+      unsubLedgerEvent();
+      controller.dispose();
     };
   });
 
@@ -3722,6 +3743,18 @@
     const matchesPanel =
       sameRepo(payload.repo_path, repoPath, pathOpts) ||
       Boolean(sourceTab?.checkout && sameRepo(payload.repo_path, sourceTab.checkout, pathOpts));
+    const matchesFamily =
+      matchesPanel ||
+      matchesCollisionFamily(
+        repoPath,
+        resolveFamilyForPath(repoPath, checkouts, pathOpts),
+        payload.repo_path,
+        resolveFamilyForPath(payload.repo_path, checkouts, pathOpts),
+        pathOpts,
+      );
+    if (matchesFamily) {
+      scheduleCollisionRefresh?.();
+    }
     if (!matchesPanel) return;
 
     // Always live-refresh any file pane already displaying this exact file on disk.

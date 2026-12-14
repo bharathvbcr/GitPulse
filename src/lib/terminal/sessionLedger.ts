@@ -157,6 +157,18 @@ export async function refreshSessionLedger(): Promise<SessionLedgerView> {
 let subscriberCount = 0;
 let eventStop: (() => void) | null = null;
 let listenEpoch = 0;
+const ledgerEventListeners = new Set<(view: SessionLedgerView) => void>();
+
+/**
+ * Subscribes to live `SESSION_LEDGER_EVENT` pushes from the backend without
+ * firing on the initial `refreshSessionLedger()` hydration read.
+ */
+export function onSessionLedgerEvent(listener: (view: SessionLedgerView) => void): () => void {
+  ledgerEventListeners.add(listener);
+  return () => {
+    ledgerEventListeners.delete(listener);
+  };
+}
 
 /**
  * Keeps `sessionLedgerStore` synchronized with `terminal-session-ledger`
@@ -167,7 +179,9 @@ export function subscribeSessionLedger(): () => void {
   if (subscriberCount === 1 && isTauri()) {
     const epoch = ++listenEpoch;
     void listen<unknown>(SESSION_LEDGER_EVENT, (event) => {
-      ledgerStore.set(normalizeSessionLedgerView(event.payload));
+      const view = normalizeSessionLedgerView(event.payload);
+      ledgerStore.set(view);
+      for (const listener of ledgerEventListeners) listener(view);
     })
       .then((unlisten) => {
         if (epoch !== listenEpoch || subscriberCount === 0) {

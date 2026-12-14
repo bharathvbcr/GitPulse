@@ -16,37 +16,47 @@ function route(touched: RepoChange | null, blocked = false, path: string | null 
     metrics: (repo, given) => calls.push(`metrics:${repo}:${given === touched}`),
     codeIndex: (repo) => calls.push(`index:${repo}`),
     docs: (repo) => calls.push(`docs:${repo}`),
+    collisions: (repo) => calls.push(`collisions:${repo}`),
   });
   return calls;
 }
 
 describe("routing a repository change to the views that depend on it", () => {
-  it("a fetch refreshes repository state but neither the code index nor the documents", () => {
-    expect(route(change(["refs", "objects"]))).toEqual([`state:${REPO}`, `metrics:${REPO}:true`]);
-  });
-
-  it("a source edit reaches the code index but not the document vault", () => {
-    expect(route(change(["worktree"], ["src"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`,
+  it("a fetch refreshes repository state and collisions, but neither the code index nor the documents", () => {
+    expect(route(change(["refs", "objects"]))).toEqual([
+      `state:${REPO}`, `metrics:${REPO}:true`, `collisions:${REPO}`,
     ]);
   });
 
-  it("a document edit reaches the vault", () => {
+  it("config or object-only changes do not notify collision subscribers", () => {
+    expect(route(change(["config"]))).toEqual([`state:${REPO}`, `metrics:${REPO}:true`]);
+    expect(route(change(["objects"]))).toEqual([`state:${REPO}`, `metrics:${REPO}:true`]);
+  });
+
+  it("a source edit reaches the code index and collisions, but not the document vault", () => {
+    expect(route(change(["worktree"], ["src"]))).toEqual([
+      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `collisions:${REPO}`,
+    ]);
+  });
+
+  it("a document edit reaches the vault and collisions", () => {
     expect(route(change(["worktree", "documents"], ["README.md"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`, `collisions:${REPO}`,
     ]);
   });
 
   it("an index write may have rewritten any tracked file, so it reaches every content view", () => {
     for (const kinds of [["index"], ["ignore"]] as ChangeKind[][]) {
       expect(route(change(kinds))).toEqual([
-        `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+        `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`, `collisions:${REPO}`,
       ]);
     }
   });
 
   it("an unknown change, or none, refreshes every view", () => {
-    const all = [`state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
+    const all = [
+      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`, `collisions:${REPO}`,
+    ];
     expect(route(change(["config", "unknown"]))).toEqual(all);
     expect(route(null)).toEqual(all);
   });

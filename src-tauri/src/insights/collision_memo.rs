@@ -241,50 +241,100 @@ impl CollisionMemo {
         focus: &str,
         observation: &live_sessions::Observation,
     ) -> MemoizedCollision {
+        self.risk_for_path_within(repo_path, focus, observation, None, self.ttl)
+    }
+
+    /// [`Self::risk_for_path`] bounded by an optional [`worktree::ScanDeadline`]
+    /// and a caller-chosen `status_ttl` (`Duration::ZERO` requires a fresh
+    /// `status_cell` read unless a live watcher vouches for the worktree).
+    pub(crate) fn risk_for_path_within(
+        &self,
+        repo_path: &str,
+        focus: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+        status_ttl: Duration,
+    ) -> MemoizedCollision {
         let key = memo_key(repo_path);
         let oldest = AtomicU64::new(0);
-        let (mut risk, list_age) = self.assemble(&key, repo_path, focus, observation, &oldest, &[]);
+        let (mut risk, list_age) = self.assemble(
+            &key,
+            repo_path,
+            focus,
+            observation,
+            &oldest,
+            &[],
+            deadline,
+            status_ttl,
+        );
 
         // A failure beside a listing served from memory may be the listing
         // itself being out of date. One scan from scratch settles it; a failure
         // that survives is real and is reported as it always was.
-        if !risk.ok && list_age > Duration::ZERO {
+        if !risk.ok
+            && list_age > Duration::ZERO
+            && !deadline.is_some_and(worktree::ScanDeadline::expired)
+        {
             self.lists.forget(&key);
             risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &[])
+                .assemble(
+                    &key,
+                    repo_path,
+                    focus,
+                    observation,
+                    &oldest,
+                    &[],
+                    deadline,
+                    status_ttl,
+                )
                 .0;
         }
 
-        // A positive is re-read where it was found before it is believed.
-        let contended: Vec<String> = risk
-            .items
-            .iter()
-            .filter(|item| item.path == focus)
-            .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
-            .collect();
-        if !contended.is_empty() {
-            risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &contended)
-                .0;
+        // A positive is re-read where it was found before it is believed when
+        // status reads could have come from memory.
+        if status_ttl > Duration::ZERO && !deadline.is_some_and(worktree::ScanDeadline::expired) {
+            let contended: Vec<String> = risk
+                .items
+                .iter()
+                .filter(|item| item.path == focus)
+                .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
+                .collect();
+            if !contended.is_empty() {
+                risk = self
+                    .assemble(
+                        &key,
+                        repo_path,
+                        focus,
+                        observation,
+                        &oldest,
+                        &contended,
+                        deadline,
+                        status_ttl,
+                    )
+                    .0;
+            }
         }
 
         // The symbol verdict costs a DevMap open and two diffs per party. The
         // file-level positive above was just re-read, so what is kept here is
         // only the refinement of it (shared symbol, or disjoint symbols), and
         // only while the same worktrees are the parties.
-        if let Some(item) = risk
-            .items
-            .iter_mut()
-            .find(|item| item.path == focus && item.worktrees.len() > 1)
-        {
-            let mut parties: Vec<&str> = item.worktrees.iter().map(|p| p.path.as_str()).collect();
-            parties.sort_unstable();
-            let verdict_key = format!("{key}\0{focus}\0{}", parties.join("\0"));
-            let (verdict, age) = self.verdicts.get_or_fill(&verdict_key, self.ttl, || {
-                entity_collision::try_classify_overlapping_path(item)
-            });
-            oldest.fetch_max(age.as_millis() as u64, Ordering::Relaxed);
-            item.entity = verdict.ok();
+        if !deadline.is_some_and(worktree::ScanDeadline::expired) {
+            if let Some(item) = risk
+                .items
+                .iter_mut()
+                .find(|item| item.path == focus && item.worktrees.len() > 1)
+            {
+                let mut parties: Vec<&str> =
+                    item.worktrees.iter().map(|p| p.path.as_str()).collect();
+                parties.sort_unstable();
+                let verdict_key = format!("{key}\0{focus}\0{}", parties.join("\0"));
+                let (verdict, age) = self.verdicts.get_or_fill(&verdict_key, self.ttl, || {
+                    entity_collision::try_classify_overlapping_path(item)
+                });
+                oldest.fetch_max(age.as_millis() as u64, Ordering::Relaxed);
+                item.entity = verdict.ok();
+            }
         }
 
         MemoizedCollision {
@@ -322,6 +372,7 @@ impl CollisionMemo {
         self.lists.forget(key);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         &self,
         key: &str,
@@ -330,16 +381,16 @@ impl CollisionMemo {
         observation: &live_sessions::Observation,
         oldest: &AtomicU64,
         refresh: &[String],
+        deadline: Option<&worktree::ScanDeadline>,
+        status_ttl: Duration,
     ) -> (CollisionRisk, Duration) {
-        let ttl = self.ttl;
         let (listed, list_age) = self.listing(key, repo_path);
         oldest.fetch_max(list_age.as_millis() as u64, Ordering::Relaxed);
         let list = match listed {
             Ok(list) => list,
             Err(error) => return (empty_collisions(error.into_message()), list_age),
         };
-        let read = |path: &str, _deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
-            // No deadline: a shared read must not end at one caller's clock.
+        let read = |path: &str, read_deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
             // A worktree named in `refresh` is read for this call, whatever the
             // cell holds.
             // Any other worktree may be answered from a kept read its live
@@ -347,10 +398,12 @@ impl CollisionMemo {
             // always a real read.
             let now = Instant::now();
             let read = if refresh.iter().any(|named| named == path) {
-                read_cancel::without_reuse(|| changed_paths_since(path, None, now))?
+                read_cancel::without_reuse(|| changed_paths_since(path, read_deadline, now))?
             } else {
-                let not_before = now.checked_sub(ttl).unwrap_or(now);
-                read_cancel::with_reuse_unchanged(|| changed_paths_since(path, None, not_before))?
+                let not_before = now.checked_sub(status_ttl).unwrap_or(now);
+                read_cancel::with_reuse_unchanged(|| {
+                    changed_paths_since(path, read_deadline, not_before)
+                })?
             };
             oldest.fetch_max(read.age.as_millis() as u64, Ordering::Relaxed);
             let mut paths = read.paths;
@@ -366,7 +419,7 @@ impl CollisionMemo {
             collision_from_list_reading(
                 &list,
                 &live,
-                None,
+                deadline,
                 &read,
                 CollisionScope {
                     focus: Some(focus),
