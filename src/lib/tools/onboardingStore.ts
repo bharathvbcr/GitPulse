@@ -33,7 +33,31 @@ import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
 
-export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
+export type WizardTrack = "security" | "cli";
+
+export type SecurityWizardStep =
+  | "security_trust"
+  | "security_keystore"
+  | "security_enterprise";
+
+export type CliWizardStep =
+  | "explain"
+  | "source"
+  | "preflight"
+  | "install"
+  | "verify"
+  | "connect"
+  | "done";
+
+export type WizardStep = SecurityWizardStep | CliWizardStep;
+
+export function isSecurityStep(step: WizardStep): step is SecurityWizardStep {
+  return (
+    step === "security_trust" ||
+    step === "security_keystore" ||
+    step === "security_enterprise"
+  );
+}
 
 export interface StackInstallState {
   active: boolean;
@@ -44,19 +68,25 @@ export interface StackInstallState {
 
 export interface SetupWizardState {
   open: boolean;
+  track: WizardTrack;
   tool: ExternalTool;
   step: WizardStep;
   focusToolOnly: boolean;
   /** DevCouncil component subset. Ignored when `tool` is `manvi`. */
   preset: DevcouncilPreset;
+  securityCompleted: boolean;
+  securitySkipped: boolean;
 }
 
 const wizard = writable<SetupWizardState>({
   open: false,
+  track: "security",
   tool: "devmap",
-  step: "explain",
+  step: "security_trust",
   focusToolOnly: false,
   preset: "devmap",
+  securityCompleted: false,
+  securitySkipped: false,
 });
 
 const status = writable<ToolsStatus | null>(null);
@@ -169,14 +199,20 @@ export async function refreshToolConfig(): Promise<ToolConfigView | null> {
   }
 }
 
-export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep = "explain") {
-  wizard.set({
+export function openSetupWizard(
+  tool: ExternalTool = "devmap",
+  step: WizardStep = "security_trust",
+) {
+  const track: WizardTrack = isSecurityStep(step) ? "security" : "cli";
+  wizard.update((w) => ({
+    ...w,
     open: true,
+    track,
     tool,
     step,
-    focusToolOnly: tool !== "devmap" || step !== "explain",
+    focusToolOnly: tool !== "devmap" || (step !== "security_trust" && step !== "explain"),
     preset: "devmap",
-  });
+  }));
   actionError.set(null);
   void ensureProgressListener().catch(() => {});
   void refreshToolsStatus();
@@ -189,9 +225,60 @@ export function closeSetupWizard() {
   wizard.update((w) => ({ ...w, open: false }));
 }
 
+export function setWizardTrack(track: WizardTrack) {
+  actionError.set(null);
+  wizard.update((w) => ({
+    ...w,
+    track,
+    step:
+      track === "security"
+        ? isSecurityStep(w.step)
+          ? w.step
+          : "security_trust"
+        : isSecurityStep(w.step)
+          ? "explain"
+          : w.step,
+  }));
+}
+
+export function completeSecurityTrack(continueToCli = true) {
+  actionError.set(null);
+  wizard.update((w) => ({
+    ...w,
+    securityCompleted: true,
+    securitySkipped: false,
+    track: continueToCli ? "cli" : w.track,
+    step: continueToCli ? "explain" : w.step,
+  }));
+}
+
+export function skipSecurityTrack(continueToCli = true) {
+  actionError.set(null);
+  wizard.update((w) => ({
+    ...w,
+    securitySkipped: true,
+    track: continueToCli ? "cli" : w.track,
+    step: continueToCli ? "explain" : w.step,
+  }));
+}
+
+export async function skipCliTrack(): Promise<boolean> {
+  wizard.update((w) => ({ ...w, securityCompleted: w.securityCompleted || !w.securitySkipped }));
+  const currentConfig = get(config);
+  if (!currentConfig) {
+    closeSetupWizard();
+    return true;
+  }
+  return finishSetup();
+}
+
 export function setWizardStep(step: WizardStep) {
   actionError.set(null);
-  wizard.update((w) => ({ ...w, step }));
+  wizard.update((w) => ({
+    ...w,
+    track: isSecurityStep(step) ? "security" : "cli",
+    step,
+  }));
 }
 
 export function setWizardTool(tool: ExternalTool) {

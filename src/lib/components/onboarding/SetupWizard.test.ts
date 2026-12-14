@@ -84,4 +84,15 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("launches on the Security Track and allows skipping the CLI Track independently", () => {
+    expect(source).toContain('data-testid="setup-track-security"');
+    expect(source).toContain('data-testid="setup-track-cli"');
+    expect(source).toContain('data-testid="setup-security-trust"');
+    expect(source).toContain('data-testid="setup-security-keystore"');
+    expect(source).toContain('data-testid="setup-security-enterprise"');
+    expect(source).toContain('data-testid="setup-skip-cli-track"');
+    expect(source).toContain('data-testid="setup-finish-without-cli"');
+    expect(source).toContain("<TrustedFoldersSetting");
+  });
 });

@@ -20,7 +20,7 @@ pub async fn cmd_clone_repo(
     target_dir: String,
     options: Option<CloneOptions>,
     progress_id: Option<String>,
-) -> Result<String, IpcError> {
+) -> Result<CloneOutcome, IpcError> {
     off_thread(move || {
         use tauri::Emitter;
         let options = options.unwrap_or_default();
@@ -35,9 +35,31 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)
+        GitWriter::stage_clone_with(&url, &target_dir, &options, &mut on_progress)
     })
     .await
+}
+
+/// Completes a paused non-inert staged clone after native OS confirmation.
+#[tauri::command(async)]
+pub async fn cmd_confirm_staged_clone(
+    staging_id: String,
+    record_always_ask: bool,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        GitWriter::finalize_staged_clone(
+            &staging_id,
+            record_always_ask,
+            &crate::desktop::confirm::native,
+        )
+    })
+    .await
+}
+
+/// Cancels a paused non-inert staged clone and cleans up its staging directory.
+#[tauri::command(async)]
+pub async fn cmd_abort_staged_clone(staging_id: String) -> Result<(), IpcError> {
+    off_thread(move || GitWriter::abort_staged_clone(&staging_id)).await
 }
 
 /// Whether a usable git is installed: missing, older than 2.36, or broken,

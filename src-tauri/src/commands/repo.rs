@@ -78,6 +78,14 @@ pub async fn cmd_revoke_trusted_folder(path: String) -> Result<(), IpcError> {
     off_thread(move || crate::repository_trust::folder::revoke(&path)).await
 }
 
+/// Returns the complete local trust inventory (grants, trusted folders, and
+/// `always_ask` overrides) for the Security Center panel.
+#[tauri::command(async)]
+pub async fn cmd_list_trust_inventory() -> Result<crate::repository_trust::TrustInventory, IpcError>
+{
+    off_thread(crate::repository_trust::trust_inventory).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_watch_repo(
     app: AppHandle,

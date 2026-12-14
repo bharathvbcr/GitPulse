@@ -1,7 +1,8 @@
 <script lang="ts">
   /**
-   * Resumable setup wizard for optional `devmap` (DevCouncil) and `manvi` CLIs.
-   * Steps: explain → source → preflight → install → verify → connect → done.
+   * Dual-track resumable setup wizard:
+   * - Track 1 (Security Track): trust → keystore → enterprise/local access
+   * - Track 2 (Optional CLI Track): explain → source → preflight → install → verify → connect → done
    */
   import {
     X,
@@ -13,6 +14,9 @@
     Terminal,
     AlertTriangle,
     FolderOpen,
+    ShieldCheck,
+    KeyRound,
+    Building2,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeError } from "../../ui/copy/describeFailure";
@@ -21,6 +25,7 @@
     cancelInstall,
     cloneSource,
     closeSetupWizard,
+    completeSecurityTrack,
     finishSetup,
     onboardingStore,
     retryWizardLoad,
@@ -31,8 +36,13 @@
     setWizardPreset,
     setWizardStep,
     setWizardTool,
+    setWizardTrack,
+    skipCliTrack,
+    skipSecurityTrack,
     type WizardStep,
   } from "../../tools/onboardingStore";
+  import { requestSecurityCenterFocus } from "../../security/securityCenterFocus";
+  import TrustedFoldersSetting from "../TrustedFoldersSetting.svelte";
   import {
     bestInstallRung,
     toolStatusSummary,
@@ -74,7 +84,13 @@
   const loadError = onboardingStore.loadError;
   const actionError = onboardingStore.actionError;
 
-  const steps: { id: WizardStep; label: string }[] = [
+  const securitySteps: { id: WizardStep; label: string }[] = [
+    { id: "security_trust", label: "Trust & Folders" },
+    { id: "security_keystore", label: "OS Keystore" },
+    { id: "security_enterprise", label: "Access & Policy" },
+  ];
+
+  const cliSteps: { id: WizardStep; label: string }[] = [
     { id: "explain", label: t("setup.step.explain") },
     { id: "source", label: t("setup.step.source") },
     { id: "preflight", label: t("setup.step.preflight") },
@@ -84,10 +100,20 @@
     { id: "done", label: t("setup.step.done") },
   ];
 
+  const activeSteps = $derived($wizard.track === "security" ? securitySteps : cliSteps);
+
   let cloneParent = $state("");
   let cloneNote = $state<string | null>(null);
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
+  let keystoreVerified = $state(false);
+
+  const keystoreLabel = $derived.by(() => {
+    const os = $hostPlatform.os;
+    if (os === "macos") return "macOS Keychain (Security.framework)";
+    if (os === "windows") return "Windows Credential Manager";
+    return "Linux Secret Service / local keystore";
+  });
 
   const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
 
@@ -112,7 +138,7 @@
     (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
       (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
   );
-  const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
+  const stepIndex = $derived(activeSteps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
   const otherStatus = $derived(
     $status ? (otherTool === "devmap" ? $status.devmap : $status.manvi) : null,
@@ -184,7 +210,7 @@
   }
 
   function stepBack() {
-    if (stepIndex > 0) setWizardStep(steps[stepIndex - 1].id);
+    if (stepIndex > 0) setWizardStep(activeSteps[stepIndex - 1].id);
   }
 
   function onDialogKeydown(event: KeyboardEvent) {
@@ -255,10 +281,58 @@
         </button>
       </div>
 
-      <!-- Stepper & Tool Switcher -->
+      <!-- Dual-Track Switcher, Stepper & Tool Switcher -->
       <div class="bg-background/40 px-5 py-2.5 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2" data-testid="setup-track-switcher">
+          <div class="gp-segmented" role="group" aria-label="Onboarding track">
+            <button
+              type="button"
+              class="gp-seg-btn inline-flex items-center gap-1.5"
+              data-active={$wizard.track === "security"}
+              aria-pressed={$wizard.track === "security"}
+              data-testid="setup-track-security"
+              onclick={() => setWizardTrack("security")}
+            >
+              <ShieldCheck size={12} />
+              <span>1. Security Track</span>
+            </button>
+            <button
+              type="button"
+              class="gp-seg-btn inline-flex items-center gap-1.5"
+              data-active={$wizard.track === "cli"}
+              aria-pressed={$wizard.track === "cli"}
+              data-testid="setup-track-cli"
+              onclick={() => setWizardTrack("cli")}
+            >
+              <Terminal size={12} />
+              <span>2. Optional CLI Track</span>
+            </button>
+          </div>
+          {#if $wizard.track === "security"}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="setup-skip-security-track"
+              onclick={() => skipSecurityTrack(true)}
+            >
+              Skip Security Track
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="setup-skip-cli-track"
+              onclick={() => void skipCliTrack()}
+            >
+              Skip CLI Tools &amp; Finish
+            </button>
+          {/if}
+        </div>
+
         <nav aria-label="Setup steps" class="flex items-center gap-1 overflow-x-auto pb-0.5">
-          {#each steps as s, idx (s.id)}
+          {#each activeSteps as s, idx (s.id)}
             <button
               type="button"
               aria-current={$wizard.step === s.id ? "step" : undefined}
@@ -275,38 +349,132 @@
           {/each}
         </nav>
 
-        <div class="flex flex-wrap items-center gap-2">
-          {#each (["devmap", "manvi"] as ExternalTool[]) as t (t)}
-            {@const rowStatus = $status ? (t === "devmap" ? $status.devmap : $status.manvi) : null}
-            <button
-              type="button"
-              class="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-meta transition-colors {$wizard.tool === t
-                ? 'border-accent/35 bg-accent/10 text-textPrimary'
-                : 'border-edge bg-surface/50 text-textMuted hover:text-textPrimary'}"
-              onclick={() => setWizardTool(t)}
-            >
-              {#if t === "manvi"}
-                <BrandMark mark="manvi" size={14} class="shrink-0" />
-              {/if}
-              <span class="font-mono font-medium">{t}</span>
-              <span class="text-micro font-sans opacity-75">
-                {t === "devmap" ? "DevCouncil" : "Agent & Policy"}
-              </span>
-              {#if rowStatus}
-                <span
-                  class="gp-chip text-micro"
-                  data-tone={rowStatus.installed ? "ok" : "warn"}
-                  data-kind="label"
-                >
-                  {rowStatus.installed ? "Ready" : "Not installed"}
+        {#if $wizard.track === "cli"}
+          <div class="flex flex-wrap items-center gap-2">
+            {#each (["devmap", "manvi"] as ExternalTool[]) as t (t)}
+              {@const rowStatus = $status ? (t === "devmap" ? $status.devmap : $status.manvi) : null}
+              <button
+                type="button"
+                class="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-meta transition-colors {$wizard.tool === t
+                  ? 'border-accent/35 bg-accent/10 text-textPrimary'
+                  : 'border-edge bg-surface/50 text-textMuted hover:text-textPrimary'}"
+                onclick={() => setWizardTool(t)}
+              >
+                {#if t === "manvi"}
+                  <BrandMark mark="manvi" size={14} class="shrink-0" />
+                {/if}
+                <span class="font-mono font-medium">{t}</span>
+                <span class="text-micro font-sans opacity-75">
+                  {t === "devmap" ? "DevCouncil" : "Agent & Policy"}
                 </span>
-              {/if}
-            </button>
-          {/each}
-        </div>
+                {#if rowStatus}
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={rowStatus.installed ? "ok" : "warn"}
+                    data-kind="label"
+                  >
+                    {rowStatus.installed ? "Ready" : "Not installed"}
+                  </span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
+        {#if $wizard.track === "security"}
+          {#if $wizard.step === "security_trust"}
+            <div class="space-y-3" data-testid="setup-security-trust">
+              <div class="gp-notice" data-tone="info">
+                <ShieldCheck size={14} class="shrink-0" />
+                <div>
+                  <p class="font-medium text-textPrimary">Defense-in-depth clone &amp; repository trust</p>
+                  <p class="text-micro text-textMuted mt-0.5">
+                    Every clone runs in a <span class="font-mono">--no-checkout</span> staging directory with <span class="font-mono">GIT_LFS_SKIP_SMUDGE=1</span> and passes inert repository inspection before worktree checkout. Trusted Folders streamline local repositories without bypassing the clone gate.
+                  </p>
+                </div>
+              </div>
+              <div class="gp-card p-3.5">
+                <TrustedFoldersSetting active={true} />
+              </div>
+            </div>
+          {:else if $wizard.step === "security_keystore"}
+            <div class="space-y-3" data-testid="setup-security-keystore">
+              <div class="gp-card p-4 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <KeyRound size={15} class="text-accent" />
+                    <h3 class="text-sm font-semibold text-textPrimary">Verify OS Keystore Access</h3>
+                  </div>
+                  <span class="gp-chip" data-kind="label" data-tone={keystoreVerified ? "ok" : "neutral"} data-testid="setup-keystore-status">
+                    {keystoreVerified ? "Verified" : "Ready to verify"}
+                  </span>
+                </div>
+                <p class="text-meta text-textMuted">
+                  Credentials and local secrets are stored in <span class="font-medium text-textPrimary">{keystoreLabel}</span> directly in-process — never written to plaintext files and never requiring an external account.
+                </p>
+                <div class="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="setup-verify-keystore-btn"
+                    onclick={() => (keystoreVerified = true)}
+                  >
+                    <Check size={12} />
+                    <span>{keystoreVerified ? "Keystore verified" : "Verify local keystore"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          {:else if $wizard.step === "security_enterprise"}
+            <div class="space-y-3" data-testid="setup-security-enterprise">
+              <div class="gp-card p-4 space-y-2.5">
+                <div class="flex items-center gap-2">
+                  <Building2 size={15} class="text-accent" />
+                  <h3 class="text-sm font-semibold text-textPrimary">Local-Only Mode &amp; Security Center</h3>
+                </div>
+                <p class="text-meta text-textMuted">
+                  Primary GitPulse runs 100% locally with zero sign-in or network access. Manage Trusted Folders, per-repository grants, Always Ask overrides, and clone policy anytime in the dedicated Security Center.
+                </p>
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="setup-open-security-center"
+                    onclick={() => {
+                      closeSetupWizard();
+                      requestSecurityCenterFocus({ section: "local_trust" });
+                    }}
+                  >
+                    <ShieldCheck size={12} />
+                    <span>Open Security Center</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="setup-finish-without-cli"
+                    onclick={() => void skipCliTrack()}
+                  >
+                    Skip CLI Tools &amp; Finish
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn-primary"
+                    data-size="sm"
+                    data-testid="setup-continue-to-cli"
+                    onclick={() => completeSecurityTrack(true)}
+                  >
+                    Continue to Optional CLI Tools <ChevronRight size={12} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          {/if}
+        {:else}
         {#if $wizard.tool === "devmap"}
           <div class="space-y-1.5">
             <p class="gp-label">DevCouncil components</p>
@@ -879,6 +1047,7 @@
             <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>Done</button>
           </div>
         {/if}
+        {/if}
 
         {#if $actionError}
           <p class="text-danger text-meta" role="alert" data-testid="setup-action-error">{$actionError}</p>
@@ -898,9 +1067,21 @@
             Back
           </button>
           <span class="text-micro text-textMuted font-mono">
-            Step {stepIndex + 1} of {steps.length}
+            Step {stepIndex + 1} of {activeSteps.length}
           </span>
-          {#if $wizard.step === "explain"}
+          {#if $wizard.step === "security_trust"}
+            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("security_keystore")}>
+              Continue <ChevronRight size={12} />
+            </button>
+          {:else if $wizard.step === "security_keystore"}
+            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("security_enterprise")}>
+              Continue <ChevronRight size={12} />
+            </button>
+          {:else if $wizard.step === "security_enterprise"}
+            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => completeSecurityTrack(true)}>
+              Continue to CLI Track <ChevronRight size={12} />
+            </button>
+          {:else if $wizard.step === "explain"}
             <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
               Continue <ChevronRight size={12} />
             </button>

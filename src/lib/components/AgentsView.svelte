@@ -40,6 +40,7 @@
     Rows3,
     Search,
     ShieldAlert,
+    ShieldCheck,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
@@ -48,6 +49,9 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadSecurityCenterPanel } from "./lazyLoaders";
+  import { securityCenterFocusRequest } from "../security/securityCenterFocus";
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -131,7 +135,7 @@
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
-  let activeView = $state<"plane" | "inbox">("plane");
+  let activeView = $state<"plane" | "inbox" | "security_center">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
@@ -165,6 +169,11 @@
     focusedInboxThreadKey = req.threadKey;
     inboxFocusSeq = req.seq;
     activeView = "inbox";
+  });
+
+  $effect(() => {
+    if (!$securityCenterFocusRequest) return;
+    activeView = "security_center";
   });
 
   // The one mapping the header shares (`repoAttention.ts`): unknown stays
@@ -809,6 +818,17 @@
             </span>
           {/if}
         </button>
+        <button
+          type="button"
+          class="gp-seg-btn inline-flex items-center gap-1.5"
+          data-active={activeView === "security_center"}
+          aria-pressed={activeView === "security_center"}
+          onclick={() => (activeView = "security_center")}
+          data-testid="agents-view-mode-security-center"
+        >
+          <ShieldCheck size={12} />
+          <span>Security Center</span>
+        </button>
       </div>
         <button
           type="button"
@@ -1042,6 +1062,10 @@
         focusSeq={inboxFocusSeq}
         onopenTask={openInboxTask}
       />
+    </div>
+  {:else if activeView === "security_center"}
+    <div class="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col" data-testid="agents-security-center-container">
+      <LazyMount load={loadSecurityCenterPanel} name="Security Center" />
     </div>
   {:else}
     {#if noteGroups.length > 0}

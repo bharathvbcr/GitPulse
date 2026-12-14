@@ -364,3 +364,19 @@ export function viewTabForMenuId(menuId: string): ViewTab | undefined {
   const candidate = menuId.slice(NATIVE_TAB_MENU_PREFIX.length);
   return Object.hasOwn(VIEW_REGISTRY, candidate) ? (candidate as ViewTab) : undefined;
 }
+
+/**
+ * First-class global workspace panels surfaced outside per-repo tabs (such as
+ * Agents → Security Center). Kept distinct from `VIEW_REGISTRY` so per-repository
+ * header tabs stay in 1:1 parity with native menu items.
+ */
+export const WORKSPACE_PANEL_REGISTRY = {
+  security_center: {
+    id: "security_center",
+    surface: "agents",
+    mode: "security_center",
+    label: "Security Center",
+    summary:
+      "Local repository trust, Trusted Folders, Always Ask overrides, and two-phase staging clone policy.",
+  },
+} as const;

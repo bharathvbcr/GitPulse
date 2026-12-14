@@ -419,6 +419,12 @@ impl CloneOptions {
         }
     }
 
+    /// Environment for Phase 1 staging: ALWAYS sets `GIT_LFS_SKIP_SMUDGE=1` so
+    /// untrusted LFS filters never execute before `inert::assess_repository`.
+    fn staging_env(&self) -> Vec<(&'static str, &'static str)> {
+        vec![("GIT_LFS_SKIP_SMUDGE", "1")]
+    }
+
     /// `clone` and its options, up to and including the `--` before the URL.
     fn argv(&self) -> Vec<String> {
         let mut argv = vec!["clone".to_string(), "--progress".to_string()];
@@ -434,6 +440,107 @@ impl CloneOptions {
         argv.push("--".to_string());
         argv
     }
+
+    /// Phase 1 staging argv: always passes `--no-checkout` and omits
+    /// `--recurse-submodules` so neither checkout filters nor submodule hooks
+    /// execute prior to trust inspection.
+    fn staging_argv(&self) -> Vec<String> {
+        let mut argv = vec![
+            "clone".to_string(),
+            "--progress".to_string(),
+            "--no-checkout".to_string(),
+        ];
+        if let Some(branch) = &self.branch {
+            argv.extend(["--branch".to_string(), branch.clone()]);
+        }
+        if let Some(depth) = self.depth {
+            argv.extend(["--depth".to_string(), depth.to_string()]);
+        }
+        argv.push("--".to_string());
+        argv
+    }
+}
+
+/// Structured outcome of a two-phase staged clone (`cmd_clone_repo`).
+///
+/// Inert repositories complete checkout automatically and return
+/// `status: "completed"`. Non-inert repositories pause in staging before
+/// worktree checkout or `rename_noreplace` and return
+/// `status: "needs_confirmation"` with `inert::assess_repository` findings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneOutcome {
+    /// `"completed"` when inert checkout finished; `"needs_confirmation"` when
+    /// paused at the staging inspection gate.
+    pub status: String,
+    /// Final destination path where the repository is (or will be) published.
+    pub path: String,
+    /// Opaque staging token required by `cmd_confirm_staged_clone` or
+    /// `cmd_abort_staged_clone` when `status == "needs_confirmation"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_id: Option<String>,
+    /// Sanitized `inert::assess_repository` findings for non-inert staged clones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    /// Human-readable summary of why confirmation is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// True when the destination falls inside a configured Trusted Folder
+    /// (which does not bypass the staging clone gate).
+    pub in_trusted_folder: bool,
+}
+
+impl CloneOutcome {
+    pub fn completed(path: String) -> Self {
+        Self {
+            status: "completed".into(),
+            path,
+            staging_id: None,
+            findings: Vec::new(),
+            summary: None,
+            in_trusted_folder: false,
+        }
+    }
+
+    pub fn needs_confirmation(
+        path: String,
+        staging_id: String,
+        summary: String,
+        findings: Vec<String>,
+        in_trusted_folder: bool,
+    ) -> Self {
+        Self {
+            status: "needs_confirmation".into(),
+            path,
+            staging_id: Some(staging_id),
+            findings,
+            summary: Some(summary),
+            in_trusted_folder,
+        }
+    }
+}
+
+struct PendingStagedClone {
+    staging_dir: PathBuf,
+    clone_path: PathBuf,
+    options: CloneOptions,
+    summary: String,
+    in_trusted_folder: bool,
+}
+
+fn staged_clone_registry() -> &'static Mutex<HashMap<String, PendingStagedClone>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, PendingStagedClone>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn allocate_staging_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("stage-{}-{ts}-{seq}", std::process::id())
 }
 
 /// One step of a clone as git reports it: `Receiving objects` at 45%.
@@ -4213,14 +4320,60 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::clone_repo_with(url, target_dir, &CloneOptions::default(), &mut |_| {})
     }
 
-    /// Clones with `options`, reporting each step of git's progress to
-    /// `on_progress` as it happens.
+    /// Clones with `options` using the two-phase staging gate:
+    /// 1. Phase 1 runs `git clone --no-checkout` with `GIT_LFS_SKIP_SMUDGE=1`
+    ///    into an isolated staging directory.
+    /// 2. `repository_trust::assess_staged_clone` inspects the staged metadata
+    ///    via `inert::assess_repository`.
+    /// 3. Inert repositories complete worktree checkout and `rename_noreplace`
+    ///    automatically; non-inert repositories are cleaned up and refused.
     pub fn clone_repo_with(
         url: &str,
         target_dir: &str,
         options: &CloneOptions,
         on_progress: &mut dyn FnMut(&CloneProgress),
     ) -> Result<String, CommandError> {
+        match Self::stage_clone_with(url, target_dir, options, on_progress)? {
+            CloneOutcome {
+                status,
+                path,
+                staging_id,
+                summary,
+                ..
+            } if status == "completed" => {
+                let _ = (staging_id, summary);
+                Ok(path)
+            }
+            CloneOutcome {
+                staging_id,
+                summary,
+                ..
+            } => {
+                if let Some(id) = staging_id {
+                    let _ = Self::abort_staged_clone(&id);
+                }
+                Err(format!(
+                    "Cloned repository is not inert and requires confirmation: {}",
+                    summary.unwrap_or_else(|| "executable hooks or filters detected".into())
+                )
+                .into())
+            }
+        }
+    }
+
+    /// Two-phase staged clone for interactive desktop callers (`cmd_clone_repo`).
+    ///
+    /// Runs `git clone --no-checkout` with `GIT_LFS_SKIP_SMUDGE=1` into staging,
+    /// then evaluates `inert::assess_repository` before any worktree checkout or
+    /// `rename_noreplace`. Inert repositories complete automatically; non-inert
+    /// repositories pause in staging and return a `CloneOutcome` with
+    /// `status: "needs_confirmation"` and an opaque `staging_id`.
+    pub fn stage_clone_with(
+        url: &str,
+        target_dir: &str,
+        options: &CloneOptions,
+        on_progress: &mut dyn FnMut(&CloneProgress),
+    ) -> Result<CloneOutcome, CommandError> {
         validate_clone_url(url)?;
         options.validate()?;
         super::git_cli::require_git_for_clone(options.recurse_submodules)?;
@@ -4270,7 +4423,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 .ok_or("Clone destination has no parent")?,
         )?;
         let staging_text = staging.to_string_lossy().into_owned();
-        let mut argv = options.argv();
+
+        // Phase 1: clone metadata only (--no-checkout + GIT_LFS_SKIP_SMUDGE=1).
+        let mut argv = options.staging_argv();
         argv.extend([url.to_string(), staging_text]);
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         let mut observer = CloneProgressObserver {
@@ -4278,11 +4433,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             last: None,
             sink: on_progress,
         };
-        let result = git_global_observed_with_env(
+        let stage_result = git_global_observed_with_env(
             &args,
             NETWORK_TIMEOUT,
             &mut observer,
-            &options.child_env(),
+            &options.staging_env(),
         )
         .and_then(|run| {
             if run.success {
@@ -4290,28 +4445,304 @@ Unset the local override with `git config --local --unset-all user.name` and \
             } else {
                 Err(clone_failure(&run).into())
             }
-        })
-        .and_then(|_| {
-            crate::fs_entry::rename_noreplace(&staging, &clone_path)
-                .map_err(|error| {
-                    format!(
-                        "Cannot publish clone at {} without replacing an existing entry: {error}",
-                        clone_path.display()
-                    )
-                })
-                .map_err(CommandError::from)
         });
-        if let Err(clone_err) = result {
-            // This attempt exclusively created staging. Never remove `.git`
-            // at the requested destination: another client may own it now.
-            let removal = match std::fs::remove_dir_all(&staging) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            };
-            return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
+        if let Err(clone_err) = stage_result {
+            return Err(cleanup_staging_with_error(&staging, clone_err));
+        }
+
+        // Phase 1.5: inspect staged repository before any checkout or publish.
+        let assessment = crate::repository_trust::assess_staged_clone(&staging)
+            .and_then(|()| inspect_staged_head_tree(&staging, options, &mut observer));
+        match assessment {
+            Ok(()) => {
+                // Inert repository: complete worktree checkout and publish automatically.
+                if let Err(checkout_err) =
+                    complete_staged_checkout(&staging, &clone_path, options, &mut observer)
+                {
+                    return Err(cleanup_staging_with_error(&staging, checkout_err));
+                }
+                Ok(CloneOutcome::completed(clone_str))
+            }
+            Err(reason) => {
+                // Non-inert repository: pause in staging and require confirmation.
+                let in_trusted_folder =
+                    crate::repository_trust::is_path_in_trusted_folder(&clone_path);
+                let staging_id = allocate_staging_id();
+                let mut findings = vec![reason.clone()];
+                if in_trusted_folder {
+                    findings.push(
+                        "Destination is inside a Trusted Folder; clone inspection is still required."
+                            .into(),
+                    );
+                }
+                let mut registry = staged_clone_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                registry.insert(
+                    staging_id.clone(),
+                    PendingStagedClone {
+                        staging_dir: staging,
+                        clone_path,
+                        options: options.clone(),
+                        summary: reason.clone(),
+                        in_trusted_folder,
+                    },
+                );
+                Ok(CloneOutcome::needs_confirmation(
+                    clone_str,
+                    staging_id,
+                    reason,
+                    findings,
+                    in_trusted_folder,
+                ))
+            }
+        }
+    }
+
+    /// Completes a paused non-inert staged clone after native OS confirmation.
+    ///
+    /// If `confirm` returns `false`, the staged directory is deleted cleanly and
+    /// an error is returned without checking out or publishing the repository.
+    /// When confirmed, worktree checkout and `rename_noreplace` run; if
+    /// `record_always_ask` is `true`, an `always_ask` override is recorded so
+    /// even a covering Trusted Folder will never silently trust the repository.
+    pub fn finalize_staged_clone(
+        staging_id: &str,
+        record_always_ask: bool,
+        confirm: &dyn Fn(&str, &str) -> bool,
+    ) -> Result<String, CommandError> {
+        let pending = {
+            let mut registry = staged_clone_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry.remove(staging_id)
+        }
+        .ok_or_else(|| {
+            CommandError::from("No pending staged clone matches that inspection token")
+        })?;
+
+        let folder_note = if pending.in_trusted_folder {
+            "\n\nNote: This destination is inside a Trusted Folder, which does not bypass clone inspection."
+        } else {
+            ""
+        };
+        let mode_note = if record_always_ask {
+            "It will be checked out with 'Always ask' enabled so future actions still require approval."
+        } else {
+            "It will be checked out and granted repository trust on this computer."
+        };
+        let message = format!(
+            "Check out non-inert repository at:\n\n{}\n\nInspection finding: {}\n\n{}{}",
+            pending.clone_path.display(),
+            pending.summary,
+            mode_note,
+            folder_note
+        );
+        if !confirm("Confirm repository checkout?", &message) {
+            let _ = remove_staging_dir(&pending.staging_dir);
+            return Err("Clone cancelled: native confirmation was declined".into());
+        }
+
+        let mut noop = |_: &CloneProgress| {};
+        let mut observer = CloneProgressObserver {
+            pending: Vec::new(),
+            last: None,
+            sink: &mut noop,
+        };
+        if let Err(err) = complete_staged_checkout(
+            &pending.staging_dir,
+            &pending.clone_path,
+            &pending.options,
+            &mut observer,
+        ) {
+            return Err(cleanup_staging_with_error(&pending.staging_dir, err));
+        }
+
+        let clone_str = pending.clone_path.to_string_lossy().into_owned();
+        if record_always_ask {
+            crate::repository_trust::revoke(&clone_str)?;
+        } else if let Ok(preview) = crate::repository_trust::inspect(&clone_str) {
+            crate::repository_trust::grant(&clone_str, &preview.identity, true)?;
         }
         Ok(clone_str)
     }
+
+    /// Cancels a paused non-inert staged clone and deletes its staging directory.
+    pub fn abort_staged_clone(staging_id: &str) -> Result<(), CommandError> {
+        let pending = {
+            let mut registry = staged_clone_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry.remove(staging_id)
+        };
+        if let Some(pending) = pending {
+            remove_staging_dir(&pending.staging_dir).map_err(|error| {
+                CommandError::from(format!(
+                    "Cannot remove cancelled clone staging directory {}: {error}",
+                    pending.staging_dir.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_staging_dir(staging: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(staging) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Inspects the staged `--no-checkout` HEAD tree for checkout-time execution
+/// triggers (`.gitmodules`, gitlink mode `160000`, or `.gitattributes` with
+/// `filter=`) after `inert::assess_repository` has verified `.git/config` and
+/// `.git/hooks` are inert.
+fn inspect_staged_head_tree(
+    staging: &Path,
+    options: &CloneOptions,
+    observer: &mut CloneProgressObserver<'_>,
+) -> Result<(), String> {
+    let staging_text = staging.to_string_lossy().into_owned();
+    let ls_run = git_global_observed_with_env(
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            staging_text.as_str(),
+            "ls-tree",
+            "-r",
+            "HEAD",
+        ],
+        NETWORK_TIMEOUT,
+        observer,
+        &options.staging_env(),
+    )
+    .map_err(|e| crate::repository_trust::display_reason(e.message()))?;
+    if !ls_run.success {
+        // Unborn HEAD (empty repository) has no tree entries to check out.
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&ls_run.stdout);
+    let mut gitattributes_paths = Vec::new();
+    for line in stdout.lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if meta.starts_with("160000 ") {
+            return Err(crate::repository_trust::display_reason(&format!(
+                "the repository contains a submodule or embedded repository ({path})"
+            )));
+        }
+        if path == ".gitmodules" || path.ends_with("/.gitmodules") {
+            return Err(crate::repository_trust::display_reason(
+                "the repository contains a .gitmodules file (submodules)",
+            ));
+        }
+        if path == ".gitattributes" || path.ends_with("/.gitattributes") {
+            gitattributes_paths.push(path.to_string());
+        }
+    }
+    for attr_path in gitattributes_paths {
+        let spec = format!("HEAD:{attr_path}");
+        let show_run = git_global_observed_with_env(
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                staging_text.as_str(),
+                "show",
+                spec.as_str(),
+            ],
+            NETWORK_TIMEOUT,
+            observer,
+            &options.staging_env(),
+        )
+        .map_err(|e| crate::repository_trust::display_reason(e.message()))?;
+        if show_run.success {
+            let content = String::from_utf8_lossy(&show_run.stdout);
+            for raw_line in content.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed
+                    .split_whitespace()
+                    .any(|tok| tok.starts_with("filter="))
+                {
+                    return Err(crate::repository_trust::display_reason(&format!(
+                        "{attr_path} configures a checkout filter (smudge/clean)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_staging_with_error(staging: &Path, clone_err: CommandError) -> CommandError {
+    // This attempt exclusively created staging. Never remove `.git`
+    // at the requested destination: another client may own it now.
+    let removal = remove_staging_dir(staging);
+    partial_clone_message(clone_err.message(), staging, removal).into()
+}
+
+fn complete_staged_checkout(
+    staging: &Path,
+    clone_path: &Path,
+    options: &CloneOptions,
+    observer: &mut CloneProgressObserver<'_>,
+) -> Result<(), CommandError> {
+    let staging_text = staging.to_string_lossy().into_owned();
+    let head_check = git_global_observed_with_env(
+        &["-C", staging_text.as_str(), "rev-parse", "--verify", "HEAD"],
+        NETWORK_TIMEOUT,
+        observer,
+        &options.staging_env(),
+    )?;
+    if head_check.success {
+        let checkout_args = ["-C", staging_text.as_str(), "checkout"];
+        let checkout_run = git_global_observed_with_env(
+            &checkout_args,
+            NETWORK_TIMEOUT,
+            observer,
+            &options.child_env(),
+        )?;
+        if !checkout_run.success {
+            return Err(clone_failure(&checkout_run).into());
+        }
+        if options.recurse_submodules {
+            let sub_args = [
+                "-C",
+                staging_text.as_str(),
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ];
+            let sub_run = git_global_observed_with_env(
+                &sub_args,
+                NETWORK_TIMEOUT,
+                observer,
+                &options.child_env(),
+            )?;
+            if !sub_run.success {
+                return Err(clone_failure(&sub_run).into());
+            }
+        }
+    }
+    crate::fs_entry::rename_noreplace(staging, clone_path)
+        .map_err(|error| {
+            format!(
+                "Cannot publish clone at {} without replacing an existing entry: {error}",
+                clone_path.display()
+            )
+        })
+        .map_err(CommandError::from)
 }
 
 fn allocate_clone_staging(parent: &Path) -> Result<PathBuf, CommandError> {
@@ -11283,6 +11714,116 @@ mod tests {
             "the diagnosis survives: {missing}",
             missing = missing.message()
         );
+    }
+
+    #[test]
+    fn staging_clone_gate_always_uses_no_checkout_and_skips_lfs_smudge() {
+        let options = CloneOptions {
+            recurse_submodules: true,
+            skip_lfs_smudge: false,
+            ..CloneOptions::default()
+        };
+        let argv = options.staging_argv();
+        assert!(argv.contains(&"--no-checkout".to_string()));
+        assert!(!argv.contains(&"--recurse-submodules".to_string()));
+        assert_eq!(options.staging_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
+    }
+
+    #[test]
+    fn staging_clone_gate_pauses_non_inert_repo_and_cleans_up_on_abort() {
+        let src = init_repo_with_commit();
+        write_commit(
+            &src,
+            ".gitattributes",
+            "*.bin filter=custom-smudge\n",
+            "add filter attr",
+        );
+        let parent = tempfile::TempDir::new().unwrap();
+        let dest = parent.path().join("filtered-repo");
+        let url = format!("file://{}", src.path().display());
+
+        let outcome = GitWriter::stage_clone_with(
+            &url,
+            dest.to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, "needs_confirmation");
+        assert!(
+            !dest.exists(),
+            "destination must not be published before confirmation"
+        );
+        assert!(
+            outcome
+                .summary
+                .as_deref()
+                .unwrap_or_default()
+                .contains("filter"),
+            "finding must mention filter: {:?}",
+            outcome.summary
+        );
+        let staging_id = outcome.staging_id.expect("staging_id present");
+
+        // Abort removes the staged clone cleanly.
+        GitWriter::abort_staged_clone(&staging_id).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(parent.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".gitpulse-clone-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "abandoned staging directory must be removed: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn staging_clone_gate_declined_confirmation_aborts_and_confirmed_completes() {
+        let src = init_repo_with_commit();
+        write_commit(
+            &src,
+            ".gitmodules",
+            "[submodule \"x\"]\n\tpath = x\n\turl = https://example.com/x.git\n",
+            "add gitmodules",
+        );
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+
+        // Declining native confirmation cleans up staging and leaves destination absent.
+        let dest_declined = parent.path().join("declined-repo");
+        let outcome = GitWriter::stage_clone_with(
+            &url,
+            dest_declined.to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "needs_confirmation");
+        let staging_id = outcome.staging_id.unwrap();
+        let err = GitWriter::finalize_staged_clone(&staging_id, false, &|_, _| false).unwrap_err();
+        assert!(err.message().contains("cancelled"));
+        assert!(!dest_declined.exists());
+
+        // Confirming native confirmation completes checkout and publishes destination.
+        let dest_confirmed = parent.path().join("confirmed-repo");
+        let outcome2 = GitWriter::stage_clone_with(
+            &url,
+            dest_confirmed.to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome2.status, "needs_confirmation");
+        let staging_id2 = outcome2.staging_id.unwrap();
+        let published = GitWriter::finalize_staged_clone(&staging_id2, true, &|_, _| true).unwrap();
+        assert_eq!(Path::new(&published), dest_confirmed.as_path());
+        assert!(dest_confirmed.join(".gitmodules").exists());
     }
 
     #[test]

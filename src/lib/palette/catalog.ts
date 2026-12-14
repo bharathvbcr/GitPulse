@@ -13,6 +13,7 @@ import { setEditorLens, showExplorerRail } from "../files/explorerLens";
 import { requestTreeReveal } from "../files/revealRequests";
 import { displayName, isCaseInsensitiveFs, isPathAmong, sameRepo } from "../repos/paths";
 import { openSetupWizard } from "../tools/onboardingStore";
+import { requestSecurityCenterFocus } from "../security/securityCenterFocus";
 import { SESSION_TYPES } from "../terminal/tabs";
 import { hostPlatform } from "../stores/platformStore";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -422,6 +423,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "settings", label: "Open Settings", category: "Settings", icon: Settings, shortcut: "⌘,", closeBefore: true, action: () => dispatch("gitpulse:settings") },
     { id: "updates_check", label: "Check for Waylode updates", description: "Compare the installed build against published Waylode releases", keywords: "update upgrade version release check beta", category: "Settings", icon: RefreshCw, closeBefore: true, action: () => checkUpdatesFromMenu() },
     { id: "updates_settings", label: "Open Updates settings", description: "Configure automatic update checks, beta channel, and install guidance", keywords: "update upgrade version release channel beta settings", category: "Settings", icon: Download, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } })); } },
+    { id: "security_center", label: "Open Security Center", description: "Manage Trusted Folders, repository trust grants, Always Ask overrides, and clone policy", keywords: "security center trust folders always ask clone policy", category: "Settings", icon: Lock, closeBefore: true, action: () => requestSecurityCenterFocus({ section: "local_trust" }) },
     { id: "permissions", label: "Open Privacy & Permissions", description: "Inspect system privacy access, signing identity, and trusted repositories", keywords: "privacy permissions macos signing translocation trusted repositories settings", category: "Settings", icon: Lock, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } })); } },
     { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => dispatch("gitpulse:settings") },
     { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },

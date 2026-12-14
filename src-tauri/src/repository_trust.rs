@@ -2105,6 +2105,98 @@ pub fn list_grants() -> Result<GrantList, CommandError> {
     Ok(list)
 }
 
+/// Serializable repository grant item for the Security Center UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrustGrantItem {
+    pub repository: String,
+    pub approved: String,
+    pub granted_by: GrantSource,
+    pub granted_at: Option<u64>,
+    pub live: bool,
+}
+
+/// Serializable `always_ask` item for the Security Center UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrustAlwaysAskItem {
+    pub repository: String,
+    pub granted_at: Option<u64>,
+    pub live: bool,
+}
+
+/// Complete local trust inventory for the Security Center panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TrustInventory {
+    pub grants: Vec<TrustGrantItem>,
+    pub folders: Vec<folder::FolderListing>,
+    pub always_ask: Vec<TrustAlwaysAskItem>,
+    pub truncated: bool,
+    pub unreadable: u32,
+    pub from_legacy_store: bool,
+}
+
+/// Returns the full local trust inventory (grants, trusted folders, and
+/// `always_ask` overrides) without requiring sign-in or network access.
+pub fn trust_inventory() -> Result<TrustInventory, CommandError> {
+    let list = list_grants()?;
+    Ok(TrustInventory {
+        grants: list
+            .grants
+            .into_iter()
+            .map(|g| TrustGrantItem {
+                repository: g.repository.to_string_lossy().into_owned(),
+                approved: g.approved.to_string_lossy().into_owned(),
+                granted_by: g.granted_by,
+                granted_at: g.granted_at,
+                live: g.live,
+            })
+            .collect(),
+        folders: list.folders,
+        always_ask: list
+            .always_ask
+            .into_iter()
+            .map(|a| TrustAlwaysAskItem {
+                repository: a.repository.to_string_lossy().into_owned(),
+                granted_at: a.granted_at,
+                live: a.live,
+            })
+            .collect(),
+        truncated: list.truncated,
+        unreadable: list.unreadable,
+        from_legacy_store: list.from_legacy_store,
+    })
+}
+
+/// Inspects a staged (`--no-checkout`) repository using [`inert::assess_repository`]
+/// before any worktree checkout or `rename_noreplace`. Returns `Ok(())` when the
+/// repository is inert and safe to check out automatically, or `Err(reason)` with
+/// a sanitized finding when human confirmation is required.
+pub(crate) fn assess_staged_clone(staging: &Path) -> Result<(), String> {
+    let (git_dir, common_dir) =
+        git_directories(staging).map_err(|error| display_reason(error.message()))?;
+    inert::assess_repository(&common_dir, &git_dir, staging)
+        .map_err(|not_inert| display_reason(&not_inert.0))
+}
+
+/// Returns `true` if `target_path` (or its parent directory) falls inside a live
+/// configured Trusted Folder. Used to inform the clone inspection gate that
+/// Trusted Folders do not bypass clone inspection.
+pub(crate) fn is_path_in_trusted_folder(target_path: &Path) -> bool {
+    let Ok(list) = folder::list_all() else {
+        return false;
+    };
+    let check_path = target_path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|parent| match target_path.file_name() {
+            Some(name) => parent.join(name),
+            None => parent,
+        })
+        .unwrap_or_else(|| target_path.to_path_buf());
+    list.folders
+        .iter()
+        .any(|entry| entry.live && check_path.starts_with(&entry.folder))
+}
+
 fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
