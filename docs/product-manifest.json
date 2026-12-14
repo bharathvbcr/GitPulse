@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "product": "Waylode",
+  "repo": "bharathvbcr/GitPulse",
+  "version": "0.2.0-beta.2",
+  "releaseTag": "v0.2.0-beta.2",
+  "releaseUrl": "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2",
+  "mcp": {
+    "totalTools": 86,
+    "waylodeTools": 74,
+    "devmapTools": 12,
+    "codeintelTools": 7,
+    "prompts": 4,
+    "resourceTemplates": 15,
+    "serverResources": 2
+  },
+  "ipc": {
+    "registeredHandlers": 473
+  },
+  "onboarding": {
+    "walkthroughSteps": 9,
+    "stepIds": [
+      "welcome",
+      "repository",
+      "views",
+      "workspace",
+      "tasks",
+      "agents-setup",
+      "permissions",
+      "tips",
+      "ready"
+    ]
+  },
+  "permissionsPanel": {
+    "shipped": true,
+    "component": "src/lib/components/PermissionsSettings.svelte",
+    "docs": "docs/ONBOARDING.md"
+  }
+}

@@ -715,6 +715,28 @@ yourself), comment on any issue or PR:
 
 ---
 
+## Early-Tester Bounty Program
+
+Waylode runs an Early-Tester Bounty Program for contributors who reproduce real bugs,
+verify fixes on desktop builds, or contribute scoped improvements to the public
+repository.
+
+### How it works
+
+- **Public issue tracker:** Browse open tasks and
+  [`good first issue`](https://github.com/bharathvbcr/GitPulse/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+  items directly on `bharathvbcr/GitPulse`.
+- **Submission and review:** Submit fixes through a standard pull request on
+  `bharathvbcr/GitPulse` following the pull request checklist and DCO sign-off rules
+  above, or report reproducible issues with clear reproduction steps, environment
+  details, and expected vs. actual behavior.
+- **Rewards and recognition:** Eligible early-tester bounties and bug-reproduction
+  rewards are tracked on the public Waylode bounties portal and acknowledged in the
+  project's contributor credits. Security vulnerabilities follow the private disclosure
+  process below rather than public issues.
+
+---
+
 ## 8. Reporting Security Issues
 
 Do **not** open a public issue for a security vulnerability. Follow

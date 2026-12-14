@@ -40,6 +40,8 @@
     "check:ipc": "node scripts/check-ipc-contract.mjs",
     "check:types": "node scripts/check-coverage-types.mjs",
     "check:release": "node scripts/check-release-version.mjs",
+    "export:product-manifest": "node scripts/export-product-manifest.mjs",
+    "check:product-manifest": "node scripts/export-product-manifest.mjs --check",
     "check:coverage": "node scripts/check-coverage-floor.mjs",
     "check:workflows": "node scripts/check-workflows.mjs",
     "check:vendor-schema": "node scripts/check-vendor-schema.mjs",
