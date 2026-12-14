@@ -80,6 +80,7 @@ pub use notify_input::SESSION_END_HOST_TIMEOUT;
 #[cfg(not(unix))]
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
+pub mod pr_mutation_guard;
 pub mod signal_guard;
 mod split_notice;
 mod turn_checkpoint;
@@ -2689,6 +2690,10 @@ fn command_gate_call_with_steward(
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
+    let pr_guard = under_bypass(input, pr_mutation_guard::run(input));
+    if pr_mutation_guard::refuses(&pr_guard) {
+        return pr_guard;
+    }
     let guard = under_bypass(input, signal_guard::run(input));
     if signal_guard::refuses(&guard) {
         return guard;
@@ -16758,5 +16763,29 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+
+    #[test]
+    fn command_gate_denies_unapproved_pr_mutation_before_downstream_gates() {
+        let input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: "/tmp".to_string(),
+            tool_name: "Bash".to_string(),
+            command: "gh pr merge 42 --squash".to_string(),
+            ..Default::default()
+        };
+        let out = command_gate_call_with_steward(
+            &input,
+            |_| panic!("downstream command gate must not run when pr_mutation_guard refuses"),
+            || panic!("downstream load gate must not run when pr_mutation_guard refuses"),
+            || panic!("downstream steward gate must not run when pr_mutation_guard refuses"),
+        );
+        assert!(pr_mutation_guard::refuses(&out));
+        let reason = out
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision_reason.as_deref())
+            .unwrap_or_default();
+        assert!(reason.contains("waylode_pr_plan_dry_run"));
     }
 }
