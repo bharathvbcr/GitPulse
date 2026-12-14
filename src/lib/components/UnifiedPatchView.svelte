@@ -409,7 +409,7 @@
                     </div>
                     {#if contextErrorByHunk.has(meta.key)}
                       <div
-                        class="px-2.5 py-1 font-sans text-micro text-warn bg-warn/10 border-y border-warn/25"
+                        class="px-2.5 py-1 font-sans text-micro text-warn bg-warn/10"
                         data-testid="unified-context-notice"
                         role="status"
                       >
