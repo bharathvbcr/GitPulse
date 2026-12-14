@@ -178,4 +178,29 @@ describe("architecture documentation contract", () => {
       expect(Number(match[1].replace(/,/g, ""))).toBe(handlers.size);
     }
   });
+
+  it("does not recommend go install ...@latest for modules with local replace directives in INSTALLATION.md", () => {
+    // Manvi/manvi/go.mod and DevCouncil/backend/go_orchestrator/go.mod declare
+    // local `replace` directives for sibling checkouts, so `go install ...@latest`
+    // fails in Go module mode. INSTALLATION.md must instruct a side-by-side
+    // checkout and `go -C Manvi/manvi install ./cmd/manvi` instead.
+    const installation = readFileSync(
+      new URL("../docs/INSTALLATION.md", import.meta.url),
+      "utf8",
+    );
+    const forbiddenGoInstall =
+      /go\s+install\s+github\.com\/bharathvbcr\/(?:Manvi|DevCouncil)\/\S+@\S+/gi;
+
+    // Self-check: ensure the pattern catches the broken command it guards against.
+    expect(
+      "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest".match(forbiddenGoInstall),
+    ).toHaveLength(1);
+
+    const offenders = [...installation.matchAll(forbiddenGoInstall)].map((m) => m[0]);
+    expect(
+      offenders,
+      "docs/INSTALLATION.md must not recommend `go install ...@latest` for modules with local `replace` directives",
+    ).toEqual([]);
+    expect(installation).toContain("go -C Manvi/manvi install ./cmd/manvi");
+  });
 });

@@ -330,9 +330,12 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
   git clone https://github.com/bharathvbcr/DevCouncil.git
   bash DevCouncil/scripts/install.sh analysis
   ```
-- **Manvi (requires Go matching `Manvi/manvi/go.mod`):**
+- **Manvi (requires Go matching `Manvi/manvi/go.mod`; clone `Manvi`, `DevCouncil`, and `gusset` side by side because `Manvi/manvi/go.mod` declares local `replace` directives):**
   ```sh
-  go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
+  git clone https://github.com/bharathvbcr/Manvi.git
+  git clone https://github.com/bharathvbcr/DevCouncil.git
+  git clone https://github.com/bharathvbcr/gusset.git
+  go -C Manvi/manvi install ./cmd/manvi
   manvi use local   # or: manvi use cloud
   manvi doctor
   ```
