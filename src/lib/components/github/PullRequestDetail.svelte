@@ -22,9 +22,20 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestFileDiff,
+    PullRequestFileList,
+  } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import DiffSurface from "../DiffSurface.svelte";
+  import {
+    mapPrFilesToDiffSourceFiles,
+    type DiffSource,
+    type DiffSourceFile,
+  } from "../../diff/diffSource";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -172,11 +183,20 @@
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
-  let diff = $state<PullRequestDiff | null>(null);
-  let diffLoading = $state(false);
-  let diffError = $state<string | null>(null);
-  let diffGuard: AsyncGuard | null = null;
-  let loadedDiffKey = "";
+  let prFiles = $state<DiffSourceFile[]>([]);
+  let filesPage = $state(0);
+  let filesHasMore = $state(false);
+  let filesLoading = $state(false);
+  let loadingMoreFiles = $state(false);
+  let filesError = $state<string | null>(null);
+  let filesGuard: AsyncGuard | null = null;
+  let loadedFilesKey = "";
+
+  let selectedFilePath = $state<string | null>(null);
+  let fileDiffCache = $state<Map<string, PullRequestFileDiff>>(new Map());
+  let fileDiffLoading = $state(false);
+  let fileDiffError = $state<string | null>(null);
+  let fileDiffGuard: AsyncGuard | null = null;
   let sendingComments = $state(false);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
@@ -214,49 +234,162 @@
     }
   }
 
-  async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
-    diffGuard?.cancel();
+  async function loadFileDiff(file: DiffSourceFile, force = false) {
+    selectedFilePath = file.path;
+    fileDiffError = null;
+    if (!force && fileDiffCache.has(file.path)) {
+      fileDiffLoading = false;
+      return;
+    }
+    fileDiffGuard?.cancel();
     const guard = createAsyncGuard();
-    diffGuard = guard;
-    diffLoading = true;
-    diffError = null;
+    fileDiffGuard = guard;
+    fileDiffLoading = true;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await invoke<PullRequestFileDiff>("cmd_github_pr_file_diff", {
+        repoPath,
+        number,
+        filename: file.path,
+        pageHint: file.page ?? null,
+      });
       if (guard.isLive()) {
-        diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        const updated = new Map(fileDiffCache);
+        updated.set(file.path, next);
+        fileDiffCache = updated;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) fileDiffError = failure("load", `${file.path}`, error);
     } finally {
-      if (guard.isLive()) diffLoading = false;
+      if (guard.isLive()) fileDiffLoading = false;
     }
   }
 
+  async function loadFiles(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedFilesKey === key && prFiles.length > 0) return;
+    filesGuard?.cancel();
+    fileDiffGuard?.cancel();
+    const guard = createAsyncGuard();
+    filesGuard = guard;
+    filesLoading = true;
+    filesError = null;
+    try {
+      const page1 = await invoke<PullRequestFileList>("cmd_github_pr_files", {
+        repoPath,
+        number,
+        page: 1,
+        perPage: 100,
+      });
+      if (!guard.isLive()) return;
+      const mapped = mapPrFilesToDiffSourceFiles(page1.files, page1.page);
+      prFiles = mapped;
+      filesPage = page1.page;
+      filesHasMore = page1.has_more;
+      fileDiffCache = new Map();
+      loadedFilesKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      if (mapped.length > 0) {
+        const nextFile =
+          mapped.find((f) => f.path === selectedFilePath) ?? mapped[0];
+        void loadFileDiff(nextFile);
+      } else {
+        selectedFilePath = null;
+      }
+    } catch (error) {
+      if (guard.isLive()) filesError = failure("load", `#${number} files`, error);
+    } finally {
+      if (guard.isLive()) filesLoading = false;
+    }
+  }
+
+  async function loadMoreFiles() {
+    if (loadingMoreFiles || !filesHasMore) return;
+    const nextPage = filesPage + 1;
+    loadingMoreFiles = true;
+    try {
+      const res = await invoke<PullRequestFileList>("cmd_github_pr_files", {
+        repoPath,
+        number,
+        page: nextPage,
+        perPage: 100,
+      });
+      const existing = new Set(prFiles.map((f) => f.path));
+      const appended = mapPrFilesToDiffSourceFiles(res.files, res.page).filter(
+        (f) => !existing.has(f.path),
+      );
+      prFiles = [...prFiles, ...appended];
+      filesPage = res.page;
+      filesHasMore = res.has_more;
+    } catch (error) {
+      filesError = failure("load", `#${number} more files`, error);
+    } finally {
+      loadingMoreFiles = false;
+    }
+  }
+
+  const activeFileDiff = $derived(
+    selectedFilePath ? (fileDiffCache.get(selectedFilePath) ?? null) : null,
+  );
+
+  const prDiffSource = $derived<DiffSource>({
+    kind: "pr",
+    patch: activeFileDiff?.patch ?? "",
+    title: selectedFilePath ?? `PR #${number}`,
+    selectedFilePath,
+    readOnly: true,
+    truncated: activeFileDiff?.truncated ?? false,
+    totalBytes: activeFileDiff?.total_bytes,
+    loading: fileDiffLoading,
+    error: fileDiffError,
+    onRetry: () => {
+      const current = prFiles.find((f) => f.path === selectedFilePath);
+      if (current) void loadFileDiff(current, true);
+    },
+    files: prFiles,
+    totalFileCount: detail?.changed_files,
+    hasMoreFiles: filesHasMore,
+    loadingMoreFiles,
+    onLoadMoreFiles: () => void loadMoreFiles(),
+    onSelectFile: (file) => void loadFileDiff(file),
+    comments: prComments,
+    onAddComment: addPrComment,
+    onRemoveComment: removePrComment,
+    emptyMessage:
+      prFiles.length === 0
+        ? "No textual file changes in this pull request."
+        : "No textual diff lines for this file (binary or mode-only change).",
+  });
+
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") void loadFiles();
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
-    diffGuard?.cancel();
+    filesGuard?.cancel();
+    fileDiffGuard?.cancel();
     activeTab = "overview";
-    diff = null;
-    diffLoading = false;
-    diffError = null;
-    loadedDiffKey = "";
+    prFiles = [];
+    filesPage = 0;
+    filesHasMore = false;
+    filesLoading = false;
+    loadingMoreFiles = false;
+    filesError = null;
+    loadedFilesKey = "";
+    selectedFilePath = null;
+    fileDiffCache = new Map();
+    fileDiffLoading = false;
+    fileDiffError = null;
     return () => {
-      diffGuard?.cancel();
+      filesGuard?.cancel();
+      fileDiffGuard?.cancel();
     };
   });
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
-      void loadDiff();
+    if (activeTab === "files" && detail && loadedFilesKey !== "" && loadedFilesKey !== key && !filesLoading && !filesError) {
+      void loadFiles(true);
     }
   });
 </script>
@@ -318,14 +451,14 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
+      {#if filesLoading && prFiles.length === 0}
         <Skeleton variant="text" count={4} />
-      {:else if diffError}
+      {:else if filesError && prFiles.length === 0}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
-          <span>{diffError}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
+          <span>{filesError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadFiles(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -363,15 +496,7 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        <DiffSurface source={prDiffSource} heightClass="h-[520px]" />
       {/if}
     {:else}
       {#if detail.body.trim()}

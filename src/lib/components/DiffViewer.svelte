@@ -122,16 +122,21 @@
           hunkEnd += 1;
         }
 
-        const body = baseLines.slice(i + 1, hunkEnd);
-        const nums = parseHunkHeaderNumbers(line.content);
-        const firstBody = body.find((b) => b.type !== "meta");
-        let lastBody: AnnotatedDiffLine | undefined;
-        for (let b = body.length - 1; b >= 0; b -= 1) {
-          if (body[b].type !== "meta") {
-            lastBody = body[b];
+        let firstBody: AnnotatedDiffLine | undefined;
+        for (let b = i + 1; b < hunkEnd; b += 1) {
+          if (baseLines[b].type !== "meta") {
+            firstBody = baseLines[b];
             break;
           }
         }
+        let lastBody: AnnotatedDiffLine | undefined;
+        for (let b = hunkEnd - 1; b >= i + 1; b -= 1) {
+          if (baseLines[b].type !== "meta") {
+            lastBody = baseLines[b];
+            break;
+          }
+        }
+        const nums = parseHunkHeaderNumbers(line.content);
         const firstNew = firstBody?.newNo ?? nums.new_start;
         const firstOld = firstBody?.oldNo ?? nums.old_start;
         const lastNew = lastBody?.newNo ?? (nums.new_start + Math.max(0, nums.new_lines - 1));
@@ -217,7 +222,7 @@
         if (hasExpansions) {
           out.push(emittedHeader);
           for (const row of aboveRows) out.push(row);
-          for (const b of body) out.push(b);
+          for (let b = i + 1; b < hunkEnd; b += 1) out.push(baseLines[b]);
           for (const row of belowRows) out.push(row);
         }
 
@@ -324,8 +329,14 @@
     nextChangeRow,
     splitRowForLine,
     splitTones,
+    type SplitModel,
     type SplitRow,
   } from "../diff/rowModel";
+  import {
+    commentLineKey,
+    countReviewCommentsByLine,
+    type DiffSource,
+  } from "../diff/diffSource";
   import {
     buildOutline,
     churnSummary,
@@ -400,26 +411,25 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
 
-  // Fixed row geometry keeps the virtualized window math trivial and lets a
-  // half-million-line agent diff render exactly like a twenty-line one.
-  // Row height follows both Density and UI font scale so zoomed code never clips.
+  interface Props {
+    /**
+     * Optional abstract diff source. When omitted, `DiffViewer` binds to the
+     * active local git diff in `repoStore` with full working-tree staging,
+     * hunk expansion, image diffing, and popout behavior.
+     */
+    source?: DiffSource;
+  }
+
+  let { source }: Props = $props();
+
+  // Base row height follows both Density and UI font scale so zoomed code never
+  // clips. When word wrap is active, VirtualList switches to variable-height
+  // mode using this value as the initial row height estimate.
   let ROW_HEIGHT = $derived(
     scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
   );
-  /**
-   * How many diff lines may be wrapped at once.
-   *
-   * Wrapping makes rows variable-height, and variable-height rows cannot be
-   * windowed against a fixed `rowHeight` — that is what produced overlapping
-   * rows whose first and last wrapped segments were clipped away, hiding code
-   * rather than reflowing it. So a wrapped diff renders in full, and the cap
-   * is what keeps "renders in full" from meaning a hundred thousand rows.
-   *
-   * Diffs read closely enough to want wrapping are small; a diff larger than
-   * this is being skimmed, and skimming works better unwrapped anyway.
-   */
-  const WRAP_MAX_LINES = 4_000;
   const OVERSCAN = 20;
+  const EMPTY_SPLIT_MODEL: SplitModel = { rows: [], lineToRow: [] };
   /** Beyond this, even the light parse stops being worth its memory. */
   const MAX_RENDER_LINES = 300_000;
   /**
@@ -653,15 +663,25 @@
 
   $effect(() => () => impactGuard?.cancel());
 
-  let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  const activeSource = $derived<DiffSource>(
+    source ?? {
+      kind: "local",
+      patch: $repoStore.selectedDiff,
+      selectedFilePath: $repoStore.selectedFilePath,
+      truncated: $repoStore.selectedDiffTruncated,
+      truncationReason: $repoStore.selectedDiffTruncationReason,
+      readOnly: false,
+    },
+  );
+  let allLines = $derived(parseCache.parse(activeSource.patch));
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
   // lockout — follows from that fact rather than from which cut caused it.
-  let cutByBackend = $derived($repoStore.selectedDiffTruncated);
+  let cutByBackend = $derived(Boolean(activeSource.truncated));
   /** Falls back to the cause-neutral phrasing rather than inventing one. */
   let backendCutReason = $derived(
-    $repoStore.selectedDiffTruncationReason ?? "is incomplete",
+    activeSource.truncationReason ?? "is incomplete",
   );
   let cutByRenderer = $derived(allLines.length > MAX_RENDER_LINES);
   let truncatedSource = $derived(cutByBackend || cutByRenderer);
@@ -756,11 +776,11 @@
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
-  const splitModel = $derived(buildSplitRows(lines));
+  const splitModel = $derived(viewMode === "split" ? buildSplitRows(lines) : EMPTY_SPLIT_MODEL);
   const splitRows = $derived(splitModel.rows);
 
   const unifiedTones = $derived(lineTones(lines));
-  const splitToneList = $derived(splitTones(splitModel));
+  const splitToneList = $derived(viewMode === "split" ? splitTones(splitModel) : []);
   const tones = $derived(viewMode === "split" ? splitToneList : unifiedTones);
   const renderedRowCount = $derived(viewMode === "split" ? splitRows.length : lines.length);
 
@@ -1117,6 +1137,7 @@
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const reviewCommentCountsByLine = $derived(countReviewCommentsByLine(reviewComments));
   const reviewCommentsByFile = $derived.by(() => {
     const counts = new Map<string, number>();
     for (const c of reviewComments) {
@@ -1200,16 +1221,10 @@
   }
 
   function lineCommentCount(index: number): number {
-    if (reviewComments.length === 0) return 0;
+    if (reviewCommentCountsByLine.size === 0) return 0;
     const info = lineAnchorInfo(index);
     if (!info) return 0;
-    return reviewComments.filter(
-      (c) =>
-        c.filePath === info.filePath &&
-        c.side === info.side &&
-        info.lineNumber >= c.startLine &&
-        info.lineNumber <= c.endLine,
-    ).length;
+    return reviewCommentCountsByLine.get(commentLineKey(info.filePath, info.side, info.lineNumber)) ?? 0;
   }
 
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
@@ -2171,15 +2186,10 @@
   }
 
   /**
-   * Whether wrapping is offered at all for this diff.
-   *
-   * Counted over whichever list is on screen, because split rows pair lines
-   * and are therefore fewer than the unified lines they came from.
+   * Word wrap stays virtualized at any diff size via `VirtualList`
+   * `variableHeight={wrapping}`.
    */
-  let forceWrapOverride = $state(false);
-  const wrapAvailable = $derived(renderedRowCount <= WRAP_MAX_LINES);
-  /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
-  const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
+  const wrapping = $derived(wordWrap);
 
   const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
   const isSingleImageCandidate = $derived(
@@ -2229,7 +2239,6 @@
       dragAnchor = null;
       unifiedScroll = 0;
       splitScroll = 0;
-      forceWrapOverride = false;
       commentComposer = null;
     });
   });
@@ -2711,23 +2720,13 @@
 
         <button
           type="button"
-          onclick={() => {
-            if (!wrapAvailable) {
-              forceWrapOverride = !forceWrapOverride;
-              if (forceWrapOverride) wordWrap = true;
-            } else {
-              wordWrap = !wordWrap;
-            }
-          }}
+          onclick={() => (wordWrap = !wordWrap)}
           aria-pressed={wrapping}
-          title={wrapAvailable
-            ? "Wrap long lines"
-            : forceWrapOverride
-              ? `Word wrap enabled above ${WRAP_MAX_LINES.toLocaleString()} lines (${renderedRowCount.toLocaleString()} rows) — click to pause`
-              : `Word wrap paused above ${WRAP_MAX_LINES.toLocaleString()} lines (${renderedRowCount.toLocaleString()} rows) — click to enable anyway`}
+          title="Wrap long lines"
           class="gp-btn {wrapping ? `${PRESSED} font-semibold` : 'text-textMuted'}"
           data-size="sm"
           aria-label="Toggle word wrap"
+          data-testid="diff-wrap-toggle"
         >
           <WrapText size={13} />
           <span class="hidden md:inline">Wrap</span>
@@ -2788,35 +2787,6 @@
       {/if}
     </div>
   </div>
-
-  {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
-    <div
-      class="gp-notice flex shrink-0 items-center justify-between gap-2 font-sans"
-      data-tone="unknown"
-      data-testid="diff-wrap-limit-notice"
-      role="status"
-    >
-      <span>
-        {#if wrapping}
-          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line windowing cap); scrolling renders all rows.
-        {:else}
-          Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()} rows) to keep virtual scrolling fast.
-        {/if}
-      </span>
-      <button
-        type="button"
-        class="gp-btn shrink-0"
-        data-size="sm"
-        data-testid="diff-wrap-override-btn"
-        onclick={() => {
-          forceWrapOverride = !forceWrapOverride;
-          if (forceWrapOverride) wordWrap = true;
-        }}
-      >
-        {wrapping ? "Pause wrap" : "Enable wrap anyway"}
-      </button>
-    </div>
-  {/if}
 
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
@@ -3006,7 +2976,8 @@
           <VirtualList
             items={lines}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={true}
+            variableHeight={wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={unifiedScroll}
@@ -3023,7 +2994,8 @@
           <VirtualList
             items={splitRows}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={true}
+            variableHeight={wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={splitScroll}

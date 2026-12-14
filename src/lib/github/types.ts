@@ -235,6 +235,41 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PullRequestFile` in src-tauri/src/github/mod.rs (`GET /pulls/{n}/files`). */
+export interface PullRequestFile {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  sha: string;
+  has_patch: boolean;
+}
+
+/** Mirrors `PullRequestFileList` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileList {
+  number: number;
+  page: number;
+  per_page: number;
+  has_more: boolean;
+  files: PullRequestFile[];
+}
+
+/** Mirrors `PullRequestFileDiff` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileDiff {
+  number: number;
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+  source: string;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

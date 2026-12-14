@@ -2997,6 +2997,431 @@ pub fn fetch_pull_request_diff(
     Ok(parse_pr_diff(number, &patch))
 }
 
+/// Cap on a single pull request file diff returned to the WebView (4 MiB).
+pub const MAX_PR_FILE_DIFF_BYTES: usize = 4 * 1024 * 1024;
+/// Default page size for paginated PR file manifests (`GET /pulls/{n}/files`).
+pub const DEFAULT_PR_FILES_PER_PAGE: u32 = 100;
+/// Maximum pages walked when searching for a single file via REST.
+const MAX_PR_FILES_PAGES: u32 = 30;
+
+/// One changed file entry from `GET /repos/{owner}/{repo}/pulls/{number}/files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFile {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub changes: u64,
+    pub sha: String,
+    pub has_patch: bool,
+}
+
+/// One page of changed files for a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileList {
+    pub number: u64,
+    pub page: u32,
+    pub per_page: u32,
+    pub has_more: bool,
+    pub files: Vec<PullRequestFile>,
+}
+
+/// Unified diff payload for one file in a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileDiff {
+    pub number: u64,
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+    /// `"rest"` when served from the REST `patch` field, `"gh_pr_diff"` when
+    /// extracted via the streaming `gh pr diff` fallback.
+    pub source: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrFileWire {
+    filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(default)]
+    changes: u64,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    patch: Option<String>,
+}
+
+/// Builds the read-only GitHub REST endpoint for a page of PR files.
+pub fn pr_files_endpoint(remote: &GitHubRepoRef, number: u64, page: u32, per_page: u32) -> String {
+    let page = page.max(1);
+    let per_page = per_page.clamp(1, 100);
+    format!(
+        "repos/{}/{}/pulls/{number}/files?per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    )
+}
+
+/// Parses one JSON page from `GET /repos/{owner}/{repo}/pulls/{number}/files`.
+pub fn parse_pr_files_page(
+    number: u64,
+    page: u32,
+    per_page: u32,
+    raw_json: &str,
+) -> Result<PullRequestFileList, String> {
+    let page = page.max(1);
+    let per_page = per_page.clamp(1, 100);
+    let wire: Vec<GhPrFileWire> = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Failed to parse pull request files JSON: {e}"))?;
+    let has_more = wire.len() >= per_page as usize && page < MAX_PR_FILES_PAGES;
+    let files = wire
+        .into_iter()
+        .map(|entry| PullRequestFile {
+            has_patch: entry
+                .patch
+                .as_deref()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false),
+            filename: entry.filename,
+            previous_filename: entry.previous_filename,
+            status: if entry.status.is_empty() {
+                "modified".to_string()
+            } else {
+                entry.status
+            },
+            additions: entry.additions,
+            deletions: entry.deletions,
+            changes: entry.changes,
+            sha: entry.sha,
+        })
+        .collect();
+    Ok(PullRequestFileList {
+        number,
+        page,
+        per_page,
+        has_more,
+        files,
+    })
+}
+
+/// Wraps a REST `patch` hunk body with standard `diff --git` / `---` / `+++` headers
+/// so the unified diff parser and outline builder see full file identity and status.
+pub fn synthesize_pr_file_unified_diff(
+    filename: &str,
+    previous_filename: Option<&str>,
+    status: &str,
+    patch_body: &str,
+) -> String {
+    let old_path = previous_filename.unwrap_or(filename);
+    let mut out = String::with_capacity(patch_body.len() + filename.len() * 4 + 96);
+    out.push_str(&format!("diff --git a/{old_path} b/{filename}\n"));
+    match status {
+        "added" => {
+            out.push_str("new file mode 100644\n");
+            out.push_str("--- /dev/null\n");
+            out.push_str(&format!("+++ b/{filename}\n"));
+        }
+        "removed" => {
+            out.push_str("deleted file mode 100644\n");
+            out.push_str(&format!("--- a/{old_path}\n"));
+            out.push_str("+++ /dev/null\n");
+        }
+        "renamed" => {
+            out.push_str(&format!("rename from {old_path}\n"));
+            out.push_str(&format!("rename to {filename}\n"));
+            out.push_str(&format!("--- a/{old_path}\n"));
+            out.push_str(&format!("+++ b/{filename}\n"));
+        }
+        _ => {
+            out.push_str(&format!("--- a/{old_path}\n"));
+            out.push_str(&format!("+++ b/{filename}\n"));
+        }
+    }
+    out.push_str(patch_body);
+    if !patch_body.ends_with('\n') && !patch_body.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Bounds a single file patch on a UTF-8 line boundary.
+fn bound_pr_file_patch(raw: &str, max_bytes: usize) -> (String, bool, usize) {
+    let total_bytes = raw.len();
+    if total_bytes <= max_bytes {
+        return (raw.to_string(), false, total_bytes);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+    (raw[..line_cut].to_string(), true, total_bytes)
+}
+
+/// Parses `(a_path, b_path)` from a `diff --git a/... b/...` header line.
+fn parse_diff_git_header_paths(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("diff --git ")?;
+    let trimmed = rest.trim_end_matches(['\r', '\n']);
+    // Handle quoted paths (`"a/..." "b/..."`) or standard unquoted (`a/... b/...`).
+    if let Some(after_q1) = trimmed.strip_prefix('"') {
+        let end_q1 = after_q1.find('"')?;
+        let left = &after_q1[..end_q1];
+        let after_sep = after_q1[end_q1 + 1..].trim_start();
+        let right = after_sep
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(after_sep);
+        let a_path = left.strip_prefix("a/").unwrap_or(left).to_string();
+        let b_path = right.strip_prefix("b/").unwrap_or(right).to_string();
+        return Some((a_path, b_path));
+    }
+    let split_idx = trimmed.rfind(" b/")?;
+    let left = &trimmed[..split_idx];
+    let right = &trimmed[split_idx + 1..];
+    let a_path = left.strip_prefix("a/").unwrap_or(left).to_string();
+    let b_path = right.strip_prefix("b/").unwrap_or(right).to_string();
+    Some((a_path, b_path))
+}
+
+/// Streams a multi-file unified diff and extracts ONLY the section matching
+/// `target_filename`, stopping immediately once the next `diff --git` header
+/// arrives so oversized PRs never buffer unrelated files in memory.
+pub fn extract_file_diff_from_stream<R: std::io::BufRead>(
+    mut reader: R,
+    target_filename: &str,
+    max_bytes: usize,
+) -> std::io::Result<(String, bool, usize)> {
+    let mut line = String::new();
+    let mut capturing = false;
+    let mut patch = String::new();
+    let mut total_bytes: usize = 0;
+    let mut truncated = false;
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line.starts_with("diff --git ") {
+            if capturing {
+                break;
+            }
+            if let Some((a_path, b_path)) = parse_diff_git_header_paths(&line) {
+                if b_path == target_filename || a_path == target_filename {
+                    capturing = true;
+                }
+            }
+        }
+        if capturing {
+            total_bytes = total_bytes.saturating_add(line.len());
+            if !truncated {
+                if patch.len().saturating_add(line.len()) <= max_bytes {
+                    patch.push_str(&line);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+
+    Ok((patch, truncated, total_bytes))
+}
+
+/// Streaming fallback: runs `gh pr diff <number> --color=never` pinned to the
+/// remote and extracts only `filename` without buffering the whole PR diff.
+fn stream_pr_file_diff(
+    remote: &GitHubRepoRef,
+    number: u64,
+    filename: &str,
+    repo: &Path,
+) -> Result<(String, bool, usize), CommandError> {
+    let num_str = number.to_string();
+    let args = gh_argv(remote, &pr_diff_leading_args(&num_str));
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(&args)
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CommandError::plain(format!("Failed to launch gh pr diff: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CommandError::plain("Failed to capture gh pr diff stdout"))?;
+    let reader = std::io::BufReader::new(stdout);
+    let extracted = extract_file_diff_from_stream(reader, filename, MAX_PR_FILE_DIFF_BYTES);
+    // Stop gh early if we already extracted the target file before EOF.
+    let _ = child.kill();
+    let _ = child.wait();
+    extracted.map_err(|e| CommandError::plain(format!("Failed reading gh pr diff stream: {e}")))
+}
+
+/// Lists one page of changed files in a pull request via `gh api` (read-only, host-pinned).
+pub fn fetch_pull_request_files(
+    repo_path: &str,
+    number: u64,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<PullRequestFileList, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let page = page.unwrap_or(1).max(1);
+    let per_page = per_page.unwrap_or(DEFAULT_PR_FILES_PER_PAGE).clamp(1, 100);
+    let endpoint = pr_files_endpoint(&remote, number, page, per_page);
+    let output = capture_gh_api(&remote, &endpoint, Duration::from_secs(30))?;
+    if !output.success {
+        let msg = String::from_utf8_lossy(&output.stderr);
+        return Err(CommandError::plain(bounded_error(format!(
+            "Failed to list PR #{number} files: {}",
+            msg.trim()
+        ))));
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    parse_pr_files_page(number, page, per_page, &body).map_err(CommandError::from)
+}
+
+/// Fetches the unified diff for a single file in a pull request.
+///
+/// Prefers the REST `GET /repos/{owner}/{repo}/pulls/{number}/files` payload
+/// via `capture_gh_api` (read-only, host-pinned). When GitHub omits `patch`
+/// (e.g., for large files), falls back to streaming `gh pr diff` and extracting
+/// only the requested file section.
+pub fn fetch_pull_request_file_diff(
+    repo_path: &str,
+    number: u64,
+    filename: &str,
+    page_hint: Option<u32>,
+) -> Result<PullRequestFileDiff, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    if filename.trim().is_empty() {
+        return Err("Invalid file path".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+
+    // Check the hinted page first, then scan sequentially if needed.
+    let mut pages_to_check: Vec<u32> = Vec::new();
+    if let Some(hint) = page_hint.filter(|p| *p >= 1 && *p <= MAX_PR_FILES_PAGES) {
+        pages_to_check.push(hint);
+    }
+    for p in 1..=MAX_PR_FILES_PAGES {
+        if Some(p) != page_hint {
+            pages_to_check.push(p);
+        }
+    }
+
+    let mut matched: Option<GhPrFileWire> = None;
+    for page in pages_to_check {
+        let endpoint = pr_files_endpoint(&remote, number, page, DEFAULT_PR_FILES_PER_PAGE);
+        let output = capture_gh_api(&remote, &endpoint, Duration::from_secs(30))?;
+        if !output.success {
+            let msg = String::from_utf8_lossy(&output.stderr);
+            return Err(CommandError::plain(bounded_error(format!(
+                "Failed to fetch PR #{number} file '{filename}': {}",
+                msg.trim()
+            ))));
+        }
+        let body = String::from_utf8_lossy(&output.stdout);
+        let entries: Vec<GhPrFileWire> = serde_json::from_str(&body)
+            .map_err(|e| CommandError::plain(format!("Failed to parse PR files JSON: {e}")))?;
+        let count = entries.len();
+        if let Some(entry) = entries.into_iter().find(|e| e.filename == filename) {
+            matched = Some(entry);
+            break;
+        }
+        // Only stop early on a short page when we are scanning sequentially from page 1.
+        if page_hint.is_none() && count < DEFAULT_PR_FILES_PER_PAGE as usize {
+            break;
+        }
+    }
+
+    if let Some(entry) = matched {
+        let status = if entry.status.is_empty() {
+            "modified".to_string()
+        } else {
+            entry.status.clone()
+        };
+        if let Some(rest_patch) = entry.patch.as_deref().filter(|p| !p.is_empty()) {
+            let full = synthesize_pr_file_unified_diff(
+                &entry.filename,
+                entry.previous_filename.as_deref(),
+                &status,
+                rest_patch,
+            );
+            let (patch, truncated, total_bytes) = bound_pr_file_patch(&full, MAX_PR_FILE_DIFF_BYTES);
+            return Ok(PullRequestFileDiff {
+                number,
+                filename: entry.filename,
+                previous_filename: entry.previous_filename,
+                status,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                patch,
+                truncated,
+                total_bytes,
+                source: "rest".to_string(),
+            });
+        }
+        // REST omitted `patch` (large file or binary): fall back to streaming `gh pr diff`.
+        let (patch, truncated, total_bytes) =
+            stream_pr_file_diff(&remote, number, &entry.filename, &repo)?;
+        return Ok(PullRequestFileDiff {
+            number,
+            filename: entry.filename,
+            previous_filename: entry.previous_filename,
+            status,
+            additions: entry.additions,
+            deletions: entry.deletions,
+            patch,
+            truncated,
+            total_bytes,
+            source: "gh_pr_diff".to_string(),
+        });
+    }
+
+    // File not found in REST pages (e.g. PR with >3000 files): try streaming fallback directly.
+    let (patch, truncated, total_bytes) = stream_pr_file_diff(&remote, number, filename, &repo)?;
+    Ok(PullRequestFileDiff {
+        number,
+        filename: filename.to_string(),
+        previous_filename: None,
+        status: "modified".to_string(),
+        additions: 0,
+        deletions: 0,
+        patch,
+        truncated,
+        total_bytes,
+        source: "gh_pr_diff".to_string(),
+    })
+}
+
 /// What a review says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6430,5 +6855,95 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn pr_files_endpoint_and_parser_handle_pagination_and_missing_patch() {
+        let remote = GitHubRepoRef {
+            host: "github.example.com".to_string(),
+            owner: "acme".to_string(),
+            name: "widget".to_string(),
+        };
+        assert_eq!(
+            pr_files_endpoint(&remote, 42, 2, 50),
+            "repos/acme/widget/pulls/42/files?per_page=50&page=2"
+        );
+        assert_eq!(
+            api_host_flags(&remote),
+            vec!["--hostname".to_string(), "github.example.com".to_string()]
+        );
+
+        let json = r#"[
+            {"filename":"src/a.rs","status":"modified","additions":10,"deletions":2,"changes":12,"sha":"abc","patch":"@@ -1,2 +1,3 @@\n+hi"},
+            {"filename":"assets/huge.json","previous_filename":"assets/old.json","status":"renamed","additions":5000,"deletions":0,"changes":5000,"sha":"def"}
+        ]"#;
+        let list = parse_pr_files_page(42, 1, 2, json).expect("valid json");
+        assert_eq!(list.number, 42);
+        assert_eq!(list.page, 1);
+        assert_eq!(list.per_page, 2);
+        assert!(list.has_more);
+        assert_eq!(list.files.len(), 2);
+        assert!(list.files[0].has_patch);
+        assert!(!list.files[1].has_patch);
+        assert_eq!(
+            list.files[1].previous_filename.as_deref(),
+            Some("assets/old.json")
+        );
+
+        let last_page = parse_pr_files_page(42, 2, 100, json).expect("valid json");
+        assert!(!last_page.has_more);
+    }
+
+    #[test]
+    fn synthesize_and_stream_extract_single_file_from_large_pr_diff() {
+        let synth = synthesize_pr_file_unified_diff(
+            "src/new.ts",
+            Some("src/old.ts"),
+            "renamed",
+            "@@ -1,1 +1,1 @@\n-old\n+new",
+        );
+        assert!(synth.starts_with("diff --git a/src/old.ts b/src/new.ts\n"));
+        assert!(synth.contains("rename from src/old.ts\nrename to src/new.ts\n"));
+        assert!(synth.contains("--- a/src/old.ts\n+++ b/src/new.ts\n"));
+
+        let multi = [
+            "diff --git a/first.ts b/first.ts",
+            "--- a/first.ts",
+            "+++ b/first.ts",
+            "@@ -1,1 +1,1 @@",
+            "-a",
+            "+b",
+            "diff --git a/target/file.rs b/target/file.rs",
+            "--- a/target/file.rs",
+            "+++ b/target/file.rs",
+            "@@ -1,1 +1,2 @@",
+            " line1",
+            "+line2",
+            "diff --git a/third.ts b/third.ts",
+            "--- a/third.ts",
+            "+++ b/third.ts",
+            "@@ -1,1 +1,1 @@",
+            "+tail",
+            "",
+        ]
+        .join("\n");
+
+        let (extracted, truncated, total) =
+            extract_file_diff_from_stream(std::io::Cursor::new(multi.as_bytes()), "target/file.rs", 1024)
+                .expect("stream extract");
+        assert!(!truncated);
+        assert!(extracted.starts_with("diff --git a/target/file.rs b/target/file.rs\n"));
+        assert!(extracted.contains("+line2"));
+        assert!(!extracted.contains("first.ts"));
+        assert!(!extracted.contains("third.ts"));
+        assert_eq!(total, extracted.len());
+
+        // Test streaming byte cap
+        let (capped, is_trunc, full_len) =
+            extract_file_diff_from_stream(std::io::Cursor::new(multi.as_bytes()), "target/file.rs", 60)
+                .expect("capped extract");
+        assert!(is_trunc);
+        assert!(capped.len() <= 60);
+        assert_eq!(full_len, total);
     }
 }

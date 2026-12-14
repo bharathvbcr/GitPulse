@@ -780,3 +780,120 @@ describe("the unbounded-nesting guard flags the right shapes", () => {
     }
   });
 });
+
+describe("variable-height VirtualList, wrapped split sync, and per-file PR diff loading", () => {
+  it("keeps DOM rows bounded (< 150) on a 50,000-line diff rendered through DiffSurface with word wrap", async () => {
+    const [{ render }, { default: DiffSurface }, { VariableHeightIndex }] = await Promise.all([
+      import("svelte/server"),
+      import("../components/DiffSurface.svelte"),
+      import("../dom/variableHeightIndex"),
+    ]);
+
+    // Build a 50,000-line single-file unified diff directly (fast string join)
+    // so the test measures DiffSurface + VirtualList rather than randomDiff PRNG.
+    const bodyLines = Array.from(
+      { length: 50_000 },
+      (_, i) => `+const row_${i} = "${"x".repeat(40)}";`,
+    ).join("\n");
+    const raw = `diff --git a/big.ts b/big.ts\n--- a/big.ts\n+++ b/big.ts\n@@ -1,0 +1,50000 @@\n${bodyLines}\n`;
+    const parsed = parseUnifiedDiff(raw);
+    expect(parsed.length).toBeGreaterThanOrEqual(50_000);
+
+    const { body } = render(DiffSurface, {
+      props: {
+        source: {
+          kind: "pr",
+          patch: raw,
+          selectedFilePath: "big.ts",
+          readOnly: true,
+          files: [{ path: "big.ts", status: "modified", additions: 50_000, deletions: 0, page: 1 }],
+        },
+        initialViewMode: "unified",
+      },
+    });
+
+    // Count rendered diff rows in SSR output (must be bounded by VirtualList window, never 50k).
+    const mountedRows = (body.match(/group\/diffrow/g) ?? []).length;
+    expect(mountedRows).toBeLessThan(150);
+
+    // Variable-height Fenwick index stays bounded at 100,000 wrapped rows.
+    const idx = new VariableHeightIndex(100_000, 20);
+    for (let i = 0; i < 100_000; i += 100) {
+      idx.setHeight(i, 80); // wrapped 4-line row
+    }
+    const win = idx.computeWindow(500_000, 800, 20);
+    expect(win.end - win.start).toBeLessThan(150);
+    expect(win.translateY).toBe(idx.offsetOf(win.start));
+  }, STRESS_TIMEOUT_MS);
+
+  it("keeps split-pane row heights and scroll positions synchronized under variable-height wrap", async () => {
+    const { VariableHeightIndex } = await import("../dom/variableHeightIndex");
+    const lines = parseUnifiedDiff(randomDiff(409, 2, 10, 80));
+    const model = buildSplitRows(lines);
+    expect(model.rows.length).toBeGreaterThan(500);
+
+    // Unified two-column split rows share one VariableHeightIndex, so left and
+    // right sides always occupy the exact same vertical band at every scrollTop.
+    const splitIndex = new VariableHeightIndex(model.rows.length, 20);
+    for (let i = 0; i < model.rows.length; i += 7) {
+      splitIndex.setHeight(i, 60);
+    }
+
+    let scrollTop = 2_400;
+    // Measuring an unmeasured wrapped row strictly above the viewport shifts
+    // scrollTop by the exact height delta so visible split rows stay anchored.
+    const above = splitIndex.measureRow(10, 100, scrollTop);
+    expect(above.changed).toBe(true);
+    expect(above.scrollDelta).toBe(80);
+    scrollTop += above.scrollDelta;
+
+    const win = splitIndex.computeWindow(scrollTop, 600, 12);
+    expect(win.end - win.start).toBeLessThan(100);
+    expect(splitIndex.offsetOf(win.start)).toBe(win.translateY);
+  });
+
+  it("maps paginated PR file manifests and resolves O(1) review comment lookups under load", async () => {
+    const {
+      commentLineKey,
+      countReviewCommentsByLine,
+      mapPrFilesToDiffSourceFiles,
+    } = await import("./diffSource");
+
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      filename: `src/module_${i}.ts`,
+      previous_filename: null,
+      status: i % 5 === 0 ? "added" : "modified",
+      additions: 120 + i,
+      deletions: 10,
+      changes: 130 + i,
+      sha: `sha_${i}`,
+      has_patch: i % 10 !== 0, // 10% omit REST patch -> streaming fallback
+    }));
+    const mapped = mapPrFilesToDiffSourceFiles(page1, 1);
+    expect(mapped).toHaveLength(100);
+    expect(mapped[0].page).toBe(1);
+    expect(mapped[0].status).toBe("added");
+
+    const comments = Array.from({ length: 2_000 }, (_, i) => ({
+      id: `c-${i}`,
+      scopeKey: "pr:/repo:42",
+      filePath: `src/module_${i % 100}.ts`,
+      startLine: (i % 500) + 1,
+      endLine: (i % 500) + 2,
+      side: "new" as const,
+      snippet: "+const x = 1;",
+      note: "Check edge case",
+      createdAt: "2026-01-01T00:00:00Z",
+    }));
+
+    const started = performance.now();
+    const index = countReviewCommentsByLine(comments);
+    let hits = 0;
+    for (let i = 0; i < 50_000; i += 1) {
+      hits += index.get(commentLineKey(`src/module_${i % 100}.ts`, "new", (i % 500) + 1)) ?? 0;
+    }
+    const elapsed = performance.now() - started;
+    expect(hits).toBeGreaterThan(0);
+    expectWithinBudget(elapsed, 250, "O(1) review comment lookup: 50k probes");
+  });
+});

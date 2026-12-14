@@ -191,11 +191,27 @@ pub async fn cmd_github_pr_view(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_github_pr_diff(
+pub async fn cmd_github_pr_files(
     repo_path: String,
     number: u64,
-) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<crate::github::PullRequestFileList, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page, per_page))
+        .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    filename: String,
+    page_hint: Option<u32>,
+) -> Result<crate::github::PullRequestFileDiff, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_file_diff(&repo_path, number, &filename, page_hint)
+    })
+    .await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published

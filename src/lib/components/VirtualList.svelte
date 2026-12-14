@@ -1,10 +1,12 @@
 <script lang="ts" generics="T">
   import type { Snippet } from "svelte";
+  import { untrack } from "svelte";
   import {
     clampScrollTop,
     computeWindow,
     ensureNonEmptyWindow,
   } from "../dom/virtualWindow";
+  import type { VariableListRuntime } from "../dom/variableHeightIndex";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
 
@@ -12,16 +14,19 @@
     /** Rows to window over. Omit and pass `itemCount` to render blanks. */
     items?: readonly T[];
     itemCount?: number;
-    /** Fixed row height in px; rows must not wrap while virtualizing. */
+    /**
+     * Fixed row height in px (or initial estimated row height when
+     * `variableHeight` is true).
+     */
     rowHeight: number;
     /**
+     * Enable variable-height virtualization using a Fenwick-tree offset index
+     * and a shared `ResizeObserver` over mounted rows. When false (default),
+     * uses the zero-overhead O(1) fixed-height fast path.
+     */
+    variableHeight?: boolean;
+    /**
      * Set false to lay every row out in normal flow instead of windowing.
-     *
-     * Windowing positions row `n` at `n * rowHeight`, so it is only correct
-     * while every row really is that tall. A row that wraps is not: it draws
-     * over its neighbours and its own overflow is clipped away. Callers that
-     * allow wrapping turn this off and accept rendering the whole list, which
-     * is why they also have to bound how much they will render.
      */
     virtualize?: boolean;
     overscan?: number;
@@ -67,6 +72,7 @@
     items,
     itemCount,
     rowHeight,
+    variableHeight = false,
     virtualize = true,
     overscan = 8,
     contentWidth = false,
@@ -81,29 +87,49 @@
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
-  // Render from the clamped anchor: when the list shrinks under a deep
-  // scroll (whitespace collapse, file switch), the raw bindable sits past
-  // the content for a frame until the browser's async clamp round-trips.
-  // Window AND translate both derive from the clamped value so the tail
-  // paints immediately, and ensureNonEmptyWindow absorbs the residual float
-  // edge where the clamped cap rounds past the last row. The spacer below
-  // stays at total * rowHeight, so the scrollbar keeps telling the truth and
-  // the 0.5px sync guard lets the bindable converge on its own.
-  let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
-  let win = $derived(
-    ensureNonEmptyWindow(
-      computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
+
+  let varRt = $state<VariableListRuntime | null>(null);
+  let varTick = $state(0);
+
+  $effect(() => {
+    if (!variableHeight) return;
+    if (!varRt) {
+      void import("../dom/variableHeightIndex").then((m) => {
+        varRt = m.createVariableListRuntime(
+          () => scroller,
+          () => untrack(() => scrollTop),
+          (next) => (scrollTop = next),
+          () => (varTick += 1),
+        );
+      });
+    }
+    return () => varRt?.disconnect();
+  });
+
+  function measureVariableRow(node: HTMLElement, rowIndex: number) {
+    return varRt?.observeRow(node, rowIndex) ?? {};
+  }
+
+  let layout = $derived.by(() => {
+    void items;
+    if (variableHeight && varRt) {
+      void varTick;
+      return varRt.window(total, rowHeight, scrollTop, viewportHeight, overscan);
+    }
+    const clamped = clampScrollTop(scrollTop, total, rowHeight, viewportHeight);
+    const w = ensureNonEmptyWindow(
+      computeWindow(clamped, viewportHeight, total, rowHeight, overscan),
       total,
       rowHeight,
-      viewportHeight
-    )
-  );
-
-  let keyedRows = $derived(
-    key && items
-      ? items.slice(win.start, win.end).map((item, i) => ({ item, index: win.start + i }))
-      : null
-  );
+      viewportHeight,
+    );
+    return {
+      start: w.start,
+      end: w.end,
+      totalHeight: total * rowHeight,
+      translateY: w.start * rowHeight,
+    };
+  });
 
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
@@ -131,20 +157,30 @@
   });
 </script>
 
+{#snippet cell(item: T | undefined, idx: number)}
+  {#if variableHeight}
+    <div use:measureVariableRow={idx}>
+      {@render row(item, idx)}
+    </div>
+  {:else}
+    {@render row(item, idx)}
+  {/if}
+{/snippet}
+
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div style="height: {layout.totalHeight}px; position: relative;">
       <div
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style="transform: translate3d(0, {layout.translateY}px, 0);"
       >
-        {#if key && keyedRows}
-          {#each keyedRows as r (key(r.item, r.index))}
-            {@render row(r.item, r.index)}
+        {#if key && items}
+          {#each items.slice(layout.start, layout.end) as item, i (key(item, layout.start + i))}
+            {@render cell(item, layout.start + i)}
           {/each}
         {:else}
-          {#each { length: win.end - win.start } as _, i}
-            {@render row(items?.[win.start + i], win.start + i)}
+          {#each { length: layout.end - layout.start } as _, i}
+            {@render cell(items?.[layout.start + i], layout.start + i)}
           {/each}
         {/if}
       </div>
