@@ -1,4 +1,4 @@
-//! What `try_add_worktree_cow_macos` may clone and what git must check out.
+//! What `try_add_worktree_cow` may clone and what git must check out.
 //!
 //! A clone is only right when the donor's working-tree bytes are exactly what
 //! `git checkout` writes for that path in the new worktree. The oracle in
@@ -105,6 +105,7 @@ fn cow_checkout_runs_on_text_auto_eol_lf_and_leaves_converted_paths_to_git() {
             "{rel} must be byte-identical to a plain `git worktree add`"
         );
     }
+    #[cfg(target_os = "macos")]
     for rel in CLONEABLE {
         assert_eq!(
             mtime(&lane.join(rel)),
@@ -170,6 +171,7 @@ fn autocrlf_true_leaves_every_text_path_to_git_and_matches_a_plain_checkout() {
     );
 }
 
+#[cfg(unix)]
 fn load1() -> f64 {
     let mut load = [0f64; 3];
     // SAFETY: `getloadavg` writes at most the 3 doubles it is given.
@@ -178,6 +180,7 @@ fn load1() -> f64 {
 }
 
 /// (min, median, max) of `values`, which must not be empty.
+#[cfg(unix)]
 fn spread(values: &[f64]) -> (f64, f64, f64) {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -190,8 +193,10 @@ fn spread(values: &[f64]) -> (f64, f64, f64) {
 
 /// A round whose 1-minute load average, before or after, is above this is
 /// reported as contaminated, never dropped.
+#[cfg(unix)]
 const QUIET_LOAD: f64 = 30.0;
 
+#[cfg(unix)]
 fn measure_env() -> (PathBuf, usize) {
     let repo = PathBuf::from(std::env::var("GITPULSE_COW_MEASURE_REPO").expect("repo path"));
     let runs = std::env::var("GITPULSE_COW_MEASURE_N")
@@ -206,11 +211,12 @@ fn measure_env() -> (PathBuf, usize) {
 /// lanes of each arm from the scratch repository named by
 /// `GITPULSE_COW_MEASURE_REPO`, interleaved, both through `add_worktree` (the
 /// lock, validation and account marker are in both). `plain` passes neither a
-/// branch nor `--detach`, which `try_add_worktree_cow_macos` declines, so
+/// branch nor `--detach`, which `try_add_worktree_cow` declines, so
 /// `add_worktree` runs the plain `git worktree add`; `cow` passes a branch.
 /// Wall time is reported without and with a `sync(2)` flush of the lane's
 /// freshly written pages, with the load average either side of each lane, and
 /// the bytes the lane owns (clone-private; a clone of the donor owns nothing).
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "measurement: set GITPULSE_COW_MEASURE_REPO to a scratch clone"]
 fn cow_lane_creation_cost() {
@@ -279,12 +285,13 @@ fn cow_lane_creation_cost() {
 }
 
 /// Measurement, not a check. Runs each phase of the clone path by itself, in
-/// the order `try_add_worktree_cow_macos` runs them and through the same
+/// the order `try_add_worktree_cow` runs them and through the same
 /// helpers and the same git wrapper, and prints each phase's min / median /
 /// max over `GITPULSE_COW_MEASURE_N` rounds. The phases are re-run here, not
 /// instrumented in production code, so their sum is the clone path without
 /// `add_worktree`'s own overhead. One raw plain `git worktree add` is traced
 /// with `GIT_TRACE_PERFORMANCE` for the plain arm's breakdown.
+#[cfg(unix)]
 #[test]
 #[ignore = "measurement: set GITPULSE_COW_MEASURE_REPO to a scratch clone"]
 fn cow_phase_timings() {
@@ -391,7 +398,7 @@ fn cow_phase_timings() {
                             std::fs::create_dir_all(parent).unwrap();
                         }
                     }
-                    if try_apfs_clone_regular_file(&repo.join(rel), &dst) {
+                    if crate::engine::cow_clone::clone_primitive(&repo.join(rel), &dst) {
                         cloned.push((rel.clone(), oid.clone()));
                     }
                 }
@@ -481,6 +488,7 @@ fn attrs(
 /// A repository with files named so that `git hash-object --stdin-paths`
 /// would read a different file than the one named: it unquotes a line that
 /// starts with `"` and drops a trailing CR.
+#[cfg(unix)]
 fn repo_with_awkward_names(sandbox: &Path, same_content: bool) -> PathBuf {
     let repo = sandbox.join("main");
     std::fs::create_dir_all(&repo).unwrap();
@@ -500,6 +508,7 @@ fn repo_with_awkward_names(sandbox: &Path, same_content: bool) -> PathBuf {
     repo
 }
 
+#[cfg(unix)]
 #[test]
 fn a_clone_is_never_verified_against_a_file_that_stdin_paths_would_name_instead() {
     let sandbox = tempfile::TempDir::new().unwrap();
@@ -526,6 +535,7 @@ fn a_clone_is_never_verified_against_a_file_that_stdin_paths_would_name_instead(
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn paths_stdin_paths_cannot_name_exactly_are_checked_out_by_git_not_cloned() {
     let sandbox = tempfile::TempDir::new().unwrap();
@@ -544,6 +554,7 @@ fn paths_stdin_paths_cannot_name_exactly_are_checked_out_by_git_not_cloned() {
     )
     .expect("add_worktree");
 
+    #[cfg(target_os = "macos")]
     for rel in ["x", "y"] {
         assert_eq!(mtime(&lane.join(rel)), old_time(), "{rel:?} is cloned");
     }
@@ -709,11 +720,34 @@ fn a_hook_that_is_not_executable_does_not_stop_the_clone() {
         false,
     )
     .expect("add_worktree");
+    assert_eq!(std::fs::read(lane.join("a.txt")).unwrap(), b"a\n");
+    #[cfg(target_os = "macos")]
     assert_eq!(
         mtime(&lane.join("a.txt")),
         old_time(),
         "git skips a non-executable hook, so the clone path is still right"
     );
+}
+
+#[test]
+fn eol_config_respects_platform_native_line_ending() {
+    // Unix (native LF): unset / native / lf are LF; crlf or autocrlf=true are CRLF.
+    assert!(!eol_config_may_be_crlf(None, None, false));
+    assert!(!eol_config_may_be_crlf(
+        Some("false"),
+        Some("native"),
+        false
+    ));
+    assert!(!eol_config_may_be_crlf(Some("input"), Some("lf"), false));
+    assert!(eol_config_may_be_crlf(None, Some("crlf"), false));
+    assert!(eol_config_may_be_crlf(Some("true"), Some("lf"), false));
+
+    // Windows (native CRLF): unset or native core.eol may be CRLF; only explicit lf rules it out.
+    assert!(eol_config_may_be_crlf(None, None, true));
+    assert!(eol_config_may_be_crlf(Some("false"), Some("native"), true));
+    assert!(!eol_config_may_be_crlf(Some("false"), Some("lf"), true));
+    assert!(!eol_config_may_be_crlf(Some("input"), Some("lf"), true));
+    assert!(eol_config_may_be_crlf(Some("true"), Some("lf"), true));
 }
 
 #[test]

@@ -481,7 +481,8 @@ impl Drop for StagingFileGuard<'_> {
 }
 
 /// Clones a single regular file from `src` to `dst`, prioritizing Copy-on-Write
-/// (`clonefile(2)` on macOS, `FICLONE` on Linux, bounded byte-copy fallback),
+/// (`clonefile(2)` on macOS, `FICLONE` on Linux, ReFS
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows, bounded byte-copy fallback),
 /// staged beside `dst` and atomically renamed into place so `nlink` stays 1.
 pub fn reflink_copy_file(src: &Path, dst: &Path) -> Result<ReflinkResult, CommandError> {
     let src_text = utf8_path(src, "Source")?;
@@ -506,35 +507,7 @@ pub fn reflink_copy_file(src: &Path, dst: &Path) -> Result<ReflinkResult, Comman
         armed: true,
     };
 
-    // Only the clonefile (macOS) and FICLONE (Linux) arms below can set this.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
-    let mut is_cow = false;
-    if !byte_copy_forced() {
-        #[cfg(target_os = "macos")]
-        {
-            if let (Ok(src_c), Ok(dst_c)) = (
-                CString::new(src_text),
-                staging
-                    .to_str()
-                    .ok_or(())
-                    .and_then(|s| CString::new(s).map_err(|_| ())),
-            ) {
-                // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings
-                // outliving `clonefile(2)`.
-                if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
-                    is_cow = true;
-                } else {
-                    let _ = fs::remove_file(&staging);
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if try_linux_ficlone(src, &staging).unwrap_or(false) {
-                is_cow = true;
-            }
-        }
-    }
+    let is_cow = !byte_copy_forced() && clone_primitive(src, &staging);
 
     if !is_cow {
         let caps = CowCaps::DEFAULT;
@@ -941,9 +914,9 @@ fn try_clone_file(src: &Path, dst: &Path) -> bool {
     false
 }
 
-/// This platform's per-file clone: `clonefile(2)` on macOS, FICLONE on Linux,
-/// none elsewhere.
-fn clone_primitive(src: &Path, dst: &Path) -> bool {
+/// This platform's per-file clone: `clonefile(2)` on macOS, `FICLONE` on Linux,
+/// ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows, none elsewhere.
+pub(crate) fn clone_primitive(src: &Path, dst: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
@@ -1374,6 +1347,12 @@ fn walk_copy(
     recheck: Option<Recheck<'_>>,
 ) -> Result<Tally, CopyStop> {
     let require_clone = rules.require_clone;
+    #[cfg(unix)]
+    let mut dir_perms: Vec<(PathBuf, fs::Permissions)> = {
+        let root_meta =
+            fs::metadata(src).map_err(|e| format!("Cannot read '{}': {e}", src.display()))?;
+        vec![(dst.to_path_buf(), root_meta.permissions())]
+    };
     fs::create_dir(dst).map_err(|e| format!("Failed to create destination dir: {e}"))?;
 
     let mut tally = Tally {
@@ -1418,6 +1397,8 @@ fn walk_copy(
                 }
                 fs::create_dir(&target_path)
                     .map_err(|e| format!("Cannot create '{}': {e}", target_path.display()))?;
+                #[cfg(unix)]
+                dir_perms.push((target_path.clone(), meta.permissions()));
                 stack.push((entry_path, target_path, depth + 1));
             } else if kind.is_file() {
                 if try_clone_file(&entry_path, &target_path) {
@@ -1462,6 +1443,12 @@ fn walk_copy(
         }
     }
 
+    #[cfg(unix)]
+    for (dir_path, perms) in dir_perms.into_iter().rev() {
+        fs::set_permissions(&dir_path, perms)
+            .map_err(|e| format!("Cannot set permissions on '{}': {e}", dir_path.display()))?;
+    }
+
     Ok(tally)
 }
 
@@ -1503,8 +1490,22 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
     if res == 0 {
+        let perms = match src_file.metadata() {
+            Ok(meta) => meta.permissions(),
+            Err(_) => {
+                drop(dst_file);
+                let _ = fs::remove_file(dst);
+                return Ok(false);
+            }
+        };
+        if dst_file.set_permissions(perms).is_err() {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            return Ok(false);
+        }
         Ok(true)
     } else {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         Ok(false)
     }
@@ -4056,6 +4057,76 @@ mod tests {
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ficlone_and_reflink_copy_file_preserve_execute_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("tool.sh");
+        fs::write(&src, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ficlone_dst = dir.path().join("tool-ficlone.sh");
+        match try_linux_ficlone(&src, &ficlone_dst).unwrap() {
+            true => {
+                let mode = fs::metadata(&ficlone_dst).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o755,
+                    "try_linux_ficlone must preserve 0o755 execute bits"
+                );
+            }
+            false => {
+                assert!(
+                    !ficlone_dst.exists(),
+                    "failed try_linux_ficlone must not leave a partial destination file"
+                );
+            }
+        }
+
+        let reflink_dst = dir.path().join("tool-reflink.sh");
+        let res = reflink_copy_file(&src, &reflink_dst).unwrap();
+        assert_eq!(res.files_cloned, 1);
+        assert_eq!(fs::read(&reflink_dst).unwrap(), b"#!/bin/sh\necho ok\n");
+        let mode = fs::metadata(&reflink_dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "reflink_copy_file must preserve 0o755 execute bits"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_copy_preserves_directory_permissions_including_readonly_subdirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let ro_sub = src.join("ro");
+        fs::create_dir_all(&ro_sub).unwrap();
+        let script = ro_sub.join("run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let dst = dir.path().join("dst");
+        let copy_res = with_forced_byte_copy(|| reflink_copy_dir(&src, &dst));
+
+        // Restore write bit on source and destination before assertions so TempDir cleanup succeeds.
+        let dst_mode = fs::metadata(&dst).map(|m| m.permissions().mode() & 0o777);
+        let dst_ro_mode = fs::metadata(dst.join("ro")).map(|m| m.permissions().mode() & 0o777);
+        let dst_script_mode =
+            fs::metadata(dst.join("ro/run.sh")).map(|m| m.permissions().mode() & 0o777);
+        let _ = fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(dst.join("ro"), fs::Permissions::from_mode(0o755));
+
+        copy_res.expect("walk_copy must succeed on read-only subdirectories");
+        assert_eq!(dst_mode.unwrap(), 0o750);
+        assert_eq!(dst_ro_mode.unwrap(), 0o555);
+        assert_eq!(dst_script_mode.unwrap(), 0o755);
     }
 }
 
