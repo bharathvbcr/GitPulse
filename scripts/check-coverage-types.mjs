@@ -436,6 +436,10 @@ export const CONTRACTS = Object.freeze([
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  { label: "workspace-import-mcp", rustPath: rust("workspace", "importers.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["ImportedMcpEntry", "ImportedMcpSaveReceipt"] },
+  { label: "turn-checkpoint-settings", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "turnCheckpoints.ts"), structs: ["TurnCheckpointSettings"] },
+  { label: "task-sources", rustPath: rust("task_source", "mod.rs"), tsPath: ts("workbench", "taskSources.ts"), structs: ["ExternalSourceStatus", "ConfigureExternalSourceInput", "SourceCursor", "TaskFilter", "NormalizedExternalTask", "SourceSyncReport"] },
+  { label: "ci-playbooks", rustPath: rust("github", "ci_watch_playbook.rs"), tsPath: ts("github", "ciPlaybooks.ts"), structs: ["CiAutoFixPlaybook", "FramedCiLogSnippet", "CiFixLaneLaunchSpec"] },
 ]);
 
 /**

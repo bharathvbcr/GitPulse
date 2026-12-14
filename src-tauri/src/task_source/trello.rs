@@ -76,12 +76,116 @@ pub struct RawTrelloCard {
     pub date_last_activity: String,
 }
 
+pub const TRELLO_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.trello";
+
 pub trait TrelloTransport {
     fn list_board_cards(
         &self,
         config: &TrelloSourceConfig,
         filter: &TaskFilter,
     ) -> Result<Vec<RawTrelloCard>, TaskSourceError>;
+}
+
+pub struct LiveTrelloTransport;
+
+impl TrelloTransport for LiveTrelloTransport {
+    fn list_board_cards(
+        &self,
+        config: &TrelloSourceConfig,
+        filter: &TaskFilter,
+    ) -> Result<Vec<RawTrelloCard>, TaskSourceError> {
+        let base = config.validate()?;
+        let stored = crate::github::forge::lookup_forge_token(
+            TRELLO_KEYCHAIN_SERVICE,
+            config.account_id.trim(),
+            &["TRELLO_API_CREDENTIALS"],
+        );
+        let (api_key, api_token) = if let Some(pair) = stored {
+            let Some((k, t)) = pair.split_once(':') else {
+                return Err(TaskSourceError::NeedsSetup(
+                    "Trello credentials must be stored as '<api_key>:<token>'.".into(),
+                ));
+            };
+            (k.trim().to_string(), t.trim().to_string())
+        } else {
+            let key = std::env::var("TRELLO_API_KEY")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let token = std::env::var("TRELLO_TOKEN")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            match (key, token) {
+                (Some(k), Some(t)) => (k, t),
+                _ => {
+                    return Err(TaskSourceError::NeedsSetup(
+                        "Trello requires local BYOK credentials (`<api_key>:<token>` in Keychain or TRELLO_API_KEY + TRELLO_TOKEN).".into(),
+                    ));
+                }
+            }
+        };
+
+        let mut url = url::Url::parse(&format!(
+            "{}/1/boards/{}/cards",
+            base.trim_end_matches('/'),
+            config.board_id.trim()
+        ))
+        .map_err(|e| TaskSourceError::InvalidConfig(format!("invalid Trello URL: {e}")))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair(
+                "fields",
+                "id,name,desc,closed,labels,shortUrl,dateLastActivity",
+            );
+            qp.append_pair("key", &api_key);
+            qp.append_pair("token", &api_token);
+        }
+
+        let resp = crate::github::forge::forge_http_request(reqwest::Method::GET, url, &[], None)
+            .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(TaskSourceError::Transport(format!(
+                "Trello API returned HTTP {}",
+                resp.status
+            )));
+        }
+
+        let raw_cards: Vec<serde_json::Value> = serde_json::from_slice(&resp.body)
+            .map_err(|e| TaskSourceError::Transport(format!("invalid Trello JSON: {e}")))?;
+        let limit = filter.limit.unwrap_or(25).clamp(1, 50);
+        let mut cards = Vec::with_capacity(raw_cards.len().min(limit));
+        for item in raw_cards.into_iter().take(limit) {
+            let id = item["id"].as_str().unwrap_or_default().to_string();
+            let name = item["name"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() || name.is_empty() {
+                continue;
+            }
+            let labels = item["labels"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l["name"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            cards.push(RawTrelloCard {
+                id,
+                name,
+                desc_excerpt: item["desc"].as_str().unwrap_or_default().to_string(),
+                closed: item["closed"].as_bool().unwrap_or(false),
+                labels,
+                short_url: item["shortUrl"].as_str().map(str::to_string),
+                date_last_activity: item["dateLastActivity"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+        Ok(cards)
+    }
 }
 
 #[derive(Default)]
@@ -217,11 +321,8 @@ impl<'a> TaskSource for TrelloAdapter<'a> {
         }
         cfg.validate()?;
 
-        let transport = self.transport.ok_or_else(|| {
-            TaskSourceError::NeedsSetup(
-                "Trello credentials/transport not configured yet (BYOK token required).".into(),
-            )
-        })?;
+        let live = LiveTrelloTransport;
+        let transport: &dyn TrelloTransport = self.transport.unwrap_or(&live);
         let cards = transport.list_board_cards(&cfg, filter)?;
         let mut max_updated = filter
             .since_cursor

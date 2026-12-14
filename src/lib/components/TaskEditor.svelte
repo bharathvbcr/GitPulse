@@ -8,6 +8,7 @@
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
+  import TaskGitHubSyncPanel from "./TaskGitHubSyncPanel.svelte";
   import TaskRefine from "./TaskRefine.svelte";
   import { repoStore } from "../stores/repoStore";
   import TaskRepositoryPicker from "./TaskRepositoryPicker.svelte";
@@ -810,6 +811,21 @@
         -->
         <div class="steps">
           {#if current}<TaskVerification taskId={current.id} revision={current.revision} repositoryPath={$repoStore.currentPath ?? ""} />{/if}
+          {#if current}
+            <TaskGitHubSyncPanel
+              taskId={current.id}
+              taskRevision={current.revision}
+              repositoryPath={$repoStore.currentPath ?? ""}
+              onTaskUpdated={() => {
+                if (current) {
+                  void getTask(current.id).then((fresh) => {
+                    current = fresh;
+                    onSaved(fresh);
+                  }).catch(() => {});
+                }
+              }}
+            />
+          {/if}
           {#each sections as section (section.id)}
             <section class="step" data-editor-section={section.id} data-assist-open={section.id === "assist" ? String(assistChrome.open) : undefined}>
               <div class="step-head">

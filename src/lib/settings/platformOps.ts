@@ -27,6 +27,13 @@ export interface ImportedMcpEntry {
   source: string;
 }
 
+export interface ImportedMcpSaveReceipt {
+  saved_count: number;
+  total_count: number;
+  config_path: string;
+  servers: ImportedMcpEntry[];
+}
+
 export interface WorkspaceImportPreview {
   scanned_sources: string[];
   repositories: ImportedRepoEntry[];
@@ -80,6 +87,16 @@ export function previewWorkspaceImport(
     sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
     customPath: customPath?.trim() ? customPath.trim() : null,
   });
+}
+
+export function listImportedMcpServers(): Promise<ImportedMcpEntry[]> {
+  return invoke<ImportedMcpEntry[]>("cmd_workspace_import_mcp_list");
+}
+
+export function saveImportedMcpServers(
+  servers: ImportedMcpEntry[],
+): Promise<ImportedMcpSaveReceipt> {
+  return invoke<ImportedMcpSaveReceipt>("cmd_workspace_import_mcp_save", { servers });
 }
 
 export function exportDiagnosticsBundle(

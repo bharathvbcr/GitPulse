@@ -222,6 +222,352 @@ pub fn has_configured_external_source(config_dir: Option<&Path>) -> bool {
         || cfg.trello.as_ref().is_some_and(|t| t.is_ready_to_connect())
 }
 
+/// Summary of one local BYOK external task source provider for the Tasks UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSourceStatus {
+    pub kind: TaskSourceKind,
+    pub label: String,
+    pub state: String,
+    pub reason: String,
+    pub enabled: bool,
+    pub configured: bool,
+    pub account_id: Option<String>,
+    pub base_url: Option<String>,
+    pub project_or_board: Option<String>,
+    pub email: Option<String>,
+}
+
+/// Input payload for configuring a local BYOK external task source.
+///
+/// The optional `token` is stored in the OS Keychain and never persisted to
+/// `external-sources.json` or echoed back in IPC responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigureExternalSourceInput {
+    pub kind: TaskSourceKind,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub consent: bool,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub project_or_board: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+pub fn save_external_sources_config(
+    config_dir: &Path,
+    cfg: &ExternalSourcesConfigFile,
+) -> Result<(), TaskSourceError> {
+    std::fs::create_dir_all(config_dir).map_err(|err| {
+        TaskSourceError::Store(format!(
+            "could not create config directory {}: {err}",
+            config_dir.display()
+        ))
+    })?;
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|err| TaskSourceError::Store(format!("could not serialize config: {err}")))?;
+    if bytes.len() as u64 > MAX_EXTERNAL_SOURCES_BYTES {
+        return Err(TaskSourceError::InvalidConfig(format!(
+            "external-sources.json exceeds {MAX_EXTERNAL_SOURCES_BYTES} bytes"
+        )));
+    }
+    let path = config_dir.join(EXTERNAL_SOURCES_CONFIG_FILE);
+    let tmp = config_dir.join(format!("{EXTERNAL_SOURCES_CONFIG_FILE}.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(|err| {
+        TaskSourceError::Store(format!("could not write {}: {err}", tmp.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        TaskSourceError::Store(format!("could not commit {}: {err}", path.display()))
+    })
+}
+
+fn availability_to_parts(avail: SourceAvailability) -> (String, String) {
+    match avail {
+        SourceAvailability::Ready => ("ready".to_string(), String::new()),
+        SourceAvailability::NeedsSetup { reason } => ("needs_setup".to_string(), reason),
+        SourceAvailability::Disabled { reason } => ("disabled".to_string(), reason),
+    }
+}
+
+/// Returns status for all four 100% local / BYOK external task sources.
+pub fn external_sources_status(
+    config_dir: Option<&Path>,
+) -> Result<Vec<ExternalSourceStatus>, TaskSourceError> {
+    let file = load_external_sources_config(config_dir)?.unwrap_or_default();
+
+    let gh_source = github::GitHubIssuesSource::default();
+    let (gh_state, gh_reason) = availability_to_parts(gh_source.availability(config_dir));
+    let gh_ready = gh_state == "ready";
+
+    let jira_adapter = jira::JiraAdapter::default();
+    let (jira_state, jira_reason) = availability_to_parts(jira_adapter.availability(config_dir));
+    let jira_cfg = file.jira.as_ref();
+
+    let linear_adapter = linear::LinearAdapter::default();
+    let (linear_state, linear_reason) =
+        availability_to_parts(linear_adapter.availability(config_dir));
+    let linear_cfg = file.linear.as_ref();
+
+    let trello_adapter = trello::TrelloAdapter::default();
+    let (trello_state, trello_reason) =
+        availability_to_parts(trello_adapter.availability(config_dir));
+    let trello_cfg = file.trello.as_ref();
+
+    Ok(vec![
+        ExternalSourceStatus {
+            kind: TaskSourceKind::Github,
+            label: "GitHub Issues".to_string(),
+            state: gh_state,
+            reason: gh_reason,
+            enabled: true,
+            configured: gh_ready,
+            account_id: None,
+            base_url: Some("https://github.com".to_string()),
+            project_or_board: None,
+            email: None,
+        },
+        ExternalSourceStatus {
+            kind: TaskSourceKind::Jira,
+            label: "Jira".to_string(),
+            state: jira_state,
+            reason: jira_reason,
+            enabled: jira_cfg.is_some_and(|c| c.enabled),
+            configured: jira_cfg.is_some_and(|c| c.configured && c.consent_at.is_some()),
+            account_id: jira_cfg.map(|c| c.account_id.clone()),
+            base_url: jira_cfg.map(|c| c.base_url.clone()),
+            project_or_board: jira_cfg.map(|c| c.project_key.clone()),
+            email: jira_cfg.and_then(|c| c.email.clone()),
+        },
+        ExternalSourceStatus {
+            kind: TaskSourceKind::Linear,
+            label: "Linear".to_string(),
+            state: linear_state,
+            reason: linear_reason,
+            enabled: linear_cfg.is_some_and(|c| c.enabled),
+            configured: linear_cfg.is_some_and(|c| c.configured && c.consent_at.is_some()),
+            account_id: linear_cfg.map(|c| c.account_id.clone()),
+            base_url: Some("https://api.linear.app".to_string()),
+            project_or_board: linear_cfg.and_then(|c| c.team_key.clone()),
+            email: None,
+        },
+        ExternalSourceStatus {
+            kind: TaskSourceKind::Trello,
+            label: "Trello".to_string(),
+            state: trello_state,
+            reason: trello_reason,
+            enabled: trello_cfg.is_some_and(|c| c.enabled),
+            configured: trello_cfg.is_some_and(|c| c.configured && c.consent_at.is_some()),
+            account_id: trello_cfg.map(|c| c.account_id.clone()),
+            base_url: trello_cfg
+                .and_then(|c| c.api_base_url.clone())
+                .or_else(|| Some("https://api.trello.com".to_string())),
+            project_or_board: trello_cfg.map(|c| c.board_id.clone()),
+            email: None,
+        },
+    ])
+}
+
+/// Validates and persists local BYOK configuration for Jira, Linear, or Trello.
+pub fn configure_external_source(
+    input: ConfigureExternalSourceInput,
+    config_dir: &Path,
+) -> Result<ExternalSourceStatus, TaskSourceError> {
+    let mut cfg = load_external_sources_config(Some(config_dir))?.unwrap_or_default();
+    let now = unix_now_secs();
+    let consent_at = input.consent.then_some(now);
+    let token_clean = input
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match input.kind {
+        TaskSourceKind::Github => {
+            // GitHub Issues uses the local `gh` CLI without separate BYOK config.
+        }
+        TaskSourceKind::Jira => {
+            let base_url = input
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            let project_key = input
+                .project_or_board
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            let account_id = input
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("jira-local")
+                .to_string();
+            let next = jira::JiraSourceConfig {
+                base_url,
+                project_key,
+                email: input
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                account_id,
+                enabled: input.enabled,
+                configured: true,
+                consent_at: consent_at.or_else(|| cfg.jira.as_ref().and_then(|j| j.consent_at)),
+            };
+            let validated_base = next.validate()?;
+            if let Some(secret) = token_clean {
+                let parsed = Url::parse(&validated_base).map_err(|_| {
+                    TaskSourceError::InvalidConfig("Invalid Jira HTTPS URL.".into())
+                })?;
+                let host = parsed.host_str().ok_or_else(|| {
+                    TaskSourceError::InvalidConfig("Jira URL must include a host.".into())
+                })?;
+                crate::github::forge::keychain::save_non_interactive(
+                    crate::github::forge::trackers::JIRA_KEYCHAIN_SERVICE,
+                    host,
+                    secret,
+                )
+                .map_err(TaskSourceError::Store)?;
+            }
+            cfg.jira = Some(next);
+            save_external_sources_config(config_dir, &cfg)?;
+        }
+        TaskSourceKind::Linear => {
+            let account_id = input
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("linear-local")
+                .to_string();
+            let team_key = input
+                .project_or_board
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let next = linear::LinearSourceConfig {
+                team_key,
+                account_id,
+                enabled: input.enabled,
+                configured: true,
+                consent_at: consent_at.or_else(|| cfg.linear.as_ref().and_then(|l| l.consent_at)),
+            };
+            next.validate()?;
+            if let Some(secret) = token_clean {
+                crate::github::forge::keychain::save_non_interactive(
+                    crate::github::forge::trackers::LINEAR_KEYCHAIN_SERVICE,
+                    "linear",
+                    secret,
+                )
+                .map_err(TaskSourceError::Store)?;
+            }
+            cfg.linear = Some(next);
+            save_external_sources_config(config_dir, &cfg)?;
+        }
+        TaskSourceKind::Trello => {
+            let board_id = input
+                .project_or_board
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            let account_id = input
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("trello-local")
+                .to_string();
+            let api_base_url = input
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let next = trello::TrelloSourceConfig {
+                api_base_url,
+                board_id,
+                list_filter: None,
+                account_id: account_id.clone(),
+                enabled: input.enabled,
+                configured: true,
+                consent_at: consent_at.or_else(|| cfg.trello.as_ref().and_then(|t| t.consent_at)),
+            };
+            next.validate()?;
+            if let Some(secret) = token_clean {
+                crate::github::forge::keychain::save_non_interactive(
+                    trello::TRELLO_KEYCHAIN_SERVICE,
+                    &account_id,
+                    secret,
+                )
+                .map_err(TaskSourceError::Store)?;
+            }
+            cfg.trello = Some(next);
+            save_external_sources_config(config_dir, &cfg)?;
+        }
+        other => {
+            return Err(TaskSourceError::InvalidConfig(format!(
+                "Unsupported external task source: {}",
+                other.as_str()
+            )));
+        }
+    }
+
+    external_sources_status(Some(config_dir))?
+        .into_iter()
+        .find(|s| s.kind == input.kind)
+        .ok_or_else(|| TaskSourceError::Store("Configured source missing from status list.".into()))
+}
+
+/// Fetches and sanitizes tasks from a single local / BYOK external task source.
+pub fn sync_external_source(
+    kind: TaskSourceKind,
+    repo_path: &str,
+    filter: &TaskFilter,
+    config_dir: Option<&Path>,
+) -> Result<SourceSyncReport, TaskSourceError> {
+    match kind {
+        TaskSourceKind::Github => {
+            let source = github::GitHubIssuesSource::default();
+            source.fetch_tasks(repo_path, filter, config_dir)
+        }
+        TaskSourceKind::Jira => {
+            let source = jira::JiraAdapter::default();
+            source.fetch_tasks(repo_path, filter, config_dir)
+        }
+        TaskSourceKind::Linear => {
+            let source = linear::LinearAdapter::default();
+            source.fetch_tasks(repo_path, filter, config_dir)
+        }
+        TaskSourceKind::Trello => {
+            let source = trello::TrelloAdapter::default();
+            source.fetch_tasks(repo_path, filter, config_dir)
+        }
+        other => Err(TaskSourceError::InvalidConfig(format!(
+            "Unsupported external task source: {}",
+            other.as_str()
+        ))),
+    }
+}
+
 pub(crate) fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -475,5 +821,65 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    #[test]
+    fn configure_external_source_persists_status_and_rejects_ssrf() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Reject private/non-HTTPS Jira base URLs.
+        let bad = configure_external_source(
+            ConfigureExternalSourceInput {
+                kind: TaskSourceKind::Jira,
+                enabled: true,
+                base_url: Some("http://127.0.0.1:8080".into()),
+                project_or_board: Some("GP".into()),
+                account_id: Some("jira-local".into()),
+                email: None,
+                token: None,
+                consent: true,
+            },
+            dir.path(),
+        );
+        assert!(bad.is_err());
+
+        // Accept valid HTTPS Jira config without writing any plaintext secrets.
+        let saved = configure_external_source(
+            ConfigureExternalSourceInput {
+                kind: TaskSourceKind::Jira,
+                enabled: true,
+                base_url: Some("https://acme.atlassian.net".into()),
+                project_or_board: Some("GP".into()),
+                account_id: Some("jira-local".into()),
+                email: Some("dev@acme.com".into()),
+                token: None,
+                consent: true,
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(saved.kind, TaskSourceKind::Jira);
+        assert!(saved.configured);
+        assert!(saved.enabled);
+        assert_eq!(
+            saved.base_url.as_deref(),
+            Some("https://acme.atlassian.net")
+        );
+        assert_eq!(saved.project_or_board.as_deref(), Some("GP"));
+
+        let statuses = external_sources_status(Some(dir.path())).unwrap();
+        assert_eq!(statuses.len(), 4);
+        assert!(statuses
+            .iter()
+            .any(|s| s.kind == TaskSourceKind::Github && s.configured));
+        assert!(statuses
+            .iter()
+            .any(|s| s.kind == TaskSourceKind::Jira && s.configured));
+        assert!(statuses
+            .iter()
+            .any(|s| s.kind == TaskSourceKind::Linear && !s.configured));
+        assert!(statuses
+            .iter()
+            .any(|s| s.kind == TaskSourceKind::Trello && !s.configured));
     }
 }

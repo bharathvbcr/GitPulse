@@ -9,7 +9,14 @@
 use crate::alerts::text::is_hidden;
 use crate::github::outcome::RunOutcome;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+const PLAYBOOKS_CONFIG_FILE: &str = "ci-playbooks.json";
+const MAX_PLAYBOOKS_BYTES: u64 = 128 * 1024;
+const MAX_PLAYBOOKS: usize = 64;
+const MAX_PENDING_PROPOSALS: usize = 32;
 
 /// Maximum raw/framed bytes retained in an extracted CI failure log snippet.
 pub const MAX_CI_LOG_SNIPPET_BYTES: usize = 16 * 1024;
@@ -475,6 +482,180 @@ fn slug(raw: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct PlaybookRuntime {
+    loaded: bool,
+    engine: CiPlaybookEngine,
+    pending_proposals: VecDeque<CiFixLaneLaunchSpec>,
+}
+
+fn playbook_runtime() -> &'static Mutex<PlaybookRuntime> {
+    static RUNTIME: OnceLock<Mutex<PlaybookRuntime>> = OnceLock::new();
+    RUNTIME.get_or_init(|| Mutex::new(PlaybookRuntime::default()))
+}
+
+fn validate_playbook(pb: &CiAutoFixPlaybook) -> Result<(), String> {
+    let id = pb.id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(format!(
+            "Playbook id '{}' must be 1..=64 ASCII letters, digits, '-' or '_'.",
+            pb.id
+        ));
+    }
+    if pb.name.trim().is_empty() || pb.name.len() > 160 {
+        return Err("Playbook name must be 1..=160 characters.".into());
+    }
+    if pb.launcher.trim().is_empty() || pb.launcher.len() > 64 {
+        return Err("Playbook launcher must be 1..=64 characters.".into());
+    }
+    if pb.max_retries > 20 {
+        return Err("Playbook max_retries cannot exceed 20.".into());
+    }
+    if pb.cooldown_secs > 86_400 {
+        return Err("Playbook cooldown_secs cannot exceed 86400 (24h).".into());
+    }
+    Ok(())
+}
+
+/// Loads declarative CI auto-fix playbooks from `config_dir/ci-playbooks.json`.
+pub fn load_playbooks_in(config_dir: &Path) -> Result<Vec<CiAutoFixPlaybook>, String> {
+    let path = config_dir.join(PLAYBOOKS_CONFIG_FILE);
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("Could not open {}: {err}", path.display())),
+    };
+    let mut buf = Vec::new();
+    use std::io::Read;
+    file.take(MAX_PLAYBOOKS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    if buf.len() as u64 > MAX_PLAYBOOKS_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_PLAYBOOKS_BYTES} bytes",
+            path.display()
+        ));
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|err| format!("{} contains invalid JSON: {err}", path.display()))
+}
+
+/// Validates and atomically persists declarative CI auto-fix playbooks.
+pub fn save_playbooks_in(
+    config_dir: &Path,
+    playbooks: &[CiAutoFixPlaybook],
+) -> Result<Vec<CiAutoFixPlaybook>, String> {
+    if playbooks.len() > MAX_PLAYBOOKS {
+        return Err(format!(
+            "Cannot configure more than {MAX_PLAYBOOKS} playbooks."
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for pb in playbooks {
+        validate_playbook(pb)?;
+        if !seen_ids.insert(pb.id.trim().to_string()) {
+            return Err(format!("Duplicate playbook id '{}'.", pb.id));
+        }
+    }
+    std::fs::create_dir_all(config_dir)
+        .map_err(|err| format!("Could not create {}: {err}", config_dir.display()))?;
+    let path = config_dir.join(PLAYBOOKS_CONFIG_FILE);
+    let tmp = config_dir.join(format!("{PLAYBOOKS_CONFIG_FILE}.tmp"));
+    let bytes = serde_json::to_vec_pretty(playbooks)
+        .map_err(|err| format!("Could not serialize playbooks: {err}"))?;
+    if bytes.len() as u64 > MAX_PLAYBOOKS_BYTES {
+        return Err(format!(
+            "Playbooks config exceeds {MAX_PLAYBOOKS_BYTES} bytes."
+        ));
+    }
+    std::fs::write(&tmp, &bytes)
+        .map_err(|err| format!("Could not write {}: {err}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Could not commit {}: {err}", path.display())
+    })?;
+    Ok(playbooks.to_vec())
+}
+
+/// Loads playbooks from the platform config directory and refreshes the runtime engine.
+pub fn load_playbooks() -> Result<Vec<CiAutoFixPlaybook>, String> {
+    let Some(dir) = crate::tool_config::default_config_dir() else {
+        return Ok(Vec::new());
+    };
+    let playbooks = load_playbooks_in(&dir)?;
+    if let Ok(mut rt) = playbook_runtime().lock() {
+        rt.engine.playbooks = playbooks.clone();
+        rt.loaded = true;
+    }
+    Ok(playbooks)
+}
+
+/// Persists playbooks to the platform config directory and updates the live engine.
+pub fn save_playbooks(playbooks: Vec<CiAutoFixPlaybook>) -> Result<Vec<CiAutoFixPlaybook>, String> {
+    let dir = crate::tool_config::default_config_dir()
+        .ok_or_else(|| "Config directory is unavailable.".to_string())?;
+    let saved = save_playbooks_in(&dir, &playbooks)?;
+    if let Ok(mut rt) = playbook_runtime().lock() {
+        rt.engine.playbooks = saved.clone();
+        rt.loaded = true;
+    }
+    Ok(saved)
+}
+
+/// Evaluates a settled CI failure event against configured playbooks.
+///
+/// Any triggered [`CiFixLaneLaunchSpec`] is queued for explicit user review and
+/// confirmation — this function never pushes code or launches an unconfirmed lane.
+pub fn evaluate_settled_failure(event: &CiFailureEvent) -> PlaybookEvaluation {
+    let Ok(mut rt) = playbook_runtime().lock() else {
+        return PlaybookEvaluation::Skip(PlaybookSkipReason::NoMatchingPlaybook);
+    };
+    if !rt.loaded {
+        if let Some(dir) = crate::tool_config::default_config_dir() {
+            if let Ok(playbooks) = load_playbooks_in(&dir) {
+                rt.engine.playbooks = playbooks;
+            }
+        }
+        rt.loaded = true;
+    }
+    let eval = rt.engine.evaluate(event);
+    if let PlaybookEvaluation::Trigger(ref spec) = eval {
+        if rt.pending_proposals.len() >= MAX_PENDING_PROPOSALS {
+            rt.pending_proposals.pop_front();
+        }
+        rt.pending_proposals.push_back((**spec).clone());
+    }
+    eval
+}
+
+/// Returns pending CI auto-fix proposals awaiting explicit user confirmation.
+pub fn list_pending_proposals() -> Vec<CiFixLaneLaunchSpec> {
+    playbook_runtime()
+        .lock()
+        .map(|rt| rt.pending_proposals.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Dismisses (or consumes after confirmation) a pending CI auto-fix proposal by `task_id`.
+pub fn dismiss_pending_proposal(task_id: &str) -> bool {
+    let Ok(mut rt) = playbook_runtime().lock() else {
+        return false;
+    };
+    let before = rt.pending_proposals.len();
+    rt.pending_proposals.retain(|p| p.task_id != task_id);
+    rt.pending_proposals.len() != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +785,23 @@ mod tests {
             engine.evaluate(&wrong_branch),
             PlaybookEvaluation::Skip(PlaybookSkipReason::NoMatchingPlaybook)
         ));
+    }
+
+    #[test]
+    fn persists_and_validates_playbooks_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_playbooks_in(dir.path()).unwrap().is_empty());
+
+        let pb = sample_playbook();
+        save_playbooks_in(dir.path(), &[pb.clone()]).unwrap();
+        let loaded = load_playbooks_in(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, pb.id);
+        assert_eq!(loaded[0].branch_prefix, pb.branch_prefix);
+
+        // Reject invalid playbooks (e.g. empty ID or max_retries > cap).
+        let mut invalid = sample_playbook();
+        invalid.id = String::new();
+        assert!(save_playbooks_in(dir.path(), &[invalid]).is_err());
     }
 }

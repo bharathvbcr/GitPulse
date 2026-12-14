@@ -663,6 +663,33 @@ impl Watcher {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        let event = crate::github::ci_watch_playbook::CiFailureEvent {
+                            repo_path: candidate.checkout.clone(),
+                            run_id: item.finished.run.id,
+                            workflow_name: item.finished.run.name.clone(),
+                            check_name: if item.finished.run.title.trim().is_empty() {
+                                item.finished.run.name.clone()
+                            } else {
+                                item.finished.run.title.clone()
+                            },
+                            branch: item.finished.run.head_branch.clone(),
+                            head_sha: item.finished.run.head_sha.clone(),
+                            conclusion: item.finished.run.conclusion.clone(),
+                            outcome: item.finished.run.outcome,
+                            run_url: item.finished.run.url.clone(),
+                            raw_log: format!(
+                                "Workflow '{}' ({}) concluded with '{}' on branch '{}' (run {}).",
+                                item.finished.run.name,
+                                item.finished.run.title,
+                                item.finished.run.conclusion,
+                                item.finished.run.head_branch,
+                                item.finished.run.id
+                            ),
+                            observed_at_secs: u64::try_from(backend.unix_now()).unwrap_or(0),
+                        };
+                        let _ = crate::github::ci_watch_playbook::evaluate_settled_failure(&event);
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {

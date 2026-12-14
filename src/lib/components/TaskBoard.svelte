@@ -109,11 +109,17 @@
 
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
+  const loadTaskSourcesDrawer = () => import("./TaskSourcesDrawer.svelte");
   let showCampaigns = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
+  let taskSourcesOpen = $state(false);
+  let taskSourcesMounted = $state(false);
   $effect(() => {
     if (forgeImportOpen) forgeImportMounted = true;
+  });
+  $effect(() => {
+    if (taskSourcesOpen) taskSourcesMounted = true;
   });
 
   let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
@@ -3100,6 +3106,7 @@
           <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} />
         </div>
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
+          <button type="button" class="gp-btn" data-testid="task-sources-open-btn" disabled={!initialized} title="Configure local BYOK task sources (GitHub, Jira, Linear, Trello)" onclick={() => { taskSourcesOpen = true; }}><FolderSync size={12} />External sources</button>
           <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
@@ -3642,6 +3649,18 @@
       initialTab: "trackers",
       repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
       onClose: () => (forgeImportOpen = false),
+      onImported: () => void loadBoard(),
+    }}
+  />
+{/if}
+{#if taskSourcesMounted}
+  <LazyMount
+    load={loadTaskSourcesDrawer}
+    name="External Task Sources"
+    props={{
+      isOpen: taskSourcesOpen,
+      repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
+      onClose: () => (taskSourcesOpen = false),
       onImported: () => void loadBoard(),
     }}
   />

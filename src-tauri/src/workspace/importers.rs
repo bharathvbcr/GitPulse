@@ -39,6 +39,177 @@ pub struct ImportedMcpEntry {
     pub source: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedMcpSaveReceipt {
+    pub saved_count: usize,
+    pub total_count: usize,
+    pub config_path: String,
+    pub servers: Vec<ImportedMcpEntry>,
+}
+
+const IMPORTED_MCP_SERVERS_FILE: &str = "imported-mcp-servers.json";
+const MAX_IMPORTED_MCP_SERVERS: usize = 128;
+
+fn imported_mcp_servers_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(IMPORTED_MCP_SERVERS_FILE)
+}
+
+fn validate_imported_mcp_entry(entry: &ImportedMcpEntry) -> Result<ImportedMcpEntry, CommandError> {
+    let name = entry.name.trim();
+    let command = entry.command.trim();
+    let source = entry.source.trim();
+    if name.is_empty() || name.len() > 128 || name.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(CommandError::plain(
+            "MCP server name must be 1..=128 printable characters.",
+        ));
+    }
+    if command.is_empty()
+        || command.len() > 1024
+        || command
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\0' | ';' | '&' | '|' | '`' | '$' | '>' | '<'))
+    {
+        return Err(CommandError::plain(format!(
+            "MCP server '{name}' command is empty or contains unsafe shell metacharacters."
+        )));
+    }
+    let clean_source = if source.is_empty() {
+        "imported".to_string()
+    } else {
+        source.to_string()
+    };
+    Ok(ImportedMcpEntry {
+        name: name.to_string(),
+        command: command.to_string(),
+        args: entry.args.clone(),
+        source: clean_source,
+    })
+}
+
+/// Lists locally persisted imported MCP server definitions.
+pub fn list_imported_mcp_servers_in(
+    config_dir: &Path,
+) -> Result<Vec<ImportedMcpEntry>, CommandError> {
+    let path = imported_mcp_servers_path(config_dir);
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CommandError::plain(format!(
+                "Could not open {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_IMPORT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| CommandError::plain(format!("Could not read {}: {err}", path.display())))?;
+    if buf.len() as u64 > MAX_IMPORT_FILE_BYTES {
+        return Err(CommandError::plain(format!(
+            "{} exceeds {MAX_IMPORT_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let parsed: Vec<ImportedMcpEntry> = serde_json::from_slice(&buf).map_err(|err| {
+        CommandError::plain(format!("{} contains invalid JSON: {err}", path.display()))
+    })?;
+    Ok(parsed)
+}
+
+/// Merges and persists selected MCP server definitions locally inside Waylode's
+/// config directory without mutating any external IDE configuration file.
+pub fn save_imported_mcp_servers_in(
+    config_dir: &Path,
+    selected: Vec<ImportedMcpEntry>,
+) -> Result<ImportedMcpSaveReceipt, CommandError> {
+    if selected.is_empty() {
+        return Err(CommandError::plain(
+            "Select at least one MCP server to import.",
+        ));
+    }
+    let mut existing = list_imported_mcp_servers_in(config_dir)?;
+    let mut saved_count = 0usize;
+
+    for raw in selected {
+        let entry = validate_imported_mcp_entry(&raw)?;
+        if let Some(slot) = existing
+            .iter_mut()
+            .find(|s| s.source == entry.source && s.name == entry.name)
+        {
+            *slot = entry;
+        } else {
+            if existing.len() >= MAX_IMPORTED_MCP_SERVERS {
+                return Err(CommandError::plain(format!(
+                    "Cannot store more than {MAX_IMPORTED_MCP_SERVERS} imported MCP servers."
+                )));
+            }
+            existing.push(entry);
+        }
+        saved_count += 1;
+    }
+
+    existing.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+    std::fs::create_dir_all(config_dir).map_err(|err| {
+        CommandError::plain(format!(
+            "Could not create config directory {}: {err}",
+            config_dir.display()
+        ))
+    })?;
+    let path = imported_mcp_servers_path(config_dir);
+    let tmp = config_dir.join(format!("{IMPORTED_MCP_SERVERS_FILE}.tmp"));
+    let bytes = serde_json::to_vec_pretty(&existing)
+        .map_err(|err| CommandError::plain(format!("Could not serialize MCP servers: {err}")))?;
+    std::fs::write(&tmp, &bytes)
+        .map_err(|err| CommandError::plain(format!("Could not write {}: {err}", tmp.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        CommandError::plain(format!("Could not save {}: {err}", path.display()))
+    })?;
+
+    Ok(ImportedMcpSaveReceipt {
+        saved_count,
+        total_count: existing.len(),
+        config_path: path.display().to_string(),
+        servers: existing,
+    })
+}
+
+/// IPC entry point to list locally persisted imported MCP server definitions.
+#[cfg_attr(feature = "gui", tauri::command(async))]
+pub async fn cmd_workspace_import_mcp_list() -> Result<Vec<ImportedMcpEntry>, IpcError> {
+    tokio::task::spawn_blocking(move || {
+        crate::ipc_error::run_command_as(Some("cmd_workspace_import_mcp_list"), move || {
+            let dir = crate::tool_config::default_config_dir()
+                .ok_or_else(|| CommandError::plain("Config directory is unavailable."))?;
+            list_imported_mcp_servers_in(&dir)
+        })
+    })
+    .await
+    .map_err(|e| IpcError::from(format!("workspace MCP list task failed: {e}")))?
+}
+
+/// IPC entry point to persist selected discovered MCP servers locally.
+#[cfg_attr(feature = "gui", tauri::command(async))]
+pub async fn cmd_workspace_import_mcp_save(
+    servers: Vec<ImportedMcpEntry>,
+) -> Result<ImportedMcpSaveReceipt, IpcError> {
+    tokio::task::spawn_blocking(move || {
+        crate::ipc_error::run_command_as(Some("cmd_workspace_import_mcp_save"), move || {
+            let dir = crate::tool_config::default_config_dir()
+                .ok_or_else(|| CommandError::plain("Config directory is unavailable."))?;
+            save_imported_mcp_servers_in(&dir, servers)
+        })
+    })
+    .await
+    .map_err(|e| IpcError::from(format!("workspace MCP save task failed: {e}")))?
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSourceFilter {
     All,
@@ -1179,5 +1350,36 @@ mod tests {
         assert_eq!(preview.repositories[0].group.as_deref(), Some("custom"));
 
         assert!(ImportSourceFilter::parse(Some("unknown_ide")).is_err());
+    }
+
+    #[test]
+    fn save_and_list_imported_mcp_servers_persists_locally_and_rejects_bad_input() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list_imported_mcp_servers_in(dir.path()).unwrap().is_empty());
+
+        // Empty selection is rejected.
+        assert!(save_imported_mcp_servers_in(dir.path(), Vec::new()).is_err());
+
+        // Shell metacharacters in command are rejected.
+        let bad = ImportedMcpEntry {
+            name: "bad".into(),
+            command: "sh; rm -rf /".into(),
+            args: vec![],
+            source: "cursor".into(),
+        };
+        assert!(save_imported_mcp_servers_in(dir.path(), vec![bad]).is_err());
+
+        let entry = ImportedMcpEntry {
+            name: "waylode".into(),
+            command: "waylode-mcp".into(),
+            args: vec!["--read-only".into()],
+            source: "cursor".into(),
+        };
+        let receipt = save_imported_mcp_servers_in(dir.path(), vec![entry.clone()]).unwrap();
+        assert_eq!(receipt.saved_count, 1);
+        assert_eq!(receipt.total_count, 1);
+
+        let listed = list_imported_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(listed, vec![entry]);
     }
 }

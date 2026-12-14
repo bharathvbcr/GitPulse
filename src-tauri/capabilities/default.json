@@ -496,6 +496,17 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-workspace-import-mcp-list",
+    "allow-cmd-workspace-import-mcp-save",
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
+    "allow-cmd-task-sources-status",
+    "allow-cmd-task-sources-configure",
+    "allow-cmd-task-sources-sync",
+    "allow-cmd-ci-playbooks-list",
+    "allow-cmd-ci-playbooks-save",
+    "allow-cmd-ci-playbook-proposals",
+    "allow-cmd-ci-playbook-dismiss"
   ]
 }

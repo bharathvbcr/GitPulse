@@ -494,3 +494,87 @@ pub async fn cmd_ci_local(
     })
     .await
 }
+
+/// Lists status for all local / BYOK external task sources (GitHub, Jira, Linear, Trello).
+#[tauri::command(async)]
+pub async fn cmd_task_sources_status(
+) -> Result<Vec<crate::task_source::ExternalSourceStatus>, IpcError> {
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir();
+        crate::task_source::external_sources_status(dir.as_deref()).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Validates and persists local BYOK configuration (and optional Keychain token) for an external task source.
+#[tauri::command(async)]
+pub async fn cmd_task_sources_configure(
+    input: crate::task_source::ConfigureExternalSourceInput,
+) -> Result<crate::task_source::ExternalSourceStatus, IpcError> {
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir()
+            .ok_or_else(|| CommandError::plain("Config directory is unavailable."))?;
+        crate::task_source::configure_external_source(input, &dir).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Fetches and sanitizes tasks from a local / BYOK external task source (`github`, `jira`, `linear`, `trello`).
+#[tauri::command(async)]
+pub async fn cmd_task_sources_sync(
+    source_kind: String,
+    repo_path: String,
+    filter: Option<crate::task_source::TaskFilter>,
+) -> Result<crate::task_source::SourceSyncReport, IpcError> {
+    off_thread(move || {
+        let kind = crate::task_source::TaskSourceKind::parse(&source_kind).ok_or_else(|| {
+            CommandError::plain(format!("Unsupported task source kind '{source_kind}'."))
+        })?;
+        let dir = crate::tool_config::default_config_dir();
+        crate::task_source::sync_external_source(
+            kind,
+            &repo_path,
+            &filter.unwrap_or_default(),
+            dir.as_deref(),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists declarative CI auto-fix playbooks persisted locally.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbooks_list(
+) -> Result<Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>, IpcError> {
+    off_thread(|| crate::github::ci_watch_playbook::load_playbooks().map_err(CommandError::from))
+        .await
+}
+
+/// Validates and persists declarative CI auto-fix playbooks locally.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbooks_save(
+    playbooks: Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>,
+) -> Result<Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>, IpcError> {
+    off_thread(move || {
+        crate::github::ci_watch_playbook::save_playbooks(playbooks).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists pending CI auto-fix proposals awaiting explicit user confirmation.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbook_proposals(
+) -> Result<Vec<crate::github::ci_watch_playbook::CiFixLaneLaunchSpec>, IpcError> {
+    off_thread(|| Ok(crate::github::ci_watch_playbook::list_pending_proposals())).await
+}
+
+/// Dismisses or consumes a pending CI auto-fix proposal by task id.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbook_dismiss(task_id: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        Ok(crate::github::ci_watch_playbook::dismiss_pending_proposal(
+            &task_id,
+        ))
+    })
+    .await
+}

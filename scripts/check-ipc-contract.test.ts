@@ -414,8 +414,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 484 with the 11 wired module & control commands: task sources (3),
+    // CI playbooks (4), turn checkpoint settings (2), and imported MCP servers (2).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(484);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -579,10 +581,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(real.hostWorkbench?.orphans).toEqual([]);
     expect(real.hostWorkbench?.unimplemented).toEqual([]);
     expect(real.hostWorkbench?.unwiredConsumerModules).toEqual([
-      "src/lib/workbench/githubSync.ts",
       "src/lib/workbench/workQueue.ts",
     ]);
-    expect(real.hostWorkbench?.unwiredConsumerMethods).toHaveLength(20);
+    expect(real.hostWorkbench?.unwiredConsumerMethods).toHaveLength(8);
     expect(formatReport(real, "src-tauri/src/lib.rs")).toContain("workbench sub-commands");
 
     const parsed = parseHostWorkbenchMethods('export type HostWorkbenchMethod = "a.one" | "b.two";');
