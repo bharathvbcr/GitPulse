@@ -102,8 +102,12 @@ const defaultIpc: ReviewCommentsIpc = {
   clearScope: (scopeKey) => invoke<number>("cmd_review_comments_clear_scope", { scopeKey }),
 };
 
+export interface ReviewCommentsChangedEvent {
+  readonly scopeKey?: string;
+}
+
 function defaultSubscribeChanged(handler: (scopeKey: string) => void): Promise<UnlistenFn> {
-  return listen<{ scopeKey?: string }>(REVIEW_COMMENTS_CHANGED_EVENT, (event) => {
+  return listen<ReviewCommentsChangedEvent>(REVIEW_COMMENTS_CHANGED_EVENT, (event) => {
     const scopeKey = event.payload?.scopeKey;
     if (typeof scopeKey === "string" && scopeKey.length > 0) {
       handler(scopeKey);

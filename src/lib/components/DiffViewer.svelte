@@ -3260,7 +3260,7 @@
       {#each reviewComments as comment (comment.id)}
         <div
           class="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 {comment.resolved
-            ? 'border-edge/70 bg-background/60 opacity-75'
+            ? 'border-edge bg-background/60 opacity-75'
             : 'border-edge bg-background'}"
           data-testid="diff-drawer-comment-item"
           data-resolved={comment.resolved ? "true" : "false"}
@@ -3420,11 +3420,11 @@
 
 {#snippet inlineCommentCards(rowComments: ReviewComment[])}
   {#if rowComments.length > 0}
-    <div class="w-full space-y-1 bg-background/90 px-4 py-1.5 font-sans text-xs border-y border-edge/60">
+    <div class="w-full space-y-1 bg-background/90 px-4 py-1.5 font-sans text-xs">
       {#each rowComments as comment (comment.id)}
         <div
           class="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 {comment.resolved
-            ? 'border-edge/70 bg-surface/60 opacity-75'
+            ? 'border-edge bg-surface/60 opacity-75'
             : 'border-accent/35 bg-accent/10'}"
           data-testid="diff-inline-comment-card"
           data-resolved={comment.resolved ? "true" : "false"}

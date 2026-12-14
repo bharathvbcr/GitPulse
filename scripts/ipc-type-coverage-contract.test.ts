@@ -91,6 +91,13 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["DeadbranchCleanResult", { reason: "deadbranch prune outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchRestoreResult", { reason: "deadbranch restore outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchScanResult", { reason: "deadbranch scan result; mirrored in src/lib/branches/types.ts" }],
+  [
+    "DiffReviewComment",
+    {
+      reason:
+        "mirrored as ReviewComment in src/lib/diff/reviewComments.ts (renamed from DiffReviewComment, narrows side from Rust String to the ReviewCommentSide union, and keeps repoPath optional for memory-only fallback); pinned by reviewComments.test.ts and Rust workbench::review_comments tests",
+    },
+  ],
   ["Graph", { reason: "MarkDev vault graph JSON; pending CONTRACTS row" }],
   ["InstallOutcome", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["IpcError", { reason: "the command error payload; TypeScript reads it as the IpcError class in src/lib/ipc/invoke.ts, pinned per kind by src-tauri/src/ipc_error/wire_cases.json (Rust ipc_error tests and ipcError.test.ts) and by enum-variant-contract" }],
@@ -108,6 +115,13 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["PreviewOutcome", { reason: "devmap preview batch; pending CONTRACTS row" }],
   ["ReliefOutcome", { reason: "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract" }],
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
+  [
+    "ReviewBundleArtifact",
+    {
+      reason:
+        "mirrored in src/lib/diff/reviewComments.ts with optional runId for frontend fallback while Rust Option<String> serializes null; pinned by reviewComments.test.ts and Rust workbench::review_comments tests",
+    },
+  ],
   ["SearchHit", { reason: "MarkDev / vault search hit; pending CONTRACTS row" }],
   ["ReflinkResult", { reason: "worktree CoW clone result; mirrored in src/lib/branches/types.ts" }],
   ["SyntaxHighlightSpan", { reason: "syntax highlight IPC; pending CONTRACTS row" }],
