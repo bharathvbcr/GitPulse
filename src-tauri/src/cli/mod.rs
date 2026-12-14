@@ -1,5 +1,6 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `collisions`).
 
+pub mod collisions;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
@@ -28,6 +29,17 @@ pub enum CliCommand {
     Daemon {
         serve_stdio: bool,
         repo: Option<String>,
+    },
+    Collisions {
+        repo: Option<String>,
+        fail_on: String,
+        remote: String,
+        no_fetch: bool,
+        publish: bool,
+        push_notes: bool,
+        prune_notes: bool,
+        salt: Option<String>,
+        json: bool,
     },
     Help(&'static str),
 }
@@ -79,6 +91,33 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const COLLISIONS_USAGE: &str = "\
+waylode collisions — Check, publish, or prune cross-branch symbol claims in refs/notes/waylode-claims
+
+USAGE:
+    waylode collisions [--repo <path>] [--fail-on none|file|symbol|any] [--remote <name>]
+                       [--no-fetch] [--publish] [--push-notes] [--prune-notes]
+                       [--salt <value>] [--json]
+
+OPTIONS:
+    --repo <path>              Repository path (defaults to current git checkout)
+    --fail-on <level>          Exit 1 when collision threshold is met: none, file, symbol, or any (default: none)
+    --remote <name>            Git remote name for notes sync (default: origin)
+    --no-fetch                 Skip fetching refs/notes/waylode-claims before checking
+    --publish                  Write current branch symbol claim to refs/notes/waylode-claims
+    --push-notes               Push refs/notes/waylode-claims after --publish or --prune-notes
+    --prune-notes              Remove notes for commits no longer tipped by active branches
+    --salt <value>             Optional salt for symbol hashing (defaults to WAYLODE_CLAIM_SALT or empty)
+    --json                     Emit machine-readable JSON
+    -h, --help                 Print this help message
+
+EXIT CODES:
+    0   Clean (or --publish / --prune-notes succeeded)
+    1   Collision threshold (--fail-on) met or command error
+    2   Invalid CLI usage
+    3   Incomplete remote sync (offline fallback to local worktrees and cached notes)
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -99,6 +138,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "collisions" => Some(parse_collisions(rest)),
         _ => None,
     }
 }
@@ -218,6 +258,109 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     Ok(CliCommand::Daemon { serve_stdio, repo })
 }
 
+fn parse_collisions(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut repo: Option<String> = None;
+    let mut fail_on = "none".to_string();
+    let mut remote = "origin".to_string();
+    let mut no_fetch = false;
+    let mut publish = false;
+    let mut push_notes = false;
+    let mut prune_notes = false;
+    let mut salt: Option<String> = None;
+    let mut json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode collisions`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(COLLISIONS_USAGE)),
+            "--json" => json = true,
+            "--no-fetch" => no_fetch = true,
+            "--publish" => publish = true,
+            "--push-notes" => push_notes = true,
+            "--prune-notes" => prune_notes = true,
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--repo` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--repo=") => {
+                let val = arg.strip_prefix("--repo=").unwrap_or("");
+                if val.is_empty() {
+                    return Err("`--repo=` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+            }
+            "--fail-on" => {
+                let val = args.get(i + 1).and_then(|v| v.to_str()).ok_or_else(|| {
+                    "`--fail-on` requires a level (none|file|symbol|any)".to_string()
+                })?;
+                fail_on = val.to_string();
+                i += 1;
+            }
+            _ if arg.starts_with("--fail-on=") => {
+                let val = arg.strip_prefix("--fail-on=").unwrap_or("");
+                if val.is_empty() {
+                    return Err("`--fail-on=` requires a non-empty level".to_string());
+                }
+                fail_on = val.to_string();
+            }
+            "--remote" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--remote` requires a remote name".to_string())?;
+                if val.is_empty() {
+                    return Err("`--remote` requires a non-empty remote name".to_string());
+                }
+                remote = val.to_string();
+                i += 1;
+            }
+            _ if arg.starts_with("--remote=") => {
+                let val = arg.strip_prefix("--remote=").unwrap_or("");
+                if val.is_empty() {
+                    return Err("`--remote=` requires a non-empty remote name".to_string());
+                }
+                remote = val.to_string();
+            }
+            "--salt" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--salt` requires a value".to_string())?;
+                salt = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--salt=") => {
+                let val = arg.strip_prefix("--salt=").unwrap_or("");
+                salt = Some(val.to_string());
+            }
+            other => return Err(format!("unknown option `{other}` for `waylode collisions`")),
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Collisions {
+        repo,
+        fail_on,
+        remote,
+        no_fetch,
+        publish,
+        push_notes,
+        prune_notes,
+        salt,
+        json,
+    })
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     match cmd {
@@ -231,6 +374,27 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Collisions {
+            repo,
+            fail_on,
+            remote,
+            no_fetch,
+            publish,
+            push_notes,
+            prune_notes,
+            salt,
+            json,
+        } => collisions::run(collisions::CollisionsOptions {
+            repo,
+            fail_on,
+            remote,
+            no_fetch,
+            publish,
+            push_notes,
+            prune_notes,
+            salt,
+            json,
+        }),
     }
 }
 
@@ -355,6 +519,56 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&os(&["daemon", "--serve-stdio", "--bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_collisions_options() {
+        assert_eq!(
+            parse_args(&os(&[
+                "collisions",
+                "--repo",
+                "/tmp/r",
+                "--fail-on",
+                "symbol",
+                "--remote",
+                "upstream",
+                "--no-fetch",
+                "--json",
+            ])),
+            Some(Ok(CliCommand::Collisions {
+                repo: Some("/tmp/r".into()),
+                fail_on: "symbol".into(),
+                remote: "upstream".into(),
+                no_fetch: true,
+                publish: false,
+                push_notes: false,
+                prune_notes: false,
+                salt: None,
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["collisions", "--prune-notes", "--push-notes"])),
+            Some(Ok(CliCommand::Collisions {
+                repo: None,
+                fail_on: "none".into(),
+                remote: "origin".into(),
+                no_fetch: false,
+                publish: false,
+                push_notes: true,
+                prune_notes: true,
+                salt: None,
+                json: false,
+            }))
+        );
+        assert!(matches!(
+            parse_args(&os(&["collisions", "--help"])),
+            Some(Ok(CliCommand::Help(_)))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["collisions", "--bogus"])),
             Some(Err(_))
         ));
     }

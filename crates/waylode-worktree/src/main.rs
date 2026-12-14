@@ -315,6 +315,9 @@ enum Subcommand {
     },
     Radar {
         repo: String,
+        fail_on: Option<String>,
+        remote: Option<String>,
+        no_fetch: bool,
     },
     Verify {
         repo: String,
@@ -764,16 +767,43 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
         }
         "radar" => {
             let mut repo = None;
+            let mut fail_on = None;
+            let mut remote = None;
+            let mut no_fetch = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--fail-on" => {
+                        fail_on = Some(take_val(rest, &mut i, "--fail-on").map_err(map_err)?)
+                    }
+                    "--remote" => {
+                        remote = Some(take_val(rest, &mut i, "--remote").map_err(map_err)?)
+                    }
+                    "--no-fetch" => no_fetch = true,
+                    other if other.starts_with("--fail-on=") => {
+                        let val = other.strip_prefix("--fail-on=").unwrap_or("");
+                        if val.is_empty() {
+                            return Err((json_mode, "--fail-on= requires a value".to_string()));
+                        }
+                        fail_on = Some(val.to_string());
+                    }
+                    other if other.starts_with("--remote=") => {
+                        let val = other.strip_prefix("--remote=").unwrap_or("");
+                        if val.is_empty() {
+                            return Err((json_mode, "--remote= requires a value".to_string()));
+                        }
+                        remote = Some(val.to_string());
+                    }
                     other => return Err((json_mode, format!("unknown flag for radar: {other}"))),
                 }
                 i += 1;
             }
             Subcommand::Radar {
                 repo: require_flag(repo, "--repo", "radar").map_err(map_err)?,
+                fail_on,
+                remote,
+                no_fetch,
             }
         }
         "verify" => {
@@ -1750,14 +1780,57 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inbox": inbox,
             }))
         }
-        Subcommand::Radar { repo } => {
+        Subcommand::Radar {
+            repo,
+            fail_on,
+            remote,
+            no_fetch,
+        } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "radar": radar,
-            }))
+            if let Some(ref level_raw) = fail_on {
+                let level = level_raw.parse::<waylode_lib::engine::symbol_claims::FailOnLevel>()?;
+                let remote_name = remote.as_deref().unwrap_or("origin");
+                let salt = std::env::var("WAYLODE_CLAIM_SALT").unwrap_or_default();
+                let (report, exit_code) = waylode_lib::engine::symbol_claims::evaluate_collisions(
+                    &repo,
+                    level,
+                    remote_name,
+                    !no_fetch,
+                    &salt,
+                )
+                .map_err(CommandError::into_message)?;
+                let mut payload = json!({
+                    "ok": exit_code == 0,
+                    "fail_on": report.fail_on.as_str(),
+                    "failed": report.failed,
+                    "incomplete_remote_sync": report.incomplete_remote_sync,
+                    "remote_sync_error": report.remote_sync_error,
+                    "radar": report.local_radar,
+                    "collision_risk": report.local_collision_risk,
+                    "remote_collisions": report.remote_collisions,
+                    "notes_checked": report.notes_checked,
+                    "notes_skipped": report.notes_skipped,
+                });
+                if report.failed {
+                    payload["error"] = json!(format!(
+                        "collision check failed (--fail-on {})",
+                        report.fail_on.as_str()
+                    ));
+                } else if report.incomplete_remote_sync {
+                    payload["error"] = json!(report
+                        .remote_sync_error
+                        .as_deref()
+                        .unwrap_or("incomplete remote notes sync"));
+                }
+                Ok(payload)
+            } else {
+                let radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
+                Ok(json!({
+                    "ok": true,
+                    "radar": radar,
+                }))
+            }
         }
         Subcommand::Verify {
             repo,
@@ -2654,7 +2727,10 @@ fn main() {
             // is "done but incomplete" (exit 3, as in gitpulse-mcp); any other
             // `ok: false` is a failure (exit 1).
             let succeeded = val["ok"] != json!(false);
-            let incomplete = !succeeded && val["devmap_refresh"]["index_current"] == json!(false);
+            let incomplete = !succeeded
+                && (val["devmap_refresh"]["index_current"] == json!(false)
+                    || (val["incomplete_remote_sync"] == json!(true)
+                        && val["failed"] != json!(true)));
             if !succeeded {
                 if let Some(error) = val["error"].as_str() {
                     let mut err = io::stderr().lock();
@@ -3332,5 +3408,34 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_handles_radar_fail_on_and_remote_flags() {
+        let parsed = parse_cli(&vec_str(&[
+            "radar",
+            "--repo",
+            "/tmp/repo",
+            "--fail-on",
+            "symbol",
+            "--remote",
+            "upstream",
+            "--no-fetch",
+            "--json",
+        ]))
+        .expect("valid radar --fail-on args");
+
+        assert_eq!(
+            parsed,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Radar {
+                    repo: "/tmp/repo".to_string(),
+                    fail_on: Some("symbol".to_string()),
+                    remote: Some("upstream".to_string()),
+                    no_fetch: true,
+                },
+            }
+        );
     }
 }

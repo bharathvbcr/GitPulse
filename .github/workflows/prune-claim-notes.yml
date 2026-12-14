@@ -1,0 +1,85 @@
+name: Prune Symbol Claim Notes
+
+# Removes stale branch symbol claim manifests from `refs/notes/waylode-claims`
+# after pull requests are closed/merged or on a daily schedule. Uses plain Git
+# commands with `cat_sort_uniq` merge + bounded retry on non-fast-forward updates.
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prune-waylode-claim-notes
+  cancel-in-progress: false
+
+jobs:
+  prune-notes:
+    name: Prune stale refs/notes/waylode-claims
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch and prune stale claim notes
+        env:
+          NOTES_REF: refs/notes/waylode-claims
+          REMOTE_NOTES_REF: refs/notes/waylode-claims-remote
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git fetch --no-tags origin "+${NOTES_REF}:${NOTES_REF}"; then
+            echo "No ${NOTES_REF} ref exists on origin yet; nothing to prune."
+            exit 0
+          fi
+
+          # Active remote branch tips (excluding default branches main/master and HEAD).
+          active_tips=$(mktemp)
+          trap 'rm -f "$active_tips"' EXIT
+          git for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin/ \
+            | awk '$1 !~ /\/(HEAD|main|master)$/ { print $2 }' \
+            | sort -u > "$active_tips"
+
+          pruned_list=()
+          while read -r _blob target_sha; do
+            [ -z "$target_sha" ] && continue
+            if ! grep -qx "$target_sha" "$active_tips"; then
+              if git notes --ref="$NOTES_REF" remove "$target_sha" 2>/dev/null; then
+                pruned_list+=("$target_sha")
+              fi
+            fi
+          done < <(git notes --ref="$NOTES_REF" list)
+
+          if [ "${#pruned_list[@]}" -eq 0 ]; then
+            echo "No stale claim notes to prune."
+            exit 0
+          fi
+
+          echo "Pruned ${#pruned_list[@]} stale claim note(s)."
+
+          for attempt in 1 2 3 4 5; do
+            if git push --no-verify origin "$NOTES_REF"; then
+              echo "Pushed pruned ${NOTES_REF} on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Push rejected on attempt ${attempt}; fetching and merging with cat_sort_uniq..."
+            git fetch --no-tags origin "+${NOTES_REF}:${REMOTE_NOTES_REF}"
+            git notes --ref="$NOTES_REF" merge -s cat_sort_uniq "$REMOTE_NOTES_REF"
+            for sha in "${pruned_list[@]}"; do
+              git notes --ref="$NOTES_REF" remove "$sha" 2>/dev/null || true
+            done
+          done
+
+          echo "Failed to push pruned ${NOTES_REF} after 5 attempts." >&2
+          exit 1

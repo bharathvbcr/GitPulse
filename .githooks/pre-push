@@ -39,9 +39,71 @@ set -euo pipefail
 
 hooks_dir=$(dirname "$0")
 repo_root=$(git rev-parse --show-toplevel)
+remote_name=${1:-origin}
 zero=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
 head_sha=$(git rev-parse HEAD)
 status=0
+branch_push_clean=0
+
+locate_waylode_cli() {
+  if [ -n "${WAYLODE_CLI_BIN:-}" ] && [ -x "${WAYLODE_CLI_BIN}" ]; then
+    printf '%s\n' "${WAYLODE_CLI_BIN}"
+    return 0
+  fi
+  if command -v waylode >/dev/null 2>&1; then
+    command -v waylode
+    return 0
+  fi
+  return 1
+}
+
+check_branch_symbol_claims() {
+  local local_ref=$1
+  # Skip recursive invocation when pushing refs/notes/waylode-claims itself.
+  if [ "${WAYLODE_NOTES_PUSH_ACTIVE:-0}" = "1" ]; then
+    return 0
+  fi
+  local waylode_bin
+  if ! waylode_bin=$(locate_waylode_cli); then
+    return 0
+  fi
+
+  local code=0
+  "$waylode_bin" collisions --repo "$repo_root" --remote "$remote_name" --fail-on symbol || code=$?
+  case $code in
+    0)
+      branch_push_clean=1
+      ;;
+    1)
+      fail "$local_ref collides with an active symbol claim in local worktrees or refs/notes/waylode-claims.
+        Inspect overlaps with:  waylode collisions --repo \"$repo_root\" --remote \"$remote_name\" --json
+        Override deliberately with:  git push --no-verify"
+      ;;
+    3)
+      echo "pre-push: warning: remote notes sync incomplete (offline fallback ran local/cached checks)." >&2
+      branch_push_clean=1
+      ;;
+    *)
+      echo "pre-push: warning: waylode collisions exited $code; skipping claim note update." >&2
+      ;;
+  esac
+}
+
+publish_branch_symbol_claims() {
+  if [ "$status" -ne 0 ] || [ "$branch_push_clean" -ne 1 ] || [ "${WAYLODE_NOTES_PUSH_ACTIVE:-0}" = "1" ]; then
+    return 0
+  fi
+  local waylode_bin
+  if ! waylode_bin=$(locate_waylode_cli); then
+    return 0
+  fi
+  WAYLODE_NOTES_PUSH_ACTIVE=1 "$waylode_bin" collisions \
+    --repo "$repo_root" \
+    --remote "$remote_name" \
+    --publish \
+    --push-notes >/dev/null 2>&1 || \
+    echo "pre-push: warning: could not publish updated refs/notes/waylode-claims to '$remote_name'." >&2
+}
 
 fail() {
   echo "pre-push: $*" >&2
@@ -104,8 +166,14 @@ $(printf '%s\n' "$listing" | head -20 | sed 's/^/        /')$([ "$count" -gt 20 
 while read -r local_ref local_sha _remote_ref remote_sha; do
   # A deletion pushes the zero oid; there is nothing to build.
   [ "$local_sha" = "$zero" ] && continue
+  # Never recurse or gate when pushing the notes ref itself.
+  [ "$local_ref" = "refs/notes/waylode-claims" ] && continue
   check_identities "$local_ref" "$local_sha" "$remote_sha"
   case "$local_ref" in
+    refs/heads/*)
+      check_branch_symbol_claims "$local_ref"
+      continue
+      ;;
     refs/tags/v*) ;;
     *) continue ;;
   esac
@@ -173,5 +241,7 @@ while read -r local_ref local_sha _remote_ref remote_sha; do
 
   echo "pre-push: $tag → $(git rev-parse --short "$tag_commit") (HEAD), manifests and changelog agree, CI green."
 done
+
+publish_branch_symbol_claims
 
 exit $status

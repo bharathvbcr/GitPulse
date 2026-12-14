@@ -31,6 +31,7 @@ pub mod repo_op;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
+pub mod symbol_claims;
 pub mod text_shape;
 pub mod tuning_apply;
 pub mod turn_checkpoint;
