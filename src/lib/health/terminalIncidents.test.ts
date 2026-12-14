@@ -125,11 +125,38 @@ describe("terminal incidents", () => {
     const { body } = render(TerminalIncidentsSection);
     expect(body).toContain('data-testid="health-session-ledger"');
     expect(body).toContain("Reopen 2 agents");
+    expect(body).toMatch(/data-testid="health-reopen-all-btn"[^>]*>[\s\S]*Reopen all/);
+    expect(body).toContain('class="gp-chip" data-kind="label"');
     expect(body).toContain('data-testid="health-ledger-not-restorable"');
     expect(body).toContain("not restorable");
     expect(body).toContain('data-testid="health-ledger-unreadable"');
     expect(body).toContain("unreadable");
     expect(body).toContain('data-testid="health-ledger-row-error"');
     expect(body).toContain("Recorded working directory /missing/cwd no longer exists.");
+  });
+
+  it("shows a pre-load status message before initial read, empty state after, and renders readError and watchError independently", () => {
+    const preLoad = render(TerminalIncidentsSection).body;
+    expect(preLoad).toContain('data-testid="terminal-incidents-loading"');
+    expect(preLoad).toContain("Checking terminal incidents…");
+    expect(preLoad).not.toContain("No terminal sessions ended from outside");
+
+    const loadedEmpty = render(TerminalIncidentsSection, {
+      props: { loaded: true },
+    }).body;
+    expect(loadedEmpty).not.toContain('data-testid="terminal-incidents-loading"');
+    expect(loadedEmpty).toContain("No terminal sessions ended from outside");
+
+    const bothErrors = render(TerminalIncidentsSection, {
+      props: {
+        loaded: true,
+        readError: "Couldn't read terminal incidents.",
+        watchError: "Couldn't watch terminal incidents.",
+      },
+    }).body;
+    expect(bothErrors).toContain('data-testid="terminal-incidents-read-error"');
+    expect(bothErrors).toContain("Couldn't read terminal incidents.");
+    expect(bothErrors).toContain('data-testid="terminal-incidents-watch-error"');
+    expect(bothErrors).toContain("Couldn't watch terminal incidents.");
   });
 });

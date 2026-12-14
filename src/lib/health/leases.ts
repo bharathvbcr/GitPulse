@@ -5,7 +5,16 @@
  * shown as zero.
  */
 import { describeReading, formatAge } from "./hostLoad";
-import type { IdleReport, IdleSession, LeaseHolder, LeaseStatus, LeaseWaiter } from "../stores/hostLoadStore";
+import type {
+  AgentKind,
+  AgentSession,
+  IdleReport,
+  IdleSession,
+  LeaseHolder,
+  LeaseStatus,
+  LeaseWaiter,
+  Reading,
+} from "../stores/hostLoadStore";
 
 /** "3 of 4 slots free" style line: how many may run now, and why that many. */
 export function capacityLine(status: LeaseStatus): string {
@@ -121,4 +130,75 @@ export function parkOffered(session: IdleSession, report: Pick<IdleReport, "park
     session.park_blocked === null &&
     session.terminal_session !== null
   );
+}
+
+/** One unified Agent sessions row combining 4 s process metrics with 10 s idle classification. */
+export interface MergedAgentSession {
+  key: string;
+  kind: AgentKind;
+  pid: number;
+  start_us: number;
+  cwd: string | null;
+  startedBy: string;
+  footprint: Reading<number>;
+  unreadable_members: number;
+  write_rate: Reading<number> | null;
+  idle: IdleSession | null;
+}
+
+/**
+ * Merges live process-table sessions (4 s cadence) with idle-classifier rows
+ * (10 s cadence) by `pid:start_us`. An idle-report failure leaves every live
+ * process row intact, and any unmatched idle session is appended so its Park
+ * action remains reachable.
+ */
+export function mergeAgentSessions(
+  procSessions: readonly AgentSession[],
+  idleSessions: readonly IdleSession[] | null | undefined,
+): MergedAgentSession[] {
+  const idleByKey = new Map<string, IdleSession>();
+  for (const s of idleSessions ?? []) {
+    idleByKey.set(`${s.pid}:${s.start_us}`, s);
+  }
+
+  const seen = new Set<string>();
+  const rows: MergedAgentSession[] = [];
+
+  for (const proc of procSessions) {
+    const key = `${proc.pid}:${proc.start_us}`;
+    seen.add(key);
+    const idle = idleByKey.get(key) ?? null;
+    rows.push({
+      key,
+      kind: proc.kind,
+      pid: proc.pid,
+      start_us: proc.start_us,
+      cwd: proc.cwd ?? idle?.cwd ?? null,
+      startedBy: proc.tree ? (proc.run_id ? `task ${proc.run_id}` : "Waylode terminal") : "elsewhere",
+      footprint: proc.footprint,
+      unreadable_members: proc.unreadable_members,
+      write_rate: proc.write_rate,
+      idle,
+    });
+  }
+
+  for (const idle of idleSessions ?? []) {
+    const key = `${idle.pid}:${idle.start_us}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({
+      key,
+      kind: idle.kind,
+      pid: idle.pid,
+      start_us: idle.start_us,
+      cwd: idle.cwd,
+      startedBy: idle.terminal_session ? "Waylode terminal" : "elsewhere",
+      footprint: idle.footprint,
+      unreadable_members: 0,
+      write_rate: null,
+      idle,
+    });
+  }
+
+  return rows;
 }

@@ -138,3 +138,32 @@ describe("HealthPanel missing-code-map notice", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
   });
 });
+
+describe("HealthPanel decoupled machine-wide diagnostics and standardized states", () => {
+  it("keeps Terminal incidents and Host load mounted even when no repository is open", () => {
+    const { body } = render(HealthPanel);
+    expect(body).toContain("Open a repository to scan dependency health");
+    expect(body).toContain('data-health-section="terminal-incidents"');
+    expect(body).toContain('data-health-section="host-load"');
+    expect(body).toContain('data-testid="host-load"');
+  });
+
+  it("includes terminal-incidents and host-load in renderedSections", () => {
+    expect(source).toContain('new Set<string>(["terminal-incidents", "host-load"])');
+  });
+
+  it("catches unexpected scanDependabot failures through reportPanelError and passes checkingGithub", () => {
+    const fnStart = source.indexOf("async function scanDependabot(");
+    const fnEnd = source.indexOf("function renderedReport()");
+    const fnBody = source.slice(fnStart, fnEnd);
+    expect(fnBody).toContain("catch (err)");
+    expect(fnBody).toContain('actionError = reportPanelError("health", err);');
+    expect(source).toContain("checking={checkingGithub}");
+  });
+
+  it("renders an explicit unknown notice for an incomplete dead-code walk with zero candidates", () => {
+    expect(source).toContain("deadSymbolsAvailable && deadSymbols.length === 0 && deadSymbolsIncomplete");
+    expect(source).toContain('data-testid="dead-code-incomplete-empty"');
+    expect(source).toContain("Dead-code analysis is incomplete ({deadSymbolsIncomplete})");
+  });
+});

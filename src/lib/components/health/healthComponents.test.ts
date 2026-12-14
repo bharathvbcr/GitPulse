@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import GithubAlertsSection from "./GithubAlertsSection.svelte";
 import HealthSection from "./HealthSection.svelte";
+import HealthSummaryCard from "./HealthSummaryCard.svelte";
 import HealthTable from "./HealthTable.svelte";
 import * as sections from "../../health/sections";
 import { HEALTH_SECTIONS } from "../../health/sections";
@@ -103,6 +104,45 @@ describe("GithubAlertsSection — a failed fetch is not a missing CLI", () => {
       expect(body).not.toContain("github-alerts-partial");
       expect(body).toContain("No open Dependabot alerts");
     });
+
+    it("shows a loading notice inside the unchecked branch while checking is true", () => {
+      const base = props(report([], []), 0);
+      const loadingBody = render(GithubAlertsSection, {
+        props: { ...base, report: null, checking: true },
+      }).body;
+      expect(loadingBody).toContain('data-testid="github-alerts-loading"');
+      expect(loadingBody).toContain("Checking Dependabot alerts…");
+      expect(loadingBody).not.toContain("Not checked.");
+
+      const uncheckedBody = render(GithubAlertsSection, {
+        props: { ...base, report: null, checking: false },
+      }).body;
+      expect(uncheckedBody).not.toContain("github-alerts-loading");
+      expect(uncheckedBody).toContain("Not checked.");
+    });
+  });
+});
+
+describe("HealthSummaryCard — machine-wide jump chips", () => {
+  it("renders clickable jump buttons for Terminal incidents and Host load when rendered", () => {
+    const { body } = render(HealthSummaryCard, {
+      props: {
+        summary: {
+          tone: "clear",
+          headline: "Every scan completed with no findings.",
+          facets: [
+            { id: "terminal-incidents", label: "Terminal incidents", value: "clear", tone: "clear" },
+            { id: "host-load", label: "Host load", value: "normal", tone: "clear" },
+          ],
+          caveats: [],
+          clearClaimable: true,
+        },
+        rendered: new Set(["terminal-incidents", "host-load"]),
+      },
+    });
+    expect(body).toContain("<button");
+    expect(body).toContain("Terminal incidents");
+    expect(body).toContain("Host load");
   });
 });
 

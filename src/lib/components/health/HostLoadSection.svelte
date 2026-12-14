@@ -23,11 +23,15 @@
   import HostLoadLeases from "./HostLoadLeases.svelte";
   import {
     admitAnyway,
+    hostLoadHistory,
     hostLoadStatus,
+    parkSession,
     refreshHostLoad,
     terminateOrphan,
+    type IdleReport,
     type Orphan,
   } from "../../stores/hostLoadStore";
+  import { activityLine, mergeAgentSessions, parkOffered } from "../../health/leases";
   import {
     isMasterStewardEnabled,
     manviSteward,
@@ -66,6 +70,8 @@
     { label: "Started by" },
     { label: "Memory" },
     { label: "Disk writes" },
+    { label: "State" },
+    { label: "Action", width: "w-24" },
   ]);
   const TRACE_COLUMNS = Object.freeze([
     { label: "Time" },
@@ -102,12 +108,22 @@
     return failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
   }
 
-  let error = $state<FailureCopy | null>(null);
+  let {
+    error = $bindable<FailureCopy | null>(null),
+    idleReport = $bindable<IdleReport | null>(null),
+  }: {
+    error?: FailureCopy | null;
+    idleReport?: IdleReport | null;
+  } = $props();
+
   /** Which process tables the reader expanded; each opens on LIST_PREVIEW_ROWS rows. */
   let expanded = $state({ sessions: false, trees: false, foreign: false, orphans: false });
   let confirming = $state<number | null>(null);
   let terminating = $state(false);
   let outcome = $state("");
+  let parking = $state<string | null>(null);
+  let parkOutcome = $state("");
+  let leasesSection = $state<{ refresh: () => Promise<void> } | undefined>(undefined);
   let stopRefresh: (() => void) | null = null;
 
   const status = $derived($hostLoadStatus);
@@ -116,6 +132,18 @@
   const fillLine = $derived(status ? fillRateLine(snap, status.governor.disk_fill) : null);
   const procs = $derived(status?.procs ?? null);
   const fastest = $derived(procs ? fastestWriter(procs.sessions, procs.sessions_truncated) : null);
+  const mergedSessions = $derived(
+    mergeAgentSessions(procs?.sessions ?? [], idleReport?.sessions),
+  );
+  const hasObservedLivePressure = $derived(
+    status !== null && (
+      status.sensor.level === "warn" ||
+      status.sensor.level === "critical" ||
+      status.previous_boot?.peaks.max_pressure === "warn" ||
+      status.previous_boot?.peaks.max_pressure === "critical" ||
+      $hostLoadHistory.some((p) => p.level === "warn" || p.level === "critical")
+    ),
+  );
   const steward = $derived($manviSteward);
   const latestStewardTick = $derived(steward.history.length > 0 ? steward.history[0] : null);
   const stewardAnyEnabled = $derived(
@@ -235,6 +263,19 @@
     }
   }
 
+  async function park(terminalSession: string) {
+    parking = terminalSession;
+    parkOutcome = "";
+    try {
+      parkOutcome = await parkSession(terminalSession);
+    } catch (cause) {
+      parkOutcome = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      parking = null;
+      void leasesSection?.refresh();
+    }
+  }
+
   const PLATFORM_LABEL = {
     governed: "Measured and governed on this computer",
     advise:
@@ -262,16 +303,27 @@
 
 <div class="space-y-3 text-meta" data-testid="host-load">
   {#if error}
-    <div role="alert" class="gp-notice" data-tone="warn">
+    <div role="alert" class="gp-notice" data-tone="warn" data-testid="host-load-error">
       <div class="min-w-0 flex-1">
         <span class="font-medium">{error.headline}</span>
-        {#if error.detail}{error.detail}{/if}
+        {#if error.detail} {error.detail}{/if}
       </div>
+      {#if !status}
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-testid="host-load-retry"
+          onclick={() => void refresh()}
+        >
+          {error.retryLabel}
+        </button>
+      {/if}
     </div>
   {/if}
-  {#if !status}
-    <p class="text-textMuted">Reading host load…</p>
-  {:else}
+  {#if !status && !error}
+    <p role="status" class="text-textMuted" data-testid="host-load-loading">Reading host load…</p>
+  {:else if status}
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-1">
       <p class="text-textPrimary font-medium" data-testid="host-load-sensor">
         Memory pressure {levelLabel(status.sensor.level)} · sensor {sensorStateLabel(status.sensor.state, status.sensor.age_ms)}
@@ -287,9 +339,11 @@
       {#if status.snapshot_path}
         <p class="text-textMuted font-mono">{status.snapshot_path}</p>
       {/if}
-      <p class="text-textMuted">
-        Replay-verified; no real memory-pressure event has been observed by this sensor yet.
-      </p>
+      {#if !hasObservedLivePressure}
+        <p class="text-textMuted" data-testid="host-load-replay-caveat">
+          Replay-verified; no real memory-pressure event has been observed by this sensor yet.
+        </p>
+      {/if}
     </div>
 
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-1" data-testid="host-load-governor">
@@ -359,30 +413,12 @@
         <p class="text-warn">{warning}</p>
       {/each}
 
-      {#if procs.sessions.length > 0}
-        {#if fastest}
-          <p class="text-textPrimary" data-testid="host-load-fastest-writer">{fastest.line}</p>
-          <p class="text-textMuted">
-            This is the session whose processes wrote the most over the last tick, not the folder that grew. A
-            process that started and ended between two ticks is not counted, so the rate is a floor.
-          </p>
-        {/if}
-        <HealthTable caption="Agent sessions running on this machine" columns={SESSION_COLUMNS}>
-          {#each keyedList(previewSlice(procs.sessions, expanded.sessions, LIST_PREVIEW_ROWS), (s) => `${s.pid}:${s.start_us}`) as { item: session, key } (key)}
-            <tr>
-              <td class="px-3 py-1.5 text-textPrimary">{session.kind}</td>
-              <td class="px-3 py-1.5 font-mono text-textMuted">{session.pid}</td>
-              <td class="px-3 py-1.5 font-mono text-textMuted break-all">{session.cwd ?? "unknown"}</td>
-              <td class="px-3 py-1.5 text-textMuted">{session.tree ? (session.run_id ? `task ${session.run_id}` : "Waylode terminal") : "elsewhere"}</td>
-              <td class="px-3 py-1.5 text-textMuted">{describeReading(session.footprint, bytes)}{session.unreadable_members > 0 ? ` (+${session.unreadable_members} unreadable)` : ""}</td>
-              <td class="px-3 py-1.5 text-textMuted">{describeReading(session.write_rate, (rate) => `at least ${bytesPerSecond(rate)}`)}</td>
-            </tr>
-          {/each}
-        </HealthTable>
-        <ListPreviewToggle total={procs.sessions.length} noun="sessions" bind:expanded={expanded.sessions} />
-        {#if procs.sessions_truncated}
-          <p class="text-warn">More sessions are running than one scan describes; the counts above are a floor.</p>
-        {/if}
+      {#if fastest}
+        <p class="text-textPrimary" data-testid="host-load-fastest-writer">{fastest.line}</p>
+        <p class="text-textMuted">
+          This is the session whose processes wrote the most over the last tick, not the folder that grew. A
+          process that started and ended between two ticks is not counted, so the rate is a floor.
+        </p>
       {/if}
 
       {#if procs.trees.length > 0}
@@ -454,7 +490,58 @@
       {/if}
     {/if}
 
-    <HostLoadLeases />
+    {#if mergedSessions.length > 0}
+      <div class="space-y-2" data-testid="host-load-agent-sessions">
+        <h4 class="gp-label">Agent sessions</h4>
+        <HealthTable caption="Agent sessions running on this machine" columns={SESSION_COLUMNS}>
+          {#each keyedList(previewSlice(mergedSessions, expanded.sessions, LIST_PREVIEW_ROWS), (s) => s.key) as { item: session, key } (key)}
+            <tr>
+              <td class="px-3 py-1.5 text-textPrimary">{session.kind}</td>
+              <td class="px-3 py-1.5 font-mono text-textMuted">{session.pid}</td>
+              <td class="px-3 py-1.5 font-mono text-textMuted break-all">{session.cwd ?? "unknown"}</td>
+              <td class="px-3 py-1.5 text-textMuted">{session.startedBy}</td>
+              <td class="px-3 py-1.5 text-textMuted">{describeReading(session.footprint, bytes)}{session.unreadable_members > 0 ? ` (+${session.unreadable_members} unreadable)` : ""}</td>
+              <td class="px-3 py-1.5 text-textMuted">{session.write_rate ? describeReading(session.write_rate, (rate) => `at least ${bytesPerSecond(rate)}`) : "—"}</td>
+              <td class="px-3 py-1.5 text-textMuted">
+                {#if session.idle}
+                  {activityLine(session.idle)}
+                  {#if session.idle.activity.state === "idle" && session.idle.park_blocked}
+                    <span class="block">Cannot be parked: {session.idle.park_blocked}.</span>
+                  {/if}
+                {:else}
+                  —
+                {/if}
+              </td>
+              <td class="px-3 py-1.5">
+                {#if session.idle && idleReport && parkOffered(session.idle, idleReport)}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={parking !== null}
+                    onclick={() => session.idle?.terminal_session && void park(session.idle.terminal_session)}
+                    data-testid="host-load-park"
+                  >
+                    {parking === session.idle.terminal_session ? "Parking" : "Park"}
+                  </button>
+                {:else}
+                  <span class="text-textMuted">—</span>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </HealthTable>
+        <ListPreviewToggle total={mergedSessions.length} noun="sessions" bind:expanded={expanded.sessions} />
+        {#if procs?.sessions_truncated}
+          <p class="text-warn">More sessions are running than one scan describes; the counts above are a floor.</p>
+        {/if}
+        {#if parkOutcome}
+          <p class="text-textMuted" data-testid="host-load-park-outcome">{parkOutcome}</p>
+        {/if}
+      </div>
+    {/if}
+
+    <HostLoadLeases bind:this={leasesSection} bind:idle={idleReport} />
 
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-2" data-testid="host-load-steward">
       <div class="flex flex-wrap items-center justify-between gap-2">

@@ -118,6 +118,8 @@
   import HostLoadSection from "./health/HostLoadSection.svelte";
   import HealthSummaryCard from "./health/HealthSummaryCard.svelte";
   import GithubAlertsSection from "./health/GithubAlertsSection.svelte";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { sessionLedgerStore, terminalIncidentsState } from "../health/terminalIncidents";
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
   import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
   import HostReliefSection from "./health/HostReliefSection.svelte";
@@ -367,6 +369,14 @@
   let summary = $derived.by<HealthSummary | null>(() => {
     const current = report;
     if (!current) return null;
+    const tiState = $terminalIncidentsState;
+    const ledger = $sessionLedgerStore;
+    const hasTerminalIncidentsSummary =
+      (tiState.loaded && !tiState.readError) ||
+      tiState.incidents.length > 0 ||
+      ledger.offers.length > 0 ||
+      ledger.reconcile_pending === true;
+    const currentHostLoad = $hostLoadStatus;
     return summarizeHealth({
       report: current,
       dependabot,
@@ -384,6 +394,16 @@
             }
           : null,
       secrets: secretsReport,
+      terminalIncidents: hasTerminalIncidentsSummary
+        ? {
+            incidents: tiState.incidents.length,
+            offers: ledger.offers.length,
+            unreconciled: ledger.reconcile_pending === true,
+            loaded: tiState.loaded,
+            error: tiState.readError ?? tiState.watchError,
+          }
+        : undefined,
+      hostLoad: currentHostLoad ? { status: currentHostLoad } : undefined,
     });
   });
 
@@ -407,7 +427,7 @@
    * two conditional sections.
    */
   let renderedSections = $derived.by(() => {
-    const ids = new Set<string>();
+    const ids = new Set<string>(["terminal-incidents", "host-load"]);
     if (!report) return ids;
     ids.add("summary");
     if (plan || fixing) ids.add("plan");
@@ -758,6 +778,9 @@
         snapshot.codeScanning,
         snapshot.codeScanningRequestFailed,
       );
+    } catch (err) {
+      if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
+      actionError = reportPanelError("health", err);
     } finally {
       if (guard.isLive()) checkingGithub = false;
     }
@@ -1253,6 +1276,7 @@
       id="dependabot"
       report={dependabot}
       requestFailed={dependabotRequestFailed}
+      checking={checkingGithub}
       count={dependabotCount}
       tone={facetTone("dependabot")}
       noun="Dependabot alerts"
@@ -1265,6 +1289,7 @@
       id="code-scanning"
       report={codeScanning}
       requestFailed={codeScanningRequestFailed}
+      checking={checkingGithub}
       count={codeScanningCount}
       tone={facetTone("code-scanning")}
       noun="code scanning alerts"
@@ -1987,6 +2012,12 @@
               That is not the same as finding no unreferenced symbols.
             </div>
           </div>
+        {:else if deadSymbolsAvailable && deadSymbols.length === 0 && deadSymbolsIncomplete}
+          <div role="status" data-testid="dead-code-incomplete-empty" class="gp-notice" data-tone="unknown">
+            <div class="min-w-0 flex-1">
+              Dead-code analysis is incomplete ({deadSymbolsIncomplete}). No candidates were returned, which is not an all-clear.
+            </div>
+          </div>
         {:else if deadSymbolsAvailable && deadSymbols.length === 0 && !deadSymbolsIncomplete}
           {#if deadSymbolsTruncated}
             <div role="status" class="gp-notice" data-tone="warn">
@@ -2036,18 +2067,18 @@
           </div>
         {/if}
       </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
+
+    <TerminalIncidentsSection />
+
+    <!-- Machine-wide, not this repository's: the same readings under every
+         repository's Health, and still reachable with no repository open,
+         while scanning, or after a scan failure. -->
+    <HealthSection id="host-load" tone={facetTone("host-load")}>
+      <HostLoadSection />
+      <HostReliefSection />
+    </HealthSection>
   </PageBody>
 </div>

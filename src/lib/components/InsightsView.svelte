@@ -38,7 +38,7 @@
 </script>
 
 <div class="flex-1 flex flex-col min-h-0">
-  <div class="shrink-0 px-4 py-1.5 flex items-center gap-2 bg-surface/40">
+  <div data-insights-tools-bar class="shrink-0 px-4 py-1.5 flex flex-wrap items-center gap-1.5">
     <span class="text-micro text-textMuted">Provenance &amp; MCP:</span>
     <button
       type="button"
@@ -62,7 +62,7 @@
     </button>
   </div>
   {#if toolsMode !== "closed"}
-    <div class="shrink-0 p-3 bg-surface/60">
+    <div data-insights-tools-drawer class="shrink-0 px-4 pb-3">
       <LazyView load={loadSearchInspector} name="Search & MCP Inspector" props={{ initialTab: toolsMode }} />
     </div>
   {/if}

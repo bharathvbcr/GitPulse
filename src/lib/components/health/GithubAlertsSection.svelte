@@ -54,6 +54,8 @@
      * justifies telling the reader to install one.
      */
     requestFailed,
+    /** Whether a GitHub alerts fetch is currently in flight. */
+    checking = false,
     /** How many alerts the report carries, with the truncation disclosed. */
     count,
     tone = null,
@@ -71,6 +73,7 @@
     id: string;
     report: AlertsReport | null;
     requestFailed: boolean;
+    checking?: boolean;
     count: SectionCount;
     tone?: HealthTone | null;
     noun: string;
@@ -103,15 +106,23 @@
 
 <HealthSection {id} count={empty ? null : count} {tone}>
   {#if !report}
-    <!-- Not checked is not "none": the notice is the unknown tone, drawn
-         dashed, so it cannot be mistaken for a clean result. -->
-    <div role="status" class="gp-notice" data-tone="unknown">
-      <div class="min-w-0 flex-1">
-        Not checked. Use <span class="font-medium">Check GitHub alerts</span>
-        above to fetch them — no result has been loaded for this repository, which is
-        not the same as there being none.
+    {#if checking}
+      <div role="status" data-testid="github-alerts-loading" class="gp-notice" data-tone="unknown">
+        <div class="min-w-0 flex-1">
+          Checking {noun}…
+        </div>
       </div>
-    </div>
+    {:else}
+      <!-- Not checked is not "none": the notice is the unknown tone, drawn
+           dashed, so it cannot be mistaken for a clean result. -->
+      <div role="status" class="gp-notice" data-tone="unknown">
+        <div class="min-w-0 flex-1">
+          Not checked. Use <span class="font-medium">Check GitHub alerts</span>
+          above to fetch them — no result has been loaded for this repository, which is
+          not the same as there being none.
+        </div>
+      </div>
+    {/if}
   {:else if report.error}
     {@const failure = describeFailure({ verb: "fetch", object: noun }, report.error)}
     <div role="alert" class="gp-notice" data-tone="warn">

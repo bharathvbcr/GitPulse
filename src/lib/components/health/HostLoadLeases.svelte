@@ -1,11 +1,11 @@
 <script lang="ts">
   /**
-   * Build slots and idle sessions in Health (`docs/LOAD_GOVERNOR.md`, card 1d).
+   * Build slots and idle-session summary in Health (`docs/LOAD_GOVERNOR.md`, card 1d).
    *
    * Reads the lease directory and the activity classifier while it is on
-   * screen. Nothing here writes except Park, which is one click here and then a
-   * Yes in a system dialog this page cannot answer; the backend checks the
-   * session again before and after that dialog.
+   * screen. Both reads settle independently so a failure in one never hides
+   * the other, and the idle report feeds the unified Agent sessions table in
+   * `HostLoadSection.svelte`.
    */
   import { onDestroy, onMount } from "svelte";
   import { keyedList } from "../../ui/eachKeys";
@@ -13,19 +13,14 @@
   import {
     loadIdleReport,
     loadLeaseStatus,
-    parkSession,
     type IdleReport,
     type LeaseStatus,
   } from "../../stores/hostLoadStore";
-  import { bytes } from "../../health/hostLoad";
   import {
-    activityLine,
     capacityLine,
-    footprintOf,
     holderCells,
     missesLine,
     overflowLine,
-    parkOffered,
     unleasedLine,
     waiterCells,
   } from "../../health/leases";
@@ -48,28 +43,41 @@
     { label: "Session" },
     { label: "Waiting" },
   ]);
-  const IDLE_COLUMNS = Object.freeze([
-    { label: "Agent" },
-    { label: "Directory" },
-    { label: "Memory" },
-    { label: "State" },
-    { label: "Action", hideLabel: true, width: "w-24" },
-  ]);
 
-  let leases = $state<LeaseStatus | null>(null);
-  let idle = $state<IdleReport | null>(null);
-  let error = $state<FailureCopy | null>(null);
-  let parking = $state<string | null>(null);
-  let outcome = $state("");
+  let {
+    leases = $bindable<LeaseStatus | null>(null),
+    idle = $bindable<IdleReport | null>(null),
+    leasesError = $bindable<FailureCopy | null>(null),
+    idleError = $bindable<FailureCopy | null>(null),
+    loaded = $bindable(false),
+  }: {
+    leases?: LeaseStatus | null;
+    idle?: IdleReport | null;
+    leasesError?: FailureCopy | null;
+    idleError?: FailureCopy | null;
+    loaded?: boolean;
+  } = $props();
+
   let stopRefresh: (() => void) | null = null;
 
-  async function refresh() {
-    try {
-      [leases, idle] = await Promise.all([loadLeaseStatus(), loadIdleReport()]);
-      error = null;
-    } catch (cause) {
-      error = describeFailure({ verb: "read", object: "build slots" }, cause);
+  export async function refresh() {
+    const [leasesResult, idleResult] = await Promise.allSettled([
+      loadLeaseStatus(),
+      loadIdleReport(),
+    ]);
+    if (leasesResult.status === "fulfilled") {
+      leases = leasesResult.value;
+      leasesError = null;
+    } else {
+      leasesError = describeFailure({ verb: "read", object: "build slots" }, leasesResult.reason);
     }
+    if (idleResult.status === "fulfilled") {
+      idle = idleResult.value;
+      idleError = null;
+    } else {
+      idleError = describeFailure({ verb: "read", object: "idle sessions" }, idleResult.reason);
+    }
+    loaded = true;
   }
 
   onMount(() => {
@@ -79,24 +87,22 @@
   onDestroy(() => {
     stopRefresh?.();
   });
-
-  async function park(terminalSession: string) {
-    parking = terminalSession;
-    outcome = "";
-    try {
-      outcome = await parkSession(terminalSession);
-    } catch (cause) {
-      outcome = cause instanceof Error ? cause.message : String(cause);
-    } finally {
-      parking = null;
-      void refresh();
-    }
-  }
 </script>
 
 <div class="space-y-2" data-testid="host-load-leases">
-  {#if error}
-    <p class="text-warn">{error.headline}{#if error.detail} {error.detail}{/if}</p>
+  {#if !loaded && !leases && !idle && !leasesError && !idleError}
+    <p role="status" class="text-textMuted" data-testid="host-load-leases-loading">
+      Reading build slots and session activity…
+    </p>
+  {/if}
+
+  {#if leasesError}
+    <div role="alert" class="gp-notice" data-tone="warn" data-testid="host-load-leases-fetch-error">
+      <div class="min-w-0 flex-1">
+        <span class="font-medium">{leasesError.headline}</span>
+        {#if leasesError.detail} {leasesError.detail}{/if}
+      </div>
+    </div>
   {/if}
 
   {#if leases}
@@ -152,6 +158,15 @@
     </p>
   {/if}
 
+  {#if idleError}
+    <div role="alert" class="gp-notice" data-tone="warn" data-testid="host-load-idle-fetch-error">
+      <div class="min-w-0 flex-1">
+        <span class="font-medium">{idleError.headline}</span>
+        {#if idleError.detail} {idleError.detail}{/if}
+      </div>
+    </div>
+  {/if}
+
   {#if idle}
     <h4 class="gp-label">Idle sessions</h4>
     {#if idle.error}
@@ -164,42 +179,11 @@
       </p>
     {/if}
     {#if idle.sessions.length > 0}
-      <HealthTable caption="Agent sessions and whether they are idle" columns={IDLE_COLUMNS}>
-        {#each idle.sessions as session (`${session.pid}:${session.start_us}`)}
-          <tr>
-            <td class="px-3 py-1.5 text-textPrimary">{session.kind}</td>
-            <td class="px-3 py-1.5 font-mono text-textMuted break-all">{session.cwd ?? "unknown"}</td>
-            <td class="px-3 py-1.5 text-textMuted">{footprintOf(session, bytes)}</td>
-            <td class="px-3 py-1.5 text-textMuted">
-              {activityLine(session)}
-              {#if session.activity.state === "idle" && session.park_blocked}
-                <span class="block">Cannot be parked: {session.park_blocked}.</span>
-              {/if}
-            </td>
-            <td class="px-3 py-1.5">
-              {#if parkOffered(session, idle)}
-                <button
-                  type="button"
-                  class="gp-btn"
-                  disabled={parking !== null}
-                  onclick={() => session.terminal_session && void park(session.terminal_session)}
-                  data-testid="host-load-park"
-                >
-                  {parking === session.terminal_session ? "Parking" : "Park"}
-                </button>
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </HealthTable>
       <p class="text-textMuted">
         Park is offered once a session has been idle for {Math.round(idle.park_after_s / 60)} min. It closes the
         terminal after you confirm in a system dialog, and keeps the conversation so Resume can reopen it. Nothing
         is parked on its own.
       </p>
-    {/if}
-    {#if outcome}
-      <p class="text-textMuted" data-testid="host-load-park-outcome">{outcome}</p>
     {/if}
   {/if}
 </div>

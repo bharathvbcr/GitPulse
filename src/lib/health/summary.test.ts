@@ -488,3 +488,141 @@ describe("summarizeHealth — every facet has a jump target", () => {
     }
   });
 });
+
+describe("summarizeHealth — optional machine-wide facets", () => {
+  const healthyHostStatus = (overrides: Record<string, unknown> = {}) =>
+    ({
+      platform: "governed",
+      role: "writer",
+      sensor: { state: "fresh", age_ms: 100, level: "normal", enabled: true, reason: null },
+      pressure: "normal",
+      governor: {
+        verdict: {
+          admit: true,
+          shed: { background: false, reactive: false, cause: null },
+          reason: "healthy",
+          tier: "clear",
+          binding: null,
+          sensor: "fresh",
+          age_ms: 100,
+          message: "Host is clear.",
+          warnings: [],
+        },
+        refusing_for_s: null,
+        notice: false,
+        largest_foreign: null,
+        override_remaining_s: null,
+      },
+      ...overrides,
+    }) as never;
+
+  it("includes Terminal incidents and Host load jump facets and preserves clearClaimable when both are clear", () => {
+    const summary = summarizeHealth(
+      cleanInput({
+        terminalIncidents: { incidents: 0, offers: 0, loaded: true },
+        hostLoad: { status: healthyHostStatus() },
+      }),
+    );
+    expect(summary.clearClaimable).toBe(true);
+    expect(summary.tone).toBe("clear");
+    expect(summary.caveats).toEqual([]);
+    expect(summary.facets.find((f) => f.id === "terminal-incidents")).toMatchObject({
+      label: "Terminal incidents",
+      value: "clear",
+      tone: "clear",
+    });
+    expect(summary.facets.find((f) => f.id === "host-load")).toMatchObject({
+      label: "Host load",
+      value: "normal",
+      tone: "clear",
+    });
+  });
+
+  it.each<[string, Partial<HealthSummaryInput>, string, HealthTone]>([
+    [
+      "terminal incidents are still loading",
+      { terminalIncidents: { incidents: 0, offers: 0, loaded: false } },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "terminal incidents failed to read",
+      { terminalIncidents: { incidents: 0, offers: 0, loaded: true, error: "ipc failed" } },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "session ledger is unreconciled",
+      { terminalIncidents: { incidents: 0, offers: 0, loaded: true, unreconciled: true } },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "external terminal incidents occurred",
+      { terminalIncidents: { incidents: 2, offers: 0, loaded: true } },
+      "terminal-incidents",
+      "warn",
+    ],
+    [
+      "interrupted terminal sessions can be reopened",
+      { terminalIncidents: { incidents: 0, offers: 2, loaded: true } },
+      "terminal-incidents",
+      "note",
+    ],
+    [
+      "host load has not been read",
+      { hostLoad: { status: null } },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "host load failed to read",
+      { hostLoad: { status: null, error: "sampler timed out" } },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "host load sensor is switched off",
+      {
+        hostLoad: {
+          status: healthyHostStatus({
+            sensor: { state: "dead", age_ms: null, level: null, enabled: false, reason: null },
+          }),
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "host load is elevated",
+      {
+        hostLoad: {
+          status: healthyHostStatus({
+            sensor: { state: "fresh", age_ms: 100, level: "warn", enabled: true, reason: null },
+          }),
+        },
+      },
+      "host-load",
+      "warn",
+    ],
+    [
+      "host load is severe",
+      {
+        hostLoad: {
+          status: healthyHostStatus({
+            sensor: { state: "fresh", age_ms: 100, level: "critical", enabled: true, reason: null },
+          }),
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+  ])("refuses an all-clear when %s", (_why, override, id, expectedTone) => {
+    const summary = summarizeHealth(cleanInput(override));
+    expect(summary.clearClaimable).toBe(false);
+    const f = summary.facets.find((item) => item.id === id)!;
+    expect(f.tone).toBe(expectedTone);
+    expect(f.caveat?.trim().length).toBeGreaterThan(0);
+    expect(summary.caveats).toContain(f.caveat);
+  });
+});

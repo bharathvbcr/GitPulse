@@ -4,9 +4,17 @@ import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import HostLoadSection from "./HostLoadSection.svelte";
-import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
+import HostLoadLeases from "./HostLoadLeases.svelte";
+import { hostLoadStatusFixture, procViewFixture } from "../../../../harness/hostLoadFixture";
 import { bytes, execLatencyLine } from "../../health/hostLoad";
-import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
+import { mergeAgentSessions } from "../../health/leases";
+import {
+  hostLoadStatus,
+  refreshHostLoad,
+  resetHostLoadForTests,
+  type IdleReport,
+  type LeaseStatus,
+} from "../../stores/hostLoadStore";
 import {
   DEFAULT_MANVI_STEWARD_SETTINGS,
   isMasterStewardEnabled,
@@ -423,5 +431,163 @@ describe("HostLoadSection refresh while a read is slow", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("HostLoadSection states, replay caveat, and merged Agent sessions table", () => {
+  const idleFixture = (overrides: Partial<IdleReport> = {}): IdleReport => ({
+    sessions: [
+      {
+        terminal_session: "term-1",
+        kind: "claude",
+        pid: 1201,
+        start_us: 1000,
+        cwd: "/Users/fixture/code/alpha",
+        footprint: { status: "value", value: 300 * 1024 * 1024 },
+        activity: { state: "idle", since_ms: 4_000_000, why: "waiting at prompt" },
+        park_blocked: null,
+      },
+      {
+        terminal_session: "term-unmatched",
+        kind: "codex",
+        pid: 9999,
+        start_us: 9999,
+        cwd: "/Users/fixture/code/unmatched",
+        footprint: { status: "value", value: 120 * 1024 * 1024 },
+        activity: { state: "idle", since_ms: 4_200_000, why: "waiting at prompt" },
+        park_blocked: null,
+      },
+    ],
+    idle: 2,
+    unknown: 0,
+    idle_after_s: 900,
+    park_after_s: 3600,
+    error: null,
+    ...overrides,
+  });
+
+  const leaseFixture = (): LeaseStatus => ({
+    on: true,
+    configured: 4,
+    capacity: { configured: 4, slots: 4, refuses: false, tier: "clear", note: null },
+    holders: [],
+    overflow: null,
+    queue: [],
+    unreadable: [],
+    error: null,
+    links_missing: null,
+    misses: 0,
+    misses_truncated: false,
+    misses_error: null,
+    unleased_running: 0,
+    unleased_error: null,
+    now_mono_ns: 1_000_000,
+  });
+
+  it("gates Reading host load on !status && !error and renders an inline Retry button on initial failure", () => {
+    const loadingBody = render(HostLoadSection).body;
+    expect(loadingBody).toContain('data-testid="host-load-loading"');
+    expect(loadingBody).toContain("Reading host load…");
+    expect(loadingBody).not.toContain('data-testid="host-load-retry"');
+
+    const failedBody = render(HostLoadSection, {
+      props: {
+        error: { headline: "Couldn't read host load.", detail: "Sampler IPC refused.", retryLabel: "Try again" },
+      },
+    }).body;
+    expect(failedBody).toContain('data-testid="host-load-error"');
+    expect(failedBody).toContain('data-testid="host-load-retry"');
+    expect(failedBody).not.toContain("Reading host load…");
+  });
+
+  it("shows the replay-verification caveat only when no live memory-pressure event has been observed", async () => {
+    const calm = hostLoadStatusFixture();
+    vi.mocked(invoke).mockResolvedValueOnce(calm);
+    await refreshHostLoad();
+    expect(render(HostLoadSection).body).toContain('data-testid="host-load-replay-caveat"');
+
+    const pressured = hostLoadStatusFixture();
+    pressured.sensor.level = "warn";
+    vi.mocked(invoke).mockResolvedValueOnce(pressured);
+    await refreshHostLoad();
+    expect(render(HostLoadSection).body).not.toContain('data-testid="host-load-replay-caveat"');
+  });
+
+  it("merges process and idle sessions into one Agent sessions table with small Park buttons and preserves rows on idle failure", async () => {
+    const status = hostLoadStatusFixture();
+    status.procs = procViewFixture([
+      { status: "value", value: 2 * 1024 * 1024 },
+      { status: "value", value: 0 },
+      { status: "value", value: 0 },
+    ]);
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    // Even when idleReport is null (idle read failed), all live process rows render.
+    const withoutIdle = render(HostLoadSection, { props: { idleReport: null } }).body;
+    expect(withoutIdle).toContain('data-testid="host-load-agent-sessions"');
+    expect(withoutIdle).toContain("1201");
+    expect(withoutIdle).toContain("1202");
+    expect(withoutIdle).toContain("1203");
+    expect(withoutIdle).not.toContain("Agent sessions and whether they are idle");
+
+    // When idleReport arrives, matched rows merge by pid:start_us and unmatched idle rows keep their Park button.
+    const firstProc = status.procs.sessions[0];
+    const idle = idleFixture({
+      sessions: [
+        {
+          ...idleFixture().sessions[0],
+          pid: firstProc.pid,
+          start_us: firstProc.start_us,
+        },
+        idleFixture().sessions[1],
+      ],
+    });
+    const merged = mergeAgentSessions(status.procs.sessions, idle.sessions);
+    expect(merged).toHaveLength(status.procs.sessions.length + 1);
+    expect(merged.find((r) => r.key === `${firstProc.pid}:${firstProc.start_us}`)?.idle?.terminal_session).toBe("term-1");
+    expect(merged.find((r) => r.key === "9999:9999")?.write_rate).toBeNull();
+
+    const withIdle = render(HostLoadSection, { props: { idleReport: idle } }).body;
+    expect(withIdle).toContain('data-testid="host-load-agent-sessions"');
+    expect(withIdle).toContain("9999");
+    expect(withIdle).toMatch(/data-size="sm"[^>]*data-testid="host-load-park"/);
+    expect(withIdle).not.toContain("Agent sessions and whether they are idle");
+  });
+
+  it("renders HostLoadLeases loading, partial failure, and separate alert notices using Promise.allSettled", () => {
+    const leasesSource = readFileSync(new URL("./HostLoadLeases.svelte", import.meta.url), "utf8");
+    expect(leasesSource).toContain("Promise.allSettled([");
+    expect(leasesSource).not.toContain("Promise.all([");
+
+    const loadingBody = render(HostLoadLeases).body;
+    expect(loadingBody).toContain('data-testid="host-load-leases-loading"');
+    expect(loadingBody).toContain("Reading build slots and session activity…");
+
+    const idleFailedBody = render(HostLoadLeases, {
+      props: {
+        loaded: true,
+        leases: leaseFixture(),
+        idle: null,
+        leasesError: null,
+        idleError: { headline: "Couldn't read idle sessions.", detail: "classifier busy", retryLabel: "Try again" },
+      },
+    }).body;
+    expect(idleFailedBody).toContain('data-testid="host-load-lease-capacity"');
+    expect(idleFailedBody).toContain('data-testid="host-load-idle-fetch-error"');
+    expect(idleFailedBody).toContain('role="alert"');
+    expect(idleFailedBody).not.toContain('data-testid="host-load-leases-loading"');
+
+    const leasesFailedBody = render(HostLoadLeases, {
+      props: {
+        loaded: true,
+        leases: null,
+        idle: idleFixture({ sessions: [] }),
+        leasesError: { headline: "Couldn't read build slots.", detail: "permission denied", retryLabel: "Try again" },
+        idleError: null,
+      },
+    }).body;
+    expect(leasesFailedBody).toContain('data-testid="host-load-leases-fetch-error"');
+    expect(leasesFailedBody).toContain('data-testid="host-load-idle-summary"');
   });
 });

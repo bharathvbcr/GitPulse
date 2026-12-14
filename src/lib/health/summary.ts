@@ -39,6 +39,7 @@ import type {
 import type { CodeintelStatus } from "../codeintel/types";
 import { verdict as secretsVerdict } from "../secrets/summary";
 import type { SecretsReport } from "../secrets/types";
+import type { HostLoadStatus } from "../stores/hostLoadStore";
 
 /**
  * How a facet reads, worst last.
@@ -108,6 +109,26 @@ export interface DeadCodeSummaryInput {
   walkIncomplete: string | null;
 }
 
+export interface TerminalIncidentsSummaryInput {
+  /** Number of external terminal incidents recorded since Waylode started. */
+  incidents: number;
+  /** Number of durable session-ledger offers waiting to be reopened or dismissed. */
+  offers: number;
+  /** Whether the session ledger is still reconciling after startup. */
+  unreconciled?: boolean;
+  /** Whether initial incident loading has completed. */
+  loaded?: boolean;
+  /** Read or watch error if incident loading failed. */
+  error?: string | null;
+}
+
+export interface HostLoadSummaryInput {
+  /** Current host-load status snapshot, or null when not yet read. */
+  status: HostLoadStatus | null;
+  /** Read error if host-load status failed to load. */
+  error?: string | null;
+}
+
 export interface HealthSummaryInput {
   report: DepsHealthReport;
   dependabot: DependabotReport | null;
@@ -119,6 +140,10 @@ export interface HealthSummaryInput {
    * which reads as "not scanned", never as no secrets.
    */
   secrets: SecretsReport | null;
+  /** Optional machine-wide terminal incidents summary for jump-chip rendering. */
+  terminalIncidents?: TerminalIncidentsSummaryInput | null;
+  /** Optional machine-wide host-load summary for jump-chip rendering. */
+  hostLoad?: HostLoadSummaryInput | null;
 }
 
 /** Advisory severity, as a tone. Shares `normalizeSeverity` with the badges. */
@@ -418,6 +443,123 @@ function deadCodeFacet(
   };
 }
 
+function terminalIncidentsFacet(input: TerminalIncidentsSummaryInput): HealthFacet {
+  const id = "terminal-incidents";
+  const label = "Terminal incidents";
+  if (input.error?.trim()) {
+    return {
+      id,
+      label,
+      value: "unavailable",
+      tone: "unknown",
+      caveat: `Terminal incidents couldn't be read: ${input.error.trim()}.`,
+    };
+  }
+  if (input.loaded === false) {
+    return {
+      id,
+      label,
+      value: "checking",
+      tone: "unknown",
+      caveat: "Terminal incident history has not finished loading yet.",
+    };
+  }
+  if (input.unreconciled) {
+    return {
+      id,
+      label,
+      value: "reconciling",
+      tone: "unknown",
+      caveat: "Interrupted terminal sessions are still being reconciled.",
+    };
+  }
+  if (input.incidents > 0) {
+    return {
+      id,
+      label,
+      value: `${input.incidents} ${input.incidents === 1 ? "incident" : "incidents"}`,
+      tone: "warn",
+      caveat: `${input.incidents} external terminal ${input.incidents === 1 ? "incident was" : "incidents were"} recorded since Waylode started.`,
+    };
+  }
+  if (input.offers > 0) {
+    return {
+      id,
+      label,
+      value: `${input.offers} to reopen`,
+      tone: "note",
+      caveat: `${input.offers} interrupted terminal ${input.offers === 1 ? "session can" : "sessions can"} be reopened or dismissed.`,
+    };
+  }
+  return { id, label, value: "clear", tone: "clear" };
+}
+
+function hostLoadFacet(input: HostLoadSummaryInput): HealthFacet {
+  const id = "host-load";
+  const label = "Host load";
+  if (input.error?.trim()) {
+    return {
+      id,
+      label,
+      value: "unavailable",
+      tone: "unknown",
+      caveat: `Host load couldn't be read: ${input.error.trim()}.`,
+    };
+  }
+  const status = input.status;
+  if (!status) {
+    return {
+      id,
+      label,
+      value: "not read",
+      tone: "unknown",
+      caveat: "Host load status has not been read yet.",
+    };
+  }
+  if (status.sensor.enabled === false) {
+    return {
+      id,
+      label,
+      value: "switched off",
+      tone: "unknown",
+      caveat: "Host load monitoring is switched off in Settings.",
+    };
+  }
+  if (
+    status.platform === "unavailable" ||
+    status.sensor.state === "dead" ||
+    status.sensor.level === null
+  ) {
+    const why = status.sensor.reason?.trim() || "sensor unavailable";
+    return {
+      id,
+      label,
+      value: "unavailable",
+      tone: "unknown",
+      caveat: `Host load sensor couldn't be read: ${why}.`,
+    };
+  }
+  if (status.governor.verdict.tier === "severe" || status.sensor.level === "critical") {
+    return {
+      id,
+      label,
+      value: "critical",
+      tone: "critical",
+      caveat: status.governor.verdict.message?.trim() || "Host memory or resource pressure is severe.",
+    };
+  }
+  if (status.governor.verdict.tier === "elevated" || status.sensor.level === "warn") {
+    return {
+      id,
+      label,
+      value: "elevated",
+      tone: "warn",
+      caveat: status.governor.verdict.message?.trim() || "Host memory or resource pressure is elevated.",
+    };
+  }
+  return { id, label, value: "normal", tone: "clear" };
+}
+
 const HEADLINE_PREFIX: Readonly<Record<HealthTone, string>> = Object.freeze({
   critical: "Action needed",
   warn: "Review",
@@ -434,7 +576,16 @@ const HEADLINE_PREFIX: Readonly<Record<HealthTone, string>> = Object.freeze({
  * reader cannot be told two different things about one scan.
  */
 export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
-  const { report, dependabot, codeScanning, codegraph, deadCode, secrets } = input;
+  const {
+    report,
+    dependabot,
+    codeScanning,
+    codegraph,
+    deadCode,
+    secrets,
+    terminalIncidents,
+    hostLoad,
+  } = input;
 
   const facets: HealthFacet[] = [
     vulnerabilityFacet(report),
@@ -445,6 +596,13 @@ export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
     outdatedFacet(report),
     deadCodeFacet(codegraph, deadCode),
   ];
+
+  if (terminalIncidents != null) {
+    facets.push(terminalIncidentsFacet(terminalIncidents));
+  }
+  if (hostLoad != null) {
+    facets.push(hostLoadFacet(hostLoad));
+  }
 
   const tone = worstTone(facets.map((facet) => facet.tone));
 

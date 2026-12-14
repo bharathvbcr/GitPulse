@@ -1,7 +1,39 @@
+import { writable, type Readable } from "svelte/store";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 import { INCIDENT_EVENT, parseIncident, type TerminalIncident } from "../terminal/incident";
+
+export interface TerminalIncidentsState {
+  incidents: TerminalIncident[];
+  loaded: boolean;
+  readError: string | null;
+  watchError: string | null;
+}
+
+const INITIAL_TERMINAL_INCIDENTS_STATE: TerminalIncidentsState = {
+  incidents: [],
+  loaded: false,
+  readError: null,
+  watchError: null,
+};
+
+const terminalIncidentsWritable = writable<TerminalIncidentsState>({
+  ...INITIAL_TERMINAL_INCIDENTS_STATE,
+});
+
+/** Live terminal-incident state published by TerminalIncidentsSection for Health summary facets. */
+export const terminalIncidentsState: Readable<TerminalIncidentsState> = {
+  subscribe: terminalIncidentsWritable.subscribe,
+};
+
+export function setTerminalIncidentsState(next: TerminalIncidentsState): void {
+  terminalIncidentsWritable.set(next);
+}
+
+export function resetTerminalIncidentsStateForTests(): void {
+  terminalIncidentsWritable.set({ ...INITIAL_TERMINAL_INCIDENTS_STATE });
+}
 
 export {
   describeEndState,

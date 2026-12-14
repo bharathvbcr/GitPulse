@@ -21,6 +21,7 @@
     reopenableOffers,
     topLevelOffers,
     sessionLedgerStore,
+    setTerminalIncidentsState,
     subscribeSessionLedger,
     watchTerminalIncidents,
     type SessionLedgerOffer,
@@ -32,14 +33,31 @@
    * Terminal sessions that died together from a signal GitPulse did not send,
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
+  let {
+    readError = $bindable<string | null>(null),
+    watchError = $bindable<string | null>(null),
+    loaded = $bindable(false),
+  }: {
+    readError?: string | null;
+    watchError?: string | null;
+    loaded?: boolean;
+  } = $props();
+
   let incidents = $state<TerminalIncident[]>([]);
-  let loadError = $state<string | null>(null);
-  let loaded = $state(false);
   let expanded = $state(false);
   let ledgerExpanded = $state(false);
   let reopeningRowId = $state<string | null>(null);
   let reopeningAll = $state(false);
   let ledgerRowErrors = $state<Record<string, string>>({});
+
+  function syncSummaryState() {
+    setTerminalIncidentsState({
+      incidents,
+      loaded,
+      readError,
+      watchError,
+    });
+  }
 
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
@@ -100,29 +118,42 @@
     // Live events that arrive while the first read is in flight must survive it.
     void watchTerminalIncidents((incident) => {
       incidents = mergeIncident(incidents, incident);
+      syncSummaryState();
     })
-      .then((stop) => listeners.track(stop))
+      .then((stop) => {
+        watchError = null;
+        listeners.track(stop);
+        syncSummaryState();
+      })
       .catch((cause) => {
-        loadError = failureLine("watch", "terminal incidents", cause);
+        watchError = failureLine("watch", "terminal incidents", cause);
+        syncSummaryState();
       });
     loadTerminalIncidents()
       .then((rows) => {
+        readError = null;
         incidents = rows.reduce((merged, row) => mergeIncident(merged, row), incidents);
       })
       .catch((cause) => {
-        loadError = failureLine("read", "terminal incidents", cause);
+        readError = failureLine("read", "terminal incidents", cause);
       })
       .finally(() => {
         loaded = true;
+        syncSummaryState();
       });
     return () => listeners.dispose();
   });
 </script>
 
 <HealthSection id="terminal-incidents">
-  {#if loadError}
-    <div role="alert" class="gp-notice" data-tone="unknown">
-      <div class="min-w-0 flex-1">{loadError}</div>
+  {#if readError}
+    <div role="alert" class="gp-notice" data-tone="unknown" data-testid="terminal-incidents-read-error">
+      <div class="min-w-0 flex-1">{readError}</div>
+    </div>
+  {/if}
+  {#if watchError}
+    <div role="alert" class="gp-notice" data-tone="unknown" data-testid="terminal-incidents-watch-error">
+      <div class="min-w-0 flex-1">{watchError}</div>
     </div>
   {/if}
   {#if ledgerUnreconciled}
@@ -143,7 +174,7 @@
             disabled={reopeningAll}
             onclick={() => void handleReopenAll()}
           >
-            <RotateCw size={12} /> {reopenBannerHeading(ledgerReopenable.length)}
+            <RotateCw size={12} /> {reopeningAll ? "Reopening…" : "Reopen all"}
           </button>
         {/if}
       </div>
@@ -157,7 +188,7 @@
                   <span class="font-medium text-textPrimary">
                     {offer.end_state === "unreadable" ? "Corrupt ledger entry" : launcherLabel(offer.launcher as LauncherKind)}
                   </span>
-                  <span class="gp-chip" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
+                  <span class="gp-chip" data-kind="label" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
                     {describeEndState(offer.end_state, offer.signal)}
                   </span>
                   {#if offer.launcher === "shell"}
@@ -234,7 +265,11 @@
       {/each}
     </ul>
     <ListPreviewToggle total={incidents.length} noun="incidents" bind:expanded />
-  {:else if loaded && !loadError && ledgerOffers.length === 0 && !ledgerUnreconciled}
+  {:else if !loaded && !readError && ledgerOffers.length === 0 && !ledgerUnreconciled}
+    <p role="status" class="text-meta text-textMuted" data-testid="terminal-incidents-loading">
+      Checking terminal incidents…
+    </p>
+  {:else if loaded && !readError && ledgerOffers.length === 0 && !ledgerUnreconciled}
     <EmptyState
       icon={ShieldCheck}
       title="No terminal sessions ended from outside"
