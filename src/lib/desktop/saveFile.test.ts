@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 const invokeMock = vi.hoisted(() => vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>());
 vi.mock("../ipc/invoke", () => ({ invoke: invokeMock }));
 
-import { anchorDownload, saveExport, type SaveRequest } from "./saveFile";
+import { anchorDownload, exportCommitPatch, saveExport, type SaveRequest } from "./saveFile";
 
 const theme: SaveRequest = { kind: "theme", fileName: "Dusk.json", data: '{"schema":"gitpulse-theme/1"}' };
 
@@ -74,7 +74,8 @@ describe("saveExport without a native shell", () => {
     const { downloads, download } = recorder();
     await saveExport({ kind: "pulse_card", fileName: "r-pulse-card.svg", data: "<svg/>" }, { native: false, download });
     await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: "$ ls" }, { native: false, download });
-    expect(downloads.map((d) => d.blob.type)).toEqual(["image/svg+xml", "text/plain"]);
+    await saveExport({ kind: "patch", fileName: "changes.patch", data: "diff --git a/a b/a\n" }, { native: false, download });
+    expect(downloads.map((d) => d.blob.type)).toEqual(["image/svg+xml", "text/plain", "text/x-patch"]);
   });
 
   it("without a Tauri runtime the default is the browser path", async () => {
@@ -126,6 +127,7 @@ describe("the exports route through saveExport", () => {
     theme: read("../components/ThemeFileSettings.svelte"),
     pulse: read("../components/pulse/PulseExportModal.svelte"),
     terminal: read("../components/TerminalSession.svelte"),
+    diff: read("../components/DiffViewer.svelte"),
   };
 
   it("no export builds its own download anchor", () => {
@@ -140,6 +142,7 @@ describe("the exports route through saveExport", () => {
     expect(sources.theme).toContain('saveExport({ kind: "theme"');
     expect(sources.pulse).toMatch(/saveExport\(\{\s*kind: "pulse_card"/);
     expect(sources.terminal).toContain('saveExport({ kind: "terminal_output"');
+    expect(sources.diff).toContain('saveExport({ kind: "patch"');
   });
 
   it("a cancelled save says nothing, and a failure is described", () => {
@@ -149,5 +152,23 @@ describe("the exports route through saveExport", () => {
       expect(source).not.toContain('outcome.status === "cancelled"');
       expect(source).toMatch(/describeFailure\(\{ verb: "save", object: "the (theme|card)" \}, error\)/);
     }
+  });
+});
+
+describe("exportCommitPatch", () => {
+  it("invokes cmd_export_commit_patch and returns saved or cancelled", async () => {
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValueOnce("0001-feat.patch");
+    const saved = await exportCommitPatch("/repo", "abcdef123456", "0001-feat.patch");
+    expect(invokeMock).toHaveBeenCalledWith("cmd_export_commit_patch", {
+      repoPath: "/repo",
+      commitId: "abcdef123456",
+      suggestedName: "0001-feat.patch",
+    });
+    expect(saved).toEqual({ status: "saved", fileName: "0001-feat.patch" });
+
+    invokeMock.mockResolvedValueOnce(null);
+    const cancelled = await exportCommitPatch("/repo", "abcdef123456");
+    expect(cancelled).toEqual({ status: "cancelled" });
   });
 });

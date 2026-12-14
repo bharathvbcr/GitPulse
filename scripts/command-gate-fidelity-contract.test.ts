@@ -297,6 +297,22 @@ describe("the command gate judges the command that actually runs", () => {
     expect(fnBody(PRODUCTION_WRITER, "stash_save_with")).toContain("options.argv(message)");
   });
 
+  it("patch import shares import_patch_argv with the gate and gates before invoking git", () => {
+    const cmdBody = fnBody(PRODUCTION_COMMANDS, "cmd_import_patch");
+    expect(cmdBody, "cmd_import_patch must exist").not.toBeNull();
+    expect(cmdBody).toContain("read_patch_bounded(&path)?");
+    expect(cmdBody).toContain("GitWriter::import_patch_argv(mode)");
+    expect(cmdBody).toContain("let policy = guard(&repo_path, &argv)?;");
+    expect(cmdBody).toContain("GitWriter::import_patch(&repo_path, mode, &bytes)?");
+    expect(cmdBody!.indexOf("guard(&repo_path, &argv)?")).toBeLessThan(
+      cmdBody!.indexOf("GitWriter::import_patch(&repo_path, mode, &bytes)?"),
+    );
+    const writerBody = fnBody(PRODUCTION_WRITER, "import_patch");
+    expect(writerBody, "GitWriter::import_patch must exist").not.toBeNull();
+    expect(writerBody).toContain("Self::import_patch_argv(mode)");
+    expect(writerBody).toContain("git_with_stdin(&repo, &argv[1..], patch_bytes)");
+  });
+
   it.each(literalArgvCommands().compared.map((c) => [c.name, c] as const))(
     "%s declares no flag its writer never passes",
     (_name, command) => {

@@ -379,6 +379,20 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
+    { id: "apply_patch", label: "Apply patch…", description: "Apply a .patch or .diff file to the working tree (git apply --3way)", keywords: "patch diff import apply 3way working tree", category: "Git actions", icon: Download, closeBefore: true, disabledReason: worktree, action: async () => {
+      const outcome = await repoStore.importPatch("working_tree", target);
+      if (outcome.ok && outcome.output !== null) {
+        toastStore.success("Applied patch to the working tree.");
+      }
+      return outcome;
+    } },
+    { id: "apply_patch_mailbox", label: "Apply patch as commit (git am)…", description: "Apply a mailbox .patch file as commits with conflict recovery (git am --3way)", keywords: "patch diff import am mailbox commit 3way", category: "Git actions", icon: GitCommit, closeBefore: true, disabledReason: worktree, action: async () => {
+      const outcome = await repoStore.importPatch("apply_mailbox", target);
+      if (outcome.ok && outcome.output !== null) {
+        toastStore.success("Applied patch as commit.");
+      }
+      return outcome;
+    } },
     ...views,
     ...explorerToggles,
     ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),

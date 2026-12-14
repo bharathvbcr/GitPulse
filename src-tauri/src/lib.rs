@@ -746,6 +746,8 @@ pub fn run() {
             cmd_conflict_snapshot,
             cmd_save_conflict,
             cmd_save_export,
+            cmd_export_commit_patch,
+            cmd_import_patch,
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,

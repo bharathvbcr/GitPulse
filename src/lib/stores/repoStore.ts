@@ -44,6 +44,21 @@ import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
 import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
+
+/**
+ * Per-commit GPG/SSH signing override passed to `cmd_commit` and
+ * `cmd_quick_commit`. Mirrors `CommitSignMode` in
+ * `src-tauri/src/engine/git_writer.rs` (pinned by
+ * `scripts/enum-variant-contract.test.ts`).
+ */
+export type CommitSignMode = "default" | "sign" | "no_sign";
+
+/**
+ * How an imported `.patch` / `.diff` file is applied to the repository.
+ * Mirrors `PatchImportMode` in `src-tauri/src/engine/git_writer.rs`
+ * (pinned by `scripts/enum-variant-contract.test.ts`).
+ */
+export type PatchImportMode = "working_tree" | "apply_mailbox";
 import {
   parseGitPreflight,
   type GitIdentity,
@@ -863,14 +878,58 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      allowSecrets: boolean = false,
+      signMode: CommitSignMode = "default",
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+        invokeFn("cmd_commit", {
+          repoPath: path,
+          message,
+          amend,
+          allowSecrets,
+          ...(signMode !== "default" ? { signMode } : {}),
+        }),
       ),
-    quickCommit: async (message: string, allowSecrets: boolean = false) =>
+    quickCommit: async (
+      message: string,
+      allowSecrets: boolean = false,
+      signMode: CommitSignMode = "default",
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        invokeFn("cmd_quick_commit", {
+          repoPath: path,
+          message,
+          allowSecrets,
+          ...(signMode !== "default" ? { signMode } : {}),
+        }),
       ),
+    /**
+     * Opens the native patch picker and applies the chosen `.patch` / `.diff`
+     * file via `git apply --3way` (`working_tree`) or `git am --3way`
+     * (`apply_mailbox`). Refreshes repository state even when Git exits
+     * non-zero on a conflict so `OperationKind::ApplyMailbox` surfaces
+     * Continue / Skip / Abort controls in `OperationBanner`.
+     */
+    importPatch: async (
+      mode: PatchImportMode = "working_tree",
+      target?: MutationTarget | null,
+    ) => {
+      const kind = mode === "apply_mailbox" ? "import-patch-am" : "import-patch-apply";
+      const label = mode === "apply_mailbox" ? "Apply patch (git am)" : "Apply patch";
+      const outcome = await runMutating<string | null>(
+        kind,
+        label,
+        (path) => invokeFn("cmd_import_patch", { repoPath: path, mode }),
+        { target },
+      );
+      if (!outcome.ok && !outcome.refused) {
+        await refresh(target?.path);
+      }
+      return outcome;
+    },
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
         invokeFn("cmd_checkout_branch", { repoPath: path, branchName }),

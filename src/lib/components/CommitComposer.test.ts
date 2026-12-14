@@ -11,11 +11,15 @@ const source = readFileSync(
 );
 
 describe("CommitComposer", () => {
-  it("renders the include-unstaged option and staged-only commit by default", () => {
+  it("renders the include-unstaged option, signing toggle, and staged-only commit by default", () => {
     const { body } = render(CommitComposer);
     expect(body).toContain("Include unstaged");
     expect(body).toContain('aria-label="Include unstaged files in this commit"');
     expect(body).toContain("Amend");
+    expect(body).toContain('aria-label="Commit signing"');
+    expect(body).toContain("Default");
+    expect(body).toContain("Sign");
+    expect(body).toContain("No sign");
     expect(body).toContain("Commit (0)");
     expect(body).not.toContain("Commit all");
   });
@@ -67,9 +71,16 @@ describe("CommitComposer", () => {
   // commits the staged files without amending; Shift adds the unstaged files
   // as a quick commit; Include unstaged names "Commit all" and counts both;
   // a conflict disables Commit and the chord sends nothing.
-  it("passes the amend choice through the staged-only commit", () => {
+  it("passes the amend and signing choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
+    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, signMode)");
+  });
+
+  it("resets the signing override on repository change and after a successful commit", () => {
+    const resetBlock = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("async function generateMessage()"));
+    expect(resetBlock).toContain('signMode = "default";');
+    const finishBlock = source.slice(source.indexOf("async function finishCommit("), source.indexOf("async function handleCommit("));
+    expect(finishBlock).toContain('signMode = "default";');
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
@@ -85,7 +96,7 @@ describe("CommitComposer", () => {
     expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets)");
+    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, signMode)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");

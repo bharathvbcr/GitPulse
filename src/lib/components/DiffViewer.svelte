@@ -270,6 +270,7 @@
     ChevronUp,
     Code,
     Copy,
+    Download,
     ExternalLink,
     Eye,
     FileCode,
@@ -286,6 +287,7 @@
     WrapText,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
+  import { saveExport } from "../desktop/saveFile";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -2102,6 +2104,31 @@
     setTimeout(() => (copiedPatch = false), 1600);
   }
 
+  async function savePatch(): Promise<void> {
+    const text = $repoStore.selectedDiff;
+    if (!text) return;
+    const baseName = $repoStore.selectedCommitId
+      ? `${$repoStore.selectedCommitId.slice(0, 12)}.patch`
+      : $repoStore.selectedFilePath
+        ? `${$repoStore.selectedFilePath.split("/").pop() ?? "changes"}.patch`
+        : "changes.patch";
+    try {
+      const outcome = await saveExport({ kind: "patch", fileName: baseName, data: text });
+      if (outcome.status === "saved") {
+        if (cutByBackend) {
+          toastStore.warning(`Saved a partial patch to ${outcome.fileName} — this diff ${backendCutReason}.`);
+        } else {
+          toastStore.success(`Saved patch to ${outcome.fileName}`);
+        }
+      } else if (outcome.status === "requested") {
+        toastStore.info(`Download requested for ${outcome.fileName}`);
+      }
+    } catch (error: unknown) {
+      const failure = describeFailure({ verb: "save", object: "the patch" }, error);
+      toastStore.error(failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline);
+    }
+  }
+
   let selectedGraphRow = $derived.by(() => {
     const id = $repoStore.selectedCommitId;
     if (!id) return null;
@@ -2647,6 +2674,20 @@
             <Copy size={13} />
           {/if}
           <span class="hidden md:inline">{copiedPatch ? "Copied" : cutByBackend ? "Copy partial patch" : "Copy patch"}</span>
+        </button>
+        <button
+          type="button"
+          class="gp-btn text-textMuted"
+          data-size="sm"
+          data-testid="diff-save-patch"
+          onclick={() => void savePatch()}
+          disabled={!$repoStore.selectedDiff}
+          title={cutByBackend
+            ? `Save the first part of this patch — this diff ${backendCutReason}`
+            : "Save this diff as a .patch file"}
+        >
+          <Download size={13} />
+          <span class="hidden md:inline">Save patch</span>
         </button>
       {/if}
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import type { CommitSignMode } from "../stores/repoStore";
   import {
     harnessStore,
     aiReadiness,
@@ -66,6 +67,12 @@
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
   let includeUnstaged = $state(false);
+  let signMode = $state<CommitSignMode>("default");
+  const SIGN_MODES: ReadonlyArray<{ value: CommitSignMode; label: string; title: string }> = [
+    { value: "default", label: "Default", title: "Follow Git's configured commit.gpgsign setting" },
+    { value: "sign", label: "Sign", title: "Sign this commit (-S)" },
+    { value: "no_sign", label: "No sign", title: "Skip signing for this commit (--no-gpg-sign)" },
+  ];
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -168,6 +175,7 @@
     () => $currentRepoPath,
     () => {
       includeUnstaged = false;
+      signMode = "default";
       isGenerating = false;
       generation = null;
       aiError = null;
@@ -226,6 +234,7 @@
     }
     commitDraft.set("");
     repoStore.setAmending(false);
+    signMode = "default";
     generation = null;
   }
 
@@ -247,8 +256,8 @@
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          ? await repoStore.quickCommit(message, allowSecrets, signMode)
+          : await repoStore.commit(message, isAmending, allowSecrets, signMode),
         epoch,
       );
     } finally {
@@ -563,6 +572,25 @@
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
+      <div
+        role="group"
+        aria-label="Commit signing"
+        data-testid="commit-sign-mode"
+        class="gp-segmented ml-auto shrink-0 whitespace-nowrap"
+      >
+        {#each SIGN_MODES as option (option.value)}
+          <button
+            type="button"
+            class="gp-seg-btn whitespace-nowrap"
+            aria-pressed={signMode === option.value}
+            data-active={signMode === option.value ? "true" : "false"}
+            title={option.title}
+            onclick={() => (signMode = option.value)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
     </div>
     <div
       role="group"

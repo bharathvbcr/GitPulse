@@ -11,12 +11,14 @@
 //! commands would hand the webview a write-anywhere primitive, which is why
 //! the dialog and the write are one command.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use serde::Deserialize;
 
-use super::off_thread;
+use super::{guard, off_thread, Guarded};
+use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_writer::{validate_oid_or_revision, GitWriter, PatchImportMode};
 use crate::ipc_error::{CommandError, IpcError};
 
 /// The most text one export may carry. Retained terminal output is the
@@ -38,6 +40,7 @@ pub enum ExportKind {
     TerminalOutput,
     Theme,
     PulseCard,
+    Patch,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -69,6 +72,12 @@ impl ExportKind {
                 filter: "SVG image",
                 extension: "svg",
                 default_stem: "gitpulse-pulse-card",
+            },
+            ExportKind::Patch => ExportFormat {
+                title: "Export patch",
+                filter: "Git patch",
+                extension: "patch",
+                default_stem: "changes",
             },
         }
     }
@@ -183,6 +192,121 @@ pub async fn cmd_save_export(
     Ok(Some(saved_name))
 }
 
+/// Formats a single commit as a mailbox `.patch` using `git format-patch -1 --stdout <oid>`.
+pub(crate) fn format_commit_patch(
+    repo_path: &str,
+    commit_id: &str,
+) -> Result<String, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid_or_revision(commit_id)?;
+    let patch = git_text(&repo, &["format-patch", "-1", "--stdout", commit_id])?;
+    if patch.trim().is_empty() {
+        return Err(
+            "This commit has no patch diff to export (for example, an empty or merge commit)."
+                .into(),
+        );
+    }
+    Ok(patch)
+}
+
+/// Generates a `.patch` for `commit_id` via `git format-patch -1 --stdout`,
+/// opens the native save panel, and writes it where the person chose.
+/// Returns `Ok(None)` when the person cancels the save panel.
+#[tauri::command(async)]
+pub async fn cmd_export_commit_patch(
+    repo_path: String,
+    commit_id: String,
+    suggested_name: Option<String>,
+) -> Result<Option<String>, IpcError> {
+    let fallback_stem: String = commit_id.chars().take(12).collect();
+    let patch = off_thread(move || format_commit_patch(&repo_path, &commit_id)).await?;
+    let stem = suggested_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_stem);
+    let plan = plan_export(ExportKind::Patch, stem, patch.len()).map_err(IpcError::from)?;
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title(plan.format.title)
+        .set_file_name(&plan.file_name)
+        .add_filter(plan.format.filter, &[plan.format.extension])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = handle.path().to_path_buf();
+    let saved_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| plan.file_name.clone());
+    off_thread(move || write_export(&path, patch.as_bytes()).map_err(CommandError::from)).await?;
+    Ok(Some(saved_name))
+}
+
+/// Reads a patch file up to [`MAX_EXPORT_BYTES`], rejecting oversized or empty
+/// files before invoking Git.
+pub(crate) fn read_patch_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| CommandError::from(format!("Could not read the selected patch file: {e}")))?;
+    if meta.len() > MAX_EXPORT_BYTES as u64 {
+        return Err(format!(
+            "The patch file is larger than {} MiB, which exceeds the import limit.",
+            MAX_EXPORT_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| CommandError::from(format!("Could not open the selected patch file: {e}")))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_EXPORT_BYTES));
+    file.take(MAX_EXPORT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CommandError::from(format!("Could not read the selected patch file: {e}")))?;
+    if bytes.len() > MAX_EXPORT_BYTES {
+        return Err(format!(
+            "The patch file is larger than {} MiB, which exceeds the import limit.",
+            MAX_EXPORT_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
+    if bytes.is_empty() {
+        return Err("The selected patch file is empty.".into());
+    }
+    Ok(bytes)
+}
+
+/// Opens the native file picker for a `.patch` / `.diff` file, checks its size
+/// against [`MAX_EXPORT_BYTES`], judges the exact `git apply --3way` or
+/// `git am --3way` argv with the command gate, and pipes the bytes into Git.
+/// Returns `Ok(None)` when the person cancels the file picker.
+#[tauri::command(async)]
+pub async fn cmd_import_patch(
+    repo_path: String,
+    mode: PatchImportMode,
+) -> Result<Option<Guarded<String>>, IpcError> {
+    let title = match mode {
+        PatchImportMode::WorkingTree => "Apply patch to working tree",
+        PatchImportMode::ApplyMailbox => "Apply patch as commit (git am)",
+    };
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter("Git patch", &["patch", "diff"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = handle.path().to_path_buf();
+    off_thread(move || {
+        let bytes = read_patch_bounded(&path)?;
+        let argv = GitWriter::import_patch_argv(mode);
+        let policy = guard(&repo_path, &argv)?;
+        let output = GitWriter::import_patch(&repo_path, mode, &bytes)?;
+        Ok(Some(Guarded { policy, output }))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod export_tests {
     use super::*;
@@ -260,6 +384,194 @@ mod export_tests {
             plan_export(ExportKind::TerminalOutput, "terminal-output.txt", 10).expect("plan");
         assert_eq!(terminal.format.extension, "txt");
         assert_eq!(terminal.file_name, "terminal-output.txt");
+        let patch = plan_export(ExportKind::Patch, "0001-feat-test.patch", 10).expect("plan");
+        assert_eq!(patch.format.extension, "patch");
+        assert_eq!(patch.format.title, "Export patch");
+        assert_eq!(patch.file_name, "0001-feat-test.patch");
+    }
+
+    #[test]
+    fn read_patch_bounded_rejects_oversized_and_empty_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("empty.patch");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert!(read_patch_bounded(&empty).is_err());
+
+        let oversized = dir.path().join("huge.patch");
+        let file = std::fs::File::create(&oversized).expect("create huge");
+        file.set_len(MAX_EXPORT_BYTES as u64 + 1)
+            .expect("set_len huge");
+        let err = read_patch_bounded(&oversized).expect_err("oversized");
+        assert!(err.message().contains("16 MiB"), "{err:?}");
+
+        let ok_file = dir.path().join("ok.patch");
+        std::fs::write(&ok_file, b"diff --git a/a b/a\n").expect("write ok");
+        assert_eq!(
+            read_patch_bounded(&ok_file).expect("ok"),
+            b"diff --git a/a b/a\n"
+        );
+    }
+
+    fn init_patch_test_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            crate::test_support::pin_git(&mut cmd);
+            let out = cmd
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("hello.txt"), "line1\nline2\n").expect("seed");
+        run(&["add", "hello.txt"]);
+        run(&["commit", "-m", "initial"]);
+        crate::test_support::trust_repo(dir.path());
+        let path = dir.path().to_string_lossy().into_owned();
+        (dir, path)
+    }
+
+    #[test]
+    fn format_commit_patch_and_import_patch_working_tree_and_mailbox() {
+        let (src_dir, src_path) = init_patch_test_repo();
+        std::fs::write(src_dir.path().join("hello.txt"), "line1\nline2\nline3\n").expect("edit");
+        // Stage and commit explicitly so we have a real diff to format-patch.
+        let mut add = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut add);
+        assert!(add
+            .args(["add", "hello.txt"])
+            .current_dir(src_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        GitWriter::commit_with_policy(
+            &src_path,
+            "feat: add line3",
+            false,
+            crate::engine::git_writer::SecretPolicy::Enforce,
+            crate::engine::CommitSignMode::NoSign,
+        )
+        .expect("commit");
+
+        let mut rev = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut rev);
+        let head = String::from_utf8(
+            rev.args(["rev-parse", "HEAD"])
+                .current_dir(src_dir.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let patch = format_commit_patch(&src_path, &head).expect("format-patch");
+        assert!(
+            patch.contains("Subject: [PATCH] feat: add line3"),
+            "{patch}"
+        );
+        assert!(patch.contains("+line3"), "{patch}");
+
+        // 1) Apply to working tree in a clean clone/fresh repo with the same base.
+        let (wt_dir, wt_path) = init_patch_test_repo();
+        GitWriter::import_patch(&wt_path, PatchImportMode::WorkingTree, patch.as_bytes())
+            .expect("git apply --3way");
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.path().join("hello.txt")).unwrap(),
+            "line1\nline2\nline3\n"
+        );
+
+        // 2) Apply via mailbox (`git am --3way`) cleanly.
+        let (am_dir, am_path) = init_patch_test_repo();
+        GitWriter::import_patch(&am_path, PatchImportMode::ApplyMailbox, patch.as_bytes())
+            .expect("git am --3way");
+        assert_eq!(
+            std::fs::read_to_string(am_dir.path().join("hello.txt")).unwrap(),
+            "line1\nline2\nline3\n"
+        );
+        let mut log = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut log);
+        let subject = String::from_utf8(
+            log.args(["log", "-1", "--format=%s"])
+                .current_dir(am_dir.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(subject.trim(), "feat: add line3");
+
+        // 3) Conflicting `git am --3way` is detected as OperationKind::ApplyMailbox.
+        let (conflict_dir, conflict_path) = init_patch_test_repo();
+        std::fs::write(
+            conflict_dir.path().join("hello.txt"),
+            "line1\nline2-diverged\n",
+        )
+        .expect("diverge");
+        let mut cadd = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut cadd);
+        assert!(cadd
+            .args(["add", "hello.txt"])
+            .current_dir(conflict_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        GitWriter::commit_with_policy(
+            &conflict_path,
+            "diverge line2",
+            false,
+            crate::engine::git_writer::SecretPolicy::Enforce,
+            crate::engine::CommitSignMode::NoSign,
+        )
+        .expect("commit diverge");
+
+        let conflict_res = GitWriter::import_patch(
+            &conflict_path,
+            PatchImportMode::ApplyMailbox,
+            patch.as_bytes(),
+        );
+        assert!(conflict_res.is_err(), "expected am conflict");
+        let op = crate::engine::repo_op::detect(conflict_dir.path())
+            .expect("detect_repo_operation")
+            .expect("active operation");
+        assert_eq!(op.kind, crate::engine::OperationKind::ApplyMailbox);
+        assert!(op.has_conflicts());
+        assert!(op.allows(crate::engine::OperationAction::Skip));
+        assert!(op.allows(crate::engine::OperationAction::Abort));
+
+        // Resolving the conflict unlocks Continue as well.
+        std::fs::write(
+            conflict_dir.path().join("hello.txt"),
+            "line1\nline2-diverged\nline3\n",
+        )
+        .expect("resolve");
+        let mut radd = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut radd);
+        assert!(radd
+            .args(["add", "hello.txt"])
+            .current_dir(conflict_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let op_resolved = crate::engine::repo_op::detect(conflict_dir.path())
+            .expect("detect after resolve")
+            .expect("active operation after resolve");
+        assert_eq!(op_resolved.kind, crate::engine::OperationKind::ApplyMailbox);
+        assert!(op_resolved.allows(crate::engine::OperationAction::Continue));
+        assert!(op_resolved.allows(crate::engine::OperationAction::Skip));
+        assert!(op_resolved.allows(crate::engine::OperationAction::Abort));
     }
 
     #[test]

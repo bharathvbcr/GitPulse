@@ -22,12 +22,13 @@ import { isTauri } from "../platform";
  * scripts/enum-variant-contract.test.ts); the kind fixes the save panel's
  * title, file type and extension on the Rust side.
  */
-export type ExportKind = "terminal_output" | "theme" | "pulse_card";
+export type ExportKind = "terminal_output" | "theme" | "pulse_card" | "patch";
 
 const MEDIA_TYPES: Record<ExportKind, string> = {
   terminal_output: "text/plain",
   theme: "application/json",
   pulse_card: "image/svg+xml",
+  patch: "text/x-patch",
 };
 
 export interface SaveRequest {
@@ -88,6 +89,25 @@ export async function saveExport(request: SaveRequest, deps: SaveDeps = {}): Pro
     return { status: "requested", fileName: request.fileName };
   }
   const saved = await (deps.saveNative ?? saveThroughApp)(request);
+  if (saved === null) return { status: "cancelled" };
+  if (typeof saved === "string" && saved.length > 0) return { status: "saved", fileName: saved };
+  throw new Error("The save finished without saying which file it wrote.");
+}
+
+/**
+ * Generates a mailbox `.patch` for `commitId` via `git format-patch -1 --stdout`
+ * and opens the native save panel through `cmd_export_commit_patch`.
+ */
+export async function exportCommitPatch(
+  repoPath: string,
+  commitId: string,
+  suggestedName?: string,
+): Promise<SaveOutcome> {
+  const saved = await invoke<string | null>("cmd_export_commit_patch", {
+    repoPath,
+    commitId,
+    ...(suggestedName ? { suggestedName } : {}),
+  });
   if (saved === null) return { status: "cancelled" };
   if (typeof saved === "string" && saved.length > 0) return { status: "saved", fileName: saved };
   throw new Error("The save finished without saying which file it wrote.");

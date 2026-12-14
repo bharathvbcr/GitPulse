@@ -47,6 +47,29 @@ pub(crate) struct RepoMutationGuard<'a> {
     _in_proc: std::sync::MutexGuard<'a, ()>,
 }
 
+/// Per-commit GPG/SSH signing override passed to `git commit`.
+///
+/// `Default` omits any signing flag so Git's configured `commit.gpgsign`
+/// governs. Mirrored by `CommitSignMode` in `src/lib/stores/repoStore.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitSignMode {
+    #[default]
+    Default,
+    Sign,
+    NoSign,
+}
+
+/// How an imported `.patch` / `.diff` file is applied to the repository.
+///
+/// Mirrored by `PatchImportMode` in `src/lib/stores/repoStore.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchImportMode {
+    WorkingTree,
+    ApplyMailbox,
+}
+
 const STACKS_SCHEMA_VERSION: u32 = 1;
 
 fn default_stacks_schema_version() -> u32 {
@@ -1822,17 +1845,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
-        Self::commit_with_policy(repo_path, message, amend, SecretPolicy::Enforce)
+        Self::commit_with_policy(
+            repo_path,
+            message,
+            amend,
+            SecretPolicy::Enforce,
+            CommitSignMode::Default,
+        )
     }
 
-    /// [`Self::commit`] with the secret gate's policy named. The staged
-    /// changes are scanned under the mutation lock, so the index that was
-    /// scanned is the index this process commits; a refusal leaves it as it was.
+    /// [`Self::commit`] with the secret gate's policy and signing override
+    /// named. The staged changes are scanned under the mutation lock, so the
+    /// index that was scanned is the index this process commits; a refusal
+    /// leaves it as it was.
     pub fn commit_with_policy(
         repo_path: &str,
         message: &str,
         amend: bool,
         secrets: SecretPolicy,
+        sign_mode: CommitSignMode,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() && !(amend && message.is_empty()) {
@@ -1844,10 +1875,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard_staged_secrets(&repo, &[], secrets)?;
-        Self::commit_inner(&repo, message, amend)
+        Self::commit_inner(&repo, message, amend, sign_mode)
     }
 
-    fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        sign_mode: CommitSignMode,
+    ) -> Result<String, CommandError> {
         Self::refuse_fixture_identity(repo, amend)?;
         let mut args = vec!["commit"];
         if amend && message.is_empty() {
@@ -1859,6 +1895,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             if amend {
                 args.push("--amend");
             }
+        }
+        match sign_mode {
+            CommitSignMode::Default => {}
+            CommitSignMode::Sign => args.push("-S"),
+            CommitSignMode::NoSign => args.push("--no-gpg-sign"),
         }
         git_text(repo, &args)
     }
@@ -1876,16 +1917,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// silently marked resolved. Ignored untracked files stay untracked —
     /// `git add --all` does not force them.
     pub fn quick_commit(repo_path: &str, message: &str) -> Result<String, CommandError> {
-        Self::quick_commit_with_policy(repo_path, message, SecretPolicy::Enforce)
+        Self::quick_commit_with_policy(
+            repo_path,
+            message,
+            SecretPolicy::Enforce,
+            CommitSignMode::Default,
+        )
     }
 
-    /// [`Self::quick_commit`] with the secret gate's policy named. The scan
-    /// runs after `add --all`, so it reads what the commit will record. A
-    /// refusal leaves those files staged and nothing committed.
+    /// [`Self::quick_commit`] with the secret gate's policy and signing
+    /// override named. The scan runs after `add --all`, so it reads what the
+    /// commit will record. A refusal leaves those files staged and nothing
+    /// committed.
     pub fn quick_commit_with_policy(
         repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
+        sign_mode: CommitSignMode,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
@@ -1895,13 +1943,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        Self::quick_commit_inner(&repo, message, secrets, sign_mode)
     }
 
     fn quick_commit_inner(
         repo: &Path,
         message: &str,
         secrets: SecretPolicy,
+        sign_mode: CommitSignMode,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -1910,7 +1959,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, false, sign_mode)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -2202,6 +2251,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "--recount",
             "-",
         ]
+    }
+
+    /// Git's argv for importing a patch file into the working tree
+    /// (`git apply --3way`) or as mailbox commits (`git am --3way`). Shared
+    /// between `cmd_import_patch`'s command gate and [`Self::import_patch`].
+    pub fn import_patch_argv(mode: PatchImportMode) -> Vec<&'static str> {
+        match mode {
+            PatchImportMode::WorkingTree => vec!["git", "apply", "--3way"],
+            PatchImportMode::ApplyMailbox => vec!["git", "am", "--3way"],
+        }
     }
 
     /// Git's argv for creating a tag (annotated when `message` is given),
@@ -2709,6 +2768,26 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Applies `patch_bytes` to the working tree (`git apply --3way`) or as
+    /// mailbox commits (`git am --3way`) under the repository mutation lock.
+    pub fn import_patch(
+        repo_path: &str,
+        mode: PatchImportMode,
+        patch_bytes: &[u8],
+    ) -> Result<String, CommandError> {
+        if patch_bytes.is_empty() {
+            return Err("The selected patch file is empty.".into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::import_patch_argv(mode);
+        let out = git_with_stdin(&repo, &argv[1..], patch_bytes)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     pub fn execute_rebase_sequence(
         repo_path: &str,
         onto_commit: &str,
@@ -2775,7 +2854,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
-                        Self::commit_inner(&repo, "", true)?;
+                        Self::commit_inner(&repo, "", true, CommitSignMode::Default)?;
                     }
                     RebaseActionKind::Fixup => {
                         git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
@@ -2797,7 +2876,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                         let original =
                             git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                         let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
+                        Self::commit_inner(&repo, &message, true, CommitSignMode::Default)?;
                     }
                 }
             }

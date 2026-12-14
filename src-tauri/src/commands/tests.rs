@@ -438,21 +438,52 @@ fn conflict_save_surfaces_the_file_verdict_not_only_the_last_command() {
 
 /// Lockstep test for commit_amend_argv against GitWriter::commit_inner's
 /// branching: empty-message amend is --amend --no-edit, everything else
-/// is -m <msg> with an optional trailing --amend.
+/// is -m <msg> with an optional trailing --amend, followed by any signing flag.
 #[test]
 fn commit_amend_argv_mirrors_commit_inner() {
     assert_eq!(
-        commit_amend_argv("feat: thing", false),
+        commit_amend_argv("feat: thing", false, CommitSignMode::Default),
         vec!["git", "commit", "-m", "feat: thing"]
     );
     assert_eq!(
-        commit_amend_argv("feat: thing", true),
+        commit_amend_argv("feat: thing", false, CommitSignMode::Sign),
+        vec!["git", "commit", "-m", "feat: thing", "-S"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: thing", false, CommitSignMode::NoSign),
+        vec!["git", "commit", "-m", "feat: thing", "--no-gpg-sign"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: thing", true, CommitSignMode::Default),
         vec!["git", "commit", "-m", "feat: thing", "--amend"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: thing", true, CommitSignMode::Sign),
+        vec!["git", "commit", "-m", "feat: thing", "--amend", "-S"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: thing", true, CommitSignMode::NoSign),
+        vec![
+            "git",
+            "commit",
+            "-m",
+            "feat: thing",
+            "--amend",
+            "--no-gpg-sign"
+        ]
     );
     // The Squash/Fixup path amends with no message at all.
     assert_eq!(
-        commit_amend_argv("", true),
+        commit_amend_argv("", true, CommitSignMode::Default),
         vec!["git", "commit", "--amend", "--no-edit"]
+    );
+    assert_eq!(
+        commit_amend_argv("", true, CommitSignMode::Sign),
+        vec!["git", "commit", "--amend", "--no-edit", "-S"]
+    );
+    assert_eq!(
+        commit_amend_argv("", true, CommitSignMode::NoSign),
+        vec!["git", "commit", "--amend", "--no-edit", "--no-gpg-sign"]
     );
 }
 
@@ -464,8 +495,16 @@ fn quick_commit_gates_add_all_then_commit_minus_m() {
         .collect();
     assert_eq!(add_argv, vec!["git", "add", "--all"]);
     assert_eq!(
-        commit_amend_argv("feat: all", false),
+        commit_amend_argv("feat: all", false, CommitSignMode::Default),
         vec!["git", "commit", "-m", "feat: all"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: all", false, CommitSignMode::Sign),
+        vec!["git", "commit", "-m", "feat: all", "-S"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: all", false, CommitSignMode::NoSign),
+        vec!["git", "commit", "-m", "feat: all", "--no-gpg-sign"]
     );
 }
 

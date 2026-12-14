@@ -15,6 +15,7 @@
     Tag,
     Compass,
     Copy,
+    Download,
     Check,
     Plus,
     Filter,
@@ -24,9 +25,11 @@
     RotateCcw,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
+  import { exportCommitPatch } from "../desktop/saveFile";
+  import { describeFailure } from "../ui/copy/describeFailure";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
   import { createBranchAt, resetKeepTo } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
@@ -504,6 +507,33 @@
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={async () => {
+        closeMenu();
+        const repoPath = $currentRepoPath;
+        if (!repoPath) return;
+        const slug = row.summary
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 48);
+        const suggested = slug ? `${row.id.slice(0, 8)}-${slug}.patch` : `${row.id.slice(0, 12)}.patch`;
+        try {
+          const outcome = await exportCommitPatch(repoPath, row.id, suggested);
+          if (outcome.status === "saved") {
+            toastStore.success(`Exported patch to ${outcome.fileName}`);
+          }
+        } catch (error: unknown) {
+          const failure = describeFailure({ verb: "export", object: "the patch" }, error);
+          toastStore.error(failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline);
+        }
+      }}
+    >
+      <Download size={12} class="text-textMuted" />
+      <span>Export patch…</span>
     </button>
     <button
       role="menuitem"

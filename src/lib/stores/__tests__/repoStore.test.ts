@@ -2827,6 +2827,71 @@ describe("repoStore diff selection", () => {
     expect(outcome.error).toContain("conflict");
     expect(get(store).error).toContain("conflict");
   });
+
+  it("commit and quickCommit forward non-default signMode and omit it for default", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        calls.push({ cmd: "cmd_commit", args });
+        return undefined as never;
+      },
+      cmd_quick_commit: async (_cmd, args) => {
+        calls.push({ cmd: "cmd_quick_commit", args });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/sign");
+    await store.commit("default commit", false, false, "default");
+    await store.commit("signed commit", false, false, "sign");
+    await store.quickCommit("unsigned quick", false, "no_sign");
+
+    expect(calls[0]).toEqual({
+      cmd: "cmd_commit",
+      args: { repoPath: "/r/sign", message: "default commit", amend: false, allowSecrets: false },
+    });
+    expect("signMode" in (calls[0].args ?? {})).toBe(false);
+    expect(calls[1].args?.signMode).toBe("sign");
+    expect(calls[2]).toEqual({
+      cmd: "cmd_quick_commit",
+      args: { repoPath: "/r/sign", message: "unsigned quick", allowSecrets: false, signMode: "no_sign" },
+    });
+  });
+
+  it("importPatch invokes cmd_import_patch, handles cancel, and refreshes after a conflict error", async () => {
+    let opCalls = 0;
+    const importArgs: Array<Record<string, unknown> | undefined> = [];
+    let nextResult: "ok" | "cancel" | "conflict" = "ok";
+    const invoke = makeInvoke({
+      cmd_repo_operation: async () => {
+        opCalls += 1;
+        return null as never;
+      },
+      cmd_import_patch: async (_cmd, args) => {
+        importArgs.push(args);
+        if (nextResult === "cancel") return null as never;
+        if (nextResult === "conflict") throw new Error("Patch failed at 0001");
+        return { policy: { status: "allowed", reason: null, command: "git apply --3way" }, output: "" } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/patch");
+
+    const okOutcome = await store.importPatch("working_tree");
+    expect(okOutcome.ok).toBe(true);
+    expect(importArgs[0]).toEqual({ repoPath: "/r/patch", mode: "working_tree" });
+
+    nextResult = "cancel";
+    const cancelOutcome = await store.importPatch("apply_mailbox");
+    expect(cancelOutcome.ok).toBe(true);
+    expect(cancelOutcome.output).toBeNull();
+
+    const opBeforeConflict = opCalls;
+    nextResult = "conflict";
+    const conflictOutcome = await store.importPatch("apply_mailbox");
+    expect(conflictOutcome.ok).toBe(false);
+    expect(opCalls).toBeGreaterThan(opBeforeConflict);
+  });
 });
 
 describe("repoStore snapshot hydration ordering", () => {
