@@ -111,12 +111,25 @@ jobs:
           failed=0
           for bench in $BENCHES; do
             echo "::group::cargo bench --bench $bench"
-            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
+            if [[ "$bench" == "graph_e2e" ]]; then
+              GITPULSE_GRAPH_E2E_PAYLOAD="${RUNNER_TEMP:-/tmp}/graph-e2e-100k.json" \
+                cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
+            else
+              cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
+            fi
             echo "::endgroup::"
           done
+          echo "::group::node scripts/graph-e2e-webview-bench.mjs --smoke"
+          engine="chrome"
+          if [[ "${{ matrix.os }}" == "macos-latest" ]]; then
+            engine="webkit"
+          fi
+          GITPULSE_GRAPH_E2E_PAYLOAD="${RUNNER_TEMP:-/tmp}/graph-e2e-100k.json" \
+            node scripts/graph-e2e-webview-bench.mjs --smoke --engine "$engine" || failed=1
+          echo "::endgroup::"
           exit "$failed"
         env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          BENCHES: graph_diff graph_window commit_graph_history graph_hit_path graph_e2e tab_scale watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
 
       - name: Upload bench reports
         if: always()

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>100k-commit WebView JSON.parse + canvas first-paint benchmark</title>
+    <style>
+      body {
+        margin: 0;
+        background: #0d1117;
+        color: #e6edf3;
+        font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      canvas {
+        display: block;
+        width: 1280px;
+        height: 720px;
+        background: #0d1117;
+      }
+      #result {
+        padding: 8px 12px;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="graph-canvas" width="1280" height="720"></canvas>
+    <pre id="result">Running 100k-commit decode + first-paint benchmark…</pre>
+    <script type="module">
+      const params = new URLSearchParams(location.search);
+      const reportPath = params.get("report");
+      const samples = Math.max(1, Number(params.get("samples") ?? "5"));
+      const warmup = Math.max(0, Number(params.get("warmup") ?? "1"));
+
+      const canvas = document.getElementById("graph-canvas");
+      const ctx = canvas.getContext("2d");
+      const resultEl = document.getElementById("result");
+      const errors = [];
+
+      const PALETTE = [
+        "#3b82f6",
+        "#10b981",
+        "#f59e0b",
+        "#ef4444",
+        "#8b5cf6",
+        "#06b6d4",
+        "#ec4899",
+        "#84cc16",
+      ];
+
+      function nextFrame() {
+        return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+      }
+
+      function paintViewport(payload) {
+        const ROW_H = 26;
+        const LANE_W = 16;
+        const PAD_X = 24;
+        const visibleCount = Math.min(payload.rows.length, Math.ceil(canvas.height / ROW_H));
+
+        ctx.fillStyle = "#0d1117";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textBaseline = "middle";
+
+        for (let i = 0; i < visibleCount; i += 1) {
+          const row = payload.rows[i];
+          const y = i * ROW_H + ROW_H / 2;
+
+          // Draw lane connections for this row
+          ctx.lineWidth = 1.75;
+          for (let c = 0; c < row.connections.length; c += 1) {
+            const conn = row.connections[c];
+            const x1 = PAD_X + conn.from_lane * LANE_W;
+            const x2 = PAD_X + conn.to_lane * LANE_W;
+            const y2 = (i + conn.to_row_offset) * ROW_H + ROW_H / 2;
+            ctx.strokeStyle = PALETTE[conn.color_index % PALETTE.length];
+            ctx.beginPath();
+            ctx.moveTo(x1, y);
+            if (x1 === x2) {
+              ctx.lineTo(x2, y2);
+            } else {
+              const midY = (y + y2) / 2;
+              ctx.bezierCurveTo(x1, midY, x2, midY, x2, y2);
+            }
+            ctx.stroke();
+          }
+
+          // Draw commit node
+          const cx = PAD_X + row.lane * LANE_W;
+          ctx.fillStyle = PALETTE[row.color_index % PALETTE.length];
+          ctx.beginPath();
+          ctx.arc(cx, y, row.is_merge ? 4.5 : 3.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Draw short SHA + summary
+          const textX = PAD_X + 8 * LANE_W + 12;
+          ctx.fillStyle = "#8b949e";
+          ctx.fillText(row.id.slice(0, 7), textX, y);
+          ctx.fillStyle = "#e6edf3";
+          ctx.fillText(row.summary.slice(0, 80), textX + 64, y);
+        }
+
+        return visibleCount;
+      }
+
+      async function run() {
+        const res = await fetch("/__gp_payload");
+        if (!res.ok) throw new Error(`failed to fetch payload: HTTP ${res.status}`);
+        const rawText = await res.text();
+        const payloadBytes = new TextEncoder().encode(rawText).byteLength;
+
+        const parseNs = [];
+        const paintNs = [];
+        const totalNs = [];
+        let rowCount = 0;
+        let visibleRows = 0;
+
+        for (let round = 0; round < warmup + samples; round += 1) {
+          const t0 = performance.now();
+          const parsed = JSON.parse(rawText);
+          const t1 = performance.now();
+          visibleRows = paintViewport(parsed);
+          await nextFrame();
+          const t2 = performance.now();
+
+          rowCount = parsed.rows.length;
+          if (round >= warmup) {
+            parseNs.push(Math.max(1, Math.round((t1 - t0) * 1e6)));
+            paintNs.push(Math.max(1, Math.round((t2 - t1) * 1e6)));
+            totalNs.push(Math.max(1, Math.round((t2 - t0) * 1e6)));
+          }
+        }
+
+        const rows = [
+          {
+            name: "webview_json_parse 100k",
+            ns: parseNs,
+            counters: { rows: rowCount, payload_bytes: payloadBytes },
+          },
+          {
+            name: "webview_canvas_first_paint 100k",
+            ns: paintNs,
+            counters: { rows: rowCount, visible_rows: visibleRows },
+          },
+          {
+            name: "webview_decode_and_paint 100k",
+            ns: totalNs,
+            counters: { rows: rowCount, payload_bytes: payloadBytes },
+          },
+        ];
+
+        const payload = {
+          results: [{ name: "100k_webview_decode_and_paint", pass: true }],
+          errors,
+          diagnostics: JSON.stringify(rows),
+        };
+        document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+        resultEl.textContent = JSON.stringify(rows, null, 2);
+
+        if (reportPath) {
+          await fetch(reportPath, {
+            method: "POST",
+            headers: { "content-type": "text/html; charset=utf-8" },
+            body: document.documentElement.outerHTML,
+          });
+        }
+      }
+
+      run().catch(async (error) => {
+        errors.push(String(error?.stack || error));
+        const payload = {
+          results: [{ name: "100k_webview_decode_and_paint", pass: false }],
+          errors,
+          diagnostics: "[]",
+        };
+        document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+        resultEl.textContent = errors.join("\n");
+        if (reportPath) {
+          await fetch(reportPath, {
+            method: "POST",
+            headers: { "content-type": "text/html; charset=utf-8" },
+            body: document.documentElement.outerHTML,
+          });
+        }
+      });
+    </script>
+  </body>
+</html>

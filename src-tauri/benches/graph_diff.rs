@@ -152,12 +152,16 @@ fn main() {
         .iter()
         .map(|(name, commits)| solve_case(&format!("lane_solver {name}"), commits))
         .collect();
-    let large: Vec<Case> = fixtures[2..]
+    let mut large: Vec<Case> = fixtures[2..]
         .iter()
         .map(|(name, commits)| solve_case(&format!("lane_solver {name}"), commits))
         .collect();
+    // Null-pair noise floor on 100k linear commits: two identical arms interleaved
+    // in the same rounds so scheduler jitter / load drift is directly observable.
+    large.push(solve_case("null_pair lane_solver linear 100k A", &fixtures[2].1).ungated());
+    large.push(solve_case("null_pair lane_solver linear 100k B", &fixtures[2].1).ungated());
     let small_rows = interleave(small, opts.samples(30), opts.warmup(2));
-    let large_rows = interleave(large, opts.samples(7), opts.warmup(1));
+    let large_rows = interleave(large, opts.samples(15), opts.warmup(2));
 
     report.note(
         "fixtures are generated in-process (no repository): word-diff lines of ~100/10k/60k chars \

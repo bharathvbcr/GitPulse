@@ -524,6 +524,17 @@ harness = false
 test = false
 
 [[bench]]
+name = "graph_e2e"
+required-features = ["gui"]
+harness = false
+test = false
+
+[[bench]]
+name = "tab_scale"
+harness = false
+test = false
+
+[[bench]]
 name = "alerts_worker_throughput"
 harness = false
 test = false

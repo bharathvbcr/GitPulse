@@ -172,6 +172,38 @@ describe("report validation and baseline building", () => {
     const run = runOf(report("a", { r: { min_ns: 5_000_000 } }), report("b", { s: { counters: { ops: 3 } } }));
     expect(compare(buildBaseline(run), run).code).toBe(0);
   });
+
+  it("persists p50_ns, p95_ns, metrics, and host-load status in built baselines", () => {
+    const quiet = report(
+      "graph_window",
+      {
+        "assemble 100k": {
+          n: 15,
+          min_ns: 50_000_000,
+          // @ts-expect-error extra fields from common/mod.rs
+          p50_ns: 54_000_000,
+          p95_ns: 61_000_000,
+          metrics: { rss_mib: 42.5 },
+        },
+      },
+      { cpu_count: 8, host: { start: { load: { status: "value", value: [2.0, 1.5, 1.0] } } } },
+    );
+    const loaded = report(
+      "tab_scale",
+      {
+        "tab_switch 1000 tabs": { n: 15, min_ns: 12_000_000 },
+      },
+      { cpu_count: 4, host: { start: { load: { status: "value", value: [6.0, 5.0, 4.0] } } } },
+    );
+    const base = buildBaseline(runOf(quiet, loaded));
+    expect(base.benches.graph_window.host_load_ratio).toBe(0.25);
+    expect(base.benches.graph_window.host_loaded).toBe(false);
+    expect(base.benches.graph_window.rows["assemble 100k"].p50_ns).toBe(54_000_000);
+    expect(base.benches.graph_window.rows["assemble 100k"].p95_ns).toBe(61_000_000);
+    expect(base.benches.graph_window.rows["assemble 100k"].metrics).toEqual({ rss_mib: 42.5 });
+    expect(base.benches.tab_scale.host_load_ratio).toBe(1.5);
+    expect(base.benches.tab_scale.host_loaded).toBe(true);
+  });
 });
 
 describe("the CLI", () => {

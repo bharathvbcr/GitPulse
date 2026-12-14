@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "runnerClass": "ubuntu-latest",
+  "os": "linux",
+  "arch": "x86_64",
+  "cpuCount": 4,
+  "hostLabel": "ubuntu-latest (linux/x86_64, 4 vCPU)",
+  "hostLoadRatio": 0.24,
+  "hostQuiet": true,
+  "commitGraph": {
+    "commits": 100000,
+    "fixture": "100,000-commit Git repo via fast-import (mainline + 3-commit side branch merged every 12th commit, 20 branches)",
+    "host": "ubuntu-latest (linux/x86_64, 4 vCPU)",
+    "gitWalkColdMs": 2583.39,
+    "gitWalkWarmMs": 2555.89,
+    "assemblyMs": 306.63,
+    "serializeMs": 117.09,
+    "webviewParseMs": 225.1,
+    "webviewFirstPaintMs": 3.7,
+    "webviewDecodeAndPaintMs": 234.4,
+    "totalEndToEndWarmMs": 3214.01,
+    "totalEndToEndColdMs": 3241.51,
+    "rustE2eWarmMs": 2887.59,
+    "rustE2eColdMs": 2852.66,
+    "rawGitLogCliMs": 2485.26,
+    "payloadBytes": 51648359,
+    "payloadMb": 49.26,
+    "syntheticLaneSolveLinearMs": 229.12,
+    "syntheticLaneSolveMergeHeavyMs": 195.86
+  },
+  "watchPool": {
+    "openTabsLimit": 1000,
+    "watchedReposCap": 24,
+    "activeWatchersAt1000": 24,
+    "fixture": "1,000 real Git repositories driving native WatcherState with 24-watch LRU cap",
+    "host": "ubuntu-latest (linux/x86_64, 4 vCPU)",
+    "hydrate24Ms": 50.02,
+    "hydrate100Ms": 46.37,
+    "hydrate500Ms": 41.69,
+    "hydrate1000Ms": 44.31,
+    "tabSwitch24P50Ms": 5.11,
+    "tabSwitch24P95Ms": 5.35,
+    "tabSwitchP50Ms": 2.97,
+    "tabSwitchP95Ms": 18.32,
+    "rss24Mb": 12.87,
+    "rss100Mb": 14,
+    "rss500Mb": 14.8,
+    "rss1000Mb": 15.22,
+    "rssGrowthRatio": 1.18,
+    "source": "src/lib/repos/watchPool.ts"
+  },
+  "falsification": {
+    "passed": false,
+    "thresholds": {
+      "load100kMaxMs": 1500,
+      "webviewDecodeMaxMs": 250,
+      "tabSwitchP95MaxMs": 250,
+      "maxActiveWatchers": 24,
+      "maxRssGrowthRatio24To1000": 3
+    },
+    "checks": [
+      {
+        "name": "100k_load_warm_ms",
+        "actual": 2887.59,
+        "limit": 1500,
+        "pass": false
+      },
+      {
+        "name": "webview_decode_100k_ms",
+        "actual": 225.1,
+        "limit": 250,
+        "pass": true
+      },
+      {
+        "name": "tab_switch_1000_p95_ms",
+        "actual": 18.32,
+        "limit": 250,
+        "pass": true
+      },
+      {
+        "name": "active_watchers_at_1000_tabs",
+        "actual": 24,
+        "limit": 24,
+        "pass": true
+      },
+      {
+        "name": "rss_bounded_past_24_watches",
+        "actual": 1.18,
+        "limit": 3,
+        "pass": true
+      }
+    ]
+  }
+}

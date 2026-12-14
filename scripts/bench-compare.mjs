@@ -106,18 +106,31 @@ export function buildBaseline(results) {
     const rows = {};
     for (const [name, row] of Object.entries(report.rows)) {
       const r = /** @type {any} */ (row);
-      rows[name] = {
+      /** @type {Record<string, any>} */
+      const entry = {
         n: r.n,
         time_gated: r.time_gated !== false,
         min_ns: r.min_ns,
         counters: r.counters ?? {},
       };
+      if (Number.isFinite(r.p50_ns) && r.p50_ns >= 0) entry.p50_ns = r.p50_ns;
+      if (Number.isFinite(r.p95_ns) && r.p95_ns >= 0) entry.p95_ns = r.p95_ns;
+      if (r.metrics && typeof r.metrics === "object" && Object.keys(r.metrics).length > 0) {
+        entry.metrics = r.metrics;
+      }
+      rows[name] = entry;
     }
+    const load1 = report.host?.start?.load?.value?.[0] ?? null;
+    const hostLoadRatio =
+      typeof load1 === "number" && report.cpu_count > 0 ? load1 / report.cpu_count : null;
+    const hostLoaded = hostLoadRatio !== null ? hostLoadRatio > 1.0 : null;
     benches[report.bench] = {
       commit: report.commit ?? null,
       smoke: Boolean(report.smoke),
       cpu_count: report.cpu_count,
-      load1: report.host?.start?.load?.value?.[0] ?? null,
+      load1,
+      host_load_ratio: hostLoadRatio,
+      host_loaded: hostLoaded,
       rows,
     };
   }

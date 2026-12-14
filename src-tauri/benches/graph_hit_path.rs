@@ -173,16 +173,20 @@ fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {
     }
 }
 
-/// An APFS clone of `source` with timestamps kept (a copy stamped "now" would
-/// leave its ref directories inside the racy window and no token would issue).
+/// A copy-on-write clone of `source` with timestamps kept (a copy stamped "now"
+/// would leave its ref directories inside the racy window and no token would issue).
 fn clone_repo(source: &Path, dest: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    let args = ["-cRp"];
+    #[cfg(not(target_os = "macos"))]
+    let args = ["-a", "--reflink=auto"];
     let status = std::process::Command::new("cp")
-        .arg("-cRp")
+        .args(args)
         .arg(source)
         .arg(dest)
         .status_locked()
         .expect("spawn cp");
-    assert!(status.success(), "cp -cRp failed");
+    assert!(status.success(), "cp {args:?} failed");
     trust_repo(dest);
     dest.to_str().expect("utf-8").to_string()
 }
@@ -546,6 +550,6 @@ fn main() {
             }
         }
     }
-    report.extend_unrecorded(rows);
+    report.extend(rows);
     report.finish();
 }

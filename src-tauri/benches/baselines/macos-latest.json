@@ -1,0 +1,1123 @@
+{
+  "schema": 1,
+  "runner_class": "macos-latest",
+  "os": "macos",
+  "arch": "aarch64",
+  "benches": {
+    "commit_graph_history": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "ahead_behind 50k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 9586123,
+          "counters": {
+            "bytes": 1018,
+            "lines": 21
+          },
+          "p50_ns": 9675902,
+          "p95_ns": 9968791
+        },
+        "ahead_behind 50k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 124852269,
+          "counters": {
+            "bytes": 1018,
+            "lines": 21
+          },
+          "p50_ns": 126172835,
+          "p95_ns": 129262748
+        },
+        "ahead_behind 50k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 9883609,
+          "counters": {
+            "bytes": 1018,
+            "lines": 21
+          },
+          "p50_ns": 10397825,
+          "p95_ns": 10564574
+        },
+        "ahead_behind 5k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 2815068,
+          "counters": {
+            "bytes": 998,
+            "lines": 21
+          },
+          "p50_ns": 2906288,
+          "p95_ns": 3310827
+        },
+        "ahead_behind 5k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 13458775,
+          "counters": {
+            "bytes": 998,
+            "lines": 21
+          },
+          "p50_ns": 13809372,
+          "p95_ns": 15781179
+        },
+        "ahead_behind 5k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 2879338,
+          "counters": {
+            "bytes": 998,
+            "lines": 21
+          },
+          "p50_ns": 2891114,
+          "p95_ns": 2955707
+        },
+        "blame 50k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 36606714,
+          "counters": {
+            "bytes": 13922,
+            "lines": 509
+          },
+          "p50_ns": 37147072,
+          "p95_ns": 37732588
+        },
+        "blame 50k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 139149085,
+          "counters": {
+            "bytes": 13922,
+            "lines": 509
+          },
+          "p50_ns": 140565673,
+          "p95_ns": 144846699
+        },
+        "blame 50k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 64223230,
+          "counters": {
+            "bytes": 13922,
+            "lines": 509
+          },
+          "p50_ns": 66079643,
+          "p95_ns": 73113965
+        },
+        "blame 5k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 6085171,
+          "counters": {
+            "bytes": 13882,
+            "lines": 509
+          },
+          "p50_ns": 6186382,
+          "p95_ns": 6265086
+        },
+        "blame 5k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 14248869,
+          "counters": {
+            "bytes": 13882,
+            "lines": 509
+          },
+          "p50_ns": 14701246,
+          "p95_ns": 17998123
+        },
+        "blame 5k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 7637920,
+          "counters": {
+            "bytes": 13882,
+            "lines": 509
+          },
+          "p50_ns": 7902351,
+          "p95_ns": 8638540
+        },
+        "history_page_deep 50k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 10007535,
+          "counters": {
+            "bytes": 13230,
+            "lines": 101
+          },
+          "p50_ns": 10110288,
+          "p95_ns": 10353261
+        },
+        "history_page_deep 50k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 126623296,
+          "counters": {
+            "bytes": 13230,
+            "lines": 101
+          },
+          "p50_ns": 132402129,
+          "p95_ns": 132523385
+        },
+        "history_page_deep 50k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 9775075,
+          "counters": {
+            "bytes": 13230,
+            "lines": 101
+          },
+          "p50_ns": 10226458,
+          "p95_ns": 10425248
+        },
+        "history_page_deep 5k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 3216690,
+          "counters": {
+            "bytes": 13129,
+            "lines": 101
+          },
+          "p50_ns": 3267072,
+          "p95_ns": 3359313
+        },
+        "history_page_deep 5k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 13480037,
+          "counters": {
+            "bytes": 13129,
+            "lines": 101
+          },
+          "p50_ns": 13490071,
+          "p95_ns": 13907093
+        },
+        "history_page_deep 5k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 3238969,
+          "counters": {
+            "bytes": 13129,
+            "lines": 101
+          },
+          "p50_ns": 3271845,
+          "p95_ns": 3774753
+        },
+        "history_page_first 50k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 9468040,
+          "counters": {
+            "bytes": 13230,
+            "lines": 101
+          },
+          "p50_ns": 9499036,
+          "p95_ns": 9783721
+        },
+        "history_page_first 50k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 128444280,
+          "counters": {
+            "bytes": 13230,
+            "lines": 101
+          },
+          "p50_ns": 129999952,
+          "p95_ns": 131444186
+        },
+        "history_page_first 50k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 9097541,
+          "counters": {
+            "bytes": 13230,
+            "lines": 101
+          },
+          "p50_ns": 9453375,
+          "p95_ns": 9581568
+        },
+        "history_page_first 5k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 3190956,
+          "counters": {
+            "bytes": 13129,
+            "lines": 101
+          },
+          "p50_ns": 3271703,
+          "p95_ns": 3289887
+        },
+        "history_page_first 5k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 12862220,
+          "counters": {
+            "bytes": 13129,
+            "lines": 101
+          },
+          "p50_ns": 13112638,
+          "p95_ns": 13466373
+        },
+        "history_page_first 5k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 3220897,
+          "counters": {
+            "bytes": 13129,
+            "lines": 101
+          },
+          "p50_ns": 3233765,
+          "p95_ns": 3931884
+        },
+        "path_log 50k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 34519061,
+          "counters": {
+            "bytes": 6496,
+            "lines": 50
+          },
+          "p50_ns": 35077967,
+          "p95_ns": 35374372
+        },
+        "path_log 50k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 189076030,
+          "counters": {
+            "bytes": 6496,
+            "lines": 50
+          },
+          "p50_ns": 192814519,
+          "p95_ns": 193020794
+        },
+        "path_log 50k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 76920198,
+          "counters": {
+            "bytes": 6496,
+            "lines": 50
+          },
+          "p50_ns": 77003721,
+          "p95_ns": 78022027
+        },
+        "path_log 5k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 5820149,
+          "counters": {
+            "bytes": 6447,
+            "lines": 50
+          },
+          "p50_ns": 6053967,
+          "p95_ns": 6596419
+        },
+        "path_log 5k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 17777165,
+          "counters": {
+            "bytes": 6447,
+            "lines": 50
+          },
+          "p50_ns": 18065995,
+          "p95_ns": 18392157
+        },
+        "path_log 5k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 8848136,
+          "counters": {
+            "bytes": 6447,
+            "lines": 50
+          },
+          "p50_ns": 8886170,
+          "p95_ns": 9447879
+        },
+        "rev_list_count 50k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 4871907,
+          "counters": {
+            "bytes": 2,
+            "lines": 1
+          },
+          "p50_ns": 5177701,
+          "p95_ns": 5330710
+        },
+        "rev_list_count 50k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 30577687,
+          "counters": {
+            "bytes": 2,
+            "lines": 1
+          },
+          "p50_ns": 31622336,
+          "p95_ns": 31708428
+        },
+        "rev_list_count 50k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 4823612,
+          "counters": {
+            "bytes": 2,
+            "lines": 1
+          },
+          "p50_ns": 4914406,
+          "p95_ns": 5594305
+        },
+        "rev_list_count 5k graph+bloom": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 2109646,
+          "counters": {
+            "bytes": 2,
+            "lines": 1
+          },
+          "p50_ns": 2152731,
+          "p95_ns": 2562124
+        },
+        "rev_list_count 5k graph-off": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 4584987,
+          "counters": {
+            "bytes": 2,
+            "lines": 1
+          },
+          "p50_ns": 4695989,
+          "p95_ns": 5692250
+        },
+        "rev_list_count 5k graph-on": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 2154001,
+          "counters": {
+            "bytes": 2,
+            "lines": 1
+          },
+          "p50_ns": 2274586,
+          "p95_ns": 2290007
+        },
+        "window 100k graph-off old: 20 git log --skip walks (read only)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 5470724564,
+          "counters": {
+            "rows": 100001
+          },
+          "p50_ns": 5519013459,
+          "p95_ns": 5680832487
+        },
+        "window 100k graph-off shipped: one cold walk (read and parse)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 432828260,
+          "counters": {
+            "rows": 100001
+          },
+          "p50_ns": 436973001,
+          "p95_ns": 457503509
+        },
+        "window 100k graph-on old: 20 git log --skip walks (read only)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 1036277839,
+          "counters": {
+            "rows": 100001
+          },
+          "p50_ns": 1089590395,
+          "p95_ns": 1131528249
+        },
+        "window 100k graph-on shipped: one cold walk (read and parse)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 751577384,
+          "counters": {
+            "rows": 100001
+          },
+          "p50_ns": 757490916,
+          "p95_ns": 769601634
+        }
+      }
+    },
+    "graph_diff": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "lane_solver linear 100k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 80191822,
+          "counters": {
+            "connections": 99999,
+            "merges": 0,
+            "rows": 100000,
+            "width": 1
+          },
+          "p50_ns": 82869869,
+          "p95_ns": 84293377
+        },
+        "lane_solver linear 10k": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 5860372,
+          "counters": {
+            "connections": 9999,
+            "merges": 0,
+            "rows": 10000,
+            "width": 1
+          },
+          "p50_ns": 6249274,
+          "p95_ns": 6617409
+        },
+        "lane_solver merge-heavy 100k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 68551974,
+          "counters": {
+            "connections": 83000,
+            "merges": 16600,
+            "rows": 99601,
+            "width": 4
+          },
+          "p50_ns": 70155910,
+          "p95_ns": 71372397
+        },
+        "lane_solver merge-heavy 10k": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 5763162,
+          "counters": {
+            "connections": 8330,
+            "merges": 1666,
+            "rows": 9997,
+            "width": 4
+          },
+          "p50_ns": 6138450,
+          "p95_ns": 6366952
+        },
+        "null_pair lane_solver linear 100k A": {
+          "n": 15,
+          "time_gated": false,
+          "min_ns": 81399532,
+          "counters": {
+            "connections": 99999,
+            "merges": 0,
+            "rows": 100000,
+            "width": 1
+          },
+          "p50_ns": 82477273,
+          "p95_ns": 85692362
+        },
+        "null_pair lane_solver linear 100k B": {
+          "n": 15,
+          "time_gated": false,
+          "min_ns": 81263676,
+          "counters": {
+            "connections": 99999,
+            "merges": 0,
+            "rows": 100000,
+            "width": 1
+          },
+          "p50_ns": 82922831,
+          "p95_ns": 85191681
+        },
+        "word_diff 100 chars": {
+          "n": 100,
+          "time_gated": true,
+          "min_ns": 5026,
+          "counters": {
+            "changed_segments": 4,
+            "input_bytes": 210,
+            "modified_segments": 5,
+            "original_segments": 5
+          },
+          "p50_ns": 6144,
+          "p95_ns": 8976
+        },
+        "word_diff 10000 chars": {
+          "n": 100,
+          "time_gated": true,
+          "min_ns": 442872,
+          "counters": {
+            "changed_segments": 74,
+            "input_bytes": 20477,
+            "modified_segments": 74,
+            "original_segments": 74
+          },
+          "p50_ns": 463842,
+          "p95_ns": 500393
+        },
+        "word_diff 60000 chars": {
+          "n": 100,
+          "time_gated": true,
+          "min_ns": 2539,
+          "counters": {
+            "changed_segments": 2,
+            "input_bytes": 122619,
+            "modified_segments": 1,
+            "original_segments": 1
+          },
+          "p50_ns": 4166,
+          "p95_ns": 5124
+        }
+      }
+    },
+    "graph_e2e": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "assemble 100k (incl lane solve)": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 106071431,
+          "counters": {
+            "connections": 106665,
+            "rows": 100000
+          },
+          "p50_ns": 107320162,
+          "p95_ns": 107764518
+        },
+        "e2e_rust 100k cold": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 949325502,
+          "counters": {
+            "payload_bytes": 51648359,
+            "rows": 100000
+          },
+          "p50_ns": 998432668,
+          "p95_ns": 1019860278
+        },
+        "e2e_rust 100k warm": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 951749617,
+          "counters": {
+            "payload_bytes": 51648359,
+            "rows": 100000
+          },
+          "p50_ns": 1010656090,
+          "p95_ns": 1136928576
+        },
+        "git_log_cli 100k warm": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 807854935,
+          "counters": {
+            "bytes": 19068876,
+            "rows": 100000
+          },
+          "p50_ns": 869840043,
+          "p95_ns": 900984753
+        },
+        "serialize 100k": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 39416330,
+          "counters": {
+            "payload_bytes": 51648359,
+            "rows": 100000
+          },
+          "p50_ns": 40981943,
+          "p95_ns": 44962734
+        },
+        "walk 100k cold": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 867031064,
+          "counters": {
+            "rows": 100000
+          },
+          "p50_ns": 904186820,
+          "p95_ns": 936493524
+        },
+        "walk 100k warm": {
+          "n": 5,
+          "time_gated": true,
+          "min_ns": 41324715,
+          "counters": {
+            "rows": 100000
+          },
+          "p50_ns": 894560159,
+          "p95_ns": 940602220
+        }
+      }
+    },
+    "graph_e2e_webview": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "webview_json_parse 100k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 61495000,
+          "counters": {
+            "rows": 100000,
+            "payload_bytes": 52380743
+          },
+          "p50_ns": 78785000,
+          "p95_ns": 96145000
+        },
+        "webview_canvas_first_paint 100k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 1015000,
+          "counters": {
+            "rows": 100000,
+            "visible_rows": 28
+          },
+          "p50_ns": 1295000,
+          "p95_ns": 22120000
+        },
+        "webview_decode_and_paint 100k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 62510000,
+          "counters": {
+            "rows": 100000,
+            "payload_bytes": 52380743
+          },
+          "p50_ns": 82040000,
+          "p95_ns": 105805000
+        }
+      }
+    },
+    "graph_hit_path": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "100k/30k cold new-stale": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 329171044,
+          "counters": {},
+          "p50_ns": 330827829,
+          "p95_ns": 336179485
+        },
+        "100k/30k cold old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 327018987,
+          "counters": {},
+          "p50_ns": 345440973,
+          "p95_ns": 349583463
+        },
+        "100k/30k cold-null old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 313264704,
+          "counters": {},
+          "p50_ns": 331680137,
+          "p95_ns": 338926004
+        },
+        "100k/30k moved new-moved": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 318460069,
+          "counters": {},
+          "p50_ns": 327312020,
+          "p95_ns": 327312257
+        },
+        "100k/30k moved old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 318142056,
+          "counters": {},
+          "p50_ns": 322128186,
+          "p95_ns": 325236061
+        },
+        "100k/30k moved-null old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 316503826,
+          "counters": {},
+          "p50_ns": 316984538,
+          "p95_ns": 322982225
+        },
+        "100k/30k warm new-hit": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 939491,
+          "counters": {},
+          "p50_ns": 962752,
+          "p95_ns": 1050145
+        },
+        "100k/30k warm old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 42430973,
+          "counters": {},
+          "p50_ns": 42961609,
+          "p95_ns": 43905494
+        },
+        "100k/30k warm-null old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 40572271,
+          "counters": {},
+          "p50_ns": 43536128,
+          "p95_ns": 44054969
+        },
+        "6k/5k cold new-stale": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 28828405,
+          "counters": {},
+          "p50_ns": 30199933,
+          "p95_ns": 35495743
+        },
+        "6k/5k cold old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 26891064,
+          "counters": {},
+          "p50_ns": 37974573,
+          "p95_ns": 39571359
+        },
+        "6k/5k cold-null old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 28489236,
+          "counters": {},
+          "p50_ns": 29083186,
+          "p95_ns": 38950749
+        },
+        "6k/5k moved new-moved": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 26797817,
+          "counters": {},
+          "p50_ns": 28306938,
+          "p95_ns": 29045188
+        },
+        "6k/5k moved old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 26992272,
+          "counters": {},
+          "p50_ns": 31300908,
+          "p95_ns": 39950559
+        },
+        "6k/5k moved-null old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 27312957,
+          "counters": {},
+          "p50_ns": 28198678,
+          "p95_ns": 33048608
+        },
+        "6k/5k warm new-hit": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 963590,
+          "counters": {},
+          "p50_ns": 970722,
+          "p95_ns": 1416684
+        },
+        "6k/5k warm old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 6230098,
+          "counters": {},
+          "p50_ns": 7055294,
+          "p95_ns": 8253904
+        },
+        "6k/5k warm-null old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 6278236,
+          "counters": {},
+          "p50_ns": 6868513,
+          "p95_ns": 8018413
+        }
+      }
+    },
+    "graph_window": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "assemble 100k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 97260130,
+          "counters": {
+            "connections": 108332,
+            "rows": 100000
+          },
+          "p50_ns": 102137034,
+          "p95_ns": 103401651
+        },
+        "assemble 30k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 25202727,
+          "counters": {
+            "connections": 32499,
+            "rows": 30000
+          },
+          "p50_ns": 27931242,
+          "p95_ns": 28965898
+        },
+        "assemble 5k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 3296188,
+          "counters": {
+            "connections": 5415,
+            "rows": 5000
+          },
+          "p50_ns": 3492223,
+          "p95_ns": 3610333
+        },
+        "decode 100k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 297923628,
+          "counters": {
+            "payload_bytes": 52395766
+          },
+          "p50_ns": 303005584,
+          "p95_ns": 325947885
+        },
+        "decode 30k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 88930113,
+          "counters": {
+            "payload_bytes": 15711050
+          },
+          "p50_ns": 90408734,
+          "p95_ns": 95527951
+        },
+        "decode 5k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 14405247,
+          "counters": {
+            "payload_bytes": 2614229
+          },
+          "p50_ns": 15112787,
+          "p95_ns": 15432655
+        },
+        "null_pair assemble 100k A": {
+          "n": 15,
+          "time_gated": false,
+          "min_ns": 98003949,
+          "counters": {
+            "connections": 108332,
+            "rows": 100000
+          },
+          "p50_ns": 102004940,
+          "p95_ns": 104025783
+        },
+        "null_pair assemble 100k B": {
+          "n": 15,
+          "time_gated": false,
+          "min_ns": 98832717,
+          "counters": {
+            "connections": 108332,
+            "rows": 100000
+          },
+          "p50_ns": 102642916,
+          "p95_ns": 105793965
+        },
+        "serialize 100k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 29946331,
+          "counters": {
+            "payload_bytes": 52395766,
+            "rows": 100000
+          },
+          "p50_ns": 30865208,
+          "p95_ns": 32677109
+        },
+        "serialize 30k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 9502651,
+          "counters": {
+            "payload_bytes": 15711050,
+            "rows": 30000
+          },
+          "p50_ns": 10243518,
+          "p95_ns": 10519144
+        },
+        "serialize 5k": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 1567598,
+          "counters": {
+            "payload_bytes": 2614229,
+            "rows": 5000
+          },
+          "p50_ns": 1770972,
+          "p95_ns": 1870663
+        },
+        "unchanged payload serialize": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 1764,
+          "counters": {
+            "payload_bytes": 233
+          },
+          "p50_ns": 2578,
+          "p95_ns": 5297
+        }
+      }
+    },
+    "tab_scale": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": 0.72,
+      "host_load_ratio": 0.24,
+      "host_loaded": false,
+      "rows": {
+        "hydrate 100 tabs": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 39416811,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 100
+          },
+          "p50_ns": 39882883,
+          "p95_ns": 40456423,
+          "metrics": {
+            "rss_mib": 14
+          }
+        },
+        "hydrate 1000 tabs": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 37667727,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 1000
+          },
+          "p50_ns": 42524407,
+          "p95_ns": 43658297,
+          "metrics": {
+            "rss_mib": 15.21875
+          }
+        },
+        "hydrate 24 tabs": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 42515046,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 24
+          },
+          "p50_ns": 45980899,
+          "p95_ns": 46644109,
+          "metrics": {
+            "rss_mib": 12.87109375
+          }
+        },
+        "hydrate 500 tabs": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 35438363,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 500
+          },
+          "p50_ns": 38240324,
+          "p95_ns": 41877680,
+          "metrics": {
+            "rss_mib": 14.8046875
+          }
+        },
+        "tab_switch 100 tabs": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 5677379,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 100
+          },
+          "p50_ns": 6492959,
+          "p95_ns": 20943904,
+          "metrics": {
+            "rss_mib": 14.5078125
+          }
+        },
+        "tab_switch 1000 tabs": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 1700280,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 1000
+          },
+          "p50_ns": 2522705,
+          "p95_ns": 15568706,
+          "metrics": {
+            "rss_mib": 15.375
+          }
+        },
+        "tab_switch 24 tabs": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 4175872,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 24
+          },
+          "p50_ns": 4342670,
+          "p95_ns": 4548789,
+          "metrics": {
+            "rss_mib": 13.5625
+          }
+        },
+        "tab_switch 500 tabs": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 1780715,
+          "counters": {
+            "active_watchers": 24,
+            "open_tabs": 500
+          },
+          "p50_ns": 3151067,
+          "p95_ns": 14331436,
+          "metrics": {
+            "rss_mib": 15.09765625
+          }
+        }
+      }
+    }
+  }
+}

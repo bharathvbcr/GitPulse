@@ -159,8 +159,24 @@ fn main() {
         std::hint::black_box(&out);
         Sample::default().counter("payload_bytes", out.len() as u64)
     }));
+    // Null-pair noise floor on 100k assembly: two identical arms interleaved in
+    // the same rounds so host jitter is directly observable alongside the timings.
+    let commits_100k = &fixtures[2].1;
+    for arm in ["A", "B"] {
+        cases.push(
+            Case::new(format!("null_pair assemble 100k {arm}"), move || {
+                let payload = assemble(commits_100k);
+                let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+                std::hint::black_box(&payload);
+                Sample::default()
+                    .counter("rows", payload.rows.len() as u64)
+                    .counter("connections", connections as u64)
+            })
+            .ungated(),
+        );
+    }
 
-    let rows = interleave(cases, opts.samples(7), opts.warmup(1));
+    let rows = interleave(cases, opts.samples(15), opts.warmup(2));
     report.note(
         "fixture generated in process: mainline with a 3-commit side branch merged every 12th \
          commit, ~55-character subjects; synthetic, so byte counts belong to this fixture"

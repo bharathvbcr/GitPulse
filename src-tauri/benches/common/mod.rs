@@ -515,6 +515,10 @@ impl Report {
         }
         let host_end = host_snapshot();
         let (commit, dirty) = commit();
+        let cpus = cpu_count();
+        let start_load1 = load1(&self.host_start);
+        let host_load_ratio = start_load1.map(|l| l / (cpus.max(1) as f64));
+        let host_loaded = host_load_ratio.map(|ratio| ratio > 1.0);
         let rows: BTreeMap<&str, Value> = self
             .rows
             .iter()
@@ -527,7 +531,9 @@ impl Report {
             "dirty": dirty,
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
-            "cpu_count": cpu_count(),
+            "cpu_count": cpus,
+            "host_load_ratio": host_load_ratio,
+            "host_loaded": host_loaded,
             "runner_class": runner_class(),
             "smoke": self.opts.smoke,
             "wall_seconds": self.started.elapsed().as_secs_f64(),
