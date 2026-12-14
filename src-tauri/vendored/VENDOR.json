@@ -709,7 +709,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-highlight",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "e1ffb3c85d8b00b8faf99defd80d496a042881d4"
       },
       "omitted": [
         "tests/",
@@ -723,8 +723,8 @@
         "dependencies.serde from the workspace"
       ],
       "files": {
-        "Cargo.toml": "621ff66ae6b1b6b8a7bdd9d80c01d068b41f11acbfaa3eebc33ffe69f8f9aba7",
-        "src/lib.rs": "280229e609fd6d6001c7fa5b268fc1beee0f3d28479188cda827027daedb1e4e"
+        "Cargo.toml": "cf883a3e3d0f3c2130beaa5428c226ef4df3821f7ae4f9a34a43a622d543c141",
+        "src/lib.rs": "b9f16edbd3c9da364911f35d1eb35a752e907346956b7f62c0054cd028cc2538"
       }
     },
     {
@@ -733,7 +733,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-html",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "e1ffb3c85d8b00b8faf99defd80d496a042881d4"
       },
       "omitted": [
         "tests/",
@@ -749,9 +749,22 @@
         "dependencies.serde_json from the workspace"
       ],
       "files": {
-        "Cargo.toml": "3327365dc2865967ec6737983ab055766dcdde6cc10d7c8c83dc6bbbae960882",
-        "src/lib.rs": "9602d00c3bb2fe939be53bdbd9ffacc7fe4e5de2bc2aea9ef3a400296766ccfa",
-        "src/site.rs": "b4f43c11e5d7b48d1750616b5bee727efa22bb6fd38518ab0a6d713f240a14eb"
+        "Cargo.toml": "ac49cf6c7cb11ec8fe533b8c3cbc5411ca692b045ec6f425cd6a26bc1de7f387",
+        "src/lib.rs": "eb44be56ef417e67cd9547f44344a262395b236a02a7a3f0e94fdee23a8a9393",
+        "src/mermaid/class_diagram.rs": "6bbdb2fb4f93f2f1934331aee1bd86d894db4bf692204d67dedc5c438702da40",
+        "src/mermaid/er.rs": "5e8600b5b0b882a72d39710f264927281748710da991087a56e280a20dfae8ff",
+        "src/mermaid/flowchart.rs": "6cd1160f5244b56dc8029a014dd3447bb80a08e9f5ffe06b61ad26636939ac94",
+        "src/mermaid/frontend.rs": "6fc1b6f89185b025ff2f4fbddcb441365ae0cd51b6a7e3f4603798ad25ca8dec",
+        "src/mermaid/gantt.rs": "ca451cb7dd943855edd2fd14199365b4b8caf6d37dc8499747e2f6b95a45eb65",
+        "src/mermaid/ir.rs": "f2e8a79da5facd18512351fd564e2ba21eb79c2904c59f8cd57f8b114b1d110a",
+        "src/mermaid/mod.rs": "50dedde0055f4be985e551aba2d1094a7a41c82faa71d4d06e77e08a7ebcc7c1",
+        "src/mermaid/sanitizer.rs": "ff4233ec1da6fb8d9d764107cb8558f69c10c0bfa58aa623646359344a43805c",
+        "src/mermaid/sequence.rs": "b1638997a32ef6f9abf6a77e613d256e31a1eea2caf7569d4d9faf91754252e0",
+        "src/mermaid/state.rs": "5f6da3c68420e4dd471548c6b0a5720ed3957cee8b8a9862d933820b192b741c",
+        "src/mermaid/svg.rs": "9d7725b10509a3cc8ed00abef047f5cf6d31bbf7ad2256156f2a670ab63e0b33",
+        "src/site.rs": "ebdcc8e532d79f4385869a16b2db49cc5eaca3dc72510e45c81a1b648be7b3c4",
+        "src/svg.rs": "8adb850ef97957b5c2995886953f306b68cd31353e47bce20c5afb4d5f5ef310",
+        "src/url_policy.rs": "c66e7c6c8c57dd0abf5346f00adf98896c1968e55ab35f7d1ae32d68a476feea"
       }
     },
     {
@@ -760,7 +773,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-md",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "e1ffb3c85d8b00b8faf99defd80d496a042881d4"
       },
       "omitted": [
         "tests/",
@@ -775,12 +788,13 @@
         "dependencies.serde from the workspace"
       ],
       "files": {
-        "Cargo.toml": "2b66327da3cf5abe05b25eb9e55a7a8153e64f54bfbb0826115a44a4ac2bb842",
-        "src/incremental.rs": "251b970ea10a3fdc48e8d0441f63ec520fb89e926ab4ca10e03ded557b62e844",
-        "src/lib.rs": "a8bcb15dc849b99c94a6489823ba7e575f4971cdb08b76970a286b97420b9abc",
+        "Cargo.toml": "a71ae5178d81d079c688f75caa5db688b9022afb21556c3530651cef89baa5c0",
+        "src/extensions.rs": "742ba0c83ab83e91cc0db6225b8247c6def0a19ee67dffebbed11411ba5b0003",
+        "src/incremental.rs": "cd60976793624cc5f9643eba253e12211316ff73cb80389a5b3140100fd09f62",
+        "src/lib.rs": "397c1124a87ca44e10c0fc9ce838092feb286590a18d0d4f5100a05e5b0d6fb4",
         "src/model.rs": "6cf7171fa501a491155898c373d28d27c4969422f83445d69aade44df9dfdf1c",
-        "src/obsidian.rs": "995642d74f88f159c34fb102dacd28389f2e6220f9d02f0d776c055dc342f755",
-        "src/parse.rs": "45b0c73b5a07dec35b16cc23b79eb95309abf9d5b621f2683ef120dacac43026"
+        "src/obsidian.rs": "972fdefc32ca324499ddd93540f551a22319b9b994d5ef8d0c5c37afcad44e86",
+        "src/parse.rs": "7ab0577e29f99f51800e9958e133ff5869b9169e4fba9021b00435b3142da6ad"
       }
     },
     {
@@ -789,7 +803,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-vault",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "e1ffb3c85d8b00b8faf99defd80d496a042881d4"
       },
       "omitted": [
         "tests/",
@@ -804,7 +818,7 @@
         "dependencies.serde from the workspace"
       ],
       "files": {
-        "Cargo.toml": "7a2702b1bc337f1e9c46d886e658afe6cf427b7462767ff6dc136e8c2cf90b10",
+        "Cargo.toml": "f0002ff490abeb0135c5c14cbe65bd5e317e27b28ac02dbc6ae1a9695e7fddce",
         "src/graph.rs": "ff122670715e44db032297881ca0719a5c000d2586ffb9bd0dd24d59b3043d50",
         "src/index.rs": "66b0e33e2c47db4cda77d1de9b97346b97bbf60375b9278d8e8666c67f2cb295",
         "src/lib.rs": "d30dfa9f66336986fbc3a6e51d650107a8b4b9a6dc793109b4482a09574aa19b",

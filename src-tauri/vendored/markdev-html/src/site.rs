@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::{
-    encode_path_component, render_document, render_document_with_options, ExportOptions,
-    FileAccess, LinkBase, SiteLayout, MAX_SOURCE_BYTES,
+    encode_path_component, render_document, render_document_with_options, render_svg_wrapper_page,
+    svg, svg_wrapper_output_path, ExportOptions, FileAccess, LinkBase, SiteLayout,
+    MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
@@ -63,12 +64,40 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         return Err(SiteExportError::OutputIsVault);
     }
 
-    let (notes, truncated) = collect_notes(&vault, &output);
+    let (notes, svgs, truncated) = collect_vault_entries(&vault, &output);
     let mut report = SiteReport {
         truncated,
         ..SiteReport::default()
     };
     let mut written: Vec<(PathBuf, String)> = Vec::new();
+
+    for svg_path in svgs {
+        let Ok(canonical) = fs::canonicalize(&svg_path) else {
+            continue;
+        };
+        let Ok(relative) = canonical.strip_prefix(&vault) else {
+            continue;
+        };
+        let Some(raw) = read_bounded_file(&canonical, svg::MAX_SVG_BYTES) else {
+            continue;
+        };
+        let Ok(sanitized) = svg::sanitize_svg_checked(&raw, svg::MAX_SVG_BYTES) else {
+            continue;
+        };
+        let wrapper_path = svg_wrapper_output_path(&output, relative);
+        let Some(folder) = wrapper_path.parent() else {
+            continue;
+        };
+        if fs::create_dir_all(folder).is_err() {
+            continue;
+        }
+        let title = svg_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "SVG".to_owned());
+        let html = render_svg_wrapper_page(&title, &sanitized.bytes);
+        let _ = write_atomically(&wrapper_path, html.as_bytes());
+    }
 
     for note in notes {
         let Ok(relative) = note.strip_prefix(&vault) else {
@@ -105,6 +134,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             file_access: FileAccess::Vault,
             remote_media: false,
             max_embedded_bytes: None,
+            ..Default::default()
         };
         let html = match render_document_with_options(&source, &title, &options) {
             Ok(html) => html,
@@ -134,10 +164,11 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
     Ok(report)
 }
 
-/// Every Markdown note in the vault, sorted, skipping hidden folders,
-/// `node_modules`, and the site folder itself.
-fn collect_notes(vault: &Path, output: &Path) -> (Vec<PathBuf>, bool) {
+/// Every Markdown note and `.svg` asset in the vault, sorted, skipping hidden
+/// folders, `node_modules`, and the site folder itself.
+fn collect_vault_entries(vault: &Path, output: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     let mut notes = Vec::new();
+    let mut svgs = Vec::new();
     let mut queue = VecDeque::from([vault.to_path_buf()]);
     let mut seen = 0usize;
     while let Some(dir) = queue.pop_front() {
@@ -149,7 +180,9 @@ fn collect_notes(vault: &Path, output: &Path) -> (Vec<PathBuf>, bool) {
         for entry in entries {
             seen += 1;
             if seen > MAX_SITE_SCAN_ENTRIES {
-                return (notes, true);
+                notes.sort();
+                svgs.sort();
+                return (notes, svgs, true);
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -168,30 +201,40 @@ fn collect_notes(vault: &Path, output: &Path) -> (Vec<PathBuf>, bool) {
                 let lower = name.to_ascii_lowercase();
                 if lower.ends_with(".md") || lower.ends_with(".markdown") {
                     if notes.len() >= MAX_SITE_NOTES {
-                        return (notes, true);
+                        notes.sort();
+                        svgs.sort();
+                        return (notes, svgs, true);
                     }
                     notes.push(path);
+                } else if lower.ends_with(".svg") && svgs.len() < MAX_SITE_NOTES {
+                    svgs.push(path);
                 }
             }
         }
     }
     notes.sort();
-    (notes, false)
+    svgs.sort();
+    (notes, svgs, false)
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn read_note(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    if length > MAX_SOURCE_BYTES as u64 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(length as usize);
-    file.take(MAX_SOURCE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_SOURCE_BYTES {
-        return None;
-    }
+    let bytes = read_bounded_file(path, MAX_SOURCE_BYTES)?;
     String::from_utf8(bytes).ok()
 }
 

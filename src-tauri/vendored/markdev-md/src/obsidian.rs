@@ -11,8 +11,9 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
+use super::extensions::SyntaxExtensions;
 use super::model::{CalloutKind, CALLOUT_FOLD_COLLAPSED, CALLOUT_FOLD_EXPANDED};
-use super::parse::options;
+use super::parse::options_for;
 
 /// File extensions an `![[embed]]` draws as a picture or media player rather
 /// than transcluding as a note.
@@ -100,10 +101,15 @@ pub fn split_alt_size(alt: &str) -> (&str, Option<(u32, Option<u32>)>) {
 /// Byte ranges pulldown-cmark treats literally: code, math, frontmatter and
 /// raw HTML. Obsidian's own syntax is never recognised inside them.
 pub fn verbatim_ranges(source: &str) -> Vec<Range<usize>> {
+    verbatim_ranges_for(source, SyntaxExtensions::obsidian_vault())
+}
+
+/// [`verbatim_ranges`] using the parser options for `extensions`.
+pub fn verbatim_ranges_for(source: &str, extensions: SyntaxExtensions) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut open: Option<usize> = None;
     let mut depth = 0usize;
-    for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, options_for(extensions)).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_) | Tag::HtmlBlock) => {
                 if depth == 0 {

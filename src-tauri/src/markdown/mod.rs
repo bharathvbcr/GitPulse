@@ -523,4 +523,86 @@ mod tests {
              harness/markdown-kitchen-sink.md; rerun this test with GITPULSE_BLESS_FIXTURES=1"
         );
     }
+
+    #[test]
+    fn all_repo_documentation_mermaid_diagrams_render_cleanly_without_fallback() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut md_files = Vec::new();
+        for top_file in ["README.md", "CONTRIBUTING.md"] {
+            let p = repo_root.join(top_file);
+            if p.is_file() {
+                md_files.push(p);
+            }
+        }
+        fn collect_md(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_md(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    out.push(path);
+                }
+            }
+        }
+        collect_md(&repo_root.join("docs"), &mut md_files);
+        collect_md(&repo_root.join("wiki"), &mut md_files);
+        md_files.sort();
+
+        let mut diagram_count = 0usize;
+        for md_path in md_files {
+            let content = std::fs::read_to_string(&md_path).unwrap();
+            let mut in_mermaid = false;
+            let mut buf = String::new();
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if !in_mermaid && trimmed.starts_with("```mermaid") {
+                    in_mermaid = true;
+                    buf.clear();
+                } else if in_mermaid && trimmed.starts_with("```") {
+                    in_mermaid = false;
+                    diagram_count += 1;
+                    let fenced = format!("```mermaid\n{buf}```\n");
+                    let rendered = html(&fenced);
+                    assert!(
+                        rendered.contains("<figure class=\"mermaid-diagram\""),
+                        "{} diagram #{diagram_count} did not render as <figure>: {rendered}",
+                        md_path.display()
+                    );
+                    assert!(
+                        rendered.contains("<svg ") && rendered.contains("</svg>"),
+                        "{} diagram #{diagram_count} missing inline SVG",
+                        md_path.display()
+                    );
+                    assert!(
+                        !rendered.contains("mermaid-fallback")
+                            && !rendered.contains("mermaid-error"),
+                        "{} diagram #{diagram_count} fell back with error: {rendered}",
+                        md_path.display()
+                    );
+                    let canvas = rendered
+                        .split("<div class=\"mermaid-canvas\">")
+                        .nth(1)
+                        .and_then(|s| s.split("</div>").next())
+                        .unwrap_or("");
+                    assert!(
+                        !canvas.contains("&lt;b&gt;")
+                            && !canvas.contains("&lt;code&gt;")
+                            && !canvas.contains("&lt;br"),
+                        "{} diagram #{diagram_count} leaked escaped formatting tags into SVG: {canvas}",
+                        md_path.display()
+                    );
+                } else if in_mermaid {
+                    buf.push_str(line);
+                    buf.push('\n');
+                }
+            }
+        }
+        assert!(
+            diagram_count >= 25,
+            "expected at least 25 real GitPulse documentation diagrams, found {diagram_count}"
+        );
+    }
 }
