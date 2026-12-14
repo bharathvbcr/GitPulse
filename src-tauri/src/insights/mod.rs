@@ -39,7 +39,6 @@ pub use live_sessions::{
 };
 
 use crate::codeintel::{self, CodeintelStatus};
-use crate::engine::git_cli::git_text;
 use crate::engine::git_reader::{FileStatus, GitReader};
 use crate::engine::process::read_cancel::CallerScope;
 use crate::engine::repo_op::{self, RepoOperation};
@@ -3481,6 +3480,7 @@ pub fn mcp_info() -> McpInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::git_cli::git_text;
     use crate::procguard::LockedSpawn;
 
     /// Measurement, not a gate: the spawns one snapshot of `GP_MEASURE_REPO`

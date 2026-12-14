@@ -906,6 +906,7 @@ fn parse_hunk_header(line: &str) -> Option<OldSideHunk> {
 /// falling back to the first row (sorted by path) spent that cost on a file
 /// nobody asked about and attached its verdict to the wrong answer. A row held
 /// by one worktree has nothing to compare, so it is left unclassified too.
+#[cfg(test)]
 pub fn enrich_item(
     mut risk: crate::insights::CollisionRisk,
     focus: Option<&str>,
