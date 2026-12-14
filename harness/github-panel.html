@@ -197,7 +197,7 @@
         },
         cmd_github_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
-          author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
+          author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), base_oid: "b".repeat(40), commits: [], body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
         // A merge takes the pull request out of the next listing, as on GitHub.

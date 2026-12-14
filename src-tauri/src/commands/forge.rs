@@ -198,6 +198,36 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_github_pr_commit_diff(
+    repo_path: String,
+    number: u64,
+    oid: String,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_commit_diff(&repo_path, number, &oid))
+        .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_blobs(
+    repo_path: String,
+    base_oid: String,
+    head_oid: String,
+    path: String,
+    old_path: Option<String>,
+) -> Result<crate::github::PullRequestFileBlobs, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_file_blobs(
+            &repo_path,
+            &base_oid,
+            &head_oid,
+            &path,
+            old_path.as_deref(),
+        )
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

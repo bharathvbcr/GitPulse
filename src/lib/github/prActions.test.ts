@@ -21,6 +21,8 @@ const pr: PullRequestDetail = {
   head_ref: "feat/search",
   base_ref: "main",
   head_oid: "c".repeat(40),
+  base_oid: "a".repeat(40),
+  commits: [],
   body: "",
   body_truncated: false,
   additions: 1,

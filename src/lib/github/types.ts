@@ -204,6 +204,14 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommit {
+  oid: string;
+  message_headline: string;
+  author: string;
+  authored_date: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -216,6 +224,10 @@ export interface PullRequestDetail {
   base_ref: string;
   /** The head a merge is pinned to with `--match-head-commit`. */
   head_oid: string;
+  /** The base commit of the pull request (`baseRefOid`). */
+  base_oid: string;
+  /** Commits included in the pull request (`commits`), in chronological order. */
+  commits: PullRequestCommit[];
   body: string;
   body_truncated: boolean;
   additions: number;
@@ -233,6 +245,28 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PrFileBlobSide` in src-tauri/src/github/mod.rs. */
+export interface PrFileBlobSide {
+  exists: boolean;
+  is_image: boolean;
+  is_svg: boolean;
+  mime: string;
+  byte_size: number;
+  oversized: boolean;
+  base64?: string;
+  text?: string;
+  error?: string;
+}
+
+/** Mirrors `PullRequestFileBlobs` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileBlobs {
+  path: string;
+  old_path?: string;
+  max_bytes: number;
+  old: PrFileBlobSide;
+  new: PrFileBlobSide;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

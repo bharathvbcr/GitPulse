@@ -24,7 +24,7 @@
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PullRequestDiffWorkspace from "./PullRequestDiffWorkspace.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -363,7 +363,12 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
+        <PullRequestDiffWorkspace
+          {repoPath}
+          {number}
+          headOid={detail.head_oid}
+          baseOid={detail.base_oid}
+          commits={detail.commits}
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}

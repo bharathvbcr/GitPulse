@@ -70,6 +70,8 @@
     onResize,
     tab = $bindable<RailTab>("files"),
     history,
+    historyLabel = "History",
+    historyCount = null,
     turns,
     /** A1 markers from the shared preview store — not a second query path. */
     previewMarkers = null,
@@ -97,6 +99,10 @@
     tab?: RailTab;
     /** The History tab's body; the tab is offered only when one is given. */
     history?: Snippet;
+    /** Label for the history tab (defaults to "History"; PR workspace uses "Commits"). */
+    historyLabel?: string;
+    /** Optional count badge shown on the history tab. */
+    historyCount?: number | null;
     /** The Turns tab's body; the tab is offered only when one is given. */
     turns?: Snippet;
     previewMarkers?: Map<string, PreviewMarker> | null;
@@ -262,7 +268,7 @@
 </script>
 
 <aside
-  class="relative flex shrink-0 flex-col bg-surface font-sans"
+  class="relative flex shrink-0 flex-col overflow-hidden bg-surface font-sans"
   style="width: {width}px"
   aria-label="Files in this diff"
 >
@@ -315,7 +321,10 @@
           {/if}
           <span class="flex items-center gap-1">
             <GitBranch size={11} />
-            History
+            {historyLabel}
+            {#if historyCount !== null}
+              <span class="tabular-nums opacity-70">{historyCount}</span>
+            {/if}
           </span>
         </button>
         {#if turns}
@@ -396,25 +405,17 @@
   {:else}
   <div class="flex items-center gap-1.5 px-2.5 py-1.5">
     <FileCode size={12} class="shrink-0 text-accent" />
-    <span class="text-meta font-semibold text-textPrimary">
+    <span class="min-w-0 truncate text-meta font-semibold text-textPrimary">
       {filesHeading}
     </span>
-    <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
-    {#if viewedCount > 0 || collapseViewed}
-      <button
-        type="button"
-        class="gp-btn px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
-        data-size="sm"
-        aria-pressed={collapseViewed}
-        data-testid="rail-collapse-viewed"
-        title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
-        onclick={() => (collapseViewed = !collapseViewed)}
-      >
-        <EyeOff size={11} />
-        <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
-      </button>
-    {/if}
-    <div class="gp-segmented p-0.5!" role="group" aria-label="File list layout">
+    <span class="ml-auto shrink-0 whitespace-nowrap text-micro tabular-nums text-textMuted">
+      {#if viewedPaths && rail.entries.length > 0}
+        {viewedCount}/{rail.entries.length} viewed
+      {:else}
+        {rail.entries.length}
+      {/if}
+    </span>
+    <div class="gp-segmented shrink-0 p-0.5!" role="group" aria-label="File list layout">
       <button
         type="button"
         class="gp-seg-btn px-1.5!"
@@ -437,6 +438,22 @@
       </button>
     </div>
   </div>
+  {#if viewedCount > 0 || collapseViewed}
+    <div class="flex items-center px-2.5 pb-1">
+      <button
+        type="button"
+        class="gp-btn w-full justify-center px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
+        data-size="sm"
+        aria-pressed={collapseViewed}
+        data-testid="rail-collapse-viewed"
+        title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
+        onclick={() => (collapseViewed = !collapseViewed)}
+      >
+        <EyeOff size={11} />
+        <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
+      </button>
+    </div>
+  {/if}
 
   <div class="flex items-center gap-1 px-2 py-1">
     <Filter size={11} class="shrink-0 text-textMuted" />

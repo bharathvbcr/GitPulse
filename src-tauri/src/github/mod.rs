@@ -2795,6 +2795,15 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One commit in a pull request, as returned by `gh pr view --json commits`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub author: String,
+    pub authored_date: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2811,6 +2820,11 @@ pub struct PullRequestDetail {
     /// `--match-head-commit`, so a push after the reader looked refuses the
     /// merge instead of merging commits nobody reviewed here.
     pub head_oid: String,
+    /// The base commit of the pull request (`baseRefOid`), used to fetch
+    /// base-side blobs for image and binary previews.
+    pub base_oid: String,
+    /// Commits included in the pull request (`commits`), in chronological order.
+    pub commits: Vec<PullRequestCommit>,
     pub body: String,
     /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
     pub body_truncated: bool,
@@ -2829,6 +2843,28 @@ pub struct PullRequestDetail {
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
+struct GhPrCommitAuthor {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommit {
+    #[serde(default)]
+    oid: String,
+    #[serde(rename = "messageHeadline", default)]
+    message_headline: String,
+    #[serde(rename = "authoredDate", default)]
+    authored_date: String,
+    #[serde(rename = "committedDate", default)]
+    committed_date: String,
+    #[serde(default)]
+    authors: Vec<GhPrCommitAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
     number: u64,
     title: String,
@@ -2843,6 +2879,10 @@ struct GhPullRequestDetail {
     base_ref_name: String,
     #[serde(rename = "headRefOid", default)]
     head_ref_oid: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_ref_oid: String,
+    #[serde(default)]
+    commits: Vec<GhPrCommit>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -2870,7 +2910,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,baseRefOid,commits,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
     ]
 }
 
@@ -2888,6 +2928,37 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let commits = pr
+        .commits
+        .into_iter()
+        .filter(|c| !c.oid.trim().is_empty())
+        .map(|c| {
+            let author = c
+                .authors
+                .into_iter()
+                .find_map(|a| {
+                    if !a.login.trim().is_empty() {
+                        Some(a.login)
+                    } else if !a.name.trim().is_empty() {
+                        Some(a.name)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let authored_date = if !c.authored_date.trim().is_empty() {
+                c.authored_date
+            } else {
+                c.committed_date
+            };
+            PullRequestCommit {
+                oid: c.oid.trim().to_string(),
+                message_headline: sanitize_gh_title(&c.message_headline),
+                author,
+                authored_date,
+            }
+        })
+        .collect();
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2898,6 +2969,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
+        base_oid: pr.base_ref_oid,
+        commits,
         body,
         body_truncated,
         additions: pr.additions,
@@ -2995,6 +3068,664 @@ pub fn fetch_pull_request_diff(
     )?;
     let patch = String::from_utf8_lossy(&stdout);
     Ok(parse_pr_diff(number, &patch))
+}
+
+fn validate_pr_hex_oid(oid: &str) -> Result<&str, CommandError> {
+    let trimmed = oid.trim();
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid commit OID".into());
+    }
+    Ok(trimmed)
+}
+
+fn validate_pr_relative_path(path: &str) -> Result<&str, CommandError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\0')
+        || trimmed.split('/').any(|seg| seg == ".." || seg.is_empty())
+    {
+        return Err("Invalid pull request file path".into());
+    }
+    Ok(trimmed)
+}
+
+fn encode_github_contents_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            let mut encoded = String::with_capacity(seg.len());
+            for byte in seg.as_bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    encoded.push(*byte as char);
+                } else {
+                    encoded.push_str(&format!("%{:02X}", byte));
+                }
+            }
+            encoded
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn local_commit_exists(repo: &Path, oid: &str) -> bool {
+    let spec = format!("{oid}^{{commit}}");
+    crate::engine::git_cli::git_captured(repo, &["cat-file", "-e", &spec])
+        .map(|run| run.success)
+        .unwrap_or(false)
+}
+
+/// Fetches a single commit's unified patch on demand. Checks the local Git
+/// object store first and falls back to `gh api` only when missing locally.
+pub fn fetch_pull_request_commit_diff(
+    repo_path: &str,
+    number: u64,
+    oid: &str,
+) -> Result<PullRequestDiff, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    let oid = validate_pr_hex_oid(oid)?;
+
+    if local_commit_exists(&repo, oid) {
+        if let Ok((text, incomplete)) = crate::engine::git_cli::git_text_capped(
+            &repo,
+            &[
+                "show",
+                "--format=",
+                "--patch",
+                "-m",
+                "--first-parent",
+                "--no-color",
+                oid,
+            ],
+            MAX_PR_DIFF_BYTES.saturating_add(1),
+        ) {
+            let mut diff = parse_pr_diff(number, &text);
+            if incomplete.is_some() {
+                diff.truncated = true;
+            }
+            return Ok(diff);
+        }
+    }
+
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = format!("repos/{}/{}/commits/{oid}", remote.owner, remote.name);
+    let mut args = vec![
+        "api".to_string(),
+        endpoint,
+        "-H".to_string(),
+        "Accept: application/vnd.github.v3.diff".to_string(),
+    ];
+    args.extend(api_host_flags(&remote));
+    let output = capture_gh_args(&args, Duration::from_secs(45))?;
+    if !output.success {
+        let detail = if !output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stderr).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        return Err(bounded_error(if detail.is_empty() {
+            format!("gh api could not load diff for commit {oid}")
+        } else {
+            detail
+        })
+        .into());
+    }
+    let patch = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_pr_diff(number, &patch))
+}
+
+/// Strict cap on inline remote/local PR image or SVG blob previews (4 MiB).
+pub const MAX_PR_FILE_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+/// One side (base or head) of a pull request file blob lookup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrFileBlobSide {
+    pub exists: bool,
+    pub is_image: bool,
+    pub is_svg: bool,
+    pub mime: String,
+    pub byte_size: u64,
+    pub oversized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Base and head blobs (or structured metadata for non-image/oversized binaries)
+/// for a selected file in a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileBlobs {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub max_bytes: u64,
+    pub old: PrFileBlobSide,
+    pub new: PrFileBlobSide,
+}
+
+fn classify_pr_blob_path(path: &str) -> (bool, bool, &'static str) {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => (true, false, "image/png"),
+        Some("jpg" | "jpeg") => (true, false, "image/jpeg"),
+        Some("gif") => (true, false, "image/gif"),
+        Some("webp") => (true, false, "image/webp"),
+        Some("avif") => (true, false, "image/avif"),
+        Some("bmp") => (true, false, "image/bmp"),
+        Some("ico") => (true, false, "image/x-icon"),
+        Some("svg") => (true, true, "image/svg+xml"),
+        Some("pdf") => (false, false, "application/pdf"),
+        Some("wasm") => (false, false, "application/wasm"),
+        Some("zip") => (false, false, "application/zip"),
+        _ => (false, false, "application/octet-stream"),
+    }
+}
+
+fn absent_pr_blob_side(is_image: bool, is_svg: bool, mime: &str) -> PrFileBlobSide {
+    PrFileBlobSide {
+        exists: false,
+        is_image,
+        is_svg,
+        mime: mime.to_string(),
+        byte_size: 0,
+        oversized: false,
+        base64: None,
+        text: None,
+        error: None,
+    }
+}
+
+fn error_pr_blob_side(is_image: bool, is_svg: bool, mime: &str, message: String) -> PrFileBlobSide {
+    PrFileBlobSide {
+        exists: false,
+        is_image,
+        is_svg,
+        mime: mime.to_string(),
+        byte_size: 0,
+        oversized: false,
+        base64: None,
+        text: None,
+        error: Some(bounded_error(message)),
+    }
+}
+
+fn local_tree_blob_oid(repo: &Path, commit_oid: &str, file_path: &str) -> Option<String> {
+    let run =
+        crate::engine::git_cli::git_captured(repo, &["ls-tree", "-z", commit_oid, "--", file_path])
+            .ok()?;
+    if !run.success {
+        return None;
+    }
+    for record in run.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let header = std::str::from_utf8(&record[..tab_pos]).ok()?;
+        let rec_path = std::str::from_utf8(&record[tab_pos + 1..]).ok()?;
+        if rec_path != file_path {
+            continue;
+        }
+        let mut parts = header.split_whitespace();
+        let _mode = parts.next()?;
+        let obj_type = parts.next()?;
+        let blob_oid = parts.next()?;
+        if obj_type == "blob" && validate_pr_hex_oid(blob_oid).is_ok() {
+            return Some(blob_oid.to_string());
+        }
+    }
+    None
+}
+
+fn load_local_pr_blob_side(
+    repo: &Path,
+    commit_oid: &str,
+    file_path: &str,
+    is_image: bool,
+    is_svg: bool,
+    mime: &str,
+) -> Option<PrFileBlobSide> {
+    if !local_commit_exists(repo, commit_oid) {
+        return None;
+    }
+    let Some(blob_oid) = local_tree_blob_oid(repo, commit_oid, file_path) else {
+        return Some(absent_pr_blob_side(is_image, is_svg, mime));
+    };
+    let size_run = match crate::engine::git_cli::git_captured(repo, &["cat-file", "-s", &blob_oid])
+    {
+        Ok(run) if run.success => run,
+        Ok(run) => {
+            let msg = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Some(error_pr_blob_side(
+                is_image,
+                is_svg,
+                mime,
+                if msg.is_empty() {
+                    "Could not read local git blob size".to_string()
+                } else {
+                    msg
+                },
+            ));
+        }
+        Err(err) => {
+            return Some(error_pr_blob_side(
+                is_image,
+                is_svg,
+                mime,
+                err.into_message(),
+            ))
+        }
+    };
+    let byte_size: u64 = match String::from_utf8_lossy(&size_run.stdout).trim().parse() {
+        Ok(size) => size,
+        Err(_) => {
+            return Some(error_pr_blob_side(
+                is_image,
+                is_svg,
+                mime,
+                "Invalid local git object size".to_string(),
+            ))
+        }
+    };
+    let max_bytes = MAX_PR_FILE_BLOB_BYTES as u64;
+    if byte_size > max_bytes {
+        return Some(PrFileBlobSide {
+            exists: true,
+            is_image,
+            is_svg,
+            mime: mime.to_string(),
+            byte_size,
+            oversized: true,
+            base64: None,
+            text: None,
+            error: None,
+        });
+    }
+    if !is_image && !is_svg {
+        return Some(PrFileBlobSide {
+            exists: true,
+            is_image,
+            is_svg,
+            mime: mime.to_string(),
+            byte_size,
+            oversized: false,
+            base64: None,
+            text: None,
+            error: None,
+        });
+    }
+    match crate::engine::git_cli::git_bytes_capped(
+        repo,
+        &["cat-file", "blob", &blob_oid],
+        MAX_PR_FILE_BLOB_BYTES.saturating_add(1),
+    ) {
+        Ok((bytes, incomplete)) => {
+            if incomplete.is_some() || bytes.len() > MAX_PR_FILE_BLOB_BYTES {
+                return Some(PrFileBlobSide {
+                    exists: true,
+                    is_image,
+                    is_svg,
+                    mime: mime.to_string(),
+                    byte_size: byte_size.max(bytes.len() as u64),
+                    oversized: true,
+                    base64: None,
+                    text: None,
+                    error: None,
+                });
+            }
+            if is_svg {
+                Some(PrFileBlobSide {
+                    exists: true,
+                    is_image,
+                    is_svg,
+                    mime: mime.to_string(),
+                    byte_size,
+                    oversized: false,
+                    base64: None,
+                    text: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    error: None,
+                })
+            } else {
+                use base64::Engine as _;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Some(PrFileBlobSide {
+                    exists: true,
+                    is_image,
+                    is_svg,
+                    mime: mime.to_string(),
+                    byte_size,
+                    oversized: false,
+                    base64: Some(encoded),
+                    text: None,
+                    error: None,
+                })
+            }
+        }
+        Err(err) => Some(error_pr_blob_side(
+            is_image,
+            is_svg,
+            mime,
+            err.into_message(),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhContentsResponse {
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    encoding: String,
+    #[serde(default)]
+    content: String,
+}
+
+fn load_remote_pr_blob_side(
+    remote: &GitHubRepoRef,
+    commit_oid: &str,
+    file_path: &str,
+    is_image: bool,
+    is_svg: bool,
+    mime: &str,
+) -> PrFileBlobSide {
+    let encoded_path = encode_github_contents_path(file_path);
+    let endpoint = format!(
+        "repos/{}/{}/contents/{encoded_path}?ref={commit_oid}",
+        remote.owner, remote.name
+    );
+    let output = match capture_gh_api(remote, &endpoint, Duration::from_secs(30)) {
+        Ok(out) => out,
+        Err(err) => return error_pr_blob_side(is_image, is_svg, mime, err.into_message()),
+    };
+    if !output.success {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if http_status_from_gh_text(&stderr) == Some(404)
+            || http_status_from_gh_text(&stdout) == Some(404)
+            || stderr.contains("404")
+        {
+            return absent_pr_blob_side(is_image, is_svg, mime);
+        }
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        return error_pr_blob_side(
+            is_image,
+            is_svg,
+            mime,
+            if msg.is_empty() {
+                format!("Could not fetch {file_path} at {commit_oid}")
+            } else {
+                msg
+            },
+        );
+    }
+
+    let parsed: GhContentsResponse = match serde_json::from_slice(&output.stdout) {
+        Ok(value) => value,
+        Err(err) => {
+            return error_pr_blob_side(
+                is_image,
+                is_svg,
+                mime,
+                format!("Could not parse GitHub contents response: {err}"),
+            )
+        }
+    };
+
+    let max_bytes = MAX_PR_FILE_BLOB_BYTES as u64;
+    if parsed.size > max_bytes {
+        return PrFileBlobSide {
+            exists: true,
+            is_image,
+            is_svg,
+            mime: mime.to_string(),
+            byte_size: parsed.size,
+            oversized: true,
+            base64: None,
+            text: None,
+            error: None,
+        };
+    }
+
+    if !is_image && !is_svg {
+        return PrFileBlobSide {
+            exists: true,
+            is_image,
+            is_svg,
+            mime: mime.to_string(),
+            byte_size: parsed.size,
+            oversized: false,
+            base64: None,
+            text: None,
+            error: None,
+        };
+    }
+
+    let mut raw_b64 = if parsed.encoding == "base64" && !parsed.content.trim().is_empty() {
+        parsed.content
+    } else if validate_pr_hex_oid(&parsed.sha).is_ok() {
+        // GitHub's /contents endpoint omits `content` for files between 1 MiB and 4 MiB;
+        // fall back to the git blobs endpoint using the returned blob SHA.
+        let blob_endpoint = format!(
+            "repos/{}/{}/git/blobs/{}",
+            remote.owner, remote.name, parsed.sha
+        );
+        match capture_gh_api(remote, &blob_endpoint, Duration::from_secs(30)) {
+            Ok(blob_out) if blob_out.success => {
+                match serde_json::from_slice::<GhContentsResponse>(&blob_out.stdout) {
+                    Ok(blob_parsed) if blob_parsed.encoding == "base64" => blob_parsed.content,
+                    Ok(_) => String::new(),
+                    Err(err) => {
+                        return error_pr_blob_side(
+                            is_image,
+                            is_svg,
+                            mime,
+                            format!("Could not parse GitHub git blob response: {err}"),
+                        )
+                    }
+                }
+            }
+            Ok(blob_out) => {
+                let msg = String::from_utf8_lossy(&blob_out.stderr).trim().to_string();
+                return error_pr_blob_side(
+                    is_image,
+                    is_svg,
+                    mime,
+                    if msg.is_empty() {
+                        format!("Could not fetch git blob for {file_path}")
+                    } else {
+                        msg
+                    },
+                );
+            }
+            Err(err) => return error_pr_blob_side(is_image, is_svg, mime, err.into_message()),
+        }
+    } else {
+        String::new()
+    };
+
+    raw_b64.retain(|c| !c.is_ascii_whitespace());
+    if raw_b64.is_empty() {
+        return error_pr_blob_side(
+            is_image,
+            is_svg,
+            mime,
+            "GitHub returned no inline image content for this file".to_string(),
+        );
+    }
+
+    if is_svg {
+        use base64::Engine as _;
+        match base64::engine::general_purpose::STANDARD.decode(&raw_b64) {
+            Ok(bytes) => {
+                if bytes.len() > MAX_PR_FILE_BLOB_BYTES {
+                    return PrFileBlobSide {
+                        exists: true,
+                        is_image,
+                        is_svg,
+                        mime: mime.to_string(),
+                        byte_size: bytes.len() as u64,
+                        oversized: true,
+                        base64: None,
+                        text: None,
+                        error: None,
+                    };
+                }
+                PrFileBlobSide {
+                    exists: true,
+                    is_image,
+                    is_svg,
+                    mime: mime.to_string(),
+                    byte_size: parsed.size.max(bytes.len() as u64),
+                    oversized: false,
+                    base64: None,
+                    text: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    error: None,
+                }
+            }
+            Err(err) => error_pr_blob_side(
+                is_image,
+                is_svg,
+                mime,
+                format!("Could not decode SVG blob: {err}"),
+            ),
+        }
+    } else {
+        PrFileBlobSide {
+            exists: true,
+            is_image,
+            is_svg,
+            mime: mime.to_string(),
+            byte_size: parsed.size,
+            oversized: false,
+            base64: Some(raw_b64),
+            text: None,
+            error: None,
+        }
+    }
+}
+
+/// Loads base and head blobs for a selected image/SVG (or structured metadata
+/// for non-image or oversized binaries) on demand.
+pub fn fetch_pull_request_file_blobs(
+    repo_path: &str,
+    base_oid: &str,
+    head_oid: &str,
+    path: &str,
+    old_path: Option<&str>,
+) -> Result<PullRequestFileBlobs, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let new_path = validate_pr_relative_path(path)?;
+    let old_rel = match old_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(validate_pr_relative_path(p)?),
+        None => None,
+    };
+    let effective_old_path = old_rel.unwrap_or(new_path);
+
+    let base_trimmed = base_oid.trim();
+    let head_trimmed = head_oid.trim();
+    if !base_trimmed.is_empty() {
+        validate_pr_hex_oid(base_trimmed)?;
+    }
+    if !head_trimmed.is_empty() {
+        validate_pr_hex_oid(head_trimmed)?;
+    }
+
+    let (old_is_image, old_is_svg, old_mime) = classify_pr_blob_path(effective_old_path);
+    let (new_is_image, new_is_svg, new_mime) = classify_pr_blob_path(new_path);
+
+    let local_old = if base_trimmed.is_empty() {
+        Some(absent_pr_blob_side(old_is_image, old_is_svg, old_mime))
+    } else {
+        load_local_pr_blob_side(
+            &repo,
+            base_trimmed,
+            effective_old_path,
+            old_is_image,
+            old_is_svg,
+            old_mime,
+        )
+    };
+    let local_new = if head_trimmed.is_empty() {
+        Some(absent_pr_blob_side(new_is_image, new_is_svg, new_mime))
+    } else {
+        load_local_pr_blob_side(
+            &repo,
+            head_trimmed,
+            new_path,
+            new_is_image,
+            new_is_svg,
+            new_mime,
+        )
+    };
+
+    let (old, new) = if let (Some(old), Some(new)) = (local_old.clone(), local_new.clone()) {
+        (old, new)
+    } else {
+        let remote = match gh_unavailable_reason(&probe_gh_cli()) {
+            Some(reason) => Err(reason.to_string()),
+            None => discover_github_remote(repo_path)
+                .map_err(CommandError::into_message)
+                .and_then(|opt| opt.ok_or_else(|| "No GitHub remote configured".to_string())),
+        };
+        let old = match local_old {
+            Some(side) => side,
+            None => match &remote {
+                Ok(r) => load_remote_pr_blob_side(
+                    r,
+                    base_trimmed,
+                    effective_old_path,
+                    old_is_image,
+                    old_is_svg,
+                    old_mime,
+                ),
+                Err(msg) => error_pr_blob_side(old_is_image, old_is_svg, old_mime, msg.clone()),
+            },
+        };
+        let new = match local_new {
+            Some(side) => side,
+            None => match &remote {
+                Ok(r) => load_remote_pr_blob_side(
+                    r,
+                    head_trimmed,
+                    new_path,
+                    new_is_image,
+                    new_is_svg,
+                    new_mime,
+                ),
+                Err(msg) => error_pr_blob_side(new_is_image, new_is_svg, new_mime, msg.clone()),
+            },
+        };
+        (old, new)
+    };
+
+    Ok(PullRequestFileBlobs {
+        path: new_path.to_string(),
+        old_path: old_rel.map(str::to_string),
+        max_bytes: MAX_PR_FILE_BLOB_BYTES as u64,
+        old,
+        new,
+    })
 }
 
 /// What a review says.
@@ -4324,13 +5055,28 @@ mod tests {
         let json = serde_json::json!({
             "number": 5, "title": "T", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/5",
             "isDraft": false, "author": {"login": "ada"}, "headRefName": "feat", "baseRefName": "main",
-            "headRefOid": "b".repeat(40), "body": body, "additions": 3, "deletions": 1, "changedFiles": 2,
+            "headRefOid": "b".repeat(40), "baseRefOid": "a".repeat(40),
+            "commits": [
+                {
+                    "oid": "1".repeat(40),
+                    "messageHeadline": "feat: add diff rail",
+                    "authoredDate": "2026-12-01T10:00:00Z",
+                    "authors": [{"login": "ada", "name": "Ada"}]
+                }
+            ],
+            "body": body, "additions": 3, "deletions": 1, "changedFiles": 2,
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
             "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}]
         });
         let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
         assert_eq!(detail.author, "ada");
         assert_eq!(detail.head_oid, "b".repeat(40));
+        assert_eq!(detail.base_oid, "a".repeat(40));
+        assert_eq!(detail.commits.len(), 1);
+        assert_eq!(detail.commits[0].oid, "1".repeat(40));
+        assert_eq!(detail.commits[0].message_headline, "feat: add diff rail");
+        assert_eq!(detail.commits[0].author, "ada");
+        assert_eq!(detail.commits[0].authored_date, "2026-12-01T10:00:00Z");
         assert_eq!(
             (detail.additions, detail.deletions, detail.changed_files),
             (3, 1, 2)
