@@ -643,10 +643,6 @@ fn scrub_session_tokens(input: &str) -> String {
     out
 }
 
-fn nz_u16(value: u16) -> std::num::NonZeroU16 {
-    std::num::NonZeroU16::new(value.max(1)).expect("clamped >= 1")
-}
-
 fn discard_sink() -> OutputSink {
     OutputSink::from_fn(|_, _| Ok(()))
 }
@@ -694,13 +690,13 @@ impl CommandBlockRecorder {
         if raw.is_empty() {
             return String::new();
         }
-        let mut parser = vt100::Parser::new(
-            nz_u16(rows.max(4)),
-            nz_u16(cols.max(20)),
+        let mut core = waylode_vt::VtCore::new(
+            usize::from(rows.max(4)),
+            usize::from(cols.max(20)),
             PARSER_SCROLLBACK_ROWS,
         );
-        parser.process(raw);
-        let mut lines = extract_parser_logical_lines(&parser);
+        core.feed(raw);
+        let mut lines = core.logical_lines();
         while lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.pop();
         }
@@ -927,7 +923,10 @@ struct OrchestratedRecord {
     exit_code: Option<i32>,
     observed_bytes: u64,
     baseline_event_seq: u64,
-    parser: Option<vt100::Parser>,
+    /// Local `waylode-vt` engine used for in-process sessions, ended-session
+    /// transcript rebuilds, and unit tests. Live hosted sessions on Unix read
+    /// directly from `waylode-ptyd`'s canonical `VtCore` via `Request::ScreenRead`.
+    parser: Option<waylode_vt::VtCore>,
     #[cfg_attr(not(unix), allow(dead_code))]
     host_scanner: Option<crate::alerts::scan::Scanner>,
     blocks: Option<CommandBlockRecorder>,
@@ -1044,9 +1043,9 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 // Bytes were dropped (or a parse failed) ahead of this batch:
                 // the old screen may be inside an escape sequence they opened,
                 // so it is replaced rather than fed across the gap.
-                record.parser = Some(vt100::Parser::new(
-                    nz_u16(rows),
-                    nz_u16(cols),
+                record.parser = Some(waylode_vt::VtCore::new(
+                    usize::from(rows),
+                    usize::from(cols),
                     PARSER_SCROLLBACK_ROWS,
                 ));
                 if let Some(blocks) = record.blocks.as_mut() {
@@ -1056,8 +1055,13 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                     record.host_scanner = Some(host_scanner());
                 }
             }
-            if let Some(parser) = record.parser.as_mut() {
-                parser.process(&batch.bytes);
+            // Hosted sessions (`batch.scan == true`) already run their
+            // canonical `VtCore` inside `waylode-ptyd` and are queried via
+            // `Request::ScreenRead`, avoiding duplicate VT parsing in the app.
+            if !batch.scan {
+                if let Some(parser) = record.parser.as_mut() {
+                    parser.feed(&batch.bytes);
+                }
             }
             if let Some(blocks) = record.blocks.as_mut() {
                 blocks.feed(&batch.bytes, cols);
@@ -1235,7 +1239,11 @@ impl OrchestrationRegistry {
         };
         let track_screen = parent_session_id.is_some() || effective_launcher == "shell";
         let parser = track_screen.then(|| {
-            vt100::Parser::new(nz_u16(size.rows), nz_u16(size.cols), PARSER_SCROLLBACK_ROWS)
+            waylode_vt::VtCore::new(
+                usize::from(size.rows),
+                usize::from(size.cols),
+                PARSER_SCROLLBACK_ROWS,
+            )
         });
         let host_scanner = track_screen.then(host_scanner);
         let blocks = track_screen.then(CommandBlockRecorder::default);
@@ -1350,9 +1358,9 @@ impl OrchestrationRegistry {
             record.rows = size.rows;
             record.cols = size.cols;
             if record.parser.is_some() {
-                record.parser = Some(vt100::Parser::new(
-                    nz_u16(size.rows),
-                    nz_u16(size.cols),
+                record.parser = Some(waylode_vt::VtCore::new(
+                    usize::from(size.rows),
+                    usize::from(size.cols),
                     PARSER_SCROLLBACK_ROWS,
                 ));
                 if record.blocks.is_some() {
@@ -1450,9 +1458,9 @@ impl OrchestrationRegistry {
                     observed_bytes: 0,
                     baseline_event_seq: snap.telemetry.event_seq,
                     parser: track_screen.then(|| {
-                        vt100::Parser::new(
-                            nz_u16(size.rows),
-                            nz_u16(size.cols),
+                        waylode_vt::VtCore::new(
+                            usize::from(size.rows),
+                            usize::from(size.cols),
                             PARSER_SCROLLBACK_ROWS,
                         )
                     }),
@@ -1522,9 +1530,7 @@ impl OrchestrationRegistry {
             record.rows = size.rows;
             record.cols = size.cols;
             if let Some(parser) = record.parser.as_mut() {
-                parser
-                    .screen_mut()
-                    .set_size(nz_u16(size.rows), nz_u16(size.cols));
+                parser.resize(usize::from(size.rows), usize::from(size.cols));
             }
         }
     }
@@ -2012,9 +2018,9 @@ impl OrchestrationRegistry {
             }
             if rec.parser.is_none() {
                 let size = bounded_pty_size(rec.rows, rec.cols);
-                rec.parser = Some(vt100::Parser::new(
-                    nz_u16(size.rows),
-                    nz_u16(size.cols),
+                rec.parser = Some(waylode_vt::VtCore::new(
+                    usize::from(size.rows),
+                    usize::from(size.cols),
                     PARSER_SCROLLBACK_ROWS,
                 ));
                 rec.host_scanner = Some(host_scanner());
@@ -3479,7 +3485,7 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
                         let suffix = &raw[raw.len() - delta as usize..];
                         let cols = rec.cols;
                         if let Some(parser) = rec.parser.as_mut() {
-                            parser.process(suffix);
+                            parser.feed(suffix);
                         }
                         if let Some(blocks) = rec.blocks.as_mut() {
                             blocks.feed(suffix, cols);
@@ -3493,12 +3499,12 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
                         // The screen is rebuilt whole from the transcript, which
                         // covers whatever was still queued for the old one.
                         state.orchestration.feed.reset(child_session_id);
-                        let mut parser = vt100::Parser::new(
-                            nz_u16(dims.0),
-                            nz_u16(dims.1),
+                        let mut parser = waylode_vt::VtCore::new(
+                            usize::from(dims.0),
+                            usize::from(dims.1),
                             PARSER_SCROLLBACK_ROWS,
                         );
-                        parser.process(&raw);
+                        parser.feed(&raw);
                         rec.parser = Some(parser);
                         let mut blocks = CommandBlockRecorder::default();
                         blocks.feed(&raw, dims.1);
@@ -3519,45 +3525,32 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
     }
 }
 
-fn extract_parser_logical_lines(parser: &vt100::Parser) -> Vec<String> {
-    let mut logical_lines: Vec<String> = Vec::new();
-    let mut screen = parser.screen().clone();
-    let (rows_nz, cols_nz) = screen.size();
-    let viewport_rows = usize::from(rows_nz.get());
-    let cols = cols_nz.get();
-    let sb_len = screen.scrollback_len();
-    let total_physical_rows = sb_len + viewport_rows;
-    let mut next_global_row = 0usize;
-    let mut pending = String::new();
+/// Matches `pat` against one logical line, adopting `waylode-vt`'s documented
+/// trailing-space fallback (`waylode-vt/src/extract.rs`): tries literal
+/// `line.contains(pat)` first, and when `pat` ends in ASCII spaces, also checks
+/// whether `line` ends with `pat.trim_end_matches(' ')` so prompts like `"$ "`
+/// still match the trimmed line `"user$"`.
+fn line_matches_pattern(line: &str, pat: &str) -> bool {
+    if line.contains(pat) {
+        return true;
+    }
+    let trimmed = pat.trim_end_matches(' ');
+    trimmed.len() < pat.len() && !trimmed.is_empty() && line.ends_with(trimmed)
+}
 
-    while next_global_row < total_physical_rows {
-        let (offset, skip) = if next_global_row <= sb_len {
-            (sb_len - next_global_row, 0usize)
-        } else {
-            (0usize, next_global_row - sb_len)
-        };
-        screen.set_scrollback(offset);
-        let window_rows: Vec<(String, bool)> = screen
-            .rows(0, cols)
-            .enumerate()
-            .map(|(r, text)| (text, screen.row_wrapped(r as u16)))
-            .collect();
-        let count = window_rows.len().saturating_sub(skip);
-        if count == 0 {
-            break;
-        }
-        for (text, wrapped) in window_rows.into_iter().skip(skip) {
-            pending.push_str(&text);
-            if !wrapped {
-                logical_lines.push(std::mem::take(&mut pending));
-            }
-        }
-        next_global_row += count;
+/// Matches `pat` against multi-line screen text with the same trailing-space
+/// fallback for single-line patterns.
+fn screen_matches_pattern(screen: &str, pat: &str) -> bool {
+    if screen.contains(pat) {
+        return true;
     }
-    if !pending.is_empty() {
-        logical_lines.push(pending);
+    if pat.contains('\n') {
+        return false;
     }
-    logical_lines
+    let trimmed = pat.trim_end_matches(' ');
+    trimmed.len() < pat.len()
+        && !trimmed.is_empty()
+        && screen.lines().any(|line| line.ends_with(trimmed))
 }
 
 fn select_scrubbed_lines(
@@ -3569,7 +3562,7 @@ fn select_scrubbed_lines(
     let matched: Vec<String> = match grep {
         Some(pat) => scrubbed_lines
             .into_iter()
-            .filter(|line| line.contains(pat))
+            .filter(|line| line_matches_pattern(line, pat))
             .collect(),
         None => scrubbed_lines,
     };
@@ -3596,18 +3589,12 @@ fn select_scrubbed_lines(
     (text, lines_returned, total_lines, truncated)
 }
 
-fn render_redacted_screen_filtered(
-    record: &OrchestratedRecord,
+fn render_redacted_logical_lines(
+    mut logical_lines: Vec<String>,
     max_lines: usize,
     offset_lines: usize,
     grep: Option<&str>,
 ) -> (String, usize, usize, bool) {
-    let mut logical_lines = record
-        .parser
-        .as_ref()
-        .map(extract_parser_logical_lines)
-        .unwrap_or_default();
-
     while logical_lines
         .last()
         .is_some_and(|line| line.trim().is_empty())
@@ -3624,11 +3611,29 @@ fn render_redacted_screen_filtered(
     select_scrubbed_lines(scrubbed_lines, max_lines, offset_lines, grep)
 }
 
+fn render_redacted_screen_filtered(
+    record: &OrchestratedRecord,
+    host_lines: Option<Vec<String>>,
+    max_lines: usize,
+    offset_lines: usize,
+    grep: Option<&str>,
+) -> (String, usize, usize, bool) {
+    let logical_lines = host_lines.unwrap_or_else(|| {
+        record
+            .parser
+            .as_ref()
+            .map(waylode_vt::VtCore::logical_lines)
+            .unwrap_or_default()
+    });
+    render_redacted_logical_lines(logical_lines, max_lines, offset_lines, grep)
+}
+
 fn render_redacted_screen(
     record: &OrchestratedRecord,
+    host_lines: Option<Vec<String>>,
     max_lines: usize,
 ) -> (String, usize, usize, bool) {
-    render_redacted_screen_filtered(record, max_lines, 0, None)
+    render_redacted_screen_filtered(record, host_lines, max_lines, 0, None)
 }
 
 fn herdr_state_str(status: &Option<crate::alerts::scan::HerdrStatus>) -> Option<String> {
@@ -4380,6 +4385,14 @@ fn eval_child_wait_once(
         }
     }
 
+    let host_lines = if pattern.is_some() {
+        crate::terminal::screen_read(state, child_session_id)
+            .ok()
+            .map(|r| r.lines)
+    } else {
+        None
+    };
+
     let mut inner = state.orchestration.lock();
     let (rec, owned) = authorize_readable_session(
         &inner,
@@ -4402,8 +4415,8 @@ fn eval_child_wait_once(
     let now_ms = clock_ms();
     let mut matched_reason = if let Some(tag) = required_exec_tag {
         if let Some(pat) = pattern {
-            let (screen, _, _, _) = render_redacted_screen(rec, MAX_READ_LINES);
-            if screen.contains(pat) {
+            let (screen, _, _, _) = render_redacted_screen(rec, host_lines, MAX_READ_LINES);
+            if screen_matches_pattern(&screen, pat) {
                 Some("pattern")
             } else if rec.blocks.as_ref().is_some_and(|b| b.has_tag(tag)) {
                 Some("command_finished")
@@ -4420,8 +4433,8 @@ fn eval_child_wait_once(
             None
         }
     } else if let Some(pat) = pattern {
-        let (screen, _, _, _) = render_redacted_screen(rec, MAX_READ_LINES);
-        if screen.contains(pat) {
+        let (screen, _, _, _) = render_redacted_screen(rec, host_lines, MAX_READ_LINES);
+        if screen_matches_pattern(&screen, pat) {
             Some("pattern")
         } else if exit_known {
             Some("ended")
@@ -5234,6 +5247,9 @@ pub(crate) fn execute_with_shell_reads(
             let _ = state
                 .orchestration
                 .sync_screen(&target_id, SCREEN_SYNC_BUDGET);
+            let host_lines = crate::terminal::screen_read(state, &target_id)
+                .ok()
+                .map(|r| r.lines);
             let (text, lines_returned, total_lines, truncated, cmd_exit_code, active_cwd, ended) = {
                 let inner = state.orchestration.lock();
                 let rec =
@@ -5261,7 +5277,7 @@ pub(crate) fn execute_with_shell_reads(
                     let ec = b.exit_code.or(wait.last_exit_code).or(wait.exit_code);
                     (t, lr, tl, tr, ec)
                 } else {
-                    let (t, lr, tl, tr) = render_redacted_screen(rec, eff_max);
+                    let (t, lr, tl, tr) = render_redacted_screen(rec, host_lines, eff_max);
                     (t, lr, tl, tr, wait.exit_code.or(wait.last_exit_code))
                 };
                 (
@@ -5592,6 +5608,9 @@ pub(crate) fn execute_with_shell_reads(
             };
 
             let _ = settle_screen(state, &resolved_id, SCREEN_SYNC_BUDGET);
+            let host_lines = crate::terminal::screen_read(state, &resolved_id)
+                .ok()
+                .map(|r| r.lines);
 
             let inner = state.orchestration.lock();
             let (rec, owned) = authorize_readable_session(
@@ -5624,13 +5643,23 @@ pub(crate) fn execute_with_shell_reads(
                             select_scrubbed_lines(lines, eff_max, offset, grep.as_deref());
                         (t, lr, tl, tr, blk.command.clone(), true)
                     } else {
-                        let (t, lr, tl, tr) =
-                            render_redacted_screen_filtered(rec, eff_max, offset, grep.as_deref());
+                        let (t, lr, tl, tr) = render_redacted_screen_filtered(
+                            rec,
+                            host_lines,
+                            eff_max,
+                            offset,
+                            grep.as_deref(),
+                        );
                         (t, lr, tl, tr, None, false)
                     }
                 } else {
-                    let (t, lr, tl, tr) =
-                        render_redacted_screen_filtered(rec, eff_max, offset, grep.as_deref());
+                    let (t, lr, tl, tr) = render_redacted_screen_filtered(
+                        rec,
+                        host_lines,
+                        eff_max,
+                        offset,
+                        grep.as_deref(),
+                    );
                     (
                         t,
                         lr,
@@ -7083,7 +7112,7 @@ pub(crate) mod tests {
 
         let inner = state.orchestration.lock();
         let rec = inner.sessions.get(child).unwrap();
-        let (text, lines_returned, total_lines, truncated) = render_redacted_screen(rec, 120);
+        let (text, lines_returned, total_lines, truncated) = render_redacted_screen(rec, None, 120);
         assert_eq!(
             total_lines, 120,
             "expected 120 lines across scrollback + viewport, got {total_lines}"
@@ -9216,7 +9245,7 @@ pub(crate) mod tests {
             "a screen rebuilt across a gap never reads as complete: {status}"
         );
         let inner = state.orchestration.lock();
-        let (text, ..) = render_redacted_screen(inner.sessions.get(child).unwrap(), 50);
+        let (text, ..) = render_redacted_screen(inner.sessions.get(child).unwrap(), None, 50);
         assert!(
             text.contains("TAIL_MARKER"),
             "the newest output survives: {text}"
@@ -9267,7 +9296,7 @@ pub(crate) mod tests {
             .sessions
             .get(child)
             .expect("an ended shell child is retained");
-        let (text, lines, ..) = render_redacted_screen(rec, MAX_READ_LINES);
+        let (text, lines, ..) = render_redacted_screen(rec, None, MAX_READ_LINES);
         assert_eq!(lines, MAX_READ_LINES);
         let seen: Vec<usize> = text
             .lines()

@@ -214,6 +214,20 @@ pub struct TerminalRunResult {
     pub duration_ms: u64,
 }
 
+/// Default scrollback depth (in rows) for the canonical per-session `waylode-vt` engine.
+pub const VT_SCROLLBACK_ROWS: usize = 2000;
+
+/// Canonical `waylode-vt` screen read returned by `Request::ScreenRead` and
+/// `engine_screen_read` for headless consumers (`orchestrate.rs`, MCP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenReadReply {
+    pub lines: Vec<String>,
+    pub alt_screen: bool,
+    pub applied_offset: u64,
+    pub rows: u16,
+    pub cols: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSpawned {
     pub id: String,
@@ -224,6 +238,10 @@ pub struct TerminalSpawned {
     /// Kept on the session entry, so a later attach hands back the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+    /// Atomic structured `waylode-vt` screen snapshot captured on attach
+    /// (`None` on fresh spawn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<waylode_vt::VtSnapshot>,
 }
 
 /// Bytes one output message may carry, and reserve. The renderer refuses a
@@ -644,9 +662,13 @@ struct SessionEntry {
     events: Arc<dyn SessionEvents>,
     /// Its newest output, whatever its view did with it. Also the order of
     /// delivery: the reader holds it from keeping a chunk to sending it, and
-    /// a view taking the session over holds it across its replay, so the two
-    /// never interleave.
+    /// a view taking the session over holds it across its snapshot capture, so
+    /// the two never interleave.
     ring: Arc<Mutex<ring::Ring>>,
+    /// Canonical `waylode-vt` terminal state engine for this session. Always
+    /// locked after `ring` when both locks are taken, so snapshot capture and
+    /// live byte streaming are strictly atomic.
+    vt: Arc<Mutex<waylode_vt::VtCore>>,
     /// Structured OSC 7 / 133 / 7501 and loopback readiness telemetry observed
     /// by `SessionWatcher`, plus a condition variable woken on transitions.
     telemetry: SharedSessionTelemetry,
@@ -4154,6 +4176,7 @@ struct Takeover {
     flow: Arc<OutputFlow>,
     output: Arc<OutputSlot>,
     ring: Arc<Mutex<ring::Ring>>,
+    vt: Arc<Mutex<waylode_vt::VtCore>>,
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
@@ -4166,6 +4189,7 @@ impl Takeover {
             flow: session.flow.clone(),
             output: session.output.clone(),
             ring: session.ring.clone(),
+            vt: session.vt.clone(),
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
@@ -4173,12 +4197,14 @@ impl Takeover {
         }
     }
 
-    /// Hands the session to `output` at `rows`×`cols`: the ring's newest bytes
-    /// first, on the new view's fresh window, then everything the program
-    /// prints from here on, then a resize nudge so a full-screen program also
-    /// redraws itself. `forced` takes it from a view that still holds it.
+    /// Hands the session to `output` at `rows`×`cols`: captures an atomic
+    /// `waylode-vt` structured snapshot at `VtCore::applied()`, switches the
+    /// output sink so live bytes stream immediately after that offset (including
+    /// any bytes currently held inside an open DEC 2026 synchronized update),
+    /// and resizes the PTY once only if target dimensions differ from current
+    /// PTY dimensions. `forced` takes it from a view that still holds it.
     fn hand_to(
-        self,
+        mut self,
         output: OutputSink,
         rows: u16,
         cols: u16,
@@ -4192,63 +4218,67 @@ impl Takeover {
             // holding view's credit keeps for as long as it waits.
             return Err("This terminal is already shown in a tab.".into());
         }
-        // Whether the new view is now shown everything the program has
-        // printed (see `Nudge::Attach`).
-        let mut replay_is_whole;
-        {
+        let snapshot = {
             let mut ring = self
                 .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut vt = self
+                .vt
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !self.flow.attach() {
                 return Err("This terminal is already shown in a tab.".into());
             }
-            // The new view's channel, before anything is sent to it: the
-            // replay and the repaint are what it is shown first.
+            // The new view's channel, before anything is sent to it: any live
+            // bytes printed after the snapshot cut land here.
             self.output.replace(output);
-            let replay = ring.attached();
-            if replay.lost_while_detached > 0 {
-                self.events.loss(TerminalLossPayload {
-                    id: self.spawned.id.clone(),
-                    message: ring::lost_notice(replay.lost_while_detached),
-                });
-            }
-            let sink = self.output.current();
-            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
-            // Without the queries in it (every one a view answers): each was
-            // answered when it was printed, by the view shown it or by the
-            // reader, and a view answering a replayed one would type a second
-            // answer at the program (see `cursor_query`).
-            let replayed = cursor_query::without_queries(&replay.bytes);
-            for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
-                // The ring is one window, and the window is fresh, so this
-                // never waits; anything but Deliver means the view went away.
-                match self.flow.reserve(chunk.len(), stall) {
-                    Ok(Route::Deliver | Route::Resume) => {
-                        if sink.bytes(&self.spawned.id, chunk).is_err() {
-                            self.flow.shed(chunk.len());
-                            replay_is_whole = false;
+            let _ = ring.attached();
+            let _ = vt.expire_sync(Instant::now());
+            let snapshot = vt.snapshot();
+            // If bytes are currently held inside an open synchronized update
+            // (`fed > applied`), stream only those trailing bytes so live
+            // streaming begins immediately after `VtCore::applied()`.
+            let held_sync_bytes = vt.fed().saturating_sub(vt.applied()) as usize;
+            if held_sync_bytes > 0 {
+                let tail = ring.tail_bytes(held_sync_bytes);
+                let live_tail = cursor_query::without_queries(&tail);
+                let sink = self.output.current();
+                for chunk in live_tail.chunks(OUTPUT_CHUNK_BYTES) {
+                    match self.flow.reserve(chunk.len(), stall) {
+                        Ok(Route::Deliver | Route::Resume) => {
+                            if sink.bytes(&self.spawned.id, chunk).is_err() {
+                                self.flow.shed(chunk.len());
+                                break;
+                            }
+                        }
+                        Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
                             break;
                         }
                     }
-                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
-                        replay_is_whole = false;
-                        break;
-                    }
                 }
             }
-        }
+            snapshot
+        };
+        let _ = &self.events;
         let changed_size = repaint(
             &self.master,
             &program_label(&self.spawned.shell),
             rows,
             cols,
-            Nudge::Attach { replay_is_whole },
+            Nudge::Attach {
+                replay_is_whole: true,
+            },
         );
-        // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
             self.size_mark.note_resize();
+            let target = bounded_pty_size(rows, cols);
+            self.vt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resize(usize::from(target.rows), usize::from(target.cols));
         }
+        self.spawned.snapshot = Some(snapshot);
         Ok(self.spawned)
     }
 }
@@ -4466,9 +4496,12 @@ fn program_label(shell: &str) -> String {
 }
 
 /// Returns whether the PTY now has a different size from the one it had.
+///
+/// With structured `waylode-vt` snapshots, a reattached view already has the
+/// canonical screen state, so same-size reattach emits zero `SIGWINCH` signals
+/// and a changed-size reattach emits a single `master.resize(target)` call.
 fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudge) -> bool {
     let target = bounded_pty_size(rows, cols);
-    let nudge = bounded_pty_size(rows, if target.cols > 1 { target.cols - 1 } else { 2 });
     let held = master
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4476,10 +4509,10 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
         return false;
     };
     let current = master.get_size().ok().map(|size| (size.rows, size.cols));
-    if why.is_redundant(current, target) {
+    if current == Some((target.rows, target.cols)) {
         log::info!(
             target: "terminal",
-            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            "{program} terminal: resize skipped ({}): dimensions unchanged ({}x{})",
             why.cause(),
             target.cols,
             target.rows
@@ -4488,21 +4521,52 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
     }
     log::info!(
         target: "terminal",
-        "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
+        "{program} terminal: resize ({}) {}x{} -> {}x{}",
         why.cause(),
         current.map_or(0, |(_, cols)| cols),
         current.map_or(0, |(rows, _)| rows),
-        nudge.cols,
-        nudge.rows,
         target.cols,
         target.rows
     );
-    for size in [nudge, target] {
-        if let Err(error) = master.resize(size) {
-            log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
-        }
+    if let Err(error) = master.resize(target) {
+        log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
     }
-    current != Some((target.rows, target.cols))
+    true
+}
+
+/// Reads the canonical `waylode-vt` logical lines and alt-screen state for a
+/// live session from the host (Unix) or in-process `Engine` (non-Unix).
+pub fn screen_read(state: &TerminalSessions, session_id: &str) -> Result<ScreenReadReply, String> {
+    #[cfg(unix)]
+    {
+        state.host.screen_read(session_id)
+    }
+    #[cfg(not(unix))]
+    {
+        engine_screen_read(&state.engine, session_id)
+    }
+}
+
+pub(in crate::terminal) fn engine_screen_read(
+    engine: &Engine,
+    session_id: &str,
+) -> Result<ScreenReadReply, String> {
+    let vt = engine
+        .lock_sessions()
+        .get(session_id)
+        .filter(|s| !s.dead.load(Ordering::Acquire))
+        .map(|s| s.vt.clone())
+        .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
+    let mut core = vt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = core.expire_sync(Instant::now());
+    let (rows, cols) = core.dimensions();
+    Ok(ScreenReadReply {
+        lines: core.logical_lines(),
+        alt_screen: core.is_alt_screen(),
+        applied_offset: core.applied(),
+        rows,
+        cols,
+    })
 }
 
 /// Starts a task attempt's agent in its recorded working directory: the
@@ -5558,6 +5622,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         &engine.ring_taps,
         &session_id,
     )));
+    let vt = Arc::new(Mutex::new(waylode_vt::VtCore::new(
+        usize::from(size.rows),
+        usize::from(size.cols),
+        VT_SCROLLBACK_ROWS,
+    )));
     let telemetry = engine
         .orchestration
         .telemetry_for(&session_id)
@@ -5597,12 +5666,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             shell: resolved.clone(),
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation.clone(),
+            snapshot: None,
         },
         repo: repo.clone(),
         input,
         geometry,
         events: events.clone(),
         ring: ring.clone(),
+        vt: vt.clone(),
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
@@ -5644,6 +5715,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
     let thread_ring = ring.clone();
+    let thread_vt = vt.clone();
     let thread_message_stats = output_messages.clone();
     let thread_orchestration = engine.orchestration.clone();
     let sid_for_thread = session_id.clone();
@@ -5746,6 +5818,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.push(data);
+                {
+                    let mut core = thread_vt
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    core.feed(data);
+                    let _ = core.expire_sync(Instant::now());
+                }
                 let delivery = output_flow.reserve(n, stall).map(|route| {
                     let resumed = match route {
                         // Detached: the page that would paint this is gone.
@@ -6296,6 +6375,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // holds.
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation,
+            snapshot: None,
         },
         #[cfg(unix)]
         process: identity,
@@ -6672,7 +6752,7 @@ pub(in crate::terminal) fn engine_resize_session(
 ) -> Result<(), String> {
     // The map is let go before the master is waited for: one session's busy
     // master must not stall list, write, kill and attach for all the others.
-    let (master, entry_rows, entry_cols, entry_mark) = engine
+    let (master, entry_rows, entry_cols, entry_mark, entry_vt) = engine
         .lock_sessions()
         .get(session_id)
         .map(|session| {
@@ -6681,6 +6761,7 @@ pub(in crate::terminal) fn engine_resize_session(
                 session.rows.clone(),
                 session.cols.clone(),
                 session.size_mark.clone(),
+                session.vt.clone(),
             )
         })
         .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
@@ -6702,6 +6783,10 @@ pub(in crate::terminal) fn engine_resize_session(
     }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
+    entry_vt
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .resize(usize::from(size.rows), usize::from(size.cols));
     engine.orchestration.resize(session_id, rows, cols);
     Ok(())
 }
@@ -7165,7 +7250,8 @@ pub(in crate::terminal) mod engine {
         engine_detach_session as detach_session, engine_hold_master as hold_master,
         engine_kill_session as kill_session, engine_list_sessions as list_sessions,
         engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
-        engine_resize_session as resize_session, engine_session_context as session_context,
+        engine_resize_session as resize_session, engine_screen_read as screen_read,
+        engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
         engine_set_background_sessions as set_background_sessions,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,

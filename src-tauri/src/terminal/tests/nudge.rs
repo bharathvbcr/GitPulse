@@ -46,9 +46,27 @@ fn ring_written(state: &TerminalSessions, id: &str) -> u64 {
     ring.written()
 }
 
-/// The defect: every attach changed the size twice, so a program whose whole
-/// output the new view had just been replayed (at the size it already had)
-/// redrew itself over a correct screen.
+fn snapshot_text(spawned: &TerminalSpawned) -> String {
+    spawned
+        .snapshot
+        .as_ref()
+        .map(|snap| {
+            snap.lines
+                .iter()
+                .map(|row| {
+                    row.runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Same-size reattach restores the screen via the structured `waylode-vt`
+/// snapshot without emitting any `SIGWINCH`.
 #[test]
 fn an_attach_that_replays_everything_at_an_unchanged_size_does_not_make_the_program_redraw() {
     let state = TerminalSessions::default();
@@ -56,8 +74,11 @@ fn an_attach_that_replays_everything_at_an_unchanged_size_does_not_make_the_prog
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
-    attach_session(&state, &spawned.id, 24, 80, second).unwrap();
-    assert!(seen(&shown).contains("ready"), "the replay is shown");
+    let attached = attach_session(&state, &spawned.id, 24, 80, second).unwrap();
+    assert!(
+        snapshot_text(&attached).contains("ready"),
+        "the snapshot restores the screen"
+    );
     std::thread::sleep(Duration::from_millis(800));
     let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
@@ -68,7 +89,7 @@ fn an_attach_that_replays_everything_at_an_unchanged_size_does_not_make_the_prog
 }
 
 /// Positive control for the one above: the same program, attached at another
-/// size, does redraw, so its silence there is the skip and not a dead trap.
+/// size, receives a single `SIGWINCH` (`master.resize(target)`).
 #[test]
 fn an_attach_at_another_size_still_makes_the_program_redraw() {
     let state = TerminalSessions::default();
@@ -78,17 +99,21 @@ fn an_attach_at_another_size_still_makes_the_program_redraw() {
     let (second, shown) = recording();
     attach_session(&state, &spawned.id, 30, 100, second).unwrap();
     let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    std::thread::sleep(Duration::from_millis(300));
+    let count = seen(&shown).matches("winch").count();
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
     assert!(redrew, "no SIGWINCH reached the program");
+    assert_eq!(
+        count, 1,
+        "changed-size attach must emit a single SIGWINCH, got {count}"
+    );
 }
 
-/// The defect: nothing recorded that the PTY had changed size during the
-/// session. Bytes drawn at 80 columns, a resize to 100 and a reattach at 100
-/// replayed the 80-column frames at 100 columns, and the nudge was skipped as
-/// "the replay is the whole output at an unchanged size", so no SIGWINCH
-/// repaired the screen.
+/// With host-side `waylode-vt`, a session resized before detach already has an
+/// up-to-date VT grid at the new size, so reattaching at that same size restores
+/// via snapshot with zero `SIGWINCH`.
 #[test]
-fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
+fn an_attach_after_the_pty_was_resized_restores_via_snapshot_without_sigwinch() {
     let state = TerminalSessions::default();
     let (_dir, spawned, first) = spawn_at_24x80(&state, "");
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
@@ -97,20 +122,21 @@ fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("winch")));
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
-    // The same size the PTY has now: only its history says it was once other.
-    attach_session(&state, &spawned.id, 30, 100, second).unwrap();
-    let replayed = seen(&shown).matches("winch").count();
-    let redrew = wait_until(Duration::from_secs(10), || {
-        seen(&shown).matches("winch").count() > replayed
-    });
+    let attached = attach_session(&state, &spawned.id, 30, 100, second).unwrap();
+    let snap = attached.snapshot.as_ref().expect("attach returns snapshot");
+    assert_eq!((snap.rows, snap.cols), (30, 100));
+    assert!(snapshot_text(&attached).contains("winch"));
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program after the attach");
+    assert!(
+        !after.contains("winch"),
+        "same-size attach after prior resize emitted unexpected SIGWINCH: {after:?}"
+    );
 }
 
-/// The defect: any resize ever made, even before the program printed its first
-/// byte, switched the skip off for good. The first fit of a new tab changes the
-/// size almost always, so the skip almost never applied. Everything the ring
-/// holds was drawn at the size the PTY has now, so the replay is the screen.
+/// A resize made before any output followed by same-size reattach restores via
+/// snapshot with zero new `SIGWINCH`.
 #[test]
 fn an_attach_after_a_resize_made_before_any_output_does_not_make_the_program_redraw() {
     let state = TerminalSessions::default();
@@ -133,24 +159,27 @@ fn an_attach_after_a_resize_made_before_any_output_does_not_make_the_program_red
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
-    attach_session(&state, &spawned.id, 30, 100, second).unwrap();
-    let replayed = seen(&shown).matches("winch").count();
-    assert_eq!(replayed, 1, "the replay holds the resize's own redraw");
+    let attached = attach_session(&state, &spawned.id, 30, 100, second).unwrap();
+    assert!(
+        snapshot_text(&attached).contains("ready"),
+        "the snapshot holds the screen after the resize"
+    );
     std::thread::sleep(Duration::from_millis(800));
-    let after = seen(&shown).matches("winch").count();
+    let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert_eq!(after, replayed, "the attach made the program redraw");
+    assert!(
+        !after.contains("winch"),
+        "the attach made the program redraw: {after:?}"
+    );
 }
 
-/// The ring is one window long: once it has dropped output the replay is not
-/// the screen, and the program must redraw it even at an unchanged size.
+/// Even after >512 KiB of output wraps the raw ring buffer, the host `waylode-vt`
+/// instance still holds the canonical screen + scrollback, so same-size reattach
+/// restores via snapshot without emitting `SIGWINCH`.
 #[test]
-fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
+fn an_attach_after_the_ring_wrapped_restores_via_snapshot_without_sigwinch() {
     let state = TerminalSessions::default();
     let (_dir, spawned, _first) = spawn_at_24x80(&state, "head -c 600000 /dev/zero | tr '\\0' a;");
-    // The first view acknowledges nothing, so the reader waits on its window
-    // once it has sent one: past the ring's size is as far as it gets, and is
-    // enough for the ring to have dropped its oldest bytes.
     let past_the_ring = RING_BYTES as u64;
     assert!(
         wait_until(Duration::from_secs(20), || ring_written(
@@ -162,18 +191,20 @@ fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
     );
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
-    attach_session(&state, &spawned.id, 24, 80, second).unwrap();
-    // The replay filled the new view's window, as a full ring does; a view
-    // acknowledges what it has painted, and without that nothing more is sent.
-    let replayed: usize = shown.lock().unwrap().iter().map(Vec::len).sum();
+    let attached = attach_session(&state, &spawned.id, 24, 80, second).unwrap();
+    let snap = attached.snapshot.as_ref().expect("attach returns snapshot");
     assert!(
-        replayed >= RING_BYTES,
-        "a full ring was replayed: {replayed}"
+        snapshot_text(&attached).contains("aaaa"),
+        "snapshot should contain wrapped output"
     );
-    acknowledge_output(&state, &spawned.id, replayed).unwrap();
-    let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    assert_eq!((snap.rows, snap.cols), (24, 80));
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program");
+    assert!(
+        !after.contains("winch"),
+        "same-size attach after ring wrap emitted unexpected SIGWINCH: {after:?}"
+    );
 }
 
 /// The decision, without a PTY: only an attach with a whole replay at the

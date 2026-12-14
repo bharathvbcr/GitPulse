@@ -19,8 +19,9 @@ use super::proto::{
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
-    MasterHold, OutputSink, SessionEnded, SessionEvents, SessionObserver, SpawnRequest,
-    TerminalContext, TerminalListing, TerminalLossPayload, TerminalSpawned, SHED_NOTICE,
+    MasterHold, OutputSink, ScreenReadReply, SessionEnded, SessionEvents, SessionObserver,
+    SpawnRequest, TerminalContext, TerminalListing, TerminalLossPayload, TerminalSpawned,
+    SHED_NOTICE,
 };
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -129,8 +130,11 @@ impl HostConfig {
     }
 }
 
-/// Runs a waiter with the answer to its call.
-type Waiter = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send>;
+/// Upper bound on reassembled chunked snapshot bytes per request (32 MiB).
+const MAX_SNAPSHOT_ASSEMBLED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Runs a waiter with the answer to its call and any chunked payload streamed ahead of it.
+type Waiter = Box<dyn FnOnce(Result<serde_json::Value, String>, Option<Vec<u8>>) + Send>;
 /// Makes the run observer for a task run whose own observer died with an
 /// earlier app.
 pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> + Send + Sync>;
@@ -141,6 +145,7 @@ struct Connection {
     control: UnixStream,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, (Instant, Waiter)>>,
+    snapshot_chunks: Mutex<HashMap<u64, Vec<u8>>>,
     closed: AtomicBool,
     /// The host's pid, from its hello; 0 until it has answered.
     host_pid: std::sync::atomic::AtomicU32,
@@ -176,6 +181,7 @@ impl Connection {
             control: stream.try_clone().map_err(|e| e.to_string())?,
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
+            snapshot_chunks: Mutex::default(),
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
             queued: AtomicU64::new(0),
@@ -226,14 +232,24 @@ impl Connection {
         payload: &[u8],
         within: Duration,
     ) -> Result<serde_json::Value, String> {
+        self.call_with_chunks(request, payload, within)
+            .map(|(value, _)| value)
+    }
+
+    fn call_with_chunks(
+        &self,
+        request: Request,
+        payload: &[u8],
+        within: Duration,
+    ) -> Result<(serde_json::Value, Option<Vec<u8>>), String> {
         let (answer, answered) = mpsc::sync_channel(1);
         self.send(
             request,
             payload,
             Some((
                 within,
-                Box::new(move |result| {
-                    let _ = answer.send(result);
+                Box::new(move |result, chunks| {
+                    let _ = answer.send(result.map(|v| (v, chunks)));
                 }),
             )),
         )?;
@@ -252,7 +268,17 @@ impl Connection {
         payload: &[u8],
         within: Duration,
     ) -> Result<serde_json::Value, String> {
-        let answer = self.call(request, payload, within)?;
+        self.call_in_order_with_chunks(request, payload, within)
+            .map(|(value, _)| value)
+    }
+
+    fn call_in_order_with_chunks(
+        &self,
+        request: Request,
+        payload: &[u8],
+        within: Duration,
+    ) -> Result<(serde_json::Value, Option<Vec<u8>>), String> {
+        let answer = self.call_with_chunks(request, payload, within)?;
         if self.delivery.get() != Some(&std::thread::current().id()) {
             let target = self.queued.load(Ordering::Acquire);
             let deadline = Instant::now() + within;
@@ -272,15 +298,32 @@ impl Connection {
         Ok(answer)
     }
 
+    fn push_snapshot_chunk(&self, request_id: u64, seq: u32, _total_chunks: u32, payload: &[u8]) {
+        let mut map = lock(&self.snapshot_chunks);
+        let buf = map.entry(request_id).or_default();
+        if seq == 0 {
+            buf.clear();
+        }
+        if buf.len().saturating_add(payload.len()) <= MAX_SNAPSHOT_ASSEMBLED_BYTES {
+            buf.extend_from_slice(payload);
+        } else {
+            log::warn!(
+                target: "terminal",
+                "dropping oversized snapshot chunk for request {request_id}"
+            );
+        }
+    }
+
     fn mark_delivered(&self) {
         *lock(&self.delivered) += 1;
         self.caught_up.notify_all();
     }
 
     fn resolve(&self, id: u64, result: Result<serde_json::Value, String>) {
+        let chunks = lock(&self.snapshot_chunks).remove(&id);
         let waiter = lock(&self.pending).remove(&id);
         if let Some((_, waiter)) = waiter {
-            waiter(result);
+            waiter(result, chunks);
         }
     }
 
@@ -312,7 +355,10 @@ impl Connection {
                 // A waiter may take this lock (a call that gives up, a retry).
                 drop(pending);
                 for waiter in expired {
-                    waiter(Err("The terminal host did not answer in time.".into()));
+                    waiter(
+                        Err("The terminal host did not answer in time.".into()),
+                        None,
+                    );
                 }
                 pending = lock(&self.pending);
                 continue;
@@ -338,11 +384,12 @@ impl Connection {
         }
         let _ = self.control.shutdown(std::net::Shutdown::Both);
         let pending: Vec<Waiter> = lock(&self.pending).drain().map(|(_, (_, w))| w).collect();
+        lock(&self.snapshot_chunks).clear();
         // After the lock above: a sweeper that read `closed` as false still
         // held it, so it is waiting by now and hears this.
         self.sweep_wake.notify_all();
         for waiter in pending {
-            waiter(Err(LOST.into()));
+            waiter(Err(LOST.into()), None);
         }
     }
 
@@ -1212,7 +1259,7 @@ impl HostClient {
             .orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
         let attached = conn
-            .call_in_order(
+            .call_in_order_with_chunks(
                 Request::Attach {
                     session: session.to_owned(),
                     rows,
@@ -1221,7 +1268,16 @@ impl HostClient {
                 &[],
                 CALL_DEADLINE,
             )
-            .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()));
+            .and_then(|(value, chunks)| {
+                let mut spawned =
+                    serde_json::from_value::<TerminalSpawned>(value).map_err(|e| e.to_string())?;
+                if let Some(bytes) = chunks {
+                    let snapshot = serde_json::from_slice::<waylode_vt::VtSnapshot>(&bytes)
+                        .map_err(|e| e.to_string())?;
+                    spawned.snapshot = Some(snapshot);
+                }
+                Ok(spawned)
+            });
         if attached.is_err() {
             slot.replace(previous);
             if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
@@ -1256,7 +1312,7 @@ impl HostClient {
             .orchestration
             .reset_parser_for_attach_replay(&session, rows, cols);
         let attached = conn
-            .call_in_order(
+            .call_in_order_with_chunks(
                 Request::AttachTracked {
                     run_id: run_id.to_owned(),
                     rows,
@@ -1265,8 +1321,15 @@ impl HostClient {
                 &[],
                 CALL_DEADLINE,
             )
-            .and_then(|value| {
-                serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
+            .and_then(|(value, chunks)| {
+                let mut maybe = serde_json::from_value::<Option<TerminalSpawned>>(value)
+                    .map_err(|e| e.to_string())?;
+                if let (Some(spawned), Some(bytes)) = (maybe.as_mut(), chunks) {
+                    let snapshot = serde_json::from_slice::<waylode_vt::VtSnapshot>(&bytes)
+                        .map_err(|e| e.to_string())?;
+                    spawned.snapshot = Some(snapshot);
+                }
+                Ok(maybe)
             });
         match attached {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
@@ -1280,6 +1343,22 @@ impl HostClient {
                 None
             }
         }
+    }
+
+    /// Reads the canonical `waylode-vt` logical lines and alt-screen state for
+    /// `session` directly from `waylode-ptyd`.
+    pub fn screen_read(&self, session: &str) -> Result<ScreenReadReply, String> {
+        let conn = self.conn()?;
+        let (_value, chunks) = conn.call_with_chunks(
+            Request::ScreenRead {
+                session: session.to_owned(),
+            },
+            &[],
+            CALL_DEADLINE,
+        )?;
+        let bytes =
+            chunks.ok_or_else(|| "The terminal host returned no screen payload.".to_string())?;
+        serde_json::from_slice::<ScreenReadReply>(&bytes).map_err(|e| e.to_string())
     }
 
     /// Closes a session and waits until its exit has been recorded here, as
@@ -2221,6 +2300,9 @@ impl Inner {
             HostFrame::Reply { id, .. } => {
                 log::warn!(target: "terminal", "reply {id} reached delivery; it is answered on the reader");
             }
+            HostFrame::SnapshotChunk { request_id, .. } => {
+                log::warn!(target: "terminal", "snapshot chunk for {request_id} reached delivery; it is assembled on the reader");
+            }
         }
     }
 
@@ -2727,6 +2809,13 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
         };
         let (header, payload) = frame;
         match proto::decode::<HostFrame>(&header) {
+            Ok(HostFrame::SnapshotChunk {
+                request_id,
+                seq,
+                total_chunks,
+            }) => {
+                conn.push_snapshot_chunk(request_id, seq, total_chunks, &payload);
+            }
             Ok(HostFrame::Reply { id, ok, error }) => conn.resolve(
                 id,
                 match error {

@@ -1,5 +1,8 @@
 import type { EffectiveIsolation } from "../isolation/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
+import type { VtSnapshot } from "./vtSnapshot";
+
+export type { VtSnapshot } from "./vtSnapshot";
 
 /**
  * Wire shape of `crate::terminal::TerminalRunResult`.
@@ -203,6 +206,8 @@ export interface TerminalSpawned {
   cwd: string;
   /** The isolation the session runs under; absent for a session started without any. */
   isolation?: EffectiveIsolation;
+  /** Structured `waylode-vt` screen snapshot captured atomically on attach. */
+  snapshot?: VtSnapshot;
 }
 
 /**

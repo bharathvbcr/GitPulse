@@ -28,8 +28,13 @@
 
 mod core;
 mod extract;
+pub mod snapshot;
 mod wrapper;
 
 pub use crate::core::{Listener, Switches, VtCore, MIN_COLUMNS, MIN_ROWS};
 pub use crate::extract::logical_lines;
+pub use crate::snapshot::{
+    run_flags, PaletteOverride, SnapshotColor, SnapshotCursor, SnapshotCursorShape, SnapshotModes,
+    SnapshotRow, SnapshotRun, VtSnapshot,
+};
 pub use alacritty_terminal;

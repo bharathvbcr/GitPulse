@@ -249,6 +249,24 @@ impl VtCore {
         crate::extract::logical_lines(&self.term)
     }
 
+    /// Captures an atomic structured snapshot of the current grid, scrollback,
+    /// active modes, cursor, palette overrides, and title at [`Self::applied`].
+    pub fn snapshot(&self) -> crate::snapshot::VtSnapshot {
+        crate::snapshot::capture_snapshot(&self.term, self.applied(), self.title())
+    }
+
+    /// Whether the terminal is currently in alternate screen mode (`?1049h` / `?47h`).
+    pub fn is_alt_screen(&self) -> bool {
+        self.term
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+    }
+
+    /// Current viewport `(rows, cols)`.
+    pub fn dimensions(&self) -> (u16, u16) {
+        (self.term.screen_lines() as u16, self.term.columns() as u16)
+    }
+
     /// The last window title, or `None` before one is set or after a reset.
     pub fn title(&self) -> Option<String> {
         self.listener.title()

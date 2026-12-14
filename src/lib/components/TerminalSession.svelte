@@ -393,6 +393,7 @@
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
+  import { hydrateTerminalFromSnapshot } from "../terminal/vtSnapshot";
   import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
@@ -2022,6 +2023,9 @@
     const output = ptyBus.openOutput();
     try {
       const spawned = await run(output.channel);
+      if (spawned.snapshot) {
+        hydrateTerminalFromSnapshot(term, spawned.snapshot);
+      }
       output.bind(spawned.id);
       return spawned;
     } catch (error) {

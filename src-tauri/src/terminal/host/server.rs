@@ -144,6 +144,38 @@ impl Conn {
         })
     }
 
+    fn send_chunked(&self, request_id: u64, bytes: &[u8]) -> Result<(), String> {
+        let total_chunks = if bytes.is_empty() {
+            1u32
+        } else {
+            u32::try_from(bytes.len().div_ceil(proto::MAX_PAYLOAD_BYTES))
+                .map_err(|_| "snapshot payload exceeds chunk count limit".to_string())?
+        };
+        if bytes.is_empty() {
+            return self.send(
+                &HostFrame::SnapshotChunk {
+                    request_id,
+                    seq: 0,
+                    total_chunks,
+                },
+                &[],
+            );
+        }
+        for (idx, chunk) in bytes.chunks(proto::MAX_PAYLOAD_BYTES).enumerate() {
+            let seq =
+                u32::try_from(idx).map_err(|_| "snapshot chunk sequence overflow".to_string())?;
+            self.send(
+                &HostFrame::SnapshotChunk {
+                    request_id,
+                    seq,
+                    total_chunks,
+                },
+                chunk,
+            )?;
+        }
+        Ok(())
+    }
+
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
         let frame = match result {
             Ok(ok) => HostFrame::Reply {
@@ -403,7 +435,9 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    /// Runs one control request on the control pool, answering through `conn`
+    /// (streaming any chunked snapshot payloads before the reply frame).
+    fn control(&self, conn: &Conn, id: u64, request: Request) -> Result<serde_json::Value, String> {
         match request {
             Request::Spawn { request } => {
                 let session = request.session_id.clone();
@@ -476,20 +510,26 @@ impl Host {
                 session,
                 rows,
                 cols,
-            } => json(engine::attach_session(
-                &self.engine,
-                &session,
-                rows,
-                cols,
-                self.sink(),
-            )?),
-            Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
-                &self.engine,
-                &run_id,
-                rows,
-                cols,
-                self.sink(),
-            )),
+            } => {
+                let mut spawned =
+                    engine::attach_session(&self.engine, &session, rows, cols, self.sink())?;
+                if let Some(snapshot) = spawned.snapshot.take() {
+                    let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+                    conn.send_chunked(id, &bytes)?;
+                }
+                json(spawned)
+            }
+            Request::AttachTracked { run_id, rows, cols } => {
+                let mut maybe =
+                    engine::attach_tracked_session(&self.engine, &run_id, rows, cols, self.sink());
+                if let Some(spawned) = maybe.as_mut() {
+                    if let Some(snapshot) = spawned.snapshot.take() {
+                        let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+                        conn.send_chunked(id, &bytes)?;
+                    }
+                }
+                json(maybe)
+            }
             Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
             Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
             Request::List => json(engine::list_sessions(&self.engine)?),
@@ -522,6 +562,12 @@ impl Host {
                 json(())
             }
             Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::ScreenRead { session } => {
+                let screen = engine::screen_read(&self.engine, &session)?;
+                let bytes = serde_json::to_vec(&screen).map_err(|e| e.to_string())?;
+                conn.send_chunked(id, &bytes)?;
+                json(serde_json::json!({ "chunked": true }))
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -628,7 +674,7 @@ impl Host {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(&reply_to, id, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -697,6 +743,7 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::ScreenRead { .. } => "host_screen_read",
         Request::List => "host_list",
         _ => "host_control",
     }

@@ -1,10 +1,11 @@
-//! The hand-off between terminal output delivery and the headless screen parse.
+//! The hand-off between terminal output delivery and the headless screen/OSC feed.
 //!
-//! A tracked session (an orchestrated child or a plain shell) keeps a `vt100`
-//! screen, a command-block recorder and an OSC scanner so `Read` and `Wait` can
-//! answer from it. Feeding those costs real CPU: a flood of output spends most
-//! of its time in `vt100::Parser::process`. Output delivery runs on one thread
-//! shared by every session and must reach the view first, so it never parses.
+//! A tracked session (an orchestrated child or a plain shell) keeps a
+//! `waylode-vt` screen (for in-process sessions; hosted sessions query
+//! `waylode-ptyd`'s canonical `VtCore` over IPC), a command-block recorder and
+//! an OSC scanner so `Read` and `Wait` can answer from it. Feeding those costs
+//! real CPU, while output delivery runs on one thread shared by every session
+//! and must reach the view first, so it never parses inline.
 //! It [`push`](ScreenFeed::push)es the bytes here and returns; one worker
 //! [`take`](ScreenFeed::take)s them, in order per session, and applies them.
 //!

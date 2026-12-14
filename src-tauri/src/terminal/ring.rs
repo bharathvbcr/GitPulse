@@ -194,6 +194,13 @@ impl Ring {
         }
     }
 
+    /// Returns up to the newest `count` bytes currently held in the ring.
+    pub(super) fn tail_bytes(&self, count: usize) -> Vec<u8> {
+        let len = self.bytes.len();
+        let skip = len.saturating_sub(count);
+        self.bytes.iter().skip(skip).copied().collect()
+    }
+
     /// Every byte ever appended, kept or not.
     #[cfg(test)]
     pub(super) fn written(&self) -> u64 {
