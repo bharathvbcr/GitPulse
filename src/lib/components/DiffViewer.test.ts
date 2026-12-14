@@ -188,4 +188,15 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("renders inline review comment cards, disables VirtualList windowing while active, and warns on omission", () => {
+    expect(source).toContain("virtualize={!wrapping && !hasInlineComments}");
+    expect(source).toContain('data-testid="diff-inline-comment-card"');
+    expect(source).toContain('data-testid="diff-drawer-comment-jump"');
+    expect(source).toContain("jumpToReviewComment");
+    expect(source).toContain("reviewCommentsStore.update(");
+    expect(source).toContain("reviewCommentsStore.toggleResolved(");
+    expect(source).toContain('data-testid="diff-gutter-comment-popover"');
+    expect(source).toContain("res.omittedCount > 0");
+  });
 });

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { Check, ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Pencil, RotateCcw, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
@@ -12,6 +12,8 @@
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
+    onUpdateComment?: (id: string, note: string) => void;
+    onToggleResolved?: (id: string) => void;
     onRemoveComment?: (id: string) => void;
   }
 
@@ -24,6 +26,8 @@
     defaultExpandLimit = 6,
     comments = [],
     onAddComment,
+    onUpdateComment,
+    onToggleResolved,
     onRemoveComment,
   }: Props = $props();
 
@@ -35,6 +39,25 @@
     rowKey: string;
   } | null>(null);
   let draftNote = $state("");
+  let editingCommentId = $state<string | null>(null);
+  let editingNote = $state("");
+
+  function startEditingComment(comment: ReviewComment) {
+    editingCommentId = comment.id;
+    editingNote = comment.note;
+  }
+
+  function cancelEditingComment() {
+    editingCommentId = null;
+    editingNote = "";
+  }
+
+  function saveEditingComment(id: string) {
+    if (!onUpdateComment) return;
+    onUpdateComment(id, editingNote);
+    editingCommentId = null;
+    editingNote = "";
+  }
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
@@ -303,22 +326,91 @@
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
                       {#each lineComments as c (c.id)}
-                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                        <div
+                          class="mx-4 my-1 flex items-start justify-between gap-2 rounded border px-2.5 py-1.5 font-sans text-micro text-textPrimary {c.resolved
+                            ? 'border-border bg-surface/60'
+                            : 'border-accent/35 bg-accent/10'}"
+                          data-testid="unified-inline-comment"
+                          data-resolved={c.resolved ? "true" : "false"}
+                        >
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
-                            <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                              {#if c.resolved}
+                                <span class="gp-chip" data-tone="ok" data-testid="unified-inline-comment-resolved">Resolved</span>
+                              {/if}
+                            </div>
+                            {#if editingCommentId === c.id}
+                              <div class="mt-1 space-y-1.5">
+                                <textarea
+                                  class="gp-field-multi w-full min-h-12 text-xs"
+                                  aria-label={`Edit review comment on ${c.filePath}:${c.startLine}`}
+                                  data-testid="unified-comment-edit-input"
+                                  bind:value={editingNote}
+                                  onkeydown={(e) => {
+                                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                      e.preventDefault();
+                                      saveEditingComment(c.id);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      cancelEditingComment();
+                                    }
+                                  }}
+                                ></textarea>
+                                <div class="flex items-center justify-end gap-1.5">
+                                  <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" data-testid="unified-comment-edit-cancel" onclick={cancelEditingComment}>Cancel</button>
+                                  <button type="button" class="gp-btn" data-size="sm" data-variant="primary" data-testid="unified-comment-edit-save" disabled={!editingNote.trim()} onclick={() => saveEditingComment(c.id)}>Save</button>
+                                </div>
+                              </div>
+                            {:else}
+                              <p class="mt-0.5 whitespace-pre-wrap break-words {c.resolved ? 'opacity-60 line-through text-textMuted' : ''}">{c.note}</p>
+                            {/if}
                           </div>
-                          {#if onRemoveComment}
-                            <button
-                              type="button"
-                              class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-                              data-size="sm"
-                              aria-label="Remove review comment"
-                              onclick={() => onRemoveComment?.(c.id)}
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          {/if}
+                          <div class="flex items-center gap-1 shrink-0">
+                            {#if onUpdateComment && editingCommentId !== c.id}
+                              <button
+                                type="button"
+                                class="gp-icon-btn text-textMuted hover:text-textPrimary"
+                                data-size="sm"
+                                data-testid="unified-comment-edit-btn"
+                                aria-label="Edit review comment"
+                                title="Edit review comment"
+                                onclick={() => startEditingComment(c)}
+                              >
+                                <Pencil size={11} />
+                              </button>
+                            {/if}
+                            {#if onToggleResolved}
+                              <button
+                                type="button"
+                                class="gp-btn px-1.5! text-micro"
+                                data-size="sm"
+                                data-variant="ghost"
+                                data-testid="unified-comment-resolve-btn"
+                                aria-label={c.resolved ? "Reopen review comment" : "Resolve review comment"}
+                                onclick={() => onToggleResolved?.(c.id)}
+                              >
+                                {#if c.resolved}
+                                  <RotateCcw size={10} />
+                                  <span>Reopen</span>
+                                {:else}
+                                  <Check size={10} />
+                                  <span>Resolve</span>
+                                {/if}
+                              </button>
+                            {/if}
+                            {#if onRemoveComment}
+                              <button
+                                type="button"
+                                class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                                data-size="sm"
+                                aria-label="Remove review comment"
+                                onclick={() => onRemoveComment?.(c.id)}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            {/if}
+                          </div>
                         </div>
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}

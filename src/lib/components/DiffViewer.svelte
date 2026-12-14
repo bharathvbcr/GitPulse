@@ -280,10 +280,13 @@
     AlertTriangle,
     Palette,
     PanelLeftOpen,
+    Pencil,
     PictureInPicture2,
+    RotateCcw,
     Send,
     Trash2,
     WrapText,
+    X,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
@@ -392,6 +395,7 @@
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
@@ -419,6 +423,12 @@
    * this is being skimmed, and skimming works better unwrapped anyway.
    */
   const WRAP_MAX_LINES = 4_000;
+  /**
+   * Above this threshold, keep VirtualList fixed-height windowing active and
+   * surface anchored comments in the bottom drawer and gutter popover instead
+   * of laying out every row in normal flow.
+   */
+  const INLINE_COMMENTS_MAX_LINES = 4_000;
   const OVERSCAN = 20;
   /** Beyond this, even the light parse stops being worth its memory. */
   const MAX_RENDER_LINES = 300_000;
@@ -1124,6 +1134,39 @@
     }
     return counts;
   });
+  const canRenderInlineComments = $derived(lines.length <= INLINE_COMMENTS_MAX_LINES);
+  const inlineCommentsByLineIndex = $derived.by(() => {
+    const byLine = new Map<number, ReviewComment[]>();
+    if (!canRenderInlineComments || reviewComments.length === 0) return byLine;
+    const commentedFiles = new Set(reviewComments.map((c) => c.filePath));
+    const lineIndexByFileSide = new Map<string, Map<number, number>>();
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info || !commentedFiles.has(info.filePath)) continue;
+      const key = `${info.filePath}\u0000${info.side}`;
+      let lineMap = lineIndexByFileSide.get(key);
+      if (!lineMap) {
+        lineMap = new Map<number, number>();
+        lineIndexByFileSide.set(key, lineMap);
+      }
+      lineMap.set(info.lineNumber, i);
+    }
+    for (const comment of reviewComments) {
+      const lineMap = lineIndexByFileSide.get(`${comment.filePath}\u0000${comment.side}`);
+      if (!lineMap) continue;
+      let anchorIdx: number | undefined;
+      for (let ln = comment.endLine; ln >= comment.startLine; ln -= 1) {
+        anchorIdx = lineMap.get(ln);
+        if (anchorIdx !== undefined) break;
+      }
+      if (anchorIdx === undefined) continue;
+      const list = byLine.get(anchorIdx);
+      if (list) list.push(comment);
+      else byLine.set(anchorIdx, [comment]);
+    }
+    return byLine;
+  });
+  const hasInlineComments = $derived(canRenderInlineComments && inlineCommentsByLineIndex.size > 0);
   let commentComposer = $state<{
     filePath: string;
     startLine: number;
@@ -1134,6 +1177,77 @@
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+  let editingCommentId = $state<string | null>(null);
+  let editingCommentNote = $state("");
+  let gutterPopoverLineIndex = $state<number | null>(null);
+
+  function formatCommentAnchor(comment: ReviewComment): string {
+    return comment.endLine > comment.startLine
+      ? `${comment.filePath}:${comment.startLine}-${comment.endLine}`
+      : `${comment.filePath}:${comment.startLine}`;
+  }
+
+  function startEditingComment(comment: ReviewComment): void {
+    editingCommentId = comment.id;
+    editingCommentNote = comment.note;
+  }
+
+  function cancelEditingComment(): void {
+    editingCommentId = null;
+    editingCommentNote = "";
+  }
+
+  function saveEditingComment(id: string): void {
+    reviewCommentsStore.update(reviewScopeKey, id, editingCommentNote);
+    editingCommentId = null;
+    editingCommentNote = "";
+  }
+
+  function findLineIndexForComment(comment: ReviewComment): number | null {
+    let fallbackRangeIdx: number | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info || info.filePath !== comment.filePath || info.side !== comment.side) continue;
+      if (info.lineNumber === comment.startLine) return i;
+      if (
+        fallbackRangeIdx === null &&
+        info.lineNumber >= comment.startLine &&
+        info.lineNumber <= comment.endLine
+      ) {
+        fallbackRangeIdx = i;
+      }
+    }
+    if (fallbackRangeIdx !== null) return fallbackRangeIdx;
+    const section = outline.sections.find((s) => s.path === comment.filePath);
+    return section ? section.startLine : null;
+  }
+
+  function jumpToReviewComment(comment: ReviewComment): void {
+    const target = findLineIndexForComment(comment);
+    if (target === null) return;
+    scrollToLine(target);
+  }
+
+  function commentsAtLineIndex(index: number): ReviewComment[] {
+    if (reviewComments.length === 0) return [];
+    const info = lineAnchorInfo(index);
+    if (!info) return [];
+    return reviewComments.filter(
+      (c) =>
+        c.filePath === info.filePath &&
+        c.side === info.side &&
+        info.lineNumber >= c.startLine &&
+        info.lineNumber <= c.endLine,
+    );
+  }
+
+  function handleGutterCommentClick(index: number, rowComments: number): void {
+    if (!canRenderInlineComments && rowComments > 0) {
+      gutterPopoverLineIndex = gutterPopoverLineIndex === index ? null : index;
+      return;
+    }
+    openCommentForLine(index);
+  }
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1229,11 +1343,22 @@
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        if (res.omittedCount > 0) {
+          toastStore.warning(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel} (${res.omittedCount} omitted to fit the prompt size limit).`
+              : `Sent ${countLabel} to agent (${res.omittedCount} omitted to fit the prompt size limit).`,
+          );
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel}.`
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
+      } else if (res.totalCount === 0) {
+        toastStore.info("All review comments are resolved.");
       }
     } finally {
       sendingReviewComments = false;
@@ -3006,7 +3131,7 @@
           <VirtualList
             items={lines}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={!wrapping && !hasInlineComments}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={unifiedScroll}
@@ -3023,9 +3148,9 @@
           <VirtualList
             items={splitRows}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={!wrapping && !hasInlineComments}
             overscan={OVERSCAN}
-            contentWidth={!wrapping}
+            contentWidth={!wrapping && !hasInlineComments}
             bind:scrollTop={splitScroll}
             class="flex-1 min-h-0 font-mono"
           >
@@ -3136,6 +3261,51 @@
     </div>
   {/if}
 
+  <!-- Large-diff gutter comment popover (keeps VirtualList active above INLINE_COMMENTS_MAX_LINES) -->
+  {#if !canRenderInlineComments && gutterPopoverLineIndex !== null}
+    {@const popoverComments = commentsAtLineIndex(gutterPopoverLineIndex)}
+    {@const popoverInfo = lineAnchorInfo(gutterPopoverLineIndex)}
+    {#if popoverComments.length > 0 && popoverInfo}
+      <div
+        class="shrink-0 max-h-52 overflow-y-auto bg-surface/90 px-3 py-2 font-sans text-xs space-y-1.5"
+        data-testid="diff-gutter-comment-popover"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-micro text-accent">
+            Comments on {popoverInfo.filePath}:{popoverInfo.lineNumber}
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => {
+                const idx = gutterPopoverLineIndex;
+                gutterPopoverLineIndex = null;
+                if (idx !== null) openCommentForLine(idx);
+              }}
+            >
+              <MessageSquarePlus size={11} />
+              <span>Add another</span>
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-textPrimary"
+              data-size="sm"
+              aria-label="Close line comments"
+              onclick={() => (gutterPopoverLineIndex = null)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+        {#each popoverComments as comment (comment.id)}
+          {@render inlineCommentCard(comment)}
+        {/each}
+      </div>
+    {/if}
+  {/if}
+
   <!-- Review comments drawer across files -->
   {#if commentsDrawerOpen && reviewComments.length > 0}
     <div
@@ -3183,22 +3353,123 @@
         </div>
       </div>
       {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
+        <div
+          class="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 {comment.resolved
+            ? 'border-edge/65 bg-background/60'
+            : 'border-edge bg-background'}"
+          data-testid="diff-drawer-comment-item"
+          data-resolved={comment.resolved ? "true" : "false"}
+        >
           <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                class="font-mono text-micro text-accent hover:underline text-left"
+                data-testid="diff-drawer-comment-jump"
+                title={`Jump to ${formatCommentAnchor(comment)}`}
+                onclick={() => jumpToReviewComment(comment)}
+              >
+                {formatCommentAnchor(comment)}
+              </button>
+              {#if comment.resolved}
+                <span class="gp-chip" data-tone="ok" data-testid="diff-comment-resolved-badge">Resolved</span>
+              {/if}
             </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+            {#if editingCommentId === comment.id}
+              <div class="mt-1 space-y-1.5">
+                <textarea
+                  class="gp-field-multi w-full min-h-12 text-xs"
+                  aria-label={`Edit review comment on ${formatCommentAnchor(comment)}`}
+                  data-testid="diff-comment-edit-input"
+                  bind:value={editingCommentNote}
+                  onkeydown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      saveEditingComment(comment.id);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelEditingComment();
+                    }
+                  }}
+                ></textarea>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant="ghost"
+                    data-testid="diff-comment-edit-cancel"
+                    onclick={cancelEditingComment}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant="primary"
+                    data-testid="diff-comment-edit-save"
+                    disabled={!editingCommentNote.trim()}
+                    onclick={() => saveEditingComment(comment.id)}
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            {:else}
+              <p
+                class="mt-0.5 text-meta whitespace-pre-wrap break-words {comment.resolved
+                  ? 'opacity-60 line-through text-textMuted'
+                  : 'text-textPrimary'}"
+              >
+                {comment.note}
+              </p>
+            {/if}
           </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash2 size={11} />
-          </button>
+          <div class="flex items-center gap-1 shrink-0">
+            {#if editingCommentId !== comment.id}
+              <button
+                type="button"
+                class="gp-icon-btn text-textMuted hover:text-textPrimary"
+                data-size="sm"
+                data-testid="diff-comment-edit-btn"
+                aria-label={`Edit comment on ${formatCommentAnchor(comment)}`}
+                title="Edit comment"
+                onclick={() => startEditingComment(comment)}
+              >
+                <Pencil size={11} />
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn px-1.5! text-micro"
+              data-size="sm"
+              data-variant="ghost"
+              data-testid="diff-comment-resolve-btn"
+              aria-label={comment.resolved
+                ? `Reopen comment on ${formatCommentAnchor(comment)}`
+                : `Resolve comment on ${formatCommentAnchor(comment)}`}
+              onclick={() => reviewCommentsStore.toggleResolved(reviewScopeKey, comment.id)}
+            >
+              {#if comment.resolved}
+                <RotateCcw size={10} />
+                <span>Reopen</span>
+              {:else}
+                <Check size={10} />
+                <span>Resolve</span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+              data-size="sm"
+              data-testid="diff-comment-remove-btn"
+              aria-label={`Remove comment on ${formatCommentAnchor(comment)}`}
+              onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+            >
+              <Trash2 size={11} />
+            </button>
+          </div>
         </div>
       {/each}
     </div>
@@ -3296,8 +3567,122 @@
   ></button>
 {/snippet}
 
+{#snippet inlineCommentCard(comment: ReviewComment)}
+  <div
+    class="mx-4 my-1 flex items-start justify-between gap-2 rounded border px-2.5 py-1.5 font-sans text-micro text-textPrimary {comment.resolved
+      ? 'border-edge/65 bg-surface/70'
+      : 'border-accent/35 bg-accent/10'}"
+    data-testid="diff-inline-comment-card"
+    data-resolved={comment.resolved ? "true" : "false"}
+  >
+    <div class="min-w-0 flex-1">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="font-mono text-accent">{formatCommentAnchor(comment)}</span>
+        {#if comment.resolved}
+          <span class="gp-chip" data-tone="ok" data-testid="diff-comment-resolved-badge">Resolved</span>
+        {/if}
+      </div>
+      {#if editingCommentId === comment.id}
+        <div class="mt-1 space-y-1.5">
+          <textarea
+            class="gp-field-multi w-full min-h-12 text-xs"
+            aria-label={`Edit review comment on ${formatCommentAnchor(comment)}`}
+            data-testid="diff-comment-edit-input"
+            bind:value={editingCommentNote}
+            onkeydown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                saveEditingComment(comment.id);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelEditingComment();
+              }
+            }}
+          ></textarea>
+          <div class="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="ghost"
+              data-testid="diff-comment-edit-cancel"
+              onclick={cancelEditingComment}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="primary"
+              data-testid="diff-comment-edit-save"
+              disabled={!editingCommentNote.trim()}
+              onclick={() => saveEditingComment(comment.id)}
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      {:else}
+        <p
+          class="mt-0.5 text-meta whitespace-pre-wrap break-words {comment.resolved
+            ? 'opacity-60 line-through text-textMuted'
+            : 'text-textPrimary'}"
+        >
+          {comment.note}
+        </p>
+      {/if}
+    </div>
+    <div class="flex items-center gap-1 shrink-0">
+      {#if editingCommentId !== comment.id}
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary"
+          data-size="sm"
+          data-testid="diff-comment-edit-btn"
+          aria-label={`Edit comment on ${formatCommentAnchor(comment)}`}
+          title="Edit comment"
+          onclick={() => startEditingComment(comment)}
+        >
+          <Pencil size={11} />
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="gp-btn px-1.5! text-micro"
+        data-size="sm"
+        data-variant="ghost"
+        data-testid="diff-comment-resolve-btn"
+        aria-label={comment.resolved
+          ? `Reopen comment on ${formatCommentAnchor(comment)}`
+          : `Resolve comment on ${formatCommentAnchor(comment)}`}
+        onclick={() => reviewCommentsStore.toggleResolved(reviewScopeKey, comment.id)}
+      >
+        {#if comment.resolved}
+          <RotateCcw size={10} />
+          <span>Reopen</span>
+        {:else}
+          <Check size={10} />
+          <span>Resolve</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+        data-size="sm"
+        data-testid="diff-comment-remove-btn"
+        aria-label={`Remove comment on ${formatCommentAnchor(comment)}`}
+        onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+      >
+        <Trash2 size={11} />
+      </button>
+    </div>
+  </div>
+{/snippet}
+
 {#snippet unifiedLine(line: AnnotatedDiffLine, index: number)}
   {@const selected = selectedLines.has(index)}
+  {@const rowInlineComments = inlineCommentsByLineIndex.get(index) ?? []}
   {@const tint =
     line.type === "add"
       ? "bg-ok/15"
@@ -3337,7 +3722,7 @@
             type="button"
             onclick={(e) => {
               e.stopPropagation();
-              openCommentForLine(index);
+              handleGutterCommentClick(index, rowComments);
             }}
             onpointerdown={(e) => e.stopPropagation()}
             class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
@@ -3468,6 +3853,13 @@
       </span>
     {/if}
   </div>
+  {#if rowInlineComments.length > 0}
+    <div class="w-full py-0.5 bg-background/80">
+      {#each rowInlineComments as comment (comment.id)}
+        {@render inlineCommentCard(comment)}
+      {/each}
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet splitSide(
@@ -3511,7 +3903,7 @@
           type="button"
           onclick={(e) => {
             e.stopPropagation();
-            openCommentForLine(index);
+            handleGutterCommentClick(index, rowComments);
           }}
           onpointerdown={(e) => e.stopPropagation()}
           class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
@@ -3639,6 +4031,9 @@
       {/if}
     </div>
   {:else}
+    {@const sameIndex = row.leftIndex >= 0 && row.leftIndex === row.rightIndex}
+    {@const leftInlineComments = !sameIndex && row.leftIndex >= 0 ? (inlineCommentsByLineIndex.get(row.leftIndex) ?? []) : []}
+    {@const rightInlineComments = row.rightIndex >= 0 ? (inlineCommentsByLineIndex.get(row.rightIndex) ?? []) : []}
     <div
       class="flex w-full"
       style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
@@ -3646,5 +4041,25 @@
       {@render splitSide(row.left, row.leftIndex, "old")}
       {@render splitSide(row.right, row.rightIndex, "new")}
     </div>
+    {#if sameIndex && rightInlineComments.length > 0}
+      <div class="w-full py-0.5 bg-background/80">
+        {#each rightInlineComments as comment (comment.id)}
+          {@render inlineCommentCard(comment)}
+        {/each}
+      </div>
+    {:else if leftInlineComments.length > 0 || rightInlineComments.length > 0}
+      <div class="grid w-full grid-cols-2 py-0.5 bg-background/80">
+        <div class="min-w-0">
+          {#each leftInlineComments as comment (comment.id)}
+            {@render inlineCommentCard(comment)}
+          {/each}
+        </div>
+        <div class="min-w-0">
+          {#each rightInlineComments as comment (comment.id)}
+            {@render inlineCommentCard(comment)}
+          {/each}
+        </div>
+      </div>
+    {/if}
   {/if}
 {/snippet}

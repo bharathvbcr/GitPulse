@@ -83,5 +83,51 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain("onUpdateComment={updatePrComment}");
+    expect(prSource).toContain("onToggleResolved={togglePrCommentResolved}");
+    expect(prSource).toContain("res.omittedCount > 0");
+    expect(prSource).toContain("toastStore.warning(");
+  });
+
+  it("renders Edit and Resolve/Reopen controls and resolved state on UnifiedPatchView inline cards", () => {
+    const added = reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      snippet: "if (!ok) throw new Error('bad');",
+      note: "Check error type",
+    });
+    if (!added) throw new Error("Expected ReviewComment to be created");
+
+    const openHtml = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        comments: reviewCommentsStore.forScope("pr:/repo#42"),
+        onAddComment: () => {},
+        onUpdateComment: () => {},
+        onToggleResolved: () => {},
+        onRemoveComment: () => {},
+      },
+    }).body;
+    expect(openHtml).toContain('data-testid="unified-comment-edit-btn"');
+    expect(openHtml).toContain('data-testid="unified-comment-resolve-btn"');
+    expect(openHtml).toContain("Resolve");
+
+    reviewCommentsStore.toggleResolved("pr:/repo#42", added.id);
+    const resolvedHtml = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        comments: reviewCommentsStore.forScope("pr:/repo#42"),
+        onAddComment: () => {},
+        onUpdateComment: () => {},
+        onToggleResolved: () => {},
+        onRemoveComment: () => {},
+      },
+    }).body;
+    expect(resolvedHtml).toContain('data-testid="unified-inline-comment-resolved"');
+    expect(resolvedHtml).toContain("Reopen");
+    expect(resolvedHtml).toContain("line-through");
   });
 });

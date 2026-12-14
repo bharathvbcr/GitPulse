@@ -186,6 +186,14 @@
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
   }
 
+  function updatePrComment(id: string, note: string) {
+    reviewCommentsStore.update(reviewScopeKey, id, note);
+  }
+
+  function togglePrCommentResolved(id: string) {
+    reviewCommentsStore.toggleResolved(reviewScopeKey, id);
+  }
+
   function removePrComment(id: string) {
     reviewCommentsStore.remove(reviewScopeKey, id);
   }
@@ -203,11 +211,22 @@
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        if (res.omittedCount > 0) {
+          toastStore.warning(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel} (${res.omittedCount} omitted to fit the prompt size limit).`
+              : `Sent ${countLabel} to agent (${res.omittedCount} omitted to fit the prompt size limit).`,
+          );
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel}.`
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
+      } else if (res.totalCount === 0) {
+        toastStore.info("All review comments are resolved.");
       }
     } finally {
       sendingComments = false;
@@ -370,6 +389,8 @@
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}
+          onUpdateComment={updatePrComment}
+          onToggleResolved={togglePrCommentResolved}
           onRemoveComment={removePrComment}
         />
       {/if}
