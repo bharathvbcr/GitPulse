@@ -194,11 +194,15 @@ pub(crate) fn observe() -> Observation {
         Ok(scanned) => {
             let reg = read_claude_registry_snapshot(&registries, None);
             let agy_snap = crate::workbench::conversation::discover_antigravity_sessions();
-            from_scan_snapshot_with(
+            let codex_snap = discover_codex_sessions();
+            let cursor_snap = discover_cursor_sessions();
+            from_scan_snapshot_all(
                 &scanned.scan.sessions,
                 scanned.scan.caller,
                 &reg,
                 &agy_snap,
+                &codex_snap,
+                &cursor_snap,
                 &scanned.workspace_roots,
             )
         }
@@ -302,6 +306,28 @@ fn from_scan_snapshot_with(
     caller: Option<crate::sysload::CallerIdentity>,
     reg: &ClaudeRegistrySnapshot,
     agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
+) -> Observation {
+    let empty_codex = ProviderSessionSnapshot::default();
+    let empty_cursor = ProviderSessionSnapshot::default();
+    from_scan_snapshot_all(
+        sessions,
+        caller,
+        reg,
+        agy_snap,
+        &empty_codex,
+        &empty_cursor,
+        proc_workspace_roots,
+    )
+}
+
+fn from_scan_snapshot_all(
+    sessions: &[crate::sysload::AgentSession],
+    caller: Option<crate::sysload::CallerIdentity>,
+    reg: &ClaudeRegistrySnapshot,
+    agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    codex_snap: &ProviderSessionSnapshot,
+    cursor_snap: &ProviderSessionSnapshot,
     proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
 ) -> Observation {
     use crate::sysload::AgentKind;
@@ -434,6 +460,16 @@ fn from_scan_snapshot_with(
         }
     }
 
+    // Match Codex and Cursor processes against discovered local session artifacts.
+    let codex_matched =
+        match_provider_sessions(sessions, AgentKind::Codex, codex_snap, proc_workspace_roots);
+    let cursor_matched = match_provider_sessions(
+        sessions,
+        AgentKind::Cursor,
+        cursor_snap,
+        proc_workspace_roots,
+    );
+
     for session in sessions {
         let Some(seen) = kinds.iter_mut().find(|k| k.kind == session.kind.name()) else {
             continue;
@@ -453,13 +489,25 @@ fn from_scan_snapshot_with(
         let agy_brain_sid = (session.kind == AgentKind::Antigravity)
             .then(|| agy_brain_matched.get(&session.pid).copied())
             .flatten();
+        let codex_match = (session.kind == AgentKind::Codex)
+            .then(|| codex_matched.get(&session.pid).copied())
+            .flatten();
+        let cursor_match = (session.kind == AgentKind::Cursor)
+            .then(|| cursor_matched.get(&session.pid).copied())
+            .flatten();
+        let provider_match = codex_match.or(cursor_match);
+
         let session_id = entry
             .and_then(|e| nonempty(&e.session_id))
             .or_else(|| agy_match.map(|m| m.session_id.clone()))
-            .or_else(|| agy_brain_sid.map(str::to_string));
-        let registry_cwd = entry.map(|e| e.cwd.clone()).or_else(|| {
-            agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
-        });
+            .or_else(|| agy_brain_sid.map(str::to_string))
+            .or_else(|| provider_match.and_then(|m| nonempty(&m.session_id)));
+        let registry_cwd = entry
+            .map(|e| e.cwd.clone())
+            .or_else(|| {
+                agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
+            })
+            .or_else(|| provider_match.and_then(|m| nonempty(&m.cwd)));
         let entrypoint = if let Some(e) = entry {
             e.entrypoint.clone()
         } else if let Some(m) = agy_match {
@@ -470,6 +518,14 @@ fn from_scan_snapshot_with(
                     "cli".into()
                 }
             })
+        } else if let Some(m) = provider_match {
+            if !m.entrypoint.is_empty() {
+                m.entrypoint.clone()
+            } else if session.ide_hosted {
+                "ide".into()
+            } else {
+                "cli".into()
+            }
         } else if session.kind == AgentKind::Antigravity {
             if session.ide_hosted {
                 "ide".into()
@@ -479,6 +535,10 @@ fn from_scan_snapshot_with(
         } else {
             String::new()
         };
+        let status = entry
+            .map(|e| e.status.clone())
+            .or_else(|| provider_match.map(|m| m.status.clone()))
+            .unwrap_or_default();
 
         let mut extra_roots: Vec<String> = Vec::new();
         if let Some(roots) = proc_workspace_roots.get(&session.pid) {
@@ -507,7 +567,7 @@ fn from_scan_snapshot_with(
             kind: session.kind.name().into(),
             pid,
             entrypoint,
-            status: entry.map(|e| e.status.clone()).unwrap_or_default(),
+            status,
             cwd: cwd.clone(),
             tree: session.tree.clone(),
             run_id: session.run_id.clone(),
@@ -1728,6 +1788,24 @@ pub struct AppStateFacet {
     pub updated_ms: Option<u64>,
 }
 
+/// Maximum character length of [`PlanProgressSummary::active_step`].
+const MAX_PLAN_STEP_CHARS: usize = 120;
+/// Maximum number of plan/todo items scanned from one local session artifact.
+const MAX_PLAN_ITEMS: usize = 64;
+
+/// Bounded summary of a session's active plan or todo progress, derived from
+/// structured task items in the provider's local transcript or state file
+/// (never prompts or freeform prose).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProgressSummary {
+    pub total: u32,
+    pub completed: u32,
+    pub in_progress: u32,
+    pub pending: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_step: Option<String>,
+}
+
 /// One attributed agent session with caller flag, launch metadata, task
 /// binding, and sourced execution state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1755,6 +1833,8 @@ pub struct SessionRow {
     pub state_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<PlanProgressSummary>,
 }
 
 /// Bounded read-only session snapshot for `gitpulse_sessions`.
@@ -1841,6 +1921,8 @@ pub fn sessions(
         &agy_homes,
         waylode_cfg.as_deref(),
     );
+    let codex_snap = discover_codex_sessions();
+    let cursor_snap = discover_cursor_sessions();
     let hub_read = crate::alerts::read_state_snapshot();
     let ledger_task = |wt: &str| {
         if crate::ledger::is_initialised(&primary_repo) {
@@ -1858,7 +1940,7 @@ pub fn sessions(
         None
     };
 
-    Ok(assemble_sessions_report_with(
+    Ok(assemble_sessions_report_all(
         pair.repo_path().to_string_lossy().into_owned(),
         &worktree_paths,
         &locks,
@@ -1869,6 +1951,8 @@ pub fn sessions(
         &reg,
         &agy_homes,
         &agy_snap,
+        &codex_snap,
+        &cursor_snap,
         &process_birth::running_since,
         hub_read,
         cap,
@@ -1923,12 +2007,57 @@ fn assemble_sessions_report_with(
     worktree_paths: &[String],
     locks: &[WorktreeLock],
     claim_rows: &[super::claims::FileClaim],
+    problems: Vec<String>,
+    scan: Result<crate::sysload::SessionScan, String>,
+    proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
+    reg: &ClaudeRegistrySnapshot,
+    agy_homes: &[PathBuf],
+    agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    alive_probe: &dyn Fn(u32, u128) -> Liveness,
+    hub_read: HubStateRead,
+    cap: Option<u32>,
+    now_ms: u64,
+    run_task_lookup: &dyn Fn(&str) -> Option<String>,
+    ledger_task_lookup: &dyn Fn(&str) -> Option<String>,
+) -> SessionsReport {
+    let empty_codex = ProviderSessionSnapshot::default();
+    let empty_cursor = ProviderSessionSnapshot::default();
+    assemble_sessions_report_all(
+        repo_path,
+        worktree_paths,
+        locks,
+        claim_rows,
+        problems,
+        scan,
+        proc_workspace_roots,
+        reg,
+        agy_homes,
+        agy_snap,
+        &empty_codex,
+        &empty_cursor,
+        alive_probe,
+        hub_read,
+        cap,
+        now_ms,
+        run_task_lookup,
+        ledger_task_lookup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_sessions_report_all(
+    repo_path: String,
+    worktree_paths: &[String],
+    locks: &[WorktreeLock],
+    claim_rows: &[super::claims::FileClaim],
     mut problems: Vec<String>,
     scan: Result<crate::sysload::SessionScan, String>,
     proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
     reg: &ClaudeRegistrySnapshot,
     agy_homes: &[PathBuf],
     agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    codex_snap: &ProviderSessionSnapshot,
+    cursor_snap: &ProviderSessionSnapshot,
     alive_probe: &dyn Fn(u32, u128) -> Liveness,
     hub_read: HubStateRead,
     cap: Option<u32>,
@@ -1959,11 +2088,13 @@ fn assemble_sessions_report_with(
     };
 
     let obs = match scan {
-        Ok(ref scanned) => from_scan_snapshot_with(
+        Ok(ref scanned) => from_scan_snapshot_all(
             &scanned.sessions,
             scanned.caller,
             reg,
             agy_snap,
+            codex_snap,
+            cursor_snap,
             proc_workspace_roots,
         ),
         Err(ref error) => failed_scan(error),
@@ -2006,8 +2137,15 @@ fn assemble_sessions_report_with(
     let mut rows: Vec<SessionRow> = attributed
         .into_iter()
         .map(|(worktree, live)| {
-            let (state, state_source, state_age_s) =
-                resolve_session_state(&live, reg, hub_index.as_ref(), now_ms);
+            let (state, state_source, state_age_s) = resolve_session_state(
+                &live,
+                reg,
+                codex_snap,
+                cursor_snap,
+                hub_index.as_ref(),
+                now_ms,
+            );
+            let plan_summary = resolve_plan_summary(&live, codex_snap, cursor_snap, agy_homes);
             let task_id = live
                 .run_id
                 .as_deref()
@@ -2040,6 +2178,7 @@ fn assemble_sessions_report_with(
                 state,
                 state_source,
                 state_age_s,
+                plan_summary,
             }
         })
         .collect();
@@ -2164,6 +2303,8 @@ fn hook_key_matches_kind(key: &str, kind: &str) -> bool {
 fn resolve_session_state(
     live: &LiveSession,
     reg: &ClaudeRegistrySnapshot,
+    codex_snap: &ProviderSessionSnapshot,
+    cursor_snap: &ProviderSessionSnapshot,
     hub: Option<&HubIndex<'_>>,
     now_ms: u64,
 ) -> (String, String, Option<u64>) {
@@ -2184,7 +2325,763 @@ fn resolve_session_state(
             return ("unknown".into(), "unknown".into(), None);
         }
     }
+    if live.kind == "codex" {
+        if let Some(art) = codex_snap.find_for_live(live) {
+            let state = normalize_registry_status(&art.status).to_owned();
+            let age = art.modified_ms.map(|m| now_ms.saturating_sub(m) / 1000);
+            return (state, art.state_source.clone(), age);
+        }
+    }
+    if live.kind == "cursor" {
+        if let Some(art) = cursor_snap.find_for_live(live) {
+            let state = normalize_registry_status(&art.status).to_owned();
+            let age = art.modified_ms.map(|m| now_ms.saturating_sub(m) / 1000);
+            return (state, art.state_source.clone(), age);
+        }
+    }
     ("unknown".into(), "none".into(), None)
+}
+
+fn resolve_plan_summary(
+    live: &LiveSession,
+    codex_snap: &ProviderSessionSnapshot,
+    cursor_snap: &ProviderSessionSnapshot,
+    agy_homes: &[PathBuf],
+) -> Option<PlanProgressSummary> {
+    match live.kind.as_str() {
+        "codex" => codex_snap
+            .find_for_live(live)
+            .and_then(|a| a.plan_summary.clone()),
+        "cursor" => cursor_snap
+            .find_for_live(live)
+            .and_then(|a| a.plan_summary.clone()),
+        "antigravity" => live
+            .session_id
+            .as_deref()
+            .and_then(|sid| antigravity_plan_summary(agy_homes, sid)),
+        _ => None,
+    }
+}
+
+/// Bounded local session artifact discovered for Codex or Cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderSessionArtifact {
+    pub session_id: String,
+    pub pid: Option<u32>,
+    pub started_at_ms: Option<u64>,
+    pub cwd: String,
+    pub entrypoint: String,
+    pub status: String,
+    pub state_source: String,
+    pub modified_ms: Option<u64>,
+    pub plan_summary: Option<PlanProgressSummary>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProviderSessionSnapshot {
+    pub sessions: Vec<ProviderSessionArtifact>,
+}
+
+impl ProviderSessionSnapshot {
+    fn find_for_live(&self, live: &LiveSession) -> Option<&ProviderSessionArtifact> {
+        if let Some(sid) = live.session_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(found) = self.sessions.iter().find(|s| s.session_id == sid) {
+                return Some(found);
+            }
+        }
+        self.sessions.iter().find(|s| s.pid == Some(live.pid))
+    }
+}
+
+fn match_provider_sessions<'a>(
+    sessions: &[crate::sysload::AgentSession],
+    kind: crate::sysload::AgentKind,
+    snap: &'a ProviderSessionSnapshot,
+    proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
+) -> HashMap<i32, &'a ProviderSessionArtifact> {
+    let mut matched: HashMap<i32, &'a ProviderSessionArtifact> = HashMap::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    if snap.sessions.is_empty() {
+        return matched;
+    }
+    let procs: Vec<&crate::sysload::AgentSession> = sessions
+        .iter()
+        .filter(|s| s.kind == kind && u32::try_from(s.pid).is_ok() && s.cwd.is_some())
+        .collect();
+
+    // Pass 1: exact PID + birth match when the artifact records a PID.
+    for proc_sess in &procs {
+        let Ok(pid_u32) = u32::try_from(proc_sess.pid) else {
+            continue;
+        };
+        if let Some(best) = snap
+            .sessions
+            .iter()
+            .filter(|a| {
+                a.pid == Some(pid_u32)
+                    && !claimed.contains(&a.session_id)
+                    && agy_birth_matches(
+                        proc_sess.start_us,
+                        None,
+                        a.started_at_ms.or(a.modified_ms),
+                    )
+            })
+            .max_by_key(|a| a.modified_ms.unwrap_or(0))
+        {
+            claimed.insert(best.session_id.clone());
+            matched.insert(proc_sess.pid, best);
+        }
+    }
+
+    // Pass 2: overlapping cwd + recency match for transcript-backed artifacts.
+    for proc_sess in &procs {
+        if matched.contains_key(&proc_sess.pid) {
+            continue;
+        }
+        let mut proc_paths: Vec<PathBuf> = proc_workspace_roots
+            .get(&proc_sess.pid)
+            .map(|roots| {
+                roots
+                    .iter()
+                    .map(|p| comparable(&p.to_string_lossy()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(cwd) = proc_sess.cwd.as_deref().filter(|c| *c != "/") {
+            proc_paths.push(comparable(cwd));
+        }
+        if proc_paths.is_empty() {
+            continue;
+        }
+        let start_ms = proc_sess.start_us / 1_000;
+        let best = snap
+            .sessions
+            .iter()
+            .filter(|a| {
+                !claimed.contains(&a.session_id)
+                    && !a.cwd.is_empty()
+                    && (proc_sess.start_us == 0
+                        || a.modified_ms.is_none_or(|m| m + 5_000 >= start_ms))
+                    && {
+                        let art_cwd = comparable(&a.cwd);
+                        proc_paths
+                            .iter()
+                            .any(|p| p.starts_with(&art_cwd) || art_cwd.starts_with(p))
+                    }
+            })
+            .max_by(|a, b| {
+                let exact_a = proc_sess
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| comparable(c) == comparable(&a.cwd));
+                let exact_b = proc_sess
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| comparable(c) == comparable(&b.cwd));
+                exact_a
+                    .cmp(&exact_b)
+                    .then_with(|| a.modified_ms.cmp(&b.modified_ms))
+                    .then_with(|| b.session_id.cmp(&a.session_id))
+            });
+        if let Some(best) = best {
+            claimed.insert(best.session_id.clone());
+            matched.insert(proc_sess.pid, best);
+        }
+    }
+    matched
+}
+
+const MAX_PROVIDER_DISCOVERY_FILES: usize = 128;
+const MAX_HEAD_READ_BYTES: u64 = 16 * 1024;
+const MAX_TAIL_READ_BYTES: u64 = 64 * 1024;
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn collect_recent_files(root: &Path, ext: &str, max_depth: usize) -> Vec<(PathBuf, Option<u64>)> {
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    if !root.is_dir() {
+        return found;
+    }
+    queue.push_back((root.to_path_buf(), 0usize));
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && depth < max_depth {
+                queue.push_back((path, depth + 1));
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+                let mtime_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok());
+                found.push((path, mtime_ms));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found.truncate(MAX_PROVIDER_DISCOVERY_FILES);
+    found
+}
+
+fn read_head_and_tail_lines(path: &Path) -> (Vec<String>, Vec<String>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut head_buf = Vec::new();
+    let _ = file
+        .by_ref()
+        .take(MAX_HEAD_READ_BYTES)
+        .read_to_end(&mut head_buf);
+    let head_text = String::from_utf8_lossy(&head_buf);
+    let head_lines: Vec<String> = head_text.lines().map(str::to_string).collect();
+
+    if len <= MAX_HEAD_READ_BYTES {
+        return (head_lines.clone(), head_lines);
+    }
+    let tail_start = len.saturating_sub(MAX_TAIL_READ_BYTES);
+    let mut tail_buf = Vec::new();
+    if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+        let _ = file.take(MAX_TAIL_READ_BYTES).read_to_end(&mut tail_buf);
+    }
+    let tail_text = String::from_utf8_lossy(&tail_buf);
+    let mut tail_iter = tail_text.lines();
+    if tail_start > 0 {
+        let _ = tail_iter.next(); // drop partial first line
+    }
+    let tail_lines: Vec<String> = tail_iter.map(str::to_string).collect();
+    (head_lines, tail_lines)
+}
+
+fn bound_step_label(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next().unwrap_or_default();
+    let normalized = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let count = normalized.chars().count();
+    if count <= MAX_PLAN_STEP_CHARS {
+        Some(normalized)
+    } else {
+        let mut s: String = normalized.chars().take(MAX_PLAN_STEP_CHARS - 1).collect();
+        s.push('…');
+        Some(s)
+    }
+}
+
+fn summarize_plan_items(items: &[serde_json::Value]) -> Option<PlanProgressSummary> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut completed = 0u32;
+    let mut in_progress = 0u32;
+    let mut pending = 0u32;
+    let mut active_step = None;
+    for item in items.iter().take(MAX_PLAN_ITEMS) {
+        let status = item["status"]
+            .as_str()
+            .unwrap_or("pending")
+            .trim()
+            .to_ascii_lowercase();
+        let label = item["step"]
+            .as_str()
+            .or_else(|| item["content"].as_str())
+            .or_else(|| item["title"].as_str())
+            .or_else(|| item["text"].as_str());
+        match status.as_str() {
+            "completed" | "done" => completed += 1,
+            "in_progress" | "in-progress" | "active" | "working" => {
+                in_progress += 1;
+                if active_step.is_none() {
+                    active_step = label.and_then(bound_step_label);
+                }
+            }
+            _ => pending += 1,
+        }
+    }
+    let total = completed + in_progress + pending;
+    (total > 0).then_some(PlanProgressSummary {
+        total,
+        completed,
+        in_progress,
+        pending,
+        active_step,
+    })
+}
+
+fn discover_codex_sessions() -> ProviderSessionSnapshot {
+    let root = std::env::var_os("GITPULSE_CODEX_TRANSCRIPT_ROOT")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|p| !p.is_empty())
+                .map(|h| PathBuf::from(h).join("sessions"))
+        })
+        .or_else(|| user_home_dir().map(|h| h.join(".codex").join("sessions")));
+    match root {
+        Some(path) => discover_codex_sessions_in(&path),
+        None => ProviderSessionSnapshot::default(),
+    }
+}
+
+pub(crate) fn discover_codex_sessions_in(root: &Path) -> ProviderSessionSnapshot {
+    let mut sessions = Vec::new();
+    for (path, modified_ms) in collect_recent_files(root, "jsonl", 5) {
+        if let Some(art) = parse_codex_session_artifact(&path, modified_ms) {
+            sessions.push(art);
+        }
+    }
+    ProviderSessionSnapshot { sessions }
+}
+
+fn parse_codex_session_artifact(
+    path: &Path,
+    modified_ms: Option<u64>,
+) -> Option<ProviderSessionArtifact> {
+    let (head_lines, tail_lines) = read_head_and_tail_lines(path);
+    let mut session_id = String::new();
+    let mut cwd = String::new();
+    let mut entrypoint = String::new();
+    for line in &head_lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["type"].as_str() == Some("session_meta") {
+            let p = &v["payload"];
+            if let Some(id) = p["id"].as_str().or_else(|| p["session_id"].as_str()) {
+                session_id = id.to_string();
+            }
+            if let Some(c) = p["cwd"].as_str() {
+                cwd = c.to_string();
+            }
+            if let Some(orig) = p["originator"].as_str() {
+                entrypoint = orig.to_string();
+            }
+            break;
+        }
+    }
+    if session_id.is_empty() || cwd.is_empty() {
+        return None;
+    }
+
+    let mut status = "idle".to_string();
+    let mut open_calls: HashSet<String> = HashSet::new();
+    let mut plan_summary: Option<PlanProgressSummary> = None;
+
+    for line in &tail_lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind = v["type"].as_str().unwrap_or_default();
+        let payload = &v["payload"];
+        match kind {
+            "turn_context" => {
+                if let Some(c) = payload["cwd"].as_str().filter(|s| !s.is_empty()) {
+                    cwd = c.to_string();
+                }
+            }
+            "event_msg" => match payload["type"].as_str().unwrap_or_default() {
+                "task_started" | "turn_started" => status = "working".to_string(),
+                "task_complete" | "turn_complete" | "turn_aborted" => {
+                    status = "idle".to_string();
+                }
+                "exec_approval_request" | "apply_patch_approval_request" => {
+                    status = "blocked".to_string();
+                }
+                "plan_update" => {
+                    if let Some(items) = payload["plan"].as_array() {
+                        plan_summary = summarize_plan_items(items);
+                    }
+                }
+                _ => {}
+            },
+            "response_item" => match payload["type"].as_str().unwrap_or_default() {
+                "function_call" | "custom_tool_call" | "local_shell_call" => {
+                    if payload["name"].as_str() == Some("update_plan") {
+                        if let Some(args_str) = payload["arguments"].as_str() {
+                            if let Ok(args) = serde_json::from_str::<serde_json::Value>(args_str) {
+                                if let Some(items) = args["plan"].as_array() {
+                                    plan_summary = summarize_plan_items(items);
+                                }
+                            }
+                        } else if let Some(items) = payload["arguments"]["plan"].as_array() {
+                            plan_summary = summarize_plan_items(items);
+                        }
+                    }
+                    if let Some(cid) = payload["call_id"].as_str().filter(|s| !s.is_empty()) {
+                        open_calls.insert(cid.to_string());
+                    }
+                    status = "working".to_string();
+                }
+                "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
+                    if let Some(cid) = payload["call_id"].as_str() {
+                        open_calls.remove(cid);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if !open_calls.is_empty() && status != "blocked" {
+        status = "working".to_string();
+    }
+
+    Some(ProviderSessionArtifact {
+        session_id,
+        pid: None,
+        started_at_ms: None,
+        cwd,
+        entrypoint,
+        status,
+        state_source: "transcript".to_string(),
+        modified_ms,
+        plan_summary,
+    })
+}
+
+fn discover_cursor_sessions() -> ProviderSessionSnapshot {
+    let mut roots = Vec::new();
+    if let Some(path) = crate::env_compat::var_os_compat(
+        "WAYLODE_CURSOR_TRANSCRIPT_ROOT",
+        "GITPULSE_CURSOR_TRANSCRIPT_ROOT",
+    )
+    .filter(|p| !p.is_empty())
+    {
+        roots.push(PathBuf::from(path));
+    } else if let Some(home) = std::env::var_os("CURSOR_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|h| h.join(".cursor")))
+    {
+        roots.push(home.join("sessions"));
+        roots.push(home.join("projects"));
+    }
+    discover_cursor_sessions_in(&roots)
+}
+
+pub(crate) fn discover_cursor_sessions_in(roots: &[PathBuf]) -> ProviderSessionSnapshot {
+    let mut sessions = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        // 1. JSON session state files (e.g. sessions/<pid>.json).
+        for (path, modified_ms) in collect_recent_files(root, "json", 3) {
+            if let Some(art) = parse_cursor_json_artifact(&path, modified_ms) {
+                sessions.push(art);
+            }
+        }
+        // 2. JSONL agent transcripts (e.g. projects/<slug>/agent-transcripts/<id>.jsonl).
+        for (path, modified_ms) in collect_recent_files(root, "jsonl", 5) {
+            if let Some(art) = parse_cursor_jsonl_artifact(&path, modified_ms) {
+                sessions.push(art);
+            }
+        }
+    }
+    ProviderSessionSnapshot { sessions }
+}
+
+fn parse_cursor_json_artifact(
+    path: &Path,
+    modified_ms: Option<u64>,
+) -> Option<ProviderSessionArtifact> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_ENTRY_BYTES {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let cwd = v["cwd"]
+        .as_str()
+        .or_else(|| v["workspacePath"].as_str())
+        .or_else(|| v["workspace_path"].as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let session_id = v["sessionId"]
+        .as_str()
+        .or_else(|| v["session_id"].as_str())
+        .or_else(|| v["composerId"].as_str())
+        .or_else(|| v["composer_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })?;
+    let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+    let started_at_ms = v["startedAt"].as_u64().or_else(|| v["started_at"].as_u64());
+    let entrypoint = v["entrypoint"]
+        .as_str()
+        .or_else(|| v["surface"].as_str())
+        .unwrap_or("cursor")
+        .to_string();
+    let status = v["status"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("idle")
+        .to_string();
+    let plan_summary = v["todos"]
+        .as_array()
+        .or_else(|| v["plan"].as_array())
+        .and_then(|items| summarize_plan_items(items));
+    Some(ProviderSessionArtifact {
+        session_id,
+        pid,
+        started_at_ms,
+        cwd,
+        entrypoint,
+        status,
+        state_source: "registry".to_string(),
+        modified_ms,
+        plan_summary,
+    })
+}
+
+fn parse_cursor_jsonl_artifact(
+    path: &Path,
+    modified_ms: Option<u64>,
+) -> Option<ProviderSessionArtifact> {
+    let (head_lines, tail_lines) = read_head_and_tail_lines(path);
+    let mut session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut cwd = String::new();
+    let mut entrypoint = "cursor".to_string();
+    for line in &head_lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let p = v.get("payload").unwrap_or(&v);
+        for candidate in [
+            v["session_id"].as_str(),
+            v["sessionId"].as_str(),
+            v["composerId"].as_str(),
+            v["composer_id"].as_str(),
+            p["session_id"].as_str(),
+            p["composerId"].as_str(),
+        ] {
+            if let Some(sid) = candidate.filter(|s| !s.is_empty()) {
+                session_id = sid.to_string();
+                break;
+            }
+        }
+        for candidate in [
+            v["cwd"].as_str(),
+            v["workspacePath"].as_str(),
+            v["workspace_path"].as_str(),
+            p["cwd"].as_str(),
+            p["workspacePath"].as_str(),
+            p["workspace_path"].as_str(),
+        ] {
+            if let Some(c) = candidate.filter(|s| !s.is_empty()) {
+                cwd = c.to_string();
+                break;
+            }
+        }
+        if let Some(ep) = v["entrypoint"]
+            .as_str()
+            .or_else(|| p["entrypoint"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            entrypoint = ep.to_string();
+        }
+        if !cwd.is_empty() {
+            break;
+        }
+    }
+    if session_id.is_empty() || cwd.is_empty() {
+        return None;
+    }
+
+    let mut status = "idle".to_string();
+    let mut open_calls: HashSet<String> = HashSet::new();
+    let mut plan_summary: Option<PlanProgressSummary> = None;
+
+    for line in &tail_lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let p = v.get("payload").unwrap_or(&v);
+        if let Some(s) = v["status"]
+            .as_str()
+            .or_else(|| p["status"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            status = s.to_string();
+        }
+        if let Some(items) = v["todos"]
+            .as_array()
+            .or_else(|| p["todos"].as_array())
+            .or_else(|| p["plan"].as_array())
+        {
+            plan_summary = summarize_plan_items(items);
+        }
+        let kind = v["type"].as_str().unwrap_or_default();
+        if matches!(kind, "tool_call" | "tool_use") {
+            if let Some(cid) = p["call_id"]
+                .as_str()
+                .or_else(|| p["id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                open_calls.insert(cid.to_string());
+            }
+            if matches!(
+                p["name"].as_str(),
+                Some("TodoWrite" | "todo_write" | "update_plan")
+            ) {
+                if let Some(items) = p["input"]["todos"]
+                    .as_array()
+                    .or_else(|| p["arguments"]["todos"].as_array())
+                    .or_else(|| p["arguments"]["plan"].as_array())
+                {
+                    plan_summary = summarize_plan_items(items);
+                }
+            }
+            status = "working".to_string();
+        } else if kind == "tool_result" || v["role"].as_str() == Some("tool") {
+            if let Some(cid) = p["tool_use_id"]
+                .as_str()
+                .or_else(|| p["tool_call_id"].as_str())
+                .or_else(|| p["call_id"].as_str())
+            {
+                open_calls.remove(cid);
+            }
+        }
+        if let Some(blocks) = v["message"]["content"].as_array() {
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("tool_use" | "tool_call") => {
+                        if let Some(cid) = block["id"].as_str().filter(|s| !s.is_empty()) {
+                            open_calls.insert(cid.to_string());
+                        }
+                        if matches!(
+                            block["name"].as_str(),
+                            Some("TodoWrite" | "todo_write" | "update_plan")
+                        ) {
+                            if let Some(items) = block["input"]["todos"]
+                                .as_array()
+                                .or_else(|| block["input"]["plan"].as_array())
+                            {
+                                plan_summary = summarize_plan_items(items);
+                            }
+                        }
+                        status = "working".to_string();
+                    }
+                    Some("tool_result") => {
+                        if let Some(cid) = block["tool_use_id"].as_str() {
+                            open_calls.remove(cid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !open_calls.is_empty() && status != "blocked" {
+        status = "working".to_string();
+    }
+
+    Some(ProviderSessionArtifact {
+        session_id,
+        pid: None,
+        started_at_ms: None,
+        cwd,
+        entrypoint,
+        status,
+        state_source: "transcript".to_string(),
+        modified_ms,
+        plan_summary,
+    })
+}
+
+fn antigravity_plan_summary(
+    agy_homes: &[PathBuf],
+    session_id: &str,
+) -> Option<PlanProgressSummary> {
+    use std::io::Read;
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return None;
+    }
+    for home in agy_homes {
+        let task_md = home.join("brain").join(session_id).join("task.md");
+        let Ok(file) = std::fs::File::open(&task_md) else {
+            continue;
+        };
+        let mut text = String::new();
+        if file
+            .take(MAX_ENTRY_BYTES)
+            .read_to_string(&mut text)
+            .is_err()
+        {
+            continue;
+        }
+        let mut completed = 0u32;
+        let mut in_progress = 0u32;
+        let mut pending = 0u32;
+        let mut active_step = None;
+        for line in text.lines() {
+            if (completed + in_progress + pending) as usize >= MAX_PLAN_ITEMS {
+                break;
+            }
+            let trimmed = line.trim_start();
+            let rest = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "));
+            let Some(rest) = rest else {
+                continue;
+            };
+            if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+                completed += 1;
+            } else if let Some(label) = rest.strip_prefix("[/] ") {
+                in_progress += 1;
+                if active_step.is_none() {
+                    active_step = bound_step_label(label);
+                }
+            } else if rest.starts_with("[ ] ") {
+                pending += 1;
+            }
+        }
+        let total = completed + in_progress + pending;
+        if total > 0 {
+            return Some(PlanProgressSummary {
+                total,
+                completed,
+                in_progress,
+                pending,
+                active_step,
+            });
+        }
+    }
+    None
 }
 
 fn normalize_registry_status(raw: &str) -> &'static str {
@@ -2573,7 +3470,7 @@ mod tests {
         assert_eq!(facet.sessions, 5, "seven are live; {facet:?}");
     }
 
-    fn scanned(
+    pub(super) fn scanned(
         kind: crate::sysload::AgentKind,
         pid: i32,
         cwd: Option<&Path>,
@@ -3787,5 +4684,207 @@ mod fixture_tests {
         let seen = fixture_observation(&path);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
+    }
+
+    #[test]
+    fn codex_and_cursor_live_sessions_resolve_identity_state_and_plan_summary() {
+        use super::*;
+        let work_dir = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::canonical_slash_path(work_dir.path()).unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // 1. Write a Codex rollout with session_meta, update_plan, and task_started.
+        let codex_root = tempfile::tempdir().unwrap();
+        let rollout = codex_root
+            .path()
+            .join("2026")
+            .join("09")
+            .join("01")
+            .join("rollout-codex-live.jsonl");
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let codex_lines = vec![
+            serde_json::json!({
+                "timestamp": "2026-09-01T12:00:00.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-thread-42",
+                    "cwd": repo_str,
+                    "originator": "codex_cli_rs"
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-09-01T12:00:01.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "update_plan",
+                    "call_id": "plan_1",
+                    "arguments": serde_json::json!({
+                        "plan": [
+                            { "step": "Read codebase", "status": "completed" },
+                            { "step": "Implement pairing", "status": "in_progress" },
+                            { "step": "Run tests", "status": "pending" }
+                        ]
+                    })
+                    .to_string()
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-09-01T12:00:02.000Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started" }
+            })
+            .to_string(),
+        ];
+        std::fs::write(&rollout, codex_lines.join("\n") + "\n").unwrap();
+
+        // 2. Write a Cursor state JSON with status and todos.
+        let cursor_root = tempfile::tempdir().unwrap();
+        let cursor_state = cursor_root
+            .path()
+            .join("sessions")
+            .join("cursor-sess-7.json");
+        std::fs::create_dir_all(cursor_state.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cursor_state,
+            serde_json::json!({
+                "session_id": "cursor-sess-7",
+                "cwd": repo_str,
+                "entrypoint": "cursor-ide",
+                "status": "waiting",
+                "todos": [
+                    { "content": "Inspect live state", "status": "completed" },
+                    { "content": "Wire Cursor state", "status": "pending" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let codex_snap = discover_codex_sessions_in(codex_root.path());
+        let cursor_snap =
+            discover_cursor_sessions_in(std::slice::from_ref(&cursor_root.path().to_path_buf()));
+        assert_eq!(codex_snap.sessions.len(), 1, "{codex_snap:?}");
+        assert_eq!(cursor_snap.sessions.len(), 1, "{cursor_snap:?}");
+
+        let scan_sessions = vec![
+            super::tests::scanned(crate::sysload::AgentKind::Codex, 41001, Some(&repo)),
+            super::tests::scanned(crate::sysload::AgentKind::Cursor, 41002, Some(&repo)),
+        ];
+
+        let reg = ClaudeRegistrySnapshot::default();
+        let agy = crate::workbench::conversation::AntigravityDiscoverySnapshot::default();
+        let empty_roots: HashMap<i32, Vec<PathBuf>> = HashMap::new();
+        let now_ms = crate::ledger::ids::now_millis();
+        let report = assemble_sessions_report_all(
+            repo_str.clone(),
+            std::slice::from_ref(&repo_str),
+            &[],
+            &[],
+            Vec::new(),
+            Ok(crate::sysload::SessionScan {
+                sessions: scan_sessions.clone(),
+                caller: None,
+            }),
+            &empty_roots,
+            &reg,
+            &[],
+            &agy,
+            &codex_snap,
+            &cursor_snap,
+            &|_, _| Liveness::Gone,
+            HubStateRead::Unavailable("offline".into()),
+            None,
+            now_ms,
+            &|_| None,
+            &|_| None,
+        );
+
+        let codex_row = report
+            .sessions
+            .iter()
+            .find(|r| r.kind == "codex")
+            .expect("codex session row");
+        assert_eq!(codex_row.session_id.as_deref(), Some("codex-thread-42"));
+        assert_eq!(codex_row.entrypoint.as_deref(), Some("codex_cli_rs"));
+        assert_eq!(codex_row.state, "working");
+        assert_eq!(codex_row.state_source, "transcript");
+        let codex_plan = codex_row.plan_summary.as_ref().expect("codex plan summary");
+        assert_eq!(codex_plan.total, 3);
+        assert_eq!(codex_plan.completed, 1);
+        assert_eq!(codex_plan.in_progress, 1);
+        assert_eq!(codex_plan.pending, 1);
+        assert_eq!(codex_plan.active_step.as_deref(), Some("Implement pairing"));
+
+        let cursor_row = report
+            .sessions
+            .iter()
+            .find(|r| r.kind == "cursor")
+            .expect("cursor session row");
+        assert_eq!(cursor_row.session_id.as_deref(), Some("cursor-sess-7"));
+        assert_eq!(cursor_row.entrypoint.as_deref(), Some("cursor-ide"));
+        assert_eq!(cursor_row.state, "blocked");
+        assert_eq!(cursor_row.state_source, "registry");
+        let cursor_plan = cursor_row
+            .plan_summary
+            .as_ref()
+            .expect("cursor plan summary");
+        assert_eq!(cursor_plan.total, 2);
+        assert_eq!(cursor_plan.completed, 1);
+        assert_eq!(cursor_plan.pending, 1);
+
+        // Absent local artifacts fall back cleanly to unknown/none/None.
+        let empty_report = assemble_sessions_report_all(
+            repo_str.clone(),
+            std::slice::from_ref(&repo_str),
+            &[],
+            &[],
+            Vec::new(),
+            Ok(crate::sysload::SessionScan {
+                sessions: scan_sessions,
+                caller: None,
+            }),
+            &empty_roots,
+            &reg,
+            &[],
+            &agy,
+            &ProviderSessionSnapshot::default(),
+            &ProviderSessionSnapshot::default(),
+            &|_, _| Liveness::Gone,
+            HubStateRead::Unavailable("offline".into()),
+            None,
+            now_ms,
+            &|_| None,
+            &|_| None,
+        );
+        for row in &empty_report.sessions {
+            assert_eq!(row.state, "unknown");
+            assert_eq!(row.state_source, "none");
+            assert_eq!(row.plan_summary, None);
+        }
+    }
+
+    #[test]
+    fn antigravity_task_md_produces_bounded_plan_summary() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let task_md = home.path().join("brain").join("conv-99").join("task.md");
+        std::fs::create_dir_all(task_md.parent().unwrap()).unwrap();
+        std::fs::write(
+            &task_md,
+            "# Task\n- [x] Done step\n- [/] Active step\n- [ ] Next step\n- [ ] Later step\n",
+        )
+        .unwrap();
+
+        let summary =
+            antigravity_plan_summary(std::slice::from_ref(&home.path().to_path_buf()), "conv-99")
+                .expect("antigravity plan summary");
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.completed, 1);
+        assert_eq!(summary.in_progress, 1);
+        assert_eq!(summary.pending, 2);
+        assert_eq!(summary.active_step.as_deref(), Some("Active step"));
     }
 }

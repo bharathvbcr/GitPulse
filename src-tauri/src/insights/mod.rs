@@ -35,7 +35,7 @@ pub use entity_collision::{
     EntityCollisionVerdict, IncomingEdit, LineRange, OldSideHunk,
 };
 pub use live_sessions::{
-    sessions, AppStateFacet, SessionRow, SessionsReport, DEFAULT_SESSIONS_CAP,
+    sessions, AppStateFacet, PlanProgressSummary, SessionRow, SessionsReport, DEFAULT_SESSIONS_CAP,
 };
 
 use crate::codeintel::{self, CodeintelStatus};

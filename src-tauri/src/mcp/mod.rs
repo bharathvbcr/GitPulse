@@ -2997,8 +2997,19 @@ fn build_tools() -> Vec<Value> {
                                 "session_id": { "type": "string" },
                                 "entrypoint": { "type": "string" },
                                 "state": { "type": "string", "enum": ["working", "blocked", "done", "idle", "unknown"] },
-                                "state_source": { "type": "string", "enum": ["hub", "registry", "none", "unknown"] },
-                                "state_age_s": { "type": "integer", "minimum": 0 }
+                                "state_source": { "type": "string", "enum": ["hub", "registry", "transcript", "none", "unknown"] },
+                                "state_age_s": { "type": "integer", "minimum": 0 },
+                                "plan_summary": {
+                                    "type": "object",
+                                    "properties": {
+                                        "total": { "type": "integer", "minimum": 0 },
+                                        "completed": { "type": "integer", "minimum": 0 },
+                                        "in_progress": { "type": "integer", "minimum": 0 },
+                                        "pending": { "type": "integer", "minimum": 0 },
+                                        "active_step": { "type": "string" }
+                                    },
+                                    "required": ["total", "completed", "in_progress", "pending"]
+                                }
                             },
                             "required": ["kind", "pid", "is_caller", "worktree", "cwd", "state", "state_source"]
                         }

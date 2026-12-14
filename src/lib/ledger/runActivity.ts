@@ -19,12 +19,17 @@ export const RUN_ACTIVITY_ROWS = 400;
 
 /**
  * The ids a run's rows are filed under: the terminal's (`session_id`, which the
- * spawn and lifecycle rows carry) and the agent's own (`id`, which the
- * transcript rows carry). The run record is the bridge between them, so no row
- * is ever rewritten to join the two.
+ * spawn and lifecycle rows carry), the agent's own (`id`, which Claude
+ * transcript rows carry), and the provider thread's (`provider_thread_id`,
+ * which Codex and managed runs carry). The run record is the bridge between
+ * them, so no row is ever rewritten to join them.
  */
-export function runSessionIds(run: Pick<TaskRun, "id" | "session_id">): string[] {
-  const ids = [run.id, run.session_id].filter((id): id is string => typeof id === "string" && id !== "");
+export function runSessionIds(
+  run: Pick<TaskRun, "id" | "session_id" | "provider_thread_id">,
+): string[] {
+  const ids = [run.id, run.session_id, run.provider_thread_id].filter(
+    (id): id is string => typeof id === "string" && id !== "",
+  );
   return [...new Set(ids)];
 }
 
@@ -52,7 +57,9 @@ export function runWindowOf(
 }
 
 /** Reads the rows of `run`, found from its checkout's repository. */
-export function readRunRows(run: Pick<TaskRun, "id" | "session_id" | "cwd">): Promise<LedgerEvent[]> {
+export function readRunRows(
+  run: Pick<TaskRun, "id" | "session_id" | "provider_thread_id" | "cwd">,
+): Promise<LedgerEvent[]> {
   return invoke<LedgerEvent[]>("cmd_ledger_tail", {
     repoPath: run.cwd,
     cursor: 0,

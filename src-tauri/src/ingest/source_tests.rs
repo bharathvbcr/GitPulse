@@ -201,3 +201,201 @@ fn waylode_transcript_root_takes_precedence_over_legacy_when_non_empty() {
         );
     }
 }
+
+#[test]
+fn sources_discovers_and_ingests_cursor_and_antigravity_without_duplicates_or_prose() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = crate::test_support::canonical_slash_path(repo_dir.path()).unwrap();
+    let repo_str = repo.to_str().unwrap();
+
+    let empty_claude = tempfile::tempdir().unwrap();
+    let empty_codex = tempfile::tempdir().unwrap();
+    let cursor_root = tempfile::tempdir().unwrap();
+    let agy_root = tempfile::tempdir().unwrap();
+
+    let secret_prompt = "TOP_SECRET_USER_PROMPT_NEVER_STORE";
+    let secret_prose = "TOP_SECRET_ASSISTANT_PROSE_NEVER_STORE";
+    let secret_reasoning = "TOP_SECRET_REASONING_TRACE_NEVER_STORE";
+
+    // Write a Cursor JSONL transcript with edit, shell command, paired results, and prose.
+    let cursor_file = cursor_root
+        .path()
+        .join("agent-transcripts")
+        .join("cur-1.jsonl");
+    std::fs::create_dir_all(cursor_file.parent().unwrap()).unwrap();
+    let cursor_lines = vec![
+        serde_json::json!({
+            "type": "session_meta",
+            "session_id": "CUR-S1",
+            "cwd": repo_str,
+            "timestamp": "2026-09-01T12:00:00.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "user",
+            "content": secret_prompt,
+            "timestamp": "2026-09-01T12:00:01.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "assistant",
+            "session_id": "CUR-S1",
+            "cwd": repo_str,
+            "timestamp": "2026-09-01T12:00:02.000Z",
+            "message": {
+                "content": [
+                    { "type": "thinking", "thinking": secret_reasoning },
+                    { "type": "text", "text": secret_prose },
+                    { "type": "tool_use", "id": "cur_t1", "name": "edit_file", "input": { "target_file": format!("{repo_str}/src/cursor_edit.rs") } },
+                    { "type": "tool_use", "id": "cur_t2", "name": "run_terminal_cmd", "input": { "command": "cargo test --lib" } }
+                ]
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": "cur_t1",
+            "is_error": false,
+            "timestamp": "2026-09-01T12:00:03.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": "cur_t2",
+            "exit_code": 0,
+            "timestamp": "2026-09-01T12:00:05.000Z"
+        })
+        .to_string(),
+    ];
+    std::fs::write(&cursor_file, cursor_lines.join("\n") + "\n").unwrap();
+
+    // Write an Antigravity JSONL transcript with edit, shell command, paired results, and prose.
+    let agy_file = agy_root.path().join("conversations").join("agy-1.jsonl");
+    std::fs::create_dir_all(agy_file.parent().unwrap()).unwrap();
+    let agy_lines = vec![
+        serde_json::json!({
+            "type": "session_meta",
+            "conversation_id": "AGY-S1",
+            "cwd": repo_str,
+            "timestamp": "2026-09-01T12:01:00.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "user",
+            "text": secret_prompt,
+            "timestamp": "2026-09-01T12:01:01.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "tool_call",
+            "conversation_id": "AGY-S1",
+            "cwd": repo_str,
+            "id": "agy_t1",
+            "name": "replace_file_content",
+            "arguments": { "TargetFile": format!("{repo_str}/src/agy_edit.rs") },
+            "timestamp": "2026-09-01T12:01:02.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "tool_result",
+            "call_id": "agy_t1",
+            "is_error": false,
+            "timestamp": "2026-09-01T12:01:03.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "tool_call",
+            "conversation_id": "AGY-S1",
+            "cwd": repo_str,
+            "id": "agy_t2",
+            "name": "run_command",
+            "arguments": { "CommandLine": "git status", "Cwd": repo_str },
+            "timestamp": "2026-09-01T12:01:04.000Z"
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "tool_result",
+            "call_id": "agy_t2",
+            "exit_code": 0,
+            "timestamp": "2026-09-01T12:01:06.000Z"
+        })
+        .to_string(),
+    ];
+    std::fs::write(&agy_file, agy_lines.join("\n") + "\n").unwrap();
+
+    let run_pass = || {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_TRANSCRIPT_ROOT", empty_claude.path())
+            .set("WAYLODE_CODEX_TRANSCRIPT_ROOT", empty_codex.path())
+            .set("WAYLODE_CURSOR_TRANSCRIPT_ROOT", cursor_root.path())
+            .set("WAYLODE_ANTIGRAVITY_TRANSCRIPT_ROOT", agy_root.path());
+        ingest_transcripts(repo_str)
+    };
+
+    // Pass 1: records 2 Cursor rows + 2 Antigravity rows.
+    let pass1 = run_pass();
+    assert_eq!(pass1.recorded, 4, "{pass1:?}");
+
+    // Pass 2 (no changes): records 0 rows (no duplicates).
+    let pass2 = run_pass();
+    assert_eq!(
+        pass2.recorded, 0,
+        "resumed pass must not duplicate: {pass2:?}"
+    );
+
+    // Append one more paired call to Cursor and run Pass 3 -> records exactly 1 row.
+    {
+        let mut f = std::fs::File::options()
+            .append(true)
+            .open(&cursor_file)
+            .unwrap();
+        let more = [
+            serde_json::json!({
+                "type": "tool_call",
+                "id": "cur_t3",
+                "name": "write_to_file",
+                "arguments": { "file_path": format!("{repo_str}/src/cursor_new.rs") },
+                "timestamp": "2026-09-01T12:02:00.000Z"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": "cur_t3",
+                "is_error": false,
+                "timestamp": "2026-09-01T12:02:01.000Z"
+            })
+            .to_string(),
+        ];
+        std::io::Write::write_all(&mut f, (more.join("\n") + "\n").as_bytes()).unwrap();
+    }
+    let pass3 = run_pass();
+    assert_eq!(
+        pass3.recorded, 1,
+        "appended Cursor call must record once: {pass3:?}"
+    );
+
+    let all_rows = ledger::tail(repo_str, 0, 100).unwrap();
+    let cursor_rows: Vec<_> = all_rows
+        .iter()
+        .filter(|r| r.actor_id.as_deref() == Some("cursor"))
+        .collect();
+    let agy_rows: Vec<_> = all_rows
+        .iter()
+        .filter(|r| r.actor_id.as_deref() == Some("antigravity"))
+        .collect();
+    assert_eq!(cursor_rows.len(), 3, "{cursor_rows:?}");
+    assert_eq!(agy_rows.len(), 2, "{agy_rows:?}");
+    assert!(cursor_rows.iter().any(|r| r.action == "session.edit"));
+    assert!(cursor_rows.iter().any(|r| r.action == "session.command"));
+    assert!(agy_rows.iter().any(|r| r.action == "session.edit"));
+    assert!(agy_rows.iter().any(|r| r.action == "session.command"));
+
+    // Verify no prompts, reasoning traces, or assistant prose leaked into the ledger.
+    for row in &all_rows {
+        let blob = format!("{:?} {:?}", row.object, row.detail_json);
+        assert!(!blob.contains(secret_prompt), "prompt leaked: {blob}");
+        assert!(!blob.contains(secret_prose), "prose leaked: {blob}");
+        assert!(!blob.contains(secret_reasoning), "reasoning leaked: {blob}");
+    }
+}

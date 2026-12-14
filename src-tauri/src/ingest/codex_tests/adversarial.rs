@@ -94,6 +94,7 @@ fn p02_a_hundred_megabyte_line_is_skipped_in_bounded_memory_and_the_next_line_is
         writeln!(f, r#""}}}}"#).unwrap();
         writeln!(f, "{}", run(2, "after-the-big-line", w1)).unwrap();
     }
+    mark_idle(&path, 3600);
     let started = std::time::Instant::now();
     let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
         pair.pass()
@@ -122,6 +123,7 @@ fn p03_invalid_utf8_and_nul_bytes_are_counted_per_line_and_never_poison_the_next
     bytes.extend_from_slice(run(2, "two", w1).as_bytes());
     bytes.push(b'\n');
     std::fs::write(&path, bytes).unwrap();
+    mark_idle(&path, 3600);
     let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
         pair.pass()
     });

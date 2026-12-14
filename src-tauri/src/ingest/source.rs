@@ -305,6 +305,11 @@ fn claude_roots(configs: ClaudeConfigDirs) -> SourceRoots {
 }
 
 /// Every source the pass reads, Claude first.
-pub(super) fn sources() -> [&'static dyn TranscriptSource; 2] {
-    [&ClaudeSource, &super::codex::CodexSource]
+pub(super) fn sources() -> [&'static dyn TranscriptSource; 4] {
+    [
+        &ClaudeSource,
+        &super::codex::CodexSource,
+        &super::cursor::CursorSource,
+        &super::antigravity::AntigravitySource,
+    ]
 }

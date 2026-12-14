@@ -156,14 +156,22 @@ fn rollout_path(root: &std::path::Path, thread: &str) -> std::path::PathBuf {
         .join(format!("rollout-2026-09-01T12-00-00-{thread}.jsonl"))
 }
 
+fn mark_idle(path: &std::path::Path, age_secs: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(when).unwrap();
+}
+
 fn write_lines(path: &std::path::Path, lines: &[String]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    mark_idle(path, 3600);
 }
 
 fn append_text(path: &std::path::Path, text: &str) {
     let mut file = std::fs::File::options().append(true).open(path).unwrap();
     std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    let _ = file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3500));
 }
 
 fn rows(ledger_repo: &str) -> Vec<ledger::LedgerEvent> {
@@ -869,6 +877,332 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
     assert!(
         default.starts_with(crate::test_support::env::hermetic::root()),
         "{default:?} is outside the hermetic root"
+    );
+}
+
+fn fn_output(second: u32, call_id: &str, output: &str) -> String {
+    envelope(
+        second,
+        "response_item",
+        serde_json::json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output,
+        }),
+    )
+}
+
+fn custom_output(second: u32, call_id: &str, output: &str) -> String {
+    envelope(
+        second,
+        "response_item",
+        serde_json::json!({
+            "type": "custom_tool_call_output",
+            "call_id": call_id,
+            "output": output,
+        }),
+    )
+}
+
+fn local_shell_call(second: u32, call_id: &str, cmd: &[&str], workdir: &str) -> String {
+    envelope(
+        second,
+        "response_item",
+        serde_json::json!({
+            "type": "local_shell_call",
+            "call_id": call_id,
+            "action": {
+                "type": "exec",
+                "command": cmd,
+                "working_directory": workdir,
+            }
+        }),
+    )
+}
+
+fn local_shell_output(second: u32, call_id: &str, exit_code: i64) -> String {
+    envelope(
+        second,
+        "response_item",
+        serde_json::json!({
+            "type": "local_shell_call_output",
+            "call_id": call_id,
+            "output": serde_json::json!({
+                "output": "done",
+                "metadata": { "exit_code": exit_code }
+            }).to_string(),
+        }),
+    )
+}
+
+#[test]
+fn codex_result_pairing_populates_result_duration_tool_use_id_and_cwd_trusted() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+
+    let lines = vec![
+        session_meta("THREAD-PAIR", repo),
+        run(2, "git commit -m \"feat: pair\"", repo),
+        fn_output(
+            5,
+            "call_2",
+            "Process exited with code 0\nOutput:\n[main abc1234] feat: pair",
+        ),
+        patch(6, "*** Update File: src/lib.rs"),
+        custom_output(
+            8,
+            "call_6",
+            "{\"output\":\"Success\",\"metadata\":{\"exit_code\":0}}",
+        ),
+        local_shell_call(10, "call_10", &["cargo", "test"], repo),
+        local_shell_output(14, "call_10", 1),
+    ];
+    let path = rollout_path(codex.path(), "THREAD-PAIR");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Fresh file (NOT idle): paired calls must emit immediately without waiting for idle.
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+    let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(out.recorded, 3, "{out:?}");
+
+    let ledger_rows = rows(repo);
+    assert_eq!(ledger_rows.len(), 3, "{ledger_rows:?}");
+
+    let commit_row = ledger_rows
+        .iter()
+        .find(|r| r.object.as_deref() == Some("git commit -m \"feat: pair\""))
+        .expect("git commit row");
+    let commit_detail: serde_json::Value =
+        serde_json::from_str(commit_row.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(commit_detail["result"], "ok");
+    assert_eq!(commit_row.duration_ms, Some(3000));
+    assert_eq!(commit_detail["tool_use_id"], "call_2");
+    assert_eq!(commit_detail["cwd_trusted"], true);
+    assert_eq!(commit_row.outcome, "ok");
+
+    let patch_row = ledger_rows
+        .iter()
+        .find(|r| r.action == "session.edit")
+        .expect("patch row");
+    let patch_detail: serde_json::Value =
+        serde_json::from_str(patch_row.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(patch_detail["result"], "ok");
+    assert_eq!(patch_row.duration_ms, Some(2000));
+    assert_eq!(patch_detail["tool_use_id"], "call_6");
+
+    let shell_row = ledger_rows
+        .iter()
+        .find(|r| r.object.as_deref() == Some("cargo test"))
+        .expect("local_shell_call row");
+    let shell_detail: serde_json::Value =
+        serde_json::from_str(shell_row.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(shell_detail["result"], "error");
+    assert_eq!(shell_row.duration_ms, Some(4000));
+    assert_eq!(shell_detail["tool_use_id"], "call_10");
+    assert_eq!(shell_detail["cwd_trusted"], true);
+    assert_eq!(shell_row.outcome, "failed");
+}
+
+#[test]
+fn codex_parser_holds_incomplete_calls_until_output_arrives_or_file_goes_idle() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+
+    let path = rollout_path(codex.path(), "THREAD-HOLD");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let initial = [
+        session_meta("THREAD-HOLD", repo),
+        run(2, "cargo check", repo),
+    ];
+    std::fs::write(&path, initial.join("\n") + "\n").unwrap();
+
+    // Pass 1: file is fresh and call_2 has no output yet -> cursor held, 0 recorded.
+    let pass1 = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(pass1.recorded, 0, "incomplete call must be held: {pass1:?}");
+    assert!(rows(repo).is_empty());
+
+    // Append matching output -> Pass 2 emits the paired row with result and duration_ms.
+    {
+        let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            (fn_output(7, "call_2", "Process exited with code 0") + "\n").as_bytes(),
+        )
+        .unwrap();
+    }
+    let pass2 = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(
+        pass2.recorded, 1,
+        "paired call must emit on pass 2: {pass2:?}"
+    );
+    let pass2_rows = rows(repo);
+    let detail: serde_json::Value =
+        serde_json::from_str(pass2_rows[0].detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["result"], "ok");
+    assert_eq!(pass2_rows[0].duration_ms, Some(5000));
+
+    // Append a second call without output; stays held while fresh, flushes unobserved once idle.
+    {
+        let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, (run(10, "cargo clippy", repo) + "\n").as_bytes())
+            .unwrap();
+    }
+    let pass3 = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(
+        pass3.recorded, 0,
+        "fresh unpaired call must hold: {pass3:?}"
+    );
+
+    mark_idle(&path, 3600);
+    let pass4 = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(
+        pass4.recorded, 1,
+        "idle file must flush held call: {pass4:?}"
+    );
+    let clippy_row = rows(repo)
+        .into_iter()
+        .find(|r| r.object.as_deref() == Some("cargo clippy"))
+        .expect("flushed clippy row");
+    let clippy_detail: serde_json::Value =
+        serde_json::from_str(clippy_row.detail_json.as_deref().unwrap()).unwrap();
+    assert!(clippy_detail.get("result").is_none());
+    assert_eq!(clippy_row.duration_ms, None);
+}
+
+#[test]
+fn codex_git_commit_links_through_attribution_and_rejects_errored_or_untimed() {
+    let run_case = |thread: &str,
+                    output_line: Option<&str>|
+     -> crate::ledger::attribution::CommitLink {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::canonical_slash_path(repo_dir.path()).unwrap();
+        let repo_str = repo.to_str().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "a.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "test commit"]);
+        let sha = std::fs::read_to_string(repo.join(".git/refs/heads/main"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let _ = crate::ingest::ingest_reflog(repo_str, 100);
+        let reflog_row = ledger::tail(repo_str, 0, 100)
+            .unwrap()
+            .into_iter()
+            .find(|e| {
+                e.action.starts_with("reflog.")
+                    && (e.object.as_deref() == Some(sha.as_str())
+                        || e.after_ref.as_deref() == Some(sha.as_str()))
+            })
+            .expect("reflog row for commit");
+        let from_detail = reflog_row
+            .detail_json
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .and_then(|v| v["occurred_at"].as_str().map(str::to_owned));
+        let t = crate::ledger::ids::parse_event_time(
+            from_detail.as_deref().unwrap_or(&reflog_row.ts_utc),
+        )
+        .unwrap();
+
+        let env_at = |ms: u64, kind: &str, payload: serde_json::Value| -> String {
+            serde_json::json!({
+                "timestamp": crate::ledger::ids::iso8601_utc(ms),
+                "type": kind,
+                "payload": payload,
+            })
+            .to_string()
+        };
+
+        let codex = tempfile::tempdir().unwrap();
+        let empty_claude = tempfile::tempdir().unwrap();
+        let mut lines = vec![
+            env_at(
+                t.saturating_sub(10_000),
+                "session_meta",
+                serde_json::json!({ "id": thread, "cwd": repo_str }),
+            ),
+            env_at(
+                t.saturating_sub(1_000),
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "c_1",
+                    "arguments": serde_json::json!({ "cmd": "git commit -m \"test commit\"", "workdir": repo_str }).to_string(),
+                }),
+            ),
+        ];
+        if let Some(output) = output_line {
+            lines.push(env_at(
+                t.saturating_add(2_000),
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": "c_1",
+                    "output": output,
+                }),
+            ));
+        }
+        write_lines(&rollout_path(codex.path(), thread), &lines);
+
+        let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+            ingest_transcripts(repo_str)
+        });
+        assert_eq!(out.recorded, 1, "{out:?}");
+
+        let links = crate::ledger::attribution::link_commits(repo_str, std::slice::from_ref(&sha));
+        links[&sha].clone()
+    };
+
+    // 1. Paired successful Codex commit command -> links with basis inferred_from_command.
+    let link_ok = run_case(
+        "CODEX-OK",
+        Some("Process exited with code 0\nOutput:\n[main] test commit"),
+    );
+    assert_eq!(
+        link_ok.session_id.as_deref(),
+        Some("CODEX-OK"),
+        "{link_ok:?}"
+    );
+    assert_eq!(
+        link_ok.basis,
+        crate::ledger::attribution::basis::INFERRED,
+        "{link_ok:?}"
+    );
+
+    // 2. Paired errored Codex commit command -> rejected.
+    let link_err = run_case(
+        "CODEX-ERR",
+        Some("Process exited with code 1\nOutput:\nhook failed"),
+    );
+    assert_eq!(
+        link_err.session_id, None,
+        "errored Codex commit must not link: {link_err:?}"
+    );
+
+    // 3. Unpaired/untimed Codex commit command (flushed idle with no output) -> rejected.
+    let link_untimed = run_case("CODEX-UNTIMED", None);
+    assert_eq!(
+        link_untimed.session_id, None,
+        "untimed Codex commit must not link: {link_untimed:?}"
     );
 }
 
