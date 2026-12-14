@@ -14,7 +14,8 @@
 //! released as abandoned.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
+    self, CapabilityFlags, ClientRole, Envelope, Hello, HostFrame, Request, Retired, SpawnReply,
+    WireEnded, MIN_SUPPORTED_PROTOCOL, PROTOCOL,
 };
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
@@ -75,6 +76,12 @@ const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::from_secs(8),
     Duration::from_secs(15),
 ];
+/// Capped slow polling interval used after the initial `RECONNECT_DELAYS`
+/// backoff window is exhausted.
+const RECONNECT_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+/// Trouble message recorded when the initial fast reconnect backoff is
+/// exhausted and background slow polling begins.
+const RECONNECT_TROUBLE: &str = "Lost connection to the terminal host; retrying in the background.";
 
 /// Bounded +/-20% jitter applied to non-zero reconnect delays.
 fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
@@ -357,8 +364,10 @@ struct Proxy {
     output: Arc<OutputSlot>,
     observer: Option<Arc<dyn SessionObserver>>,
     run_id: Option<String>,
-    /// A view in this app shows it.
+    /// A view in this app shows it (mutated only after host confirmation).
     viewed: bool,
+    /// An attach RPC is currently in flight for this session.
+    attaching: bool,
     /// Its start has not been recorded yet; an exit that arrives first waits.
     starting: bool,
     deferred_exit: Option<WireEnded>,
@@ -387,6 +396,7 @@ impl Proxy {
             observer,
             run_id,
             viewed,
+            attaching: false,
             starting,
             deferred_exit: None,
             failing: Arc::default(),
@@ -400,6 +410,12 @@ impl Proxy {
 /// A sink that sends nowhere: a session with no view in this app.
 fn nowhere() -> OutputSink {
     OutputSink::from_fn(|_, _| Ok(()))
+}
+
+fn next_client_instance_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("waylode-app-{}-{seq}", std::process::id())
 }
 
 /// What this app may vouch for to `HostClient::holds_session`: sessions the
@@ -538,6 +554,9 @@ struct Inner {
     /// `gitpulse-ptyd` binary.
     #[cfg(test)]
     starter: Option<HostStarter>,
+    /// Stable per-client instance identity sent in `Request::HelloPeer` so
+    /// reconnecting replaces this client's own lease atomically.
+    client_instance_id: String,
     /// Shared orchestration registry so child terminals hosted in `gitpulse-ptyd`
     /// stream output into their `vt100` parser and revoke capability tokens on exit.
     orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
@@ -604,6 +623,7 @@ impl HostClient {
                 unavailable: None,
                 #[cfg(test)]
                 starter: None,
+                client_instance_id: next_client_instance_id(),
                 orchestration,
                 agent_meta,
                 #[cfg(test)]
@@ -645,6 +665,7 @@ impl HostClient {
                 unavailable: Some(reason),
                 #[cfg(test)]
                 starter: None,
+                client_instance_id: next_client_instance_id(),
                 orchestration,
                 agent_meta,
                 #[cfg(test)]
@@ -682,6 +703,7 @@ impl HostClient {
                 legacy: Mutex::default(),
                 unavailable: None,
                 starter: Some(Arc::new(starter)),
+                client_instance_id: next_client_instance_id(),
                 orchestration,
                 agent_meta,
                 adopt_seam: Mutex::default(),
@@ -952,10 +974,16 @@ impl HostClient {
         bytes: &[u8],
         origin: crate::terminal::InputOrigin,
     ) -> Result<(), String> {
+        let flags = if matches!(origin, crate::terminal::InputOrigin::Human) {
+            0
+        } else {
+            proto::AUTOMATIC_INPUT
+        };
         self.conn()?
             .call(
                 Request::Write {
                     session: session.to_owned(),
+                    flags,
                 },
                 bytes,
                 CALL_DEADLINE,
@@ -1164,29 +1192,35 @@ impl HostClient {
     }
 
     pub fn detach(&self, session: &str) -> Result<bool, String> {
-        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
-            proxy.viewed = false;
-        }
-        self.call(
+        let detached = self.call(
             Request::Detach {
                 session: session.to_owned(),
             },
             CALL_DEADLINE,
-        )
+        )?;
+        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+            proxy.viewed = false;
+        }
+        Ok(detached)
     }
 
     pub fn detach_all(&self) -> Result<usize, String> {
+        if !self.inner.is_live_or_socket_present() {
+            for proxy in lock(&self.inner.proxies).values_mut() {
+                proxy.viewed = false;
+            }
+            return Ok(0);
+        }
+        let detached = self.call(Request::DetachAll, CALL_DEADLINE)?;
         for proxy in lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
         }
-        if !self.inner.is_live_or_socket_present() {
-            return Ok(0);
-        }
-        self.call(Request::DetachAll, CALL_DEADLINE)
+        Ok(detached)
     }
 
     /// Hands a detached session to `output`. The ring's replay is the first
-    /// thing the host sends it, so the slot is switched before the request.
+    /// thing the host sends it, so the slot is switched before the request,
+    /// while `proxy.viewed` only transitions to `true` once the host confirms.
     pub fn attach(
         &self,
         session: &str,
@@ -1200,10 +1234,10 @@ impl HostClient {
             let proxy = proxies
                 .get_mut(session)
                 .ok_or_else(|| format!("Terminal session '{session}' has ended"))?;
-            if proxy.viewed {
+            if proxy.viewed || proxy.attaching {
                 return Err("This terminal is already shown in a tab.".into());
             }
-            proxy.viewed = true;
+            proxy.attaching = true;
             proxy.output.clone()
         };
         let previous = slot.current();
@@ -1217,19 +1251,28 @@ impl HostClient {
                     session: session.to_owned(),
                     rows,
                     cols,
+                    resume_offset: None,
                 },
                 &[],
                 CALL_DEADLINE,
             )
             .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()));
-        if attached.is_err() {
-            slot.replace(previous);
-            if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
-                proxy.viewed = false;
+        match &attached {
+            Ok(_) => {
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+                    proxy.attaching = false;
+                    proxy.viewed = true;
+                }
             }
-            self.inner
-                .orchestration
-                .mark_needs_transcript_refresh(session);
+            Err(_) => {
+                slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+                    proxy.attaching = false;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(session);
+            }
         }
         attached
     }
@@ -1247,7 +1290,10 @@ impl HostClient {
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
-            proxy.viewed = true;
+            if proxy.attaching {
+                return None;
+            }
+            proxy.attaching = true;
             (id.clone(), proxy.output.clone())
         };
         let previous = slot.current();
@@ -1261,6 +1307,7 @@ impl HostClient {
                     run_id: run_id.to_owned(),
                     rows,
                     cols,
+                    resume_offset: None,
                 },
                 &[],
                 CALL_DEADLINE,
@@ -1269,13 +1316,31 @@ impl HostClient {
                 serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
             });
         match attached {
-            Ok(Some(spawned)) if spawned.id == session => Some(spawned),
+            Ok(Some(spawned)) if spawned.id == session => {
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.attaching = false;
+                    proxy.viewed = true;
+                }
+                Some(spawned)
+            }
             Ok(other) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.attaching = false;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.attaching = false;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1476,6 +1541,10 @@ impl Inner {
         }
     }
 
+    fn clear_trouble(&self, trouble: &str) {
+        lock(&self.trouble).retain(|item| item != trouble);
+    }
+
     /// Waits until `done` holds of the proxies, or `within` passes.
     fn wait_until(&self, within: Duration, done: impl Fn(&HashMap<String, Proxy>) -> bool) -> bool {
         let deadline = Instant::now() + within;
@@ -1635,6 +1704,7 @@ impl Inner {
             }
             return Err(trouble);
         }
+        self.clear_trouble(RECONNECT_TROUBLE);
         self.probe_other_protocols();
         if let Some(events) = self.events() {
             events.host_adopted();
@@ -1709,9 +1779,15 @@ impl Inner {
         }
         let hello = conn
             .call(
-                Request::Hello {
+                Request::HelloPeer {
                     protocol: PROTOCOL,
+                    min_protocol: Some(MIN_SUPPORTED_PROTOCOL),
+                    max_protocol: Some(PROTOCOL),
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    role: ClientRole::Controller,
+                    capabilities: Some(CapabilityFlags::CONTROLLER_ALL),
+                    client_instance_id: Some(self.client_instance_id.clone()),
+                    resume_offset: None,
                 },
                 &[],
                 CALL_DEADLINE,
@@ -1728,7 +1804,7 @@ impl Inner {
                 });
             }
         };
-        if hello.protocol != PROTOCOL {
+        if hello.protocol != PROTOCOL && hello.negotiated_protocol.is_none() {
             conn.close();
             let trouble = format!(
                 "The terminal host (pid {}, build {}) speaks protocol {}, and this app speaks {PROTOCOL}; it was not used.",
@@ -1950,9 +2026,6 @@ impl Inner {
                 return;
             }
         };
-        if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-            proxy.viewed = true;
-        }
         if let Some(events) = self.events() {
             events.loss(TerminalLossPayload {
                 id: session.to_owned(),
@@ -1961,18 +2034,26 @@ impl Inner {
         }
         self.orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
-        if let Err(error) = conn.call(
+        match conn.call(
             Request::Attach {
                 session: session.to_owned(),
                 rows,
                 cols,
+                resume_offset: None,
             },
             &[],
             CALL_DEADLINE,
         ) {
-            log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-            if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-                proxy.viewed = false;
+            Ok(_) => {
+                if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+                    proxy.viewed = true;
+                }
+            }
+            Err(error) => {
+                log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
+                if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+                    proxy.viewed = false;
+                }
             }
         }
     }
@@ -2166,6 +2247,7 @@ impl Inner {
             if !answering {
                 let request = Request::Write {
                     session: session.to_owned(),
+                    flags: proto::AUTOMATIC_INPUT,
                 };
                 if let Err(error) = conn.send(request, &report, None) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");
@@ -2267,9 +2349,27 @@ impl Inner {
     }
 
     /// One attempt after each of `delays`, until one connects and adopts.
-    /// `retry`: an attempt whose listing fails starts the adoption retry.
+    /// `retry`: an attempt whose listing fails starts the adoption retry, and
+    /// exhausting `delays` records trouble and continues slow-interval polling
+    /// until reconnected or the app is leaving.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
+        self.reconnect_with_slow_interval(delays, retry, RECONNECT_SLOW_INTERVAL);
+    }
+
+    fn is_vouched_live(&self) -> bool {
+        self.current().is_some() && lock(&self.vouched).live
+    }
+
+    fn reconnect_with_slow_interval(
+        self: &Arc<Self>,
+        delays: &[Duration],
+        retry: bool,
+        slow_interval: Duration,
+    ) {
         for (attempt, delay) in delays.iter().enumerate() {
+            if self.is_vouched_live() {
+                return;
+            }
             let wait = if retry {
                 jittered_reconnect_delay(*delay, attempt)
             } else {
@@ -2278,12 +2378,47 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
+            if self.is_vouched_live() {
+                return;
+            }
             match self.connect(retry) {
                 Ok(_) => return,
                 Err(error) => {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+        if !retry || self.leaving.load(Ordering::Acquire) || self.is_vouched_live() {
+            return;
+        }
+        self.note_trouble(RECONNECT_TROUBLE.to_owned());
+        let mut attempt = delays.len();
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            let wait = jittered_reconnect_delay(slow_interval, attempt);
+            if !self.sleep_unless_leaving(wait) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            match self.connect(true) {
+                Ok(_) => {
+                    self.clear_trouble(RECONNECT_TROUBLE);
+                    return;
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "terminal host reconnect failed: {error}");
+                }
+            }
+            attempt = attempt.wrapping_add(1);
         }
     }
 

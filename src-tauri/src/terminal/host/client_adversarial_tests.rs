@@ -221,7 +221,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                 shared.forgets.fetch_add(1, Ordering::AcqRel);
                 continue;
             }
-            Request::Hello { .. } => {
+            Request::Hello { .. } | Request::HelloPeer { .. } => {
                 let delay = shared.hello_delay_ms.load(Ordering::Acquire);
                 if delay > 0 {
                     std::thread::sleep(Duration::from_millis(delay));
@@ -231,6 +231,8 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: shared.sessions.lock().unwrap().len(),
+                    negotiated_protocol: Some(PROTOCOL),
+                    granted_capabilities: None,
                 })
                 .unwrap())
             }

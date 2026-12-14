@@ -4108,6 +4108,7 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
     let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
         .lock_sessions()
@@ -4128,6 +4129,7 @@ pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
 /// that lock, and only the detach wakes it. The mark is set only if the
 /// session is still detached once the lock is had, because a view may have
 /// taken it over in between.
+#[cfg_attr(unix, allow(dead_code))]
 fn let_go(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
     flow.detach();
     unseen(flow, ring);
@@ -4274,6 +4276,7 @@ pub fn detach_session(state: &TerminalSessions, session_id: &str) -> Result<bool
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_detach_session(
     engine: &Engine,
     session_id: &str,
@@ -4330,6 +4333,7 @@ pub fn attach_session(
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_attach_session(
     engine: &Engine,
     session_id: &str,
@@ -4376,6 +4380,7 @@ pub(crate) fn attach_tracked_session(
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_attach_tracked_session(
     engine: &Engine,
     run_id: &str,
@@ -5746,6 +5751,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.push(data);
+                let current_sink = output_slot.current();
+                if current_sink.is_brokered() {
+                    drop(kept);
+                    // Brokered sessions fan out to per-client ring cursors and
+                    // credit windows inside `SessionBroker`; never block the
+                    // PTY reader on a single shared `OutputFlow`.
+                    let delivered_to_controller = current_sink.bytes(&sid_for_thread, data).is_ok();
+                    return if delivered_to_controller { 0 } else { requests };
+                }
                 let delivery = output_flow.reserve(n, stall).map(|route| {
                     let resumed = match route {
                         // Detached: the page that would paint this is gone.
@@ -7136,6 +7150,7 @@ pub fn acknowledge_output(
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_acknowledge_output(
     engine: &Engine,
     session_id: &str,
@@ -7154,7 +7169,7 @@ pub(in crate::terminal) fn engine_acknowledge_output(
 
 /// Internal PTY engine entry points used directly by `host::server` (Unix)
 /// and by [`TerminalSessions`] on non-Unix platforms.
-#[cfg_attr(not(unix), allow(unused_imports))]
+#[allow(unused_imports)]
 pub(in crate::terminal) mod engine {
     #[cfg(any(not(unix), test))]
     pub(in crate::terminal) use super::engine_start_session as start_session;

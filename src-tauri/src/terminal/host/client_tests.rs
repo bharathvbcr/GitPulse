@@ -166,13 +166,15 @@ fn serve(
         };
         let ok = match request {
             Request::Limit { .. } | Request::Stall { .. } | Request::Forget { .. } => continue,
-            Request::Hello { .. } => {
+            Request::Hello { .. } | Request::HelloPeer { .. } => {
                 calls.fetch_add(1, Ordering::AcqRel);
                 serde_json::to_value(Hello {
                     protocol,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: 1,
+                    negotiated_protocol: Some(protocol),
+                    granted_capabilities: None,
                 })
             }
             Request::List => {
@@ -850,6 +852,8 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     build: "0.1.9-legacy".to_owned(),
                                     pid: std::process::id(),
                                     sessions: 1,
+                                    negotiated_protocol: None,
+                                    granted_capabilities: None,
                                 })
                                 .unwrap(),
                             ),
@@ -944,7 +948,10 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         let mut input = BufReader::new(stream.try_clone().unwrap());
         let (header, _) = read_frame(&mut input).unwrap().unwrap();
         let Envelope { id, request } = decode::<Envelope>(&header).unwrap();
-        assert!(matches!(request, Request::Hello { .. }));
+        assert!(matches!(
+            request,
+            Request::Hello { .. } | Request::HelloPeer { .. }
+        ));
         let refusal = HostFrame::Reply {
             id,
             ok: None,
@@ -1010,4 +1017,155 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         "nothing went wrong that the user should see: {:?}",
         client.trouble()
     );
+}
+
+#[test]
+fn transactional_detach_preserves_viewed_on_host_error_and_clears_on_confirmation() {
+    let dir = tempfile::Builder::new()
+        .prefix("td")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let socket = dir
+        .path()
+        .join(crate::terminal::host::socket_name(PROTOCOL));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let detach_calls = Arc::new(AtomicUsize::new(0));
+    let stop_srv = stop.clone();
+    let calls_srv = detach_calls.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+            let calls_conn = calls_srv.clone();
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(stream);
+                while let Ok(Some((header, _))) = read_frame(&mut input) {
+                    let Ok(Envelope { id, request }) = decode::<Envelope>(&header) else {
+                        return;
+                    };
+                    let reply = match request {
+                        Request::Limit { .. } | Request::Stall { .. } | Request::Forget { .. } => {
+                            continue
+                        }
+                        Request::Hello { .. } | Request::HelloPeer { .. } => HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(Hello {
+                                    protocol: PROTOCOL,
+                                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                                    pid: std::process::id(),
+                                    sessions: 1,
+                                    negotiated_protocol: Some(PROTOCOL),
+                                    granted_capabilities: Some(
+                                        crate::terminal::host::proto::CapabilityFlags::CONTROLLER_ALL,
+                                    ),
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        Request::List => HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(vec![TerminalListing {
+                                    id: "term-tx".into(),
+                                    shell: "sh".into(),
+                                    cwd: "/".into(),
+                                    repo: "/".into(),
+                                    launcher: None,
+                                    run_id: None,
+                                    detached: true,
+                                    ending: false,
+                                    parent_session_id: None,
+                                    title: None,
+                                    name: None,
+                                    quiet_ms: None,
+                                    protected: false,
+                                    isolation: None,
+                                }])
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        Request::Receipts => HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::json!([])),
+                            error: None,
+                        },
+                        Request::Attach { session, .. } => HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(crate::terminal::TerminalSpawned {
+                                    id: session,
+                                    shell: "sh".into(),
+                                    cwd: "/".into(),
+                                    isolation: None,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        Request::Detach { .. } => {
+                            let n = calls_conn.fetch_add(1, Ordering::AcqRel);
+                            if n == 0 {
+                                HostFrame::Reply {
+                                    id,
+                                    ok: None,
+                                    error: Some("transient detach error".into()),
+                                }
+                            } else {
+                                HostFrame::Reply {
+                                    id,
+                                    ok: Some(serde_json::json!(true)),
+                                    error: None,
+                                }
+                            }
+                        }
+                        _ => HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::Value::Null),
+                            error: None,
+                        },
+                    };
+                    if write_frame(&mut *writer.lock().unwrap(), &reply, &[]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = HostClient::new(HostConfig {
+        dir: dir.path().to_path_buf(),
+        binary: Some(PathBuf::from("/nonexistent/waylode-ptyd")),
+        idle_exit: None,
+        log_dir: None,
+    });
+    client.connect().unwrap();
+    client.attach("term-tx", 24, 80, nowhere()).unwrap();
+    assert!(lock(&client.inner.proxies)["term-tx"].viewed);
+
+    // 1. First detach fails on host -> proxy.viewed MUST remain true.
+    assert!(client.detach("term-tx").is_err());
+    assert!(
+        lock(&client.inner.proxies)["term-tx"].viewed,
+        "proxy.viewed must remain true when host refuses detach"
+    );
+
+    // 2. Second detach succeeds on host -> proxy.viewed becomes false.
+    assert_eq!(client.detach("term-tx"), Ok(true));
+    assert!(
+        !lock(&client.inner.proxies)["term-tx"].viewed,
+        "proxy.viewed must clear once host confirms detach"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
 }

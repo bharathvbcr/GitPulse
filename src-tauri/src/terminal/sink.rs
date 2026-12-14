@@ -54,6 +54,9 @@ pub struct OutputSink {
     /// renders (an orchestrated child's discard, an in-process listener)
     /// leaves the reader to answer (see `cursor_query`).
     answers_queries: bool,
+    /// True when the sink routes through a per-session `SessionBroker`
+    /// managing independent per-client cursors and flow-control windows.
+    brokered: bool,
 }
 
 impl OutputSink {
@@ -69,6 +72,7 @@ impl OutputSink {
                 channel.send(body).map_err(|error| error.to_string())
             }),
             answers_queries: true,
+            brokered: false,
         }
     }
 
@@ -95,6 +99,7 @@ impl OutputSink {
                 Frame::End => Ok(()),
             }),
             answers_queries: false,
+            brokered: false,
         }
     }
 
@@ -113,6 +118,7 @@ impl OutputSink {
                 Frame::End => send(id, None),
             }),
             answers_queries: false,
+            brokered: false,
         }
     }
 
@@ -122,6 +128,19 @@ impl OutputSink {
     pub(crate) fn relayed_to_views(mut self) -> Self {
         self.answers_queries = true;
         self
+    }
+
+    /// Marks this sink as backed by a per-session `SessionBroker` that owns
+    /// independent per-client flow-control windows and ring cursors.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn brokered(mut self) -> Self {
+        self.brokered = true;
+        self
+    }
+
+    /// Whether this sink is backed by a per-session `SessionBroker`.
+    pub(super) fn is_brokered(&self) -> bool {
+        self.brokered
     }
 
     /// Whether a view behind this sink answers the program's queries.

@@ -21,11 +21,114 @@ use std::io::{self, Read, Write};
 /// 3 added `Request::Transcript`; 4 added child-orchestration lineage,
 /// `Telemetry`, `SetAgentMeta`, `OrchestrationSnapshot`, and `TranscriptTail::total_bytes`;
 /// 5 added the `screen` notice channel (an agent dialog read off the screen)
-/// and the prompt fields of `Telemetry`. A protocol-4 host never sends either,
-/// so its sessions cannot say "waiting on you": it is another protocol's host.
+/// and the prompt fields of `Telemetry`.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 8 introduces the stateful per-session `SessionBroker`, mandatory `HelloPeer`
+/// with `client_instance_id` + optional `resume_offset`, atomic lease
+/// replacement, and pluggable resize arbitration (`SetResizePolicy`).
+pub const PROTOCOL: u32 = 8;
+
+/// Lowest protocol version accepted on a `Request::HelloPeer` handshake.
+pub const MIN_SUPPORTED_PROTOCOL: u32 = 5;
+
+/// Flag on [`Request::Write`] indicating automated (non-human) input.
+pub const AUTOMATIC_INPUT: u32 = 1 << 0;
+
+/// Role of a client connected to `waylode-ptyd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    /// Primary or secondary interactive desktop/mobile controller.
+    #[default]
+    Controller,
+    /// Read-only or capability-scoped observer (mobile, CLI watcher, MCP).
+    Observer,
+}
+
+/// Pluggable per-session resize arbitration policy evaluated by `SessionBroker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResizePolicy {
+    /// Only the session's primary controller may resize the PTY.
+    #[default]
+    PrimaryController,
+    /// Whichever attached controller most recently sent human (non-automatic)
+    /// input owns PTY geometry.
+    LastActiveInput,
+    /// PTY dimensions track the minimum `(rows, cols)` across all attached
+    /// clients that are permitted to participate in resize arbitration.
+    SmallestAttachedViewport,
+}
+
+/// Bitflag capabilities negotiated during [`Request::HelloPeer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CapabilityFlags(pub u32);
+
+impl CapabilityFlags {
+    /// Read-only observation only.
+    pub const READ_ONLY: Self = Self(0);
+    /// May write keystrokes to a PTY.
+    pub const WRITE_INPUT: Self = Self(1 << 0);
+    /// May request a fit-to-phone resize when promoted to `Controller`.
+    pub const FIT_TO_PHONE_RESIZE: Self = Self(1 << 1);
+    /// Full desktop controller privileges (spawn, kill, stop_all, resize policy).
+    pub const FULL_CONTROL: Self = Self(1 << 2);
+    /// Interactive mobile peer: write + fit-to-phone resize, never full control.
+    pub const MOBILE_INTERACTIVE: Self = Self(Self::WRITE_INPUT.0 | Self::FIT_TO_PHONE_RESIZE.0);
+    /// Full desktop controller capability set.
+    pub const CONTROLLER_ALL: Self =
+        Self(Self::WRITE_INPUT.0 | Self::FIT_TO_PHONE_RESIZE.0 | Self::FULL_CONTROL.0);
+
+    pub const fn for_role(role: ClientRole) -> Self {
+        match role {
+            ClientRole::Controller => Self::CONTROLLER_ALL,
+            ClientRole::Observer => Self::READ_ONLY,
+        }
+    }
+
+    pub const fn clamp_for_role(self, role: ClientRole) -> Self {
+        match role {
+            ClientRole::Controller => Self(self.0 & Self::CONTROLLER_ALL.0),
+            ClientRole::Observer => Self(self.0 & Self::MOBILE_INTERACTIVE.0),
+        }
+    }
+
+    pub const fn can_write_input(self) -> bool {
+        (self.0 & Self::WRITE_INPUT.0) != 0
+    }
+
+    pub const fn can_fit_to_phone_resize(self) -> bool {
+        (self.0 & Self::FIT_TO_PHONE_RESIZE.0) != 0
+    }
+
+    pub const fn has_full_control(self) -> bool {
+        (self.0 & Self::FULL_CONTROL.0) != 0
+    }
+}
+
+/// Negotiates the highest mutually supported protocol version.
+pub fn negotiate_protocol(
+    preferred: u32,
+    min_protocol: Option<u32>,
+    max_protocol: Option<u32>,
+    server_min: u32,
+    server_max: u32,
+) -> Option<u32> {
+    let client_min = min_protocol.unwrap_or(preferred);
+    let client_max = max_protocol.unwrap_or(preferred);
+    if client_min > client_max {
+        return None;
+    }
+    let lo = client_min.max(server_min);
+    let hi = client_max.min(server_max);
+    if lo <= hi {
+        Some(hi)
+    } else {
+        None
+    }
+}
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -46,10 +149,36 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen compatibility shim for PROTOCOL 6 / 7. Answered with [`Hello`].
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Multi-client peer handshake (`PROTOCOL = 8`). Answered with [`Hello`].
+    HelloPeer {
+        protocol: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_protocol: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_protocol: Option<u32>,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<CapabilityFlags>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_instance_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_offset: Option<u64>,
+    },
+    /// Dynamically promote or demote this connection's role.
+    SetRole {
+        role: ClientRole,
+    },
+    /// Configure the per-session resize arbitration policy.
+    SetResizePolicy {
+        session: String,
+        policy: ResizePolicy,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -60,6 +189,8 @@ pub enum Request {
     /// The payload is the bytes to type.
     Write {
         session: String,
+        #[serde(default)]
+        flags: u32,
     },
     Resize {
         session: String,
@@ -80,11 +211,15 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_offset: Option<u64>,
     },
     AttachTracked {
         run_id: String,
         rows: u16,
         cols: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_offset: Option<u64>,
     },
     Kill {
         session: String,
@@ -201,13 +336,17 @@ pub enum HostFrame {
     },
 }
 
-/// Answer to [`Request::Hello`]. Frozen.
+/// Answer to [`Request::Hello`] and [`Request::HelloPeer`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
     pub build: String,
     pub pid: u32,
     pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_capabilities: Option<CapabilityFlags>,
 }
 
 /// Answer to [`Request::Retire`]. Frozen.
@@ -445,6 +584,7 @@ mod tests {
             id: 7,
             request: Request::Write {
                 session: "term-1-a".into(),
+                flags: 0,
             },
         };
         write_frame(&mut wire, &envelope, b"\x1b[A\xff").unwrap();
@@ -498,6 +638,8 @@ mod tests {
                     build: "b".into(),
                     pid: 4,
                     sessions: 2,
+                    negotiated_protocol: None,
+                    granted_capabilities: None,
                 })
                 .unwrap(),
             ),
@@ -520,7 +662,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 8);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

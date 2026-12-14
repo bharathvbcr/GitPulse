@@ -911,7 +911,7 @@ fn ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds() {
                         let Ok(Envelope { id, request }) = proto::decode::<Envelope>(&hdr) else {
                             return;
                         };
-                        if let Request::Hello { .. } = request {
+                        if let Request::Hello { .. } | Request::HelloPeer { .. } = request {
                             if f_occ.load(Ordering::Acquire) || f_drain.load(Ordering::Acquire) {
                                 f_refused.fetch_add(1, Ordering::AcqRel);
                                 let _ = proto::write_frame(
@@ -934,6 +934,8 @@ fn ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds() {
                                 build: "test".into(),
                                 pid: std::process::id(),
                                 sessions: 1,
+                                negotiated_protocol: None,
+                                granted_capabilities: None,
                             };
                             let _ = proto::write_frame(
                                 &mut stream,
