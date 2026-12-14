@@ -20,8 +20,8 @@ pub mod telemetry;
 mod tests;
 
 pub use policy::{
-    load_migrated_spend_breaker_config, sync_spend_breaker_into_policy_ledger, AgentKind,
-    GuardrailPolicy, OverrideApproval, OverrideScope, PausedSessionSnapshot, PolicyLedgerStore,
+    load_migrated_spend_breaker_config, sync_spend_breaker_into_policy_ledger, GuardrailPolicy,
+    OverrideApproval, OverrideScope, PausedSessionSnapshot, PolicyLedgerStore, SupervisedAgentKind,
     TripCause, TripRecord, POLICY_LEDGER_FILE, POLICY_LEDGER_VERSION,
 };
 pub use telemetry::{
@@ -42,8 +42,7 @@ use std::time::Duration;
 pub const WATCHDOG_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Graceful control action dispatched by the supervisor when a guardrail trips.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlAction {
     Interrupt { reason: String },
     Cancel { reason: String },
@@ -57,7 +56,7 @@ pub type ControlCallback = Arc<dyn Fn(ControlAction) + Send + Sync>;
 pub struct SessionRegistration {
     pub session_id: String,
     pub parent_session_id: Option<String>,
-    pub agent_kind: AgentKind,
+    pub agent_kind: SupervisedAgentKind,
     pub launcher: String,
     pub repo_path: Option<String>,
     pub ledger_row_id: Option<String>,
@@ -71,7 +70,7 @@ pub struct SupervisedSessionView {
     pub root_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
-    pub agent_kind: AgentKind,
+    pub agent_kind: SupervisedAgentKind,
     pub launcher: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
@@ -131,7 +130,7 @@ pub struct SupervisorStatusView {
 pub struct TrippedSessionView {
     pub session_id: String,
     pub root_session_id: String,
-    pub agent_kind: AgentKind,
+    pub agent_kind: SupervisedAgentKind,
     pub launcher: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
@@ -180,7 +179,7 @@ struct LiveSession {
     session_id: String,
     parent_session_id: Option<String>,
     root_session_id: String,
-    agent_kind: AgentKind,
+    agent_kind: SupervisedAgentKind,
     launcher: String,
     repo_path: Option<String>,
     ledger_row_id: Option<String>,
@@ -1141,9 +1140,11 @@ impl ExecutionSupervisor {
 
             if let Some(cb) = sess.control.clone() {
                 let action = match sess.agent_kind {
-                    AgentKind::AcpDirect | AgentKind::MaviAcp => ControlAction::Cancel {
-                        reason: reason.clone(),
-                    },
+                    SupervisedAgentKind::AcpDirect | SupervisedAgentKind::MaviAcp => {
+                        ControlAction::Cancel {
+                            reason: reason.clone(),
+                        }
+                    }
                     _ => ControlAction::Interrupt {
                         reason: reason.clone(),
                     },

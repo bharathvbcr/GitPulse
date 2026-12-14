@@ -286,7 +286,7 @@ fn launch_with(
                 crate::execution_supervisor::SessionRegistration {
                     session_id: id.clone(),
                     parent_session_id: None,
-                    agent_kind: crate::execution_supervisor::AgentKind::ManagedRun,
+                    agent_kind: crate::execution_supervisor::SupervisedAgentKind::ManagedRun,
                     launcher: result["item"]["provider"]
                         .as_str()
                         .unwrap_or("manvi")

@@ -1,7 +1,7 @@
 import { invoke } from "./invoke";
 
 /** Normalized agent runtime kind tracked by the host-wide execution supervisor. */
-export type AgentKind =
+export type SupervisedAgentKind =
   | "mavi_claude"
   | "mavi_codex"
   | "mavi_acp"
@@ -49,7 +49,7 @@ export interface TripRecord {
   trip_id: string;
   session_id: string;
   root_session_id: string;
-  agent_kind: AgentKind;
+  agent_kind: SupervisedAgentKind;
   cause: TripCause;
   reason: string;
   tripped_at_ms: number;
@@ -59,7 +59,7 @@ export interface TripRecord {
   tree_turns_at_trip: number;
   tree_cost_usd_at_trip: number;
   resolved: boolean;
-  override_id?: string | null;
+  override_id?: string;
 }
 
 /** Scoped one-time or additive override approved by the user. */
@@ -82,7 +82,7 @@ export interface OverrideApproval {
   root_session_id: string;
   scope: OverrideScope;
   reason: string;
-  approved_by?: string | null;
+  approved_by?: string;
   approved_at_ms: number;
   consumed: boolean;
 }
@@ -91,23 +91,23 @@ export interface OverrideApproval {
 export interface SupervisedSessionView {
   session_id: string;
   root_session_id: string;
-  parent_session_id?: string | null;
-  agent_kind: AgentKind;
+  parent_session_id?: string;
+  agent_kind: SupervisedAgentKind;
   launcher: string;
-  repo_path?: string | null;
-  ledger_row_id?: string | null;
+  repo_path?: string;
+  ledger_row_id?: string;
   approval_state: ApprovalState;
   turns: number;
   cost_usd: number;
   total_tool_calls: number;
   max_repeated_tool_count: number;
-  last_tool_name?: string | null;
+  last_tool_name?: string;
   burn_rate_usd_per_min: number;
   last_heartbeat_ms: number;
   registered_at_ms: number;
   paused: boolean;
-  active_trip_id?: string | null;
-  pause_reason?: string | null;
+  active_trip_id?: string;
+  pause_reason?: string;
   extra_turns_granted: number;
   extra_usd_granted: number;
   extra_stall_secs_granted: number;
@@ -144,10 +144,10 @@ export interface SupervisorStatusView {
 export interface TrippedSessionView {
   session_id: string;
   root_session_id: string;
-  agent_kind: AgentKind;
+  agent_kind: SupervisedAgentKind;
   launcher: string;
-  repo_path?: string | null;
-  ledger_row_id?: string | null;
+  repo_path?: string;
+  ledger_row_id?: string;
   trip_id: string;
   cause: TripCause;
   reason: string;
@@ -175,8 +175,8 @@ export interface ResumeSessionResult {
   root_session_id: string;
   resumed_live: boolean;
   restored_from_ledger: boolean;
-  override_id?: string | null;
-  ledger_row_id?: string | null;
+  override_id?: string;
+  ledger_row_id?: string;
   extra_turns_granted: number;
   extra_usd_granted: number;
 }

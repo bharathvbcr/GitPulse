@@ -4318,7 +4318,7 @@ fn spawn_child_internal(
             crate::execution_supervisor::SessionRegistration {
                 session_id: spawned.id.clone(),
                 parent_session_id: Some(caller.parent_key().to_owned()),
-                agent_kind: crate::execution_supervisor::AgentKind::OrchestratedTerminal,
+                agent_kind: crate::execution_supervisor::SupervisedAgentKind::OrchestratedTerminal,
                 launcher: launcher.clone(),
                 repo_path: Some(canonical_repo.to_owned()),
                 ledger_row_id: ledger_row_id.clone(),

@@ -26,7 +26,7 @@ const MAX_RETAINED_OVERRIDES: usize = 512;
 /// Normalized agent runtime kind tracked by the execution supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentKind {
+pub enum SupervisedAgentKind {
     MaviClaude,
     MaviCodex,
     MaviAcp,
@@ -35,7 +35,7 @@ pub enum AgentKind {
     ManagedRun,
 }
 
-impl AgentKind {
+impl SupervisedAgentKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MaviClaude => "mavi_claude",
@@ -288,7 +288,7 @@ pub struct TripRecord {
     pub trip_id: String,
     pub session_id: String,
     pub root_session_id: String,
-    pub agent_kind: AgentKind,
+    pub agent_kind: SupervisedAgentKind,
     pub cause: TripCause,
     pub reason: String,
     pub tripped_at_ms: u64,
@@ -391,7 +391,7 @@ pub struct PausedSessionSnapshot {
     pub root_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
-    pub agent_kind: AgentKind,
+    pub agent_kind: SupervisedAgentKind,
     pub launcher: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,

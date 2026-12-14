@@ -396,9 +396,9 @@ impl Session {
     /// installs a graceful interrupt callback.
     fn register_with_supervisor(self: &Arc<Self>) {
         let agent_kind = match self.backend {
-            MaviBackend::Claude => crate::execution_supervisor::AgentKind::MaviClaude,
-            MaviBackend::Codex => crate::execution_supervisor::AgentKind::MaviCodex,
-            MaviBackend::Acp => crate::execution_supervisor::AgentKind::MaviAcp,
+            MaviBackend::Claude => crate::execution_supervisor::SupervisedAgentKind::MaviClaude,
+            MaviBackend::Codex => crate::execution_supervisor::SupervisedAgentKind::MaviCodex,
+            MaviBackend::Acp => crate::execution_supervisor::SupervisedAgentKind::MaviAcp,
         };
         let launcher = match self.backend {
             MaviBackend::Claude => "claude",

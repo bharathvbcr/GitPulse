@@ -67,7 +67,7 @@ fn claude_session_turn_cap_and_approval_state_stall_immunity() {
     sup.register_session(SessionRegistration {
         session_id: "mavi-claude-1".into(),
         parent_session_id: None,
-        agent_kind: AgentKind::MaviClaude,
+        agent_kind: SupervisedAgentKind::MaviClaude,
         launcher: "claude".into(),
         repo_path: Some("/repo".into()),
         ledger_row_id: None,
@@ -160,7 +160,7 @@ fn codex_session_burn_rate_spike_triggers_interrupt() {
     sup.register_session(SessionRegistration {
         session_id: "mavi-codex-1".into(),
         parent_session_id: None,
-        agent_kind: AgentKind::MaviCodex,
+        agent_kind: SupervisedAgentKind::MaviCodex,
         launcher: "codex".into(),
         repo_path: Some("/repo".into()),
         ledger_row_id: None,
@@ -187,7 +187,7 @@ fn codex_session_burn_rate_spike_triggers_interrupt() {
 
     let tripped = sup.list_tripped();
     assert_eq!(tripped.len(), 1);
-    assert_eq!(tripped[0].agent_kind, AgentKind::MaviCodex);
+    assert_eq!(tripped[0].agent_kind, SupervisedAgentKind::MaviCodex);
     assert!(matches!(tripped[0].cause, TripCause::BurnRateSpike { .. }));
     assert_eq!(actions.lock().unwrap().len(), 1);
 }
@@ -207,7 +207,7 @@ fn acp_session_repeated_tool_loop_and_pending_permission_immunity() {
     sup.register_session(SessionRegistration {
         session_id: "acp-sess-1".into(),
         parent_session_id: None,
-        agent_kind: AgentKind::AcpDirect,
+        agent_kind: SupervisedAgentKind::AcpDirect,
         launcher: "gemini-acp".into(),
         repo_path: Some("/repo".into()),
         ledger_row_id: None,
@@ -279,7 +279,7 @@ fn multi_child_terminal_tree_enforces_aggregate_spend_and_turn_caps_across_24_ch
     sup.register_session(SessionRegistration {
         session_id: "parent-term".into(),
         parent_session_id: None,
-        agent_kind: AgentKind::OrchestratedTerminal,
+        agent_kind: SupervisedAgentKind::OrchestratedTerminal,
         launcher: "claude".into(),
         repo_path: Some("/repo".into()),
         ledger_row_id: None,
@@ -298,7 +298,7 @@ fn multi_child_terminal_tree_enforces_aggregate_spend_and_turn_caps_across_24_ch
         sup.register_session(SessionRegistration {
             session_id: format!("child-{i}"),
             parent_session_id: Some(parent_id),
-            agent_kind: AgentKind::OrchestratedTerminal,
+            agent_kind: SupervisedAgentKind::OrchestratedTerminal,
             launcher: "claude".into(),
             repo_path: Some("/repo".into()),
             ledger_row_id: None,
@@ -394,7 +394,7 @@ fn silent_stall_watchdog_interrupts_active_session_and_persists_across_restart()
     sup1.register_session(SessionRegistration {
         session_id: "term-stall-1".into(),
         parent_session_id: None,
-        agent_kind: AgentKind::OrchestratedTerminal,
+        agent_kind: SupervisedAgentKind::OrchestratedTerminal,
         launcher: "claude".into(),
         repo_path: Some("/repo".into()),
         ledger_row_id: Some(row_id.clone()),

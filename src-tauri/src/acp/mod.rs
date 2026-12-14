@@ -642,7 +642,7 @@ impl AcpClient {
             crate::execution_supervisor::SessionRegistration {
                 session_id: result.session_id.clone(),
                 parent_session_id: None,
-                agent_kind: crate::execution_supervisor::AgentKind::AcpDirect,
+                agent_kind: crate::execution_supervisor::SupervisedAgentKind::AcpDirect,
                 launcher: self.shared.config.program.clone(),
                 repo_path: Some(cwd_str),
                 ledger_row_id: None,
