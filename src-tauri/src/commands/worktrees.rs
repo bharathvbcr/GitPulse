@@ -747,7 +747,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -1983,7 +1983,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +1992,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,7 +2001,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
             ],
             false,
@@ -2075,7 +2075,7 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            verify_in_scratch: Some(false),
         };
 
         // First land succeeds without removing the branch.
@@ -2128,6 +2128,69 @@ mod tests {
             )
             .is_ok(),
             "branch lane/reverted must still exist"
+        );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_defaults_to_verify_in_scratch_and_refuses_without_ci() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/default-verify", &base_oid],
+        );
+        std::fs::write(repo.join("feat.txt"), "needs verification\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "feat.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add feat"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let lane = WorktreeMergeBatchLane {
+            worktree_path: None,
+            branch: "lane/default-verify".to_string(),
+            source_oid: Some(source_oid),
+            squash: Some(true),
+            commit_message: None,
+            hot_files: None,
+            verify_in_scratch: None,
+        };
+
+        let res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            std::slice::from_ref(&lane),
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("worktree_merge_batch_guarded returns isolated outcome");
+        assert_eq!(res.outcomes.len(), 1);
+        assert!(
+            !res.outcomes[0].ok,
+            "default verify_in_scratch=true must refuse landing without CI: {:?}",
+            res.outcomes[0]
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
         );
     }
 }

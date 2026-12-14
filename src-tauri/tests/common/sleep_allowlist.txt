@@ -181,6 +181,10 @@ site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadloc
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 1 | hold
 site | src/engine/land_queue.rs | split_dependents_isolates_failed_member_and_retries_dependent_lane | 0 | race-widen
 site | src/engine/land_queue.rs | acquire_batch_ticket_honors_cancel_while_waiting_for_held_ticket | 0 | race-widen   # lets the lane to be canceled submit first; both outcomes asserted hold in either order
+site | src/engine/land_queue.rs | xproc_coalesce_worker | 0 | bounded-poll
+site | src/engine/land_queue.rs | five_concurrent_os_processes_coalesce_into_one_quarantine_and_one_scratch_verify | 0 | bounded-poll
+site | src/engine/land_queue.rs | xproc_crash_leader_worker | 0 | bounded-poll
+site | src/engine/land_queue.rs | killing_leader_process_mid_run_reclaims_lease_and_completes_remaining_lanes | 0 | bounded-poll
 
 # src/engine/git_writer_commit_graph_adv_tests.rs
 site | src/engine/git_writer_commit_graph_adv_tests.rs | wait_for_flight | 0 | bounded-poll
