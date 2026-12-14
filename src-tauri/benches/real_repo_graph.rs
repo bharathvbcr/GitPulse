@@ -32,7 +32,7 @@ fn resolve_repo(smoke: bool) -> (PathBuf, Option<tempfile::TempDir>, usize, Stri
     }
     let tmp = tempfile::tempdir().expect("tempdir for real_repo_graph fallback");
     let count = if smoke { SMOKE_COMMITS } else { 10_000 };
-    build_chain(tmp.path(), count);
+    build_chain(tmp.path(), count, 8);
     let path = tmp.path().to_path_buf();
     (
         path,
