@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { createFrameProbe, handleFrameProbeCommand } from "../src/lib/diagnostics/frameProbe";
-import { countDsrReplies, frame, MIN_RUNS, parseClock, parseFrameReplies, parseThreads, verdict } from "./tui-redraw-bench.mjs";
+import {
+  bootstrapCI,
+  countDsrReplies,
+  frame,
+  iqr,
+  mad,
+  median,
+  MIN_RUNS,
+  parseClock,
+  parseFrameReplies,
+  parseThreads,
+  summarizeMetric,
+  verdict,
+} from "./tui-redraw-bench.mjs";
 
 // Shaped from a real `ps -M -p <pid>` of a WebContent process on 2026-10-14:
 // only the first row carries USER and COMMAND, and the thread rows end in a
@@ -126,5 +139,95 @@ describe("tui-redraw bench: the win rule", () => {
     expect(verdict(lost).decided).toBe(false);
     const blocked = runs(winning).sort((a, b) => a.arm.localeCompare(b.arm)).map((run, i) => ({ ...run, at: new Date(Date.UTC(2026, 9, 14, 0, 0, i)).toISOString() }));
     expect(verdict(blocked).reasons.join()).toContain("not interleaved");
+  });
+
+  it("computes median, IQR, MAD, and reproducible 95% bootstrap confidence intervals", () => {
+    const sample = [10, 12, 11, 14, 13, 12, 15];
+    expect(median(sample)).toBe(12);
+    expect(iqr(sample)).toBeCloseTo(2, 6);
+    expect(mad(sample)).toBe(1);
+    const ciA = bootstrapCI(sample);
+    const ciB = bootstrapCI(sample);
+    expect(ciA).toEqual(ciB);
+    expect(ciA).not.toBeNull();
+    expect(ciA!.low).toBeGreaterThanOrEqual(10);
+    expect(ciA!.high).toBeLessThanOrEqual(15);
+    expect(ciA!.low).toBeLessThanOrEqual(12);
+    expect(ciA!.high).toBeGreaterThanOrEqual(12);
+    const summary = summarizeMetric(sample);
+    expect(summary).toMatchObject({ n: 7, min: 10, max: 15, median: 12, iqr: 2, mad: 1 });
+    expect(summarizeMetric([])).toBeNull();
+  });
+
+  it("reports dispersion stats alongside extrema for every metric in verdict()", () => {
+    const result = verdict(runs(winning));
+    expect(result.stats.redraw_main_cpu_s.dom).toMatchObject({ n: MIN_RUNS, median: 12, iqr: 0, mad: 0, ci95: { low: 12, high: 12 } });
+    expect(result.stats.redraw_main_cpu_s.webgl).toMatchObject({ n: MIN_RUNS, median: 5, iqr: 0, mad: 0, ci95: { low: 5, high: 5 } });
+    expect(result.stats.flood_mb_per_s_best.dom?.median).toBe(50);
+    expect(result.stats.idle_main_cpu_pct_of_core.dom?.median).toBeCloseTo(1, 6);
+    expect(result.noise_floor?.redraw_main_cpu_s).toMatchObject({ ci_overlap: false, threshold_overlap: false, exceeds_threshold: false });
+  });
+
+  it("returns undecided (never ships) when variance overlaps the 2x CPU threshold or CIs overlap", () => {
+    const records = runs(winning);
+    // Medians look like a 2x win (DOM median 12, WebGL median 5.5), but WebGL variance overlaps 2x threshold.
+    const domCpu = [9, 10, 11, 12, 13, 14, 15];
+    const webglCpu = [4, 4.5, 5, 5.5, 6.5, 8, 11];
+    let di = 0;
+    let wi = 0;
+    for (const record of records) {
+      if (record.mode === "redraw" && record.arm === "dom") record.main_thread_cpu_s = domCpu[di++];
+      if (record.mode === "redraw" && record.arm === "webgl") record.main_thread_cpu_s = webglCpu[wi++];
+    }
+    const result = verdict(records);
+    expect(result.decided).toBe(false);
+    expect(result.ships).toBeNull();
+    expect(result.reasons.join(" ")).toMatch(/95% CIs overlap/);
+  });
+
+  it("returns undecided when sample noise floor (IQR) exceeds the 2x win-rule threshold", () => {
+    const records = runs(winning);
+    // DOM median 12 (2x threshold = 6 s), DOM IQR = 7 s >= 6 s while WebGL stays at 2 s.
+    const domCpu = [6, 8, 10, 12, 14, 16, 18];
+    const webglCpu = [2, 2, 2, 2, 2, 2, 2];
+    let di = 0;
+    let wi = 0;
+    for (const record of records) {
+      if (record.mode === "redraw" && record.arm === "dom") record.main_thread_cpu_s = domCpu[di++];
+      if (record.mode === "redraw" && record.arm === "webgl") record.main_thread_cpu_s = webglCpu[wi++];
+    }
+    const result = verdict(records);
+    expect(result.decided).toBe(false);
+    expect(result.ships).toBeNull();
+    expect(result.noise_floor?.redraw_main_cpu_s.exceeds_threshold).toBe(true);
+    expect(result.reasons.join(" ")).toContain("noise floor");
+  });
+
+  it("summarizes --baseline native records without breaking A/B interleaving or transparency checks", () => {
+    const nativeRuns: (Run & { baseline: string; terminal: string; process_cpu_s: number; frames_written?: number })[] = [
+      {
+        mode: "redraw", arm: "native", baseline: "native", terminal: "Ghostty", transparency: false,
+        wall_s: 30, main_thread_cpu_s: 1.2, process_cpu_s: 2.1, frames_written: 1800,
+        dsr_n: 120, dsr_p95_ms: 4.5, dsr_lost: 0, at: "2026-10-14T01:00:00.000Z",
+      },
+      {
+        mode: "flood", arm: "native", baseline: "native", terminal: "Ghostty", transparency: false,
+        wall_s: 1.5, main_thread_cpu_s: 0.4, process_cpu_s: 0.8, mb_per_s: 140,
+        dsr_n: 6, dsr_p95_ms: 5.0, dsr_lost: 0, at: "2026-10-14T01:01:00.000Z",
+      },
+      {
+        mode: "idle", arm: "native", baseline: "native", terminal: "Ghostty", transparency: false,
+        wall_s: 60, main_thread_cpu_s: 0.12, process_cpu_s: 0.18,
+        dsr_n: 0, dsr_p95_ms: null, dsr_lost: 0, at: "2026-10-14T01:02:00.000Z",
+      },
+    ];
+    const result = verdict([...runs(winning), ...nativeRuns]);
+    expect(result).toMatchObject({ decided: true, ships: true, reasons: [] });
+    expect(result.baseline?.native.terminals).toEqual(["Ghostty"]);
+    expect(result.baseline?.native.stats.redraw_main_cpu_s?.median).toBeCloseTo(1.2);
+    expect(result.baseline?.native.stats.redraw_frames_per_s?.median).toBeCloseTo(60);
+    expect(result.baseline?.native.stats.redraw_dsr_p95_ms_proxy_for_echo?.median).toBeCloseTo(4.5);
+    expect(result.baseline?.native.stats.flood_mb_per_s_best?.median).toBeCloseTo(140);
+    expect(result.baseline?.native.stats.idle_main_cpu_pct_of_core?.median).toBeCloseTo(0.2);
   });
 });

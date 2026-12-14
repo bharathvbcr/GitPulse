@@ -17,8 +17,12 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
 import { createGpuRenderer, createGpuSlots, GPU_HIDE_GRACE_MS, gpuPolicy, type GpuPolicy } from "../src/lib/terminal/gpuRenderer";
+import { proposeGrid } from "../src/lib/terminal/splitChildGrid";
 
 export type Arm = "held" | "fresh";
+
+export const MIN_PANES = 1;
+export const MAX_PANES = 8;
 
 export interface Trial {
   kind: "trial";
@@ -26,6 +30,8 @@ export interface Trial {
   index: number;
   /** The synchronous part of the show: `sync(true)`, which creates the context in the fresh arm. */
   syncMs: number;
+  /** Synchronous `fit()` (`proposeGrid` + `resize` if changed) and full viewport `refresh()` cost in multi-pane mode. */
+  fitMs?: number;
   /** Show to the end of the first WebGL draw call. */
   firstDrawMs: number;
   /** Show to the animation frame after that draw: the frame the person sees. */
@@ -34,6 +40,10 @@ export interface Trial {
   hiddenState: string;
   /** The same canvas element came back (held) or a new one (fresh). */
   sameCanvas: boolean;
+  /** Pane count for this run (omitted for legacy single-pane rows or >= 1). */
+  panes?: number;
+  /** Active pane index switched to on this trial. */
+  paneIndex?: number;
 }
 
 export interface Footprint {
@@ -50,6 +60,10 @@ export interface Footprint {
   maxTextureSize: number;
   /** The most pages the addon will create on this device (`min(32, MAX_TEXTURE_IMAGE_UNITS)`). */
   maxAtlasPages: number;
+  /** Total panes mounted in this run (present when > 1). */
+  panes?: number;
+  /** Number of live WebGL contexts held across all panes at measurement time (present when panes > 1). */
+  heldContexts?: number;
 }
 
 export interface Painted {
@@ -121,45 +135,73 @@ function atlasPages(addon: WebglAddon | null): HTMLCanvasElement[] {
   return pages.map((page) => field(page, "canvas")).filter((canvas) => canvas instanceof HTMLCanvasElement);
 }
 
-export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[]> {
-  const rows: Row[] = [];
-  const term = new Terminal({
-    cols: COLS,
-    rows: ROWS,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
-    fontSize: 13,
-    lineHeight: 1.15,
-    allowProposedApi: true,
-    allowTransparency: true,
-    theme: { background: "#141a29", foreground: "#e9edf8" },
-  });
-  term.loadAddon(new Unicode11Addon());
-  term.unicode.activeVersion = "11";
-  term.open(host);
+interface PaneHandle {
+  container: HTMLElement;
+  term: Terminal;
+  gpu: ReturnType<typeof createGpuRenderer>;
+  getAddon: () => WebglAddon | null;
+  getCanvas: () => HTMLCanvasElement | undefined;
+}
 
+export async function run(host: HTMLElement, trialsPerArm: number, paneCount = 1): Promise<Row[]> {
+  const panesTotal = Math.max(MIN_PANES, Math.min(MAX_PANES, Math.trunc(paneCount) || 1));
+  const multiPane = panesTotal > 1;
+  const rows: Row[] = [];
+
+  const slots = createGpuSlots(8);
   const policy: GpuPolicy = { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS };
-  let addon: WebglAddon | null = null;
-  let canvas: HTMLCanvasElement | undefined;
-  const gpu = createGpuRenderer({
-    // As TerminalSession.svelte attaches.
-    attach: () => {
-      const created = new WebglAddon();
-      term.loadAddon(created);
-      addon = created;
-      canvas = [...(term.element?.querySelectorAll("canvas") ?? [])].find(
-        (node) => ![...node.classList].some((name) => name.endsWith("-layer")),
-      );
-      return {
-        canvas,
-        dispose: () => created.dispose(),
-        onContextLoss: (listener) => created.onContextLoss(listener),
-        clearTextureAtlas: () => created.clearTextureAtlas(),
-      };
-    },
-    slots: createGpuSlots(8),
-    policy,
-    refresh: () => term.refresh(0, term.rows - 1),
-  });
+  const handles: PaneHandle[] = [];
+
+  for (let i = 0; i < panesTotal; i += 1) {
+    let container: HTMLElement;
+    if (multiPane) {
+      container = document.createElement("div");
+      container.style.position = "absolute";
+      container.style.inset = "0";
+      container.style.width = "100%";
+      container.style.height = "100%";
+      host.appendChild(container);
+    } else {
+      container = host;
+    }
+    const term = new Terminal({
+      cols: COLS,
+      rows: ROWS,
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+      fontSize: 13,
+      lineHeight: 1.15,
+      allowProposedApi: true,
+      allowTransparency: true,
+      theme: { background: "#141a29", foreground: "#e9edf8" },
+    });
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = "11";
+    term.open(container);
+
+    let addon: WebglAddon | null = null;
+    let canvas: HTMLCanvasElement | undefined;
+    const gpu = createGpuRenderer({
+      // As TerminalSession.svelte attaches.
+      attach: () => {
+        const created = new WebglAddon();
+        term.loadAddon(created);
+        addon = created;
+        canvas = [...(term.element?.querySelectorAll("canvas") ?? [])].find(
+          (node) => ![...node.classList].some((name) => name.endsWith("-layer")),
+        );
+        return {
+          canvas,
+          dispose: () => created.dispose(),
+          onContextLoss: (listener) => created.onContextLoss(listener),
+          clearTextureAtlas: () => created.clearTextureAtlas(),
+        };
+      },
+      slots,
+      policy,
+      refresh: () => term.refresh(0, term.rows - 1),
+    });
+    handles.push({ container, term, gpu, getAddon: () => addon, getCanvas: () => canvas });
+  }
 
   // The first WebGL draw after a show. `drawElementsInstanced` is the call the
   // addon's glyph and rectangle renderers both end in.
@@ -180,71 +222,152 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
   };
 
   try {
-    await new Promise<void>((resolve) => term.write(workload(), () => resolve()));
-    if (gpu.sync(true) !== "webgl") throw new Error(`no WebGL context at start (${gpu.state()})`);
+    for (let i = 0; i < handles.length; i += 1) {
+      const handle = handles[i];
+      await new Promise<void>((resolve) => handle.term.write(workload(7 + i), () => resolve()));
+      if (handle.gpu.sync(true) !== "webgl") throw new Error(`no WebGL context at start for pane ${i} (${handle.gpu.state()})`);
+    }
     await frames(10);
 
-    const hide = async (arm: Arm) => {
+    const hideAll = async (arm: Arm, targetIndex: number) => {
       policy.hideGraceMs = arm === "held" ? GPU_HIDE_GRACE_MS : 0;
-      host.style.display = "none";
-      gpu.sync(false);
+      for (const handle of handles) {
+        handle.container.style.display = "none";
+        handle.gpu.sync(false);
+      }
       // Lets a 0 ms hold expire, and the page settle.
       await sleep(30);
       await frames(3);
-      return gpu.state();
+      return handles[targetIndex].gpu.state();
     };
-    const show = async (readback: boolean) => {
-      const before = canvas;
+
+    const showPane = async (targetIndex: number, readback: boolean) => {
+      const handle = handles[targetIndex];
+      const before = handle.getCanvas();
       probe.armed = true; probe.at = 0; probe.readback = readback; probe.painted = false;
       const start = performance.now();
-      host.style.display = "";
-      gpu.sync(true);
+      handle.container.style.display = "";
+      handle.gpu.sync(true);
       const syncMs = performance.now() - start;
+      let fitMs: number | undefined;
+      if (multiPane) {
+        const fitStart = performance.now();
+        // Realistic tab-reveal fit() + full viewport repaint, matching TerminalSession.svelte.
+        const proposed = proposeGrid(handle.term);
+        if (proposed && (proposed.cols !== handle.term.cols || proposed.rows !== handle.term.rows)) {
+          handle.term.resize(proposed.cols, proposed.rows);
+        }
+        handle.term.refresh(0, handle.term.rows - 1);
+        fitMs = performance.now() - fitStart;
+      }
       const deadline = start + 2000;
       while (probe.at === 0 && performance.now() < deadline) await frame();
       const firstDrawMs = probe.at ? probe.at - start : Number.NaN;
       await frame();
       const frameMs = performance.now() - start;
       probe.armed = false;
-      return { syncMs, firstDrawMs, frameMs, painted: probe.painted, sameCanvas: canvas === before };
+      return { syncMs, fitMs, firstDrawMs, frameMs, painted: probe.painted, sameCanvas: handle.getCanvas() === before };
     };
 
     // One untimed round per arm with a pixel read: the first frame is not blank.
     for (const arm of ["held", "fresh"] as const) {
-      await hide(arm);
-      const { painted } = await show(true);
+      await hideAll(arm, 0);
+      const { painted } = await showPane(0, true);
       rows.push({ kind: "painted", arm, painted });
+      await frames(5);
+    }
+
+    // Re-warm every pane in held state before the timed A B B A rounds so all N panes hold contexts.
+    if (multiPane) {
+      policy.hideGraceMs = GPU_HIDE_GRACE_MS;
+      for (const handle of handles) {
+        handle.container.style.display = "";
+        handle.gpu.sync(true);
+      }
       await frames(5);
     }
 
     const order: Arm[] = [];
     for (let pair = 0; pair < trialsPerArm; pair += 1) order.push(...(pair % 2 === 0 ? ["held", "fresh"] as const : ["fresh", "held"] as const));
     for (const [index, arm] of order.entries()) {
-      const hiddenState = await hide(arm);
-      const { syncMs, firstDrawMs, frameMs, sameCanvas } = await show(false);
-      rows.push({ kind: "trial", arm, index, syncMs, firstDrawMs, frameMs, hiddenState, sameCanvas });
+      const targetIndex = multiPane ? Math.floor(index / 2) % panesTotal : 0;
+      // In multi-pane mode, bring every pane back to visible WebGL before hideAll so
+      // any lingering 5-minute hold timer is cancelled and every pane enters the
+      // current arm's hideGraceMs cleanly.
+      if (multiPane) {
+        policy.hideGraceMs = GPU_HIDE_GRACE_MS;
+        for (const handle of handles) {
+          handle.container.style.display = "";
+          handle.gpu.sync(true);
+        }
+        await frames(3);
+      }
+      const hiddenState = await hideAll(arm, targetIndex);
+      const { syncMs, fitMs, firstDrawMs, frameMs, sameCanvas } = await showPane(targetIndex, false);
+      const trial: Trial = { kind: "trial", arm, index, syncMs, firstDrawMs, frameMs, hiddenState, sameCanvas };
+      if (multiPane) {
+        trial.fitMs = fitMs;
+        trial.panes = panesTotal;
+        trial.paneIndex = targetIndex;
+      }
+      rows.push(trial);
       await sleep(50);
       await frames(5);
     }
 
-    const gl = canvas?.getContext("webgl2") ?? null;
-    const pages = atlasPages(addon);
-    rows.push({
+    // Measure GPU buffer footprint with all panes held (pane 0 visible, 1..N-1 hidden in hold).
+    policy.hideGraceMs = GPU_HIDE_GRACE_MS;
+    for (let i = 0; i < handles.length; i += 1) {
+      handles[i].container.style.display = "";
+      handles[i].gpu.sync(true);
+    }
+    await frames(3);
+    for (let i = 1; i < handles.length; i += 1) {
+      handles[i].container.style.display = "none";
+      handles[i].gpu.sync(false);
+    }
+    await frames(2);
+
+    let drawingBufferBytes = 0;
+    let maxTextureSize = 0;
+    let maxAtlasPages = 0;
+    let heldContexts = 0;
+    const uniqueAtlasCanvases = new Set<HTMLCanvasElement>();
+    for (const handle of handles) {
+      if (handle.gpu.state() === "webgl") heldContexts += 1;
+      const gl = handle.getCanvas()?.getContext("webgl2") ?? null;
+      if (gl) {
+        drawingBufferBytes += gl.drawingBufferWidth * gl.drawingBufferHeight * 4;
+        maxTextureSize = Math.max(maxTextureSize, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+        maxAtlasPages = Math.max(maxAtlasPages, Math.min(32, gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)));
+      }
+      for (const page of atlasPages(handle.getAddon())) uniqueAtlasCanvases.add(page);
+    }
+    const pages = [...uniqueAtlasCanvases];
+    const memoryRow: Footprint = {
       kind: "memory",
       dpr: devicePixelRatio,
-      cols: term.cols,
-      rows: term.rows,
-      drawingBufferBytes: gl ? gl.drawingBufferWidth * gl.drawingBufferHeight * 4 : 0,
+      cols: handles[0].term.cols,
+      rows: handles[0].term.rows,
+      drawingBufferBytes,
       atlasPages: pages.length,
       atlasPageSizes: pages.map((page) => `${page.width}x${page.height}`).join(","),
       atlasBytes: pages.reduce((sum, page) => sum + page.width * page.height * 4, 0),
-      maxTextureSize: gl ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : 0,
-      maxAtlasPages: gl ? Math.min(32, gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) : 0,
-    });
+      maxTextureSize,
+      maxAtlasPages,
+    };
+    if (multiPane) {
+      memoryRow.panes = panesTotal;
+      memoryRow.heldContexts = heldContexts;
+    }
+    rows.push(memoryRow);
   } finally {
     WebGL2RenderingContext.prototype.drawElementsInstanced = draw;
-    gpu.dispose();
-    term.dispose();
+    for (const handle of handles) {
+      handle.gpu.dispose();
+      handle.term.dispose();
+      if (multiPane) handle.container.remove();
+    }
   }
   return rows;
 }

@@ -11,6 +11,7 @@
 
       const params = new URL(location.href).searchParams;
       const trials = Number(params.get("trials") ?? 15);
+      const panes = Math.max(1, Math.min(8, Number(params.get("panes") ?? 1) || 1));
       const errors = [];
       addEventListener("error", (event) => errors.push(event.message));
       addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
@@ -30,7 +31,7 @@
         };
         try {
           check("this browser can create a WebGL2 context", () => !!document.createElement("canvas").getContext("webgl2"));
-          rows = await run(document.querySelector("#host"), trials);
+          rows = await run(document.querySelector("#host"), trials, panes);
           const timed = rows.filter((row) => row.kind === "trial");
           // The arms are what they claim to be, or the numbers mean nothing.
           check("a held trial kept its context and canvas through the hide",

@@ -238,7 +238,7 @@ file; Overview embeds branch stack hierarchy. **Fleet** compares repositories ac
   cleanup previews, and Pulse activity summaries distinguish results from scans that did not run.
   Capped results identify their limits.
 - **Work from the desktop.** Native menus, a command palette (`⌘K`), the Dock (Shell, Agents and Console, with the Explorer beside Shell)
-  with expanded view isolation, WebGL context caching, DEC 2026 frame synchronization, and configurable bell prompts that reports what each session is running, reflog recovery (`reset --keep`), GitHub pull
+  with expanded view isolation, bounded WebGL context hold (`GPU_HIDE_GRACE_MS`, up to 8 contexts), DEC 2026 frame synchronization, and configurable bell prompts that reports what each session is running, reflog recovery (`reset --keep`), GitHub pull
   request actions (review, comment, approve, merge pinned to viewed commit), colour-coded repository
   tabs and collapsible inactive groups that survive a restart, and an optional macOS menu-bar status popover keep
   frequent actions close. Background windows stop their timers instead of polling.

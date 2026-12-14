@@ -2459,14 +2459,26 @@ Known limits of the apparatus, as built:
    ```
 
    Then `--mode flood` and `--mode idle` the same way.
-6. Run `node scripts/tui-redraw-bench.mjs --summarize tmp/tui-bench.jsonl`.
-   Add the figures and the verdict to this section. Ship the branch only on
-   exit 0.
+6. Optionally record a native macOS terminal emulator baseline on the same host
+   (e.g. Terminal.app or Ghostty) into the same JSONL file:
+
+   ```
+   node scripts/tui-redraw-bench.mjs --mode redraw --baseline native --terminal Ghostty \
+        --pid <pid> --out tmp/tui-bench.jsonl
+   ```
+
+7. Run `node scripts/tui-redraw-bench.mjs --summarize tmp/tui-bench.jsonl`.
+   `verdict()` reports median, IQR, MAD, and 95% bootstrap confidence intervals
+   alongside extrema for every metric, and fails closed (`undecided`, exit 2)
+   when WebGL and DOM 95% CIs overlap, straddle the 2× CPU threshold, or when
+   the sample noise floor (max IQR) exceeds the 2× win-rule threshold. Add the
+   figures and the verdict to this section. Ship the branch only on exit 0.
 
 **The win rule** (owner decision, 2026-10-12, set by Fable):
 
 * WebContent main-thread CPU-seconds in `redraw` must be at least 2× lower
-  with WebGL.
+  with WebGL, with non-overlapping 95% bootstrap CIs and a sample noise floor
+  below the 2× threshold.
 * None of these may be worse:
   * keystroke-echo p95 (here, the DSR proxy);
   * dropped-frame fraction;
@@ -2474,9 +2486,15 @@ Known limits of the apparatus, as built:
   * 60 s idle CPU, which must stay within 1 pp of a core.
 * Any miss means no dependency.
 
-| row | DOM | WebGL | verdict |
-| --- | --- | --- | --- |
-| all | not yet run | not yet run | undecided |
+| row | DOM (median [95% CI], IQR) | WebGL (median [95% CI], IQR) | native baseline (macOS) | verdict |
+| --- | --- | --- | --- | --- |
+| `redraw` main-thread CPU (s) | pending attended macOS run | pending attended macOS run | pending attended macOS run | undecided |
+| `redraw` DSR echo p95 (ms) | pending attended macOS run | pending attended macOS run | pending attended macOS run | undecided |
+| `redraw` dropped-frame fraction | pending attended macOS run | pending attended macOS run | n/a (no OSC 7700) | undecided |
+| `flood` throughput (MiB/s) | pending attended macOS run | pending attended macOS run | pending attended macOS run | undecided |
+| `idle` main-thread CPU (% core) | pending attended macOS run | pending attended macOS run | pending attended macOS run | undecided |
+
+_Status_: Still `undecided` — running the in-app A/B protocol requires an attended macOS Waylode window and macOS `ps -M` per-thread sampling; headless Linux cannot produce valid in-app numbers.
 
 ## 2026-10-15: WebContent WebKit Malloc, continued soak of the pre-wave install (ft-bc59566cd39b)
 
@@ -2569,7 +2587,17 @@ Symptoms reported: a blank or flickering pane and laggy output, with GPU renderi
   | Chrome | 2 | 16.9 ms | 21.2 ms | 4.8, 4.3, 4.3 ms (3.4–6.5) | 45/45 |
   | Chrome | 1 | 16.9 ms | 19.5 ms | 2.6, 2.7, 2.9 ms (2.2–3.6) | 45/45 |
 
-  Of the fresh arm's extra time, 3–7 ms is the synchronous context creation in `sync(true)`; the rest is rebuilding the glyph atlas. In every row both arms drew on the first animation frame after the show and presented on the same frame (show to the following frame: 50 ms median in both arms, rAF-quantized), so on this machine and this page the hold saves main-thread time, not a visible frame. A page with more work in the show's frame (the app also fits and re-renders on a show) is where the 4–7 ms would decide a frame; that was not measured. With one terminal on the page, a released context also drops xterm's shared glyph atlas, so the fresh arm is the worst case for the atlas.
+  Of the fresh arm's extra time, 3–7 ms is the synchronous context creation in `sync(true)`; the rest is rebuilding the glyph atlas. In every single-pane row above, both arms drew on the first animation frame after the show and presented on the same frame (show to the following frame: 50 ms median in both arms, rAF-quantized), so on that single-pane page the hold saved main-thread time rather than a visible frame.
+
+  **Multi-pane switch harness (`--panes 2..8`, with `fit()` + full viewport repaint, and `--footprint` hook):** `scripts/terminal-switch-bench.mjs` now accepts `--panes <1..8>`, `--out <report.json>`, and `--footprint` / `--footprint-held` / `--footprint-fresh` (reusing `scripts/footprint-summary.mjs` to record macOS GPU `phys_footprint` deltas). Headless Chrome measurements on Linux (DPR 1, 155×42 grid, 6 pairs per arm, software WebGL — not macOS WKWebView hardware GL):
+
+  | panes | held `firstDrawMs` med (IQR) | fresh `firstDrawMs` med (IQR) | paired `firstDrawMs` gap med | paired `frameMs` gap med (IQR) | fresh slower | held `drawingBuffer` + atlas |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 2 | 17.6 ms (0.1) | 53.8 ms (14.6) | +36.6 ms | +225.0 ms (40.0) | 6/6 | 5.9 MiB + 1.0 MiB |
+  | 4 | 17.3 ms (0.2) | 51.1 ms (6.3) | +37.5 ms | +201.9 ms (52.8) | 6/6 | 11.8 MiB + 1.0 MiB |
+  | 8 | 17.5 ms (0.9) | 56.7 ms (8.0) | +40.3 ms | +198.2 ms (85.6) | 6/6 | 22.1 MiB + 1.0 MiB |
+
+  `fit()` + full viewport repaint (`fitMs`) added 0.6–1.3 ms median per switch; `drawingBuffer` scaled linearly with held contexts (~2.9 MiB/pane at DPR 1, ~10.5 MiB/pane at DPR 2 on Retina displays) while the shared glyph atlas stayed at 1.0 MiB (1 page, 512×512). Scheduled and manual (`workflow_dispatch`) macOS tracking now runs `terminal-switch-bench.mjs webkit 10 300 --panes 4` and a smoke `churn-bench.mjs --phases 2:20` in `.github/workflows/benches.yml` (`terminal-benches` job, uploading `terminal-benches-macos-latest` JSON artifacts; never a required PR check).
 
   **What a held context occupies**, read in the same run at a 1100 × 720 CSS-pixel pane: a drawing buffer of 10.5 MiB (WKWebView, DPR 2) or 9.3 MiB (Chrome, DPR 2), and one 512 × 512 atlas page, 1.0 MiB. The browser may keep more than one buffer per context; that is not visible from the page. At most 8 contexts exist, the on-screen ones included, so the hold can keep up to 7 hidden panes' buffers alive for 5 minutes, about 80 MiB at this pane size, scaling with pane area. The addon's ceiling is `min(32, MAX_TEXTURE_IMAGE_UNITS)` = 16 atlas pages of up to 4096² here; the agent-CLI screen used one.
 - **WebGL atlas corruption at DPR 2** (xterm.js #5847/#5883, not transparency). Corrupted runs were 2–5 of 5 on 0.19 in both engines, 0 of 5 on the 6.1.0-beta.316 / 0.20.0-beta.310 pair, and 0 of 5 when the atlas is cleared every 25 chunks. Repro: `node scripts/glass-atlas-repro.mjs webkit "arms=glass-a0&runs=5&frames=300&pace=3&ops=8"`. The branch pins 6.1.0-beta.317 / 0.20.0-beta.311, whose `lib/` matches .316 / .310 apart from the version string.

@@ -6,6 +6,8 @@
  *
  *   node scripts/tui-redraw-bench.mjs --mode redraw --arm webgl --transparency true \
  *        --webcontent-pid <pid> --out tmp/tui-bench.jsonl [--seconds 30] [--hz 60]
+ *   node scripts/tui-redraw-bench.mjs --mode redraw --baseline native --terminal Ghostty \
+ *        --pid <pid> --out tmp/tui-bench.jsonl [--seconds 30] [--hz 60]
  *   node scripts/tui-redraw-bench.mjs --mode flood  ... [--mib 100]
  *   node scripts/tui-redraw-bench.mjs --mode idle   ... [--seconds 60]
  *   node scripts/tui-redraw-bench.mjs --summarize tmp/tui-bench.jsonl
@@ -49,9 +51,12 @@ import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 
 export const ARMS = Object.freeze(["dom", "webgl"]);
+export const BASELINES = Object.freeze(["native"]);
 export const MODES = Object.freeze(["redraw", "flood", "idle"]);
 /** The win rule's N, per arm and mode. */
 export const MIN_RUNS = 7;
+const BOOTSTRAP_ITERATIONS = 2_000;
+const BOOTSTRAP_SEED = 0x9e3779b9;
 const DSR = "\u001b[6n";
 const DSR_EVERY_MS = 250;
 const DSR_DRAIN_MS = 10_000;
@@ -63,9 +68,10 @@ const FRAME_REPLY_MS = 5_000;
 /**
  * One run, as appended to the results file.
  * @typedef {{ at: string, mode: string, arm: string, transparency: boolean,
- *   main_thread_cpu_s: number, wall_s: number, dsr_n?: number,
- *   dsr_p95_ms?: number | null, dsr_lost?: number, mb_per_s?: number,
- *   dropped_frame_fraction?: number }} BenchRecord
+ *   main_thread_cpu_s: number, process_cpu_s?: number, wall_s: number,
+ *   frames_written?: number, dsr_n?: number, dsr_p95_ms?: number | null,
+ *   dsr_lost?: number, mb_per_s?: number, dropped_frame_fraction?: number,
+ *   baseline?: string, terminal?: string }} BenchRecord
  */
 
 /** What one mode measured, before the CPU sample and host load are added. */
@@ -73,6 +79,13 @@ const FRAME_REPLY_MS = 5_000;
 
 /** A min-of-N or best-of-N figure per arm; null when no run carried it. */
 /** @typedef {{ dom: number | null, webgl: number | null }} Pair */
+
+/**
+ * Dispersion and bootstrap confidence interval for one metric sample.
+ * @typedef {{ n: number, min: number, max: number, median: number, iqr: number, mad: number, ci95: { low: number, high: number } }} MetricStats
+ */
+
+/** @typedef {{ dom: MetricStats | null, webgl: MetricStats | null }} StatsPair */
 
 /**
  * `ps` CPU time — `M:SS.ss` or `H:MM:SS.ss` — in seconds; NaN when unreadable.
@@ -346,17 +359,39 @@ async function runIdle(args, stdout) {
 async function measure(args) {
   if (process.platform !== "darwin") throw new Error("ps -M per-thread times are read on macOS only");
   if (!MODES.includes(args.mode)) throw new Error(`--mode must be one of ${MODES.join(", ")}`);
-  if (!ARMS.includes(args.arm)) throw new Error(`--arm must be one of ${ARMS.join(", ")} (Settings > GPU terminal rendering)`);
-  if (!["true", "false"].includes(args.transparency)) throw new Error("--transparency must be true or false (the build's allowTransparency)");
-  const pid = Number(args.webcontentPid);
-  if (!Number.isInteger(pid) || pid <= 1) throw new Error("--webcontent-pid is the test app's WebContent process id");
+  const isNativeBaseline = args.baseline !== undefined;
+  if (isNativeBaseline && !BASELINES.includes(args.baseline)) {
+    throw new Error(`--baseline must be one of ${BASELINES.join(", ")}`);
+  }
+  const arm = isNativeBaseline ? "native" : args.arm;
+  if (isNativeBaseline && args.arm !== undefined && args.arm !== "native") {
+    throw new Error("--baseline native cannot be combined with a different --arm");
+  }
+  if (!isNativeBaseline && !ARMS.includes(arm)) {
+    throw new Error(`--arm must be one of ${ARMS.join(", ")} (Settings > GPU terminal rendering)`);
+  }
+  const transparencyArg = isNativeBaseline ? (args.transparency ?? "false") : args.transparency;
+  if (!["true", "false"].includes(transparencyArg)) {
+    throw new Error("--transparency must be true or false (the build's allowTransparency)");
+  }
+  const pid = Number(args.webcontentPid ?? args.pid);
+  if (!Number.isInteger(pid) || pid <= 1) {
+    throw new Error(isNativeBaseline
+      ? "--pid (or --webcontent-pid) is the native terminal emulator's process id"
+      : "--webcontent-pid is the test app's WebContent process id");
+  }
   if (!args.out) throw new Error("--out <file.jsonl> is required; stdout is the screen under test");
   const { stdin, stdout } = process;
-  if (!stdin.isTTY || !stdout.isTTY) throw new Error("run this inside a GitPulse terminal session, not through a pipe");
+  if (!stdin.isTTY || !stdout.isTTY) {
+    throw new Error(isNativeBaseline
+      ? "run this inside the target native terminal session, not through a pipe"
+      : "run this inside a GitPulse terminal session, not through a pipe");
+  }
   stdin.setRawMode(true);
   stdin.resume();
   // Outside the CPU window: idle frames are not part of the redraw's cost.
-  const periodMs = args.mode === "redraw" ? await calibrateFrames(stdin, stdout) : null;
+  // Native terminal emulators do not implement OSC 7700, so skip frame calibration there.
+  const periodMs = !isNativeBaseline && args.mode === "redraw" ? await calibrateFrames(stdin, stdout) : null;
   const load = loadavg()[0];
   const before = readWebContent(pid);
   /** @type {ModeResult} */
@@ -375,8 +410,9 @@ async function measure(args) {
   const record = {
     at: new Date().toISOString(),
     mode: args.mode,
-    arm: args.arm,
-    transparency: args.transparency === "true",
+    arm,
+    ...(isNativeBaseline ? { baseline: args.baseline, terminal: args.terminal ?? process.env.TERM_PROGRAM ?? "native" } : {}),
+    transparency: transparencyArg === "true",
     webcontent_pid: pid,
     main_thread_cpu_s: after.main - before.main,
     process_cpu_s: after.total - before.total,
@@ -387,7 +423,8 @@ async function measure(args) {
     host: { load_start: load, load_end: loadavg()[0], cpus: cpus().length },
   };
   appendFileSync(args.out, `${JSON.stringify(record)}\n`);
-  stdout.write(`\r\n${args.mode}/${args.arm}: main thread ${record.main_thread_cpu_s.toFixed(2)} CPU-s over ${result.wall_s.toFixed(1)} s — appended to ${args.out}\r\n`);
+  const label = isNativeBaseline ? `${args.mode}/native(${record.terminal})` : `${args.mode}/${arm}`;
+  stdout.write(`\r\n${label}: main thread ${record.main_thread_cpu_s.toFixed(2)} CPU-s (process ${record.process_cpu_s.toFixed(2)} CPU-s) over ${result.wall_s.toFixed(1)} s — appended to ${args.out}\r\n`);
 }
 
 /**
@@ -415,15 +452,158 @@ function maxOf(values) {
 }
 
 /**
- * The win rule over a results file. Fails closed: anything missing or invalid
- * is a named reason the verdict is "undecided", never a pass.
+ * Linear-interpolated quantile over a pre-sorted non-empty array of numbers.
+ * @param {number[]} sorted @param {number} p @returns {number}
+ */
+function interpolatedQuantile(sorted, p) {
+  if (sorted.length === 1) return sorted[0];
+  const pos = (sorted.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/**
+ * Exact median of finite numbers in `values`; null when empty.
+ * @param {unknown[]} values @returns {number | null}
+ */
+export function median(values) {
+  const sorted = finite(values).sort((a, b) => a - b);
+  return sorted.length ? interpolatedQuantile(sorted, 0.5) : null;
+}
+
+/**
+ * Interquartile range (Q3 - Q1) of finite numbers in `values`; null when empty.
+ * @param {unknown[]} values @returns {number | null}
+ */
+export function iqr(values) {
+  const sorted = finite(values).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  return interpolatedQuantile(sorted, 0.75) - interpolatedQuantile(sorted, 0.25);
+}
+
+/**
+ * Median absolute deviation `median(|x - median(x)|)`; null when empty.
+ * @param {unknown[]} values @returns {number | null}
+ */
+export function mad(values) {
+  const numbers = finite(values);
+  if (!numbers.length) return null;
+  const med = /** @type {number} */ (median(numbers));
+  return median(numbers.map((value) => Math.abs(value - med)));
+}
+
+/**
+ * Deterministic seeded PRNG (Mulberry32) so bootstrap CIs are reproducible.
+ * @param {number} seed
+ */
+function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+  };
+}
+
+/**
+ * Percentile bootstrap confidence interval for the sample median.
+ * @param {unknown[]} values
+ * @param {{ iterations?: number, alpha?: number, seed?: number }} [options]
+ * @returns {{ low: number, high: number } | null}
+ */
+export function bootstrapCI(values, { iterations = BOOTSTRAP_ITERATIONS, alpha = 0.05, seed = BOOTSTRAP_SEED } = {}) {
+  const numbers = finite(values);
+  if (!numbers.length) return null;
+  if (numbers.length === 1) return { low: numbers[0], high: numbers[0] };
+  const rand = mulberry32(seed);
+  const n = numbers.length;
+  /** @type {number[]} */
+  const resampled = new Array(iterations);
+  /** @type {number[]} */
+  const sample = new Array(n);
+  for (let i = 0; i < iterations; i += 1) {
+    for (let j = 0; j < n; j += 1) sample[j] = numbers[Math.floor(rand() * n)];
+    sample.sort((a, b) => a - b);
+    resampled[i] = interpolatedQuantile(sample, 0.5);
+  }
+  resampled.sort((a, b) => a - b);
+  return {
+    low: interpolatedQuantile(resampled, alpha / 2),
+    high: interpolatedQuantile(resampled, 1 - alpha / 2),
+  };
+}
+
+/**
+ * Full dispersion summary for one metric sample; null when empty.
+ * @param {unknown[]} values @returns {MetricStats | null}
+ */
+export function summarizeMetric(values) {
+  const sorted = finite(values).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  const med = interpolatedQuantile(sorted, 0.5);
+  const q1 = interpolatedQuantile(sorted, 0.25);
+  const q3 = interpolatedQuantile(sorted, 0.75);
+  const deviations = sorted.map((value) => Math.abs(value - med)).sort((a, b) => a - b);
+  const ci95 = /** @type {{ low: number, high: number }} */ (bootstrapCI(sorted));
+  return {
+    n: sorted.length,
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+    median: med,
+    iqr: q3 - q1,
+    mad: interpolatedQuantile(deviations, 0.5),
+    ci95,
+  };
+}
+
+/**
+ * Summarizes `--baseline native` records if any are present in the file.
+ * @param {BenchRecord[]} records
+ */
+function summarizeNativeBaseline(records) {
+  const valid = records.filter((record) => !record.dsr_lost && (record.mode === "idle" || (record.dsr_n ?? 0) > 0));
+  if (!valid.length) return null;
+  /** @param {string} mode */
+  const ofMode = (mode) => valid.filter((record) => record.mode === mode);
+  const terminals = [...new Set(valid.map((record) => record.terminal).filter((name) => typeof name === "string" && name.length > 0))];
+  return {
+    terminals,
+    runs: {
+      redraw: ofMode("redraw").length,
+      flood: ofMode("flood").length,
+      idle: ofMode("idle").length,
+    },
+    stats: {
+      redraw_main_cpu_s: summarizeMetric(ofMode("redraw").map((record) => record.main_thread_cpu_s)),
+      redraw_process_cpu_s: summarizeMetric(ofMode("redraw").map((record) => record.process_cpu_s)),
+      redraw_frames_per_s: summarizeMetric(ofMode("redraw").map((record) =>
+        typeof record.frames_written === "number" && record.wall_s > 0 ? record.frames_written / record.wall_s : null)),
+      redraw_dsr_p95_ms_proxy_for_echo: summarizeMetric(ofMode("redraw").map((record) => record.dsr_p95_ms)),
+      flood_mb_per_s_best: summarizeMetric(ofMode("flood").map((record) => record.mb_per_s)),
+      idle_main_cpu_pct_of_core: summarizeMetric(ofMode("idle").map((record) => (100 * record.main_thread_cpu_s) / record.wall_s)),
+    },
+  };
+}
+
+/**
+ * The win rule over a results file. Fails closed: anything missing, invalid,
+ * or indistinguishable from the sample noise floor is a named reason the
+ * verdict is "undecided", never a pass.
  * @param {BenchRecord[]} records
  */
 export function verdict(records) {
+  const abRecords = records.filter((record) => record.arm !== "native");
+  const nativeRecords = records.filter((record) => record.arm === "native");
+  const nativeSummary = summarizeNativeBaseline(nativeRecords);
+  const baseline = nativeSummary ? { native: nativeSummary } : null;
+
   /** @type {string[]} */
   const missing = [];
-  const valid = records.filter((record) => !record.dsr_lost && (record.mode === "idle" || (record.dsr_n ?? 0) > 0));
-  if (valid.length !== records.length) missing.push(`${records.length - valid.length} run(s) lost a DSR reply and were dropped`);
+  const valid = abRecords.filter((record) => !record.dsr_lost && (record.mode === "idle" || (record.dsr_n ?? 0) > 0));
+  if (valid.length !== abRecords.length) missing.push(`${abRecords.length - valid.length} run(s) lost a DSR reply and were dropped`);
   /** @param {string} mode @param {string} arm */
   const pick = (mode, arm) => valid.filter((record) => record.mode === mode && record.arm === arm);
   for (const mode of MODES) {
@@ -441,6 +621,12 @@ export function verdict(records) {
   if (new Set(valid.map((record) => record.transparency)).size > 1) missing.push("the arms ran with different allowTransparency settings");
   /** @param {string} mode @param {(record: BenchRecord) => unknown} read @param {(values: unknown[]) => number | null} best @returns {Pair} */
   const pair = (mode, read, best) => ({ dom: best(pick(mode, "dom").map(read)), webgl: best(pick(mode, "webgl").map(read)) });
+  /** @param {string} mode @param {(record: BenchRecord) => unknown} read @returns {StatsPair} */
+  const statsPair = (mode, read) => ({
+    dom: summarizeMetric(pick(mode, "dom").map(read)),
+    webgl: summarizeMetric(pick(mode, "webgl").map(read)),
+  });
+
   const figures = {
     redraw_main_cpu_s: pair("redraw", (record) => record.main_thread_cpu_s, minOf),
     redraw_dsr_p95_ms_proxy_for_echo: pair("redraw", (record) => record.dsr_p95_ms, minOf),
@@ -448,28 +634,84 @@ export function verdict(records) {
     flood_mb_per_s_best: pair("flood", (record) => record.mb_per_s, maxOf),
     idle_main_cpu_pct_of_core: pair("idle", (record) => (100 * record.main_thread_cpu_s) / record.wall_s, minOf),
   };
+  const stats = {
+    redraw_main_cpu_s: statsPair("redraw", (record) => record.main_thread_cpu_s),
+    redraw_dsr_p95_ms_proxy_for_echo: statsPair("redraw", (record) => record.dsr_p95_ms),
+    dropped_frame_fraction: statsPair("redraw", (record) => record.dropped_frame_fraction),
+    flood_mb_per_s_best: statsPair("flood", (record) => record.mb_per_s),
+    idle_main_cpu_pct_of_core: statsPair("idle", (record) => (100 * record.main_thread_cpu_s) / record.wall_s),
+  };
+
   for (const [name, { dom, webgl }] of Object.entries(figures)) {
     if (dom !== null && webgl !== null) continue;
     missing.push(name === "dropped_frame_fraction"
       ? "dropped-frame fraction not measured (the terminal did not answer the OSC 7700 frame probe)"
       : `${name}: no figure for ${dom === null ? "dom" : "webgl"}`);
   }
-  if (missing.length) return { decided: false, ships: null, reasons: missing, figures };
-  /** @param {Pair} figure @returns {{ dom: number, webgl: number }} */
-  const both = (figure) => ({ dom: Number(figure.dom), webgl: Number(figure.webgl) });
-  const cpu = both(figures.redraw_main_cpu_s);
-  const echo = both(figures.redraw_dsr_p95_ms_proxy_for_echo);
-  const dropped = both(figures.dropped_frame_fraction);
-  const flood = both(figures.flood_mb_per_s_best);
-  const idle = both(figures.idle_main_cpu_pct_of_core);
+  if (missing.length) return { decided: false, ships: null, reasons: missing, figures, stats, noise_floor: null, baseline };
+
+  const cpuDom = /** @type {MetricStats} */ (stats.redraw_main_cpu_s.dom);
+  const cpuWebgl = /** @type {MetricStats} */ (stats.redraw_main_cpu_s.webgl);
+  const echoDom = /** @type {MetricStats} */ (stats.redraw_dsr_p95_ms_proxy_for_echo.dom);
+  const echoWebgl = /** @type {MetricStats} */ (stats.redraw_dsr_p95_ms_proxy_for_echo.webgl);
+  const droppedDom = /** @type {MetricStats} */ (stats.dropped_frame_fraction.dom);
+  const droppedWebgl = /** @type {MetricStats} */ (stats.dropped_frame_fraction.webgl);
+  const floodDom = /** @type {MetricStats} */ (stats.flood_mb_per_s_best.dom);
+  const floodWebgl = /** @type {MetricStats} */ (stats.flood_mb_per_s_best.webgl);
+  const idleDom = /** @type {MetricStats} */ (stats.idle_main_cpu_pct_of_core.dom);
+  const idleWebgl = /** @type {MetricStats} */ (stats.idle_main_cpu_pct_of_core.webgl);
+
+  const cpuThresholdS = cpuDom.median * 0.5;
+  const cpuNoiseFloorS = Math.max(cpuDom.iqr, cpuWebgl.iqr);
+  const cpuCiOverlap = cpuWebgl.ci95.high >= cpuDom.ci95.low && cpuDom.ci95.high >= cpuWebgl.ci95.low;
+  const cpuThresholdOverlap = cpuWebgl.ci95.high * 2 > cpuDom.ci95.low;
+  const cpuNoiseExceedsThreshold = cpuDom.median > 0 && cpuNoiseFloorS >= cpuThresholdS;
+  const noise_floor = {
+    redraw_main_cpu_s: {
+      dom_iqr: cpuDom.iqr,
+      webgl_iqr: cpuWebgl.iqr,
+      dom_mad: cpuDom.mad,
+      webgl_mad: cpuWebgl.mad,
+      max_iqr: cpuNoiseFloorS,
+      win_rule_threshold_s: cpuThresholdS,
+      ci_overlap: cpuCiOverlap,
+      threshold_overlap: cpuThresholdOverlap,
+      exceeds_threshold: cpuNoiseExceedsThreshold,
+    },
+  };
+
   /** @type {string[]} */
   const reasons = [];
-  if (!(cpu.webgl * 2 <= cpu.dom)) reasons.push(`main-thread CPU ${cpu.webgl.toFixed(2)} s vs DOM ${cpu.dom.toFixed(2)} s is not 2x lower`);
-  if (echo.webgl > echo.dom) reasons.push("echo p95 (DSR proxy) is worse");
-  if (dropped.webgl > dropped.dom) reasons.push("dropped-frame fraction is worse");
-  if (flood.webgl < flood.dom) reasons.push("flood throughput is worse");
-  if (idle.webgl > idle.dom + 1) reasons.push("60 s idle CPU is more than 1 pp of a core higher");
-  return { decided: true, ships: reasons.length === 0, reasons, figures };
+  if (!(cpuWebgl.median * 2 <= cpuDom.median)) {
+    reasons.push(`main-thread CPU ${cpuWebgl.median.toFixed(2)} s vs DOM ${cpuDom.median.toFixed(2)} s is not 2x lower`);
+  }
+  if (echoWebgl.median > echoDom.median) reasons.push("echo p95 (DSR proxy) is worse");
+  if (droppedWebgl.median > droppedDom.median) reasons.push("dropped-frame fraction is worse");
+  if (floodWebgl.median < floodDom.median) reasons.push("flood throughput is worse");
+  if (idleWebgl.median > idleDom.median + 1) reasons.push("60 s idle CPU is more than 1 pp of a core higher");
+
+  // Reject any pass verdict when confidence intervals overlap or sample noise exceeds the win-rule threshold.
+  /** @type {string[]} */
+  const uncertainty = [];
+  if (cpuCiOverlap) {
+    uncertainty.push(
+      `redraw main-thread CPU 95% CIs overlap (WebGL [${cpuWebgl.ci95.low.toFixed(2)}, ${cpuWebgl.ci95.high.toFixed(2)}] s vs DOM [${cpuDom.ci95.low.toFixed(2)}, ${cpuDom.ci95.high.toFixed(2)}] s)`,
+    );
+  }
+  if (cpuThresholdOverlap && !cpuCiOverlap) {
+    uncertainty.push(
+      `redraw main-thread CPU 95% CIs overlap the 2x win-rule threshold (2 * WebGL CI high ${(cpuWebgl.ci95.high * 2).toFixed(2)} s > DOM CI low ${cpuDom.ci95.low.toFixed(2)} s)`,
+    );
+  }
+  if (cpuNoiseExceedsThreshold) {
+    uncertainty.push(
+      `redraw main-thread CPU noise floor (IQR ${cpuNoiseFloorS.toFixed(2)} s) exceeds the 2x win-rule threshold (${cpuThresholdS.toFixed(2)} s)`,
+    );
+  }
+  if (reasons.length === 0 && uncertainty.length > 0) {
+    return { decided: false, ships: null, reasons: uncertainty, figures, stats, noise_floor, baseline };
+  }
+  return { decided: true, ships: reasons.length === 0, reasons, figures, stats, noise_floor, baseline };
 }
 
 async function main() {
