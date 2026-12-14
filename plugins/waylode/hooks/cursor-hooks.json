@@ -6,7 +6,18 @@
         "timeout": 5
       }
     ],
+    "preToolUse": [
+      {
+        "matcher": "^(Edit|MultiEdit|NotebookEdit|Write|StrReplace)$",
+        "command": "waylode-hook collision-guard",
+        "timeout": 10
+      }
+    ],
     "postToolUse": [
+      {
+        "command": "waylode-hook notify tool_finished",
+        "timeout": 5
+      },
       {
         "command": "waylode-hook peer-inbox",
         "timeout": 5

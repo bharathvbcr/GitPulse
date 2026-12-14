@@ -213,12 +213,14 @@ fn plan_is_side_effect_free_and_lists_links_and_registrations() {
     let plan = build_plan(&env(&fx, &runner, &both));
     assert!(plan.available && plan.has_work());
     assert_eq!(plan.agents_found, ["claude", "codex"]);
-    assert_eq!(plan.actions.len(), 6);
+    assert_eq!(plan.actions.len(), 7);
+    assert_eq!(action(&plan, "hooks:codex").state, ConnectActionState::Todo);
     assert!(plan
         .actions
         .iter()
         .all(|a| a.state == ConnectActionState::Todo));
     assert!(!fx.home.join(".local").exists(), "a plan must not write");
+    assert!(!fx.home.join(".codex").exists(), "a plan must not write");
     assert!(runner.adds().is_empty(), "a plan must not register");
 }
 

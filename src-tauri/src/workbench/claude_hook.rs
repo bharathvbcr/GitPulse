@@ -116,8 +116,15 @@ const HOOK_NAME: &str = "waylode-hook";
 /// What a launch does about the hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HookInjection {
-    /// Put the hook on this launch, run from this binary.
+    /// Put the hook on this launch via CLI `--settings`, run from this binary (Claude Code).
     Inject(PathBuf),
+    /// Attach provider-aware hook environment configuration for non-Claude providers
+    /// (`codex`, `agy`, `cursor`, `opencode`) without injecting Claude-only `--settings` flags.
+    InjectEnv {
+        provider: String,
+        binary: PathBuf,
+        env: Vec<(String, String)>,
+    },
     /// The provider takes no hooks.
     NotApplicable,
     /// The binary could not be found. The launch goes ahead without the hook
@@ -126,11 +133,31 @@ pub(crate) enum HookInjection {
 }
 
 impl HookInjection {
-    /// The binary to inject, if this launch injects.
+    /// The binary to inject via Claude Code's `--settings` CLI flag, if applicable.
+    /// Returns `None` for non-Claude providers (`InjectEnv`) so Claude-only
+    /// `--settings` flags are never passed to other CLIs.
     pub(crate) fn binary(&self) -> Option<&Path> {
         match self {
             Self::Inject(path) => Some(path),
             _ => None,
+        }
+    }
+
+    /// The resolved `waylode-hook` binary for any hook-capable provider
+    /// (`Inject` or `InjectEnv`).
+    #[allow(dead_code)]
+    pub(crate) fn resolved_binary(&self) -> Option<&Path> {
+        match self {
+            Self::Inject(path) | Self::InjectEnv { binary: path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Environment variables to attach for this launch's hook wiring.
+    pub(crate) fn env_vars(&self) -> &[(String, String)] {
+        match self {
+            Self::InjectEnv { env, .. } => env.as_slice(),
+            _ => &[],
         }
     }
 }
@@ -191,24 +218,67 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
+/// Providers that support Waylode hook wiring via environment configuration
+/// (resolved `WAYLODE_HOOK_PATH` and `WAYLODE_AGENT_KIND`) rather than Claude
+/// Code's inline `--settings` CLI flag.
+fn is_env_hook_provider(provider: &str) -> bool {
+    matches!(provider, "codex" | "agy" | "cursor" | "opencode")
+}
+
+/// The pure decision for `provider`: inject via CLI `--settings` for Claude,
+/// via environment variables for other hook-capable providers, or report why not.
+pub(crate) fn decide_for_provider(
+    provider: &str,
+    binary: Result<PathBuf, String>,
+) -> HookInjection {
+    if provider == "claude" {
+        return decide(binary);
+    }
+    if !is_env_hook_provider(provider) {
+        return HookInjection::NotApplicable;
+    }
+    match binary {
+        Ok(path) => {
+            let path_str = path.to_string_lossy().into_owned();
+            HookInjection::InjectEnv {
+                provider: provider.to_owned(),
+                binary: path,
+                env: vec![
+                    ("WAYLODE_HOOK_PATH".to_owned(), path_str),
+                    (crate::hooks::AGENT_KIND_ENV.to_owned(), provider.to_owned()),
+                ],
+            }
+        }
+        Err(reason) => HookInjection::BinaryMissing(reason),
+    }
+}
+
+/// What `provider`'s launch does about the hook.
+///
+/// * `"claude"` gets inline `--settings` hook injection ([`HookInjection::Inject`]).
+/// * `"codex"`, `"agy"`, `"cursor"`, and `"opencode"` get provider-aware hook
+///   environment configuration ([`HookInjection::InjectEnv`]) so their native
+///   hook manifests and wrappers resolve `waylode-hook` reliably.
+/// * Unsupported providers return [`HookInjection::NotApplicable`].
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if provider != "claude" && !is_env_hook_provider(provider) {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     let exe = std::env::current_exe().ok();
-    let decision = decide(resolve_binary(explicit.as_deref(), exe.as_deref()));
+    let decision = decide_for_provider(
+        provider,
+        resolve_binary(explicit.as_deref(), exe.as_deref()),
+    );
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without Waylode hook wiring: {reason}"
         );
     }
     decision
@@ -844,9 +914,48 @@ mod tests {
     }
 
     #[test]
-    fn other_providers_are_never_injected() {
-        assert_eq!(for_launch("codex"), HookInjection::NotApplicable);
-        assert_eq!(for_launch("agy"), HookInjection::NotApplicable);
+    fn non_claude_providers_receive_env_hook_wiring_and_unsupported_providers_stay_not_applicable()
+    {
+        let dir = temp("provider-launch");
+        let binary = dir.join("waylode-hook");
+        write(&dir, "waylode-hook", "#!/bin/sh\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &binary);
+
+        for provider in ["codex", "agy", "cursor", "opencode"] {
+            let decision = for_launch(provider);
+            assert!(
+                decision.binary().is_none(),
+                "{provider} must not receive Claude-only --settings CLI flag"
+            );
+            assert_eq!(decision.resolved_binary(), Some(binary.as_path()));
+            assert!(
+                decision
+                    .env_vars()
+                    .iter()
+                    .any(|(k, v)| k == "WAYLODE_HOOK_PATH" && v == &binary.to_string_lossy()),
+                "{provider}: missing WAYLODE_HOOK_PATH in {:?}",
+                decision.env_vars()
+            );
+            assert!(
+                decision
+                    .env_vars()
+                    .iter()
+                    .any(|(k, v)| k == crate::hooks::AGENT_KIND_ENV && v == provider),
+                "{provider}: missing AGENT_KIND_ENV in {:?}",
+                decision.env_vars()
+            );
+        }
+
+        assert_eq!(for_launch("grok"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("zsh"), HookInjection::NotApplicable);
     }
 
     #[test]

@@ -455,6 +455,7 @@ impl HookInput {
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
+            string_at(tool_input, "path"),
         ]);
         let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
@@ -551,7 +552,7 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
         "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit" => {
             Some(insights::IncomingEdit::WholeFile)
         }
-        "Edit" => Some(insights::IncomingEdit::Replacing(vec![string_at(
+        "Edit" | "StrReplace" => Some(insights::IncomingEdit::Replacing(vec![string_at(
             input,
             "old_string",
         )])),
@@ -5497,12 +5498,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes
+/// and post-edit observed file claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -5510,8 +5507,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -5533,11 +5528,11 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
-        || input.hook_event_name == "PostToolUseFailure"
+        || input
+            .hook_event_name
+            .eq_ignore_ascii_case("PostToolUseFailure")
         || !input.error.trim().is_empty()
         || input.file_path.trim().is_empty()
         || input.cwd.trim().is_empty()
@@ -5627,6 +5622,31 @@ fn report_agent_touched_file(input: &HookInput) {
 
 #[cfg(not(target_os = "macos"))]
 fn report_agent_touched_file(_input: &HookInput) {}
+
+/// Records an observed file claim after a completed file-editing tool call in
+/// a trusted repository. Reuses [`extract_touched_file_report`] for path
+/// normalization and checkout resolution, skips Antigravity plan artifacts
+/// outside the repo, and enforces trust via [`crate::insights::claims::admitted`]
+/// inside [`crate::insights::claims::record_observed`].
+fn record_post_tool_observed_claim(input: &HookInput) {
+    let session_id = input.session_id.trim();
+    if session_id.is_empty() {
+        return;
+    }
+    let Some(report) = extract_touched_file_report(input) else {
+        return;
+    };
+    if report.artifact {
+        return;
+    }
+    let _ = crate::insights::claims::record_observed(
+        Path::new(&report.repo),
+        session_id,
+        &report.path,
+        &input.cwd,
+        crate::insights::claims::now_ms(),
+    );
+}
 
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
@@ -6707,6 +6727,7 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_post_tool_observed_claim(input);
         report_agent_touched_file(input);
     }
     out
@@ -16758,5 +16779,398 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod multi_host_claim_tests {
+    use super::*;
+    use crate::insights::claims::{self, ClaimSource};
+    use crate::test_support::git_in;
+    use crate::tool_config::SharedCheckoutGuardMode;
+
+    fn trusted_repo_env<'a>(
+        serial: &'a crate::test_support::env::EnvGuard,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_support::env::EnvBinding<'a>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_in(&repo, &["--no-pager", "init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        git_in(&repo, &["add", "src/lib.rs"]);
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let guard = crate::test_support::env::bind_env(serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"))
+            .remove(crate::alerts::bridge::SESSION_ENV)
+            .remove(AGENT_KIND_ENV);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let preview = crate::repository_trust::inspect(&repo_str).expect("inspect repo");
+        crate::repository_trust::grant(&repo_str, &preview.identity, true).expect("trust repo");
+        (dir, repo, guard)
+    }
+
+    fn agy_post_tool_payload(
+        tool: &str,
+        file_path: &Path,
+        repo: &Path,
+        conv_id: &str,
+    ) -> HookInput {
+        let args = match tool {
+            "write_file" | "edit_file" => json!({ "Path": file_path.to_string_lossy() }),
+            "replace_file_content" => json!({
+                "TargetFile": file_path.to_string_lossy(),
+                "TargetContent": "old",
+            }),
+            "multi_edit" => json!({
+                "TargetFile": file_path.to_string_lossy(),
+                "ReplacementChunks": [{ "TargetContent": "old" }],
+            }),
+            _ => json!({ "Path": file_path.to_string_lossy() }),
+        };
+        HookInput::from_value(&json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_id,
+            "workspacePaths": [repo.to_string_lossy()],
+            "toolCall": {
+                "id": "tc-1",
+                "name": tool,
+                "args": args,
+            }
+        }))
+    }
+
+    #[test]
+    fn antigravity_post_tool_use_records_observed_claims_for_all_edit_tools_and_respects_trust() {
+        let serial = crate::test_support::env::env_serial();
+        let (_dir, repo, _env) = trusted_repo_env(&serial);
+
+        let tools = [
+            ("write_file", "src/w.rs", "agy-conv-write"),
+            ("edit_file", "src/e.rs", "agy-conv-edit"),
+            ("replace_file_content", "src/r.rs", "agy-conv-replace"),
+            ("multi_edit", "src/m.rs", "agy-conv-multi"),
+        ];
+        for (tool, rel, conv) in tools {
+            let abs = repo.join(rel);
+            let input = agy_post_tool_payload(tool, &abs, &repo, conv);
+            assert_eq!(input.host, HostKind::Antigravity);
+            let out = run_notify(Some("tool_finished"), &input, |_, _| Ok(()), false).unwrap();
+            assert!(out.is_silent(), "notify tool_finished must remain silent");
+        }
+
+        // Non-edit tool and failed tool call must not record claims.
+        let read_only = HookInput::from_value(&json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "agy-conv-read",
+            "workspacePaths": [repo.to_string_lossy()],
+            "toolCall": { "name": "read_file", "args": { "Path": repo.join("src/read.rs").to_string_lossy() } }
+        }));
+        run_notify(Some("tool_finished"), &read_only, |_, _| Ok(()), false).unwrap();
+
+        let mut failed = agy_post_tool_payload(
+            "write_file",
+            &repo.join("src/failed.rs"),
+            &repo,
+            "agy-conv-fail",
+        );
+        failed.hook_event_name = "PostToolUseFailure".to_string();
+        run_notify(Some("tool_finished"), &failed, |_, _| Ok(()), false).unwrap();
+
+        let read = claims::read_for_worktree(&repo, claims::now_ms()).unwrap();
+        assert!(!read.untrusted);
+        assert_eq!(read.skipped, 0);
+        for (_tool, rel, conv) in tools {
+            assert!(
+                read.rows.iter().any(|row| {
+                    row.source == ClaimSource::Observed
+                        && row.path == rel
+                        && row.session_id.as_deref() == Some(conv)
+                }),
+                "missing observed claim for {rel}"
+            );
+        }
+        assert!(read.rows.iter().all(|row| row.path != "src/read.rs"));
+        assert!(read.rows.iter().all(|row| row.path != "src/failed.rs"));
+
+        // Verify schema v1 in file-claims.jsonl.
+        let store = repo.join(".git").join("gitpulse").join("file-claims.jsonl");
+        let raw = std::fs::read_to_string(&store).unwrap();
+        for line in raw.lines() {
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed["v"], claims::FILE_CLAIM_SCHEMA_VERSION);
+        }
+
+        // Untrusted repository must never receive a file-claims.jsonl file.
+        let untrusted = tempfile::tempdir().unwrap();
+        git_in(untrusted.path(), &["--no-pager", "init", "-q"]);
+        let untrusted_input = agy_post_tool_payload(
+            "write_file",
+            &untrusted.path().join("src/secret.rs"),
+            untrusted.path(),
+            "agy-conv-untrusted",
+        );
+        run_notify(
+            Some("tool_finished"),
+            &untrusted_input,
+            |_, _| Ok(()),
+            false,
+        )
+        .unwrap();
+        assert!(
+            !untrusted
+                .path()
+                .join(".git")
+                .join("gitpulse")
+                .join("file-claims.jsonl")
+                .exists(),
+            "untrusted repository must never have claim files written"
+        );
+    }
+
+    fn make_live_session(
+        pid: u32,
+        kind: &str,
+        cwd: &str,
+        sid: &str,
+    ) -> crate::insights::LiveSession {
+        crate::insights::LiveSession {
+            kind: kind.into(),
+            pid,
+            entrypoint: String::new(),
+            status: String::new(),
+            cwd: cwd.into(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: Some(sid.into()),
+            proc_start: None,
+            registry_cwd: None,
+            start_us: None,
+            is_caller: false,
+            ide_hosted: false,
+            terminal_session_id: None,
+        }
+    }
+
+    fn shared_worktree_risk(
+        repo_str: &str,
+        sessions: Vec<crate::insights::LiveSession>,
+        files: Vec<String>,
+    ) -> crate::insights::CollisionRisk {
+        crate::insights::CollisionRisk {
+            ok: true,
+            error: String::new(),
+            overlapping_files: 0,
+            worktrees_involved: 0,
+            scanned_worktrees: 1,
+            unscanned_worktrees: 0,
+            failed_worktrees: 0,
+            missing_worktrees: Vec::new(),
+            truncated: false,
+            items: Vec::new(),
+            shared_worktree_files: files.len() as u32,
+            shared_worktrees: vec![crate::insights::SharedWorktree {
+                path: repo_str.into(),
+                branch: Some("main".into()),
+                sessions,
+                files,
+                scanned: true,
+                truncated: false,
+            }],
+            sessions_ok: true,
+            sessions_error: String::new(),
+            file_claims: Vec::new(),
+            claims_error: String::new(),
+            claims_total: 0,
+            claims_truncated: false,
+            truncated_worktrees: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn claude_collision_guard_surfaces_live_claims_from_antigravity_cursor_and_codex_peers() {
+        let serial = crate::test_support::env::env_serial();
+        let (_dir, repo, _env) = trusted_repo_env(&serial);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let agy_file = repo.join("src/agy_peer.rs");
+        let cursor_file = repo.join("src/cursor_peer.rs");
+        let codex_file = repo.join("src/codex_peer.rs");
+
+        // 1. Antigravity post-edit observed claim (invoked twice for idempotency).
+        let agy_input = agy_post_tool_payload("edit_file", &agy_file, &repo, "peer-agy-session");
+        run_notify(Some("tool_finished"), &agy_input, |_, _| Ok(()), false).unwrap();
+        run_notify(Some("tool_finished"), &agy_input, |_, _| Ok(()), false).unwrap();
+
+        // 2. Cursor postToolUse observed claim.
+        let cursor_input = HookInput::from_value(&json!({
+            "conversation_id": "peer-cursor-session",
+            "hook_event_name": "postToolUse",
+            "cursor_version": "2.0.0",
+            "workspace_roots": [repo.to_string_lossy()],
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "StrReplace",
+            "tool_input": { "path": cursor_file.to_string_lossy(), "old_string": "a" }
+        }));
+        assert_eq!(cursor_input.host, HostKind::Cursor);
+        run_notify(Some("tool_finished"), &cursor_input, |_, _| Ok(()), false).unwrap();
+
+        // 3. Codex PostToolUse observed claim.
+        let codex_input = HookInput::from_value(&json!({
+            "session_id": "peer-codex-session",
+            "hook_event_name": "PostToolUse",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": codex_file.to_string_lossy(), "old_string": "a" }
+        }));
+        run_notify(Some("tool_finished"), &codex_input, |_, _| Ok(()), false).unwrap();
+
+        let risk = shared_worktree_risk(
+            &repo_str,
+            vec![
+                make_live_session(201, "antigravity", &repo_str, "peer-agy-session"),
+                make_live_session(202, "cursor", &repo_str, "peer-cursor-session"),
+                make_live_session(203, "codex", &repo_str, "peer-codex-session"),
+                make_live_session(204, "claude", &repo_str, "claude-local-session"),
+            ],
+            vec![
+                "src/agy_peer.rs".into(),
+                "src/cursor_peer.rs".into(),
+                "src/codex_peer.rs".into(),
+            ],
+        );
+
+        // Claude Code attempts to edit each file claimed by peers.
+        for (rel, target, expected_peer) in [
+            ("src/agy_peer.rs", &agy_file, "peer-agy-session"),
+            ("src/cursor_peer.rs", &cursor_file, "peer-cursor-session"),
+            ("src/codex_peer.rs", &codex_file, "peer-codex-session"),
+        ] {
+            // End-to-end collision_guard_with_mode surfaces the observed claim holder notice.
+            let claude_call = HookInput::from_value(&json!({
+                "session_id": "claude-local-session",
+                "hook_event_name": "PreToolUse",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": { "file_path": target.to_string_lossy(), "old_string": "a" }
+            }));
+            let e2e_out = collision_guard_with_mode(
+                &claude_call,
+                Duration::from_secs(5),
+                SharedCheckoutGuardMode::Off,
+                |job| Some(job()),
+            );
+            assert!(
+                e2e_out
+                    .system_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(expected_peer)),
+                "collision-guard must surface observed peer claim in system_message"
+            );
+
+            // With live shared-worktree peers, Ask prompts and Enforce blocks.
+            let notices = claim_notices(&repo, &risk, rel, "claude-local-session");
+            assert_eq!(
+                notices
+                    .shared_holder
+                    .as_ref()
+                    .map(|h| h.session_id.as_str()),
+                Some(expected_peer)
+            );
+            let facts = collision_facts(&risk, &repo, rel, &|_| String::new());
+
+            let (ask_waivable, ask_enforced) =
+                shared_checkout_guard_decision(&facts, &notices, SharedCheckoutGuardMode::Ask);
+            assert!(ask_enforced.is_none());
+            assert_eq!(
+                ask_waivable
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                Some(PermissionDecision::Ask),
+                "Ask mode must prompt on live peer claim"
+            );
+
+            let (_enf_waivable, enf_enforced) =
+                shared_checkout_guard_decision(&facts, &notices, SharedCheckoutGuardMode::Enforce);
+            let deny = enf_enforced.expect("Enforce mode must produce post-bypass Deny");
+            assert_eq!(
+                deny.hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                Some(PermissionDecision::Deny),
+                "Enforce mode must block on live peer claim"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_pre_tool_use_collision_guard_renders_cursor_permission_json() {
+        let serial = crate::test_support::env::env_serial();
+        let (_dir, repo, _env) = trusted_repo_env(&serial);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let shared = repo.join("src/shared.rs");
+
+        // Peer (Antigravity) claims the file via PostToolUse.
+        let peer = agy_post_tool_payload("replace_file_content", &shared, &repo, "peer-agy-2");
+        run_notify(Some("tool_finished"), &peer, |_, _| Ok(()), false).unwrap();
+
+        // Cursor runs preToolUse collision-guard on the same file.
+        let cursor_pre = HookInput::from_value(&json!({
+            "conversation_id": "cursor-conv-2",
+            "hook_event_name": "preToolUse",
+            "cursor_version": "2.0.0",
+            "workspace_roots": [repo.to_string_lossy()],
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": shared.to_string_lossy(), "old_string": "old" }
+        }));
+        assert_eq!(cursor_pre.host, HostKind::Cursor);
+
+        let risk = shared_worktree_risk(
+            &repo_str,
+            vec![
+                make_live_session(301, "antigravity", &repo_str, "peer-agy-2"),
+                make_live_session(302, "cursor", &repo_str, "cursor-conv-2"),
+            ],
+            vec!["src/shared.rs".into()],
+        );
+        let notices = claim_notices(&repo, &risk, "src/shared.rs", "cursor-conv-2");
+        let facts = collision_facts(&risk, &repo, "src/shared.rs", &|_| String::new());
+        let (waivable, enforced) =
+            shared_checkout_guard_decision(&facts, &notices, SharedCheckoutGuardMode::Enforce);
+        let out = match enforced {
+            Some(deny) => merge_outputs(waivable, deny),
+            None => waivable,
+        };
+        let rendered = out
+            .render_for_host_kind(cursor_pre.host, "preToolUse")
+            .expect("Cursor preToolUse collision decision must render JSON");
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["permission"], "deny");
+        assert!(parsed["user_message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(parsed["agent_message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
     }
 }

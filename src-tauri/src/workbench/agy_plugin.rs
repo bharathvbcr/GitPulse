@@ -34,12 +34,13 @@
 //!      `WAYLODE_TERMINAL_SESSION` or legacy `GITPULSE_*` set) if the binary disappears,
 //!      while exiting `0` outside Waylode so moving `Waylode.app` to Trash never bricks
 //!      standalone `agy` sessions.
-//! 5. No `PreToolUse` hook is registered. Antigravity IDE 2.32.1 turned every
-//!    answer from one that was not `"decision":"allow"` — `{}` included — into
-//!    "tool call denied by pre-tool hook", so the collision guard and command
-//!    gate blocked every edit and command. `"allow"` would override the user's
-//!    own approval settings, so Antigravity runs ungated; Waylode still records
-//!    its edits through `PostToolUse`.
+//! 5. `PostToolUse` (`notify tool_finished`) is registered on all Antigravity
+//!    versions so every file edit records an observed claim in `file-claims.jsonl`.
+//!    `PreToolUse` (`collision-guard`) stays disabled on Antigravity IDE `<= 2.32.1`
+//!    and `agy` CLI `1.x` — where every response other than `"decision":"allow"`
+//!    (`{}` included) denies the tool call — and is injected ONLY when
+//!    [`evaluate_pre_tool_use_canary`] passes (IDE `> 2.32.1` and a live
+//!    passthrough canary confirms `{}` does not deny).
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -465,10 +466,24 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
     Ok(())
 }
 
+/// File-editing tool matcher for canary-enabled Antigravity `PreToolUse` collision checks.
+const AGY_PRE_TOOL_USE_EDIT_MATCHER: &str =
+    "write_file|write_to_file|edit_file|replace_file_content|multi_edit|multi_replace_file_content|notebook_edit";
+
 fn rewrite_agy_hooks_for(
     raw_hooks_json: &str,
     wrapper_hook_path: &Path,
     windows: bool,
+) -> Result<String, String> {
+    let canary = evaluate_pre_tool_use_canary(None, false);
+    rewrite_agy_hooks_with_canary(raw_hooks_json, wrapper_hook_path, windows, &canary)
+}
+
+fn rewrite_agy_hooks_with_canary(
+    raw_hooks_json: &str,
+    wrapper_hook_path: &Path,
+    windows: bool,
+    canary: &AgyPreToolUseCanary,
 ) -> Result<String, String> {
     let mut parsed: Value = serde_json::from_str(raw_hooks_json)
         .map_err(|e| format!("plugins/waylode/hooks.json is invalid JSON: {e}"))?;
@@ -485,6 +500,26 @@ fn rewrite_agy_hooks_for(
         .ok_or_else(|| {
             "plugins/waylode/hooks.json missing top-level 'waylode' object".to_owned()
         })?;
+
+    if canary.enabled {
+        root.insert(
+            "PreToolUse".to_owned(),
+            json!([
+                {
+                    "matcher": AGY_PRE_TOOL_USE_EDIT_MATCHER,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy collision-guard",
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
+    } else {
+        root.remove("PreToolUse");
+    }
 
     for (_event, entries) in root.iter_mut() {
         let Some(arr) = entries.as_array_mut() else {
@@ -735,6 +770,20 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    let canary = evaluate_pre_tool_use_canary(None, false);
+    sync_under_home_with_canary(home_root, agy_home, enabled, mcp_bin, hook_bin, &canary)
+}
+
+/// [`sync_under_home_with`] with an explicit [`AgyPreToolUseCanary`] result so
+/// `PreToolUse` `collision-guard` is written ONLY when the canary unlocks.
+pub(crate) fn sync_under_home_with_canary(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    canary: &AgyPreToolUseCanary,
+) -> Result<(), String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -824,7 +873,8 @@ pub(crate) fn sync_under_home_with(
         false,
     )?;
 
-    let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
+    let rewritten_hooks =
+        rewrite_agy_hooks_with_canary(HOOKS_JSON, &wrapper_hook, cfg!(windows), canary)?;
     write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
@@ -1005,12 +1055,13 @@ pub(crate) fn apply_from_settings() {
         caps.idle_wake_label,
         caps.pre_tool_use_canary.enabled
     );
-    if let Err(error) = sync_under_home_with(
+    if let Err(error) = sync_under_home_with_canary(
         home.as_deref(),
         agy_home.as_deref(),
         true,
         Some(&mcp),
         Some(&hook),
+        &caps.pre_tool_use_canary,
     ) {
         log::warn!(target: "workbench", "Antigravity plugin sync did not complete: {error}");
     }
@@ -1670,5 +1721,75 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn pre_tool_use_collision_guard_is_enabled_only_when_canary_passes() {
+        let wrapper_hook = Path::new("/Users/dev/.gemini/config/plugins/waylode/bin/waylode-hook");
+
+        for (ver, probed) in [
+            (None, false),
+            (None, true),
+            (Some("2.32.1"), true),
+            (Some("1.5.17"), true),
+            (Some("2.33.0"), false),
+        ] {
+            let canary = evaluate_pre_tool_use_canary(ver, probed);
+            assert!(!canary.enabled, "canary must stay disabled for {ver:?}");
+            let rewritten =
+                rewrite_agy_hooks_with_canary(HOOKS_JSON, wrapper_hook, false, &canary).unwrap();
+            let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+            assert!(
+                parsed["waylode"].get("PreToolUse").is_none(),
+                "PreToolUse must stay disabled for {ver:?}"
+            );
+            let post_cmd = parsed["waylode"]["PostToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                post_cmd.contains("--host=agy notify tool_finished"),
+                "PostToolUse claim fallback must stay active: {post_cmd}"
+            );
+        }
+
+        let unlocked = evaluate_pre_tool_use_canary(Some("2.33.0"), true);
+        assert!(unlocked.enabled);
+        let rewritten =
+            rewrite_agy_hooks_with_canary(HOOKS_JSON, wrapper_hook, false, &unlocked).unwrap();
+        let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+        let pre_cmd = parsed["waylode"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            pre_cmd.contains("--host=agy collision-guard"),
+            "canary-enabled PreToolUse must run collision-guard: {pre_cmd}"
+        );
+        assert_eq!(
+            parsed["waylode"]["PreToolUse"][0]["hooks"][0]["timeout"],
+            10
+        );
+
+        // End-to-end sync_under_home_with_canary writes PreToolUse only when unlocked.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let mcp = make_dummy_bin(&bin, "waylode-mcp");
+        let hook = make_dummy_bin(&bin, "waylode-hook");
+
+        let locked = evaluate_pre_tool_use_canary(Some("2.32.1"), true);
+        sync_under_home_with_canary(Some(&home), None, true, Some(&mcp), Some(&hook), &locked)
+            .unwrap();
+        let hooks_path = home.join(".gemini/config/plugins/waylode/hooks.json");
+        let locked_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(locked_json["waylode"].get("PreToolUse").is_none());
+
+        sync_under_home_with_canary(Some(&home), None, true, Some(&mcp), Some(&hook), &unlocked)
+            .unwrap();
+        let unlocked_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(unlocked_json["waylode"].get("PreToolUse").is_some());
     }
 }

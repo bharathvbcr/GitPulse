@@ -57,6 +57,13 @@ pub async fn cmd_terminal_spawn(
             Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
         };
+        let mut env = env;
+        if !hook.env_vars().is_empty() {
+            let map = env.get_or_insert_with(std::collections::HashMap::new);
+            for (key, value) in hook.env_vars() {
+                map.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
         let checkout_for_resume = {
             let base = std::path::PathBuf::from(&repo_path);
             match start_dir

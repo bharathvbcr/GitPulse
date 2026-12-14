@@ -5427,6 +5427,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         Some(kind) => {
             cmd.env(crate::hooks::AGENT_KIND_ENV, kind);
             cmd.env(crate::hooks::LEGACY_AGENT_KIND_ENV, kind);
+            let hook = crate::workbench::claude_hook::for_launch(kind);
+            for (key, value) in hook.env_vars() {
+                if key != crate::hooks::AGENT_KIND_ENV {
+                    cmd.env(key, value);
+                }
+            }
         }
         None => {
             cmd.env_remove(crate::hooks::AGENT_KIND_ENV);

@@ -487,6 +487,56 @@ fn claude_scope(output: &str) -> Option<&'static str> {
 /// CLI (`OV-INTEGRATE-01`) so host config-file rewriting is never duplicated.
 const DEVMAP_INTEGRATE_HOSTS: [(&str, &str); 1] = [("opencode", "OpenCode")];
 
+/// Shipped Cursor hook manifest (`plugins/waylode/hooks/cursor-hooks.json`).
+const CURSOR_HOOKS_MANIFEST: &str = include_str!("../../plugins/waylode/hooks/cursor-hooks.json");
+
+/// Shipped Claude/Codex hook manifest (`plugins/waylode/hooks/hooks.json`),
+/// aligned with `plugins/waylode/.codex-plugin/plugin.json` (`"hooks": "./hooks/hooks.json"`).
+const CODEX_HOOKS_MANIFEST: &str = include_str!("../../plugins/waylode/hooks/hooks.json");
+
+/// Hook events installed into Codex's managed user-level `~/.codex/hooks.json`
+/// (excluding Claude-only `WorktreeCreate`/`WorktreeRemove` entries that reference
+/// `${CLAUDE_PLUGIN_ROOT}`).
+const CODEX_MANAGED_HOOK_EVENTS: [&str; 7] = [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+];
+
+/// Hook wiring metadata for hosts integrated via [`DEVMAP_INTEGRATE_HOSTS`].
+pub const DEVMAP_INTEGRATE_HOST_HOOKS: [(&str, &str, &str); 1] = [(
+    "opencode",
+    "OpenCode",
+    ".config/opencode/hooks/waylode.json",
+)];
+
+/// Builds the managed OpenCode hook manifest JSON for post-edit observed claim
+/// publishing via `waylode-hook notify tool_finished`.
+pub fn opencode_managed_hooks_json(hook_cmd: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "hooks".into(),
+        serde_json::json!({
+            "PostToolUse": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": format!("{hook_cmd} notify tool_finished"),
+                            "timeout": 5
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+    root
+}
+
 /// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`.
 pub fn devmap_integrate_server_spec(command: &str) -> String {
     serde_json::json!({
@@ -1203,6 +1253,334 @@ fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), Str
     write_json_atomic(path, &root)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ManagedHooksState {
+    Absent,
+    Current,
+    NeedsUpdate,
+    Unmanaged(String),
+}
+
+fn rewrite_waylode_hook_command(raw: &str, hook_cmd: &str) -> String {
+    match raw.strip_prefix("waylode-hook ") {
+        Some(rest) => format!("{hook_cmd} {rest}"),
+        None => raw.to_string(),
+    }
+}
+
+fn is_waylode_hook_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    trimmed.starts_with("waylode-hook ")
+        || trimmed.contains("/waylode-hook ")
+        || trimmed.contains("/waylode-hook' ")
+        || trimmed.contains("\\waylode-hook.exe")
+        || trimmed.contains("waylode-hook.exe ")
+}
+
+fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
+                out.push(cmd.to_string());
+            }
+            for child in map.values() {
+                collect_hook_commands(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_hook_commands(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn command_subcommand_tail(cmd: &str) -> Option<&str> {
+    let idx = cmd.find("waylode-hook")?;
+    let after = &cmd[idx + "waylode-hook".len()..];
+    let after = after
+        .strip_prefix(".exe")
+        .unwrap_or(after)
+        .trim_start_matches(['\'', '"'])
+        .trim();
+    (!after.is_empty()).then_some(after)
+}
+
+fn cursor_managed_hooks_json(
+    hook_cmd: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut parsed: serde_json::Value = serde_json::from_str(CURSOR_HOOKS_MANIFEST)
+        .map_err(|e| format!("bundled cursor-hooks.json is invalid JSON: {e}"))?;
+    let hooks = parsed
+        .get_mut("hooks")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| "bundled cursor-hooks.json missing hooks object".to_string())?;
+    for entries in hooks.values_mut() {
+        if let Some(arr) = entries.as_array_mut() {
+            for entry in arr.iter_mut() {
+                if let Some(cmd) = entry
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                {
+                    entry["command"] =
+                        serde_json::Value::String(rewrite_waylode_hook_command(&cmd, hook_cmd));
+                }
+            }
+        }
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("version".into(), serde_json::json!(1));
+    root.insert("hooks".into(), serde_json::Value::Object(hooks.clone()));
+    Ok(root)
+}
+
+fn codex_managed_hooks_json(
+    hook_cmd: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(CODEX_HOOKS_MANIFEST)
+        .map_err(|e| format!("bundled hooks.json is invalid JSON: {e}"))?;
+    let events = parsed
+        .get("hooks")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "bundled hooks.json missing hooks object".to_string())?;
+    let mut out_hooks = serde_json::Map::new();
+    for event in CODEX_MANAGED_HOOK_EVENTS {
+        let Some(mut groups) = events.get(event).cloned() else {
+            continue;
+        };
+        for group in groups.as_array_mut().into_iter().flatten() {
+            if let Some(list) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                for handler in list.iter_mut() {
+                    if let Some(cmd) = handler
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                    {
+                        handler["command"] =
+                            serde_json::Value::String(rewrite_waylode_hook_command(&cmd, hook_cmd));
+                    }
+                }
+            }
+        }
+        out_hooks.insert(event.to_string(), groups);
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("hooks".into(), serde_json::Value::Object(out_hooks));
+    Ok(root)
+}
+
+fn inspect_managed_hooks_json(
+    path: &Path,
+    expected: &serde_json::Map<String, serde_json::Value>,
+) -> ManagedHooksState {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ManagedHooksState::Absent,
+        Err(e) => {
+            return ManagedHooksState::Unmanaged(format!(
+                "could not inspect {}: {e}",
+                path.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return ManagedHooksState::Unmanaged(format!(
+                    "{} is a symlink or non-regular file",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return ManagedHooksState::Unmanaged(format!("could not read {}: {e}", path.display()));
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        Err(e) => {
+            return ManagedHooksState::Unmanaged(format!(
+                "{} is not valid JSON ({e})",
+                path.display()
+            ));
+        }
+    };
+    let Some(existing_hooks) = parsed.get("hooks").and_then(|v| v.as_object()) else {
+        return ManagedHooksState::Unmanaged(format!(
+            "{} is missing a JSON `hooks` object",
+            path.display()
+        ));
+    };
+    let mut existing_cmds = Vec::new();
+    collect_hook_commands(
+        &serde_json::Value::Object(existing_hooks.clone()),
+        &mut existing_cmds,
+    );
+    let has_waylode = existing_cmds.iter().any(|c| is_waylode_hook_command(c));
+    if !has_waylode && !existing_cmds.is_empty() {
+        return ManagedHooksState::Unmanaged(format!(
+            "{} already exists with user-managed hooks",
+            path.display()
+        ));
+    }
+
+    let Some(expected_hooks) = expected.get("hooks").and_then(|v| v.as_object()) else {
+        return ManagedHooksState::Current;
+    };
+    for (event, expected_val) in expected_hooks {
+        let Some(existing_event) = existing_hooks.get(event) else {
+            return ManagedHooksState::NeedsUpdate;
+        };
+        let mut exp_cmds = Vec::new();
+        collect_hook_commands(expected_val, &mut exp_cmds);
+        let mut have_cmds = Vec::new();
+        collect_hook_commands(existing_event, &mut have_cmds);
+        for exp in &exp_cmds {
+            let exp_tail = command_subcommand_tail(exp);
+            let matched = have_cmds.iter().any(|have| {
+                have == exp || (exp_tail.is_some() && command_subcommand_tail(have) == exp_tail)
+            });
+            if !matched {
+                return ManagedHooksState::NeedsUpdate;
+            }
+        }
+    }
+    ManagedHooksState::Current
+}
+
+fn upsert_managed_hooks_json(
+    path: &Path,
+    expected: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    match inspect_managed_hooks_json(path, expected) {
+        ManagedHooksState::Current => return Ok(()),
+        ManagedHooksState::Unmanaged(why) => {
+            return Err(format!("refusing to overwrite unmanaged hooks file: {why}"));
+        }
+        ManagedHooksState::Absent => return write_json_atomic(path, expected),
+        ManagedHooksState::NeedsUpdate => {}
+    }
+
+    let mut root = read_json_object_for_write(path)?;
+    if let Some(version) = expected.get("version") {
+        root.entry("version".to_string())
+            .or_insert_with(|| version.clone());
+    }
+    let hooks = match root.get_mut("hooks") {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => {
+            return Err(format!("{} has a non-object `hooks` field", path.display()));
+        }
+        None => {
+            root.insert(
+                "hooks".into(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+            root.get_mut("hooks")
+                .and_then(|v| v.as_object_mut())
+                .expect("inserted object")
+        }
+    };
+    if let Some(expected_hooks) = expected.get("hooks").and_then(|v| v.as_object()) {
+        for (event, expected_val) in expected_hooks {
+            let slot = hooks
+                .entry(event.clone())
+                .or_insert_with(|| serde_json::json!([]));
+            if let (Some(have_arr), Some(exp_arr)) = (slot.as_array_mut(), expected_val.as_array())
+            {
+                let mut have_cmds = Vec::new();
+                collect_hook_commands(&serde_json::Value::Array(have_arr.clone()), &mut have_cmds);
+                for exp_item in exp_arr {
+                    let mut item_cmds = Vec::new();
+                    collect_hook_commands(exp_item, &mut item_cmds);
+                    let already_present = !item_cmds.is_empty()
+                        && item_cmds.iter().all(|c| {
+                            let tail = command_subcommand_tail(c);
+                            have_cmds.iter().any(|h| {
+                                h == c || (tail.is_some() && command_subcommand_tail(h) == tail)
+                            })
+                        });
+                    if !already_present {
+                        have_arr.push(exp_item.clone());
+                    }
+                }
+            }
+        }
+    }
+    write_json_atomic(path, &root)
+}
+
+fn managed_hooks_action(
+    id: &str,
+    agent_key: &str,
+    title: &str,
+    path: &Path,
+    expected: &serde_json::Map<String, serde_json::Value>,
+) -> ConnectAction {
+    let (state, detail) = match inspect_managed_hooks_json(path, expected) {
+        ManagedHooksState::Absent => (
+            ConnectActionState::Todo,
+            format!(
+                "Installs Waylode collision and post-edit claim hooks in {}.",
+                path.display()
+            ),
+        ),
+        ManagedHooksState::NeedsUpdate => (
+            ConnectActionState::Todo,
+            format!(
+                "Updates Waylode hooks in {} without disturbing other entries.",
+                path.display()
+            ),
+        ),
+        ManagedHooksState::Current => (
+            ConnectActionState::Done,
+            format!(
+                "Waylode hooks are already configured in {}.",
+                path.display()
+            ),
+        ),
+        ManagedHooksState::Unmanaged(why) => {
+            (ConnectActionState::Blocked, format!("Left alone: {why}."))
+        }
+    };
+    ConnectAction {
+        id: id.into(),
+        kind: ConnectActionKind::Register,
+        agent: Some(agent_key.into()),
+        title: title.into(),
+        target: path.to_string_lossy().into_owned(),
+        state,
+        detail,
+        commands: Vec::new(),
+    }
+}
+
+fn codex_hooks_path(env: &ConnectEnv) -> PathBuf {
+    env.home.join(".codex").join("hooks.json")
+}
+
+fn cursor_hooks_path(env: &ConnectEnv) -> PathBuf {
+    env.home.join(".cursor").join("hooks.json")
+}
+
+fn opencode_hooks_path(env: &ConnectEnv) -> PathBuf {
+    let rel = DEVMAP_INTEGRATE_HOST_HOOKS
+        .iter()
+        .find(|(host, _, _)| *host == "opencode")
+        .map(|(_, _, rel)| *rel)
+        .unwrap_or(".config/opencode/hooks/waylode.json");
+    env.home.join(rel)
+}
+
+fn hook_command_for_env(env: &ConnectEnv) -> Option<String> {
+    env.hook
+        .as_ref()
+        .ok()
+        .map(|p| shell_quote(&p.to_string_lossy()))
+}
+
 /// Parses one row of `agy mcp list` (`NAME  TYPE  STATUS  COMMAND/URL`).
 fn parse_agy_mcp_list(output: &str, server_name: &str) -> Option<(String, String)> {
     for line in output.lines() {
@@ -1821,6 +2199,19 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         detail,
                         commands,
                     });
+                    if matches!(agent, IntegrationHost::Codex) {
+                        if let Some(hook_cmd) = hook_command_for_env(env) {
+                            if let Ok(expected) = codex_managed_hooks_json(&hook_cmd) {
+                                plan.actions.push(managed_hooks_action(
+                                    "hooks:codex",
+                                    "codex",
+                                    "Configure Codex hooks",
+                                    &codex_hooks_path(env),
+                                    &expected,
+                                ));
+                            }
+                        }
+                    }
                     let legacy =
                         registration_for(agent, LEGACY_SERVER_NAME, &program, env.runner, &command);
                     match legacy {
@@ -2210,6 +2601,17 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         detail,
                         commands,
                     });
+                    if let Some(hook_cmd) = hook_command_for_env(env) {
+                        if let Ok(expected) = cursor_managed_hooks_json(&hook_cmd) {
+                            plan.actions.push(managed_hooks_action(
+                                "hooks:cursor",
+                                "cursor",
+                                "Configure Cursor hooks",
+                                &cursor_hooks_path(env),
+                                &expected,
+                            ));
+                        }
+                    }
                     if let Some(leg_action) = legacy_plugin_action {
                         plan.actions.push(leg_action);
                     }
@@ -2310,6 +2712,21 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 add: devmap_integrate_shell_line(host, &command, true),
                 verify: devmap_integrate_shell_line(host, &command, false),
             });
+            if host == "opencode" {
+                let opencode_dir = env.home.join(".config").join("opencode");
+                if opencode_dir.is_dir() {
+                    if let Some(hook_cmd) = hook_command_for_env(env) {
+                        let expected = opencode_managed_hooks_json(&hook_cmd);
+                        plan.actions.push(managed_hooks_action(
+                            "hooks:opencode",
+                            "opencode",
+                            "Configure OpenCode hooks",
+                            &opencode_hooks_path(env),
+                            &expected,
+                        ));
+                    }
+                }
+            }
         }
     }
     for note in notes {
@@ -2431,6 +2848,8 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                             apply_antigravity_dedup(env, action)
                         } else if action.id.starts_with("cleanup-legacy:") {
                             apply_cleanup_legacy(env, action)
+                        } else if action.id.starts_with("hooks:") {
+                            apply_managed_hooks(env, action)
                         } else {
                             apply_register(env, action)
                         }
@@ -2455,6 +2874,26 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     ConnectOutcome {
         results,
         plan: build_plan(env),
+    }
+}
+
+fn apply_managed_hooks(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
+    let hook_cmd = hook_command_for_env(env)
+        .ok_or_else(|| "waylode-hook binary is not available".to_string())?;
+    match action.id.as_str() {
+        "hooks:cursor" => {
+            let expected = cursor_managed_hooks_json(&hook_cmd)?;
+            upsert_managed_hooks_json(&cursor_hooks_path(env), &expected)
+        }
+        "hooks:codex" => {
+            let expected = codex_managed_hooks_json(&hook_cmd)?;
+            upsert_managed_hooks_json(&codex_hooks_path(env), &expected)
+        }
+        "hooks:opencode" => {
+            let expected = opencode_managed_hooks_json(&hook_cmd);
+            upsert_managed_hooks_json(&opencode_hooks_path(env), &expected)
+        }
+        other => Err(format!("unknown hook setup action {other}")),
     }
 }
 
@@ -2828,6 +3267,153 @@ mod cursor_antigravity_tests {
         assert_eq!(
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{not json"
+        );
+    }
+
+    struct StubCodexRunner;
+    impl CliRunner for StubCodexRunner {
+        fn run(&self, _program: &str, args: &[String]) -> Result<CliRun, String> {
+            if args.first().map(String::as_str) == Some("mcp")
+                && args.get(1).map(String::as_str) == Some("get")
+            {
+                return Ok(CliRun {
+                    success: false,
+                    output: "not found".into(),
+                });
+            }
+            Ok(CliRun {
+                success: true,
+                output: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn cursor_codex_and_opencode_hooks_install_idempotently_and_preserve_unmanaged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = dir.path().join("Waylode.app/Contents/MacOS");
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("waylode-hook"), b"#!/bin/sh\n").unwrap();
+
+        let runner = StubCodexRunner;
+        let find = |tool: &str| match tool {
+            "codex" => Some("/usr/local/bin/codex".to_string()),
+            "opencode" => Some("/usr/local/bin/opencode".to_string()),
+            _ => None,
+        };
+        let e = make_env(home.clone(), &bundle, &runner, &find);
+
+        // First plan: all three hook actions are Todo.
+        let plan = build_plan(&e);
+        for id in ["hooks:cursor", "hooks:codex", "hooks:opencode"] {
+            let action = plan
+                .actions
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("missing action {id}"));
+            assert_eq!(action.state, ConnectActionState::Todo, "{id}");
+        }
+
+        // First apply installs all three manifests cleanly.
+        let first = apply(&e);
+        for id in ["hooks:cursor", "hooks:codex", "hooks:opencode"] {
+            assert!(
+                first.results.iter().any(|r| r.id == id && r.ok),
+                "{id} apply failed"
+            );
+            let after = first.plan.actions.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(after.state, ConnectActionState::Done, "{id} after apply");
+        }
+
+        // Verify Cursor manifest contents.
+        let cursor_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".cursor/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cursor_json["version"], 1);
+        assert!(cursor_json["hooks"]["preToolUse"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("collision-guard"));
+        assert!(cursor_json["hooks"]["postToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["command"]
+                .as_str()
+                .unwrap()
+                .contains("notify tool_finished")));
+
+        // Verify Codex manifest contents align with plugins/waylode/hooks/hooks.json.
+        let codex_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_json["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("collision-guard"));
+        assert!(codex_json["hooks"]["PostToolUse"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["command"]
+                .as_str()
+                .unwrap()
+                .contains("notify tool_finished")));
+        assert!(codex_json["hooks"].get("WorktreeCreate").is_none());
+
+        // Verify OpenCode manifest contents.
+        let opencode_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".config/opencode/hooks/waylode.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            opencode_json["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("notify tool_finished")
+        );
+
+        // Second apply is completely idempotent (Done, unchanged bytes).
+        let cursor_before = std::fs::read(home.join(".cursor/hooks.json")).unwrap();
+        let codex_before = std::fs::read(home.join(".codex/hooks.json")).unwrap();
+        let second = apply(&e);
+        for id in ["hooks:cursor", "hooks:codex", "hooks:opencode"] {
+            let after = second.plan.actions.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(after.state, ConnectActionState::Done, "{id} idempotent");
+        }
+        assert_eq!(
+            std::fs::read(home.join(".cursor/hooks.json")).unwrap(),
+            cursor_before
+        );
+        assert_eq!(
+            std::fs::read(home.join(".codex/hooks.json")).unwrap(),
+            codex_before
+        );
+
+        // Unmanaged user files must be Blocked and never overwritten.
+        let unmanaged_cursor = r#"{"hooks":{"postToolUse":[{"command":"my-custom-linter"}]}}"#;
+        let unmanaged_codex = r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"my-codex-script"}]}]}}"#;
+        std::fs::write(home.join(".cursor/hooks.json"), unmanaged_cursor).unwrap();
+        std::fs::write(home.join(".codex/hooks.json"), unmanaged_codex).unwrap();
+
+        let guarded = apply(&e);
+        for id in ["hooks:cursor", "hooks:codex"] {
+            let action = guarded.plan.actions.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(action.state, ConnectActionState::Blocked, "{id} unmanaged");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.join(".cursor/hooks.json")).unwrap(),
+            unmanaged_cursor
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap(),
+            unmanaged_codex
         );
     }
 }

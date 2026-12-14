@@ -76,7 +76,34 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 4, "{commands:?}");
+    let peer_inbox_commands: Vec<(String, String)> = commands
+        .iter()
+        .filter(|(_, cmd)| cmd == "waylode-hook peer-inbox")
+        .cloned()
+        .collect();
+    assert_eq!(peer_inbox_commands.len(), 2, "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .any(|(ev, cmd)| ev == "preToolUse" && cmd == "waylode-hook collision-guard"),
+        "{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|(ev, cmd)| ev == "postToolUse" && cmd == "waylode-hook notify tool_finished"),
+        "{commands:?}"
+    );
+    for (event, command) in &commands {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert_eq!(words[0], "waylode-hook", "{event}: {command}");
+        assert!(
+            SUBCOMMANDS.contains(&words[1]),
+            "{event}: waylode-hook does not know {}",
+            words[1]
+        );
+    }
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -90,14 +117,9 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(AGENT_KIND_ENV);
 
-    for (event, command) in commands {
+    for (event, command) in peer_inbox_commands {
         let words: Vec<&str> = command.split_whitespace().collect();
         assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
-        assert!(
-            SUBCOMMANDS.contains(&words[1]),
-            "{event}: waylode-hook does not know {}",
-            words[1]
-        );
 
         let mailbox = Mailbox::at_default().unwrap();
         mailbox
