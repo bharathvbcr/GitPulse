@@ -900,6 +900,8 @@ struct IdePeersFile {
 #[derive(Deserialize)]
 struct IdePeerRecord {
     #[serde(default)]
+    peer_id: String,
+    #[serde(default)]
     provider: String,
     #[serde(default)]
     surface: String,
@@ -1033,25 +1035,76 @@ pub(crate) fn augment_ide_peers_with(
         if !matches!(super::claims::admitted(Path::new(path)), Ok(true)) {
             continue;
         }
-        let peers_path = common.join("gitpulse").join("lanes").join("peers.json");
-        let Ok(file) = std::fs::File::open(&peers_path) else {
-            continue;
-        };
-        let mut buf = Vec::new();
-        if file
-            .take(PEERS_MAX_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            continue;
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        let mut peers_by_id: HashMap<String, IdePeerRecord> = HashMap::new();
+        let mut unnamed_peers: Vec<IdePeerRecord> = Vec::new();
+
+        let peers_path = lanes_dir.join("peers.json");
+        if let Ok(file) = std::fs::File::open(&peers_path) {
+            let mut buf = Vec::new();
+            if file.take(PEERS_MAX_BYTES + 1).read_to_end(&mut buf).is_ok()
+                && !buf.is_empty()
+                && (buf.len() as u64) <= PEERS_MAX_BYTES
+            {
+                if let Ok(parsed) = serde_json::from_slice::<IdePeersFile>(&buf) {
+                    for peer in parsed.peers {
+                        if peer.peer_id.is_empty() {
+                            unnamed_peers.push(peer);
+                        } else {
+                            peers_by_id.insert(peer.peer_id.clone(), peer);
+                        }
+                    }
+                }
+            }
         }
-        if buf.len() as u64 > PEERS_MAX_BYTES || buf.is_empty() {
-            continue;
+
+        const PEER_FILE_MAX_BYTES: u64 = 256 * 1024;
+        if let Ok(entries) = std::fs::read_dir(lanes_dir.join("peers")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".json") {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let Ok(file) = std::fs::File::open(&path) else {
+                    continue;
+                };
+                let mut buf = Vec::new();
+                if file
+                    .take(PEER_FILE_MAX_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_err()
+                    || buf.is_empty()
+                    || (buf.len() as u64) > PEER_FILE_MAX_BYTES
+                {
+                    continue;
+                }
+                if let Ok(peer) = serde_json::from_slice::<IdePeerRecord>(&buf) {
+                    if peer.peer_id.is_empty() {
+                        unnamed_peers.push(peer);
+                    } else {
+                        let replace = peers_by_id
+                            .get(&peer.peer_id)
+                            .is_none_or(|existing| peer.updated_at_ms >= existing.updated_at_ms);
+                        if replace {
+                            peers_by_id.insert(peer.peer_id.clone(), peer);
+                        }
+                    }
+                }
+            }
         }
-        let Ok(parsed) = serde_json::from_slice::<IdePeersFile>(&buf) else {
-            continue;
-        };
-        for peer in parsed.peers {
+
+        let mut merged_peers: Vec<IdePeerRecord> = peers_by_id.into_values().collect();
+        merged_peers.extend(unnamed_peers);
+        for peer in merged_peers {
             let provider = crate::engine::agent_bus::canonical_provider(&peer.provider);
             let surface = crate::engine::agent_bus::canonical_surface(&peer.surface);
             if provider != "agy" || surface != "ide" {

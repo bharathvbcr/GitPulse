@@ -2701,8 +2701,10 @@ pub(crate) fn settle_expired_delivery_notices(repo_path: &str) {
 /// [`settle_expired_delivery_notices`] on a given mailbox, which the hook already holds.
 pub(crate) fn settle_expired_delivery_notices_in(mb: &Mailbox, repo_path: &str) {
     let now = SystemTime::now();
-    mb.sweep_expired_throttled(now, Duration::from_millis(EXPIRY_SWEEP_EVERY_MS));
-    post_expired_delivery_notices(mb, repo_path, now);
+    let sweep_ran = mb.sweep_expired_throttled(now, Duration::from_millis(EXPIRY_SWEEP_EVERY_MS));
+    if mb.should_scan_expired_notices(sweep_ran) {
+        post_expired_delivery_notices(mb, repo_path, now);
+    }
 }
 
 /// The session whose mailbox should hold the notice for `from_peer`: the uuid of a
@@ -2727,6 +2729,7 @@ fn notice_recipient_session(repo_path: &str, from_peer: &str) -> Option<String> 
 fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime) {
     let notices = mb.expired_peer_notices(now);
     if notices.is_empty() {
+        mb.mark_expired_notices_empty();
         return;
     }
     let Ok(this_bus) = agent_bus::lanes_messages_path(repo_path, false) else {

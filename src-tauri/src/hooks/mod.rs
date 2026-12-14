@@ -1741,24 +1741,98 @@ struct HookPeerRecord {
     proc_start_ns: Option<u64>,
     #[serde(default)]
     proc_identity: Option<String>,
+    #[serde(default)]
+    updated_at_ms: u64,
 }
 
-/// Bounded, read-only read of `<git-common-dir>/gitpulse/lanes/peers.json`
-/// (never takes `.bus.lock`). Returns `None` if missing or unreadable so
-/// callers fail open.
+/// Bounded, read-only read of `<git-common-dir>/gitpulse/lanes/peers/*.json` merged with
+/// legacy `<git-common-dir>/gitpulse/lanes/peers.json` (never takes `.bus.lock`).
+/// Returns `None` if neither source is readable so callers fail open.
 fn read_hook_peers(root: &Path) -> Option<Vec<HookPeerRecord>> {
     const PEERS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    const PEER_FILE_MAX_BYTES: u64 = 256 * 1024;
     let common = crate::engine::git_cli::resolve_git_common_dir(root).ok()?;
-    let path = common.join("gitpulse").join("lanes").join("peers.json");
-    let file = std::fs::File::open(&path).ok()?;
-    let mut buf = Vec::new();
-    file.take(PEERS_MAX_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.is_empty() || buf.len() as u64 > PEERS_MAX_BYTES {
+    let lanes_dir = common.join("gitpulse").join("lanes");
+
+    let mut by_id: std::collections::HashMap<String, HookPeerRecord> =
+        std::collections::HashMap::new();
+    let mut unnamed: Vec<HookPeerRecord> = Vec::new();
+    let mut read_any_source = false;
+
+    // 1. Legacy `peers.json` fallback.
+    let legacy_path = lanes_dir.join("peers.json");
+    if let Ok(file) = std::fs::File::open(&legacy_path) {
+        let mut buf = Vec::new();
+        if file.take(PEERS_MAX_BYTES + 1).read_to_end(&mut buf).is_ok()
+            && !buf.is_empty()
+            && (buf.len() as u64) <= PEERS_MAX_BYTES
+        {
+            if let Ok(parsed) = serde_json::from_slice::<HookPeersFile>(&buf) {
+                read_any_source = true;
+                for peer in parsed.peers {
+                    if peer.peer_id.is_empty() {
+                        unnamed.push(peer);
+                    } else {
+                        by_id.insert(peer.peer_id.clone(), peer);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sharded `lanes/peers/*.json` (preferred over legacy on equal or newer timestamp).
+    let peers_dir = lanes_dir.join("peers");
+    if let Ok(entries) = std::fs::read_dir(&peers_dir) {
+        read_any_source = true;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            if file
+                .take(PEER_FILE_MAX_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_err()
+                || buf.is_empty()
+                || (buf.len() as u64) > PEER_FILE_MAX_BYTES
+            {
+                continue;
+            }
+            if let Ok(peer) = serde_json::from_slice::<HookPeerRecord>(&buf) {
+                if peer.peer_id.is_empty() {
+                    unnamed.push(peer);
+                } else {
+                    let replace = by_id
+                        .get(&peer.peer_id)
+                        .is_none_or(|existing| peer.updated_at_ms >= existing.updated_at_ms);
+                    if replace {
+                        by_id.insert(peer.peer_id.clone(), peer);
+                    }
+                }
+            }
+        }
+    }
+
+    if !read_any_source {
         return None;
     }
-    serde_json::from_slice::<HookPeersFile>(&buf)
-        .ok()
-        .map(|f| f.peers)
+    let mut out: Vec<HookPeerRecord> = by_id.into_values().collect();
+    out.extend(unnamed);
+    out.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    Some(out)
 }
 
 fn is_session_live_in_shared(
@@ -6061,18 +6135,50 @@ fn persist_agy_workspace_mapping(
     if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
         return;
     }
+    let session_id = input.session_id.to_ascii_lowercase();
+    let cwd = (!input.cwd.trim().is_empty()).then(|| input.cwd.trim().to_string());
+    let surface_opt = Some(surface.to_string());
+
+    // Skip `write_atomic` (and its `file.sync_all()`) when workspace metadata is unchanged.
+    const MAX_MAPPING_BYTES: u64 = 64 * 1024;
+    if let Ok(file) = std::fs::File::open(&target) {
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_MAPPING_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && !buf.is_empty()
+            && (buf.len() as u64) <= MAX_MAPPING_BYTES
+        {
+            if let Ok(existing) =
+                serde_json::from_slice::<crate::workbench::conversation::AgyWorkspaceMapping>(&buf)
+            {
+                if existing.session_id == session_id
+                    && existing.workspace_paths == workspaces
+                    && existing.cwd == cwd
+                    && existing.pid == pid
+                    && existing.proc_start_ns == proc_start_ns
+                    && existing.proc_identity == proc_identity
+                    && existing.surface == surface_opt
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     let updated_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok());
     let mapping = crate::workbench::conversation::AgyWorkspaceMapping {
-        session_id: input.session_id.to_ascii_lowercase(),
+        session_id,
         workspace_paths: workspaces,
-        cwd: (!input.cwd.trim().is_empty()).then(|| input.cwd.trim().to_string()),
+        cwd,
         pid,
         proc_start_ns,
         proc_identity,
-        surface: Some(surface.to_string()),
+        surface: surface_opt,
         updated_at_ms,
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&mapping) {
@@ -6364,6 +6470,48 @@ pub(crate) fn peer_inbox_budgeted<S: Fn() + Send + 'static>(
     })
 }
 
+/// Returns `Some(peer_id)` when the primary repo's sharded peer file is already fresh
+/// (written within `PEER_HEARTBEAT_WRITE_MIN_MS` with matching turn_state, branch,
+/// workspace_paths, and artifact_dir), allowing `peer_inbox_prepare` to check the mailbox
+/// without running fanout heartbeats.
+fn fresh_primary_peer_id(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
+    let (provider, surface) = peer_provider_and_surface(input);
+    let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
+    let term_sid = session_env();
+    let id = provider_sid.as_deref().or(term_sid.as_deref())?;
+    let candidate_id = format!("{provider}:{id}");
+    let record =
+        crate::engine::agent_bus::read_single_sharded_peer(&root.to_string_lossy(), &candidate_id)?;
+    let now = crate::engine::agent_bus::now_epoch_ms();
+    if now.saturating_sub(record.updated_at_ms)
+        >= crate::engine::agent_bus::PEER_HEARTBEAT_WRITE_MIN_MS
+    {
+        return None;
+    }
+    if record.turn_state != turn_state || record.surface != surface {
+        return None;
+    }
+    let branch = fast_head_branch(root);
+    if branch.is_some() && record.branch != branch {
+        return None;
+    }
+    if !input.transcript_path.is_empty()
+        && record.transcript_path.as_deref() != Some(input.transcript_path.as_str())
+    {
+        return None;
+    }
+    let artifact_dir =
+        (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.trim().to_string());
+    if artifact_dir.is_some() && record.artifact_dir != artifact_dir {
+        return None;
+    }
+    let workspace_paths = merged_input_workspace_paths(input);
+    if !workspace_paths.is_empty() && record.workspace_paths != workspace_paths {
+        return None;
+    }
+    Some(record.peer_id)
+}
+
 /// Phase one: reads the pending messages and renders their text. Consumes
 /// nothing and acknowledges nothing on the bus. Also reports whether this event
 /// began a fresh user turn.
@@ -6387,19 +6535,39 @@ fn peer_inbox_prepare(
         return (None, false);
     };
 
-    let reader_id = upsert_hook_peers_fanout(&root, input, "working");
-    // A sender that talks only through hooks learns that its message expired unread here: the
-    // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
-    crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
-    let fresh_user_turn = advance_turn_boundary(mailbox, input);
+    // Fast path: when the primary peer's sharded file is already fresh (<30s, unchanged
+    // turn_state/branch/workspace metadata), advance the turn boundary and check the mailbox
+    // before doing any fanout heartbeats.
+    let (reader_id, fresh_user_turn) =
+        if let Some(fresh_id) = fresh_primary_peer_id(&root, input, "working") {
+            let fresh_user_turn = advance_turn_boundary(mailbox, input);
+            crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
+            let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
+                return (None, fresh_user_turn);
+            };
+            if matches!(mailbox.has_unclaimed(&sid_key), Ok(false)) {
+                return (None, fresh_user_turn);
+            }
+            (Some(fresh_id), fresh_user_turn)
+        } else {
+            let reader_id = upsert_hook_peers_fanout(&root, input, "working");
+            // A sender that talks only through hooks learns that its message expired unread here:
+            // the notice is posted and left in its mailbox, ahead of the "anything waiting?" check.
+            crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
+            let fresh_user_turn = advance_turn_boundary(mailbox, input);
+            let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
+                return (None, fresh_user_turn);
+            };
+            // This runs on every tool call: learn that nothing is waiting without the
+            // session lock. An error falls through to the prepare, which reports it.
+            if matches!(mailbox.has_unclaimed(&sid_key), Ok(false)) {
+                return (None, fresh_user_turn);
+            }
+            (reader_id, fresh_user_turn)
+        };
     let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
         return (None, fresh_user_turn);
     };
-    // This runs on every tool call: learn that nothing is waiting without the
-    // session lock. An error falls through to the prepare, which reports it.
-    if matches!(mailbox.has_unclaimed(&sid_key), Ok(false)) {
-        return (None, fresh_user_turn);
-    }
 
     let fallback_reader = format!("{}:{sid_key}", peer_provider_and_surface(input).0);
     let reader_id = reader_id.unwrap_or(fallback_reader);
@@ -16738,6 +16906,177 @@ done
             ctx.matches("</waylode-untrusted-content>").count(),
             1,
             "{ctx}"
+        );
+    }
+
+    #[test]
+    fn read_hook_peers_merges_sharded_and_legacy_without_duplicates() {
+        let repo_dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo_dir.path());
+        let repo_str = repo_dir.path().to_string_lossy().to_string();
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo_dir.path()).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+
+        let sid_overlap = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11";
+        let sid_legacy = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa22";
+        std::fs::write(
+            lanes_dir.join("peers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "peers": [
+                    {
+                        "peer_id": format!("claude:{sid_overlap}"),
+                        "provider": "claude",
+                        "surface": "external_cli",
+                        "provider_session_id": sid_overlap,
+                        "worktree_path": repo_str,
+                        "turn_state": "idle",
+                        "updated_at_ms": 100
+                    },
+                    {
+                        "peer_id": format!("claude:{sid_legacy}"),
+                        "provider": "claude",
+                        "surface": "external_cli",
+                        "provider_session_id": sid_legacy,
+                        "worktree_path": repo_str,
+                        "turn_state": "running",
+                        "updated_at_ms": 100
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Upsert the overlapping peer into sharded `lanes/peers/` with a newer turn_state.
+        crate::engine::agent_bus::upsert_peer(
+            &repo_str,
+            crate::engine::agent_bus::PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some(sid_overlap.into()),
+                worktree_path: repo_str.clone(),
+                turn_state: Some("working".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let peers = read_hook_peers(repo_dir.path()).expect("merged hook peers");
+        assert_eq!(peers.len(), 2, "must not duplicate overlapping peer_id");
+        let overlap = peers
+            .iter()
+            .find(|p| p.peer_id == format!("claude:{sid_overlap}"))
+            .unwrap();
+        assert_eq!(overlap.turn_state, "working");
+        assert!(peers
+            .iter()
+            .any(|p| p.peer_id == format!("claude:{sid_legacy}")));
+    }
+
+    #[test]
+    fn persist_agy_workspace_mapping_skips_rewrite_when_unchanged() {
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path());
+
+        let repo_dir = crate::test_support::git_repo();
+        let repo_str = repo_dir.path().to_string_lossy().to_string();
+        let sid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+        let input = HookInput {
+            host: HostKind::Antigravity,
+            hook_event_name: "PostInvocation".to_string(),
+            session_id: sid.to_string(),
+            cwd: repo_str.clone(),
+            workspace_paths: vec![repo_str.clone()],
+            ..Default::default()
+        };
+
+        persist_agy_workspace_mapping(&input, "ide", Some(1234), Some(5678), Some("id".into()));
+        let cfg = crate::workbench::conversation::waylode_config_dir().unwrap();
+        let map_path =
+            crate::workbench::conversation::agy_workspace_mapping_path(&cfg, sid).unwrap();
+        assert!(map_path.is_file());
+
+        #[cfg(unix)]
+        let initial_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&map_path).unwrap().ino()
+        };
+
+        // Second call with identical metadata must skip write_atomic (and file.sync_all()).
+        persist_agy_workspace_mapping(&input, "ide", Some(1234), Some(5678), Some("id".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after_ino = std::fs::metadata(&map_path).unwrap().ino();
+            assert_eq!(
+                after_ino, initial_ino,
+                "unchanged AGY workspace metadata must perform zero atomic rewrites"
+            );
+        }
+
+        // Changing a workspace path must rewrite the mapping.
+        let mut changed = input.clone();
+        changed.workspace_paths.push("/tmp/extra-workspace".into());
+        persist_agy_workspace_mapping(&changed, "ide", Some(1234), Some(5678), Some("id".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let changed_ino = std::fs::metadata(&map_path).unwrap().ino();
+            assert_ne!(
+                changed_ino, initial_ino,
+                "changed AGY workspace metadata must rewrite the mapping"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_inbox_prepare_fast_path_skips_fanout_when_primary_peer_is_fresh() {
+        let repo_a = crate::test_support::git_repo();
+        let repo_b = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo_a.path());
+        crate::test_support::trust_repo(repo_b.path());
+        let repo_a_str = repo_a.path().to_string_lossy().to_string();
+        let repo_b_str = repo_b.path().to_string_lossy().to_string();
+
+        let mb_dir = tempfile::tempdir().unwrap();
+        let mailbox = crate::agent_mailbox::Mailbox::new(mb_dir.path().to_path_buf());
+        let sid = "cccccccc-cccc-4ccc-8ccc-cccccccccc01";
+
+        let input = HookInput {
+            host: HostKind::Claude,
+            hook_event_name: "PostToolUse".to_string(),
+            session_id: sid.to_string(),
+            cwd: repo_a_str.clone(),
+            workspace_paths: vec![repo_a_str.clone(), repo_b_str.clone()],
+            ..Default::default()
+        };
+
+        // Cold start: primary peer file does not exist -> fans out to both repo_a and repo_b.
+        let (ready, _) = peer_inbox_prepare(&mailbox, &input, &|| {});
+        assert!(ready.is_none());
+        let peers_b = crate::engine::agent_bus::list_stored_peers(&repo_b_str).unwrap();
+        assert_eq!(peers_b.len(), 1);
+
+        // Remove repo_b's peer file to observe whether a warm hook skips fanout.
+        crate::engine::agent_bus::deregister_peer(&repo_b_str, &peers_b[0].peer_id).unwrap();
+        assert!(crate::engine::agent_bus::list_stored_peers(&repo_b_str)
+            .unwrap()
+            .is_empty());
+
+        // Warm hook within <30s with unchanged metadata: primary peer file in repo_a is fresh,
+        // so peer_inbox_prepare checks mailbox without running fanout to repo_b!
+        let (ready2, _) = peer_inbox_prepare(&mailbox, &input, &|| {});
+        assert!(ready2.is_none());
+        assert!(
+            crate::engine::agent_bus::list_stored_peers(&repo_b_str)
+                .unwrap()
+                .is_empty(),
+            "warm peer_inbox_prepare must skip fanout when primary peer file is fresh"
         );
     }
 }

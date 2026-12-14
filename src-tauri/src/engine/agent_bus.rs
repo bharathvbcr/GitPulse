@@ -58,7 +58,7 @@ pub const DEFAULT_MAX_HOPS: u32 = 6;
 pub const MAX_ODB_RADAR_PAIRS: usize = 32;
 pub const MAX_RADAR_CONFLICTS_PER_LAYER: usize = 128;
 pub const LANE_CLAIM_TTL_MS: u64 = 4 * 60 * 60 * 1000;
-const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
+pub(crate) const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
 const STALE_LANE_TEMP_AGE: Duration = Duration::from_secs(60);
 const RADAR_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const RADAR_OVERLAY_BUDGET: Duration = Duration::from_secs(10);
@@ -75,6 +75,8 @@ const MESSAGES_FILE_CAP: u64 = 8 * 1024 * 1024;
 /// that counted body bytes, not stored bytes) can be compacted instead of failing forever.
 const MESSAGES_WRITE_CEILING: u64 = 4 * MESSAGES_FILE_CAP;
 const PEERS_FILE: &str = "peers.json";
+const PEERS_DIR: &str = "peers";
+const PEER_FILE_MAX_BYTES: u64 = 256 * 1024;
 const AGENT_BUS_SCHEMA_VERSION: u32 = 1;
 
 fn default_bus_schema_version() -> u32 {
@@ -293,6 +295,15 @@ impl Default for PeersState {
             peers: Vec::new(),
         }
     }
+}
+
+/// On-disk envelope for a single sharded peer file in `<lanes_dir>/peers/<sanitized_peer_id>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPeerFile {
+    #[serde(default = "default_bus_schema_version")]
+    version: u32,
+    #[serde(flatten)]
+    peer: PeerRecord,
 }
 
 /// Reconciled peer view combining `peers.json` with live OS/lock/transcript truth.
@@ -1843,17 +1854,16 @@ pub fn register_or_update_lane_with_owner(
     with_bus_lock(&lanes_dir, true, || {
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         let now = now_epoch_ms();
         state.lanes = filter_live_lanes_with_peers(
             std::mem::take(&mut state.lanes),
-            &peers_state.peers,
+            &peers,
             now,
             &resolve_live_sessions_for_lanes,
         );
 
-        let peer_owner = resolve_lane_owner_from_peers(&peers_state.peers, &agent);
+        let peer_owner = resolve_lane_owner_from_peers(&peers, &agent);
         let (bound_pid, bound_start, bound_identity) =
             bind_lane_owner(owner_pid, owner_proc_start_ns, &peer_owner);
         let bound_sid = explicit_sid.or(peer_owner.session_id);
@@ -1935,15 +1945,14 @@ pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandErro
             return Ok(false);
         }
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         let before = state.lanes.len();
         state.lanes.retain(|l| l.agent_id != agent);
         let removed_target = state.lanes.len() != before;
         let after_target = state.lanes.len();
         state.lanes = filter_live_lanes_with_peers(
             std::mem::take(&mut state.lanes),
-            &peers_state.peers,
+            &peers,
             now_epoch_ms(),
             &resolve_live_sessions_for_lanes,
         );
@@ -1990,8 +1999,7 @@ pub(crate) fn release_lanes_matching(
             return Ok(0);
         }
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         let before = state.lanes.len();
         state.lanes.retain(|lane| {
             if let Some(target_branch) = branch_clean {
@@ -2014,7 +2022,7 @@ pub(crate) fn release_lanes_matching(
         let after_match = state.lanes.len();
         state.lanes = filter_live_lanes_with_peers(
             std::mem::take(&mut state.lanes),
-            &peers_state.peers,
+            &peers,
             now_epoch_ms(),
             &resolve_live_sessions_for_lanes,
         );
@@ -2040,12 +2048,11 @@ pub fn expire_dead_owner_lanes(repo_path: &str) -> Result<Vec<String>, CommandEr
             return Ok(Vec::new());
         }
         let state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         let before_ids: Vec<String> = state.lanes.iter().map(|l| l.agent_id.clone()).collect();
         let filtered = filter_live_lanes_with_peers(
             state.lanes,
-            &peers_state.peers,
+            &peers,
             now_epoch_ms(),
             &resolve_live_sessions_for_lanes,
         );
@@ -2226,9 +2233,8 @@ pub(crate) fn list_live_lanes_at(
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let (lanes, peers) = with_bus_lock(&lanes_dir, false, || {
         let state: ClaimsState = read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        Ok((state.lanes, peers_state.peers))
+        let peers = read_merged_peers(&lanes_dir)?;
+        Ok((state.lanes, peers))
     })?;
     Ok(filter_live_lanes_with_peers(
         lanes,
@@ -2282,16 +2288,16 @@ fn transfer_lanes_claims_locked(
 ) -> Result<BusClaimTransferOutcome, CommandError> {
     let claims_path = lanes_dir.join(CLAIMS_FILE);
     let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
-    let peers_state: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+    let peers = read_merged_peers(lanes_dir)?;
     state.lanes = filter_live_lanes_with_peers(
         std::mem::take(&mut state.lanes),
-        &peers_state.peers,
+        &peers,
         now,
         &resolve_live_sessions_for_lanes,
     );
 
-    let from_record = find_peer_for_selector(&peers_state.peers, from_peer);
-    let to_record = find_peer_for_selector(&peers_state.peers, to_peer);
+    let from_record = find_peer_for_selector(&peers, from_peer);
+    let to_record = find_peer_for_selector(&peers, to_peer);
 
     let from_idx = state
         .lanes
@@ -2377,7 +2383,7 @@ fn transfer_lanes_claims_locked(
         start_ns: to_start,
         identity: to_identity,
         session_id: to_sid,
-    } = resolve_lane_owner_from_peers(&peers_state.peers, to_peer);
+    } = resolve_lane_owner_from_peers(&peers, to_peer);
     let to_agent_id = to_record
         .map(|r| r.peer_id.clone())
         .unwrap_or_else(|| to_peer.to_string());
@@ -3760,9 +3766,8 @@ pub fn ack_messages(
                 CommandError::from(format!("cannot stat {}: {e}", messages_path.display()))
             })?
             .len();
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers_state.peers);
+        let peers = read_merged_peers(&lanes_dir)?;
+        let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers);
 
         let mut updated = 0usize;
         let mut acked_msg_ids: BTreeSet<String> = BTreeSet::new();
@@ -3926,11 +3931,10 @@ pub fn get_delivery_receipts(
     with_bus_lock(&lanes_dir, false, || {
         let state: ReceiptsState =
             read_json_bounded(&lanes_dir.join(RECEIPTS_FILE), 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         let peer_aliases = peer_filter
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers));
         let mut out: Vec<PeerDeliveryReceipt> = state
             .receipts
             .into_iter()
@@ -3984,9 +3988,8 @@ pub fn read_messages_for_peer(
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let aliases = expand_peer_aliases(&raw_aliases, &peers_state.peers);
+        let peers = read_merged_peers(&lanes_dir)?;
+        let aliases = expand_peer_aliases(&raw_aliases, &peers);
         let latest_seq = state.next_seq;
         let filtered: Vec<AgentBusMessage> = state
             .messages
@@ -4433,146 +4436,404 @@ fn upsert_peer_checked(
         .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let outcome = with_bus_lock(&lanes_dir, true, || {
-        let peers_path = lanes_dir.join(PEERS_FILE);
-        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
-        let now = now_epoch_ms();
+    ensure_private_lanes_dir(&lanes_dir, true)?;
+    let peers_dir = lanes_dir.join(PEERS_DIR);
+    ensure_private_lanes_dir(&peers_dir, true)?;
 
-        let matches_update = |p: &PeerRecord| {
-            p.peer_id == derived_peer_id
-                || (provider_sid.is_some() && p.provider_session_id == provider_sid)
-                || (term_sid.is_some()
-                    && provider_sid.is_none()
-                    && p.terminal_session_id == term_sid
-                    && providers_match(&p.provider, &provider))
+    let now = now_epoch_ms();
+    let matches_update = |p: &PeerRecord| {
+        p.peer_id == derived_peer_id
+            || (provider_sid.is_some() && p.provider_session_id == provider_sid)
+            || (term_sid.is_some()
+                && provider_sid.is_none()
+                && p.terminal_session_id == term_sid
+                && providers_match(&p.provider, &provider))
+    };
+
+    let target_path = peer_file_path(&lanes_dir, &derived_peer_id);
+    let direct_sharded = read_single_peer_file(&target_path)?;
+
+    let (existing, from_sharded) = if let Some(w) = writer {
+        // Every record the update matches by any key is checked, not just the one that is
+        // merged: a role record that sorts first must not shield a bound one.
+        let all_peers = read_merged_peers(&lanes_dir)?;
+        let matched: Vec<&PeerRecord> = all_peers.iter().filter(|p| matches_update(p)).collect();
+        let binds = PeerBinding {
+            session: provider_sid.is_some(),
+            terminal: term_sid.is_some(),
+            run: run_id.is_some(),
+            process: update.pid.is_some() || update.proc_start_ns.is_some(),
         };
-        let existing_idx = state.peers.iter().position(matches_update);
+        if let Some(refusal) = peer_write_refusal(
+            w,
+            &matched,
+            provider_sid.as_deref(),
+            binds,
+            update.auto_wake,
+        ) {
+            return Err(refusal);
+        }
+        let existing = matched.into_iter().next().cloned();
+        let is_sharded = existing
+            .as_ref()
+            .is_some_and(|p| p.peer_id == derived_peer_id && direct_sharded.is_some());
+        (existing, is_sharded)
+    } else if let Some(prev) = direct_sharded {
+        // Warm heartbeat fast path: read only the target peer's sharded file, zero locks.
+        (Some(prev), true)
+    } else {
+        // Cold start or upgrade from legacy `peers.json`: check merged peers for cross-key match.
+        let all_peers = read_merged_peers(&lanes_dir)?;
+        let existing = all_peers.into_iter().find(matches_update);
+        (existing, false)
+    };
 
-        if let Some(w) = writer {
-            // Every record the update matches by any key is checked, not just the one that is
-            // merged: a role record that sorts first must not shield a bound one.
-            let matched: Vec<&PeerRecord> =
-                state.peers.iter().filter(|p| matches_update(p)).collect();
-            let binds = PeerBinding {
-                session: provider_sid.is_some(),
-                terminal: term_sid.is_some(),
-                run: run_id.is_some(),
-                process: update.pid.is_some() || update.proc_start_ns.is_some(),
-            };
-            if let Some(refusal) = peer_write_refusal(
-                w,
-                &matched,
-                provider_sid.as_deref(),
-                binds,
-                update.auto_wake,
-            ) {
-                return Ok(Err(refusal));
+    let (record, old_peer_id_to_remove) = if let Some(prev) = existing {
+        let merged_peer_id = if update.peer_id.is_some() || provider_sid.is_some() {
+            derived_peer_id.clone()
+        } else {
+            prev.peer_id.clone()
+        };
+        let merged_wt = if explicit_wt.is_empty() && !prev.worktree_path.trim().is_empty() {
+            prev.worktree_path.clone()
+        } else {
+            worktree_clean
+        };
+        let next = PeerRecord {
+            peer_id: merged_peer_id,
+            provider: provider.clone(),
+            surface: if update.surface.trim().is_empty() {
+                prev.surface.clone()
+            } else {
+                surface
+            },
+            provider_session_id: provider_sid.or_else(|| prev.provider_session_id.clone()),
+            terminal_session_id: term_sid.or_else(|| prev.terminal_session_id.clone()),
+            run_id: run_id.or_else(|| prev.run_id.clone()),
+            worktree_path: merged_wt,
+            branch: branch.or_else(|| prev.branch.clone()),
+            role: role.or_else(|| prev.role.clone()),
+            turn_state: if update.turn_state.is_some() {
+                turn_state
+            } else {
+                prev.turn_state.clone()
+            },
+            auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
+            pid: update.pid.or(prev.pid),
+            proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
+            proc_identity: merged_proc_identity(&prev, &update),
+            transcript_path: transcript_path.or_else(|| prev.transcript_path.clone()),
+            skills: prev.skills.clone(),
+            status_note: prev.status_note.clone(),
+            updated_at_ms: now,
+            capabilities: rich.capabilities.or_else(|| prev.capabilities.clone()),
+            model: model.or_else(|| prev.model.clone()),
+            availability: availability.or_else(|| prev.availability.clone()),
+            current_task_id: current_task_id.or_else(|| prev.current_task_id.clone()),
+            current_task_summary: current_task_summary
+                .or_else(|| prev.current_task_summary.clone()),
+            workspace_paths: workspace_paths.unwrap_or_else(|| prev.workspace_paths.clone()),
+            artifact_dir: artifact_dir.or_else(|| prev.artifact_dir.clone()),
+        };
+        let mut next_cmp = next.clone();
+        next_cmp.updated_at_ms = prev.updated_at_ms;
+        if from_sharded
+            && next_cmp == prev
+            && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
+        {
+            return Ok(prev);
+        }
+        let renamed_from = (next.peer_id != prev.peer_id).then_some(prev.peer_id);
+        (next, renamed_from)
+    } else {
+        let next = PeerRecord {
+            peer_id: derived_peer_id,
+            provider,
+            surface,
+            provider_session_id: provider_sid,
+            terminal_session_id: term_sid,
+            run_id,
+            worktree_path: worktree_clean,
+            branch,
+            role,
+            turn_state,
+            auto_wake: update.auto_wake.unwrap_or(false),
+            pid: update.pid,
+            proc_start_ns: update.proc_start_ns,
+            proc_identity: update.proc_identity.clone(),
+            transcript_path,
+            skills: Vec::new(),
+            status_note: None,
+            updated_at_ms: now,
+            capabilities: rich.capabilities,
+            model,
+            availability,
+            current_task_id,
+            current_task_summary,
+            workspace_paths: workspace_paths.unwrap_or_default(),
+            artifact_dir,
+        };
+        (next, None)
+    };
+
+    let final_path = peer_file_path(&lanes_dir, &record.peer_id);
+    write_single_peer_file(&final_path, &record)?;
+    if let Some(old_id) = old_peer_id_to_remove {
+        let old_path = peer_file_path(&lanes_dir, &old_id);
+        if old_path != final_path {
+            let _ = fs::remove_file(&old_path);
+        }
+    }
+    Ok(record)
+}
+
+/// Strictly sanitizes `peer_id` into a collision-free, cross-platform filename
+/// (`<safe_prefix>-<16-hex-sha256>.json`) under `lanes/peers/`.
+///
+/// Prevents path traversal, illegal Windows characters (`:`, `/`, `\`, etc.),
+/// Windows reserved device names, and case-insensitive filesystem collisions.
+pub(crate) fn sanitized_peer_file_name(peer_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut prefix = String::with_capacity(48);
+    let mut prev_underscore = false;
+    for ch in peer_id.chars() {
+        if prefix.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            prefix.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if (ch == '-' || ch == '_') && !prefix.is_empty() && !prev_underscore {
+            prefix.push(ch);
+            prev_underscore = ch == '_';
+        } else if !prefix.is_empty() && !prev_underscore {
+            prefix.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = prefix.trim_matches(|c| c == '_' || c == '-');
+    let safe_prefix = if trimmed.is_empty() { "peer" } else { trimmed };
+
+    let digest = Sha256::digest(peer_id.as_bytes());
+    let mut hash_hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hash_hex, "{byte:02x}");
+    }
+    format!("{safe_prefix}-{hash_hex}.json")
+}
+
+/// Returns `<lanes_dir>/peers/<sanitized_peer_id>.json`.
+pub(crate) fn peer_file_path(lanes_dir: &Path, peer_id: &str) -> PathBuf {
+    lanes_dir
+        .join(PEERS_DIR)
+        .join(sanitized_peer_file_name(peer_id))
+}
+
+fn write_single_peer_file(path: &Path, record: &PeerRecord) -> Result<(), CommandError> {
+    let wrapped = StoredPeerFile {
+        version: AGENT_BUS_SCHEMA_VERSION,
+        peer: record.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&wrapped).map_err(|e| {
+        CommandError::from(format!("cannot serialize peer {}: {e}", record.peer_id))
+    })?;
+    write_ephemeral_atomic(path, &bytes)
+        .map_err(|e| CommandError::from(format!("cannot write {}: {e}", path.display())))
+}
+
+fn read_single_peer_file(path: &Path) -> Result<Option<PeerRecord>, CommandError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(None);
             }
         }
-
-        let record = if let Some(idx) = existing_idx {
-            let prev = &state.peers[idx];
-            let merged_peer_id = if update.peer_id.is_some() || provider_sid.is_some() {
-                derived_peer_id.clone()
-            } else {
-                prev.peer_id.clone()
-            };
-            let merged_wt = if explicit_wt.is_empty() && !prev.worktree_path.trim().is_empty() {
-                prev.worktree_path.clone()
-            } else {
-                worktree_clean
-            };
-            let next = PeerRecord {
-                peer_id: merged_peer_id,
-                provider: provider.clone(),
-                surface: if update.surface.trim().is_empty() {
-                    prev.surface.clone()
-                } else {
-                    surface
-                },
-                provider_session_id: provider_sid.or_else(|| prev.provider_session_id.clone()),
-                terminal_session_id: term_sid.or_else(|| prev.terminal_session_id.clone()),
-                run_id: run_id.or_else(|| prev.run_id.clone()),
-                worktree_path: merged_wt,
-                branch: branch.or_else(|| prev.branch.clone()),
-                role: role.or_else(|| prev.role.clone()),
-                turn_state: if update.turn_state.is_some() {
-                    turn_state
-                } else {
-                    prev.turn_state.clone()
-                },
-                auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
-                pid: update.pid.or(prev.pid),
-                proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
-                proc_identity: merged_proc_identity(prev, &update),
-                transcript_path: transcript_path.or_else(|| prev.transcript_path.clone()),
-                skills: prev.skills.clone(),
-                status_note: prev.status_note.clone(),
-                updated_at_ms: now,
-                capabilities: rich.capabilities.or_else(|| prev.capabilities.clone()),
-                model: model.or_else(|| prev.model.clone()),
-                availability: availability.or_else(|| prev.availability.clone()),
-                current_task_id: current_task_id.or_else(|| prev.current_task_id.clone()),
-                current_task_summary: current_task_summary
-                    .or_else(|| prev.current_task_summary.clone()),
-                workspace_paths: workspace_paths.unwrap_or_else(|| prev.workspace_paths.clone()),
-                artifact_dir: artifact_dir.or_else(|| prev.artifact_dir.clone()),
-            };
-            let mut next_cmp = next.clone();
-            next_cmp.updated_at_ms = prev.updated_at_ms;
-            if &next_cmp == prev
-                && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
-            {
-                return Ok(Ok(prev.clone()));
-            }
-            state.peers[idx] = next.clone();
-            next
-        } else {
-            if state.peers.len() >= MAX_PEER_RECORDS {
-                state.peers.sort_by_key(|p| p.updated_at_ms);
-                state.peers.remove(0);
-            }
-            let next = PeerRecord {
-                peer_id: derived_peer_id,
-                provider,
-                surface,
-                provider_session_id: provider_sid,
-                terminal_session_id: term_sid,
-                run_id,
-                worktree_path: worktree_clean,
-                branch,
-                role,
-                turn_state,
-                auto_wake: update.auto_wake.unwrap_or(false),
-                pid: update.pid,
-                proc_start_ns: update.proc_start_ns,
-                proc_identity: update.proc_identity.clone(),
-                transcript_path,
-                skills: Vec::new(),
-                status_note: None,
-                updated_at_ms: now,
-                capabilities: rich.capabilities,
-                model,
-                availability,
-                current_task_id,
-                current_task_summary,
-                workspace_paths: workspace_paths.unwrap_or_default(),
-                artifact_dir,
-            };
-            state.peers.push(next.clone());
-            next
-        };
-
-        prune_dead_peers(&mut state.peers, &record.peer_id, now, &peer_provably_dead);
-        state.peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
-        write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
-            CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
-        })?;
-        Ok(Ok(record))
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CommandError::from(format!(
+                "cannot inspect {}: {e}",
+                path.display()
+            )));
+        }
+    }
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CommandError::from(format!(
+                "cannot open {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut buf = Vec::new();
+    file.take(PEER_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| CommandError::from(format!("cannot read {}: {e}", path.display())))?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf.len() as u64 > PEER_FILE_MAX_BYTES {
+        return Err(CommandError::from(format!(
+            "coordination state {} exceeds {} byte cap",
+            path.display(),
+            PEER_FILE_MAX_BYTES
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| {
+        CommandError::from(format!(
+            "corrupt coordination state {}: {e}",
+            path.display()
+        ))
     })?;
-    outcome
+    check_bus_schema_version(&value, path, "")?;
+    let stored: StoredPeerFile = serde_json::from_value(value).map_err(|e| {
+        CommandError::from(format!(
+            "corrupt coordination state {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(stored.peer))
+}
+
+/// Fast single-file read of one sharded peer record (zero locks, zero directory scans).
+pub(crate) fn read_single_sharded_peer(repo_path: &str, peer_id: &str) -> Option<PeerRecord> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path).ok()?;
+    let path = peer_file_path(&lanes_dir, peer_id);
+    read_single_peer_file(&path).ok().flatten()
+}
+
+fn read_sharded_peer_entries(lanes_dir: &Path) -> Result<Vec<(PathBuf, PeerRecord)>, CommandError> {
+    ensure_private_lanes_dir(lanes_dir, false)?;
+    let peers_dir = lanes_dir.join(PEERS_DIR);
+    ensure_private_lanes_dir(&peers_dir, false)?;
+    let entries = match fs::read_dir(&peers_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CommandError::from(format!(
+                "cannot read {}: {e}",
+                peers_dir.display()
+            )));
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        match read_single_peer_file(&path) {
+            Ok(Some(peer)) => out.push((path, peer)),
+            Ok(None) => {}
+            Err(err) if err.message().contains("newer than this build supports") => {
+                return Err(err);
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "agent_bus",
+                    "skipping unreadable peer file {}: {}",
+                    path.display(),
+                    err.message()
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn merge_legacy_and_sharded_peers(
+    legacy: Vec<PeerRecord>,
+    sharded: Vec<PeerRecord>,
+) -> Vec<PeerRecord> {
+    let mut by_id: HashMap<String, PeerRecord> =
+        HashMap::with_capacity(legacy.len() + sharded.len());
+    for peer in legacy {
+        by_id.insert(peer.peer_id.clone(), peer);
+    }
+    for peer in sharded {
+        let replace = by_id
+            .get(&peer.peer_id)
+            .is_none_or(|existing| peer.updated_at_ms >= existing.updated_at_ms);
+        if replace {
+            by_id.insert(peer.peer_id.clone(), peer);
+        }
+    }
+    let mut merged: Vec<PeerRecord> = by_id.into_values().collect();
+    merged.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    merged
+}
+
+/// Reads peers from `<lanes_dir>/peers/*.json` merged with legacy `<lanes_dir>/peers.json`
+/// without acquiring `.bus.lock`. Deduplicates by `peer_id` (preferring sharded / newer records).
+fn read_merged_peers(lanes_dir: &Path) -> Result<Vec<PeerRecord>, CommandError> {
+    ensure_private_lanes_dir(lanes_dir, false)?;
+    let legacy: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+    let sharded = read_sharded_peer_entries(lanes_dir)?
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    Ok(merge_legacy_and_sharded_peers(legacy.peers, sharded))
+}
+
+/// Reads merged peers and lazily prunes provably dead sharded peer files older than
+/// [`PEER_PRUNE_AFTER_MS`] as well as excess sharded files beyond [`MAX_PEER_RECORDS`],
+/// plus stale `.tmp` files in `lanes/peers/`, all without acquiring `.bus.lock`.
+fn read_and_prune_peers_lazy(lanes_dir: &Path, now: u64) -> Result<Vec<PeerRecord>, CommandError> {
+    ensure_private_lanes_dir(lanes_dir, false)?;
+    let legacy: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+    let peers_dir = lanes_dir.join(PEERS_DIR);
+    if peers_dir.is_dir() {
+        sweep_stale_lane_temps(&peers_dir);
+    }
+    let sharded_entries = read_sharded_peer_entries(lanes_dir)?;
+    if sharded_entries.is_empty() {
+        return Ok(merge_legacy_and_sharded_peers(legacy.peers, Vec::new()));
+    }
+
+    let mut path_by_id: HashMap<String, PathBuf> = HashMap::with_capacity(sharded_entries.len());
+    let mut sharded_peers: Vec<PeerRecord> = Vec::with_capacity(sharded_entries.len());
+    for (path, peer) in sharded_entries {
+        if let Some(old_path) = path_by_id.insert(peer.peer_id.clone(), path) {
+            let _ = fs::remove_file(old_path);
+        }
+        sharded_peers.push(peer);
+    }
+    sharded_peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+
+    let before_ids: HashSet<String> = sharded_peers.iter().map(|p| p.peer_id.clone()).collect();
+    prune_dead_peers(&mut sharded_peers, "", now, &peer_provably_dead);
+    let after_prune_ids: HashSet<&str> = sharded_peers.iter().map(|p| p.peer_id.as_str()).collect();
+    for id in &before_ids {
+        if !after_prune_ids.contains(id.as_str()) {
+            if let Some(path) = path_by_id.remove(id) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    if sharded_peers.len() > MAX_PEER_RECORDS {
+        sharded_peers.sort_by_key(|p| p.updated_at_ms);
+        let excess = sharded_peers.len() - MAX_PEER_RECORDS;
+        for dropped in sharded_peers.drain(..excess) {
+            if let Some(path) = path_by_id.remove(&dropped.peer_id) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    Ok(merge_legacy_and_sharded_peers(legacy.peers, sharded_peers))
 }
 
 /// Most capability tokens a peer may advertise.
@@ -4676,9 +4937,8 @@ impl PeerPresence {
     }
 }
 
-/// Applies a presence update (sanitized here) to the record `peer_id`, under the bus lock, and
-/// returns the record. `PeerUpsert` stays as it is so no existing caller changes; a
-/// registration that carries presence upserts first and then calls this.
+/// Applies a presence update (sanitized here) to the record `peer_id` in its per-peer atomic
+/// file (with fallback from legacy `peers.json`), and returns the record.
 pub fn update_peer_presence(
     repo_path: &str,
     peer_id: &str,
@@ -4686,47 +4946,46 @@ pub fn update_peer_presence(
 ) -> Result<PeerRecord, CommandError> {
     let presence = presence.sanitized()?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, true, || {
-        let peers_path = lanes_dir.join(PEERS_FILE);
-        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
-        let Some(record) = state.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
-            return Err(CommandError::from(format!(
-                "peer_not_found: no registered peer '{peer_id}'"
-            )));
-        };
-        let before = record.clone();
-        if let Some(model) = presence.model.clone() {
-            record.model = (!model.is_empty()).then_some(model);
-        }
-        if let Some(skills) = presence.skills.clone() {
-            record.skills = skills;
-        }
-        if let Some(note) = presence.status_note.clone() {
-            record.status_note = (!note.is_empty()).then_some(note);
-        }
-        if *record == before {
-            return Ok(before);
-        }
-        record.updated_at_ms = now_epoch_ms();
-        let updated = record.clone();
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
-        write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
-            CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
-        })?;
-        Ok(updated)
-    })
+    ensure_private_lanes_dir(&lanes_dir, true)?;
+    let peers_dir = lanes_dir.join(PEERS_DIR);
+    ensure_private_lanes_dir(&peers_dir, true)?;
+
+    let peer_path = peer_file_path(&lanes_dir, peer_id);
+    let existing = match read_single_peer_file(&peer_path)? {
+        Some(record) => Some(record),
+        None => read_merged_peers(&lanes_dir)?
+            .into_iter()
+            .find(|p| p.peer_id == peer_id),
+    };
+    let Some(mut record) = existing else {
+        return Err(CommandError::from(format!(
+            "peer_not_found: no registered peer '{peer_id}'"
+        )));
+    };
+    let before = record.clone();
+    if let Some(model) = presence.model.clone() {
+        record.model = (!model.is_empty()).then_some(model);
+    }
+    if let Some(skills) = presence.skills.clone() {
+        record.skills = skills;
+    }
+    if let Some(note) = presence.status_note.clone() {
+        record.status_note = (!note.is_empty()).then_some(note);
+    }
+    if record == before {
+        return Ok(before);
+    }
+    record.updated_at_ms = now_epoch_ms();
+    write_single_peer_file(&peer_path, &record)?;
+    Ok(record)
 }
 
-/// The records in `peers.json` exactly as stored: no liveness reconciliation and no
-/// process-scanned sessions, so a caller can tell a hook- or tool-registered peer from one that
-/// only a scan found. Read-only and cheap.
+/// The stored peer records merged from `lanes/peers/*.json` and legacy `lanes/peers.json`:
+/// no liveness reconciliation and no process-scanned sessions. Lazily prunes dead/excess
+/// sharded peer files without acquiring `.bus.lock`.
 pub fn list_stored_peers(repo_path: &str) -> Result<Vec<PeerRecord>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let state: PeersState = with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
-    })?;
-    Ok(state.peers)
+    read_and_prune_peers_lazy(&lanes_dir, now_epoch_ms())
 }
 
 /// Posts the notice that a message the sender addressed was never read: a row of kind
@@ -4884,26 +5143,22 @@ pub fn upsert_peer_as(
     )
 }
 
-/// Returns `provider_session_id` recorded in `peers.json` for `run_id` when present.
+/// Returns `provider_session_id` recorded for `run_id` when present.
 pub(crate) fn peer_session_id_for_run(repo_path: &str, run_id: &str) -> Option<String> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path).ok()?;
-    let peers_path = lanes_dir.join(PEERS_FILE);
-    let state: PeersState = match with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&peers_path, 4 * 1024 * 1024)
-    }) {
-        Ok(state) => state,
+    let peers = match read_merged_peers(&lanes_dir) {
+        Ok(peers) => peers,
         Err(err) => {
             log::warn!(
                 target: "agent_bus",
-                "peer_session_id_for_run could not read {}: {}",
-                peers_path.display(),
+                "peer_session_id_for_run could not read peers in {}: {}",
+                lanes_dir.display(),
                 err.message()
             );
             return None;
         }
     };
-    state
-        .peers
+    peers
         .into_iter()
         .filter(|p| p.run_id.as_deref() == Some(run_id))
         .max_by_key(|p| p.updated_at_ms)
@@ -4937,72 +5192,92 @@ fn deregister_peer_checked(
     let clean = sanitize_token("peer_id", selector, 128)?;
     let clean_lower = clean.to_ascii_lowercase();
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let outcome = with_bus_lock(&lanes_dir, true, || {
-        let peers_path = lanes_dir.join(PEERS_FILE);
-        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
-        let matches_selector = |p: &PeerRecord| {
-            p.peer_id == clean
-                || p.provider_session_id
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&clean_lower))
-                || p.terminal_session_id.as_deref() == Some(clean.as_str())
-                || p.run_id.as_deref() == Some(clean.as_str())
-        };
-        if let Some(w) = writer {
-            let matched: Vec<&PeerRecord> =
-                state.peers.iter().filter(|p| matches_selector(p)).collect();
-            match w {
-                PeerWriter::Person => {}
-                PeerWriter::Session {
-                    provider_session_id,
-                } => {
-                    let me = provider_session_id.trim().to_ascii_lowercase();
-                    if uuid_suffix_if_canonical(&clean).is_some_and(|u| u != me) {
-                        return Ok(Err(PeerWriteError::SessionMismatch));
-                    }
-                    if let Some(foreign) = matched.iter().find(|p| {
-                        p.provider_session_id
-                            .as_deref()
-                            .is_some_and(|owner| owner != me)
-                    }) {
-                        return Ok(Err(PeerWriteError::OwnedByAnotherSession {
-                            peer_id: foreign.peer_id.clone(),
-                        }));
-                    }
+    ensure_private_lanes_dir(&lanes_dir, false)?;
+    let matches_selector = |p: &PeerRecord| {
+        p.peer_id == clean
+            || p.provider_session_id
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&clean_lower))
+            || p.terminal_session_id.as_deref() == Some(clean.as_str())
+            || p.run_id.as_deref() == Some(clean.as_str())
+    };
+
+    let sharded = read_sharded_peer_entries(&lanes_dir)?;
+    let legacy_path = lanes_dir.join(PEERS_FILE);
+    let legacy_state: PeersState = read_json_bounded(&legacy_path, 4 * 1024 * 1024)?;
+
+    if let Some(w) = writer {
+        let all_peers = merge_legacy_and_sharded_peers(
+            legacy_state.peers.clone(),
+            sharded.iter().map(|(_, p)| p.clone()).collect(),
+        );
+        let matched: Vec<&PeerRecord> = all_peers.iter().filter(|p| matches_selector(p)).collect();
+        match w {
+            PeerWriter::Person => {}
+            PeerWriter::Session {
+                provider_session_id,
+            } => {
+                let me = provider_session_id.trim().to_ascii_lowercase();
+                if uuid_suffix_if_canonical(&clean).is_some_and(|u| u != me) {
+                    return Err(PeerWriteError::SessionMismatch);
                 }
-                PeerWriter::Unproven => {
-                    if let Some(foreign) = matched.iter().find(|p| p.provider_session_id.is_some())
-                    {
-                        return Ok(Err(PeerWriteError::OwnedByAnotherSession {
-                            peer_id: foreign.peer_id.clone(),
-                        }));
-                    }
+                if let Some(foreign) = matched.iter().find(|p| {
+                    p.provider_session_id
+                        .as_deref()
+                        .is_some_and(|owner| owner != me)
+                }) {
+                    return Err(PeerWriteError::OwnedByAnotherSession {
+                        peer_id: foreign.peer_id.clone(),
+                    });
+                }
+            }
+            PeerWriter::Unproven => {
+                if let Some(foreign) = matched.iter().find(|p| p.provider_session_id.is_some()) {
+                    return Err(PeerWriteError::OwnedByAnotherSession {
+                        peer_id: foreign.peer_id.clone(),
+                    });
                 }
             }
         }
-        let mut removed = Vec::new();
-        state.peers.retain(|p| {
-            if matches_selector(p) {
-                removed.push(p.peer_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if !removed.is_empty() {
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
-            write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
-                CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
-            })?;
+    }
+
+    let mut removed_set = BTreeSet::new();
+    for (path, peer) in sharded {
+        if matches_selector(&peer) {
+            let _ = fs::remove_file(&path);
+            removed_set.insert(peer.peer_id);
         }
-        Ok(Ok(removed))
-    })?;
-    outcome
+    }
+
+    if legacy_path.is_file() && legacy_state.peers.iter().any(matches_selector) {
+        let legacy_removed = with_bus_lock(&lanes_dir, true, || {
+            let mut state: PeersState = read_json_bounded(&legacy_path, 4 * 1024 * 1024)?;
+            let mut rem = Vec::new();
+            state.peers.retain(|p| {
+                if matches_selector(p) {
+                    rem.push(p.peer_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !rem.is_empty() {
+                let bytes = serde_json::to_vec_pretty(&state)
+                    .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
+                write_ephemeral_atomic(&legacy_path, &bytes).map_err(|e| {
+                    CommandError::from(format!("cannot write {}: {e}", legacy_path.display()))
+                })?;
+            }
+            Ok(rem)
+        })?;
+        removed_set.extend(legacy_removed);
+    }
+
+    Ok(removed_set.into_iter().collect())
 }
 
 /// Checks Verdict 1 Rule 3 for external Claude `Stop` `deliver`: returns true iff
-/// `peers.json` holds a live record for `session_id` with `auto_wake == true`
+/// peer storage holds a live record for `session_id` with `auto_wake == true`
 /// and matching live `(pid, proc_start_ns)`.
 pub(crate) fn is_external_peer_auto_wake_opted_in(repo_path: &str, session_id: &str) -> bool {
     let Ok(sid) = crate::agent_mailbox::session_key(session_id) else {
@@ -5011,22 +5286,19 @@ pub(crate) fn is_external_peer_auto_wake_opted_in(repo_path: &str, session_id: &
     let Ok((_repo, lanes_dir)) = lanes_dir_for_repo(repo_path) else {
         return false;
     };
-    let peers_path = lanes_dir.join(PEERS_FILE);
-    let state = match with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024)
-    }) {
-        Ok(state) => state,
+    let peers = match read_merged_peers(&lanes_dir) {
+        Ok(peers) => peers,
         Err(err) => {
             log::warn!(
                 target: "agent_bus",
-                "is_external_peer_auto_wake_opted_in could not read {}: {}",
-                peers_path.display(),
+                "is_external_peer_auto_wake_opted_in could not read peers in {}: {}",
+                lanes_dir.display(),
                 err.message()
             );
             return false;
         }
     };
-    state.peers.iter().any(|peer| {
+    peers.iter().any(|peer| {
         if !peer.auto_wake || peer.provider_session_id.as_deref() != Some(sid.as_str()) {
             return false;
         }
@@ -5252,9 +5524,10 @@ pub(crate) fn list_reconciled_peers_with_tree(
 ) -> Result<PeerListing, CommandError> {
     let (repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let repo_common = resolve_git_common_dir(&repo).ok();
-    let stored: PeersState = with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
-    })?;
+    let stored = PeersState {
+        version: AGENT_BUS_SCHEMA_VERSION,
+        peers: read_merged_peers(&lanes_dir)?,
+    };
     let (worktrees, worktrees_error) = match list_worktrees(repo_path) {
         Ok(listed) => (listed, None),
         Err(e) => (Vec::new(), Some(e.into_message())),
@@ -6303,14 +6576,8 @@ pub fn transition_work_handoff(
         };
 
         if origin == MessageOrigin::Agent {
-            let peers_state: PeersState =
-                read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-            authorize_handoff_actor(
-                &state.handoffs[idx],
-                &peers_state.peers,
-                &actor,
-                next_status,
-            )?;
+            let peers = read_merged_peers(&lanes_dir)?;
+            authorize_handoff_actor(&state.handoffs[idx], &peers, &actor, next_status)?;
         }
 
         let current = state.handoffs[idx].status;
@@ -6632,11 +6899,10 @@ pub fn list_work_handoffs(
     with_bus_lock(&lanes_dir, false, || {
         let state: HandoffsState =
             read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         let peer_aliases = clean_peer
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers));
         let mut out: Vec<AgentWorkHandoff> = state
             .handoffs
             .into_iter()
@@ -6709,8 +6975,7 @@ pub fn list_inbox_threads_filtered(
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let peers = read_merged_peers(&lanes_dir)?;
         // A handoff thread's standing is its record's, not the last row's: a blocked result is
         // still an open handoff, and an update row says nothing about how it ended.
         let handoff_status_by_thread: HashMap<String, HandoffStatus> =
@@ -6724,7 +6989,7 @@ pub fn list_inbox_threads_filtered(
                 .unwrap_or_default();
         let peer_aliases = peer_filter
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers));
 
         let mut thread_map: HashMap<String, Vec<AgentBusMessage>> = HashMap::new();
         for msg in state.messages {
@@ -8335,18 +8600,36 @@ mod tests {
         .unwrap();
     }
 
-    /// Rewrites the record of `sid` as last updated `age_ms` ago, after every registration: a
-    /// peer write prunes old records that are provably dead.
+    /// Rewrites the record of `sid` as last updated `age_ms` ago, after every registration.
     fn age_conversation(anchor: &str, sid: &str, age_ms: u64) {
         let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
-        let path = lanes_dir.join(PEERS_FILE);
-        let mut state: PeersState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for peer in &mut state.peers {
-            if peer.provider_session_id.as_deref() == Some(sid) {
-                peer.updated_at_ms = now_epoch_ms() - age_ms;
+        let target_ts = now_epoch_ms() - age_ms;
+        let legacy_path = lanes_dir.join(PEERS_FILE);
+        if legacy_path.is_file() {
+            let mut state: PeersState =
+                serde_json::from_slice(&fs::read(&legacy_path).unwrap()).unwrap();
+            for peer in &mut state.peers {
+                if peer.provider_session_id.as_deref() == Some(sid) {
+                    peer.updated_at_ms = target_ts;
+                }
+            }
+            fs::write(&legacy_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let peers_dir = lanes_dir.join(PEERS_DIR);
+        if let Ok(entries) = fs::read_dir(&peers_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(Some(mut peer)) = read_single_peer_file(&path) {
+                    if peer.provider_session_id.as_deref() == Some(sid) {
+                        peer.updated_at_ms = target_ts;
+                        write_single_peer_file(&path, &peer).unwrap();
+                    }
+                }
             }
         }
-        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     }
 
     fn reconcile_with_live_pid(anchor: &str, homes: &[PathBuf]) -> Vec<ReconciledPeer> {
@@ -8443,11 +8726,7 @@ mod tests {
             },
         )
         .unwrap();
-        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
-        let path = lanes_dir.join(PEERS_FILE);
-        let mut state: PeersState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        state.peers[0].updated_at_ms = now_epoch_ms() - 50 * 60 * 60 * 1000;
-        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        age_conversation(anchor, sid, 50 * 60 * 60 * 1000);
         let peers = reconcile_with_live_pid(anchor, &[]);
         assert_eq!(peers[0].liveness, "live", "{peers:?}");
     }
@@ -9598,10 +9877,7 @@ mod tests {
     }
 
     fn stored_peers(anchor: &str) -> Vec<PeerRecord> {
-        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
-        read_json_bounded::<PeersState>(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
-            .unwrap()
-            .peers
+        list_stored_peers(anchor).unwrap()
     }
 
     #[test]
@@ -10209,17 +10485,18 @@ mod tests {
         .unwrap();
 
         #[cfg(unix)]
-        let peers_path = lanes_dir.join(PEERS_FILE);
+        let peer_path = peer_file_path(&lanes_dir, &first.peer_id);
         #[cfg(unix)]
         let initial_ino = {
             use std::os::unix::fs::MetadataExt;
-            fs::metadata(&peers_path).unwrap().ino()
+            fs::metadata(&peer_path).unwrap().ino()
         };
 
-        // Seed dead-PID temp, live-PID fresh temp, and live-PID >60s temp.
-        let dead_tmp = lanes_dir.join("peers.json.999999.0.tmp");
-        let live_fresh_tmp = lanes_dir.join(format!("peers.json.{}.0.tmp", std::process::id()));
-        let live_old_tmp = lanes_dir.join(format!("peers.json.{}.1.tmp", std::process::id()));
+        // Seed dead-PID temp, live-PID fresh temp, and live-PID >60s temp in lanes/peers/.
+        let peers_dir = lanes_dir.join(PEERS_DIR);
+        let dead_tmp = peers_dir.join("peer.json.999999.0.tmp");
+        let live_fresh_tmp = peers_dir.join(format!("peer.json.{}.0.tmp", std::process::id()));
+        let live_old_tmp = peers_dir.join(format!("peer.json.{}.1.tmp", std::process::id()));
         fs::write(&dead_tmp, b"{}").unwrap();
         fs::write(&live_fresh_tmp, b"{}").unwrap();
         fs::write(&live_old_tmp, b"{}").unwrap();
@@ -10231,7 +10508,7 @@ mod tests {
             .set_modified(old_time)
             .unwrap();
 
-        // Identical heartbeat within <30s: sweeps dead/old temps AND performs 0 disk rewrites.
+        // Identical heartbeat within <30s: performs 0 disk rewrites and does NOT sweep temps.
         let second = upsert_peer(
             anchor,
             PeerUpsert {
@@ -10247,12 +10524,19 @@ mod tests {
         .unwrap();
 
         assert!(
+            dead_tmp.exists(),
+            "upsert_peer must not run sweep_stale_lane_temps on hot heartbeats"
+        );
+
+        // Lazy listing sweeps dead-PID and stale >60s temps in lanes/peers/ without .bus.lock.
+        let _ = list_stored_peers(anchor).unwrap();
+        assert!(
             !dead_tmp.exists(),
-            "dead-PID temp file must be swept under .bus.lock"
+            "dead-PID temp file must be swept lazily during list_stored_peers"
         );
         assert!(
             !live_old_tmp.exists(),
-            "mtime > 60s temp file must be swept under .bus.lock"
+            "mtime > 60s temp file must be swept lazily during list_stored_peers"
         );
         assert!(
             live_fresh_tmp.exists(),
@@ -10264,14 +10548,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let after_ino = fs::metadata(&peers_path).unwrap().ino();
+            let after_ino = fs::metadata(&peer_path).unwrap().ino();
             assert_eq!(
                 after_ino, initial_ino,
                 "<30s identical heartbeat must perform 0 disk rewrites"
             );
         }
 
-        // Changing a field within <30s must still rewrite peers.json.
+        // Changing a field within <30s must still rewrite the per-peer file.
         let third = upsert_peer(
             anchor,
             PeerUpsert {
@@ -10289,7 +10573,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let changed_ino = fs::metadata(&peers_path).unwrap().ino();
+            let changed_ino = fs::metadata(&peer_path).unwrap().ino();
             assert_ne!(changed_ino, initial_ino);
         }
     }
@@ -11056,21 +11340,42 @@ mod tests {
         let old = now - PEER_PRUNE_AFTER_MS - 60_000;
         let me = std::process::id();
         let my_start = crate::workbench::process_birth::started_unix_nanos(me).expect("own start");
-        let state = serde_json::json!({ "peers": [
-            // Old, process gone: pruned.
-            peer_json("claude:old-dead", "claude", Some(2_000_000_000), Some(1), old),
+        let seeded: Vec<PeerRecord> = vec![
+            // Old, process gone: pruned lazily on list_stored_peers.
+            serde_json::from_value(peer_json(
+                "claude:old-dead",
+                "claude",
+                Some(2_000_000_000),
+                Some(1),
+                old,
+            ))
+            .unwrap(),
             // Old but its process is alive: kept.
-            peer_json("claude:old-alive", "claude", Some(me), Some(my_start), old),
+            serde_json::from_value(peer_json(
+                "claude:old-alive",
+                "claude",
+                Some(me),
+                Some(my_start),
+                old,
+            ))
+            .unwrap(),
             // Old but nothing proves it dead (no pid): kept.
-            peer_json("claude:old-unproven", "claude", None, None, old),
+            serde_json::from_value(peer_json("claude:old-unproven", "claude", None, None, old))
+                .unwrap(),
             // Dead but recent: kept until it is a day old.
-            peer_json("claude:new-dead", "claude", Some(2_000_000_000), Some(1), now - 60_000),
-        ]});
-        fs::write(
-            lanes_dir.join(PEERS_FILE),
-            serde_json::to_vec(&state).unwrap(),
-        )
-        .unwrap();
+            serde_json::from_value(peer_json(
+                "claude:new-dead",
+                "claude",
+                Some(2_000_000_000),
+                Some(1),
+                now - 60_000,
+            ))
+            .unwrap(),
+        ];
+        fs::create_dir_all(lanes_dir.join(PEERS_DIR)).unwrap();
+        for peer in &seeded {
+            write_single_peer_file(&peer_file_path(&lanes_dir, &peer.peer_id), peer).unwrap();
+        }
         upsert_peer(
             anchor,
             PeerUpsert {
@@ -11082,10 +11387,13 @@ mod tests {
             },
         )
         .unwrap();
-        let written: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024).unwrap();
-        let ids: BTreeSet<&str> = written.peers.iter().map(|p| p.peer_id.as_str()).collect();
+        let listed = list_stored_peers(anchor).unwrap();
+        let ids: BTreeSet<&str> = listed.iter().map(|p| p.peer_id.as_str()).collect();
         assert!(!ids.contains("claude:old-dead"), "{ids:?}");
+        assert!(
+            !peer_file_path(&lanes_dir, "claude:old-dead").exists(),
+            "pruned peer file must be unlinked from lanes/peers/"
+        );
         for kept in ["claude:old-alive", "claude:old-unproven", "claude:new-dead"] {
             assert!(ids.contains(kept), "{kept} must be kept: {ids:?}");
         }
@@ -12517,6 +12825,162 @@ mod tests {
         assert!(
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
+        );
+    }
+
+    #[test]
+    fn sanitized_peer_file_name_prevents_traversal_and_cross_platform_collisions() {
+        let traversal = sanitized_peer_file_name("../../etc/passwd");
+        assert!(!traversal.contains(".."));
+        assert!(!traversal.contains('/'));
+        assert!(!traversal.contains('\\'));
+        assert!(traversal.ends_with(".json"));
+
+        let colon = sanitized_peer_file_name("claude:55555555-5555-4555-8555-555555555555");
+        assert!(!colon.contains(':'));
+        assert!(colon.starts_with("claude_55555555"));
+        assert!(colon.ends_with(".json"));
+
+        // Windows reserved names and case-insensitive FS collisions stay distinct and safe.
+        let con = sanitized_peer_file_name("CON");
+        assert_ne!(con, "con.json");
+        assert!(con.starts_with("con-"));
+        assert_ne!(
+            sanitized_peer_file_name("PeerA"),
+            sanitized_peer_file_name("peera")
+        );
+        assert_ne!(
+            sanitized_peer_file_name("a:b"),
+            sanitized_peer_file_name("a_b")
+        );
+        assert!(sanitized_peer_file_name("///").starts_with("peer-"));
+    }
+
+    #[test]
+    fn upsert_peer_never_acquires_bus_lock_and_scales_concurrently() {
+        let dir = crate::codeintel::tests::repo_with_one_generation();
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir.path().to_str().unwrap().to_string();
+        let (_r, lanes_dir) = lanes_dir_for_repo(&repo).unwrap();
+        ensure_private_lanes_dir(&lanes_dir, true).unwrap();
+
+        // Hold `.bus.lock` exclusively across the entire test: if `upsert_peer` or
+        // `list_stored_peers` ever touched `.bus.lock`, they would block for 10s and time out.
+        let _bus_guard = acquire_bus_file_lock(&lanes_dir, true)
+            .unwrap()
+            .expect("bus lock");
+
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let repo_cloned = repo.clone();
+            handles.push(std::thread::spawn(move || {
+                let sid = format!("11111111-1111-4111-8111-1111111111{i:02}");
+                upsert_peer(
+                    &repo_cloned,
+                    PeerUpsert {
+                        provider: "claude".into(),
+                        surface: "external_cli".into(),
+                        provider_session_id: Some(sid),
+                        worktree_path: repo_cloned.clone(),
+                        branch: Some("main".into()),
+                        turn_state: Some("working".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("lock-free peer upsert must succeed while .bus.lock is held")
+            }));
+        }
+        let records: Vec<PeerRecord> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(records.len(), 8);
+
+        // Legacy `peers.json` must not have been created; each peer has its own 0600 file.
+        assert!(!lanes_dir.join(PEERS_FILE).exists());
+        for rec in &records {
+            let path = peer_file_path(&lanes_dir, &rec.peer_id);
+            assert!(
+                path.is_file(),
+                "expected sharded peer file {}",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = fs::metadata(&path).unwrap().mode() & 0o777;
+                assert_eq!(mode, 0o600, "peer file must be 0600");
+            }
+        }
+
+        let listed = list_stored_peers(&repo).unwrap();
+        assert_eq!(listed.len(), 8);
+    }
+
+    #[test]
+    fn list_stored_peers_merges_sharded_and_legacy_without_duplicates_and_enforces_cap() {
+        let dir = crate::codeintel::tests::repo_with_one_generation();
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir.path().to_str().unwrap();
+        let (_r, lanes_dir) = lanes_dir_for_repo(repo).unwrap();
+        ensure_private_lanes_dir(&lanes_dir, true).unwrap();
+
+        let now = now_epoch_ms();
+        // Seed legacy `peers.json` with one unique peer and one overlapping peer.
+        let legacy_state = serde_json::json!({
+            "version": 1,
+            "peers": [
+                peer_json("claude:legacy-only", "claude", None, None, now - 5_000),
+                peer_json("claude:overlap", "claude", None, None, now - 10_000),
+            ]
+        });
+        fs::write(
+            lanes_dir.join(PEERS_FILE),
+            serde_json::to_vec(&legacy_state).unwrap(),
+        )
+        .unwrap();
+
+        // Seed sharded `lanes/peers/` with a newer record for `claude:overlap` plus > MAX_PEER_RECORDS peers.
+        fs::create_dir_all(lanes_dir.join(PEERS_DIR)).unwrap();
+        let mut newer_overlap: PeerRecord =
+            serde_json::from_value(peer_json("claude:overlap", "claude", None, None, now)).unwrap();
+        newer_overlap.branch = Some("feat/sharded".into());
+        write_single_peer_file(
+            &peer_file_path(&lanes_dir, &newer_overlap.peer_id),
+            &newer_overlap,
+        )
+        .unwrap();
+
+        let merged = list_stored_peers(repo).unwrap();
+        assert_eq!(merged.len(), 2, "no duplicate peer_id entries: {merged:?}");
+        let overlap = merged
+            .iter()
+            .find(|p| p.peer_id == "claude:overlap")
+            .unwrap();
+        assert_eq!(overlap.branch.as_deref(), Some("feat/sharded"));
+        assert!(merged.iter().any(|p| p.peer_id == "claude:legacy-only"));
+
+        // Now seed MAX_PEER_RECORDS + 5 sharded files and verify lazy pruning enforces the cap.
+        let _ = fs::remove_file(lanes_dir.join(PEERS_FILE));
+        for i in 0..(MAX_PEER_RECORDS + 5) {
+            let id = format!("claude:cap-{i:04}");
+            let rec: PeerRecord = serde_json::from_value(peer_json(
+                &id,
+                "claude",
+                None,
+                None,
+                now - ((MAX_PEER_RECORDS + 10 - i) as u64) * 1000,
+            ))
+            .unwrap();
+            write_single_peer_file(&peer_file_path(&lanes_dir, &id), &rec).unwrap();
+        }
+        let capped = list_stored_peers(repo).unwrap();
+        assert_eq!(
+            capped.len(),
+            MAX_PEER_RECORDS,
+            "lazy pruning must enforce MAX_PEER_RECORDS"
+        );
+        // Oldest 5 (`cap-0000`..`cap-0004`, plus `overlap` was newest so kept) must be unlinked.
+        assert!(
+            !peer_file_path(&lanes_dir, "claude:cap-0000").exists(),
+            "oldest excess sharded peer file must be pruned"
         );
     }
 }

@@ -1261,6 +1261,48 @@ impl Mailbox {
         }
         if crate::fs_entry::rename_noreplace(&temp, &target).is_err() {
             let _ = std::fs::remove_file(&temp);
+        } else {
+            let _ = std::fs::remove_file(self.expired_scan_stamp());
+        }
+    }
+
+    fn expired_scan_stamp(&self) -> PathBuf {
+        self.root.join(".last-expired-scan")
+    }
+
+    fn expired_dir_mtime_token(&self) -> Option<String> {
+        let modified = std::fs::metadata(self.expired_dir())
+            .ok()?
+            .modified()
+            .ok()?;
+        let nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        Some(nanos.to_string())
+    }
+
+    /// Returns `true` when `.expired/` should be scanned for unsettled delivery notices:
+    /// always when the 30-second sweep just ran, or when `.expired/` exists and its mtime
+    /// differs from the last empty-scan stamp.
+    pub(crate) fn should_scan_expired_notices(&self, sweep_ran: bool) -> bool {
+        if sweep_ran {
+            return true;
+        }
+        let Some(current_token) = self.expired_dir_mtime_token() else {
+            // `.expired/` does not exist (or cannot be stat'd): nothing to scan.
+            return false;
+        };
+        match std::fs::read_to_string(self.expired_scan_stamp()) {
+            Ok(recorded) => recorded.trim() != current_token,
+            Err(_) => true,
+        }
+    }
+
+    /// Records that `.expired/` was observed empty at its current mtime so warm hooks can
+    /// skip scanning `.expired/` until the next sweep or mtime change.
+    pub(crate) fn mark_expired_notices_empty(&self) {
+        if let Some(token) = self.expired_dir_mtime_token() {
+            if private_dir(&self.root).is_ok() {
+                let _ = std::fs::write(self.expired_scan_stamp(), token);
+            }
         }
     }
 

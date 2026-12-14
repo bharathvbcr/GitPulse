@@ -2892,7 +2892,11 @@ fn a_peers_file_written_before_presence_existed_still_reads_and_writes_clean() {
     )
     .expect("update presence");
     assert_eq!(updated.skills, ["a"]);
-    let text = std::fs::read_to_string(&peers_path).expect("read back");
+    let sharded_path = crate::engine::agent_bus::peer_file_path(
+        messages.parent().expect("lanes dir"),
+        &stored[0].peer_id,
+    );
+    let text = std::fs::read_to_string(&sharded_path).expect("read back sharded peer");
     assert!(
         text.contains("\"skills\"") && !text.contains("status_note"),
         "{text}"
@@ -2994,16 +2998,38 @@ fn pending_for(sid: &str) -> usize {
 
 /// Rewrites the stored record of `sid` as last updated `age_ms` ago.
 fn age_peer_record(repo: &str, sid: &str, age_ms: u64) {
-    let path = std::path::Path::new(repo).join(".git/gitpulse/lanes/peers.json");
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let lanes_dir = std::path::Path::new(repo).join(".git/gitpulse/lanes");
     let now_ms = crate::engine::agent_bus::now_epoch_ms();
-    for peer in doc["peers"].as_array_mut().unwrap() {
-        if peer["provider_session_id"] == sid {
-            peer["updated_at_ms"] = json!(now_ms - age_ms);
+    let legacy_path = lanes_dir.join("peers.json");
+    if legacy_path.is_file() {
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&legacy_path).unwrap()).unwrap();
+        if let Some(peers) = doc["peers"].as_array_mut() {
+            for peer in peers {
+                if peer["provider_session_id"] == sid {
+                    peer["updated_at_ms"] = json!(now_ms - age_ms);
+                }
+            }
+        }
+        std::fs::write(&legacy_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+    let peers_dir = lanes_dir.join("peers");
+    if let Ok(entries) = std::fs::read_dir(&peers_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if doc["provider_session_id"] == sid {
+                        doc["updated_at_ms"] = json!(now_ms - age_ms);
+                        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+                    }
+                }
+            }
         }
     }
-    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
 }
 
 #[test]
@@ -3802,4 +3828,49 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         }),
     )
     .expect("the owner sends as itself");
+}
+
+#[test]
+fn settle_expired_delivery_notices_skips_scan_on_warm_unchanged_hooks() {
+    let (_dir, repo) = trusted_git_repo();
+    let mb_dir = tempfile::tempdir().expect("mailbox tempdir");
+    let mb_root = mb_dir.path().join("mailbox");
+    let mb = Mailbox::new(mb_root.clone());
+
+    // First call runs the 30s sweep; `.expired/` does not exist yet.
+    crate::mcp::a2a::settle_expired_delivery_notices_in(&mb, &repo);
+    assert!(
+        !mb.should_scan_expired_notices(false),
+        "warm hook with no .expired/ dir must skip scanning"
+    );
+
+    // Create an empty `.expired/` dir and run settle: it stamps the empty-scan token.
+    let expired_dir = mb_root.join(".expired");
+    std::fs::create_dir_all(&expired_dir).unwrap();
+    assert!(
+        mb.should_scan_expired_notices(false),
+        "newly created .expired/ dir triggers a scan"
+    );
+    let now = SystemTime::now();
+    assert!(mb.expired_peer_notices(now).is_empty());
+    mb.mark_expired_notices_empty();
+    assert!(
+        !mb.should_scan_expired_notices(false),
+        "unchanged empty .expired/ dir must skip scanning on warm hooks"
+    );
+    assert!(
+        mb.should_scan_expired_notices(true),
+        "30-second sweep must always scan .expired/"
+    );
+
+    // Mutating `.expired/` mtime re-enables scanning on the next warm hook.
+    let future = SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::open(&expired_dir)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    assert!(
+        mb.should_scan_expired_notices(false),
+        "changed .expired/ mtime must trigger a scan"
+    );
 }
