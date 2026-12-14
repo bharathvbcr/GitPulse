@@ -4135,6 +4135,7 @@ fn let_go(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
 
 /// [`let_go`] for a view that still holds the session and is being replaced:
 /// its credit is kept as stale, because it can still repay it.
+#[cfg_attr(unix, allow(dead_code))]
 fn take_from(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
     flow.abandon();
     unseen(flow, ring);
@@ -4177,6 +4178,7 @@ impl Takeover {
     /// first, on the new view's fresh window, then everything the program
     /// prints from here on, then a resize nudge so a full-screen program also
     /// redraws itself. `forced` takes it from a view that still holds it.
+    #[cfg_attr(unix, allow(dead_code))]
     fn hand_to(
         self,
         output: OutputSink,
@@ -4248,6 +4250,84 @@ impl Takeover {
         // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
             self.size_mark.note_resize();
+        }
+        Ok(self.spawned)
+    }
+
+    /// Shared multi-client attach path used by `waylode-ptyd`:
+    /// - Multiple controllers and observers may attach concurrently without
+    ///   returning `"This terminal is already shown in a tab."`.
+    /// - Every attaching peer (including an observer attaching to a detached
+    ///   session) immediately receives query-stripped ring replay bytes on
+    ///   `replay_output`.
+    /// - Only a controller attaching to a detached session transitions `flow`
+    ///   from detached to attached and installs `live_output`.
+    /// - Only a peer with `may_resize` nudges/repaints the PTY geometry.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn attach_shared(
+        self,
+        live_output: OutputSink,
+        replay_output: OutputSink,
+        rows: u16,
+        cols: u16,
+        as_controller: bool,
+        may_resize: bool,
+        stall: Duration,
+    ) -> Result<TerminalSpawned, String> {
+        let mut replay_is_whole = true;
+        {
+            let mut ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if as_controller && self.flow.attach() {
+                self.output.replace(live_output);
+                let replay = ring.attached();
+                if replay.lost_while_detached > 0 {
+                    self.events.loss(TerminalLossPayload {
+                        id: self.spawned.id.clone(),
+                        message: ring::lost_notice(replay.lost_while_detached),
+                    });
+                }
+                replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
+                let replayed = cursor_query::without_queries(&replay.bytes);
+                for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
+                    match self.flow.reserve(chunk.len(), stall) {
+                        Ok(Route::Deliver | Route::Resume) => {
+                            if replay_output.bytes(&self.spawned.id, chunk).is_err() {
+                                self.flow.shed(chunk.len());
+                                replay_is_whole = false;
+                                break;
+                            }
+                        }
+                        Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
+                            replay_is_whole = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let snapshot = ring.snapshot();
+                let replayed = cursor_query::without_queries(&snapshot);
+                for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
+                    if replay_output.bytes(&self.spawned.id, chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if may_resize {
+            let changed_size = repaint(
+                &self.master,
+                &program_label(&self.spawned.shell),
+                rows,
+                cols,
+                Nudge::Attach { replay_is_whole },
+            );
+            if changed_size {
+                self.size_mark.note_resize();
+            }
         }
         Ok(self.spawned)
     }
@@ -4330,6 +4410,7 @@ pub fn attach_session(
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_attach_session(
     engine: &Engine,
     session_id: &str,
@@ -4351,6 +4432,86 @@ pub(in crate::terminal) fn engine_attach_session(
         engine.orchestration.resize(session_id, rows, cols);
     }
     out
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::terminal) fn engine_attach_peer_session(
+    engine: &Engine,
+    session_id: &str,
+    rows: u16,
+    cols: u16,
+    live_output: OutputSink,
+    replay_output: OutputSink,
+    as_controller: bool,
+    may_resize: bool,
+) -> Result<TerminalSpawned, String> {
+    let (takeover, entry_rows, entry_cols) = engine
+        .lock_sessions()
+        .get(session_id)
+        .filter(|s| !s.dead.load(Ordering::Acquire))
+        .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+    let out = takeover.attach_shared(
+        live_output,
+        replay_output,
+        rows,
+        cols,
+        as_controller,
+        may_resize,
+        engine.output_stall(),
+    );
+    if out.is_ok() && may_resize {
+        let size = bounded_pty_size(rows, cols);
+        entry_rows.store(size.rows, Ordering::Release);
+        entry_cols.store(size.cols, Ordering::Release);
+        engine.orchestration.resize(session_id, rows, cols);
+    }
+    out
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::terminal) fn engine_attach_tracked_peer_session(
+    engine: &Engine,
+    run_id: &str,
+    rows: u16,
+    cols: u16,
+    live_output: OutputSink,
+    replay_output: OutputSink,
+    as_controller: bool,
+    may_resize: bool,
+) -> Option<TerminalSpawned> {
+    let (takeover, session_id, entry_rows, entry_cols) = engine
+        .lock_sessions()
+        .values()
+        .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
+        .map(|s| {
+            (
+                Takeover::of(s),
+                s.spawned.id.clone(),
+                s.rows.clone(),
+                s.cols.clone(),
+            )
+        })?;
+    let out = takeover
+        .attach_shared(
+            live_output,
+            replay_output,
+            rows,
+            cols,
+            as_controller,
+            may_resize,
+            engine.output_stall(),
+        )
+        .ok()?;
+    if may_resize {
+        let size = bounded_pty_size(rows, cols);
+        entry_rows.store(size.rows, Ordering::Release);
+        entry_cols.store(size.cols, Ordering::Release);
+        engine.orchestration.resize(&session_id, rows, cols);
+    }
+    Some(out)
 }
 
 /// The live tracked task session of `run_id`, which repairs a lost launch
@@ -4376,6 +4537,7 @@ pub(crate) fn attach_tracked_session(
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 pub(in crate::terminal) fn engine_attach_tracked_session(
     engine: &Engine,
     run_id: &str,
@@ -7160,21 +7322,27 @@ pub(in crate::terminal) mod engine {
     pub(in crate::terminal) use super::engine_start_session as start_session;
     pub(in crate::terminal) use super::{
         default_shell, engine_acknowledge_output as acknowledge_output,
-        engine_attach_session as attach_session,
-        engine_attach_tracked_session as attach_tracked_session, engine_detach_all as detach_all,
-        engine_detach_session as detach_session, engine_hold_master as hold_master,
-        engine_kill_session as kill_session, engine_list_sessions as list_sessions,
-        engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
-        engine_resize_session as resize_session, engine_session_context as session_context,
+        engine_detach_all as detach_all, engine_detach_session as detach_session,
+        engine_hold_master as hold_master, engine_kill_session as kill_session,
+        engine_list_sessions as list_sessions, engine_pty_size as pty_size,
+        engine_reader_wakeups as reader_wakeups, engine_resize_session as resize_session,
+        engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
         engine_set_background_sessions as set_background_sessions,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
+        engine_attach_peer_session as attach_peer_session,
+        engine_attach_tracked_peer_session as attach_tracked_peer_session,
         engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
         engine_write_pty_bytes as write_pty_bytes,
+    };
+    #[cfg(not(unix))]
+    pub(in crate::terminal) use super::{
+        engine_attach_session as attach_session,
+        engine_attach_tracked_session as attach_tracked_session,
     };
 }
 

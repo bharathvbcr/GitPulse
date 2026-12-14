@@ -14,7 +14,8 @@
 //! released as abandoned.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
+    self, CapabilityFlags, ClientRole, Envelope, Hello, HostFrame, Request, Retired, SpawnReply,
+    WireEnded, PROTOCOL,
 };
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
@@ -75,6 +76,12 @@ const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::from_secs(8),
     Duration::from_secs(15),
 ];
+/// Capped slow polling interval used after the initial `RECONNECT_DELAYS`
+/// backoff window is exhausted.
+const RECONNECT_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+/// Trouble message recorded when the initial fast reconnect backoff is
+/// exhausted and background slow polling begins.
+const RECONNECT_TROUBLE: &str = "Lost connection to the terminal host; retrying in the background.";
 
 /// Bounded +/-20% jitter applied to non-zero reconnect delays.
 fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
@@ -956,6 +963,7 @@ impl HostClient {
             .call(
                 Request::Write {
                     session: session.to_owned(),
+                    flags: 0,
                 },
                 bytes,
                 CALL_DEADLINE,
@@ -1164,25 +1172,30 @@ impl HostClient {
     }
 
     pub fn detach(&self, session: &str) -> Result<bool, String> {
-        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
-            proxy.viewed = false;
-        }
-        self.call(
+        let detached = self.call(
             Request::Detach {
                 session: session.to_owned(),
             },
             CALL_DEADLINE,
-        )
+        )?;
+        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+            proxy.viewed = false;
+        }
+        Ok(detached)
     }
 
     pub fn detach_all(&self) -> Result<usize, String> {
+        if !self.inner.is_live_or_socket_present() {
+            for proxy in lock(&self.inner.proxies).values_mut() {
+                proxy.viewed = false;
+            }
+            return Ok(0);
+        }
+        let detached = self.call(Request::DetachAll, CALL_DEADLINE)?;
         for proxy in lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
         }
-        if !self.inner.is_live_or_socket_present() {
-            return Ok(0);
-        }
-        self.call(Request::DetachAll, CALL_DEADLINE)
+        Ok(detached)
     }
 
     /// Hands a detached session to `output`. The ring's replay is the first
@@ -1476,6 +1489,11 @@ impl Inner {
         }
     }
 
+    fn clear_trouble(&self, trouble: &str) {
+        let mut list = lock(&self.trouble);
+        list.retain(|entry| entry != trouble);
+    }
+
     /// Waits until `done` holds of the proxies, or `within` passes.
     fn wait_until(&self, within: Duration, done: impl Fn(&HashMap<String, Proxy>) -> bool) -> bool {
         let deadline = Instant::now() + within;
@@ -1635,6 +1653,7 @@ impl Inner {
             }
             return Err(trouble);
         }
+        self.clear_trouble(RECONNECT_TROUBLE);
         self.probe_other_protocols();
         if let Some(events) = self.events() {
             events.host_adopted();
@@ -1709,9 +1728,13 @@ impl Inner {
         }
         let hello = conn
             .call(
-                Request::Hello {
+                Request::HelloPeer {
                     protocol: PROTOCOL,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    role: ClientRole::Controller,
+                    min_protocol: Some(PROTOCOL),
+                    max_protocol: Some(PROTOCOL),
+                    capabilities: Some(CapabilityFlags::CONTROLLER_ALL),
                 },
                 &[],
                 CALL_DEADLINE,
@@ -1757,9 +1780,11 @@ impl Inner {
             let mut reattach = Vec::new();
             for listing in &listed {
                 match proxies.get_mut(&listing.id) {
-                    // A view here still shows it: the connection was lost and
-                    // the host detached it. It is taken over again below.
-                    Some(proxy) if proxy.viewed && listing.detached && !listing.ending => {
+                    // A view here still shows it: on a fresh connection (including
+                    // a fast reconnect before the previous connection's teardown
+                    // finishes), reattach so the host records this peer and
+                    // replays any missed ring output.
+                    Some(proxy) if proxy.viewed && !listing.ending => {
                         proxy.viewed = false;
                         reattach.push(listing.id.clone());
                     }
@@ -2166,6 +2191,7 @@ impl Inner {
             if !answering {
                 let request = Request::Write {
                     session: session.to_owned(),
+                    flags: 0,
                 };
                 if let Err(error) = conn.send(request, &report, None) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");
@@ -2267,9 +2293,27 @@ impl Inner {
     }
 
     /// One attempt after each of `delays`, until one connects and adopts.
-    /// `retry`: an attempt whose listing fails starts the adoption retry.
+    /// `retry`: an attempt whose listing fails starts the adoption retry, and
+    /// exhausting `delays` records trouble and continues slow-interval polling
+    /// until reconnected or the app is leaving.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
+        self.reconnect_with_slow_interval(delays, retry, RECONNECT_SLOW_INTERVAL);
+    }
+
+    fn is_vouched_live(&self) -> bool {
+        self.current().is_some() && lock(&self.vouched).live
+    }
+
+    fn reconnect_with_slow_interval(
+        self: &Arc<Self>,
+        delays: &[Duration],
+        retry: bool,
+        slow_interval: Duration,
+    ) {
         for (attempt, delay) in delays.iter().enumerate() {
+            if self.is_vouched_live() {
+                return;
+            }
             let wait = if retry {
                 jittered_reconnect_delay(*delay, attempt)
             } else {
@@ -2278,12 +2322,47 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
+            if self.is_vouched_live() {
+                return;
+            }
             match self.connect(retry) {
                 Ok(_) => return,
                 Err(error) => {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+        if !retry || self.leaving.load(Ordering::Acquire) || self.is_vouched_live() {
+            return;
+        }
+        self.note_trouble(RECONNECT_TROUBLE.to_owned());
+        let mut attempt = delays.len();
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            let wait = jittered_reconnect_delay(slow_interval, attempt);
+            if !self.sleep_unless_leaving(wait) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            match self.connect(true) {
+                Ok(_) => {
+                    self.clear_trouble(RECONNECT_TROUBLE);
+                    return;
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "terminal host reconnect failed: {error}");
+                }
+            }
+            attempt = attempt.wrapping_add(1);
         }
     }
 

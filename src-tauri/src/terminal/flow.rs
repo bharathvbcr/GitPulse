@@ -192,6 +192,7 @@ impl OutputFlow {
     /// the late acknowledgement is accepted instead of being counted against
     /// the new window, which would leave the new view's own acknowledgement
     /// to be refused for the same bytes.
+    #[cfg_attr(all(unix, not(test)), allow(dead_code))]
     pub(super) fn abandon(&self) {
         let mut state = self.lock();
         state.stale = (state.stale + state.pending + state.uncertain).min(OUTPUT_WINDOW);

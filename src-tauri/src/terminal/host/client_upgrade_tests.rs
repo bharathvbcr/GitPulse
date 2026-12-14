@@ -32,7 +32,7 @@ fn spawn_mock_host(
                     Err(_) => break,
                 };
                 let reply = match env.request {
-                    Request::Hello { .. } => HostFrame::Reply {
+                    Request::Hello { .. } | Request::HelloPeer { .. } => HostFrame::Reply {
                         id: env.id,
                         ok: Some(
                             serde_json::to_value(Hello {
@@ -40,6 +40,8 @@ fn spawn_mock_host(
                                 build: build.to_owned(),
                                 pid: std::process::id(),
                                 sessions,
+                                negotiated_protocol: None,
+                                granted_capabilities: None,
                             })
                             .unwrap(),
                         ),

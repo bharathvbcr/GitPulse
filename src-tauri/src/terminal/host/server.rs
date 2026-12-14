@@ -12,7 +12,8 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, CapabilityFlags, ClientRole, Envelope, Hello, HostFrame, Request, Retired, WireEnded,
+    WireNotice, MIN_SUPPORTED_PROTOCOL, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -21,35 +22,39 @@ use crate::terminal::{
     TranscriptRead,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long a write to the app may block before the app is taken to be gone.
-/// A live app reads on a thread of its own, so only a stopped or wedged one
-/// takes this long; its connection is closed and every session is detached,
-/// which is what its death would have done.
+/// How long a write to a peer may block before that peer is taken to be gone.
+/// Each peer drains on its own writer thread, so a wedged observer never blocks
+/// the primary controller or the PTY reader.
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a new connection has to introduce itself.
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 /// How long `introduce` / `Retire` waits for a connection whose peer has
 /// already hung up to finish its `disconnected` cleanup.
 const DEPARTING_SETTLE: Duration = Duration::from_secs(2);
-/// Brief grace when a second `Hello` arrives before EOF is visible (e.g. a
-/// final fire-and-forget frame queued ahead of FIN). Wakes immediately via
-/// `Condvar` when the departing connection ends.
-const HANDOFF_GRACE: Duration = Duration::from_millis(250);
-/// The default for how long a host with no app and no sessions waits before it
-/// exits.
+/// The default for how long a host with no connected peers and no sessions
+/// waits before it exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
-/// make the reader wait on the app's read loop for each one.
+/// make the writer wait on the peer's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Bounded low-priority output queue limits so a slow observer drops its own
+/// backlog instead of stalling PTY draining or interactive control RPCs.
+const OBSERVER_OUTBOX_MAX_FRAMES: usize = 64;
+const OBSERVER_OUTBOX_MAX_BYTES: usize = 2 * 1024 * 1024;
+const CONTROLLER_OUTBOX_MAX_FRAMES: usize = 512;
+const CONTROLLER_OUTBOX_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded flush wait before closing a connection that only sent a single
+/// refusal or `Retire` reply during handshake.
+const HANDSHAKE_FLUSH_DEADLINE: Duration = Duration::from_millis(500);
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -114,37 +119,288 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+/// High-priority frame (control RPC reply or lifecycle event) queued ahead of
+/// PTY output bursts, with an optional replay watermark (`after_low_seq`) so
+/// `Attach` replies never overtake their own ring replay.
+struct HighItem {
+    frame: HostFrame,
+    payload: Vec<u8>,
+    after_low_seq: u64,
+}
+
+/// Low-priority PTY output chunk queued behind control replies.
+struct LowItem {
+    seq: u64,
+    frame: HostFrame,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct OutboxState {
+    high: VecDeque<HighItem>,
+    low: VecDeque<LowItem>,
+    low_bytes: usize,
+    next_low_seq: u64,
+    drained_low_seq: u64,
+    dropped_output: u64,
+    /// True while the writer thread has popped a frame and is still flushing
+    /// it to the socket, so `wait_drained` never closes the stream mid-write.
+    writing: bool,
+    closed: bool,
+}
+
+/// Per-connection priority outbox: control RPC replies (`high`) always jump
+/// ahead of PTY output bursts (`low`), except when a reply carries an explicit
+/// `after_low_seq` watermark (ring replay on `Attach`/`AttachTracked`).
+pub(crate) struct Outbox {
+    state: Mutex<OutboxState>,
+    changed: Condvar,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl Outbox {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn current_low_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_low_seq
+    }
+
+    pub(crate) fn push_high(&self, frame: HostFrame, payload: Vec<u8>) -> Result<(), String> {
+        self.push_high_after(frame, payload, 0)
+    }
+
+    pub(crate) fn push_high_after(
+        &self,
+        frame: HostFrame,
+        payload: Vec<u8>,
+        after_low_seq: u64,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err("the peer's connection is closed".into());
+        }
+        state.high.push_back(HighItem {
+            frame,
+            payload,
+            after_low_seq,
+        });
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    pub(crate) fn push_output(
+        &self,
+        frame: HostFrame,
+        payload: Vec<u8>,
+        role: ClientRole,
+    ) -> Result<bool, String> {
+        let (max_frames, max_bytes) = match role {
+            ClientRole::Observer => (OBSERVER_OUTBOX_MAX_FRAMES, OBSERVER_OUTBOX_MAX_BYTES),
+            ClientRole::Controller => (CONTROLLER_OUTBOX_MAX_FRAMES, CONTROLLER_OUTBOX_MAX_BYTES),
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err("the peer's connection is closed".into());
+        }
+        let incoming_len = payload.len();
+        let mut shed = false;
+        while state.low.len() >= max_frames
+            || (state.low_bytes.saturating_add(incoming_len) > max_bytes && !state.low.is_empty())
+        {
+            if let Some(dropped) = state.low.pop_front() {
+                state.low_bytes = state.low_bytes.saturating_sub(dropped.payload.len());
+                state.drained_low_seq = state.drained_low_seq.max(dropped.seq);
+                state.dropped_output = state.dropped_output.saturating_add(1);
+                shed = true;
+            }
+        }
+        if incoming_len > max_bytes {
+            state.dropped_output = state.dropped_output.saturating_add(1);
+            return Ok(false);
+        }
+        state.next_low_seq = state.next_low_seq.saturating_add(1);
+        let seq = state.next_low_seq;
+        state.low_bytes = state.low_bytes.saturating_add(incoming_len);
+        state.low.push_back(LowItem {
+            seq,
+            frame,
+            payload,
+        });
+        self.changed.notify_all();
+        Ok(!shed)
+    }
+
+    pub(crate) fn pop_next(&self) -> Option<(HostFrame, Vec<u8>)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let high_ready = state
+                .high
+                .front()
+                .is_some_and(|item| item.after_low_seq <= state.drained_low_seq);
+            if high_ready {
+                let item = state.high.pop_front()?;
+                state.writing = true;
+                return Some((item.frame, item.payload));
+            }
+            if let Some(item) = state.low.pop_front() {
+                state.low_bytes = state.low_bytes.saturating_sub(item.payload.len());
+                state.drained_low_seq = state.drained_low_seq.max(item.seq);
+                state.writing = true;
+                return Some((item.frame, item.payload));
+            }
+            if let Some(item) = state.high.pop_front() {
+                state.writing = true;
+                return Some((item.frame, item.payload));
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn mark_written(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.writing = false;
+        if state.high.is_empty() && state.low.is_empty() {
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_drained(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.closed && (state.writing || !state.high.is_empty() || !state.low.is_empty()) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// One connected peer (`Controller` or `Observer`) with its negotiated
+/// protocol version and granted [`CapabilityFlags`].
 struct Conn {
-    writer: Mutex<UnixStream>,
+    id: u64,
+    role: Mutex<ClientRole>,
+    capabilities: Mutex<CapabilityFlags>,
+    /// True only when a non-`full_control` peer with `fit_to_phone_resize`
+    /// explicitly promoted itself via `Request::SetRole(Controller)`.
+    promoted_resize_override: AtomicBool,
+    negotiated_protocol: AtomicU32,
+    outbox: Arc<Outbox>,
     /// Kept to shut the connection down from any thread, which ends its read
-    /// loop as well.
+    /// and write loops as well.
     control: UnixStream,
     closed: AtomicBool,
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
-        Ok(Self {
-            writer: Mutex::new(stream.try_clone()?),
-            control: stream.try_clone()?,
+    fn start(id: u64, stream: &UnixStream) -> std::io::Result<Arc<Self>> {
+        let writer_stream = stream.try_clone()?;
+        let control = stream.try_clone()?;
+        let conn = Arc::new(Self {
+            id,
+            role: Mutex::new(ClientRole::Controller),
+            capabilities: Mutex::new(CapabilityFlags::CONTROLLER_ALL),
+            promoted_resize_override: AtomicBool::new(false),
+            negotiated_protocol: AtomicU32::new(PROTOCOL),
+            outbox: Arc::new(Outbox::new()),
+            control,
             closed: AtomicBool::new(false),
-        })
+        });
+        let writer_conn = conn.clone();
+        crate::supervisor::spawn_one_of_many(
+            "terminal-host-writer",
+            "terminal host writer",
+            move || writer_loop(writer_conn, writer_stream),
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok(conn)
     }
 
-    fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
+    fn role(&self) -> ClientRole {
+        *self.role.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_role(&self, role: ClientRole) {
+        *self.role.lock().unwrap_or_else(PoisonError::into_inner) = role;
+    }
+
+    fn capabilities(&self) -> CapabilityFlags {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_capabilities(&self, caps: CapabilityFlags) {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = caps;
+    }
+
+    fn set_negotiated_protocol(&self, protocol: u32) {
+        self.negotiated_protocol.store(protocol, Ordering::Release);
+    }
+
+    fn has_resize_override(&self) -> bool {
+        self.promoted_resize_override.load(Ordering::Acquire)
+    }
+
+    fn set_resize_override(&self, enabled: bool) {
+        self.promoted_resize_override
+            .store(enabled, Ordering::Release);
+    }
+
+    fn send_high(&self, header: HostFrame, payload: Vec<u8>) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
-            return Err("the app's connection is closed".into());
+            return Err("the peer's connection is closed".into());
         }
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        proto::write_frame(&mut *writer, header, payload).map_err(|error| {
-            drop(writer);
-            self.close();
-            format!("the app's connection failed: {error}")
-        })
+        self.outbox.push_high(header, payload)
+    }
+
+    fn send_output(&self, header: HostFrame, payload: Vec<u8>) -> Result<bool, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("the peer's connection is closed".into());
+        }
+        self.outbox.push_output(header, payload, self.role())
     }
 
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
+        self.reply_after(id, result, 0);
+    }
+
+    fn reply_after(&self, id: u64, result: Result<serde_json::Value, String>, after_low_seq: u64) {
         let frame = match result {
             Ok(ok) => HostFrame::Reply {
                 id,
@@ -157,28 +413,51 @@ impl Conn {
                 error: Some(error),
             },
         };
-        if let Err(error) = self.send(&frame, &[]) {
-            log::debug!(target: "terminal_host", "a reply was not delivered: {error}");
+        if let Err(error) = self
+            .outbox
+            .push_high_after(frame, Vec::new(), after_low_seq)
+        {
+            log::debug!(target: "terminal_host", "a reply was not delivered to peer {}: {error}", self.id);
         }
+    }
+
+    fn flush_before_close(&self) {
+        self.outbox.wait_drained(HANDSHAKE_FLUSH_DEADLINE);
     }
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            self.outbox.close();
             let _ = self.control.shutdown(std::net::Shutdown::Both);
         }
     }
+}
 
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+fn writer_loop(conn: Arc<Conn>, mut stream: UnixStream) {
+    while let Some((frame, payload)) = conn.outbox.pop_next() {
+        let res = proto::write_frame(&mut stream, &frame, &payload);
+        conn.outbox.mark_written();
+        if let Err(error) = res {
+            log::debug!(
+                target: "terminal_host",
+                "peer {} writer failed: {error}",
+                conn.id
+            );
+            conn.close();
+            break;
+        }
     }
 }
 
 #[derive(Default)]
 struct LinkState {
-    current: Option<Arc<Conn>>,
-    /// True while a departing connection is running `detach_all` and releasing
-    /// holds, so a successor never attaches views before the departing cleanup
-    /// finishes.
+    next_id: u64,
+    connections: HashMap<u64, Arc<Conn>>,
+    primary_controller: Option<u64>,
+    /// Per-session set of attached connection IDs (controllers and observers).
+    attachments: HashMap<String, HashSet<u64>>,
+    /// True while a legacy `Retire` waits for teardown. Multi-client
+    /// `HelloPeer` connections are never blocked by it.
     disconnecting: bool,
     /// Connections accepted whose first frame has not been dealt with. Each
     /// is an app that may be about to connect, so the host is not idle while
@@ -186,7 +465,8 @@ struct LinkState {
     introducing: usize,
 }
 
-/// Whichever app is connected now.
+/// Multi-client connection table: 1 primary controller + N concurrent
+/// observers/controllers.
 #[derive(Default)]
 struct Link {
     state: Mutex<LinkState>,
@@ -231,51 +511,21 @@ impl Drop for Introducing {
 }
 
 impl Link {
-    fn current(&self) -> Option<Arc<Conn>> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .current
-            .clone()
+    fn next_conn_id(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.next_id = state.next_id.saturating_add(1);
+        state.next_id
     }
 
     fn is_idle(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.current.is_none() && !state.disconnecting && state.introducing == 0
+        state.connections.is_empty() && !state.disconnecting && state.introducing == 0
     }
 
-    fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
-        self.current()
-            .ok_or_else(|| "no Waylode app is connected".to_string())?
-            .send(header, payload)
-    }
-
-    /// Waits out a connection that is already disconnecting or whose peer has
-    /// hung up (`local_socket::peer_hung_up_silently`), plus a brief
-    /// `HANDOFF_GRACE` in case final bytes precede FIN.
-    fn wait_for_departing(&self) -> std::sync::MutexGuard<'_, LinkState> {
+    fn wait_for_disconnecting(&self) -> std::sync::MutexGuard<'_, LinkState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let grace_deadline = Instant::now() + HANDOFF_GRACE;
-        while !state.disconnecting {
-            let Some(prev) = state.current.as_ref() else {
-                return state;
-            };
-            if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control) {
-                prev.close();
-                break;
-            }
-            let left = grace_deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return state;
-            }
-            state = self
-                .changed
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
         let settle_deadline = Instant::now() + DEPARTING_SETTLE;
-        while state.disconnecting || state.current.as_ref().is_some_and(|c| c.is_closed()) {
+        while state.disconnecting {
             let left = settle_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -288,26 +538,200 @@ impl Link {
         }
         state
     }
+
+    fn register_locked(state: &mut LinkState, conn: &Arc<Conn>) {
+        state.connections.insert(conn.id, conn.clone());
+        if conn.role() == ClientRole::Controller && state.primary_controller.is_none() {
+            state.primary_controller = Some(conn.id);
+        }
+    }
+
+    fn is_primary_controller(&self, conn_id: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .primary_controller
+            == Some(conn_id)
+    }
+
+    fn record_attach(&self, session: &str, conn_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .attachments
+            .entry(session.to_owned())
+            .or_default()
+            .insert(conn_id);
+    }
+
+    fn has_attached_controller_locked(state: &LinkState, session: &str) -> bool {
+        state.attachments.get(session).is_some_and(|peers| {
+            peers.iter().any(|peer_id| {
+                state
+                    .connections
+                    .get(peer_id)
+                    .is_some_and(|c| c.role() == ClientRole::Controller)
+            })
+        })
+    }
+
+    fn has_attached_controller(&self, session: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::has_attached_controller_locked(&state, session)
+    }
+
+    fn detach_peer_from_session(&self, session: &str, conn_id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(peers) = state.attachments.get_mut(session) {
+            peers.remove(&conn_id);
+            if peers.is_empty() {
+                state.attachments.remove(session);
+            }
+        }
+        !Self::has_attached_controller_locked(&state, session)
+    }
+
+    fn detach_peer_from_all_sessions_locked(state: &mut LinkState, conn_id: u64) -> Vec<String> {
+        let mut affected = Vec::new();
+        state.attachments.retain(|session, peers| {
+            if peers.remove(&conn_id) {
+                affected.push(session.clone());
+            }
+            !peers.is_empty()
+        });
+        affected
+            .into_iter()
+            .filter(|session| !Self::has_attached_controller_locked(state, session))
+            .collect()
+    }
+
+    fn remove_session(&self, session: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attachments
+            .remove(session);
+    }
+
+    fn clear_sessions(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attachments
+            .clear();
+    }
+
+    fn update_role(&self, conn: &Arc<Conn>, new_role: ClientRole) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        conn.set_role(new_role);
+        match new_role {
+            ClientRole::Controller => {
+                if state.primary_controller.is_none() {
+                    state.primary_controller = Some(conn.id);
+                }
+            }
+            ClientRole::Observer => {
+                if state.primary_controller == Some(conn.id) {
+                    state.primary_controller = state
+                        .connections
+                        .values()
+                        .filter(|c| c.role() == ClientRole::Controller)
+                        .map(|c| c.id)
+                        .min();
+                }
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn snapshot_peers(&self) -> Vec<Arc<Conn>> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connections
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn broadcast_output(&self, session: &str, data: Option<&[u8]>) -> Result<(), String> {
+        let peers = self.snapshot_peers();
+        if peers.is_empty() {
+            return Err("no Waylode app is connected".to_string());
+        }
+        let mut any_delivered = false;
+        for peer in peers {
+            let res = match data {
+                Some(bytes) => peer
+                    .send_output(
+                        HostFrame::Output {
+                            session: session.to_owned(),
+                        },
+                        bytes.to_vec(),
+                    )
+                    .map(|_| ()),
+                None => peer.send_high(
+                    HostFrame::End {
+                        session: session.to_owned(),
+                    },
+                    Vec::new(),
+                ),
+            };
+            if res.is_ok() {
+                any_delivered = true;
+            }
+        }
+        if any_delivered {
+            Ok(())
+        } else {
+            Err("no live Waylode peer accepted terminal output".to_string())
+        }
+    }
+
+    fn broadcast_event(&self, frame: HostFrame) -> Result<(), String> {
+        let peers = self.snapshot_peers();
+        if peers.is_empty() {
+            return Err("no Waylode app is connected".to_string());
+        }
+        let mut any_delivered = false;
+        for peer in peers {
+            if peer.send_high(frame.clone(), Vec::new()).is_ok() {
+                any_delivered = true;
+            }
+        }
+        if any_delivered {
+            Ok(())
+        } else {
+            Err("no live Waylode peer accepted terminal event".to_string())
+        }
+    }
 }
 
-/// Every session's output goes to whichever app is connected. With none, the
-/// engine has detached every session and holds instead of sending, and its
-/// reader answers the program's queries. The app answers them otherwise: its
-/// views, as they did before the host existed, or the app itself for a
-/// request no view there was shown (`HostClient`'s `output`).
+/// Every session's output fans out to every connected peer via its priority
+/// [`Outbox`]. With no peers connected, the engine has detached every session
+/// and holds instead of sending, and its reader answers the program's queries.
 fn link_sink(link: Arc<Link>) -> OutputSink {
+    OutputSink::from_fn(move |session, data| link.broadcast_output(session, data))
+        .relayed_to_views()
+}
+
+/// Output sink targeting a single peer's bounded priority [`Outbox`], used to
+/// stream sanitized ring replay bytes directly to the attaching connection
+/// without duplicating them onto already-attached peers.
+fn peer_replay_sink(conn: Arc<Conn>) -> OutputSink {
     OutputSink::from_fn(move |session, data| match data {
-        Some(bytes) => link.send(
-            &HostFrame::Output {
+        Some(bytes) => conn
+            .send_output(
+                HostFrame::Output {
+                    session: session.to_owned(),
+                },
+                bytes.to_vec(),
+            )
+            .map(|_| ()),
+        None => conn.send_high(
+            HostFrame::End {
                 session: session.to_owned(),
             },
-            bytes,
-        ),
-        None => link.send(
-            &HostFrame::End {
-                session: session.to_owned(),
-            },
-            &[],
+            Vec::new(),
         ),
     })
     .relayed_to_views()
@@ -339,20 +763,21 @@ struct HostEvents {
 
 impl SessionEvents for HostEvents {
     fn loss(&self, loss: TerminalLossPayload) {
-        let _ = self.link.send(&HostFrame::Loss { loss }, &[]);
+        let _ = self.link.broadcast_event(HostFrame::Loss { loss });
     }
 
     fn notice(&self, notice: crate::alerts::Notice) {
         let notice = WireNotice::from_notice(&notice);
-        let _ = self.link.send(&HostFrame::Notice { notice }, &[]);
+        let _ = self.link.broadcast_event(HostFrame::Notice { notice });
     }
 
     fn scan_drops(&self, dropped: u64) {
-        let _ = self.link.send(&HostFrame::ScanDrops { dropped }, &[]);
+        let _ = self.link.broadcast_event(HostFrame::ScanDrops { dropped });
     }
 
     fn exit(&self, ended: SessionEnded) {
         let mut payload = ended.payload;
+        self.link.remove_session(&payload.id);
         mark_signalled(&mut payload, self.signalled.load(Ordering::SeqCst));
         let ended = WireEnded {
             payload,
@@ -366,8 +791,8 @@ impl SessionEvents for HostEvents {
         if let Err(error) = self.receipts.exited(&ended) {
             log::error!(target: "terminal_host", "a session's exit could not be recorded: {error}");
         }
-        if let Err(error) = self.link.send(&HostFrame::Exit { ended }, &[]) {
-            log::info!(target: "terminal_host", "a session ended with no app to tell; its receipt is kept: {error}");
+        if let Err(error) = self.link.broadcast_event(HostFrame::Exit { ended }) {
+            log::info!(target: "terminal_host", "a session ended with no peer to tell; its receipt is kept: {error}");
         }
     }
 }
@@ -380,9 +805,9 @@ struct Host {
     /// host that cannot keep transcripts still holds terminals, and says so
     /// when asked rather than answering as if it had looked.
     transcripts: Result<Arc<Transcripts>, String>,
-    /// Test-only master holds (`Request::Hold`), released by `Release` or
-    /// when the connection that took them ends.
-    holds: Mutex<HashMap<String, engine::MasterHold>>,
+    /// Test-only master holds (`Request::Hold`), scoped by owning connection id
+    /// and released by `Release` or when that connection ends.
+    holds: Mutex<HashMap<String, (u64, engine::MasterHold)>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
     /// Wakes the accept loop when `retire` is set, when an introduction ends
@@ -403,9 +828,14 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn control(&self, conn: &Arc<Conn>, request: Request) -> Result<serde_json::Value, String> {
+        let role = conn.role();
+        let caps = conn.capabilities();
         match request {
             Request::Spawn { request } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not spawn terminal sessions".into());
+                }
                 let session = request.session_id.clone();
                 // Refused before a receipt is written: a duplicate must not
                 // touch the live session's file.
@@ -446,6 +876,7 @@ impl Host {
                 });
                 match engine::start_unobserved(&self.engine, request, self.sink(), events) {
                     Ok(started) => {
+                        self.link.record_attach(&session, conn.id);
                         let (process, process_error) = match started.process {
                             Ok(process) => (Some(process), None),
                             Err(error) => (None, Some(error)),
@@ -470,28 +901,112 @@ impl Host {
                     }
                 }
             }
-            Request::Detach { session } => json(engine::detach_session(&self.engine, &session)?),
-            Request::DetachAll => json(engine::detach_all(&self.engine)),
+            Request::Detach { session } => {
+                if !caps.has_full_control() {
+                    self.link.detach_peer_from_session(&session, conn.id);
+                    return json(false);
+                }
+                let should_detach_engine = self.link.detach_peer_from_session(&session, conn.id);
+                if should_detach_engine {
+                    json(engine::detach_session(&self.engine, &session)?)
+                } else {
+                    let live = self.engine.lock_sessions().contains_key(&session);
+                    json(live)
+                }
+            }
+            Request::DetachAll => {
+                if !caps.has_full_control() {
+                    let mut state = self
+                        .link
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let _ = Link::detach_peer_from_all_sessions_locked(&mut state, conn.id);
+                    return json(0usize);
+                }
+                let (to_detach, any_other_controller) = {
+                    let mut state = self
+                        .link
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let to_detach = Link::detach_peer_from_all_sessions_locked(&mut state, conn.id);
+                    let any_other = state
+                        .connections
+                        .values()
+                        .any(|c| c.id != conn.id && c.role() == ClientRole::Controller);
+                    (to_detach, any_other)
+                };
+                if !any_other_controller {
+                    json(engine::detach_all(&self.engine))
+                } else {
+                    let mut count = 0usize;
+                    for session in to_detach {
+                        if !self.link.has_attached_controller(&session)
+                            && engine::detach_session(&self.engine, &session)?
+                        {
+                            count += 1;
+                        }
+                    }
+                    json(count)
+                }
+            }
             Request::Attach {
                 session,
                 rows,
                 cols,
-            } => json(engine::attach_session(
-                &self.engine,
-                &session,
-                rows,
-                cols,
-                self.sink(),
-            )?),
-            Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
-                &self.engine,
-                &run_id,
-                rows,
-                cols,
-                self.sink(),
-            )),
-            Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
-            Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
+            } => {
+                let as_controller = role == ClientRole::Controller
+                    && (caps.has_full_control() || caps.can_fit_to_phone_resize());
+                let may_resize = as_controller
+                    && (self.link.is_primary_controller(conn.id) || conn.has_resize_override());
+                let spawned = engine::attach_peer_session(
+                    &self.engine,
+                    &session,
+                    rows,
+                    cols,
+                    self.sink(),
+                    peer_replay_sink(conn.clone()),
+                    as_controller,
+                    may_resize,
+                )?;
+                self.link.record_attach(&session, conn.id);
+                json(spawned)
+            }
+            Request::AttachTracked { run_id, rows, cols } => {
+                let as_controller = role == ClientRole::Controller
+                    && (caps.has_full_control() || caps.can_fit_to_phone_resize());
+                let may_resize = as_controller
+                    && (self.link.is_primary_controller(conn.id) || conn.has_resize_override());
+                let found = engine::attach_tracked_peer_session(
+                    &self.engine,
+                    &run_id,
+                    rows,
+                    cols,
+                    self.sink(),
+                    peer_replay_sink(conn.clone()),
+                    as_controller,
+                    may_resize,
+                );
+                if let Some(ref spawned) = found {
+                    self.link.record_attach(&spawned.id, conn.id);
+                }
+                json(found)
+            }
+            Request::Kill { session } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not kill terminal sessions".into());
+                }
+                self.link.remove_session(&session);
+                json(engine::kill_session(&self.engine, &session)?)
+            }
+            Request::StopAll => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not stop terminal sessions".into());
+                }
+                self.link.clear_sessions();
+                json(engine::shutdown_sessions(&self.engine)?)
+            }
             Request::List => json(engine::list_sessions(&self.engine)?),
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
             Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
@@ -502,7 +1017,12 @@ impl Host {
                 json(engine::session_listening_ports(&self.engine, &session)?)
             }
             Request::Receipts => json(self.receipts.pending()),
-            Request::Forget { session } => json(self.receipts.forget(&session)?),
+            Request::Forget { session } => {
+                if !caps.has_full_control() {
+                    return json(());
+                }
+                json(self.receipts.forget(&session)?)
+            }
             Request::Transcript {
                 session,
                 max_bytes,
@@ -518,6 +1038,9 @@ impl Host {
                 json(engine::session_telemetry(&self.engine, &session))
             }
             Request::SetAgentMeta { session, meta } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not mutate agent metadata".into());
+                }
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
@@ -525,12 +1048,15 @@ impl Host {
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not hold a PTY master".into());
+                }
                 let hold = engine::hold_master(&self.engine, &session)?;
-                if let Some(earlier) = self
+                if let Some((_, earlier)) = self
                     .holds
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(session, hold)
+                    .insert(session, (conn.id, hold))
                 {
                     earlier.release();
                 }
@@ -542,12 +1068,14 @@ impl Host {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&session);
-                if let Some(hold) = hold {
+                if let Some((_, hold)) = hold {
                     hold.release();
                 }
                 json(())
             }
             Request::Hello { .. }
+            | Request::HelloPeer { .. }
+            | Request::SetRole { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -563,14 +1091,39 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::HelloPeer { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
-            // Inline: a counter update under a short lock. Answered, so an
-            // acknowledgement the window refuses is refused to the view, as
-            // in-process.
+            Request::SetRole { role } => {
+                let caps = conn.capabilities();
+                if role == ClientRole::Controller
+                    && !caps.has_full_control()
+                    && !caps.can_fit_to_phone_resize()
+                {
+                    return conn.reply(
+                        id,
+                        Err(
+                            "observer connections without fit_to_phone_resize capability may not promote to controller"
+                                .into(),
+                        ),
+                    );
+                }
+                conn.set_resize_override(
+                    role == ClientRole::Controller
+                        && caps.fit_to_phone_resize
+                        && !caps.has_full_control(),
+                );
+                self.link.update_role(conn, role);
+                conn.reply(id, json(role));
+            }
+            // Inline: a counter update under a short lock. Observers do not
+            // credit the primary controller's flow window.
             Request::Ack { session, bytes } => {
+                if !conn.capabilities().has_full_control() {
+                    conn.reply(id, Ok(serde_json::Value::Null));
+                    return;
+                }
                 conn.reply(
                     id,
                     engine::acknowledge_output(&self.engine, &session, bytes)
@@ -578,19 +1131,39 @@ impl Host {
                 );
             }
             Request::Background { sessions } => {
-                engine::set_background_sessions(&self.engine, &sessions);
+                if conn.capabilities().has_full_control() {
+                    engine::set_background_sessions(&self.engine, &sessions);
+                }
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
+                if !conn.capabilities().has_full_control() {
+                    return conn.reply(
+                        id,
+                        Err("observer connections may not change session limits".into()),
+                    );
+                }
                 self.engine.set_session_limit(limit);
                 conn.reply(id, json(self.engine.session_limit()));
             }
             Request::Stall { ms } => {
+                if !conn.capabilities().has_full_control() {
+                    return conn.reply(
+                        id,
+                        Err("observer connections may not change stall timeouts".into()),
+                    );
+                }
                 self.engine
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
-            Request::Write { session } => {
+            Request::Write { session, flags: _ } => {
+                if !conn.capabilities().can_write_input() {
+                    return conn.reply(
+                        id,
+                        Err("observer connections are read-only and may not write to a PTY".into()),
+                    );
+                }
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -610,6 +1183,26 @@ impl Host {
                 rows,
                 cols,
             } => {
+                let caps = conn.capabilities();
+                let role_allowed = conn.role() == ClientRole::Controller
+                    && (caps.has_full_control() || caps.can_fit_to_phone_resize());
+                if !role_allowed {
+                    return conn.reply(
+                        id,
+                        Err(
+                            "observer connections may not resize PTY dimensions (herdr-core#69)"
+                                .into(),
+                        ),
+                    );
+                }
+                let is_primary = self.link.is_primary_controller(conn.id);
+                let has_override = conn.has_resize_override();
+                if !is_primary && !has_override {
+                    return conn.reply(
+                        id,
+                        Err("only the primary controller may resize PTY dimensions".into()),
+                    );
+                }
                 let lane = match self.engine.geometry_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -625,12 +1218,21 @@ impl Host {
                 }
             }
             request => {
+                let is_attach = matches!(
+                    request,
+                    Request::Attach { .. } | Request::AttachTracked { .. }
+                );
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(&reply_to, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
-                    reply_to.reply(id, result);
+                    if is_attach && result.is_ok() {
+                        let watermark = reply_to.outbox.current_low_seq();
+                        reply_to.reply_after(id, result, watermark);
+                    } else {
+                        reply_to.reply(id, result);
+                    }
                     outcome
                 });
                 if let Err(error) = queued {
@@ -640,48 +1242,93 @@ impl Host {
         }
     }
 
-    /// The connection ended. If it was the current one, every session loses its
-    /// view, exactly as a page reload would, and keeps running.
+    /// A connection ended. Removes only `conn.id` from each session's
+    /// attachment set, releases only holds owned by that connection, promotes a
+    /// new primary controller if needed, and detaches a session only when zero
+    /// controller connections remain attached to it — never blocking newly
+    /// registered peers or skipping cleanup during fast reconnects.
     fn disconnected(&self, conn: &Arc<Conn>) {
         conn.close();
-        {
+        let (sessions_to_detach, detach_untracked_if_no_controllers) = {
             let mut state = self
                 .link
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !state.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            let Some(removed) = state.connections.remove(&conn.id) else {
                 return;
+            };
+            let was_controller = removed.role() == ClientRole::Controller;
+            if state.primary_controller == Some(conn.id) {
+                state.primary_controller = state
+                    .connections
+                    .values()
+                    .filter(|c| c.role() == ClientRole::Controller)
+                    .map(|c| c.id)
+                    .min();
             }
-            state.current = None;
-            state.disconnecting = true;
+            let to_detach = Link::detach_peer_from_all_sessions_locked(&mut state, conn.id);
+            let any_controller_left = state
+                .connections
+                .values()
+                .any(|c| c.role() == ClientRole::Controller);
             self.link.changed.notify_all();
-        }
-        struct Finish<'a>(&'a Host);
-        impl Drop for Finish<'_> {
-            fn drop(&mut self) {
-                {
-                    let mut state = self
-                        .0
-                        .link
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state.disconnecting = false;
-                    self.0.link.changed.notify_all();
+            (to_detach, was_controller && !any_controller_left)
+        };
+
+        // Release only holds taken by this connection.
+        {
+            let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+            let mine: Vec<String> = holds
+                .iter()
+                .filter(|(_, (owner, _))| *owner == conn.id)
+                .map(|(session, _)| session.clone())
+                .collect();
+            for session in mine {
+                if let Some((_, hold)) = holds.remove(&session) {
+                    hold.release();
                 }
-                // The host may now be idle; its idle clock starts from here,
-                // not from whenever the accept loop next looks.
-                self.0.wake.notify();
             }
         }
-        let _finish = Finish(self);
-        let detached = engine::detach_all(&self.engine);
-        let holds = std::mem::take(&mut *self.holds.lock().unwrap_or_else(PoisonError::into_inner));
-        for (_, hold) in holds {
-            hold.release();
+
+        let mut detached = 0usize;
+        for session in sessions_to_detach {
+            if !self.link.has_attached_controller(&session) {
+                if let Ok(true) = engine::detach_session(&self.engine, &session) {
+                    detached += 1;
+                }
+            }
         }
-        log::info!(target: "terminal_host", "the app disconnected; {detached} session(s) left running");
+        if detach_untracked_if_no_controllers {
+            let any_controller_now = self
+                .link
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .connections
+                .values()
+                .any(|c| c.role() == ClientRole::Controller);
+            if !any_controller_now {
+                detached += engine::detach_all(&self.engine);
+            }
+        }
+
+        if detached > 0 {
+            log::info!(
+                target: "terminal_host",
+                "peer {} ({:?}) disconnected; {detached} session(s) detached and left running",
+                conn.id,
+                conn.role()
+            );
+        } else {
+            log::debug!(
+                target: "terminal_host",
+                "peer {} ({:?}) disconnected; remaining peers keep sessions active",
+                conn.id,
+                conn.role()
+            );
+        }
+        self.wake.notify();
     }
 }
 
@@ -712,8 +1359,9 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
     }
-    let conn = match Conn::new(&stream) {
-        Ok(conn) => Arc::new(conn),
+    let conn_id = host.link.next_conn_id();
+    let conn = match Conn::start(conn_id, &stream) {
+        Ok(conn) => conn,
         Err(error) => {
             log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
             return;
@@ -723,6 +1371,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
     let introduced = introduce(&host, &conn, &mut reader);
     drop(introducing);
     if !introduced {
+        conn.flush_before_close();
         conn.close();
         return;
     }
@@ -738,16 +1387,14 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => {
-                log::warn!(target: "terminal_host", "the app's connection ended: {error}");
+                log::warn!(target: "terminal_host", "peer {} connection ended: {error}", conn.id);
                 break;
             }
         };
         match proto::decode::<Envelope>(&frame.0) {
             Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
             Err(error) => {
-                // A frame this host cannot read means the two do not speak the
-                // same protocol after all; carrying on would guess.
-                log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
+                log::warn!(target: "terminal_host", "an unreadable request ended peer {} connection: {error}", conn.id);
                 break;
             }
         }
@@ -758,7 +1405,9 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 /// app tells it from a refusal of the app itself, and starts another host.
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
-/// The first frame: `hello` (become the connected app) or `retire`.
+/// The first frame: `hello` (`Controller`), `hello_peer` (explicit `ClientRole`),
+/// or `retire`. Multi-client: concurrent controllers and observers are accepted
+/// without single-client refusal.
 fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
@@ -770,50 +1419,41 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         return false;
     };
     match request {
-        Request::Hello { protocol, build } => {
-            let mut state = host.link.wait_for_departing();
-            if host.retire.load(Ordering::Acquire) {
-                drop(state);
-                conn.reply(id, Err(RETIRING.into()));
-                return false;
-            }
-            if state.disconnecting || state.current.is_some() {
-                drop(state);
-                conn.reply(
-                    id,
-                    Err("Another Waylode window is connected to this terminal host.".into()),
-                );
-                return false;
-            }
-            conn.reply(
-                id,
-                json(Hello {
-                    protocol: PROTOCOL,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
-                    pid: std::process::id(),
-                    sessions: host.session_count(),
-                }),
-            );
-            if protocol != PROTOCOL {
-                log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
-                return false;
-            }
-            if build != crate::updates::CURRENT_VERSION {
-                log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
-            }
-            state.current = Some(conn.clone());
-            host.link.visits.fetch_add(1, Ordering::Release);
-            host.link.changed.notify_all();
-            drop(state);
-            true
-        }
+        Request::Hello { protocol, build } => finish_hello(
+            host,
+            conn,
+            id,
+            protocol,
+            None,
+            None,
+            &build,
+            ClientRole::Controller,
+            None,
+            true,
+        ),
+        Request::HelloPeer {
+            protocol,
+            min_protocol,
+            max_protocol,
+            build,
+            role,
+            capabilities,
+        } => finish_hello(
+            host,
+            conn,
+            id,
+            protocol,
+            min_protocol,
+            max_protocol,
+            &build,
+            role,
+            capabilities,
+            false,
+        ),
         Request::Retire => {
-            // Decided under the link lock, which a hello also takes before it
-            // admits an app: either the app is connected and the retire is
-            // refused, or the retire is set and the hello is.
-            let state = host.link.wait_for_departing();
+            let state = host.link.wait_for_disconnecting();
             let sessions = host.session_count();
-            let connected = state.disconnecting || state.current.is_some();
+            let connected = state.disconnecting || !state.connections.is_empty();
             let retired = sessions == 0 && !connected;
             if retired {
                 host.retire.store(true, Ordering::Release);
@@ -830,6 +1470,127 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             false
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_hello(
+    host: &Arc<Host>,
+    conn: &Arc<Conn>,
+    id: u64,
+    protocol: u32,
+    min_protocol: Option<u32>,
+    max_protocol: Option<u32>,
+    build: &str,
+    role: ClientRole,
+    requested_capabilities: Option<CapabilityFlags>,
+    claim_exclusive_primary: bool,
+) -> bool {
+    let mut state = if claim_exclusive_primary {
+        host.link.wait_for_disconnecting()
+    } else {
+        host.link
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    if claim_exclusive_primary {
+        if let Some(primary_id) = state.primary_controller {
+            if let Some(primary) = state.connections.get(&primary_id).cloned() {
+                if primary.closed.load(Ordering::Acquire)
+                    || crate::local_socket::peer_hung_up_silently(&primary.control)
+                {
+                    primary.close();
+                    drop(state);
+                    state = host.link.wait_for_disconnecting();
+                } else {
+                    drop(state);
+                    conn.reply(
+                        id,
+                        Err("Another Waylode window is connected to this terminal host.".into()),
+                    );
+                    return false;
+                }
+            }
+        }
+    }
+    if host.retire.load(Ordering::Acquire) {
+        drop(state);
+        conn.reply(id, Err(RETIRING.into()));
+        return false;
+    }
+
+    if claim_exclusive_primary {
+        conn.set_role(ClientRole::Controller);
+        conn.set_capabilities(CapabilityFlags::CONTROLLER_ALL);
+        conn.set_negotiated_protocol(PROTOCOL);
+        conn.reply(
+            id,
+            json(Hello {
+                protocol: PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+                pid: std::process::id(),
+                sessions: host.session_count(),
+                negotiated_protocol: None,
+                granted_capabilities: None,
+            }),
+        );
+        if protocol != PROTOCOL {
+            log::warn!(
+                target: "terminal_host",
+                "a peer speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}"
+            );
+            return false;
+        }
+    } else {
+        let negotiated = proto::negotiate_protocol(
+            protocol,
+            min_protocol,
+            max_protocol,
+            MIN_SUPPORTED_PROTOCOL,
+            PROTOCOL,
+        );
+        let requested = requested_capabilities.unwrap_or_else(|| CapabilityFlags::for_role(role));
+        let granted = requested.clamp_for_role(role);
+        conn.set_role(role);
+        conn.set_capabilities(granted);
+        if let Some(proto_ver) = negotiated {
+            conn.set_negotiated_protocol(proto_ver);
+        }
+        conn.reply(
+            id,
+            json(Hello {
+                protocol: PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+                pid: std::process::id(),
+                sessions: host.session_count(),
+                negotiated_protocol: negotiated,
+                granted_capabilities: negotiated.map(|_| granted),
+            }),
+        );
+        if negotiated.is_none() {
+            log::warn!(
+                target: "terminal_host",
+                "a peer speaking protocol {protocol} (range {:?}..={:?}, build {build}) was turned away; this host supports {MIN_SUPPORTED_PROTOCOL}..={PROTOCOL}",
+                min_protocol,
+                max_protocol,
+            );
+            return false;
+        }
+    }
+
+    if build != crate::updates::CURRENT_VERSION {
+        log::info!(
+            target: "terminal_host",
+            "peer {} ({role:?}, build {build}) connected to host build {}",
+            conn.id,
+            crate::updates::CURRENT_VERSION
+        );
+    }
+    Link::register_locked(&mut state, conn);
+    host.link.visits.fetch_add(1, Ordering::Release);
+    host.link.changed.notify_all();
+    drop(state);
+    true
 }
 
 fn prepare(stream: &UnixStream) -> std::io::Result<()> {
@@ -1498,3 +2259,7 @@ mod tests {
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
     }
 }
+
+#[cfg(test)]
+#[path = "server_multi_client_tests.rs"]
+mod multi_client_tests;

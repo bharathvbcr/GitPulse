@@ -194,6 +194,13 @@ impl Ring {
         }
     }
 
+    /// Non-destructive snapshot of the ring's current bytes for a concurrent
+    /// peer (secondary controller or observer) without clearing `detached_at`.
+    #[cfg(unix)]
+    pub(super) fn snapshot(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+
     /// Every byte ever appended, kept or not.
     #[cfg(test)]
     pub(super) fn written(&self) -> u64 {
