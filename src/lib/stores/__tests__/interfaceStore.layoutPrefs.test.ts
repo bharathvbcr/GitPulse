@@ -64,6 +64,18 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(get(interfaceStore).terminalDockPosition).toBe("bottom");
   });
 
+  it("clamps and persists terminalDockWidth", () => {
+    expect(get(interfaceStore).terminalDockWidth).toBe(480);
+    interfaceStore.setTerminalDockWidth(540);
+    expect(get(interfaceStore).terminalDockWidth).toBe(540);
+    interfaceStore.setTerminalDockWidth(10);
+    expect(get(interfaceStore).terminalDockWidth).toBe(300);
+    interfaceStore.setTerminalDockWidth(10_000);
+    expect(get(interfaceStore).terminalDockWidth).toBe(2400);
+    interfaceStore.setTerminalDockWidth(Number.NaN);
+    expect(get(interfaceStore).terminalDockWidth).toBe(480);
+  });
+
   it("sets and toggles zen mode, and toggles one status-bar widget without touching the others", () => {
     interfaceStore.setZenMode(true);
     expect(get(interfaceStore).zenMode).toBe(true);

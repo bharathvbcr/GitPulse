@@ -225,11 +225,14 @@ describe("TerminalPanel dock sections", () => {
     expect(toggle).toContain("requestSidebarExplorerFocus();");
   });
 
-  it("gives the sidebar toggle its own icon, distinct from the Files section", () => {
-    const toggle = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar-toggle"'), source.indexOf("</button>", source.indexOf('data-testid="terminal-explorer-sidebar-toggle"')));
-    expect(toggle).toContain("<PanelLeft size={13} />");
-    expect(toggle).not.toContain("FolderTree");
-    expect(toggle).not.toContain("3rd split pane");
+  it("relies on DockHeader's dock-section-files as the single Explorer toggle and refits panes when closing Explorer", () => {
+    const dockHeader = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"), "utf8");
+    expect(dockHeader).toContain('data-testid="dock-section-{entry.id}"');
+    expect(source).not.toContain('data-testid="terminal-explorer-sidebar-toggle"');
+    expect(source).not.toMatch(/\bPanelLeft,/);
+    const showExplorerFn = source.slice(source.indexOf("function showExplorer()"), source.indexOf("let selectedExplorerFile"));
+    expect(showExplorerFn).toContain("terminalExplorerSidebar.setOpen(false);");
+    expect(showExplorerFn).toContain('revealTab(activeId, "observer")');
   });
 
   it("counts agents elsewhere that need the reader in the Agents dot, and tells the header when the active tab is listed", () => {
@@ -677,7 +680,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
 
   it("docks a non-splitting File Explorer sidebar with user-controlled open targets, exposes File Explorer + icons in Session Typer, and supports predictable tab drag-and-drop + tab context menu", () => {
     // 1. Docked File Explorer sidebar (never forces a 3rd split pane on toggle) + user-controlled Tab | Split | Code target
-    expect(source).toContain('data-testid="terminal-explorer-sidebar-toggle"');
+    expect(source).not.toContain('data-testid="terminal-explorer-sidebar-toggle"');
     expect(source).toContain('data-testid="terminal-explorer-sidebar"');
     // Tab | Split | Code | Auto, through the shared control.
     expect(source).toContain('testidPrefix: "terminal-explorer"');

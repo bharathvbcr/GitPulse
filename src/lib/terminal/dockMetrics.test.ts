@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
   TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MAX_WIDTH,
   TERMINAL_DOCK_MIN_HEIGHT,
+  TERMINAL_DOCK_MIN_VIEW_WIDTH,
+  TERMINAL_DOCK_MIN_WIDTH,
   clampTerminalDockHeight,
+  clampTerminalDockWidth,
   fitTerminalDockHeight,
+  fitTerminalDockWidth,
   renderedTerminalDockCssHeight,
+  renderedTerminalDockCssWidth,
   terminalDockCssHeight,
+  terminalDockCssWidth,
 } from "./dockMetrics";
 
 describe("clampTerminalDockHeight", () => {
@@ -118,5 +126,36 @@ describe("renderedTerminalDockCssHeight", () => {
     expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
     // A drag started from the expanded state is not what an expanded dock renders.
     expect(renderedTerminalDockCssHeight(true, 520, 300)).toBe(expanded);
+  });
+});
+
+describe("clampTerminalDockWidth", () => {
+  it("clamps requested widths to the right-dock range and falls back on non-finite input", () => {
+    expect(clampTerminalDockWidth(480)).toBe(480);
+    expect(clampTerminalDockWidth(100)).toBe(TERMINAL_DOCK_MIN_WIDTH);
+    expect(clampTerminalDockWidth(10_000)).toBe(TERMINAL_DOCK_MAX_WIDTH);
+    expect(clampTerminalDockWidth(Number.NaN)).toBe(TERMINAL_DOCK_DEFAULT_WIDTH);
+    expect(clampTerminalDockWidth(420.6)).toBe(421);
+  });
+});
+
+describe("fitTerminalDockWidth", () => {
+  it("honours the request when the row has room and reserves minViewWidth on narrow viewports", () => {
+    expect(fitTerminalDockWidth(480, 1280)).toBe(480);
+    expect(fitTerminalDockWidth(900, 1000)).toBe(1000 - TERMINAL_DOCK_MIN_VIEW_WIDTH);
+    expect(fitTerminalDockWidth(900, 500)).toBe(TERMINAL_DOCK_MIN_WIDTH);
+    expect(fitTerminalDockWidth(480, 0)).toBe(480);
+  });
+});
+
+describe("terminalDockCssWidth and renderedTerminalDockCssWidth", () => {
+  it("formats a CSS length matching fitTerminalDockWidth and fills 100% when expanded", () => {
+    expect(terminalDockCssWidth(480)).toBe(
+      `max(${TERMINAL_DOCK_MIN_WIDTH}px, min(480px, calc(100% - ${TERMINAL_DOCK_MIN_VIEW_WIDTH}px)))`,
+    );
+    expect(renderedTerminalDockCssWidth(false, 610, 480)).toBe(terminalDockCssWidth(610));
+    expect(renderedTerminalDockCssWidth(false, null, 480)).toBe(terminalDockCssWidth(480));
+    expect(renderedTerminalDockCssWidth(true, null, 480)).toBe("100%");
+    expect(renderedTerminalDockCssWidth(true, 610, 480)).toBe("100%");
   });
 });

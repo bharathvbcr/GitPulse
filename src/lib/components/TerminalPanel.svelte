@@ -66,7 +66,6 @@
     Rows2,
     FolderTree,
     MessagesSquare,
-    PanelLeft,
     PanelLeftClose,
     Send,
     GitBranch,
@@ -815,6 +814,9 @@
     if (fromLens) setSection("shell");
     if (!fromLens && explorerSidebarOpen) {
       terminalExplorerSidebar.setOpen(false);
+      if (activeId) {
+        void tick().then(() => revealTab(activeId, "observer"));
+      }
       return;
     }
     terminalExplorerSidebar.setOpen(true);
@@ -5435,24 +5437,6 @@
       class:hidden={mode !== "shell"}
       data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
     >
-      <div class="flex items-center shrink-0">
-        <button
-          type="button"
-          class="gp-icon-btn {explorerShown ? 'text-accent bg-accent/15' : ''}"
-          data-testid="terminal-explorer-sidebar-toggle"
-          aria-label={sidebarOwnsTree ? "Go to the Explorer in the sidebar" : explorerSidebarOpen ? "Hide file explorer sidebar" : "Show file explorer sidebar"}
-          aria-pressed={explorerShown}
-          disabled={!repoPath}
-          title={sidebarOwnsTree ? "The Explorer is open in the sidebar — go to it" : explorerSidebarOpen ? "Hide the Explorer" : "Show the Explorer beside your sessions"}
-          onclick={toggleExplorerSidebar}
-        >
-          {#if explorerSidebarOpen}
-            <PanelLeftClose size={13} />
-          {:else}
-            <PanelLeft size={13} />
-          {/if}
-        </button>
-      </div>
       {#if activeTab && activeDisplay}
         <!-- Pair switcher and split indicator: tab context, so they sit with the
              tabs rather than in the dock header. -->

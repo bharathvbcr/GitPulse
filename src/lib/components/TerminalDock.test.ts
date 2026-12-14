@@ -4,11 +4,20 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
-import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import { interfaceStore } from "../stores/interfaceStore";
+import {
+  TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
+  TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MIN_WIDTH,
+  terminalDockCssHeight,
+  terminalDockCssWidth,
+} from "../terminal/dockMetrics";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
 const app = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
+const appCss = readFileSync(join(here, "..", "..", "app.css"), "utf8");
 
 const loader = () => Promise.resolve({ default: (() => {}) as never });
 
@@ -103,7 +112,7 @@ describe("TerminalDock", () => {
   it("sizes itself through the clamp rather than trusting the stored height", () => {
     expect(source).toContain("fitTerminalDockHeight($interfaceStore.terminalDockHeight");
     expect(source).toContain("fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)");
-    expect(source).toContain("aria-valuemax={heightCeiling}");
+    expect(source).toContain("aria-valuemax={dockedRight ? widthCeiling : heightCeiling}");
   });
 
   it("renders its height as CSS against the column, so a window resize moves it with the width", () => {
@@ -236,6 +245,51 @@ describe("TerminalDock modes", () => {
     expect(source).toContain('aria-label="Resize the dock"');
     expect(source).toContain("data-terminal-host={tab.id}");
     expect(source).toContain("data-terminal-dock");
+  });
+
+  it("renders right-dock mode with persisted width, left-edge vertical separator, left rounding, and horizontal motion", () => {
+    interfaceStore.reset();
+    try {
+      interfaceStore.setTerminalDockPosition("right");
+      interfaceStore.setTerminalDockWidth(560);
+
+      const body = render(TerminalDock, {
+        props: { open: true, onClose: () => {}, load: loader },
+      }).body;
+      expect(body).toContain('data-dock-position="right"');
+      expect(body).toContain(`style="width: ${terminalDockCssWidth(560)};`);
+      expect(body).not.toContain("clamp(300px, 38vw, 720px)");
+      expect(body).toContain("flex-row rounded-l-lg");
+      expect(body).not.toContain("rounded-t-lg");
+      expect(body).toContain('aria-orientation="vertical"');
+      expect(body).toContain(`aria-valuemin="${TERMINAL_DOCK_MIN_WIDTH}"`);
+      expect(body).toContain("w-1.5 cursor-col-resize");
+      expect(body).not.toContain("cursor-row-resize");
+
+      const expandedBody = render(TerminalDock, {
+        props: { open: true, onClose: () => {}, load: loader, expanded: true },
+      }).body;
+      expect(expandedBody).toContain('style="width: 100%;');
+
+      // Right-dock width dragging commits once on release and nudges via ArrowLeft/ArrowRight.
+      expect(source).toContain("renderedTerminalDockCssWidth(expanded, dragWidth, $interfaceStore.terminalDockWidth)");
+      expect(source).toContain("startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {");
+      expect(source).toContain("commitDragWidth();");
+      expect(source).toContain("nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP)");
+      expect(source).toContain("interfaceStore.setTerminalDockWidth(next)");
+
+      // Interrupted right-dock slide reads horizontal transform m41 against offsetWidth and uses horizontal keyframes.
+      expect(source).toContain("const offset = dockedRight ? matrix.m41 : matrix.m42;");
+      expect(source).toContain("const span = dockedRight ? el.offsetWidth : el.offsetHeight;");
+      expect(appCss).toContain("@keyframes gp-dock-slide-in-right");
+      expect(appCss).toContain("@keyframes gp-dock-slide-out-right");
+      expect(appCss).toContain('[data-dock-position="right"] .gp-dock-motion[data-phase="slide-in"]');
+      expect(appCss).toContain('[data-dock-position="right"] .gp-dock-motion[data-phase="slide-out"]');
+    } finally {
+      interfaceStore.reset();
+    }
+    // Reset restores default width as well.
+    expect(TERMINAL_DOCK_DEFAULT_WIDTH).toBe(480);
   });
 });
 

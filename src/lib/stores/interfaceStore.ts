@@ -30,7 +30,9 @@ import {
 } from "../ui/headerLabels";
 import {
   clampTerminalDockHeight,
+  clampTerminalDockWidth,
   TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
 } from "../terminal/dockMetrics";
 import { clampPaneHeight, COMMIT_PANE_BOUNDS } from "../ui/paneHeight";
 import { DEFAULT_ACCENT, isAccentId, type AccentId } from "../ui/accents";
@@ -359,6 +361,8 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   /** Dock height in CSS pixels, clamped on read; the user drags to resize. */
   terminalDockHeight: number;
+  /** Right-dock width in CSS pixels, clamped on read; the user drags to resize. */
+  terminalDockWidth: number;
   /** Commit details pane height in CSS pixels, clamped on read; the user drags to resize. */
   commitPaneHeight: number;
   terminalFontSize: number;
@@ -719,6 +723,7 @@ const DEFAULTS: InterfacePrefs = {
   taskQuickAddAssist: false,
   taskHandoff: defaultHandoff(),
   terminalDockHeight: TERMINAL_DOCK_DEFAULT_HEIGHT,
+  terminalDockWidth: TERMINAL_DOCK_DEFAULT_WIDTH,
   commitPaneHeight: COMMIT_PANE_BOUNDS.fallback,
   terminalFontSize: TERMINAL_FONT_DEFAULT,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
@@ -1005,6 +1010,10 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.terminalDockHeight === "number"
           ? clampTerminalDockHeight(parsed.terminalDockHeight)
           : DEFAULTS.terminalDockHeight,
+      terminalDockWidth:
+        typeof parsed.terminalDockWidth === "number"
+          ? clampTerminalDockWidth(parsed.terminalDockWidth)
+          : DEFAULTS.terminalDockWidth,
       // Same rule as the dock height: validated on read as well as on write.
       commitPaneHeight:
         typeof parsed.commitPaneHeight === "number"
@@ -1391,6 +1400,8 @@ function createInterfaceStore() {
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
     setTerminalDockHeight: (px: number) =>
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),
+    setTerminalDockWidth: (px: number) =>
+      patch({ terminalDockWidth: clampTerminalDockWidth(px) }),
     setCommitPaneHeight: (px: number) =>
       patch({ commitPaneHeight: clampPaneHeight(px, COMMIT_PANE_BOUNDS) }),
     setOfferCrashReports: (enabled: boolean) => patch({ offerCrashReports: enabled }),

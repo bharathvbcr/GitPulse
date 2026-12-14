@@ -3741,8 +3741,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // never forces a 3rd split pane.
           visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
           await waitFor(() => visible('[role="tabpanel"]').length === 2);
-          const explorerToggle = visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0];
-          if (!explorerToggle) throw new Error("Missing terminal-explorer-sidebar-toggle");
+          const explorerToggle = visible('[data-testid="dock-section-files"]')[0];
+          if (!explorerToggle) throw new Error("Missing dock-section-files");
           // The toggle narrows panes that stay on screen: their resize is a layout change ("observer"), never a reveal.
           const { terminalResizeLog: explorerResizeLog } = await import("../src/lib/terminal/resizeLog.ts");
           const explorerCausesSince = (index) => explorerResizeLog.entries().slice(index).filter((entry) => entry.kind === "resize").map((entry) => entry.cause);
@@ -3945,7 +3945,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check("G6: Move to Explorer sidebar collapses an empty 3rd File Explorer split pane into the docked sidebar", () => {
               return visible('[role="tabpanel"]').length === 2 && visible('[data-testid="terminal-explorer-sidebar"]').length === 1;
             });
-            visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
+            visible('[data-testid="dock-section-files"]')[0]?.click();
             await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
           }
 
@@ -4258,8 +4258,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const autoCollapsedDuplicateTree =
                 movedState.dockTrees === 1 && movedState.paneRails === 0 && movedState.sidebarOnGit === "true" && movedState.docked === false;
 
-              // The strip toggle closes the dock's Explorer again
-              visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
+              // The dock header Explorer toggle closes the dock's Explorer again
+              visible('[data-testid="dock-section-files"]')[0]?.click();
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
               const toggledDockClosed = visible('[data-testid="terminal-explorer-sidebar"]').length === 0;
 
@@ -4364,7 +4364,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
               // Clean up opened main.ts tab and terminal explorer sidebar
               if (visible('[data-testid="terminal-explorer-sidebar"]').length > 0) {
-                visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
+                visible('[data-testid="dock-section-files"]')[0]?.click();
                 await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
               }
               const mainTsTabWrap = visible("[data-terminal-tab]").find((el) => el.textContent?.includes("main.ts"));
@@ -4408,7 +4408,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               // so wait for the sidebar to let go before opening the dock's.
               await waitFor(() => getStore(sidebarExplorerDocked) === false);
 
-              visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
+              visible('[data-testid="dock-section-files"]')[0]?.click();
               const dockAside = await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]')[0]);
               dockAside?.querySelector('[data-testid="terminal-explorer-target-tab"]')?.click();
               const dockLib = await waitFor(() => treeItem(dockAside, "lib.ts"));
@@ -4424,7 +4424,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
               // The explorer inside the kept lib.ts pane: its single click opens
               // beside the pane rather than replacing the kept file.
-              visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
+              visible('[data-testid="dock-section-files"]')[0]?.click();
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
               visible("[data-terminal-tab] [role=\"tab\"]").find((el) => el.textContent?.includes("lib.ts"))?.click();
               await waitFor(() => terminalPanels().length === 1);
