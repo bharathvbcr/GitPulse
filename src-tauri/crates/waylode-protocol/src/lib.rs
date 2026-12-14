@@ -8,6 +8,7 @@
 
 pub mod canonical;
 pub mod crypto;
+pub mod deep_link;
 pub mod error;
 pub mod uniffi_api;
 pub mod wire;

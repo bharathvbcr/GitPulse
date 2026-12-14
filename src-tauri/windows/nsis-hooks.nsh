@@ -109,3 +109,15 @@
   Pop $R1
   Pop $R0
 !macroend
+
+; Register the waylode:// custom URL scheme for Windows deep-link handoff.
+!macro NSIS_HOOK_POSTINSTALL
+  WriteRegStr HKCU "Software\Classes\waylode" "" "URL:Waylode Protocol"
+  WriteRegStr HKCU "Software\Classes\waylode" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\waylode\DefaultIcon" "" "$INSTDIR\waylode.exe,0"
+  WriteRegStr HKCU "Software\Classes\waylode\shell\open\command" "" '"$INSTDIR\waylode.exe" "%1"'
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegKey HKCU "Software\Classes\waylode"
+!macroend
