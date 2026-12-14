@@ -1850,10 +1850,24 @@ impl OrchestrationRegistry {
         let mut events = Vec::new();
         let set_boot_ready = true;
         let mut clear_dirty_prompt = false;
+        let sup = crate::execution_supervisor::ExecutionSupervisor::global();
+        let now = crate::execution_supervisor::now_ms();
         match event_name {
             "session_start" => {}
             "prompt_submitted" => {
                 clear_dirty_prompt = true;
+                sup.emit(
+                    crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                        session_id: notice.key.clone(),
+                        waiting_approval: false,
+                        at_ms: now,
+                    },
+                );
+                sup.emit(crate::execution_supervisor::TelemetryEvent::TurnStarted {
+                    session_id: notice.key.clone(),
+                    turn: None,
+                    at_ms: now,
+                });
                 events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
                     crate::alerts::scan::HerdrStatus {
                         state: crate::alerts::scan::HerdrState::Working,
@@ -1862,6 +1876,13 @@ impl OrchestrationRegistry {
                 ));
             }
             "turn_finished" | "agent_completed" => {
+                sup.emit(crate::execution_supervisor::TelemetryEvent::TurnCompleted {
+                    session_id: notice.key.clone(),
+                    turn: None,
+                    cost_delta_usd: None,
+                    total_cost_usd: None,
+                    at_ms: now,
+                });
                 events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
                     crate::alerts::scan::HerdrStatus {
                         state: crate::alerts::scan::HerdrState::Done,
@@ -1870,6 +1891,11 @@ impl OrchestrationRegistry {
                 ));
             }
             "idle_prompt" => {
+                sup.emit(crate::execution_supervisor::TelemetryEvent::Heartbeat {
+                    session_id: notice.key.clone(),
+                    at_ms: now,
+                    bytes: 0,
+                });
                 events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
                     crate::alerts::scan::HerdrStatus {
                         state: crate::alerts::scan::HerdrState::Idle,
@@ -1878,11 +1904,26 @@ impl OrchestrationRegistry {
                 ));
             }
             "agent_needs_input" | "elicitation_dialog" | "elicitation_url_dialog" => {
+                sup.emit(
+                    crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                        session_id: notice.key.clone(),
+                        waiting_approval: true,
+                        at_ms: now,
+                    },
+                );
                 events.push(crate::alerts::scan::TelemetryEvent::AgentPrompt {
                     detail: notice.detail.clone().unwrap_or_default(),
                 });
             }
-            "permission_prompt" | "permission_request" => {}
+            "permission_prompt" | "permission_request" => {
+                sup.emit(
+                    crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                        session_id: notice.key.clone(),
+                        waiting_approval: true,
+                        at_ms: now,
+                    },
+                );
+            }
             "error" => {
                 events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
                     crate::alerts::scan::HerdrStatus {
@@ -3869,6 +3910,8 @@ fn spawn_child_internal(
     canonical_repo: &str,
     params: SpawnParams,
 ) -> Result<SpawnResult, String> {
+    crate::execution_supervisor::ExecutionSupervisor::global()
+        .check_tree_allowed(caller.parent_key())?;
     {
         let inner = state.orchestration.lock();
         // A child whose standalone owner process is gone is orphaned, not
@@ -4263,6 +4306,26 @@ fn spawn_child_internal(
     });
 
     let ledger_row_id = state.session_ledger.row_id_for_terminal(&spawned.id);
+    {
+        let weak_sessions = state.downgrade();
+        let sid_for_ctrl = spawned.id.clone();
+        let control: crate::execution_supervisor::ControlCallback = Arc::new(move |_action| {
+            if let Some(sessions) = weak_sessions.upgrade() {
+                let _ = write_input(&sessions, &sid_for_ctrl, b"\x03");
+            }
+        });
+        crate::execution_supervisor::ExecutionSupervisor::global().register_session(
+            crate::execution_supervisor::SessionRegistration {
+                session_id: spawned.id.clone(),
+                parent_session_id: Some(caller.parent_key().to_owned()),
+                agent_kind: crate::execution_supervisor::AgentKind::OrchestratedTerminal,
+                launcher: launcher.clone(),
+                repo_path: Some(canonical_repo.to_owned()),
+                ledger_row_id: ledger_row_id.clone(),
+                control: Some(control),
+            },
+        );
+    }
     let provider_session_id = state
         .orchestration
         .lock()

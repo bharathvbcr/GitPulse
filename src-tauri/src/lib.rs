@@ -39,6 +39,7 @@ pub mod diff;
 pub mod docs;
 pub mod engine;
 pub mod env_compat;
+pub mod execution_supervisor;
 pub mod firebase;
 mod fs_entry;
 pub mod github;
@@ -536,6 +537,7 @@ pub fn run() {
             // that). A second GitPulse beside this one loses the snapshot's
             // writer election and reads instead.
             start_host_load_sampler(app.handle());
+            execution_supervisor::ExecutionSupervisor::global().start_watchdog();
             // The status item and the banner for a build the relief
             // supervisor paused. Native and read-only: it works when the web
             // view is gone, and the supervisor itself is not started here.
@@ -1084,6 +1086,12 @@ pub fn run() {
             cmd_config_export,
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
+            cmd_supervisor_status,
+            cmd_supervisor_list_tripped,
+            cmd_supervisor_inspect_tree,
+            cmd_supervisor_update_policy,
+            cmd_supervisor_grant_override,
+            cmd_supervisor_resume_session,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,

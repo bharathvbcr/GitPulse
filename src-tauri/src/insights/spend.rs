@@ -447,24 +447,27 @@ pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConf
     let Some(dir) = config_dir else {
         return SpendBreakerConfig::default();
     };
+    let policy_path = dir.join(crate::execution_supervisor::POLICY_LEDGER_FILE);
+    if policy_path.is_file() {
+        return crate::execution_supervisor::load_migrated_spend_breaker_config(Some(dir));
+    }
     let path = dir.join(SPEND_BREAKERS_FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return SpendBreakerConfig::default();
-    };
-    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return SpendBreakerConfig::default();
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(cfg) = serde_json::from_slice::<SpendBreakerConfig>(&bytes) {
+                    if validate_breaker_config(&cfg).is_ok() {
+                        // Migrate legacy spend-breakers.json into the unified policy ledger.
+                        let _ = crate::execution_supervisor::sync_spend_breaker_into_policy_ledger(
+                            dir, &cfg,
+                        );
+                        return cfg;
+                    }
+                }
+            }
+        }
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return SpendBreakerConfig::default();
-    };
-    let Ok(cfg) = serde_json::from_slice::<SpendBreakerConfig>(&bytes) else {
-        return SpendBreakerConfig::default();
-    };
-    if validate_breaker_config(&cfg).is_ok() {
-        cfg
-    } else {
-        SpendBreakerConfig::default()
-    }
+    crate::execution_supervisor::load_migrated_spend_breaker_config(Some(dir))
 }
 
 pub fn save_breaker_config_in_dir(
@@ -476,6 +479,7 @@ pub fn save_breaker_config_in_dir(
     let bytes = serde_json::to_vec_pretty(cfg)
         .map_err(|e| format!("Could not serialize {SPEND_BREAKERS_FILE}: {e}"))?;
     write_private_file_atomic(&path, &bytes, SPEND_BREAKERS_FILE)?;
+    crate::execution_supervisor::sync_spend_breaker_into_policy_ledger(config_dir, cfg)?;
     Ok(cfg.clone())
 }
 

@@ -103,6 +103,13 @@ pub struct SessionLedgerOffer {
     /// child), when that session is a tab this ledger recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_row_id: Option<String>,
+    /// True when the central execution supervisor paused this session on a
+    /// guardrail trip (persisted across restarts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guardrail_paused: bool,
+    /// Trip identifier recorded in the execution policy ledger when paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_trip_id: Option<String>,
 }
 
 /// Current snapshot of durable recovery offers pushed via `SESSION_LEDGER_EVENT`
@@ -183,6 +190,13 @@ struct StoredRow {
     /// Absent on rows written before it existed; older builds ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_row_id: Option<String>,
+    /// Set when the central execution supervisor pauses this session on a
+    /// guardrail trip. Older builds ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    guardrail_paused: bool,
+    /// Associated trip id in the unified policy ledger. Older builds ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guardrail_trip_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,6 +525,50 @@ impl SessionLedger {
         self.brief(terminal_id).is_some_and(|brief| brief.protected)
     }
 
+    /// Returns the configuration directory backing this ledger, if durable.
+    pub fn config_dir(&self) -> Option<PathBuf> {
+        self.path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    }
+
+    /// Persists guardrail pause state on the newest ledger row for `terminal_id`.
+    /// Returns whether any row changed.
+    pub fn set_guardrail_pause(
+        &self,
+        terminal_id: &str,
+        paused: bool,
+        trip_id: Option<&str>,
+    ) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = false;
+        let next_trip = if paused {
+            trip_id.map(str::to_owned)
+        } else {
+            None
+        };
+        for entry in guard.entries.iter_mut().rev() {
+            let Entry::Valid(row) = entry else { continue };
+            if row.terminal_id.as_deref() != Some(terminal_id) {
+                continue;
+            }
+            if row.guardrail_paused != paused || row.guardrail_trip_id != next_trip {
+                row.guardrail_paused = paused;
+                row.guardrail_trip_id = next_trip;
+                changed = true;
+            }
+            break;
+        }
+        if changed {
+            self.persist_locked(&guard.entries);
+        }
+        changed
+    }
+
     /// Sets or clears the protected flag on the newest row for `terminal_id`.
     /// Returns whether the flag changed (false for an unknown session).
     pub fn set_protected(&self, terminal_id: &str, protected: bool) -> bool {
@@ -669,6 +727,8 @@ impl SessionLedger {
             resume_unconfirmed: resumes_row_id.is_some(),
             resumes_row_id,
             parent_row_id: spec.parent_row_id,
+            guardrail_paused: false,
+            guardrail_trip_id: None,
         };
         let spawned_launcher = row.launcher.clone();
         let spawned_repo = row.repo_path.clone();
@@ -1683,6 +1743,8 @@ fn project_corrupt_row(row_id: &str, detail: &str) -> SessionLedgerOffer {
         last_error: Some(detail.to_owned()),
         title: None,
         parent_row_id: None,
+        guardrail_paused: false,
+        guardrail_trip_id: None,
     }
 }
 
@@ -1729,6 +1791,8 @@ fn project_valid_row_with_status(
         last_error: row.last_error.clone(),
         title: row.title.clone(),
         parent_row_id: row.parent_row_id.clone(),
+        guardrail_paused: row.guardrail_paused,
+        guardrail_trip_id: row.guardrail_trip_id.clone(),
     }
 }
 
@@ -3428,6 +3492,8 @@ mod tests {
                 resume_unconfirmed: false,
                 resumes_row_id: None,
                 parent_row_id: None,
+                guardrail_paused: false,
+                guardrail_trip_id: None,
             };
             lines.push(serde_json::to_string(&row).unwrap());
         }
@@ -3483,6 +3549,8 @@ mod tests {
             resume_unconfirmed: false,
             resumes_row_id: None,
             parent_row_id: None,
+            guardrail_paused: false,
+            guardrail_trip_id: None,
         };
         let future = |n: usize| {
             format!(

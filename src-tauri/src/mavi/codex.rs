@@ -539,6 +539,7 @@ pub(crate) enum BackendControl {
 /// Spawns a background driver thread running a `CodexAppServerClient` session
 /// and feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_codex_driver(
+    session_id: String,
     config: CodexLaunchConfig,
     model: Option<String>,
     resume_thread_id: Option<String>,
@@ -605,8 +606,43 @@ pub(crate) fn spawn_codex_driver(
             let notif_client = Arc::clone(&client);
             let notif_tx = msg_tx.clone();
             let notif_turn = Arc::clone(&active_turn_id);
+            let notif_sid = session_id.clone();
             let notif_task = tokio::spawn(async move {
+                let sup = crate::execution_supervisor::ExecutionSupervisor::global();
                 while let Some(notif) = notif_client.next_notification().await {
+                    let now = crate::execution_supervisor::now_ms();
+                    sup.emit(crate::execution_supervisor::TelemetryEvent::Heartbeat {
+                        session_id: notif_sid.clone(),
+                        at_ms: now,
+                        bytes: 1,
+                    });
+                    if matches!(notif.method.as_str(), "item/started" | "item/completed") {
+                        if let Some(item) = notif.params.get("item") {
+                            if let Some(kind) = item.get("type").and_then(Value::as_str) {
+                                if matches!(
+                                    kind,
+                                    "commandExecution" | "fileChange" | "mcpToolCall" | "toolCall"
+                                ) {
+                                    let tool_name = item
+                                        .get("tool")
+                                        .or_else(|| item.get("name"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(kind);
+                                    let tool_hash = crate::execution_supervisor::hash_tool_call(
+                                        tool_name, item,
+                                    );
+                                    sup.emit(
+                                        crate::execution_supervisor::TelemetryEvent::ToolCall {
+                                            session_id: notif_sid.clone(),
+                                            tool_name: tool_name.to_owned(),
+                                            tool_hash,
+                                            at_ms: now,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let translated = translate_codex_notification(&notif);
                     if let Some(tid) = translated.started_turn_id {
                         *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
@@ -624,8 +660,17 @@ pub(crate) fn spawn_codex_driver(
 
             let appr_client = Arc::clone(&client);
             let appr_tx = msg_tx.clone();
+            let appr_sid = session_id.clone();
             let appr_task = tokio::spawn(async move {
+                let sup = crate::execution_supervisor::ExecutionSupervisor::global();
                 while let Some(req) = appr_client.next_approval_request().await {
+                    sup.emit(
+                        crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                            session_id: appr_sid.clone(),
+                            waiting_approval: true,
+                            at_ms: crate::execution_supervisor::now_ms(),
+                        },
+                    );
                     let line = translate_codex_approval(&req);
                     if appr_tx.send(super::session::Msg::Line(line)).is_err() {
                         return;
@@ -689,6 +734,12 @@ pub(crate) fn spawn_codex_driver(
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
+            crate::execution_supervisor::ExecutionSupervisor::global().emit(
+                crate::execution_supervisor::TelemetryEvent::SessionEnded {
+                    session_id,
+                    at_ms: crate::execution_supervisor::now_ms(),
+                },
+            );
             let _ = msg_tx.send(super::session::Msg::Exit((
                 if stopped { "stopped" } else { "ended" }.to_string(),
                 stopped,
@@ -704,6 +755,7 @@ pub(crate) fn spawn_codex_driver(
 /// Spawns a background driver thread running an [`AcpClient`] session and
 /// feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_acp_driver(
+    mavi_session_id: String,
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
@@ -766,9 +818,55 @@ pub(crate) fn spawn_acp_driver(
 
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
+            let ev_sid = mavi_session_id.clone();
             let ev_task = tokio::spawn(async move {
+                let sup = crate::execution_supervisor::ExecutionSupervisor::global();
                 while let Some(ev) = ev_client.next_event().await {
                     let is_closed = matches!(ev, AcpEvent::Closed);
+                    let now = crate::execution_supervisor::now_ms();
+                    match &ev {
+                        AcpEvent::SessionUpdate(notif) => {
+                            sup.emit(crate::execution_supervisor::TelemetryEvent::Heartbeat {
+                                session_id: ev_sid.clone(),
+                                at_ms: now,
+                                bytes: 1,
+                            });
+                            if let SessionUpdate::ToolCall {
+                                title,
+                                kind,
+                                raw_input,
+                                ..
+                            } = &notif.update
+                            {
+                                let tool_name = kind
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(title.as_str());
+                                let input_val = raw_input
+                                    .clone()
+                                    .unwrap_or_else(|| json!({ "title": title }));
+                                let tool_hash = crate::execution_supervisor::hash_tool_call(
+                                    tool_name, &input_val,
+                                );
+                                sup.emit(crate::execution_supervisor::TelemetryEvent::ToolCall {
+                                    session_id: ev_sid.clone(),
+                                    tool_name: tool_name.to_owned(),
+                                    tool_hash,
+                                    at_ms: now,
+                                });
+                            }
+                        }
+                        AcpEvent::PermissionRequest(_) => {
+                            sup.emit(
+                                crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                                    session_id: ev_sid.clone(),
+                                    waiting_approval: true,
+                                    at_ms: now,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
                     let translated = translate_acp_event(&ev);
                     for line in translated.lines {
                         if ev_tx.send(super::session::Msg::Line(line)).is_err() {
@@ -867,6 +965,12 @@ pub(crate) fn spawn_acp_driver(
 
             ev_task.abort();
             client.shutdown().await;
+            crate::execution_supervisor::ExecutionSupervisor::global().emit(
+                crate::execution_supervisor::TelemetryEvent::SessionEnded {
+                    session_id: mavi_session_id,
+                    at_ms: crate::execution_supervisor::now_ms(),
+                },
+            );
             let _ = msg_tx.send(super::session::Msg::Exit((
                 if stopped { "stopped" } else { "ended" }.to_string(),
                 stopped,

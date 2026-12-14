@@ -67,6 +67,7 @@ mod remote;
 mod repo;
 mod runners;
 mod staging;
+mod supervisor;
 mod terminals;
 mod worktrees;
 
@@ -91,6 +92,7 @@ pub use remote::*;
 pub use repo::*;
 pub use runners::*;
 pub use staging::*;
+pub use supervisor::*;
 pub use terminals::*;
 pub use worktrees::*;
 

@@ -282,6 +282,20 @@ fn launch_with(
     })();
     match activation {
         Ok((result, process_id, activate_reply)) => {
+            crate::execution_supervisor::ExecutionSupervisor::global().register_session(
+                crate::execution_supervisor::SessionRegistration {
+                    session_id: id.clone(),
+                    parent_session_id: None,
+                    agent_kind: crate::execution_supervisor::AgentKind::ManagedRun,
+                    launcher: result["item"]["provider"]
+                        .as_str()
+                        .unwrap_or("manvi")
+                        .to_owned(),
+                    repo_path: result["item"]["repo_path"].as_str().map(str::to_owned),
+                    ledger_row_id: None,
+                    control: None,
+                },
+            );
             let activate_thread_sid = activate_reply
                 .get("provider_thread_id")
                 .or_else(|| activate_reply.pointer("/item/provider_thread_id"))
@@ -518,6 +532,37 @@ pub(crate) fn follow_up_answer(
             }
             if let Some(deadline) = whole("idle_deadline") {
                 answer["idle_deadline"] = json!(deadline);
+            }
+            if let Some(run_id) = result
+                .get("id")
+                .or_else(|| result.get("run_id"))
+                .and_then(Value::as_str)
+            {
+                let turn = whole("turn").and_then(|t| u32::try_from(t).ok());
+                let sup = crate::execution_supervisor::ExecutionSupervisor::global();
+                let now = crate::execution_supervisor::now_ms();
+                match state {
+                    "delivered" | "running" => {
+                        sup.emit(crate::execution_supervisor::TelemetryEvent::TurnStarted {
+                            session_id: run_id.to_owned(),
+                            turn,
+                            at_ms: now,
+                        });
+                    }
+                    "ended" => {
+                        sup.emit(crate::execution_supervisor::TelemetryEvent::SessionEnded {
+                            session_id: run_id.to_owned(),
+                            at_ms: now,
+                        });
+                    }
+                    _ => {
+                        sup.emit(crate::execution_supervisor::TelemetryEvent::Heartbeat {
+                            session_id: run_id.to_owned(),
+                            at_ms: now,
+                            bytes: 0,
+                        });
+                    }
+                }
             }
             Ok(answer)
         }

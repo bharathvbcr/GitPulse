@@ -5719,6 +5719,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let mut gathering_since = Instant::now();
             // Logged once per run of failures, not once per chunk.
             let mut emit_failing = false;
+            let mut last_supervisor_hb = Instant::now() - Duration::from_secs(2);
             // Sends `data` to the view as one message. A reservation that fails
             // (the flow was stopped) ends the process, as before; everything
             // else (a view that is detached, behind, or whose emit failed) is
@@ -5727,6 +5728,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // for the reader to answer (see `cursor_query`).
             let mut route_message = |data: &[u8], failure: &mut Option<String>| -> usize {
                 let n = data.len();
+                if n > 0 && last_supervisor_hb.elapsed() >= Duration::from_secs(1) {
+                    last_supervisor_hb = Instant::now();
+                    crate::execution_supervisor::ExecutionSupervisor::global().emit(
+                        crate::execution_supervisor::TelemetryEvent::Heartbeat {
+                            session_id: sid_for_thread.clone(),
+                            at_ms: crate::execution_supervisor::now_ms(),
+                            bytes: n,
+                        },
+                    );
+                }
                 let requests = cursor_query::count(data);
                 thread_message_stats.record(n);
                 let stall = if hidden.load(Ordering::Relaxed) {

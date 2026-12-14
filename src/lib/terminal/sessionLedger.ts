@@ -58,6 +58,13 @@ export interface SessionLedgerOffer {
    * older backends, and omitted when there is no parent.
    */
   parent_row_id?: string;
+  /**
+   * True when the host-wide execution supervisor paused this session due to a
+   * tripped guardrail and is awaiting a scoped user override before resume.
+   */
+  guardrail_paused?: boolean;
+  /** Identifier of the active guardrail trip record when `guardrail_paused` is true. */
+  guardrail_trip_id?: string;
 }
 
 /** Snapshot of durable recovery offers returned by the backend ledger. */

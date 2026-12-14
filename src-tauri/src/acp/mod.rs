@@ -302,6 +302,36 @@ impl AcpShared {
                 if method == "session/update" {
                     if let Ok(update) = serde_json::from_value::<SessionUpdateNotification>(params)
                     {
+                        let sup = crate::execution_supervisor::ExecutionSupervisor::global();
+                        let now = crate::execution_supervisor::now_ms();
+                        sup.emit(crate::execution_supervisor::TelemetryEvent::Heartbeat {
+                            session_id: update.session_id.clone(),
+                            at_ms: now,
+                            bytes: 1,
+                        });
+                        if let protocol::SessionUpdate::ToolCall {
+                            title,
+                            kind,
+                            raw_input,
+                            ..
+                        } = &update.update
+                        {
+                            let tool_name = kind
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(title.as_str());
+                            let input_val = raw_input
+                                .clone()
+                                .unwrap_or_else(|| json!({ "title": title }));
+                            let tool_hash =
+                                crate::execution_supervisor::hash_tool_call(tool_name, &input_val);
+                            sup.emit(crate::execution_supervisor::TelemetryEvent::ToolCall {
+                                session_id: update.session_id.clone(),
+                                tool_name: tool_name.to_owned(),
+                                tool_hash,
+                                at_ms: now,
+                            });
+                        }
                         let _ = self.events_tx.try_send(AcpEvent::SessionUpdate(update));
                     }
                 }
@@ -368,6 +398,13 @@ impl AcpShared {
                                 .try_send(AcpEvent::PermissionRequest(pending));
                         }
                     } else {
+                        crate::execution_supervisor::ExecutionSupervisor::global().emit(
+                            crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                                session_id: parsed.session_id.clone(),
+                                waiting_approval: true,
+                                at_ms: crate::execution_supervisor::now_ms(),
+                            },
+                        );
                         self.pending_permissions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -559,8 +596,9 @@ impl AcpClient {
         cwd: impl Into<String>,
         mcp_servers: Vec<AcpMcpServer>,
     ) -> Result<NewSessionResult, AcpError> {
+        let cwd_str = cwd.into();
         let params = NewSessionParams {
-            cwd: cwd.into(),
+            cwd: cwd_str.clone(),
             mcp_servers,
         };
         let params_val =
@@ -569,8 +607,49 @@ impl AcpClient {
             .shared
             .call("session/new", params_val, self.shared.config.rpc_timeout)
             .await?;
-        serde_json::from_value::<NewSessionResult>(raw)
-            .map_err(|e| AcpError::InvalidFrame(format!("session/new result: {e}")))
+        let result = serde_json::from_value::<NewSessionResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/new result: {e}")))?;
+        let shared_for_cancel = Arc::clone(&self.shared);
+        let sid_for_cancel = result.session_id.clone();
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
+        let control: crate::execution_supervisor::ControlCallback = Arc::new(move |_action| {
+            let shared = Arc::clone(&shared_for_cancel);
+            let sid = sid_for_cancel.clone();
+            if let Some(handle) = runtime_handle.clone() {
+                handle.spawn(async move {
+                    let pending = shared
+                        .pending_permissions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .drain_session(&sid);
+                    for req in pending {
+                        let frame = encode_response(
+                            &req.rpc_id,
+                            json!({ "outcome": PermissionOutcome::Cancelled }),
+                        );
+                        let _ = shared.send_json(&frame).await;
+                    }
+                    if let Ok(params_val) =
+                        serde_json::to_value(CancelSessionParams { session_id: sid })
+                    {
+                        let frame = encode_notification("session/cancel", params_val);
+                        let _ = shared.send_json(&frame).await;
+                    }
+                });
+            }
+        });
+        crate::execution_supervisor::ExecutionSupervisor::global().register_session(
+            crate::execution_supervisor::SessionRegistration {
+                session_id: result.session_id.clone(),
+                parent_session_id: None,
+                agent_kind: crate::execution_supervisor::AgentKind::AcpDirect,
+                launcher: self.shared.config.program.clone(),
+                repo_path: Some(cwd_str),
+                ledger_row_id: None,
+                control: Some(control),
+            },
+        );
+        Ok(result)
     }
 
     /// Sends a structured `session/prompt` turn and awaits its completion.
@@ -579,8 +658,21 @@ impl AcpClient {
         session_id: impl Into<String>,
         prompt: Vec<ContentBlock>,
     ) -> Result<PromptResult, AcpError> {
+        let session_id = session_id.into();
+        let sup = crate::execution_supervisor::ExecutionSupervisor::global();
+        if let Err(reason) = sup.check_session_allowed(&session_id) {
+            return Err(AcpError::RpcError {
+                code: -32000,
+                message: reason,
+            });
+        }
+        sup.emit(crate::execution_supervisor::TelemetryEvent::TurnStarted {
+            session_id: session_id.clone(),
+            turn: None,
+            at_ms: crate::execution_supervisor::now_ms(),
+        });
         let params = PromptParams {
-            session_id: session_id.into(),
+            session_id: session_id.clone(),
             prompt,
         };
         let params_val =
@@ -593,8 +685,16 @@ impl AcpClient {
                 self.shared.config.prompt_timeout,
             )
             .await?;
-        serde_json::from_value::<PromptResult>(raw)
-            .map_err(|e| AcpError::InvalidFrame(format!("session/prompt result: {e}")))
+        let res = serde_json::from_value::<PromptResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/prompt result: {e}")))?;
+        sup.emit(crate::execution_supervisor::TelemetryEvent::TurnCompleted {
+            session_id,
+            turn: None,
+            cost_delta_usd: None,
+            total_cost_usd: res.total_cost_usd,
+            at_ms: crate::execution_supervisor::now_ms(),
+        });
+        Ok(res)
     }
 
     /// Sends a `session/cancel` notification for `session_id` and fails closed
@@ -637,6 +737,23 @@ impl AcpClient {
             .ok_or_else(|| AcpError::PermissionNotFound {
                 request_id: request_id.to_string(),
             })?;
+        let still_pending = self
+            .shared
+            .pending_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .any(|p| p.params.session_id == req.params.session_id);
+        if !still_pending {
+            crate::execution_supervisor::ExecutionSupervisor::global().emit(
+                crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                    session_id: req.params.session_id.clone(),
+                    waiting_approval: false,
+                    at_ms: crate::execution_supervisor::now_ms(),
+                },
+            );
+        }
         let outcome = decision.into_outcome(&req.params.options);
         let frame = encode_response(&req.rpc_id, json!({ "outcome": outcome }));
         self.shared.send_json(&frame).await?;

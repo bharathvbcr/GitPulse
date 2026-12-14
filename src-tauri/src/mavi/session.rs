@@ -388,7 +388,55 @@ impl Session {
             processor.process(rx)
         })
         .map_err(|e| e.to_string())?;
+        session.register_with_supervisor();
         Ok(session)
+    }
+
+    /// Registers this Mavi session with the host-wide execution supervisor and
+    /// installs a graceful interrupt callback.
+    fn register_with_supervisor(self: &Arc<Self>) {
+        let agent_kind = match self.backend {
+            MaviBackend::Claude => crate::execution_supervisor::AgentKind::MaviClaude,
+            MaviBackend::Codex => crate::execution_supervisor::AgentKind::MaviCodex,
+            MaviBackend::Acp => crate::execution_supervisor::AgentKind::MaviAcp,
+        };
+        let launcher = match self.backend {
+            MaviBackend::Claude => "claude",
+            MaviBackend::Codex => "codex",
+            MaviBackend::Acp => "acp",
+        };
+        let repo_path = match &self.target {
+            MaviTarget::Local { root } => Some(root.clone()),
+            MaviTarget::Ssh { host, dir } => Some(format!("ssh://{host}:{dir}")),
+        };
+        let weak = Arc::downgrade(self);
+        let control: crate::execution_supervisor::ControlCallback = Arc::new(move |action| {
+            let Some(sess) = weak.upgrade() else {
+                return;
+            };
+            let reason = match action {
+                crate::execution_supervisor::ControlAction::Interrupt { reason }
+                | crate::execution_supervisor::ControlAction::Cancel { reason }
+                | crate::execution_supervisor::ControlAction::Pause { reason } => reason,
+            };
+            let _ = sess.interrupt();
+            sess.note(
+                "mavi_guardrail_paused",
+                json!({ "reason": reason, "at": now_ms() }),
+            );
+            sess.emit_status();
+        });
+        crate::execution_supervisor::ExecutionSupervisor::global().register_session(
+            crate::execution_supervisor::SessionRegistration {
+                session_id: self.id.clone(),
+                parent_session_id: None,
+                agent_kind,
+                launcher: launcher.to_owned(),
+                repo_path,
+                ledger_row_id: None,
+                control: Some(control),
+            },
+        );
     }
 
     /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
@@ -405,7 +453,7 @@ impl Session {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
-            id,
+            id.clone(),
             MaviBackend::Codex,
             target,
             mode,
@@ -414,7 +462,8 @@ impl Session {
             resumed.clone(),
             ctrl_tx,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        session.register_with_supervisor();
+        super::codex::spawn_codex_driver(id, config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -431,7 +480,7 @@ impl Session {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
-            id,
+            id.clone(),
             MaviBackend::Acp,
             target,
             mode,
@@ -440,7 +489,8 @@ impl Session {
             None,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        session.register_with_supervisor();
+        super::codex::spawn_acp_driver(id, config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -861,6 +911,8 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
+        crate::execution_supervisor::ExecutionSupervisor::global()
+            .check_session_allowed(&self.id)?;
         // A Codex or ACP backend takes a turn as text only: refuse attachments
         // rather than send the turn without them.
         if self.has_backend_ctrl() && !attachments.is_empty() {
@@ -944,6 +996,13 @@ impl Session {
             self.emit_status();
             return Err(e);
         }
+        crate::execution_supervisor::ExecutionSupervisor::global().emit(
+            crate::execution_supervisor::TelemetryEvent::TurnStarted {
+                session_id: self.id.clone(),
+                turn: Some(turn),
+                at_ms: now_ms(),
+            },
+        );
         self.emit_status();
         Ok(u64::from(turn))
     }
@@ -995,6 +1054,17 @@ impl Session {
             "mavi_answered",
             json!({"request_id": request_id, "decision": decision}),
         );
+        let still_waiting =
+            self.core.lock().unwrap_or_else(|p| p.into_inner()).phase == MaviPhase::Approval;
+        if !still_waiting {
+            crate::execution_supervisor::ExecutionSupervisor::global().emit(
+                crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                    session_id: self.id.clone(),
+                    waiting_approval: false,
+                    at_ms: now_ms(),
+                },
+            );
+        }
         self.emit_status();
         Ok(())
     }
@@ -1105,6 +1175,12 @@ impl Session {
     /// Ends the agent: closes its input, asks its process group to stop,
     /// then kills the group if it is still there after [`STOP_GRACE`].
     pub(crate) fn stop(self: &Arc<Self>) {
+        crate::execution_supervisor::ExecutionSupervisor::global().emit(
+            crate::execution_supervisor::TelemetryEvent::SessionEnded {
+                session_id: self.id.clone(),
+                at_ms: now_ms(),
+            },
+        );
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1410,9 +1486,29 @@ impl Session {
     /// `mavi_mode` entry produced on the processor thread, whether the summary
     /// changed, whether a turn just ended, and any pending mode-switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
+        let raw_bytes = line.len();
         let prepared = wire::prepare(line);
+        let now = now_ms();
+        let sup = crate::execution_supervisor::ExecutionSupervisor::global();
+        sup.emit(crate::execution_supervisor::TelemetryEvent::Heartbeat {
+            session_id: self.id.clone(),
+            at_ms: now,
+            bytes: raw_bytes,
+        });
+        if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
+            for (tool_name, tool_hash) in
+                crate::execution_supervisor::extract_mavi_tool_calls(value)
+            {
+                sup.emit(crate::execution_supervisor::TelemetryEvent::ToolCall {
+                    session_id: self.id.clone(),
+                    tool_name,
+                    tool_hash,
+                    at_ms: now,
+                });
+            }
+        }
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-        core.last_activity_ms = now_ms();
+        core.last_activity_ms = now;
         core.reconnecting = false;
         let mut dirty = false;
         let mut turn_ended = None;
@@ -1430,6 +1526,13 @@ impl Session {
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
                 }
+                sup.emit(
+                    crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                        session_id: self.id.clone(),
+                        waiting_approval: true,
+                        at_ms: now,
+                    },
+                );
                 dirty = true;
             }
             Signal::TurnEnded => {
@@ -1461,14 +1564,28 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
-                if let Some(cost) = prepared
+                let observed_cost = prepared
                     .value
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
-                    .and_then(Value::as_f64)
-                {
+                    .and_then(Value::as_f64);
+                if let Some(cost) = observed_cost {
                     core.cost_usd = cost;
                 }
+                sup.emit(
+                    crate::execution_supervisor::TelemetryEvent::ApprovalStateChanged {
+                        session_id: self.id.clone(),
+                        waiting_approval: false,
+                        at_ms: now,
+                    },
+                );
+                sup.emit(crate::execution_supervisor::TelemetryEvent::TurnCompleted {
+                    session_id: self.id.clone(),
+                    turn: Some(core.turns),
+                    cost_delta_usd: None,
+                    total_cost_usd: observed_cost,
+                    at_ms: now,
+                });
                 dirty = true;
             }
             Signal::Init { session_id } => {
