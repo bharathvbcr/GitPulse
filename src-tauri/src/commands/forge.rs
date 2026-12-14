@@ -35,6 +35,22 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
         })
 }
 
+/// Pull requests for a specific state (`open`, `closed`, `merged`, `all`),
+/// loaded on demand when switching state tabs in the Remote panel.
+///
+/// Separate from [`cmd_github_context`] so background refreshes stay scoped to
+/// open pull requests and never poll closed or merged history.
+#[tauri::command(async)]
+pub async fn cmd_github_pull_requests(repo_path: String, state: String) -> PullRequestListReport {
+    let state_fallback = state.clone();
+    off_thread(move || {
+        Ok::<_, String>(load_pull_requests_report(&repo_path, &state)).map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| PullRequestListReport::unavailable(state_fallback, e))
+}
+
 /// The workflow-run listing alone, for the live delivery poll.
 ///
 /// One `gh` call where [`cmd_github_context`] makes four, because this one is

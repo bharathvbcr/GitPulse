@@ -202,6 +202,27 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Login of the PR author; empty when gh did not report it. */
+  author?: string;
+  /** Label names attached to the PR. */
+  labels?: string[];
+  /** Requested reviewers (user logins and team slugs/names), flattened. */
+  review_requests?: string[];
+  /** Assignee logins attached to the PR. */
+  assignees?: string[];
+  /** RFC 3339 timestamp when the PR was closed, or empty if open/unreported. */
+  closed_at?: string;
+  /** RFC 3339 timestamp when the PR was merged, or empty if unmerged/unreported. */
+  merged_at?: string;
+}
+
+/** Wire shape of `cmd_github_pull_requests` — on-demand PR listing for one state. */
+export interface PullRequestListReport {
+  available: boolean;
+  state: string;
+  pull_requests: PullRequestInfo[];
+  truncated: boolean;
+  error: string | null;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */

@@ -64,7 +64,9 @@
       const pr = (number, extra = {}) => ({
         number, title: `PR ${number}`, state: "OPEN", head_ref: `topic-${number}`, base_ref: "main",
         url: `https://github.com/acme/app/pull/${number}`, is_draft: false, ci_status: "success",
-        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300), ...extra,
+        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300),
+        author: "ada", labels: [], review_requests: [], assignees: [], closed_at: "", merged_at: "",
+        ...extra,
       });
       const withOutcome = (r) => ({ ...r, outcome: outcomeFor(r.status, r.conclusion) });
       const run = (id, extra = {}) => withOutcome({
@@ -94,11 +96,11 @@
         [A]: {
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
-            pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
-            pr(3, { is_draft: true }),
-            pr(4),
-            pr(5, { ci_status: "failure" }),
+            pr(1, { review_decision: "", first_review_at: "", author: "grace", labels: ["ui"], review_requests: ["ada"] }),
+            pr(2, { ci_status: "failure", review_decision: "CHANGES_REQUESTED", author: "linus", labels: ["bug"], review_requests: ["acme/core"] }),
+            pr(3, { is_draft: true, review_decision: "", author: "ada" }),
+            pr(4, { author: "ada", labels: ["enhancement"] }),
+            pr(5, { ci_status: "failure", author: "grace", labels: ["bug"] }),
           ],
           prs_truncated: true,
           issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
@@ -194,6 +196,31 @@
             return { ...structuredClone(contexts[a.repoPath]), available: false, pull_requests: [], issues: [], workflow_runs: [], releases: [], error: "gh: API rate limit exceeded" };
           }
           return structuredClone(contexts[a.repoPath]);
+        },
+        cmd_github_pull_requests: async (a) => {
+          if (a.state === "merged") {
+            return {
+              available: true,
+              state: "merged",
+              pull_requests: [
+                pr(91, { state: "MERGED", title: "Shipped triage", author: "ada", labels: ["release"], merged_at: iso(120), closed_at: iso(120) }),
+              ],
+              truncated: false,
+              error: null,
+            };
+          }
+          if (a.state === "closed") {
+            return {
+              available: true,
+              state: "closed",
+              pull_requests: [
+                pr(92, { state: "CLOSED", title: "Abandoned spike", author: "linus", review_decision: "", closed_at: iso(240) }),
+              ],
+              truncated: false,
+              error: null,
+            };
+          }
+          return { available: false, state: a.state, pull_requests: [], truncated: false, error: `Invalid pull request state '${a.state}'` };
         },
         cmd_github_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
@@ -586,7 +613,7 @@
           check("an unrelated repository-store emission asks for no new batch", () => count("cmd_provenance_freshness_batch") === batches);
 
           // ---- the layout ------------------------------------------------------------------
-          const prColumn = section("Open pull requests").parentElement.getBoundingClientRect();
+          const prColumn = section("Pull requests").parentElement.getBoundingClientRect();
           const rail = heading("Workflows").closest("section").parentElement.getBoundingClientRect();
           check("the listings sit in two columns, the pull requests wider than the rail", () =>
             prColumn.right <= rail.left + 1 && Math.abs(prColumn.top - rail.top) < 4 && prColumn.width > rail.width * 1.5);
@@ -601,7 +628,7 @@
           check("a remount draws the cached context at once, while the refetch is still out", () =>
             text().includes("PR 5") && count("cmd_github_context") === contextsBefore + 1);
           check("a hydrated listing carries no fetch stamp until the refetch lands", () => !/fetched /.test(text()));
-          check("and the refetch blanks nothing behind a full-pane placeholder", () => !!section("Open pull requests") && prCards() === 5);
+          check("and the refetch blanks nothing behind a full-pane placeholder", () => !!section("Pull requests") && prCards() === 5);
           button("this branch").click();
           await settle();
           // The in-flight run is on another branch and far past the preview:
@@ -670,10 +697,30 @@
           button("Merge…", detailOf(4)).click();
           await until(() => !!get(promptState));
           completePrompt(true);
-          await until(() => !detailOf(4) && !text().includes("PR 4 "));
+          await until(() => text().includes("Merged #4 into main."));
           await settle();
-          check("a merged pull request leaves the list and takes its open detail with it", () => !detailOf(4) && !text().includes("topic-4"));
+          check("a merged pull request preserves its expanded detail until closed", () => !!detailOf(4));
           check("and the panel itself says what happened, since the row that would have is gone", () => text().includes("Merged #4 into main."));
+          button("Close details").click();
+          await until(() => !detailOf(4));
+          check("closing the preserved detail dismisses it cleanly", () => !detailOf(4) && !text().includes("topic-4"));
+          // ---- state switcher: Merged / Closed load on demand and cache per repo -----------
+          const prStateCallsBefore = count("cmd_github_pull_requests");
+          button("Merged").click();
+          await until(() => text().includes("Shipped triage"));
+          await settle();
+          check("switching to Merged loads merged PRs on demand and hides open velocity", () =>
+            count("cmd_github_pull_requests") === prStateCallsBefore + 1 &&
+            text().includes("Shipped triage") &&
+            !text().includes("median open"));
+          button("Open").click();
+          await until(() => text().includes("PR 1"));
+          button("Merged").click();
+          await until(() => text().includes("Shipped triage"));
+          check("revisiting Merged uses the per-repository cache without another gh call", () =>
+            count("cmd_github_pull_requests") === prStateCallsBefore + 1);
+          button("Open").click();
+          await until(() => text().includes("PR 1"));
           // Narrowing the list hides a row without forgetting which detail was open.
           buttonLabelled("Show details for pull request #5").click();
           await until(() => detailOf(5)?.textContent.includes("by ada"));
@@ -702,7 +749,7 @@
           await until(() => text().includes("Couldn't refresh the remote."));
           check("a refresh that throws keeps the listings and says what failed and how old they are", () =>
             text().includes("PR 1") && text().includes("PR 2") && text().includes("Couldn't refresh the remote. gh: network is unreachable — showing data fetched"));
-          check("it did not replace the pane with the bare error", () => !!section("Open pull requests") && prCards() === 3);
+          check("it did not replace the pane with the bare error", () => !!section("Pull requests") && prCards() === 3);
           check("and Refresh is clickable again, as the retry", () => !button("Refresh").disabled);
           contextMode = "error";
           button("Refresh").click();
@@ -733,7 +780,7 @@
           await until(() => text().includes("gh: network is unreachable"));
           await settle();
           check("with gh failing and nothing fetched, Outgoing commits is still there with its count", () =>
-            text().includes("gh: network is unreachable") && !text().includes("Open pull requests") &&
+            text().includes("gh: network is unreachable") && !text().includes("Pull requests") &&
             !!outgoing() && words(outgoing()).includes("3 unpushed"));
           button("Review messages", outgoing()).click();
           await until(() => words(outgoing()).includes("1 finding"));
@@ -756,7 +803,7 @@
             !!outgoing() && words(outgoing()).includes("2 unpushed") &&
             words(outgoing()).includes("Conventional format, duplicate subjects, issue links and length, checked before you push."));
           check("it sits above the pull requests", () =>
-            !!(outgoing().compareDocumentPosition(section("Open pull requests")) & Node.DOCUMENT_POSITION_FOLLOWING));
+            !!(outgoing().compareDocumentPosition(section("Pull requests")) & Node.DOCUMENT_POSITION_FOLLOWING));
           button("Review messages", outgoing()).click();
           await until(() => words(outgoing()).includes("1 finding"));
           check("Review messages runs the review for this repository and lists the findings", () =>

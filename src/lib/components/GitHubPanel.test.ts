@@ -152,3 +152,26 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel PR state switcher and triage contracts", () => {
+  it("loads non-open PR states on demand via cmd_github_pull_requests with per-repo caching and AsyncGuard", () => {
+    expect(source).toContain('invoke<PullRequestListReport>("cmd_github_pull_requests"');
+    expect(source).toContain("const prStateCache = createRepoPanelCache<PullRequestListReport>");
+    expect(source).toContain("prStateInflight?.cancel()");
+  });
+
+  it("never polls closed or merged PRs during background refreshes", () => {
+    const body = source.slice(
+      source.indexOf("async function refreshQuietly"),
+      source.indexOf("/** A failed refresh over data already on screen"),
+    );
+    expect(body).not.toContain("cmd_github_pull_requests");
+    expect(body).not.toContain("loadPrStateFor");
+  });
+
+  it("hides open-only velocity metrics for merged and closed states and preserves expanded PR across merge/close", () => {
+    expect(source).toContain('{#if prState === "open"}');
+    expect(source).toContain("preservedExpandedPr");
+    expect(source).toContain("pinnedExpandedPr");
+  });
+});

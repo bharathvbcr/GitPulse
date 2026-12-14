@@ -64,6 +64,100 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Login of the PR author; empty when gh did not report it.
+    #[serde(default)]
+    pub author: String,
+    /// Label names attached to the PR.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Requested reviewers (user logins and team slugs/names), flattened.
+    #[serde(default)]
+    pub review_requests: Vec<String>,
+    /// Assignee logins attached to the PR.
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    /// RFC 3339 timestamp when the PR was closed, or empty if open/unreported.
+    #[serde(default)]
+    pub closed_at: String,
+    /// RFC 3339 timestamp when the PR was merged, or empty if unmerged/unreported.
+    #[serde(default)]
+    pub merged_at: String,
+}
+
+/// Wire shape of `cmd_github_pull_requests` — on-demand PR listing for one state
+/// (`open`, `closed`, `merged`, `all`). Carries its own error state so failures
+/// stay distinct from empty lists.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestListReport {
+    pub available: bool,
+    pub state: String,
+    pub pull_requests: Vec<PullRequestInfo>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+impl PullRequestListReport {
+    pub fn unavailable(state: impl Into<String>, error: String) -> Self {
+        PullRequestListReport {
+            available: false,
+            state: state.into(),
+            pull_requests: Vec::new(),
+            truncated: false,
+            error: Some(error),
+        }
+    }
+}
+
+/// Allowlist of `--state` values accepted by `gh pr list`.
+pub const PR_LIST_STATES: &[&str] = &["open", "closed", "merged", "all"];
+
+/// Validates a pull-request listing state against the `gh pr list --state`
+/// allowlist, returning the static canonical value so arbitrary user input
+/// never reaches `gh` argv.
+pub fn validate_pr_list_state(state: &str) -> Result<&'static str, String> {
+    match state {
+        "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        "merged" => Ok("merged"),
+        "all" => Ok("all"),
+        _ => Err(format!(
+            "Invalid pull request state '{state}'; expected one of: open, closed, merged, all"
+        )),
+    }
+}
+
+/// Loads pull requests for one validated state on demand.
+pub fn load_pull_requests_report(repo_path: &str, state: &str) -> PullRequestListReport {
+    let valid_state = match validate_pr_list_state(state) {
+        Ok(valid) => valid,
+        Err(error) => return PullRequestListReport::unavailable(state, error),
+    };
+    let gh = probe_gh_cli();
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => {
+            return PullRequestListReport::unavailable(
+                valid_state,
+                "No GitHub remote configured".to_string(),
+            );
+        }
+        Err(error) => {
+            return PullRequestListReport::unavailable(valid_state, error.into_message());
+        }
+    };
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return PullRequestListReport::unavailable(valid_state, reason);
+    }
+    match list_pull_requests(&remote, valid_state) {
+        Ok((pull_requests, truncated)) => PullRequestListReport {
+            available: true,
+            state: valid_state.to_string(),
+            pull_requests,
+            truncated,
+            error: None,
+        },
+        Err(error) => PullRequestListReport::unavailable(valid_state, error.into_message()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -741,10 +835,50 @@ struct GhPullRequest {
     created_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
+    #[serde(rename = "closedAt", default)]
+    closed_at: Option<String>,
+    #[serde(rename = "mergedAt", default)]
+    merged_at: Option<String>,
     #[serde(rename = "reviewDecision", default)]
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    labels: Option<Vec<GhLabel>>,
+    #[serde(rename = "reviewRequests", default)]
+    review_requests: Option<Vec<GhReviewRequest>>,
+    #[serde(default)]
+    assignees: Option<Vec<GhOwner>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReviewRequest {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Normalizes heterogeneous `gh pr list --json reviewRequests` entries (users
+/// with `login`, teams with `slug`/`name`) into a flat list of strings.
+fn normalize_review_requests(requests: Option<Vec<GhReviewRequest>>) -> Vec<String> {
+    let Some(requests) = requests else {
+        return Vec::new();
+    };
+    requests
+        .into_iter()
+        .filter_map(|req| {
+            [req.login, req.slug, req.name]
+                .into_iter()
+                .flatten()
+                .map(|value| value.trim().to_string())
+                .find(|value| !value.is_empty())
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -888,11 +1022,13 @@ fn run_gh(
 
 #[derive(Debug, Deserialize)]
 struct GhLabel {
+    #[serde(default)]
     name: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct GhAuthor {
+    #[serde(default)]
     login: String,
 }
 
@@ -1131,6 +1267,7 @@ const PR_DISPLAY_LIMIT: usize = 50;
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
+    state: &str,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
     let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
     let stdout = run_gh(
@@ -1139,14 +1276,14 @@ fn list_pull_requests(
             "pr",
             "list",
             "--state",
-            "open",
+            state,
             "--limit",
             &fetch_limit,
             "--json",
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,author,labels,reviewRequests,assignees",
         ],
         Duration::from_secs(45),
         None,
@@ -1233,6 +1370,24 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            author: pr.author.map(|a| a.login).unwrap_or_default(),
+            labels: pr
+                .labels
+                .unwrap_or_default()
+                .into_iter()
+                .map(|l| l.name)
+                .filter(|name| !name.is_empty())
+                .collect(),
+            review_requests: normalize_review_requests(pr.review_requests),
+            assignees: pr
+                .assignees
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.login)
+                .filter(|login| !login.is_empty())
+                .collect(),
+            closed_at: pr.closed_at.unwrap_or_default(),
+            merged_at: pr.merged_at.unwrap_or_default(),
         })
         .collect();
     Ok((prs, truncated))
@@ -3260,7 +3415,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             Ok((releases, truncated)) => (releases, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
+        let pr_handle = s.spawn(|| list_pull_requests(&remote, "open"));
         let runs_handle = s.spawn(|| list_workflow_runs(&remote));
 
         (
@@ -5718,6 +5873,94 @@ mod tests {
         assert!(!prs[1].is_cross_repository);
         assert!(!prs[2].is_cross_repository);
         assert_eq!(prs[2].head_owner, "");
+    }
+
+    #[test]
+    fn parse_pr_list_extracts_triage_metadata_and_handles_missing_fields() {
+        let json = br#"[
+            {
+                "number": 42,
+                "title": "Add triage metadata",
+                "state": "MERGED",
+                "headRefName": "feat/triage",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/app/pull/42",
+                "isDraft": false,
+                "statusCheckRollup": [],
+                "createdAt": "2026-09-01T10:00:00Z",
+                "updatedAt": "2026-09-02T11:00:00Z",
+                "closedAt": "2026-09-02T11:00:00Z",
+                "mergedAt": "2026-09-02T11:00:00Z",
+                "reviewDecision": "APPROVED",
+                "author": {"login": "ada"},
+                "labels": [{"name": "enhancement"}, {"name": "ui"}],
+                "reviewRequests": [
+                    {"__typename": "User", "login": "grace"},
+                    {"__typename": "Team", "slug": "acme/core", "name": "Core"},
+                    {"__typename": "Team", "name": "Platform"},
+                    {"__typename": "User"}
+                ],
+                "assignees": [{"login": "ada"}, {"login": "linus"}]
+            },
+            {
+                "number": 43,
+                "title": "Minimal PR",
+                "state": "OPEN",
+                "headRefName": "fix/minimal",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/app/pull/43",
+                "isDraft": true,
+                "statusCheckRollup": null,
+                "labels": null,
+                "reviewRequests": null,
+                "assignees": null
+            }
+        ]"#;
+        let (prs, truncated) = parse_pr_list(json, 50).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 2);
+
+        assert_eq!(prs[0].author, "ada");
+        assert_eq!(prs[0].labels, vec!["enhancement", "ui"]);
+        assert_eq!(
+            prs[0].review_requests,
+            vec!["grace", "acme/core", "Platform"]
+        );
+        assert_eq!(prs[0].assignees, vec!["ada", "linus"]);
+        assert_eq!(prs[0].closed_at, "2026-09-02T11:00:00Z");
+        assert_eq!(prs[0].merged_at, "2026-09-02T11:00:00Z");
+
+        assert_eq!(prs[1].author, "");
+        assert!(prs[1].labels.is_empty());
+        assert!(prs[1].review_requests.is_empty());
+        assert!(prs[1].assignees.is_empty());
+        assert_eq!(prs[1].closed_at, "");
+        assert_eq!(prs[1].merged_at, "");
+    }
+
+    #[test]
+    fn load_pull_requests_report_rejects_invalid_state_before_invoking_gh() {
+        for valid in ["open", "closed", "merged", "all"] {
+            assert_eq!(validate_pr_list_state(valid), Ok(valid));
+        }
+        for invalid in ["", "OPEN", "draft", "--help", "open;rm"] {
+            assert!(validate_pr_list_state(invalid).is_err());
+        }
+        let (report, labels) = crate::engine::process::spawn_labels_during(|| {
+            load_pull_requests_report("/nonexistent/repo", "invalid-state")
+        });
+        assert!(!report.available);
+        assert_eq!(report.state, "invalid-state");
+        assert!(report.pull_requests.is_empty());
+        assert!(report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Invalid pull request state"));
+        assert!(
+            labels.is_empty(),
+            "invalid state must not spawn any subprocess"
+        );
     }
 
     /// `gh --version` ran before every GitHub call, the live run poll

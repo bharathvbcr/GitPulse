@@ -15,12 +15,20 @@ import type { IssueInfo, ReleaseInfo } from "../ops/model";
 import type { PullRequestInfo, WorkflowRunInfo } from "./types";
 import { isAwaitingFirstReview } from "./prVelocity";
 
-/** Which subset of the open pull requests is on screen. */
-export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
+/** Which subset of the pull requests is on screen. */
+export type PrFacet =
+  | "all"
+  | "awaitingReview"
+  | "approved"
+  | "changesRequested"
+  | "failing"
+  | "drafts";
 
 export const PR_FACETS: readonly PrFacet[] = [
   "all",
   "awaitingReview",
+  "approved",
+  "changesRequested",
   "failing",
   "drafts",
 ] as const;
@@ -28,9 +36,38 @@ export const PR_FACETS: readonly PrFacet[] = [
 export const PR_FACET_LABELS: Readonly<Record<PrFacet, string>> = {
   all: "All",
   awaitingReview: "Awaiting review",
+  approved: "Approved",
+  changesRequested: "Changes requested",
   failing: "Failing",
   drafts: "Drafts",
 };
+
+/** Optional triage dimensions narrowed alongside facet and free-text query. */
+export interface PrFilterOptions {
+  author?: string;
+  reviewer?: string;
+  label?: string;
+}
+
+export interface ReviewDecisionBadge {
+  readonly label: string;
+  readonly tone: "ok" | "danger" | "warn";
+}
+
+/** Human label and semantic tone for GitHub's `review_decision`, or null when empty. */
+export function reviewDecisionBadge(decision: string | null | undefined): ReviewDecisionBadge | null {
+  const normalized = (decision ?? "").trim().toUpperCase();
+  if (normalized === "APPROVED") {
+    return { label: "Approved", tone: "ok" };
+  }
+  if (normalized === "CHANGES_REQUESTED") {
+    return { label: "Changes requested", tone: "danger" };
+  }
+  if (normalized === "REVIEW_REQUIRED") {
+    return { label: "Review required", tone: "warn" };
+  }
+  return null;
+}
 
 /**
  * True when a pull request's checks came back red.
@@ -52,6 +89,10 @@ export function prInFacet(pr: PullRequestInfo, facet: PrFacet): boolean {
       return true;
     case "awaitingReview":
       return isAwaitingFirstReview(pr);
+    case "approved":
+      return pr.review_decision.trim().toUpperCase() === "APPROVED";
+    case "changesRequested":
+      return pr.review_decision.trim().toUpperCase() === "CHANGES_REQUESTED";
     case "failing":
       return prIsFailing(pr);
     case "drafts":
@@ -59,31 +100,101 @@ export function prInFacet(pr: PullRequestInfo, facet: PrFacet): boolean {
   }
 }
 
-/** How many open pull requests each facet would show. */
+/** How many pull requests each facet would show. */
 export function prFacetCounts(
   pullRequests: readonly PullRequestInfo[],
 ): Record<PrFacet, number> {
-  const counts = { all: 0, awaitingReview: 0, failing: 0, drafts: 0 } as Record<PrFacet, number>;
+  const counts: Record<PrFacet, number> = {
+    all: 0,
+    awaitingReview: 0,
+    approved: 0,
+    changesRequested: 0,
+    failing: 0,
+    drafts: 0,
+  };
   for (const facet of PR_FACETS) {
     counts[facet] = pullRequests.filter((pr) => prInFacet(pr, facet)).length;
   }
   return counts;
 }
 
-/** Text a pull request query is matched against: number, title and both refs. */
-export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
+function sortedUnique(values: Iterable<string>): string[] {
+  const seen = new Map<string, string>();
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) seen.set(key, trimmed);
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
 }
 
-/** Open pull requests narrowed by facet and query, in payload order. */
+/** Distinct non-empty PR authors in the current list, sorted alphabetically. */
+export function prAuthors(pullRequests: readonly PullRequestInfo[]): string[] {
+  return sortedUnique(pullRequests.map((pr) => pr.author ?? ""));
+}
+
+/** Distinct non-empty requested reviewers in the current list, sorted alphabetically. */
+export function prReviewers(pullRequests: readonly PullRequestInfo[]): string[] {
+  return sortedUnique(pullRequests.flatMap((pr) => pr.review_requests ?? []));
+}
+
+/** Distinct non-empty labels in the current list, sorted alphabetically. */
+export function prLabels(pullRequests: readonly PullRequestInfo[]): string[] {
+  return sortedUnique(pullRequests.flatMap((pr) => pr.labels ?? []));
+}
+
+/** True when `pr` matches the selected author, reviewer, and label filters. */
+export function prMatchesTriage(pr: PullRequestInfo, options?: PrFilterOptions): boolean {
+  if (!options) return true;
+  const author = options.author?.trim().toLowerCase() ?? "";
+  if (author !== "" && (pr.author ?? "").trim().toLowerCase() !== author) {
+    return false;
+  }
+  const reviewer = options.reviewer?.trim().toLowerCase() ?? "";
+  if (
+    reviewer !== "" &&
+    !(pr.review_requests ?? []).some((r) => r.trim().toLowerCase() === reviewer)
+  ) {
+    return false;
+  }
+  const label = options.label?.trim().toLowerCase() ?? "";
+  if (label !== "" && !(pr.labels ?? []).some((l) => l.trim().toLowerCase() === label)) {
+    return false;
+  }
+  return true;
+}
+
+/** Text a pull request query is matched against: number, title, refs, author, labels, reviewers, assignees and review decision. */
+export function prSearchText(pr: PullRequestInfo): string {
+  const parts = [
+    `#${pr.number}`,
+    pr.title,
+    pr.head_ref,
+    pr.base_ref,
+    pr.author ?? "",
+    ...(pr.labels ?? []),
+    ...(pr.review_requests ?? []),
+    ...(pr.assignees ?? []),
+    pr.review_decision,
+    pr.review_decision.replace(/_/g, " "),
+  ];
+  return parts.join(" ").toLowerCase();
+}
+
+/** Pull requests narrowed by facet, query, and optional triage filters, in payload order. */
 export function filterPullRequests(
   pullRequests: readonly PullRequestInfo[],
   facet: PrFacet,
   query: string,
+  options?: PrFilterOptions,
 ): PullRequestInfo[] {
   const needle = query.trim().toLowerCase();
   return pullRequests.filter(
-    (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
+    (pr) =>
+      prInFacet(pr, facet) &&
+      prMatchesTriage(pr, options) &&
+      (needle === "" || prSearchText(pr).includes(needle)),
   );
 }
 

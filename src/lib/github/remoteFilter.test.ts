@@ -7,11 +7,16 @@ import {
   filterReleases,
   issueSearchText,
   PR_FACETS,
+  prAuthors,
   prFacetCounts,
   prInFacet,
   prIsFailing,
+  prLabels,
+  prMatchesTriage,
+  prReviewers,
   prSearchText,
   relativeAge,
+  reviewDecisionBadge,
   runsOnBranch,
 } from "./remoteFilter";
 
@@ -88,13 +93,16 @@ describe("prInFacet", () => {
   const drafted = pr(1, { is_draft: true, first_review_at: "" });
   const unreviewed = pr(2, { first_review_at: "" });
   const red = pr(3, { ci_status: "failure" });
-  const clean = pr(4);
-  const all = [drafted, unreviewed, red, clean];
+  const approved = pr(4, { review_decision: "APPROVED" });
+  const changesRequested = pr(5, { review_decision: "CHANGES_REQUESTED" });
+  const all = [drafted, unreviewed, red, approved, changesRequested];
 
   it("selects exactly what each facet's label promises", () => {
-    expect(all.filter((p) => prInFacet(p, "all"))).toHaveLength(4);
+    expect(all.filter((p) => prInFacet(p, "all"))).toHaveLength(5);
     expect(all.filter((p) => prInFacet(p, "drafts"))).toEqual([drafted]);
     expect(all.filter((p) => prInFacet(p, "failing"))).toEqual([red]);
+    expect(all.filter((p) => prInFacet(p, "approved"))).toEqual([approved]);
+    expect(all.filter((p) => prInFacet(p, "changesRequested"))).toEqual([changesRequested]);
     // A draft is not waiting on anyone, so it is not awaiting review.
     expect(all.filter((p) => prInFacet(p, "awaitingReview"))).toEqual([unreviewed]);
   });
@@ -107,15 +115,72 @@ describe("prInFacet", () => {
   });
 });
 
-describe("filterPullRequests", () => {
-  const rows = [pr(1, { title: "add caching" }), pr(2, { head_ref: "fix-login" })];
+describe("reviewDecisionBadge", () => {
+  it("maps GitHub review decisions to semantic badges and ignores empty values", () => {
+    expect(reviewDecisionBadge("APPROVED")).toEqual({ label: "Approved", tone: "ok" });
+    expect(reviewDecisionBadge("CHANGES_REQUESTED")).toEqual({
+      label: "Changes requested",
+      tone: "danger",
+    });
+    expect(reviewDecisionBadge("REVIEW_REQUIRED")).toEqual({
+      label: "Review required",
+      tone: "warn",
+    });
+    expect(reviewDecisionBadge("")).toBeNull();
+    expect(reviewDecisionBadge(undefined)).toBeNull();
+  });
+});
 
-  it("matches number, title and both refs", () => {
+describe("filterPullRequests", () => {
+  const rows = [
+    pr(1, {
+      title: "add caching",
+      author: "ada",
+      labels: ["perf", "backend"],
+      review_requests: ["grace", "acme/core"],
+      assignees: ["ada"],
+      review_decision: "APPROVED",
+    }),
+    pr(2, {
+      head_ref: "fix-login",
+      author: "linus",
+      labels: ["bug"],
+      review_requests: ["ada"],
+      assignees: ["grace"],
+      review_decision: "CHANGES_REQUESTED",
+    }),
+  ];
+
+  it("matches number, title, refs, author, labels, reviewers, assignees and review decision", () => {
     expect(filterPullRequests(rows, "all", "#1")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "caching")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "fix-login")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "main")).toHaveLength(2);
+    expect(filterPullRequests(rows, "all", "ada")).toHaveLength(2);
+    expect(filterPullRequests(rows, "all", "acme/core").map((p) => p.number)).toEqual([1]);
+    expect(filterPullRequests(rows, "all", "perf").map((p) => p.number)).toEqual([1]);
+    expect(filterPullRequests(rows, "all", "changes requested").map((p) => p.number)).toEqual([2]);
     expect(prSearchText(rows[0])).toContain("#1");
+    expect(prSearchText(rows[0])).toContain("perf");
+  });
+
+  it("extracts sorted unique authors, reviewers and labels", () => {
+    expect(prAuthors(rows)).toEqual(["ada", "linus"]);
+    expect(prReviewers(rows)).toEqual(["acme/core", "ada", "grace"]);
+    expect(prLabels(rows)).toEqual(["backend", "bug", "perf"]);
+  });
+
+  it("filters by author, reviewer and label options", () => {
+    expect(prMatchesTriage(rows[0], { author: "ADA" })).toBe(true);
+    expect(filterPullRequests(rows, "all", "", { author: "linus" }).map((p) => p.number)).toEqual([2]);
+    expect(filterPullRequests(rows, "all", "", { reviewer: "acme/core" }).map((p) => p.number)).toEqual([1]);
+    expect(filterPullRequests(rows, "all", "", { label: "bug" }).map((p) => p.number)).toEqual([2]);
+    expect(
+      filterPullRequests(rows, "approved", "", { author: "ada", label: "perf" }).map((p) => p.number),
+    ).toEqual([1]);
+    expect(
+      filterPullRequests(rows, "approved", "", { author: "linus" }),
+    ).toEqual([]);
   });
 
   it("applies facet and query together, and keeps payload order", () => {
