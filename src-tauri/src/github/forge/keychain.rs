@@ -88,11 +88,11 @@ mod tests {
             load_non_interactive_from(&store, "waylode.gitlab", "token"),
             Ok(None)
         );
-        store.put("waylode.gitlab", "token", "glpat-secret-123\n");
+        store.put("waylode.gitlab", "token", "test-forge-token-fixture\n");
         let loaded = load_non_interactive_from(&store, "waylode.gitlab", "token")
             .unwrap()
             .expect("stored token must be returned");
-        assert_eq!(loaded.as_str(), "glpat-secret-123");
+        assert_eq!(loaded.as_str(), "test-forge-token-fixture");
     }
 
     #[test]
