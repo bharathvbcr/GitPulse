@@ -117,6 +117,14 @@ impl OperationAction {
     }
 }
 
+/// Why an interactive rebase paused in `.git/rebase-merge/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebasePauseReason {
+    Conflict,
+    Edit,
+    ExecFailed,
+}
+
 /// A parked operation and everything the UI needs to describe and escape it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOperation {
@@ -140,6 +148,10 @@ pub struct RepoOperation {
     pub conflicted_total: usize,
     /// Actions git will accept for this operation right now.
     pub available: Vec<OperationAction>,
+    /// Why an interactive rebase paused, derived from `.git/rebase-merge/`
+    /// markers (`Conflict`, `Edit`, `ExecFailed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<RebasePauseReason>,
     /// Probes that failed while assembling this report. A degraded field is
     /// never allowed to read as an honest empty one.
     #[serde(default)]
@@ -209,6 +221,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let incoming_ref = incoming_ref_for(repo, kind, &paths, &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
     let available = available_actions(kind, conflicted_total);
+    let pause_reason = rebase_pause_reason(kind, &paths, conflicted_total, &mut warnings);
 
     Ok(Some(RepoOperation {
         kind,
@@ -219,6 +232,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_paths,
         conflicted_total,
         available,
+        pause_reason,
         warnings,
     }))
 }
@@ -692,6 +706,40 @@ fn conflicted_files(repo: &Path, warnings: &mut Vec<String>) -> (Vec<String>, us
     }
 }
 
+/// Derives why a merge-backend interactive rebase is paused from
+/// `.git/rebase-merge/` markers and unmerged index state.
+fn rebase_pause_reason(
+    kind: OperationKind,
+    paths: &[PathBuf],
+    conflicted_total: usize,
+    warnings: &mut Vec<String>,
+) -> Option<RebasePauseReason> {
+    if kind != OperationKind::Rebase {
+        return None;
+    }
+    if conflicted_total > 0 {
+        return Some(RebasePauseReason::Conflict);
+    }
+    let rebase_merge = &paths[IDX_REBASE_MERGE];
+    if let Some(done) = read_control(&rebase_merge.join("done"), warnings) {
+        let last_verb = done
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .last()
+            .and_then(|line| line.split_whitespace().next());
+        match last_verb {
+            Some("exec" | "x") => return Some(RebasePauseReason::ExecFailed),
+            Some("edit" | "e") => return Some(RebasePauseReason::Edit),
+            _ => {}
+        }
+    }
+    if rebase_merge.join("amend").exists() {
+        return Some(RebasePauseReason::Edit);
+    }
+    None
+}
+
 /// Which verbs git will accept for this kind right now.
 fn available_actions(kind: OperationKind, conflicted_total: usize) -> Vec<OperationAction> {
     match kind {
@@ -846,6 +894,47 @@ where
     }
     // argv[0] is the program name the gate judges; git itself takes the rest.
     let args: Vec<&str> = argv[1..].to_vec();
+    if operation.kind == OperationKind::Rebase {
+        let (private_git_dir, _) = crate::repository_trust::git_directories(&repo)?;
+        if action == OperationAction::Abort {
+            let output = git_text(&repo, &args)?;
+            crate::engine::rebase_editor::cleanup_queue(&private_git_dir);
+            return Ok((verdict, output));
+        }
+        let queue_file = crate::engine::rebase_editor::queue_path(&private_git_dir);
+        if queue_file.exists() {
+            let editor_cmd = crate::engine::rebase_editor::message_editor_command(
+                &private_git_dir,
+                Some(queue_file.as_path()),
+            )?;
+            let run = crate::engine::git_cli::git_captured_with_env(
+                &repo,
+                &args,
+                std::time::Duration::from_secs(300),
+                &[("GIT_EDITOR", editor_cmd.as_str())],
+            )?;
+            if !private_git_dir.join("rebase-merge").exists() {
+                crate::engine::rebase_editor::cleanup_queue(&private_git_dir);
+            }
+            if run.success {
+                return Ok((verdict, String::from_utf8_lossy(&run.stdout).into_owned()));
+            }
+            let detail = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            let fallback = String::from_utf8_lossy(&run.stdout).trim().to_string();
+            let msg = if !detail.is_empty() {
+                detail
+            } else if !fallback.is_empty() {
+                fallback
+            } else {
+                format!(
+                    "git rebase --{} exited with status {}",
+                    action.label(),
+                    run.status_code
+                )
+            };
+            return Err(CommandError::from(msg));
+        }
+    }
     // `rebase --continue` and `am --continue` resolve a commit message through
     // the editor and accept no `--no-edit`. They are only non-blocking because
     // `git_command` pins GIT_EDITOR to `true`; without that this call would

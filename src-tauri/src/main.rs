@@ -40,6 +40,16 @@ fn write_usage(out: &mut impl std::io::Write, text: &str) {
 }
 
 fn main() {
+    // Non-interactive Git rebase editor helper (`GIT_SEQUENCE_EDITOR` /
+    // `GIT_EDITOR`). Handled before spawn-budget or GUI setup so Git's
+    // sequencer callback starts and exits immediately with zero side effects.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--rebase-editor")
+    {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        std::process::exit(waylode_lib::engine::rebase_editor::run_cli(&rest));
+    }
     // The app spends the per-user spawn budget its agent servers and hooks
     // share. First, ahead of the headless cleanup branch below, which spawns
     // git too and never reaches `run()`. Opting in spawns nothing, so

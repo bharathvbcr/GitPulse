@@ -30,6 +30,9 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Mirrors the Rust `RebasePauseReason`; serde emits unit variants as their names. */
+export type RebasePauseReason = "Conflict" | "Edit" | "ExecFailed";
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -40,6 +43,7 @@ export interface RepoOperation {
   conflicted_paths: string[];
   conflicted_total: number;
   available: OperationAction[];
+  pause_reason?: RebasePauseReason;
   warnings?: string[];
 }
 
@@ -146,6 +150,12 @@ export function nextStep(op: RepoOperation): string {
   if (n > 0) {
     const files = n === 1 ? "1 file" : `${n} files`;
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
+  }
+  if (op.pause_reason === "Edit") {
+    return `Paused to edit this commit. Amend or commit your changes in ${describeDestination("work", "overview")}, then continue the rebase.`;
+  }
+  if (op.pause_reason === "ExecFailed") {
+    return `An exec command failed and paused the rebase. Fix the issue in ${describeDestination("work", "overview")} or a terminal, then continue or abort.`;
   }
   if (op.available.includes("continue")) {
     return "All conflicts are resolved — continue to finish the operation.";
@@ -297,6 +307,7 @@ export function operationStatesEqual(a: OperationState, b: OperationState): bool
     left.head_ref === right.head_ref &&
     left.incoming_ref === right.incoming_ref &&
     left.conflicted_total === right.conflicted_total &&
+    left.pause_reason === right.pause_reason &&
     stringListsEqual(left.conflicted_paths, right.conflicted_paths) &&
     stringListsEqual(left.available, right.available) &&
     stringListsEqual(left.warnings ?? [], right.warnings ?? [])

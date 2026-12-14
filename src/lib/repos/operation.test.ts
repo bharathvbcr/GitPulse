@@ -94,6 +94,35 @@ describe("labels", () => {
     expect(actionLabel("Merge", "continue")).toBe("Commit the merge");
     expect(actionLabel("Rebase", "continue")).toBe("Continue rebase");
   });
+
+  it("guides users through Edit and ExecFailed rebase pauses and compares pause_reason", () => {
+    const editOp = op({
+      kind: "Rebase",
+      current_step: 3,
+      total_steps: 5,
+      conflicted_total: 0,
+      available: ["continue", "abort", "skip"],
+      pause_reason: "Edit",
+    });
+    expect(nextStep(editOp)).toMatch(/edit this commit/i);
+    expect(nextStep(editOp)).toMatch(/continue/i);
+
+    const execOp = op({
+      kind: "Rebase",
+      current_step: 4,
+      total_steps: 5,
+      conflicted_total: 0,
+      available: ["continue", "abort", "skip"],
+      pause_reason: "ExecFailed",
+    });
+    expect(nextStep(execOp)).toMatch(/exec command failed/i);
+    expect(
+      operationStatesEqual(
+        { operation: editOp, probeFailed: false },
+        { operation: execOp, probeFailed: false },
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("progressLabel", () => {

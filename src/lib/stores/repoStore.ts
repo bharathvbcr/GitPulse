@@ -1235,6 +1235,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(`operation-${action}`, action, (path) =>
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
       ),
+    listRebaseCommits: async (ontoCommit: string) => {
+      const session = activeSession();
+      if (!session) return [];
+      return invokeFn<import("../rebase/planner").RebaseCommitSummary[]>("cmd_list_rebase_commits", {
+        repoPath: session.path,
+        ontoCommit,
+      });
+    },
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
       runMutating("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),

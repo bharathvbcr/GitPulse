@@ -227,7 +227,7 @@ fn steps_for(plan: &[String]) -> Vec<RebaseStep> {
             commit_id: format!("c{index}"),
             action: match verb.as_str() {
                 "Pick" => RebaseActionKind::Pick,
-                "Squash" => RebaseActionKind::Squash,
+                "Squash" => RebaseActionKind::Squash(None),
                 "Fixup" => RebaseActionKind::Fixup,
                 "Drop" => RebaseActionKind::Drop,
                 "Reword" => RebaseActionKind::Reword("new subject".into()),

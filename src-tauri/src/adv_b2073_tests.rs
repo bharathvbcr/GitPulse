@@ -3,7 +3,7 @@
 
 use crate::engine::deadbranch::{clean_branches_with_gate, DeadbranchCleanResult};
 use crate::engine::git_cli::git_text;
-use crate::engine::git_writer::{GitWriter, RebaseActionKind, RebaseStep};
+use crate::engine::git_writer::{GitWriter, RebaseActionKind, RebaseOutcome, RebaseStep};
 use crate::ipc_error::CommandError;
 use crate::test_support::env::{bind_env_owned, env_serial};
 use crate::test_support::{git_in, git_repo};
@@ -47,7 +47,7 @@ fn feature(n: usize) -> (tempfile::TempDir, PathBuf, String, Vec<String>) {
     (dir, p, base, commits)
 }
 
-fn rebase(p: &Path, onto: &str, steps: &[RebaseStep]) -> Result<(), CommandError> {
+fn rebase(p: &Path, onto: &str, steps: &[RebaseStep]) -> Result<RebaseOutcome, CommandError> {
     GitWriter::execute_rebase_sequence(p.to_str().unwrap(), onto, steps)
 }
 
@@ -61,7 +61,12 @@ fn files(p: &Path, rev: &str) -> Vec<String> {
 
 /// The branch either kept its tip (refusal) or carries every file it had
 /// (a successful rebase): never a silent loss.
-fn assert_no_loss(p: &Path, tip: &str, before_files: &[String], result: &Result<(), CommandError>) {
+fn assert_no_loss(
+    p: &Path,
+    tip: &str,
+    before_files: &[String],
+    result: &Result<RebaseOutcome, CommandError>,
+) {
     let now = g(p, &["rev-parse", "refs/heads/feature"]);
     if result.is_err() {
         assert_eq!(now, tip, "refused rebase moved feature: {result:?}");

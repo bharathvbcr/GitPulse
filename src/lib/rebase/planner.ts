@@ -1,43 +1,109 @@
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
-export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+export type PlannerAction = "Pick" | "Edit" | "Squash" | "Fixup" | "Drop" | "Reword" | "Exec";
+
+export type RebaseStepAction =
+  | "Pick"
+  | "Edit"
+  | "Fixup"
+  | "Drop"
+  | { Squash: string | null }
+  | { Reword: string }
+  | { Exec: string };
 
 export interface RebaseStep {
   commit_id: string;
-  action: "Pick" | "Squash" | "Fixup" | "Drop" | { Reword: string };
+  action: RebaseStepAction;
 }
+
+/** Wire shape of `cmd_list_rebase_commits`: linear commits in `onto..HEAD`, oldest first. */
+export interface RebaseCommitSummary {
+  id: string;
+  summary: string;
+}
+
+/** Mirrors Rust `RebaseOutcome`: whether `git rebase -i` finished or parked in `.git/rebase-merge/`. */
+export type RebaseOutcome = "Completed" | "Paused";
 
 export interface PlannerItem {
   id: string;
   action: PlannerAction;
   summary: string;
+  /** Custom combined commit message when `action === "Squash"`. */
+  squashMessage?: string;
+  /** Shell command to run when `action === "Exec"`. */
+  command?: string;
 }
 
 /**
- * Seeds the interactive rebase plan from the loaded history: newest first in
- * the graph, oldest first in the plan, capped at the modal's window.
+ * Seeds the interactive rebase plan from newest-first graph commits, reversing
+ * them into oldest-first execution order. Uncapped by default; callers may
+ * pass an explicit `window` when slicing a preview.
  */
-export function seedRebasePlan(commits: VisualCommitRow[], window = 12): PlannerItem[] {
-  const newestFirst = commits.slice(0, window);
+export function seedRebasePlan(
+  commits: ReadonlyArray<Pick<VisualCommitRow, "id" | "summary">>,
+  window?: number,
+): PlannerItem[] {
+  const newestFirst = window === undefined ? commits : commits.slice(0, window);
   const oldestFirst = [...newestFirst].reverse();
   return oldestFirst.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
 }
 
 /**
- * Why a plan cannot run, or null when it can. A squash or fixup folds into the
- * nearest kept commit before it; a dropped commit is not one. With only drops
- * ahead of it there is nothing to fold into but the onto commit itself, which
- * git refuses ("cannot 'squash' without a previous commit") and which the
- * backend rejects with the same rule, so the dialog stops it first. Pick and
- * reword keep a commit.
+ * Seeds the interactive rebase plan directly from `cmd_list_rebase_commits`,
+ * which already returns every linear commit in `onto..HEAD` oldest-first.
  */
-export function rebasePlanProblem(items: ReadonlyArray<Pick<PlannerItem, "id" | "action">>): string | null {
+export function seedRebasePlanFromRange(commits: ReadonlyArray<RebaseCommitSummary>): PlannerItem[] {
+  return commits.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
+}
+
+/**
+ * Serializes UI planner rows into the wire `RebaseStep[]` expected by
+ * `cmd_rebase_interactive`.
+ */
+export function planToSteps(items: readonly PlannerItem[]): RebaseStep[] {
+  return items.map((it) => {
+    switch (it.action) {
+      case "Reword":
+        return { commit_id: it.id, action: { Reword: it.summary } };
+      case "Squash": {
+        const trimmed = it.squashMessage?.trim() ?? "";
+        return { commit_id: it.id, action: { Squash: trimmed.length > 0 ? trimmed : null } };
+      }
+      case "Exec":
+        return { commit_id: "", action: { Exec: (it.command ?? "").trim() } };
+      case "Pick":
+      case "Edit":
+      case "Fixup":
+      case "Drop":
+        return { commit_id: it.id, action: it.action };
+    }
+  });
+}
+
+/**
+ * Why a plan cannot run, or null when it can. A squash or fixup folds into the
+ * nearest kept commit before it; a dropped commit or exec row is not one. Pick,
+ * edit, and reword keep a commit. Exec rows require a non-empty single-line
+ * shell command.
+ */
+export function rebasePlanProblem(
+  items: ReadonlyArray<Pick<PlannerItem, "id" | "action"> & { command?: string }>,
+): string | null {
   let hasKeptCommit = false;
   for (const item of items) {
-    if (item.action === "Pick" || item.action === "Reword") {
+    if (item.action === "Pick" || item.action === "Reword" || item.action === "Edit") {
       hasKeptCommit = true;
     } else if ((item.action === "Squash" || item.action === "Fixup") && !hasKeptCommit) {
       return `Can't ${item.action.toLowerCase()} ${item.id.slice(0, 8)}: no kept commit before it to combine into.`;
+    } else if (item.action === "Exec") {
+      const cmd = item.command ?? "";
+      if (cmd.trim().length === 0) {
+        return "Exec step requires a non-empty shell command.";
+      }
+      if (/[\r\n]/.test(cmd)) {
+        return "Exec step command must be a single line.";
+      }
     }
   }
   return null;

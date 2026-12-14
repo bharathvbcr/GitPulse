@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import {
+  moveRebaseItem,
+  planToSteps,
+  rebasePlanProblem,
+  seedRebasePlan,
+  seedRebasePlanFromRange,
+  shouldReseed,
+  shouldSeed,
+  type PlannerAction,
+} from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -46,6 +55,69 @@ describe("rebasePlanProblem", () => {
     expect(rebasePlanProblem(plan("Drop", "Pick", "Fixup"))).toBeNull();
     expect(rebasePlanProblem(plan("Pick", "Drop", "Drop"))).toBeNull();
     expect(rebasePlanProblem([])).toBeNull();
+  });
+
+  it("treats Edit as a kept commit and requires non-empty single-line Exec commands", () => {
+    expect(
+      rebasePlanProblem([
+        { id: "c10000000", action: "Edit" },
+        { id: "c20000000", action: "Squash" },
+      ]),
+    ).toBeNull();
+    expect(
+      rebasePlanProblem([
+        { id: "exec-1", action: "Exec", command: "   " },
+      ]),
+    ).toMatch(/non-empty/);
+    expect(
+      rebasePlanProblem([
+        { id: "exec-1", action: "Exec", command: "echo hi\necho bye" },
+      ]),
+    ).toMatch(/single line/);
+    expect(
+      rebasePlanProblem([
+        { id: "c10000000", action: "Pick" },
+        { id: "exec-1", action: "Exec", command: "npm test -- --run" },
+      ]),
+    ).toBeNull();
+  });
+});
+
+describe("planToSteps", () => {
+  it("serializes pick, edit, reword, squash (with and without custom message), fixup, drop, and exec", () => {
+    const steps = planToSteps([
+      { id: "a1", action: "Pick", summary: "one" },
+      { id: "a2", action: "Edit", summary: "two" },
+      { id: "a3", action: "Reword", summary: "new subject" },
+      { id: "a4", action: "Squash", summary: "four", squashMessage: "combined msg" },
+      { id: "a5", action: "Squash", summary: "five", squashMessage: "   " },
+      { id: "exec-1", action: "Exec", summary: "", command: "  cargo check  " },
+      { id: "a6", action: "Fixup", summary: "six" },
+      { id: "a7", action: "Drop", summary: "seven" },
+    ]);
+    expect(steps).toEqual([
+      { commit_id: "a1", action: "Pick" },
+      { commit_id: "a2", action: "Edit" },
+      { commit_id: "a3", action: { Reword: "new subject" } },
+      { commit_id: "a4", action: { Squash: "combined msg" } },
+      { commit_id: "a5", action: { Squash: null } },
+      { commit_id: "", action: { Exec: "cargo check" } },
+      { commit_id: "a6", action: "Fixup" },
+      { commit_id: "a7", action: "Drop" },
+    ]);
+  });
+});
+
+describe("seedRebasePlanFromRange", () => {
+  it("preserves all commits in oldest-first order without a 12-commit cap", () => {
+    const range = Array.from({ length: 30 }, (_, i) => ({
+      id: `commit-${i}`,
+      summary: `Commit ${i}`,
+    }));
+    const plan = seedRebasePlanFromRange(range);
+    expect(plan).toHaveLength(30);
+    expect(plan[0]).toEqual({ id: "commit-0", action: "Pick", summary: "Commit 0" });
+    expect(plan[29]).toEqual({ id: "commit-29", action: "Pick", summary: "Commit 29" });
   });
 });
 

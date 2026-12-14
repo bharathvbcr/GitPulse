@@ -965,19 +965,39 @@ impl GitIdentity {
 /// The UI matches it to offer setting one; nothing else produces it.
 pub const IDENTITY_MISSING: &str = "Git does not know who you are";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RebaseActionKind {
     Pick,
-    Squash,
+    Edit,
+    Squash(Option<String>),
     Fixup,
     Drop,
     Reword(String),
+    Exec(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseStep {
     pub commit_id: String,
     pub action: RebaseActionKind,
+}
+
+/// A single linear commit in `onto..HEAD` returned oldest-first for seeding the
+/// interactive rebase planner without a fixed graph-window cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseCommitSummary {
+    pub id: String,
+    pub summary: String,
+}
+
+/// Outcome of starting a native `git rebase -i` sequence.
+///
+/// `Paused` means Git parked the repository in `.git/rebase-merge/` (on a
+/// conflict, an `edit` step, or a failed `exec` command) instead of aborting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebaseOutcome {
+    Completed,
+    Paused,
 }
 
 pub struct GitWriter;
@@ -2709,11 +2729,59 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Lists all linear commits in `onto_commit..HEAD` in oldest-first order
+    /// using `git rev-list --reverse --parents`.
+    ///
+    /// Refuses merge commits in the range because interactive rebase without
+    /// `--rebase-merges` cannot carry them.
+    pub fn list_rebase_commits(
+        repo_path: &str,
+        onto_commit: &str,
+    ) -> Result<Vec<RebaseCommitSummary>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid_or_revision(onto_commit)?;
+        let range = format!("{onto_commit}..HEAD");
+        let raw = git_text(
+            &repo,
+            &[
+                "rev-list",
+                "--reverse",
+                "--parents",
+                "--format=%x00%s",
+                &range,
+            ],
+        )?;
+        let mut commits = Vec::new();
+        let mut lines = raw.lines();
+        while let Some(header) = lines.next() {
+            let Some(rest) = header.strip_prefix("commit ") else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(oid) = fields.next() else { continue };
+            if fields.nth(1).is_some() {
+                return Err(format!(
+                    "Rebase refused: {onto_commit}..HEAD contains the merge commit {oid}, which interactive rebase cannot carry"
+                )
+                .into());
+            }
+            let summary = lines
+                .next()
+                .map(|line| line.strip_prefix('\0').unwrap_or(line).to_string())
+                .unwrap_or_default();
+            commits.push(RebaseCommitSummary {
+                id: oid.to_string(),
+                summary,
+            });
+        }
+        Ok(commits)
+    }
+
     pub fn execute_rebase_sequence(
         repo_path: &str,
         onto_commit: &str,
         steps: &[RebaseStep],
-    ) -> Result<(), CommandError> {
+    ) -> Result<RebaseOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -2726,7 +2794,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::refuse_fixture_identity(&repo, false)?;
         validate_rebase_plan(steps)?;
         for step in steps {
-            validate_oid_or_revision(&step.commit_id)?;
+            if !matches!(step.action, RebaseActionKind::Exec(_)) {
+                validate_oid_or_revision(&step.commit_id)?;
+            }
         }
 
         let dirty = git_text(&repo, &["status", "--porcelain"])?;
@@ -2737,143 +2807,123 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
 
         let original_head = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-        // The replay builds the branch from the steps alone, so a plan that
-        // leaves a commit of onto..HEAD out would delete it from the branch,
-        // and one that names a foreign or repeated commit would transplant or
-        // duplicate it. Refuse before any state is touched.
-        require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
-        // A refused read is an error: taking it for "detached" would skip the
-        // final `branch -f` and report success with HEAD left detached.
-        let original_branch = crate::engine::git_reader::head_branch(&repo)?;
+        // Verify HEAD is readable before starting so a refused symbolic-ref read
+        // fails up front rather than mid-rebase.
+        let _ = crate::engine::git_reader::head_branch(&repo)?;
+        // Every commit in onto..HEAD must appear exactly once in the plan
+        // (ignoring `exec` rows), and merge commits in the range are refused.
+        let resolved_oids = require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
 
-        // Recovery must never swallow its own failure: the checkout outcome is
-        // captured so a locked index or full disk cannot hide that HEAD was
-        // left detached mid-rebase.
-        let restore = |repo: &std::path::Path| -> Result<(), CommandError> {
-            if let Some(ref branch) = original_branch {
-                git_text(repo, &["checkout", "-f", branch]).map(|_| ())
-            } else {
-                git_text(repo, &["checkout", "-f", &original_head]).map(|_| ())
+        let mut todo_lines = Vec::with_capacity(steps.len());
+        let mut queued_messages = Vec::new();
+        for (idx, step) in steps.iter().enumerate() {
+            match &step.action {
+                RebaseActionKind::Pick => {
+                    let oid = &resolved_oids[&idx];
+                    todo_lines.push(format!("pick {oid}"));
+                }
+                RebaseActionKind::Edit => {
+                    let oid = &resolved_oids[&idx];
+                    todo_lines.push(format!("edit {oid}"));
+                }
+                RebaseActionKind::Fixup => {
+                    let oid = &resolved_oids[&idx];
+                    todo_lines.push(format!("fixup {oid}"));
+                }
+                RebaseActionKind::Drop => {
+                    let oid = &resolved_oids[&idx];
+                    todo_lines.push(format!("drop {oid}"));
+                }
+                RebaseActionKind::Reword(new_msg) => {
+                    let oid = &resolved_oids[&idx];
+                    let original = git_text(&repo, &["log", "-1", "--format=%B", oid])?;
+                    let message = reworded_message(&original, new_msg);
+                    todo_lines.push(format!("reword {oid}"));
+                    queued_messages.push(crate::engine::rebase_editor::QueuedRebaseMessage {
+                        kind: "reword".to_string(),
+                        commit_id: oid.clone(),
+                        message,
+                        consumed: false,
+                    });
+                }
+                RebaseActionKind::Squash(custom_msg) => {
+                    let oid = &resolved_oids[&idx];
+                    todo_lines.push(format!("squash {oid}"));
+                    if let Some(msg) = custom_msg
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        queued_messages.push(crate::engine::rebase_editor::QueuedRebaseMessage {
+                            kind: "squash".to_string(),
+                            commit_id: oid.clone(),
+                            message: msg.to_string(),
+                            consumed: false,
+                        });
+                    }
+                }
+                RebaseActionKind::Exec(cmd) => {
+                    todo_lines.push(format!("exec {}", cmd.trim()));
+                }
+            }
+        }
+        let mut todo_content = todo_lines.join("\n");
+        todo_content.push('\n');
+
+        let (private_git_dir, _) = crate::repository_trust::git_directories(&repo)?;
+        let todo_path =
+            crate::engine::rebase_editor::write_todo_file(&private_git_dir, &todo_content)?;
+        let queue_path =
+            crate::engine::rebase_editor::write_queue(&private_git_dir, queued_messages)?;
+        let seq_editor = crate::engine::rebase_editor::sequence_editor_command(&todo_path)?;
+        let msg_editor = crate::engine::rebase_editor::message_editor_command(
+            &private_git_dir,
+            queue_path.as_deref(),
+        )?;
+
+        let run = crate::engine::git_cli::git_captured_with_env(
+            &repo,
+            &["rebase", "-i", onto_commit],
+            std::time::Duration::from_secs(300),
+            &[
+                ("GIT_SEQUENCE_EDITOR", seq_editor.as_str()),
+                ("GIT_EDITOR", msg_editor.as_str()),
+            ],
+        );
+        let _ = std::fs::remove_file(&todo_path);
+        let run = match run {
+            Ok(r) => r,
+            Err(e) => {
+                if !private_git_dir.join("rebase-merge").exists() {
+                    crate::engine::rebase_editor::cleanup_queue(&private_git_dir);
+                }
+                return Err(e);
             }
         };
 
-        git_text(&repo, &["checkout", "--detach", onto_commit])?;
-
-        let result = (|| -> Result<(), CommandError> {
-            for step in steps {
-                match &step.action {
-                    RebaseActionKind::Pick => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (pick {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                    }
-                    RebaseActionKind::Squash => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (squash {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        Self::commit_inner(&repo, "", true)?;
-                    }
-                    RebaseActionKind::Fixup => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        git_text(&repo, &["commit", "--amend", "--no-edit"])?;
-                    }
-                    RebaseActionKind::Drop => {}
-                    RebaseActionKind::Reword(new_msg) => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (reword {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        // Amending with only the new subject would destroy the
-                        // commit body; rewrite the subject line in place.
-                        let original =
-                            git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
-                        let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = result {
-            // git_text yields stdout on success; normalize to () so the
-            // composer only ever sees recovery outcomes.
-            let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
-            if let Err(abort_err) = &abort_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: cherry-pick --abort failed in {}: {}",
-                    repo.display(),
-                    abort_err.message()
-                );
-            }
-            let restore_result = restore(&repo);
-            if let Err(restore_err) = &restore_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: checkout -f restore failed in {}: {}",
-                    repo.display(),
-                    restore_err.message()
-                );
-            }
-            return Err(e.wrap(|e| {
-                combine_step_failure_with_recovery(
-                    e,
-                    Some(&abort_result),
-                    &restore_result,
-                    original_branch.as_deref(),
-                    &original_head,
-                )
-            }));
+        // Check `.git/rebase-merge/` BEFORE `run.success`: Git exits 0 when
+        // pausing on an `edit` step and non-zero when pausing on a conflict or
+        // failed `exec` step. In all paused cases, leave `.git/rebase-merge/`
+        // and the message queue intact so `repo_op` can drive recovery.
+        if private_git_dir.join("rebase-merge").exists() {
+            return Ok(RebaseOutcome::Paused);
         }
 
-        if let Some(ref branch) = original_branch {
-            if let Err(e) = git_text(&repo, &["branch", "-f", branch, "HEAD"]) {
-                let restore_result = restore(&repo);
-                if let Err(restore_err) = &restore_result {
-                    log::warn!(
-                        target: "engine",
-                        "rebase recovery: checkout -f restore after failed 'branch -f' in {}: {}",
-                        repo.display(),
-                        restore_err.message()
-                    );
-                }
-                // No cherry-pick was mid-flight here, so abort_result is None.
-                return Err(e.wrap(|e| {
-                    combine_step_failure_with_recovery(
-                        e,
-                        None,
-                        &restore_result,
-                        original_branch.as_deref(),
-                        &original_head,
-                    )
-                }));
-            }
-            // The rebase is durably applied once `branch -f` succeeded; only
-            // the working-tree checkout remains. Retry once, and if it still
-            // fails never claim total failure — name the true end-state so
-            // the user knows the branch DID move.
-            if let Err(checkout_err) = git_text(&repo, &["checkout", branch]) {
-                if git_text(&repo, &["checkout", branch]).is_err() {
-                    return Err(checkout_err.wrap(|checkout_err| {
-                        format!(
-                            "rebase was applied to '{branch}', but working-tree checkout failed: \
-                         {checkout_err}"
-                        )
-                    }));
-                }
-            }
+        crate::engine::rebase_editor::cleanup_queue(&private_git_dir);
+        if run.success {
+            return Ok(RebaseOutcome::Completed);
         }
-        Ok(())
+
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("git rebase -i exited with status {}", run.status_code)
+        };
+        Err(CommandError::from(format!("Rebase failed: {detail}")))
     }
 
     /// A fetch nobody clicked: from the opt-in timer. Runs as background
@@ -4384,7 +4434,7 @@ fn require_plan_covers_range(
     onto: &str,
     head: &str,
     steps: &[RebaseStep],
-) -> Result<(), CommandError> {
+) -> Result<std::collections::HashMap<usize, String>, CommandError> {
     let listing = git_text(
         repo,
         &[
@@ -4412,16 +4462,24 @@ fn require_plan_covers_range(
         )
         .into());
     }
-    if steps.len() != range.len() {
+    let commit_step_count = steps
+        .iter()
+        .filter(|step| !matches!(step.action, RebaseActionKind::Exec(_)))
+        .count();
+    if commit_step_count != range.len() {
         return Err(format!(
             "Rebase plan covers {} commit(s) but {onto}..HEAD holds {}; refusing a plan that would drop or add commits",
-            steps.len(),
+            commit_step_count,
             range.len()
         )
         .into());
     }
     let mut planned = std::collections::HashSet::new();
-    for step in steps {
+    let mut resolved = std::collections::HashMap::with_capacity(commit_step_count);
+    for (idx, step) in steps.iter().enumerate() {
+        if matches!(step.action, RebaseActionKind::Exec(_)) {
+            continue;
+        }
         let oid = git_text(
             repo,
             &[
@@ -4446,33 +4504,42 @@ fn require_plan_covers_range(
             )
             .into());
         }
-        if !planned.insert(oid) {
+        if !planned.insert(oid.clone()) {
             return Err(format!(
                 "Rebase step {} appears more than once in the plan",
                 step.commit_id
             )
             .into());
         }
+        resolved.insert(idx, oid);
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Refuses a plan in which a squash or fixup has no kept commit before it, as
-/// git does ("cannot 'squash' without a previous commit"). A dropped step is
-/// not a commit to fold into: with only drops ahead of it the fold would amend
-/// the onto commit itself and `branch -f` would then move the branch onto that
-/// rewritten copy of the base. Pick and reword keep a commit; drop does not.
-fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
+/// git does ("cannot 'squash' without a previous commit"), or an `exec` step
+/// carries an empty or multi-line command. Pick, edit, and reword keep a
+/// commit; drop and exec do not.
+pub(crate) fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
     let mut has_kept_commit = false;
     for step in steps {
-        let folds_into_previous = match step.action {
-            RebaseActionKind::Squash => Some("squash"),
+        let folds_into_previous = match &step.action {
+            RebaseActionKind::Squash(_) => Some("squash"),
             RebaseActionKind::Fixup => Some("fixup"),
-            RebaseActionKind::Pick | RebaseActionKind::Reword(_) => {
+            RebaseActionKind::Pick | RebaseActionKind::Edit | RebaseActionKind::Reword(_) => {
                 has_kept_commit = true;
                 None
             }
             RebaseActionKind::Drop => None,
+            RebaseActionKind::Exec(cmd) => {
+                if cmd.trim().is_empty() {
+                    return Err("Rebase exec step requires a non-empty command".into());
+                }
+                if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+                    return Err("Rebase exec command must be a single line".into());
+                }
+                None
+            }
         };
         if let Some(verb) = folds_into_previous {
             if !has_kept_commit {
@@ -4496,6 +4563,7 @@ fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
 /// HEAD failed), an explicit clause names the failure and the true end-state,
 /// so a locked index or full disk can never hide behind the primary error.
 /// Pure: no git, fully unit-testable.
+#[cfg(test)]
 fn combine_step_failure_with_recovery(
     step_error: &str,
     abort_result: Option<&Result<(), CommandError>>, // None when no cherry-pick was in progress
@@ -7429,7 +7497,7 @@ mod tests {
                     action: RebaseActionKind::Pick,
                 }],
             )
-            .map(|()| String::new()),
+            .map(|_| String::new()),
         );
         assert_eq!(
             refs_snapshot(dir.path()),
@@ -8286,16 +8354,16 @@ mod tests {
             },
             RebaseStep {
                 commit_id: _c_b.clone(),
-                action: RebaseActionKind::Squash,
+                action: RebaseActionKind::Squash(None),
             },
         ];
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("pick+squash sequence should succeed");
 
         let msg = head_message(&dir);
-        assert_eq!(
-            msg, "add feature A\n\nbody of A",
-            "squash must fold into the picked commit without replacing its message"
+        assert!(
+            msg.contains("add feature A\n\nbody of A") && msg.contains("add feature B"),
+            "native squash must preserve the first commit's message and combine the squashed commit's message, got: {msg:?}"
         );
     }
 
@@ -9064,7 +9132,7 @@ mod tests {
         let (dir, base, commits) = feature_ahead_of_main(20);
         let mut steps = picks(&commits);
         steps[5].action = RebaseActionKind::Drop;
-        steps[7].action = RebaseActionKind::Squash;
+        steps[7].action = RebaseActionKind::Squash(None);
 
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("a plan naming all 20 commits is applied");
@@ -9207,7 +9275,7 @@ mod tests {
             &base,
             &[RebaseStep {
                 commit_id: c_a.clone(),
-                action: RebaseActionKind::Squash,
+                action: RebaseActionKind::Squash(None),
             }],
         )
         .expect_err("first-step squash must be refused");
@@ -9264,7 +9332,7 @@ mod tests {
             steps.push(RebaseStep {
                 commit_id: last,
                 action: if action_name == "squash" {
-                    RebaseActionKind::Squash
+                    RebaseActionKind::Squash(None)
                 } else {
                     RebaseActionKind::Fixup
                 },
@@ -9302,12 +9370,16 @@ mod tests {
             },
             RebaseStep {
                 commit_id: c_c,
-                action: RebaseActionKind::Squash,
+                action: RebaseActionKind::Squash(None),
             },
         ];
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("pick, drop, squash folds into the pick");
-        assert_eq!(head_message(&dir), "kept A");
+        let msg = head_message(&dir);
+        assert!(
+            msg.contains("kept A") && msg.contains("folded C"),
+            "native squash across drop must keep A and fold C's message, got: {msg:?}"
+        );
         let count = git_text(
             dir.path(),
             &["rev-list", "--count", &format!("{base}..HEAD")],
@@ -9316,6 +9388,339 @@ mod tests {
         assert_eq!(count.trim(), "1", "one commit above the base");
         assert!(dir.path().join("c.txt").exists());
         assert!(!dir.path().join("d.txt").exists());
+    }
+
+    #[test]
+    fn list_rebase_commits_returns_full_uncapped_range_oldest_first_and_refuses_merges() {
+        let (dir, _base, commits) = feature_ahead_of_main(30);
+        let listed = GitWriter::list_rebase_commits(dir.path().to_str().unwrap(), "main")
+            .expect("30 commits should list without a 12-commit cap");
+        assert_eq!(listed.len(), 30);
+        assert_eq!(
+            listed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            commits.iter().map(String::as_str).collect::<Vec<_>>(),
+            "commits must be returned oldest-first"
+        );
+        assert_eq!(listed[0].summary, "feature 00");
+        assert_eq!(listed[29].summary, "feature 29");
+
+        // Adding a merge commit in main..HEAD must be refused.
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side", "main"]);
+        write_commit(&dir, "side.txt", "s\n", "side work");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "feature"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge side",
+                "side",
+            ],
+        );
+        let err = GitWriter::list_rebase_commits(dir.path().to_str().unwrap(), "main")
+            .expect_err("range with a merge commit must be refused");
+        assert!(err.message().contains("merge"), "{}", err.message());
+    }
+
+    #[test]
+    fn rebase_pauses_on_conflict_and_continues_via_repo_op() {
+        let dir = init_repo_with_commit();
+        let base = write_commit(&dir, "shared.txt", "base\n", "base commit");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        let c1 = write_commit(&dir, "shared.txt", "feature change\n", "feature edit");
+        let c2 = write_commit(&dir, "extra.txt", "extra\n", "extra file");
+        // Advance main with a conflicting edit on shared.txt.
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        let _main_tip = write_commit(&dir, "shared.txt", "main change\n", "main edit");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "feature"]);
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            "main",
+            &[
+                RebaseStep {
+                    commit_id: c1,
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: c2,
+                    action: RebaseActionKind::Pick,
+                },
+            ],
+        )
+        .expect("conflicted rebase must pause cleanly instead of rolling back");
+        assert_eq!(outcome, RebaseOutcome::Paused);
+        let _ = base;
+
+        let op = crate::engine::repo_op::detect(dir.path())
+            .expect("detect must succeed")
+            .expect("rebase operation must be detected while paused");
+        assert_eq!(op.kind, crate::engine::repo_op::OperationKind::Rebase);
+        assert_eq!(
+            op.pause_reason,
+            Some(crate::engine::repo_op::RebasePauseReason::Conflict)
+        );
+        assert!(
+            op.conflicted_paths.iter().any(|f| f == "shared.txt"),
+            "expected shared.txt in conflicted_paths, got {:?}",
+            op.conflicted_paths
+        );
+
+        // Resolve conflict and continue via repo_op.
+        std::fs::write(dir.path().join("shared.txt"), "resolved\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "shared.txt"]);
+        crate::engine::repo_op::run_action_with(
+            dir.path().to_str().unwrap(),
+            crate::engine::repo_op::OperationAction::Continue,
+            |_| Ok(()),
+        )
+        .expect("continue after resolving conflict must succeed");
+
+        assert!(
+            crate::engine::repo_op::detect(dir.path())
+                .expect("detect must succeed")
+                .is_none(),
+            "rebase must be complete after continue"
+        );
+        let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "feature");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "resolved\n"
+        );
+        assert!(dir.path().join("extra.txt").exists());
+    }
+
+    #[test]
+    fn rebase_pauses_on_edit_with_zero_conflicts_and_continues_after_amend() {
+        let (dir, base, commits) = feature_ahead_of_main(2);
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: commits[0].clone(),
+                    action: RebaseActionKind::Edit,
+                },
+                RebaseStep {
+                    commit_id: commits[1].clone(),
+                    action: RebaseActionKind::Pick,
+                },
+            ],
+        )
+        .expect("edit step should pause cleanly");
+        assert_eq!(outcome, RebaseOutcome::Paused);
+
+        let op = crate::engine::repo_op::detect(dir.path())
+            .expect("detect must succeed")
+            .expect("edit pause must be detected by repo_op");
+        assert_eq!(op.kind, crate::engine::repo_op::OperationKind::Rebase);
+        assert_eq!(
+            op.pause_reason,
+            Some(crate::engine::repo_op::RebasePauseReason::Edit)
+        );
+        assert!(op.conflicted_paths.is_empty());
+
+        // Amend the paused commit, then continue.
+        std::fs::write(dir.path().join("amended.txt"), "amended\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "amended.txt"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--amend",
+                "--no-edit",
+            ],
+        );
+
+        crate::engine::repo_op::run_action_with(
+            dir.path().to_str().unwrap(),
+            crate::engine::repo_op::OperationAction::Continue,
+            |_| Ok(()),
+        )
+        .expect("continue after amend must complete");
+
+        assert!(crate::engine::repo_op::detect(dir.path())
+            .expect("detect must succeed")
+            .is_none());
+        let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "feature");
+        assert!(dir.path().join("amended.txt").exists());
+        assert!(dir.path().join("f01.txt").exists());
+    }
+
+    #[test]
+    fn rebase_exec_step_runs_and_pauses_on_failure_with_exec_failed_reason() {
+        // Passing exec step completes cleanly.
+        let (dir, base, commits) = feature_ahead_of_main(2);
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: commits[0].clone(),
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: String::new(),
+                    action: RebaseActionKind::Exec("echo ran > exec_marker.txt".into()),
+                },
+                RebaseStep {
+                    commit_id: commits[1].clone(),
+                    action: RebaseActionKind::Pick,
+                },
+            ],
+        )
+        .expect("passing exec step should succeed");
+        assert_eq!(outcome, RebaseOutcome::Completed);
+        assert!(dir.path().join("exec_marker.txt").exists());
+
+        // Failing exec step pauses with ExecFailed and recovers on Abort.
+        let (dir2, base2, commits2) = feature_ahead_of_main(2);
+        let original_tip = head_oid(&dir2);
+        let outcome2 = GitWriter::execute_rebase_sequence(
+            dir2.path().to_str().unwrap(),
+            &base2,
+            &[
+                RebaseStep {
+                    commit_id: commits2[0].clone(),
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: String::new(),
+                    action: RebaseActionKind::Exec("exit 1".into()),
+                },
+                RebaseStep {
+                    commit_id: commits2[1].clone(),
+                    action: RebaseActionKind::Pick,
+                },
+            ],
+        )
+        .expect("failing exec step should pause cleanly");
+        assert_eq!(outcome2, RebaseOutcome::Paused);
+
+        let op = crate::engine::repo_op::detect(dir2.path())
+            .expect("detect must succeed")
+            .expect("failed exec pause must be detected");
+        assert_eq!(op.kind, crate::engine::repo_op::OperationKind::Rebase);
+        assert_eq!(
+            op.pause_reason,
+            Some(crate::engine::repo_op::RebasePauseReason::ExecFailed)
+        );
+        assert!(op.conflicted_paths.is_empty());
+
+        crate::engine::repo_op::run_action_with(
+            dir2.path().to_str().unwrap(),
+            crate::engine::repo_op::OperationAction::Abort,
+            |_| Ok(()),
+        )
+        .expect("aborting failed exec rebase must restore original tip");
+        assert!(crate::engine::repo_op::detect(dir2.path())
+            .expect("detect must succeed")
+            .is_none());
+        assert_eq!(head_oid(&dir2), original_tip);
+    }
+
+    #[test]
+    fn rebase_custom_squash_message_applies_directly_and_after_conflict_pause() {
+        // Direct custom squash message.
+        let dir = init_repo_with_commit();
+        let base = write_commit(&dir, "a.txt", "a\n", "base");
+        let c1 = write_commit(&dir, "b.txt", "b\n", "first");
+        let c2 = write_commit(&dir, "c.txt", "c\n", "second");
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[
+                RebaseStep {
+                    commit_id: c1,
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: c2,
+                    action: RebaseActionKind::Squash(Some(
+                        "Custom combined subject\n\nCustom body".into(),
+                    )),
+                },
+            ],
+        )
+        .expect("custom squash message should complete");
+        assert_eq!(outcome, RebaseOutcome::Completed);
+        assert_eq!(head_message(&dir), "Custom combined subject\n\nCustom body");
+
+        // Custom squash message surviving an earlier conflict pause + continue.
+        let dir2 = init_repo_with_commit();
+        let _base2 = write_commit(&dir2, "shared.txt", "base\n", "base");
+        crate::test_support::git_in(dir2.path(), &["checkout", "-q", "-b", "feature"]);
+        let f1 = write_commit(&dir2, "shared.txt", "feature\n", "conflicting first");
+        let f2 = write_commit(&dir2, "p.txt", "p\n", "keep second");
+        let f3 = write_commit(&dir2, "q.txt", "q\n", "squash third");
+        crate::test_support::git_in(dir2.path(), &["checkout", "-q", "main"]);
+        let _m = write_commit(&dir2, "shared.txt", "main\n", "main edit");
+        crate::test_support::git_in(dir2.path(), &["checkout", "-q", "feature"]);
+
+        let outcome2 = GitWriter::execute_rebase_sequence(
+            dir2.path().to_str().unwrap(),
+            "main",
+            &[
+                RebaseStep {
+                    commit_id: f1,
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: f2,
+                    action: RebaseActionKind::Pick,
+                },
+                RebaseStep {
+                    commit_id: f3,
+                    action: RebaseActionKind::Squash(Some("Post-conflict custom squash".into())),
+                },
+            ],
+        )
+        .expect("conflicted rebase with later custom squash must pause");
+        assert_eq!(outcome2, RebaseOutcome::Paused);
+
+        std::fs::write(dir2.path().join("shared.txt"), "resolved\n").unwrap();
+        crate::test_support::git_in(dir2.path(), &["add", "shared.txt"]);
+        crate::engine::repo_op::run_action_with(
+            dir2.path().to_str().unwrap(),
+            crate::engine::repo_op::OperationAction::Continue,
+            |_| Ok(()),
+        )
+        .expect("continue must apply queued custom squash message");
+
+        assert!(crate::engine::repo_op::detect(dir2.path())
+            .expect("detect must succeed")
+            .is_none());
+        assert_eq!(head_message(&dir2), "Post-conflict custom squash");
+    }
+
+    #[test]
+    fn rebase_reword_preserves_original_body() {
+        let dir = init_repo_with_commit();
+        let base = write_commit(&dir, "a.txt", "a\n", "base");
+        let c1 = write_commit(&dir, "b.txt", "b\n", "old subject\n\noriginal body line");
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[RebaseStep {
+                commit_id: c1,
+                action: RebaseActionKind::Reword("new subject".into()),
+            }],
+        )
+        .expect("reword should complete");
+        assert_eq!(outcome, RebaseOutcome::Completed);
+        assert_eq!(head_message(&dir), "new subject\n\noriginal body line");
     }
 
     /// Pure-message tests for rebase recovery reporting: the step error always

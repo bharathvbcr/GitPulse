@@ -41,6 +41,16 @@ use std::io;
 use waylode_lib::hooks::{self, HELP_FLAGS, IDENTITY_FLAGS, SUBCOMMANDS};
 
 fn main() {
+    // Non-interactive Git rebase editor helper (`GIT_SEQUENCE_EDITOR` /
+    // `GIT_EDITOR`), also supported here so headless builds without the GUI
+    // binary can drive native `git rebase -i`.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--rebase-editor")
+    {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        std::process::exit(waylode_lib::engine::rebase_editor::run_cli(&rest));
+    }
     // A hook runs git for the user's own agent, so it spends the per-user
     // spawn budget the app and the agent servers spend. First, before any
     // spawn builds the gate; this only records the choice and blocks on nothing.
