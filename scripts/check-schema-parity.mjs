@@ -475,8 +475,13 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
   }
 }
 
-/** The contract Manvi owns and GitPulse copies, relative to either checkout. */
+/** The contracts Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
+export const MANVI_CONTRACTS = Object.freeze([
+  { reader: "Waylode copy of Manvi's serve contract", rel: SERVE_CONTRACT },
+  { reader: "Waylode copy of Manvi's cli.version contract", rel: path.join("contracts", "cli.version.schema.json") },
+  { reader: "Waylode copy of Manvi's cli.use contract", rel: path.join("contracts", "cli.use.schema.json") },
+]);
 
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
@@ -486,16 +491,22 @@ export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
  * @param {string} reader
  * @param {string} copy GitPulse's file
  * @param {string | null} ownerCheckout the owning app's checkout, or null when not found
+ * @param {string} [contractRel]
+ * @param {{ strict?: boolean }} [opts]
  * @returns {Row}
  */
-export function contractRow(reader, copy, ownerCheckout) {
-  if (ownerCheckout === null) return { reader, verdict: "absent", detail: "no owner checkout found" };
-  const owned = path.join(ownerCheckout, SERVE_CONTRACT);
+export function contractRow(reader, copy, ownerCheckout, contractRel = SERVE_CONTRACT, opts = {}) {
+  if (ownerCheckout === null) {
+    return opts.strict
+      ? { reader, verdict: "unverifiable", detail: "no owner checkout found (--strict)" }
+      : { reader, verdict: "absent", detail: "no owner checkout found" };
+  }
+  const owned = path.join(ownerCheckout, contractRel);
   if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
   if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
   return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
-    : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+    : { reader, verdict: "stale", detail: `differs from ${owned}; re-vendor via scripts/vendor-crates.mjs --contracts` };
 }
 
 /**
@@ -645,10 +656,10 @@ function checkout(name, override) {
 }
 
 /**
- * @param {{ app: string, timeoutMs: number, env?: NodeJS.ProcessEnv }} options
+ * @param {{ app: string, timeoutMs: number, strict?: boolean, env?: NodeJS.ProcessEnv }} options
  * @returns {Promise<{ owner: Required<Schemas> | null, ownerError: string | null, devcouncil: string | null, rows: Row[] }>}
  */
-export async function collect({ app, timeoutMs, env = process.env }) {
+export async function collect({ app, timeoutMs, strict = false, env = process.env }) {
   const devcouncil = checkout("DevCouncil", env.WAYLODE_DEVCOUNCIL_ROOT ?? env.GITPULSE_DEVCOUNCIL_ROOT);
   if (devcouncil === null) {
     return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, rows: [] };
@@ -713,11 +724,18 @@ export async function collect({ app, timeoutMs, env = process.env }) {
     ));
   }
   const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
-  readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
+  const manviPinRow = pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin);
+  if (strict && manviPinRow.absent) {
+    readings.push({ reader: manviPinRow.reader, keys: manviPinRow.keys, error: "no Manvi checkout found (--strict)" });
+  } else {
+    readings.push(manviPinRow);
+  }
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
 
   const rows = readings.map((reading) => judge(owner, reading));
-  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  for (const contract of MANVI_CONTRACTS) {
+    rows.push(contractRow(contract.reader, path.join(REPO_ROOT, contract.rel), manvi, contract.rel, { strict }));
+  }
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }
@@ -729,6 +747,7 @@ export function usage() {
     flags: [
       { flag: "--app <path>", description: "The Waylode.app bundle to ask (default /Applications/Waylode.app)" },
       { flag: "--timeout <ms>", description: `Per-server handshake budget (default ${DEFAULT_TIMEOUT_MS})` },
+      { flag: "--strict", description: "Treat absent owner checkouts (DevCouncil, Manvi) as failures" },
       { flag: "--json", description: "Machine-readable result" },
       { flag: "--help, -h", description: "Show this message" },
     ],
@@ -738,22 +757,24 @@ export function usage() {
 
 /**
  * @param {string[]} argv
- * @returns {{ app: string, timeoutMs: number, json: boolean } | { error: string }}
+ * @returns {{ app: string, timeoutMs: number, json: boolean, strict?: boolean } | { error: string }}
  */
 export function parseArgs(argv) {
   let app = "/Applications/Waylode.app";
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let json = false;
+  let strict = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") json = true;
+    else if (arg === "--strict") strict = true;
     else if (arg === "--app" && argv[i + 1]) app = argv[++i];
     else if (arg === "--timeout" && argv[i + 1]) {
       timeoutMs = Number(argv[++i]);
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return { error: "--timeout takes a positive whole number of milliseconds" };
     } else return { error: `unknown option ${JSON.stringify(arg)}` };
   }
-  return { app, timeoutMs, json };
+  return strict ? { app, timeoutMs, json, strict } : { app, timeoutMs, json };
 }
 
 /** @param {string[]} argv */

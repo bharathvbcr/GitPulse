@@ -42,6 +42,62 @@ jobs:
   # worktree crate tests, and the descriptor-inheritance burst):
   # scripts/check-workflows.test.ts and scripts/ci-shards-contract.test.ts pin
   # those constraints for the fixture timeouts they prevent.
+  contract-parity:
+    name: Contract Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check out DevCouncil at DEVMAP_REV
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/parity/DevCouncil"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/DevCouncil.git "$src"
+          git -C "$src" checkout --quiet "$DEVMAP_REV"
+
+      - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/parity/Manvi"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          git -C "$src" checkout --quiet "$MANVI_REV"
+
+      - name: Schema & Contract Parity (--strict)
+        if: ${{ !cancelled() }}
+        env:
+          GITPULSE_DEVCOUNCIL_ROOT: ${{ runner.temp }}/parity/DevCouncil
+          GITPULSE_MANVI_ROOT: ${{ runner.temp }}/parity/Manvi
+        run: node scripts/check-schema-parity.mjs --strict
+
+      - name: Contract Test Suites (Vitest)
+        if: ${{ !cancelled() }}
+        env:
+          CI: "true"
+          GITPULSE_DEVCOUNCIL_ROOT: ${{ runner.temp }}/parity/DevCouncil
+          GITPULSE_MANVI_ROOT: ${{ runner.temp }}/parity/Manvi
+        run: bunx vitest run scripts/verdict-contract.test.ts scripts/serve-ops-contract.test.ts scripts/cli-schema-contract.test.ts scripts/check-schema-parity.test.ts
+
   frontend:
     name: Frontend (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -137,8 +193,19 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=4096
         run: bun run check
 
+      - name: Check out Manvi at MANVI_REV for Contract Tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/manvi-src/Manvi"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          git -C "$src" checkout --quiet "$MANVI_REV"
+
       - name: Frontend Unit Tests (Vitest)
         if: ${{ !cancelled() }}
+        env:
+          GITPULSE_MANVI_ROOT: ${{ runner.temp }}/manvi-src/Manvi
         run: bun run test
 
       # Run due-date, quick-add, pulse, and commit-cadence suites across

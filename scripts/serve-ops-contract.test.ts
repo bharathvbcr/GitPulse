@@ -229,9 +229,18 @@ describe("the serve contract", () => {
   });
 
   it("matches Manvi's copy when Manvi is checked out beside this repo", () => {
-    const roots = [process.env.GITPULSE_MANVI_ROOT, path.resolve(REPO, "..", "Manvi"), path.resolve(REPO, "..", "..", "..", "..", "Manvi")];
+    const roots = process.env.GITPULSE_MANVI_ROOT
+      ? [process.env.GITPULSE_MANVI_ROOT]
+      : [path.resolve(REPO, "..", "Manvi"), path.resolve(REPO, "..", "..", "..", "..", "Manvi")];
     const manvi = roots.find((root) => root && existsSync(path.join(root, "contracts", "serve.ops.schema.json")));
-    if (!manvi) return; // not checked out: nothing to compare, and the checks below still run
+    if (!manvi) {
+      if (process.env.CI === "true") {
+        expect.fail(
+          "Manvi checkout not found under CI=true: set GITPULSE_MANVI_ROOT or check out Manvi beside this repo",
+        );
+      }
+      return; // not checked out: nothing to compare, and the checks below still run
+    }
     expect(read("contracts", "serve.ops.schema.json")).toBe(readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"));
   });
 });

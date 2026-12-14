@@ -389,6 +389,18 @@ describe("contractRow", () => {
     const { copy, owner } = fixture("{}\n", null);
     expect(contractRow("serve", copy, owner).verdict).toBe("unverifiable");
     expect(contractRow("serve", copy, null).verdict).toBe("absent");
+    expect(contractRow("serve", copy, null, SERVE_CONTRACT, { strict: true }).verdict).toBe("unverifiable");
+  });
+});
+
+describe("parseArgs --strict", () => {
+  it("parses --strict flag", () => {
+    expect(parseArgs(["--strict"])).toEqual({
+      app: "/Applications/Waylode.app",
+      timeoutMs: 10_000,
+      json: false,
+      strict: true,
+    });
   });
 });
 

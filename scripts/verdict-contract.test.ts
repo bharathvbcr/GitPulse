@@ -27,20 +27,42 @@ const store = readFileSync(new URL("../src/lib/stores/harnessStore.ts", import.m
 
 describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
+  const manifest = JSON.parse(readFileSync(contractsUrl("MANIFEST.json"), "utf8")) as {
+    owners: Record<string, { path: string; commit: string }>;
+    files: Record<string, { owner: string; sha256: string }>;
+  };
 
-  it("records a checksum for every tracked contract file", () => {
-    expect(recorded.length).toBe(5);
+  it("records a checksum for every tracked contract file in MANIFEST.json", () => {
+    expect(Object.keys(manifest.owners).sort()).toEqual(["DevCouncil", "Manvi"]);
+    for (const [owner, meta] of Object.entries(manifest.owners)) {
+      expect(meta.path, `manifest owner ${owner} path`).toBeTruthy();
+      expect(meta.commit, `manifest owner ${owner} commit`).toMatch(/^[0-9a-f]{40}$/);
+    }
+    const checksumNames = recorded.map((line) => line.split(/\s{2,}/)[1]).sort();
+    const manifestNames = Object.keys(manifest.files).sort();
+    expect(checksumNames).toEqual(manifestNames);
+    expect(recorded.length).toBeGreaterThanOrEqual(8);
   });
 
   for (const line of recorded) {
     const [want, name] = line.split(/\s{2,}/);
-    it(`${name} matches its recorded checksum`, () => {
+    it(`${name} matches its recorded checksum and MANIFEST.json entry`, () => {
+      const entry = manifest.files[name];
+      expect(entry, `contracts/${name} is missing from contracts/MANIFEST.json`).toBeDefined();
+      expect(
+        manifest.owners[entry.owner],
+        `contracts/${name} names unknown owner ${entry.owner}`,
+      ).toBeDefined();
+      expect(
+        entry.sha256,
+        `contracts/MANIFEST.json hash for ${name} disagrees with contracts/CHECKSUMS`,
+      ).toBe(want);
       const actual = createHash("sha256")
         .update(readFileSync(contractsUrl(name)))
         .digest("hex");
       expect(
         actual,
-        `contracts/${name} differs from the canonical copy in DevCouncil. ` +
+        `contracts/${name} differs from the canonical copy in ${entry.owner}. ` +
           `Contracts are edited at their source and re-vendored, never patched here.`,
       ).toBe(want);
     });

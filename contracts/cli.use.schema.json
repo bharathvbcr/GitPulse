@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://manvi.local/contracts/cli.use.schema.json",
+  "title": "manvi use --json",
+  "description": "Generated from useStatus in manvi/cmd/manvi/use.go by TestCLIUseSchemaMatchesGoTypeAndRealOutput; regenerate with MANVI_UPDATE_CONTRACT=1. Additive-only contract.",
+  "type": "object",
+  "required": [
+    "bedrock",
+    "cloud",
+    "local",
+    "mode",
+    "model",
+    "model_from",
+    "provider",
+    "provider_from",
+    "shadowed_by",
+    "user_config",
+    "warnings"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "bedrock": {
+      "type": "object",
+      "required": [
+        "model",
+        "model_from",
+        "region",
+        "region_from"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "model_from": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "region_from": {
+          "type": "string"
+        }
+      }
+    },
+    "cloud": {
+      "type": "object",
+      "required": [
+        "model",
+        "model_from"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "model_from": {
+          "type": "string"
+        }
+      }
+    },
+    "local": {
+      "type": "object",
+      "required": [
+        "base_url",
+        "base_url_from",
+        "model",
+        "model_from"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "type": "string"
+        },
+        "base_url_from": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "model_from": {
+          "type": "string"
+        }
+      }
+    },
+    "mode": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "model_from": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "provider_from": {
+      "type": "string"
+    },
+    "shadowed_by": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "user_config": {
+      "type": "string"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

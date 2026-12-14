@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://manvi.local/contracts/cli.version.schema.json",
+  "title": "manvi version --json",
+  "description": "Generated from versionReport in manvi/cmd/manvi/version.go by TestCLIVersionSchemaMatchesGoTypeAndRealOutput; regenerate with MANVI_UPDATE_CONTRACT=1. Additive-only contract.",
+  "type": "object",
+  "required": [
+    "accepts_credential_fd",
+    "go",
+    "name",
+    "platform",
+    "withheld_provider_env",
+    "withholds_provider_credentials"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "accepts_credential_fd": {
+      "type": "integer"
+    },
+    "committed": {
+      "type": "string"
+    },
+    "go": {
+      "type": "string"
+    },
+    "module": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "platform": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "tree_state": {
+      "type": "string"
+    },
+    "update_check": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "current": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "latest": {
+          "type": "string"
+        },
+        "skipped_tags": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "version": {
+      "type": "string"
+    },
+    "version_from": {
+      "type": "string"
+    },
+    "withheld_provider_env": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "withholds_provider_credentials": {
+      "type": "boolean"
+    }
+  }
+}

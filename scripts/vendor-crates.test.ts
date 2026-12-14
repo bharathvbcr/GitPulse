@@ -56,7 +56,7 @@ async function fixture() {
   const manifest = path.join(root, "src-tauri/vendored/VENDOR.json");
   writeFileSync(manifest, '{"crates":[]}');
   const cli = await loadCli(root);
-  const env = { GITPULSE_ALLOW_DRIFT: "0", GITPULSE_DEVCOUNCIL_ROOT: upstream, GITPULSE_MARKDEV_ROOT: "/missing" };
+  const env = { GITPULSE_ALLOW_DRIFT: "0", GITPULSE_DEVCOUNCIL_ROOT: upstream, GITPULSE_MARKDEV_ROOT: "/missing", GITPULSE_MANVI_ROOT: "/missing" };
   const runWith = (over: Record<string, string>, ...args: string[]) => invoke(cli, [...args, "--json"], { ...env, ...over });
   const run = (...args: string[]) => runWith({}, ...args);
   const initial = run("--crate=dc-redact");
@@ -452,5 +452,44 @@ it("keeps the recorded contracts through a scoped crate refresh", async () => {
     writeFileSync(path.join(f.upstream, "rust/dc-redact/src/lib.rs"), "pub const VALUE: u8 = 8;\n");
     expect(f.run("--crate=dc-redact").status).toBe(0);
     expect(JSON.parse(readFileSync(f.manifest, "utf8")).contracts).toEqual(before);
+  } finally { f.cleanup(); }
+});
+
+it("vendors both DevCouncil and Manvi contracts, generates MANIFEST.json and CHECKSUMS, and detects Manvi drift", async () => {
+  const f = await withContracts();
+  try {
+    const manvi = path.join(f.root, "manvi");
+    mkdirSync(path.join(manvi, "contracts"), { recursive: true });
+    writeFileSync(path.join(manvi, "contracts/serve.ops.schema.json"), '{"protocol":1}\n');
+    writeFileSync(path.join(manvi, "contracts/cli.version.schema.json"), '{"title":"version"}\n');
+    writeFileSync(path.join(manvi, "contracts/cli.use.schema.json"), '{"title":"use"}\n');
+
+    const vendored = f.runWith({ GITPULSE_MANVI_ROOT: manvi }, "--contracts");
+    expect(vendored.status, vendored.stderr).toBe(0);
+
+    const manifest = JSON.parse(readFileSync(path.join(f.contracts, "MANIFEST.json"), "utf8"));
+    expect(Object.keys(manifest.owners).sort()).toEqual(["DevCouncil", "Manvi"]);
+    expect(Object.keys(manifest.files).sort()).toEqual([
+      "cli.use.schema.json",
+      "cli.version.schema.json",
+      "serve.ops.schema.json",
+      "verdict.schema.json",
+    ]);
+    expect(manifest.files["verdict.schema.json"].owner).toBe("DevCouncil");
+    expect(manifest.files["serve.ops.schema.json"].owner).toBe("Manvi");
+    expect(manifest.files["cli.version.schema.json"].owner).toBe("Manvi");
+    expect(manifest.files["cli.use.schema.json"].owner).toBe("Manvi");
+
+    const checksums = readFileSync(path.join(f.contracts, "CHECKSUMS"), "utf8").trim().split("\n");
+    expect(checksums.length).toBe(4);
+
+    const clean = f.runWith({ GITPULSE_MANVI_ROOT: manvi }, "--check");
+    expect(clean.status, clean.stderr).toBe(0);
+
+    writeFileSync(path.join(manvi, "contracts/cli.version.schema.json"), '{"title":"version-v2"}\n');
+    const drifted = f.runWith({ GITPULSE_MANVI_ROOT: manvi }, "--check");
+    expect(drifted.status, drifted.stderr).toBe(1);
+    const manviEntry = JSON.parse(drifted.stdout).crates.find((c: { name: string }) => c.name === "manvi-contracts");
+    expect(manviEntry).toMatchObject({ edited: [], upstream: "drifted", drifted: ["cli.version.schema.json"] });
   } finally { f.cleanup(); }
 });
