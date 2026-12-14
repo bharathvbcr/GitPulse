@@ -1011,12 +1011,14 @@ jobs:
   # the complete set. release-state.mjs attest replaces its own earlier
   # uploads on a rerun and never touches an installer.
   attest:
-    name: Checksums & SBOMs
+    name: Checksums, SBOMs & Attestations
     needs: [preflight, tests, prepare, release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -1048,6 +1050,9 @@ jobs:
         with:
           tool: cargo-cyclonedx@0.5.9
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       # Syft reads installed node_modules only with the installed-package
       # cataloger; bun.lock alone yields the direct dependencies and misses
       # the bundled runtime. Scripts are not needed to describe packages.
@@ -1075,12 +1080,18 @@ jobs:
           git diff --exit-code -- src-tauri/Cargo.lock
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
 
-      - name: Upload Checksums And SBOMs To The Draft
+      - name: Sign And Upload Checksums And SBOMs To The Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256
         run: node scripts/release-state.mjs attest
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/attest-subjects.sha256
 
   verify:
     name: Verify Release Completeness
