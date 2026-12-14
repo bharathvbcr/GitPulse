@@ -8,6 +8,7 @@
  * merge or cherry-pick, so the attempt's Merge button meets it like any other.
  */
 import { invoke } from "../ipc/invoke";
+import type { ByokPreReviewRequest, PreReviewReport } from "../github/types";
 
 export type ReviewDecision = "approve" | "request_changes" | "deny" | "merge_unreviewed";
 
@@ -37,9 +38,44 @@ export function readAttemptReview(runId: string): Promise<AttemptReview> {
 }
 
 /** `merge_unreviewed` needs a note: the store refuses an override without one. */
-export function recordAttemptReview(runId: string, decision: ReviewDecision, note: string): Promise<AttemptReview> {
+export function recordAttemptReview(
+  runId: string,
+  decision: ReviewDecision,
+  note: string,
+  preReview?: PreReviewReport | null,
+): Promise<AttemptReview> {
   const trimmed = note.trim();
-  return invoke<AttemptReview>("cmd_attempt_review_record", { runId, decision, note: trimmed ? trimmed : null });
+  const args: Record<string, unknown> = {
+    runId,
+    decision,
+    note: trimmed ? trimmed : null,
+  };
+  if (preReview) {
+    args.preReview = preReview;
+  }
+  return invoke<AttemptReview>("cmd_attempt_review_record", args);
+}
+
+/** Runs Tier 1 deterministic pre-review offline with zero model calls. */
+export function runAttemptPreReviewScan(input: {
+  branch: string;
+  baseOid: string;
+  headOid: string;
+  diffText: string;
+  repoPath?: string;
+}): Promise<PreReviewReport> {
+  return invoke<PreReviewReport>("cmd_pre_review_scan", {
+    branch: input.branch,
+    baseOid: input.baseOid,
+    headOid: input.headOid,
+    diffText: input.diffText,
+    repoPath: input.repoPath ?? null,
+  });
+}
+
+/** Runs Tier 1 deterministic + optional Tier 2 read-only BYOK inspect pre-review. */
+export function runAttemptByokPreReview(request: ByokPreReviewRequest): Promise<PreReviewReport> {
+  return invoke<PreReviewReport>("cmd_pre_review_byok_run", { request });
 }
 
 export function setReviewGate(repoPath: string, enabled: boolean): Promise<void> {

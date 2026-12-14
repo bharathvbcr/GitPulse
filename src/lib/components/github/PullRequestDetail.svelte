@@ -14,7 +14,7 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { verdictLabel, type AiStatus } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -22,9 +22,24 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrGateLocalReport,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PreReviewReport,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PrGateTab from "./PrGateTab.svelte";
+  import { splitUnifiedPatch } from "../../diff/unifiedPatch";
+  import { getImpactLayeredMany } from "../../codeintel/client";
+  import {
+    composeLayeredImpacts,
+    emptyComposedBlast,
+    type ComposedBlastRadius,
+  } from "../../codeintel/blastCompose";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,13 +186,70 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "gate">("overview");
+  let blast = $state<ComposedBlastRadius | null>(null);
+  let blastLoading = $state(false);
+  let blastGuard: AsyncGuard | null = null;
+  let gateReport = $state<PrGateLocalReport | null>(null);
+  let gateRunning = $state(false);
+  let gateError = $state<string | null>(null);
+  let gateGuard: AsyncGuard | null = null;
+  let byokReport = $state<PreReviewReport | null>(null);
+  let byokRunning = $state(false);
+  let byokError = $state<string | null>(null);
+  let byokGuard: AsyncGuard | null = null;
+  let byokConfigured = $state(false);
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+
+  const patchFiles = $derived(diff ? splitUnifiedPatch(diff.patch) : []);
+  const changedFilePaths = $derived.by(() => {
+    const seen = new Set<string>();
+    const paths: string[] = [];
+    for (const file of patchFiles) {
+      if (file.path && file.path !== "/dev/null" && !seen.has(file.path)) {
+        seen.add(file.path);
+        paths.push(file.path);
+      }
+    }
+    return paths;
+  });
+
+  const remoteGateCheck = $derived(detail?.pr_gate_checks?.[0] ?? null);
+  const gateChip = $derived.by((): { label: string; tone: string } | null => {
+    if (gateReport) {
+      const degraded =
+        gateReport.exit_code === 2 ||
+        gateReport.outcome === "error" ||
+        !gateReport.binary_available ||
+        gateReport.degraded.length > 0 ||
+        gateReport.blast.degraded.length > 0;
+      if (degraded) return { label: "degraded", tone: "warn" };
+      if (gateReport.outcome === "success" && gateReport.exit_code === 0) {
+        return { label: "pass", tone: "ok" };
+      }
+      if (gateReport.outcome === "failure" || gateReport.exit_code === 1) {
+        return { label: "blocked", tone: "danger" };
+      }
+      return { label: gateReport.outcome || "unknown", tone: "neutral" };
+    }
+    if (remoteGateCheck) {
+      const tone =
+        remoteGateCheck.state === "success"
+          ? "ok"
+          : remoteGateCheck.state === "failure"
+            ? "danger"
+            : remoteGateCheck.state === "error" || remoteGateCheck.state === "unknown"
+              ? "warn"
+              : "neutral";
+      return { label: remoteGateCheck.state, tone };
+    }
+    return null;
+  });
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,21 +307,126 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function loadBlast() {
+    blastGuard?.cancel();
+    const guard = createAsyncGuard();
+    blastGuard = guard;
+    if (changedFilePaths.length === 0) {
+      blast = emptyComposedBlast("no changed files");
+      blastLoading = false;
+      return;
+    }
+    blastLoading = true;
+    try {
+      const impacts = await getImpactLayeredMany(repoPath, changedFilePaths, 800);
+      if (guard.isLive()) {
+        blast = composeLayeredImpacts(impacts, changedFilePaths);
+      }
+    } catch {
+      if (guard.isLive()) {
+        blast = emptyComposedBlast("DevMap index unavailable");
+      }
+    } finally {
+      if (guard.isLive()) blastLoading = false;
+    }
+  }
+
+  async function probeByokAvailability() {
+    try {
+      const status = await invoke<AiStatus>("cmd_ai_status", {});
+      byokConfigured = status?.ready === true;
+    } catch {
+      byokConfigured = false;
+    }
+  }
+
+  async function runPrGate() {
+    if (!detail || gateRunning) return;
+    const baseSha = detail.base_oid ?? "";
+    const headSha = detail.head_oid ?? "";
+    gateGuard?.cancel();
+    const guard = createAsyncGuard();
+    gateGuard = guard;
+    gateRunning = true;
+    gateError = null;
+    try {
+      const result = await invoke<PrGateLocalReport>("cmd_pr_gate_local", {
+        repoPath,
+        baseSha,
+        headSha,
+      });
+      if (guard.isLive()) gateReport = result;
+    } catch (error) {
+      if (guard.isLive()) gateError = failure("run", "local PR Gate", error);
+    } finally {
+      if (guard.isLive()) gateRunning = false;
+    }
+  }
+
+  async function runByokPreReview() {
+    if (!detail || byokRunning) return;
+    byokGuard?.cancel();
+    const guard = createAsyncGuard();
+    byokGuard = guard;
+    byokRunning = true;
+    byokError = null;
+    try {
+      if (!diff) await loadDiff();
+      const blastSummary = blast?.available
+        ? `Changed files: ${changedFilePaths.length}; seeds: ${blast.seeds.length}; layers: ${blast.layers.length}`
+        : undefined;
+      const result = await invoke<PreReviewReport>("cmd_pre_review_byok_run", {
+        request: {
+          branch: detail.head_ref,
+          base_oid: detail.base_oid ?? "",
+          head_oid: detail.head_oid ?? "",
+          diff_text: diff?.patch ?? "",
+          repo_path: repoPath,
+          blast_summary: blastSummary,
+        },
+      });
+      if (guard.isLive()) byokReport = result;
+    } catch (error) {
+      if (guard.isLive()) byokError = failure("run", "read-only AI pre-review", error);
+    } finally {
+      if (guard.isLive()) byokRunning = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "files" | "gate") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+    } else if (tab === "gate") {
+      void probeByokAvailability();
+      void loadDiff().then(() => void loadBlast());
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    blastGuard?.cancel();
+    gateGuard?.cancel();
+    byokGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    blast = null;
+    blastLoading = false;
+    gateReport = null;
+    gateRunning = false;
+    gateError = null;
+    byokReport = null;
+    byokRunning = false;
+    byokError = null;
     return () => {
       diffGuard?.cancel();
+      blastGuard?.cancel();
+      gateGuard?.cancel();
+      byokGuard?.cancel();
     };
   });
 
@@ -316,8 +493,53 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro flex items-center gap-1"
+        aria-selected={activeTab === "gate"}
+        data-active={activeTab === "gate" ? "true" : "false"}
+        data-testid="pr-detail-gate-tab"
+        onclick={() => selectTab("gate")}
+      >
+        {#if macos && activeTab === "gate"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Gate</span>
+        {#if gateChip}
+          <span class="gp-chip" data-tone={gateChip.tone}>{gateChip.label}</span>
+        {/if}
+      </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "gate"}
+      <PrGateTab
+        baseOid={detail.base_oid ?? ""}
+        headOid={detail.head_oid}
+        remoteChecks={detail.pr_gate_checks ?? []}
+        {blast}
+        {blastLoading}
+        changedFileCount={detail.changed_files}
+        report={gateReport}
+        running={gateRunning}
+        runError={gateError}
+        {byokReport}
+        {byokRunning}
+        {byokError}
+        {byokConfigured}
+        {busy}
+        {locked}
+        onRunGate={() => void runPrGate()}
+        onRunByokPreReview={() => void runByokPreReview()}
+        onOpenWorktree={() => void openInWorktree()}
+        onCheckoutInPlace={() => void checkoutInPlace()}
+        onAddComment={addPrComment}
+      />
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}

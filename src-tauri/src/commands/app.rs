@@ -568,23 +568,89 @@ pub async fn cmd_attempt_review(
 
 /// Records a person's decision on an ended attempt's current commit range:
 /// `approve`, `request_changes`, `deny`, or `merge_unreviewed` (which needs a
-/// note saying why).
+/// note saying why). When `pre_review` is attached, both Tier 1 and Tier 2
+/// findings are persisted in `change_review` and `approve` is blocked if any
+/// `Critical` or `Security` `Error` finding is present.
 #[tauri::command(async)]
 pub async fn cmd_attempt_review_record(
     run_id: String,
     decision: String,
     note: Option<String>,
+    pre_review: Option<crate::workbench::pre_review::PreReviewReport>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<crate::workbench::review::AttemptReview, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        crate::workbench::review::attempt_review(
+        crate::workbench::review::attempt_review_with_pre_review(
             &workbench,
             &run_id,
             Some((&decision, note.as_deref())),
+            pre_review.as_ref(),
         )
     })
     .await
+}
+
+/// Runs Tier 1 deterministic local pre-review (`devcouncil pr-gate` with
+/// static diff fallback) offline with zero model calls.
+#[tauri::command(async)]
+pub async fn cmd_pre_review_scan(
+    branch: String,
+    base_oid: String,
+    head_oid: String,
+    diff_text: String,
+    repo_path: Option<String>,
+) -> Result<crate::workbench::pre_review::PreReviewReport, IpcError> {
+    off_thread(move || {
+        Ok(crate::workbench::pre_review::run_pre_review_scan_for_repo(
+            &branch,
+            &base_oid,
+            &head_oid,
+            &diff_text,
+            repo_path.as_deref(),
+        ))
+    })
+    .await
+}
+
+/// Runs Tier 1 deterministic pre-review layered with optional Tier 2 read-only
+/// BYOK `inspect` AI pre-review (via configured ACP agent or Manvi route).
+/// Tier 1 deterministic `Deny` verdicts can never be overridden or downgraded
+/// by Tier 2 results.
+#[tauri::command(async)]
+pub async fn cmd_pre_review_byok_run(
+    request: crate::workbench::pre_review_agent::ByokPreReviewRequest,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::pre_review::PreReviewReport, IpcError> {
+    let workbench = workbench.inner().clone();
+    let base_url = request.base_url.clone();
+    let model = request.model.clone();
+    let manvi_route = if request
+        .acp_program
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        None
+    } else {
+        let route_workbench = workbench.clone();
+        off_thread(move || {
+            let route = match crate::commands::assist::route_for(base_url, model, &route_workbench)
+            {
+                Ok((crate::ai::Route::Manvi(manvi), _)) => Some(manvi),
+                _ => None,
+            };
+            Ok(route)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    Ok(
+        crate::workbench::pre_review_agent::run_layered_byok_pre_review(&request, manvi_route)
+            .await,
+    )
 }
 
 /// Turns the review gate on or off for the repository `repo_path` belongs to.

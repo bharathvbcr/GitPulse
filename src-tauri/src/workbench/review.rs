@@ -300,6 +300,20 @@ pub(crate) fn attempt_review(
     run_id: &str,
     decision: Option<(&str, Option<&str>)>,
 ) -> Result<AttemptReview, CommandError> {
+    attempt_review_with_pre_review(state, run_id, decision, None)
+}
+
+/// Reads one attempt's review and optionally records a decision enriched with a
+/// merged Tier 1 + Tier 2 [`super::pre_review::PreReviewReport`].
+///
+/// Fail-closed: when a `pre_review` report is attached, `approve` is refused if
+/// any `Critical` or `Security` `Error` finding is present.
+pub(crate) fn attempt_review_with_pre_review(
+    state: &WorkbenchState,
+    run_id: &str,
+    decision: Option<(&str, Option<&str>)>,
+    pre_review: Option<&super::pre_review::PreReviewReport>,
+) -> Result<AttemptReview, CommandError> {
     let run = state
         .request("runs.get", &json!({"id": run_id}).to_string())
         .map_err(|e| e.message)?["item"]
@@ -336,7 +350,14 @@ pub(crate) fn attempt_review(
                 "this attempt has not ended; its commits can be reviewed once it has".into(),
             );
         }
-        record(state, &run, &payload, decision, note).map_err(|e| e.message)?;
+        if let Some(report) = pre_review {
+            super::pre_review::record_pre_review_in_change_review(
+                state, &run, &payload, report, decision, note,
+            )
+            .map_err(|e| e.message)?;
+        } else {
+            record(state, &run, &payload, decision, note).map_err(|e| e.message)?;
+        }
     }
     let review = review_of(state, run_id, &tip).map_err(|e| e.message)?;
     let gate = crate::harness::review::common_dir(repo)
@@ -552,5 +573,111 @@ mod tests {
         crate::tool_config::set_review_gate(Some(&gate::common_dir(&root).unwrap()), Some(false))
             .unwrap();
         assert!(gate::gate(repo, &["git", "merge", BRANCH]).is_ok());
+    }
+
+    #[test]
+    fn pre_review_findings_persist_in_change_review_and_block_approve_on_critical_or_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = use_test_profile(&profile);
+        let state = WorkbenchState(Arc::new(super::super::Inner {
+            path: Some(profile.clone()),
+            ..super::super::Inner::default()
+        }));
+        let (run, tip) = ended_attempt(&root, &state);
+        let base_oid = run["head_oid"].as_str().unwrap().to_string();
+        let review_payload = payload(&root, &run, &tip);
+
+        // Blocking report with both Tier 1 (pr_gate) and Tier 2 (byok_inspect) findings.
+        let mut counts = std::collections::BTreeMap::new();
+        counts.insert("error".to_string(), 1);
+        counts.insert("warning".to_string(), 1);
+        let blocking_report = super::super::pre_review::PreReviewReport {
+            mode: "inspect".into(),
+            read_only: true,
+            branch: BRANCH.into(),
+            base_oid: base_oid.clone(),
+            head_oid: tip.clone(),
+            recommendation: super::super::pre_review::PreReviewRecommendation::Deny,
+            counts,
+            findings: vec![
+                super::super::pre_review::PreReviewFinding {
+                    file: "src/auth.rs".into(),
+                    line: 12,
+                    severity: super::super::pre_review::PreReviewSeverity::Error,
+                    category: super::super::pre_review::PreReviewCategory::Security,
+                    message: "Missing auth check".into(),
+                    suggestion: None,
+                    redacted: false,
+                    source: super::super::pre_review::PreReviewSource::PrGate,
+                },
+                super::super::pre_review::PreReviewFinding {
+                    file: "src/session.rs".into(),
+                    line: 44,
+                    severity: super::super::pre_review::PreReviewSeverity::Warning,
+                    category: super::super::pre_review::PreReviewCategory::Correctness,
+                    message: "Token refresh race".into(),
+                    suggestion: None,
+                    redacted: false,
+                    source: super::super::pre_review::PreReviewSource::ByokInspect,
+                },
+            ],
+            truncated: false,
+            redactions_applied: 0,
+            degraded: false,
+            degraded_reason: None,
+            byok_backend: Some("manvi".into()),
+            byok_degraded: false,
+            byok_degraded_reason: None,
+        };
+
+        // Approve MUST be refused fail-closed when Security Error is present.
+        let err = super::super::pre_review::record_pre_review_in_change_review(
+            &state,
+            &run,
+            &review_payload,
+            &blocking_report,
+            "approve",
+            Some("trying to approve"),
+        )
+        .expect_err("approve must be blocked when Security Error finding is present");
+        assert_eq!(err.code, "pre_review_blocked");
+
+        // Requesting changes with the attached Tier 1 + Tier 2 report succeeds and persists both.
+        super::super::pre_review::record_pre_review_in_change_review(
+            &state,
+            &run,
+            &review_payload,
+            &blocking_report,
+            "request_changes",
+            Some("fix security and race"),
+        )
+        .expect("request_changes with pre-review report should persist");
+
+        let page = state
+            .with_store(|store| {
+                query(
+                    store,
+                    "decisions.list",
+                    &json!({"run_id": "attempt", "limit": 20}).to_string(),
+                )
+            })
+            .unwrap();
+        let items = page["items"].as_array().unwrap();
+        let decision = items
+            .iter()
+            .find(|item| item["kind"] == "change_review")
+            .expect("change_review decision persisted");
+        assert_eq!(decision["decision"], "request_changes");
+        let answer = decision["answer"]
+            .as_str()
+            .expect("change_review answer carries pre-review summary");
+        assert!(answer.contains("fix security and race"));
+        assert!(answer.contains("recommendation=deny"));
+        assert!(answer.contains("backend=manvi"));
+        assert!(answer.contains("tier1=1, tier2=1"));
+        assert!(answer.contains("(pr_gate) src/auth.rs:12 Missing auth check"));
+        assert!(answer.contains("(byok_inspect) src/session.rs:44 Token refresh race"));
     }
 }

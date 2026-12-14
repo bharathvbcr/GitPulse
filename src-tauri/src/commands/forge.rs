@@ -198,6 +198,18 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Runs `devcouncil pr-gate --base <base_sha> --head <head_sha> --repo <path> --format json`
+/// read-only against the local repository with strict SHA validation and outside-repo binary lookup.
+#[tauri::command(async)]
+pub async fn cmd_pr_gate_local(
+    repo_path: String,
+    base_sha: String,
+    head_sha: String,
+) -> Result<crate::github::pr_gate::PrGateLocalReport, IpcError> {
+    off_thread(move || crate::github::pr_gate::run_pr_gate_local(&repo_path, &base_sha, &head_sha))
+        .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
