@@ -111,16 +111,31 @@ describe("Cursor peer-inbox push delivery", () => {
     expect(existsSync(resolved)).toBe(true);
   });
 
-  it("runs peer-inbox at session start and after each tool call, and nowhere it cannot inject", () => {
+  it("wires collision-guard on preToolUse, tool_finished + peer-inbox on postToolUse, and peer-inbox on sessionStart", () => {
     const file = readJson(path.join(PLUGIN, "hooks", "cursor-hooks.json")) as {
-      hooks: Record<string, Array<{ command: string; timeout?: number }>>;
+      hooks: Record<string, Array<{ command: string; timeout?: number; matcher?: string }>>;
     };
-    expect(Object.keys(file.hooks).sort()).toEqual(["postToolUse", "sessionStart"]);
-    for (const entries of Object.values(file.hooks)) {
-      expect(entries).toHaveLength(1);
-      // No `--host=`: waylode-hook knows Cursor from `cursor_version` in the payload.
-      expect(entries[0].command).toBe("waylode-hook peer-inbox");
-      expect(entries[0].timeout).toBeLessThanOrEqual(5);
+    expect(Object.keys(file.hooks).sort()).toEqual([
+      "postToolUse",
+      "preToolUse",
+      "sessionStart",
+    ]);
+    // No `--host=`: waylode-hook knows Cursor from `cursor_version` in the payload.
+    expect(file.hooks.preToolUse).toHaveLength(1);
+    expect(file.hooks.preToolUse[0].command).toBe("waylode-hook collision-guard");
+    expect(file.hooks.preToolUse[0].timeout).toBeLessThanOrEqual(10);
+    expect(file.hooks.preToolUse[0].matcher).toBeTruthy();
+
+    expect(file.hooks.sessionStart).toHaveLength(1);
+    expect(file.hooks.sessionStart[0].command).toBe("waylode-hook peer-inbox");
+    expect(file.hooks.sessionStart[0].timeout).toBeLessThanOrEqual(5);
+
+    expect(file.hooks.postToolUse.map((e) => e.command).sort()).toEqual([
+      "waylode-hook notify tool_finished",
+      "waylode-hook peer-inbox",
+    ]);
+    for (const entry of file.hooks.postToolUse) {
+      expect(entry.timeout).toBeLessThanOrEqual(5);
     }
   });
 });

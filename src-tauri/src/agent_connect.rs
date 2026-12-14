@@ -1192,6 +1192,185 @@ fn upsert_mcp_server_in_json(
     write_json_atomic(path, &root)
 }
 
+const CURSOR_HOOKS_JSON: &str = include_str!("../../plugins/waylode/hooks/cursor-hooks.json");
+
+fn quote_hook_binary_for_cursor(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        if raw.contains(' ') {
+            format!("\"{}\"", raw.replace('"', "\\\""))
+        } else {
+            raw.into_owned()
+        }
+    } else if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+'))
+    {
+        raw.into_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', r"'\''"))
+    }
+}
+
+fn rendered_cursor_hook_entries(
+    hook_bin: Option<&Path>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(CURSOR_HOOKS_JSON)
+        .map_err(|e| format!("bundled cursor-hooks.json is invalid JSON: {e}"))?;
+    let mut hooks = parsed
+        .get("hooks")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .ok_or_else(|| "bundled cursor-hooks.json missing top-level `hooks` object".to_owned())?;
+    let replacement = hook_bin.map(quote_hook_binary_for_cursor);
+    for entries in hooks.values_mut() {
+        let Some(arr) = entries.as_array_mut() else {
+            continue;
+        };
+        for item in arr.iter_mut() {
+            if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+                if let (Some(rep), Some(rest)) =
+                    (replacement.as_deref(), cmd.strip_prefix("waylode-hook "))
+                {
+                    item["command"] = serde_json::Value::String(format!("{rep} {rest}"));
+                }
+            }
+        }
+    }
+    Ok(hooks)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CursorHooksState {
+    Installed,
+    Missing,
+    Invalid(String),
+}
+
+fn inspect_cursor_hooks_json(path: &Path, hook_bin: Option<&Path>) -> CursorHooksState {
+    let expected = match rendered_cursor_hook_entries(hook_bin) {
+        Ok(map) => map,
+        Err(why) => return CursorHooksState::Invalid(why),
+    };
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CursorHooksState::Missing,
+        Err(e) => return CursorHooksState::Invalid(e.to_string()),
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return CursorHooksState::Invalid(e.to_string()),
+    };
+    let Some(existing_hooks) = parsed.get("hooks").and_then(|v| v.as_object()) else {
+        return CursorHooksState::Missing;
+    };
+    for (event, want_val) in &expected {
+        let Some(want_entries) = want_val.as_array() else {
+            continue;
+        };
+        let Some(have_entries) = existing_hooks.get(event).and_then(|v| v.as_array()) else {
+            return CursorHooksState::Missing;
+        };
+        for want in want_entries {
+            let Some(want_cmd) = want.get("command").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let suffix = want_cmd
+                .split_once("collision-guard")
+                .map(|_| "collision-guard")
+                .or_else(|| {
+                    want_cmd
+                        .split_once("notify tool_finished")
+                        .map(|_| "notify tool_finished")
+                })
+                .or_else(|| want_cmd.split_once("peer-inbox").map(|_| "peer-inbox"));
+            let present = have_entries.iter().any(|entry| {
+                let Some(have_cmd) = entry.get("command").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                have_cmd == want_cmd
+                    || suffix.is_some_and(|sub| {
+                        have_cmd.contains("waylode-hook") && have_cmd.contains(sub)
+                    })
+            });
+            if !present {
+                return CursorHooksState::Missing;
+            }
+        }
+    }
+    CursorHooksState::Installed
+}
+
+fn upsert_cursor_hooks_in_json(path: &Path, hook_bin: Option<&Path>) -> Result<(), String> {
+    let desired = rendered_cursor_hook_entries(hook_bin)?;
+    let mut root = read_json_object_for_write(path)?;
+    let hooks = match root.get_mut("hooks") {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => {
+            return Err(format!("{} has a non-object `hooks` field", path.display()));
+        }
+        None => {
+            root.insert(
+                "hooks".into(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+            root.get_mut("hooks")
+                .and_then(|v| v.as_object_mut())
+                .expect("inserted object")
+        }
+    };
+    for (event, want_val) in desired {
+        let Some(want_entries) = want_val.as_array() else {
+            continue;
+        };
+        let list = match hooks.get_mut(&event) {
+            Some(serde_json::Value::Array(arr)) => arr,
+            Some(_) => {
+                return Err(format!(
+                    "{} has a non-array `hooks.{event}` field",
+                    path.display()
+                ));
+            }
+            None => {
+                hooks.insert(event.clone(), serde_json::Value::Array(Vec::new()));
+                hooks
+                    .get_mut(&event)
+                    .and_then(|v| v.as_array_mut())
+                    .expect("inserted array")
+            }
+        };
+        for want in want_entries {
+            let Some(want_cmd) = want.get("command").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let suffix = want_cmd
+                .split_once("collision-guard")
+                .map(|_| "collision-guard")
+                .or_else(|| {
+                    want_cmd
+                        .split_once("notify tool_finished")
+                        .map(|_| "notify tool_finished")
+                })
+                .or_else(|| want_cmd.split_once("peer-inbox").map(|_| "peer-inbox"));
+            if let Some(existing) = list.iter_mut().find(|entry| {
+                entry
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|c| {
+                        c == want_cmd
+                            || suffix
+                                .is_some_and(|sub| c.contains("waylode-hook") && c.contains(sub))
+                    })
+            }) {
+                *existing = want.clone();
+            } else {
+                list.push(want.clone());
+            }
+        }
+    }
+    write_json_atomic(path, &root)
+}
+
 fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
     let mut root = read_json_object_for_write(path)?;
     let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
@@ -2210,6 +2389,53 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         detail,
                         commands,
                     });
+                    let cursor_hooks_path = cursor_dir.join("hooks.json");
+                    let local_plugin_hooks = cursor_dir
+                        .join("plugins/local/waylode/hooks/cursor-hooks.json")
+                        .is_file();
+                    let hook_bin = env.hook.as_deref().ok();
+                    let (hooks_state, hooks_detail) = if local_plugin_hooks {
+                        (
+                            ConnectActionState::Done,
+                            format!(
+                                "Provided by the local Cursor `waylode` plugin at {}.",
+                                cursor_dir
+                                    .join("plugins/local/waylode/hooks/cursor-hooks.json")
+                                    .display()
+                            ),
+                        )
+                    } else {
+                        match inspect_cursor_hooks_json(&cursor_hooks_path, hook_bin) {
+                            CursorHooksState::Installed => (
+                                ConnectActionState::Done,
+                                format!(
+                                    "Waylode collision-guard and claim hooks are installed in {}.",
+                                    cursor_hooks_path.display()
+                                ),
+                            ),
+                            CursorHooksState::Missing => (
+                                ConnectActionState::Todo,
+                                format!(
+                                    "Installs Waylode preToolUse collision-guard and postToolUse claim hooks in {}.",
+                                    cursor_hooks_path.display()
+                                ),
+                            ),
+                            CursorHooksState::Invalid(why) => (
+                                ConnectActionState::Blocked,
+                                format!("Could not check Cursor's hooks config: {why}"),
+                            ),
+                        }
+                    };
+                    plan.actions.push(ConnectAction {
+                        id: "hooks:cursor".into(),
+                        kind: ConnectActionKind::Register,
+                        agent: Some("cursor".into()),
+                        title: "Install Waylode hooks for Cursor".into(),
+                        target: cursor_hooks_path.to_string_lossy().into_owned(),
+                        state: hooks_state,
+                        detail: hooks_detail,
+                        commands: Vec::new(),
+                    });
                     if let Some(leg_action) = legacy_plugin_action {
                         plan.actions.push(leg_action);
                     }
@@ -2431,6 +2657,12 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                             apply_antigravity_dedup(env, action)
                         } else if action.id.starts_with("cleanup-legacy:") {
                             apply_cleanup_legacy(env, action)
+                        } else if action.id == "hooks:cursor" {
+                            let cursor_hooks_path = env.home.join(".cursor/hooks.json");
+                            upsert_cursor_hooks_in_json(
+                                &cursor_hooks_path,
+                                env.hook.as_deref().ok(),
+                            )
                         } else {
                             apply_register(env, action)
                         }

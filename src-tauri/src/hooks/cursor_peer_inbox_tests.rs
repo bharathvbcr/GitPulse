@@ -76,7 +76,7 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 4, "{commands:?}");
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -90,14 +90,27 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(AGENT_KIND_ENV);
 
+    let mut saw_pre_tool_collision_guard = false;
+    let mut saw_post_tool_notify = false;
+    let mut peer_inbox_events = Vec::new();
     for (event, command) in commands {
         let words: Vec<&str> = command.split_whitespace().collect();
-        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
+        assert_eq!(words[0], "waylode-hook", "{event}: {command}");
         assert!(
             SUBCOMMANDS.contains(&words[1]),
             "{event}: waylode-hook does not know {}",
             words[1]
         );
+        if event == "preToolUse" && words == ["waylode-hook", "collision-guard"] {
+            saw_pre_tool_collision_guard = true;
+            continue;
+        }
+        if event == "postToolUse" && words == ["waylode-hook", "notify", "tool_finished"] {
+            saw_post_tool_notify = true;
+            continue;
+        }
+        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
+        peer_inbox_events.push(event.clone());
 
         let mailbox = Mailbox::at_default().unwrap();
         mailbox
@@ -131,4 +144,17 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             "{event}: the delivered message is claimed"
         );
     }
+    assert!(
+        saw_pre_tool_collision_guard,
+        "cursor-hooks.json must register preToolUse collision-guard"
+    );
+    assert!(
+        saw_post_tool_notify,
+        "cursor-hooks.json must register postToolUse notify tool_finished"
+    );
+    assert_eq!(
+        peer_inbox_events.len(),
+        2,
+        "expected sessionStart and postToolUse peer-inbox hooks, got {peer_inbox_events:?}"
+    );
 }

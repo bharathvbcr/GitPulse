@@ -1,5 +1,12 @@
 {
   "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "^(Edit|MultiEdit|NotebookEdit|Write|edit_file|write_file)$",
+        "command": "waylode-hook collision-guard",
+        "timeout": 10
+      }
+    ],
     "sessionStart": [
       {
         "command": "waylode-hook peer-inbox",
@@ -7,6 +14,10 @@
       }
     ],
     "postToolUse": [
+      {
+        "command": "waylode-hook notify tool_finished",
+        "timeout": 5
+      },
       {
         "command": "waylode-hook peer-inbox",
         "timeout": 5

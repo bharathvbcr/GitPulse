@@ -1914,7 +1914,24 @@ fn claim_notices(
                 if run.is_empty() {
                     continue;
                 }
+                let is_inferred_shared = run.starts_with(claims::INFERRED_SHARED_PREFIX);
+                let is_inferred = run.starts_with(claims::INFERRED_RUN_PREFIX);
                 let lane_agent = run.strip_prefix("lane:");
+                if is_inferred {
+                    // Passive worktree-inferred claims must surface even when the
+                    // gated peer shares the same checkout with a hookless agent.
+                    if seen_declared.insert(run.to_string()) {
+                        if is_inferred_shared {
+                            lines.push(format!(
+                                "shared-worktree inferred claim ({run}): multiple hookless agents active"
+                            ));
+                        } else {
+                            let age_s = now.saturating_sub(claim.ts_ms) / 1000;
+                            lines.push(format!("inferred holder: {run}, {age_s} s ago"));
+                        }
+                    }
+                    continue;
+                }
                 if lane_agent.is_some() {
                     if claim
                         .session_id
@@ -6707,9 +6724,68 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_post_tool_use_claim(input);
         report_agent_touched_file(input);
     }
     out
+}
+
+/// Records an observed file claim on a completed file-modifying `PostToolUse`
+/// hook event (used by Antigravity, Cursor, and any host that fires
+/// `PostToolUse: notify tool_finished` without or alongside `PreToolUse`).
+///
+/// Untrusted repositories record nothing (`claims::record_observed` checks
+/// repository trust before touching `.git`). Errors are ignored because
+/// `notify` is a non-blocking side-effect hook.
+pub(crate) fn record_post_tool_use_claim(input: &HookInput) {
+    if input.incoming.is_none()
+        || input.hook_event_name == "PostToolUseFailure"
+        || !input.error.trim().is_empty()
+        || input.session_id.trim().is_empty()
+        || input.file_path.trim().is_empty()
+        || input.cwd.trim().is_empty()
+    {
+        return;
+    }
+    let Some(here) = find_git_root(Path::new(&input.cwd)) else {
+        return;
+    };
+    let raw_file = if Path::new(&input.file_path).is_absolute() {
+        PathBuf::from(&input.file_path)
+    } else {
+        Path::new(&input.cwd).join(&input.file_path)
+    };
+    let Ok(file) = canonical_enough(&raw_file) else {
+        return;
+    };
+    // Skip host-private artifact files outside the repository.
+    if !input.artifact_dir.trim().is_empty() && Path::new(&input.artifact_dir).is_absolute() {
+        if let Ok(canon_art) = canonical_enough(Path::new(&input.artifact_dir)) {
+            if file.starts_with(&canon_art) {
+                return;
+            }
+        }
+    }
+    let (owner_root, target_path) = match owning_checkout(&here, &file) {
+        Owner::Here(target) => (here, target),
+        Owner::Elsewhere { root, target, .. } => (root, target),
+        Owner::Unresolved {
+            nested_in_here: Some(target),
+            ..
+        } => (here, target),
+        Owner::NoRepo
+        | Owner::Unresolved {
+            nested_in_here: None,
+            ..
+        } => return,
+    };
+    let _ = crate::insights::claims::record_observed(
+        &owner_root,
+        input.session_id.trim(),
+        &target_path,
+        &input.cwd,
+        crate::insights::claims::now_ms(),
+    );
 }
 
 /// [`run_notify`] with the two things a test must be able to name: where an
@@ -16758,5 +16834,147 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod hybrid_hooks_and_inferred_claim_tests {
+    use super::*;
+    use crate::test_support::git_in;
+
+    fn init_trusted_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_path_buf();
+        std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "init"]);
+        (dir, repo)
+    }
+
+    #[test]
+    fn post_tool_use_records_observed_claim_for_antigravity_and_cursor_in_trusted_repo() {
+        let (_dir, repo) = init_trusted_repo();
+        let file = repo.join("lib.rs");
+
+        // Antigravity PostToolUse payload (camelCase conversationId + toolCall).
+        let agy_payload = json!({
+            "conversationId": "agy-conv-2321",
+            "hookEventName": "PostToolUse",
+            "workspacePaths": [repo.display().to_string()],
+            "toolCall": {
+                "name": "replace_file_content",
+                "args": {
+                    "TargetFile": file.display().to_string(),
+                    "TargetContent": "pub fn a() {}"
+                }
+            }
+        });
+        let agy_input = HookInput::from_value(&agy_payload);
+        assert_eq!(agy_input.host, HostKind::Antigravity);
+        record_post_tool_use_claim(&agy_input);
+
+        // Cursor postToolUse payload (cursor_version + conversation_id + tool_input).
+        let cursor_payload = json!({
+            "cursor_version": "2.0.0",
+            "conversation_id": "cursor-conv-99",
+            "hook_event_name": "postToolUse",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": file.display().to_string(),
+                "old_string": "pub fn a() {}"
+            }
+        });
+        let cursor_input = HookInput::from_value(&cursor_payload);
+        assert_eq!(cursor_input.host, HostKind::Cursor);
+        record_post_tool_use_claim(&cursor_input);
+
+        let read = crate::insights::claims::read_unified(&repo, crate::insights::claims::now_ms())
+            .unwrap();
+        let sessions: Vec<&str> = read
+            .rows
+            .iter()
+            .filter_map(|r| r.session_id.as_deref())
+            .collect();
+        assert!(sessions.contains(&"agy-conv-2321"), "{sessions:?}");
+        assert!(sessions.contains(&"cursor-conv-99"), "{sessions:?}");
+    }
+
+    #[test]
+    fn claim_notices_surfaces_inferred_and_shared_worktree_claims_and_deduplicates_against_observed(
+    ) {
+        let (_dir, repo) = init_trusted_repo();
+        let now = crate::insights::claims::now_ms();
+        let risk = CollisionRisk {
+            ok: true,
+            error: String::new(),
+            overlapping_files: 0,
+            worktrees_involved: 0,
+            scanned_worktrees: 1,
+            unscanned_worktrees: 0,
+            failed_worktrees: 0,
+            missing_worktrees: Vec::new(),
+            truncated: false,
+            items: Vec::new(),
+            shared_worktree_files: 0,
+            shared_worktrees: Vec::new(),
+            sessions_ok: true,
+            sessions_error: String::new(),
+            file_claims: Vec::new(),
+            claims_error: String::new(),
+            claims_total: 0,
+            claims_truncated: false,
+            truncated_worktrees: Vec::new(),
+        };
+
+        // 1. Single hookless agent inferred claim surfaces in same checkout.
+        crate::insights::claims::record_inferred_claims(
+            &repo,
+            "inferred:opencode:8888",
+            &["lib.rs".to_owned()],
+            now,
+        )
+        .unwrap();
+        let notices = claim_notices(&repo, &risk, "lib.rs", "claude-peer");
+        assert!(
+            notices
+                .lines
+                .iter()
+                .any(|l| l.contains("inferred holder: inferred:opencode:8888")),
+            "{:?}",
+            notices.lines
+        );
+
+        // 2. Once an exact Observed claim exists for the same (worktree, path),
+        //    read_unified deduplicates the inferred claim so peers see one holder notice.
+        crate::insights::claims::record_observed(
+            &repo,
+            "cursor-peer",
+            "lib.rs",
+            &repo.display().to_string(),
+            now + 50,
+        )
+        .unwrap();
+        let deduped = claim_notices(&repo, &risk, "lib.rs", "claude-peer");
+        assert_eq!(deduped.lines.len(), 1, "{:?}", deduped.lines);
+        assert!(deduped.lines[0].contains("holder: session cursor-peer"));
+
+        // 3. Multiple hookless agents sharing a worktree produce an explicit shared-worktree notice.
+        crate::insights::claims::record_inferred_claims(
+            &repo,
+            "inferred:shared:repo",
+            &["other.rs".to_owned()],
+            now + 100,
+        )
+        .unwrap();
+        let shared = claim_notices(&repo, &risk, "other.rs", "claude-peer");
+        assert!(
+            shared
+                .lines
+                .iter()
+                .any(|l| l.contains("shared-worktree inferred claim (inferred:shared:repo)")),
+            "{:?}",
+            shared.lines
+        );
     }
 }

@@ -465,10 +465,29 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 fn rewrite_agy_hooks_for(
     raw_hooks_json: &str,
     wrapper_hook_path: &Path,
     windows: bool,
+) -> Result<String, String> {
+    let default_canary = evaluate_pre_tool_use_canary(None, false);
+    rewrite_agy_hooks_with_canary(raw_hooks_json, wrapper_hook_path, windows, &default_canary)
+}
+
+/// Rewrites `plugins/waylode/hooks.json` with the wrapper binary path and
+/// conditionally gates `PreToolUse` (`collision-guard`) strictly behind
+/// [`evaluate_pre_tool_use_canary`].
+///
+/// On Antigravity IDE `<= 2.32.1`, `agy` CLI `1.x`, unknown versions, or
+/// whenever `passthrough_probe_passed` is false (`canary.enabled == false`),
+/// `PreToolUse` is explicitly omitted so tool calls are never denied by the
+/// broken pre-tool hook handler.
+pub(crate) fn rewrite_agy_hooks_with_canary(
+    raw_hooks_json: &str,
+    wrapper_hook_path: &Path,
+    windows: bool,
+    canary: &AgyPreToolUseCanary,
 ) -> Result<String, String> {
     let mut parsed: Value = serde_json::from_str(raw_hooks_json)
         .map_err(|e| format!("plugins/waylode/hooks.json is invalid JSON: {e}"))?;
@@ -485,6 +504,26 @@ fn rewrite_agy_hooks_for(
         .ok_or_else(|| {
             "plugins/waylode/hooks.json missing top-level 'waylode' object".to_owned()
         })?;
+
+    if canary.enabled {
+        root.insert(
+            "PreToolUse".to_owned(),
+            json!([
+                {
+                    "matcher": "^(Edit|MultiEdit|NotebookEdit|Write|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy collision-guard",
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
+    } else {
+        root.remove("PreToolUse");
+    }
 
     for (_event, entries) in root.iter_mut() {
         let Some(arr) = entries.as_array_mut() else {
@@ -735,6 +774,21 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    let canary = evaluate_pre_tool_use_canary(None, false);
+    sync_under_home_with_canary(home_root, agy_home, enabled, mcp_bin, hook_bin, &canary)
+}
+
+/// [`sync_under_home_with`] with an explicit [`AgyPreToolUseCanary`] result so
+/// `PreToolUse` (`collision-guard`) is emitted only when Antigravity IDE
+/// version `> 2.32.1` AND a live passthrough probe passed.
+pub(crate) fn sync_under_home_with_canary(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    canary: &AgyPreToolUseCanary,
+) -> Result<(), String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -824,7 +878,8 @@ pub(crate) fn sync_under_home_with(
         false,
     )?;
 
-    let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
+    let rewritten_hooks =
+        rewrite_agy_hooks_with_canary(HOOKS_JSON, &wrapper_hook, cfg!(windows), canary)?;
     write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
@@ -1670,5 +1725,48 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn pre_tool_use_is_disabled_on_ide_le_2_32_1_and_cli_1x_and_enabled_only_after_canary() {
+        let wrapper = Path::new("/tmp/agy/bin/waylode-hook");
+
+        // IDE <= 2.32.1 stays disabled even when probe passed.
+        let ide_2321 = evaluate_pre_tool_use_canary(Some("Antigravity 2.32.1"), true);
+        assert!(!ide_2321.enabled);
+        let rewritten_2321 =
+            rewrite_agy_hooks_with_canary(HOOKS_JSON, wrapper, false, &ide_2321).unwrap();
+        let parsed_2321: Value = serde_json::from_str(&rewritten_2321).unwrap();
+        assert!(parsed_2321["waylode"].get("PreToolUse").is_none());
+
+        // agy CLI 1.x stays disabled even when probe passed.
+        let cli_1x = evaluate_pre_tool_use_canary(Some("agy 1.5.17"), true);
+        assert!(!cli_1x.enabled);
+        let rewritten_cli =
+            rewrite_agy_hooks_with_canary(HOOKS_JSON, wrapper, false, &cli_1x).unwrap();
+        let parsed_cli: Value = serde_json::from_str(&rewritten_cli).unwrap();
+        assert!(parsed_cli["waylode"].get("PreToolUse").is_none());
+
+        // IDE > 2.32.1 without passthrough probe stays disabled.
+        let ide_no_probe = evaluate_pre_tool_use_canary(Some("Antigravity 2.33.0"), false);
+        assert!(!ide_no_probe.enabled);
+        let rewritten_no_probe =
+            rewrite_agy_hooks_with_canary(HOOKS_JSON, wrapper, false, &ide_no_probe).unwrap();
+        let parsed_no_probe: Value = serde_json::from_str(&rewritten_no_probe).unwrap();
+        assert!(parsed_no_probe["waylode"].get("PreToolUse").is_none());
+
+        // IDE > 2.32.1 AND passthrough probe passed enables PreToolUse collision-guard.
+        let ide_ok = evaluate_pre_tool_use_canary(Some("Antigravity 2.33.0"), true);
+        assert!(ide_ok.enabled);
+        let rewritten_ok =
+            rewrite_agy_hooks_with_canary(HOOKS_JSON, wrapper, false, &ide_ok).unwrap();
+        let parsed_ok: Value = serde_json::from_str(&rewritten_ok).unwrap();
+        let pre = parsed_ok["waylode"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
+        let cmd = pre[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(
+            cmd.contains("/tmp/agy/bin/waylode-hook") && cmd.contains("--host=agy collision-guard"),
+            "{cmd}"
+        );
     }
 }

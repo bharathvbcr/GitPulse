@@ -1352,3 +1352,73 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         fx.bundle.join("waylode-hook")
     );
 }
+
+#[test]
+fn cursor_hooks_action_installs_collision_guard_and_preserves_user_hooks() {
+    let fx = fixture();
+    let cursor_dir = fx.home.join(".cursor");
+    std::fs::create_dir_all(&cursor_dir).unwrap();
+    // Seed a user-defined preToolUse hook to verify we merge rather than overwrite.
+    let hooks_path = cursor_dir.join("hooks.json");
+    std::fs::write(
+        &hooks_path,
+        serde_json::json!({
+            "hooks": {
+                "preToolUse": [
+                    { "command": "my-custom-linter --check", "timeout": 5 }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let none = |_name: &str| None;
+    let plan = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&plan, "hooks:cursor").state,
+        ConnectActionState::Todo
+    );
+
+    let out = apply(&env(&fx, &runner, &none));
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
+    assert_eq!(
+        action(&out.plan, "hooks:cursor").state,
+        ConnectActionState::Done
+    );
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let pre = saved["hooks"]["preToolUse"].as_array().unwrap();
+    assert!(
+        pre.iter()
+            .any(|e| e["command"].as_str() == Some("my-custom-linter --check")),
+        "user hook must be preserved: {pre:?}"
+    );
+    assert!(
+        pre.iter().any(|e| {
+            e["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("waylode-hook") && c.contains("collision-guard"))
+        }),
+        "collision-guard hook must be installed: {pre:?}"
+    );
+    let post = saved["hooks"]["postToolUse"].as_array().unwrap();
+    assert!(
+        post.iter().any(|e| {
+            e["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("waylode-hook") && c.contains("notify tool_finished"))
+        }),
+        "postToolUse notify tool_finished must be installed: {post:?}"
+    );
+    assert!(
+        post.iter().any(|e| {
+            e["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("waylode-hook") && c.contains("peer-inbox"))
+        }),
+        "postToolUse peer-inbox must be installed: {post:?}"
+    );
+}

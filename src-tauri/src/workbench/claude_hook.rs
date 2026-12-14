@@ -191,13 +191,34 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
-///
-/// A missing binary is logged here, once per launch, because nothing else
-/// will say so: the launch proceeds and the agent runs ungated.
-pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+/// Runtime hook capability flags used to decide whether a provider accepts
+/// Waylode launch-time hook injection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HookLaunchCapabilities {
+    /// True when the installed Codex CLI supports native hook configuration.
+    pub codex_hooks_enabled: bool,
+    /// True when Antigravity IDE passed `evaluate_pre_tool_use_canary`.
+    pub agy_pre_tool_use_enabled: bool,
+}
+
+/// Returns whether `provider` accepts launch-time or managed hook injection
+/// under `caps`.
+pub(crate) fn supports_hooks_for_launch(provider: &str, caps: HookLaunchCapabilities) -> bool {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" | "cursor" => true,
+        "codex" => caps.codex_hooks_enabled,
+        "agy" | "antigravity" => caps.agy_pre_tool_use_enabled,
+        _ => false,
+    }
+}
+
+/// Resolves the `waylode-hook` binary for any hook-capable host (`claude`,
+/// `cursor`, canary-verified `agy`, or hook-enabled `codex`).
+pub(crate) fn for_launch_with_capabilities(
+    provider: &str,
+    caps: HookLaunchCapabilities,
+) -> HookInjection {
+    if !supports_hooks_for_launch(provider, caps) {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,10 +229,21 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode command gate: {reason}"
         );
     }
     decision
+}
+
+/// What `provider`'s launch does about the hook under default capabilities.
+///
+/// Claude Code and Cursor are hook-capable by default; Codex and Antigravity
+/// require explicit capability confirmation via [`for_launch_with_capabilities`].
+///
+/// A missing binary is logged here, once per launch, because nothing else
+/// will say so: the launch proceeds and the agent runs ungated.
+pub(crate) fn for_launch(provider: &str) -> HookInjection {
+    for_launch_with_capabilities(provider, HookLaunchCapabilities::default())
 }
 
 /// POSIX single-quoting, so a path with spaces or quotes stays one word of
@@ -1090,5 +1122,30 @@ mod tests {
             );
         }
         assert!(settings_hooks_for(Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn generalized_launch_capabilities_gate_codex_and_agy_while_enabling_claude_and_cursor() {
+        let default_caps = HookLaunchCapabilities::default();
+        assert!(supports_hooks_for_launch("claude", default_caps));
+        assert!(supports_hooks_for_launch("cursor", default_caps));
+        assert!(!supports_hooks_for_launch("codex", default_caps));
+        assert!(!supports_hooks_for_launch("agy", default_caps));
+        assert!(!supports_hooks_for_launch("opencode", default_caps));
+
+        let codex_enabled = HookLaunchCapabilities {
+            codex_hooks_enabled: true,
+            agy_pre_tool_use_enabled: false,
+        };
+        assert!(supports_hooks_for_launch("codex", codex_enabled));
+        assert!(!supports_hooks_for_launch("agy", codex_enabled));
+
+        let agy_canary_enabled = HookLaunchCapabilities {
+            codex_hooks_enabled: false,
+            agy_pre_tool_use_enabled: true,
+        };
+        assert!(supports_hooks_for_launch("agy", agy_canary_enabled));
+        assert!(supports_hooks_for_launch("antigravity", agy_canary_enabled));
+        assert!(!supports_hooks_for_launch("codex", agy_canary_enabled));
     }
 }
