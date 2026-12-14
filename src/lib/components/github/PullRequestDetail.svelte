@@ -623,8 +623,8 @@
         <div class="max-h-64 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
         {#if detail.body_truncated}
           <div class="flex flex-wrap items-center gap-2 text-meta text-warn">
-            <span>Showing {detail.body.length.toLocaleString()} of {detail.body_total_bytes.toLocaleString()} bytes.</span>
             {#if forgeRepo && detail.body_next_offset !== null}
+              <span>The description is longer than shown here (showing {detail.body.length.toLocaleString()} of {detail.body_total_bytes.toLocaleString()} bytes).</span>
               <button
                 type="button"
                 class="gp-btn"
@@ -635,6 +635,8 @@
               >
                 {bodyLoadingMore ? "Loading…" : "Load more description"}
               </button>
+            {:else}
+              <span>The description is longer than shown here; open it on {forgeLabel} for the rest.</span>
             {/if}
           </div>
         {/if}
