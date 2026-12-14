@@ -182,6 +182,7 @@ pub struct ControlPlaneDaemon {
 }
 
 /// Outcome of attempting to start [`ControlPlaneDaemon`].
+#[allow(clippy::large_enum_variant)]
 pub enum StartOutcome {
     Started(ControlPlaneDaemon),
     AlreadyOwned,

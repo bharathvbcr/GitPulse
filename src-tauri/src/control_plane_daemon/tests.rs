@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::agent_mailbox::{self, IssuanceAnswer, Mailbox};
-use crate::alerts::approval_broker::{self, SOCKET_NAME as BROKER_SOCKET_NAME};
+use crate::agent_mailbox;
+use crate::alerts::approval_broker::{self, IssuanceAnswer, SOCKET_NAME as BROKER_SOCKET_NAME};
 use crate::alerts::control_plane::ControlPlaneService;
-use crate::local_ipc::{self, LocalStream};
+use crate::local_ipc;
 use crate::terminal::orchestrate::OrchestrateCall;
 
 use super::{
@@ -154,7 +154,7 @@ fn desktop_ui_client_attaches_and_receives_live_ui_events_without_rebinding() {
     let daemon = start_test_daemon(dir.path(), None);
 
     let (tx, rx) = mpsc::channel::<UiEvent>();
-    let ui_handle = client::attach_ui_client(dir.path(), move |ev| {
+    let ui_handle = client::attach_ui_client(dir.path().to_path_buf(), false, move |ev| {
         let _ = tx.send(ev);
     })
     .expect("attach ui client");
@@ -185,11 +185,8 @@ fn desktop_ui_client_attaches_and_receives_live_ui_events_without_rebinding() {
         .expect("AgentSessionMeta UiEvent");
     assert!(matches!(
         ev1,
-        UiEvent::AgentSessionMeta {
-            ref terminal_id,
-            ref agent,
-            ..
-        } if terminal_id == "term-ui-1" && agent == "claude"
+        UiEvent::AgentSessionMeta { ref payload }
+            if payload.id == "term-ui-1" && payload.agent == "claude"
     ));
 
     // 2. AgentTouchedFile forwards UiEvent::AgentTouchedFile.
@@ -211,12 +208,8 @@ fn desktop_ui_client_attaches_and_receives_live_ui_events_without_rebinding() {
         .expect("AgentTouchedFile UiEvent");
     assert!(matches!(
         ev2,
-        UiEvent::AgentTouchedFile {
-            ref terminal_id,
-            ref path,
-            artifact: false,
-            ..
-        } if terminal_id == "term-ui-1" && path == "src/main.rs"
+        UiEvent::AgentTouchedFile { ref payload }
+            if payload.id == "term-ui-1" && payload.path == "src/main.rs" && !payload.artifact
     ));
 
     // 3. Browse forwards UiEvent::Browse.
@@ -274,60 +267,36 @@ fn hosted_approval_broker_verifies_recorded_issuance_and_rejects_forged_and_forb
     let daemon = start_test_daemon(dir.path(), None);
 
     // Record a legitimate human issuance in-process on the daemon's control plane.
+    let legit_text = "legit human text";
+    let legit_digest = agent_mailbox::text_sha256_hex(legit_text);
+    let forged_digest = agent_mailbox::text_sha256_hex("forged text");
     daemon
         .control_plane()
-        .record_human_issuance(
-            "sess-cp-1",
-            "msg-legit-1",
-            "sha256:legit-digest",
-            "desktop-ui",
-        )
+        .record_human_issuance("sess-cp-1", "msg-legit-1", legit_text, 1_700_000_000_000)
         .expect("record human issuance");
 
     // Verification through the hosted approval-broker socket succeeds.
-    let verified = approval_broker::verify_human_issuance_at(
+    let verified = approval_broker::query_human_issuance_via_socket(
         daemon.broker_socket(),
         "sess-cp-1",
         "msg-legit-1",
-        "sha256:legit-digest",
+        &legit_digest,
     );
     assert_eq!(verified, IssuanceAnswer::Verified);
 
     // A forged / unrecorded message is rejected (fail closed).
-    let forged = approval_broker::verify_human_issuance_at(
+    let forged = approval_broker::query_human_issuance_via_socket(
         daemon.broker_socket(),
         "sess-cp-1",
         "msg-forged-1",
-        "sha256:forged-digest",
+        &forged_digest,
     );
-    assert_eq!(forged, IssuanceAnswer::Rejected);
-
-    // End-to-end via Mailbox::verify_human_issuance (fail closed on all platforms).
-    let mb = Mailbox::at(dir.path().join("agent-mailbox"));
-    let _ = mb.ensure_layout();
-    assert_eq!(
-        agent_mailbox::verify_human_issuance_at(
-            daemon.broker_socket(),
-            "sess-cp-1",
-            "msg-legit-1",
-            "sha256:legit-digest",
-        ),
-        IssuanceAnswer::Verified
-    );
-    assert_eq!(
-        agent_mailbox::verify_human_issuance_at(
-            daemon.broker_socket(),
-            "sess-cp-1",
-            "msg-forged-1",
-            "sha256:forged-digest",
-        ),
-        IssuanceAnswer::Rejected
-    );
+    assert_eq!(forged, IssuanceAnswer::Refused);
 
     // Security invariant: neither control-plane.sock nor approval-broker.sock
     // accepts approval resolution or record_human_issuance RPCs.
     for forbidden_kind in ["resolve_approval", "record_human_issuance"] {
-        let mut cp_stream = LocalStream::connect(
+        let mut cp_stream = local_ipc::connect(
             &dir.path().join(CONTROL_PLANE_SOCKET_NAME),
             Duration::from_secs(2),
         )
@@ -351,7 +320,7 @@ fn hosted_approval_broker_verifies_recorded_issuance_and_rejects_forged_and_forb
         );
 
         let mut broker_stream =
-            LocalStream::connect(&dir.path().join(BROKER_SOCKET_NAME), Duration::from_secs(2))
+            local_ipc::connect(&dir.path().join(BROKER_SOCKET_NAME), Duration::from_secs(2))
                 .expect("connect approval-broker.sock");
         let _ = broker_stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = broker_stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -379,7 +348,9 @@ fn idle_retirement_exits_cleanly_and_releases_lock_and_sockets() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = start_test_daemon(dir.path(), Some(Duration::from_millis(120)));
 
+    #[cfg(unix)]
     let control_sock = daemon.control_socket().to_path_buf();
+    #[cfg(unix)]
     let broker_sock = daemon.broker_socket().to_path_buf();
 
     // Wait for idle retirement (daemon accept loop exits cleanly on its own).

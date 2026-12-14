@@ -6146,7 +6146,7 @@ impl AskerDeadline {
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn with_clock(expires_at: Instant, now: fn() -> Instant) -> Self {
         Self { expires_at, now }
     }

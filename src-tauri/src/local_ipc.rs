@@ -300,7 +300,6 @@ mod imp {
             total_bytes_avail: *mut u32,
             bytes_left_this_message: *mut u32,
         ) -> i32;
-        fn CloseHandle(handle: RawHandle) -> i32;
         fn DuplicateHandle(
             source_process: RawHandle,
             source_handle: RawHandle,

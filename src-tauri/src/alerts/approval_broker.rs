@@ -34,7 +34,6 @@
 //!    `deny_and_interrupt` — never `updatedInput` or `updatedPermissions`.
 
 use serde::{Deserialize, Serialize};
-#[cfg(any(unix, test))]
 use serde_json::json;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -97,7 +96,6 @@ pub const APPROVAL_SIGNING_DOMAIN: &[u8] = proto_canonical::APPROVAL_SIGNING_DOM
 
 /// Default read/write timeout for short read-only broker socket queries
 /// (`verify_human_issuance`, `query_status`, `list_pending_tickets`).
-#[cfg(unix)]
 const SHORT_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Default socket path in Waylode's configuration directory.
