@@ -420,6 +420,7 @@ export const CONTRACTS = Object.freeze([
   { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
   { label: "runner-cloud-vms", rustPath: rust("runner", "provision.rs"), tsPath: ts("runners", "client.ts"), structs: ["CloudVmsConfigView"] },
   { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
+  { label: "runner-machine-states", rustPath: rust("runner", "transport", "supervisor.rs"), tsPath: ts("runners", "machineStateStore.ts"), structs: ["MachineStatusSnapshot"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
   { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },

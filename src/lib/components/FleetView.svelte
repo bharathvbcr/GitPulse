@@ -51,9 +51,33 @@
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import type { TerminalSpawned } from "../terminal/runResult";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
   let runnersOpen = $state(false);
+
+  async function openRunnerTerminalTab(req: {
+    repoPath: string;
+    terminal: TerminalSpawned;
+    launcher: "claude" | "codex" | "shell";
+    runnerLabel: string;
+    title?: string;
+  }) {
+    const targetRepo = req.repoPath || $repoStore.currentPath || $repoStore.openTabs[0]?.path || "";
+    if (!targetRepo) return;
+    if ($repoStore.currentPath !== targetRepo) {
+      await repoStore.openRepo(targetRepo);
+    }
+    interfaceStore.setFleetOpen(false);
+    interfaceStore.setGlobalSurface("repository");
+    repoStore.setTerminalOpen(true);
+    await terminalLaunchRequests.requestAttach(targetRepo, {
+      terminal: req.terminal,
+      launcher: req.launcher,
+      title: req.title,
+    });
+  }
   /**
    * The Fleet dashboard: every open repository, and every recent one, on a
    * single grid.
@@ -751,7 +775,11 @@
     {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
     {#if runnersOpen}
       <div class="w-full max-h-[70vh] overflow-auto py-2">
-        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen }} />
+        <LazyView
+          load={loadRunnersPanel}
+          name="Remote SSH Runners"
+          props={{ active: active && runnersOpen, onOpenTerminalTab: openRunnerTerminalTab }}
+        />
       </div>
     {/if}
   </div>

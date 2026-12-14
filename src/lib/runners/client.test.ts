@@ -14,6 +14,7 @@ import {
   formatRunnerBytes,
   getCloudVmsConfig,
   getProvisionStatus,
+  getRunnerMachineStates,
   getRunnerStatus,
   grantRunnerApproval,
   isValidHostPublicKeyFormat,
@@ -42,6 +43,7 @@ import {
   signinAccountNameError,
   startSigninChoices,
   setProvisionBudget,
+  signinRunner,
   startRunnerSession,
   stopRunnerSession,
   teardownProvisionedVm,
@@ -143,6 +145,22 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       onOutput: channel,
     });
     expect(release).toHaveBeenCalledTimes(1);
+
+    invokeMock.mockResolvedValueOnce({ id: "term-signin-1", shell: "/usr/bin/env", cwd: "/repo" });
+    const signinTerm = await signinRunner({ runnerId: "r-1", repoPath: "/repo", rows: 32, cols: 120, bus });
+    expect(signinTerm.id).toBe("term-signin-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_signin", {
+      runnerId: "r-1",
+      repoPath: "/repo",
+      rows: 32,
+      cols: 120,
+      onOutput: channel,
+    });
+    expect(bind).toHaveBeenCalledWith("term-signin-1");
+
+    invokeMock.mockResolvedValueOnce([]);
+    await getRunnerMachineStates();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_machine_states");
   });
 
   it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {

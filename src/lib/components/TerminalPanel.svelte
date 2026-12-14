@@ -3042,6 +3042,23 @@
         claimed.complete(err);
         return;
       }
+      if (claimed.attachTerminal) {
+        const attached = openAttachedChildTab(tabState, {
+          sessionId: claimed.attachTerminal.id,
+          spawned: claimed.attachTerminal,
+          launcher: claimed.launcher,
+          title: claimed.name ?? null,
+          focus: true,
+        });
+        if (!attached.id) {
+          claimed.complete(capacityTitleFor(claimed.launcher));
+          return;
+        }
+        focusTabStrip = false;
+        tabState = attached.state;
+        claimed.complete();
+        return;
+      }
       const createdId = newTab(
         claimed.launcher,
         claimed.prompt,
@@ -8227,6 +8244,7 @@
               taskRunId={tab.taskRunId}
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
+              attachSpawned={tab.attachSpawned}
               bind:this={sessions[tab.id]}
               warming={warming.has(tab.id)}
               repoPath={repoPath}

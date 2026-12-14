@@ -64,6 +64,39 @@ pub async fn cmd_runner_list() -> Result<Vec<RunnerView>, IpcError> {
     off_thread(|| RunnerService::global().list().map_err(CommandError::from)).await
 }
 
+/// Live machine supervisor connection states for registered runners.
+#[tauri::command(async)]
+pub async fn cmd_runner_machine_states(
+) -> Result<Vec<crate::runner::transport::supervisor::MachineStatusSnapshot>, IpcError> {
+    off_thread(|| Ok(RunnerService::global().machine_statuses())).await
+}
+
+/// Opens an interactive `ControlMaster` sign-in PTY tab for a runner in `needs_login`.
+#[tauri::command(async)]
+pub async fn cmd_runner_signin<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, TerminalSessions>,
+    runner_id: String,
+    repo_path: Option<String>,
+    rows: u16,
+    cols: u16,
+    on_output: OutputChannel,
+) -> Result<TerminalSpawned, IpcError> {
+    let spawner = TauriSpawner {
+        app,
+        state: state.inner().clone(),
+        rows,
+        cols,
+        output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
+    };
+    off_thread(move || {
+        RunnerService::global()
+            .interactive_signin(&runner_id, repo_path.as_deref(), &spawner)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// Registers an `~/.ssh/config` host alias as a runner with strict known_hosts pinning (no TOFU).
 #[tauri::command(async)]
 pub async fn cmd_runner_add(

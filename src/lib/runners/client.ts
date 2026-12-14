@@ -219,6 +219,34 @@ export function listRunners(): Promise<RunnerView[]> {
   return invoke<RunnerView[]>("cmd_runner_list");
 }
 
+export function getRunnerMachineStates(): Promise<unknown[]> {
+  return invoke<unknown[]>("cmd_runner_machine_states");
+}
+
+export async function signinRunner(params: {
+  runnerId: string;
+  repoPath?: string | null;
+  rows?: number;
+  cols?: number;
+  bus?: Pick<PtyBus, "openOutput">;
+}): Promise<TerminalSpawned> {
+  const output = (params.bus ?? ptyBus).openOutput();
+  try {
+    const spawned = await invoke<TerminalSpawned>("cmd_runner_signin", {
+      runnerId: params.runnerId,
+      repoPath: params.repoPath?.trim() ? params.repoPath.trim() : null,
+      rows: params.rows ?? 32,
+      cols: params.cols ?? 120,
+      onOutput: output.channel,
+    });
+    output.bind(spawned.id);
+    return spawned;
+  } catch (err) {
+    output.release();
+    throw err;
+  }
+}
+
 export function addRunner(
   alias: string,
   label?: string | null,

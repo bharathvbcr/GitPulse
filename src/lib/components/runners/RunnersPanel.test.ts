@@ -46,4 +46,11 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("attaches started, reconnected, and sign-in PTYs via onOpenTerminalTab and renders Sign in for needs_login", () => {
+    expect(source).toContain("onOpenTerminalTab");
+    expect(source).toContain("signinRunner");
+    expect(source).toContain('machineSnap?.state === "needs_login"');
+    expect(source).toContain("runner-signin-");
+  });
 });

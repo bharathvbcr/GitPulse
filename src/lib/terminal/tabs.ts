@@ -122,6 +122,11 @@ export interface TerminalTab {
    */
   attachSessionId?: string;
   /**
+   * An already-spawned PTY whose output channel is already bound on `ptyBus`
+   * (e.g. from `cmd_runner_start`, `cmd_runner_reconnect`, or `cmd_runner_signin`).
+   */
+  attachSpawned?: import("./runResult").TerminalSpawned;
+  /**
    * Parent backend PTY session ID when this tab is an Option A child session
    * spawned via `gitpulse_terminal_spawn` / `gitpulse-hook term spawn`.
    */
@@ -627,6 +632,7 @@ export function openAttachedChildTab(
   state: TabState,
   options: {
     sessionId: string;
+    spawned?: import("./runResult").TerminalSpawned;
     parentSessionId?: string | null;
     launcher?: string | null;
     title?: string | null;
@@ -670,6 +676,7 @@ export function openAttachedChildTab(
     LAUNCHERS.find((candidate) => candidate.kind === options.launcher)?.kind ?? "shell";
   const tab = createTab(kind);
   tab.attachSessionId = sessionId;
+  if (options.spawned) tab.attachSpawned = options.spawned;
   if (parentId) tab.parentSessionId = parentId;
   if (alias) tab.childAlias = alias;
   if (options.checkout?.trim()) tab.checkout = options.checkout.trim();

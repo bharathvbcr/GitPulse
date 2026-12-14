@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import {
     Cloud,
     Cpu,
     Download,
     HardDrive,
+    KeyRound,
     Play,
     Plus,
     RefreshCw,
@@ -50,6 +52,7 @@
     removeRunner,
     saveCloudVmsConfig,
     setProvisionBudget,
+    signinRunner,
     startRunnerSession,
     stopRunnerSession,
     teardownProvisionedVm,
@@ -66,11 +69,32 @@
     type RunnerStatus,
     type RunnerView,
     type SnapshotReview,
+    type TerminalSpawned,
   } from "../../runners/client";
+  import {
+    ensureMachineStateListener,
+    machineStateLabel,
+    machineStates,
+    machineStateTone,
+  } from "../../runners/machineStateStore";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { active = true }: { active?: boolean } = $props();
+  export interface OpenRunnerTerminalTab {
+    repoPath: string;
+    terminal: TerminalSpawned;
+    launcher: RunnerLauncher | "shell";
+    runnerLabel: string;
+    title?: string;
+  }
+
+  let {
+    active = true,
+    onOpenTerminalTab,
+  }: {
+    active?: boolean;
+    onOpenTerminalTab?: (req: OpenRunnerTerminalTab) => void | Promise<void>;
+  } = $props();
 
   let status = $state<RunnerStatus | null>(null);
   let runners = $state<RunnerView[]>([]);
@@ -157,10 +181,14 @@
   }
 
   $effect(() => {
-    if (active) void refreshAll();
+    if (active) {
+      ensureMachineStateListener();
+      void refreshAll();
+    }
   });
 
   onMount(() => {
+    ensureMachineStateListener();
     if (active && !status && !loading) void refreshAll();
   });
 
@@ -249,9 +277,20 @@
         // launcher or switch changed, or since removed, is not sent.
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
+      const runnerLabel =
+        started.session.runner_label ||
+        runners.find((r) => r.id === startRunnerId)?.label ||
+        startRunnerId;
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
+      await onOpenTerminalTab?.({
+        repoPath: started.session.repo_path || repo,
+        terminal: started.terminal,
+        launcher: startLauncher,
+        runnerLabel,
+        title: `${started.session.launcher} · ${runnerLabel}`,
+      });
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -263,8 +302,56 @@
     busyId = `reconnect:${sessionId}`;
     error = null;
     try {
+      const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
+      const runnerLabel = session?.runner_label || "";
+      const launcher: RunnerLauncher = session?.launcher === "codex" ? "codex" : "claude";
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
+      await onOpenTerminalTab?.({
+        repoPath: session?.repo_path || $currentRepoPath || "",
+        terminal: term,
+        launcher,
+        runnerLabel,
+        title: runnerLabel ? `${launcher} · ${runnerLabel}` : `${launcher} · ${sessionId.slice(0, 8)}`,
+      });
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleSignIn(runner: RunnerView) {
+    busyId = `signin:${runner.id}`;
+    error = null;
+    notice = null;
+    try {
+      const repo = $currentRepoPath || "";
+      const term = await signinRunner({ runnerId: runner.id, repoPath: repo || null });
+      notice = `Opened interactive SSH sign-in for ${runner.label} (tab ${term.id}). Complete sign-in in the terminal tab to reconnect.`;
+      // Trigger a fresh supervisor probe once the interactive ControlMaster sign-in succeeds (exit 0).
+      let unlisten: (() => void) | null = null;
+      void listen<{ id?: string; exit_code?: number | null }>("terminal-exit", (event) => {
+        if (event.payload?.id !== term.id) return;
+        unlisten?.();
+        unlisten = null;
+        if (event.payload?.exit_code === 0) {
+          void handleProbe(runner.id);
+        }
+      })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {
+          /* non-Tauri / test environment */
+        });
+      await onOpenTerminalTab?.({
+        repoPath: repo,
+        terminal: term,
+        launcher: "shell",
+        runnerLabel: runner.label,
+        title: `Sign in · ${runner.label}`,
+      });
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -560,15 +647,41 @@
       {:else}
         <ul class="flex flex-col gap-2">
           {#each runners as runner (runner.id)}
+            {@const machineSnap = $machineStates[runner.id] ?? null}
             <li class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="runner-row">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
-                  <div class="text-xs font-medium text-textPrimary truncate">
-                    {runner.label} <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
+                  <div class="flex flex-wrap items-center gap-1.5 text-xs font-medium text-textPrimary truncate">
+                    <span>{runner.label}</span>
+                    <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
+                    {#if machineSnap}
+                      <span
+                        class="gp-chip"
+                        data-kind="label"
+                        data-tone={machineStateTone(machineSnap.state)}
+                        data-testid={`runner-machine-state-${runner.id}`}
+                      >
+                        {machineStateLabel(machineSnap.state)}
+                      </span>
+                    {/if}
                   </div>
                   <div class="text-micro text-textMuted font-mono truncate">{runner.target} · {runner.origin}</div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
+                  {#if machineSnap?.state === "needs_login"}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="primary"
+                      data-size="sm"
+                      disabled={busyId === `signin:${runner.id}`}
+                      onclick={() => void handleSignIn(runner)}
+                      data-testid={`runner-signin-${runner.id}`}
+                    >
+                      <KeyRound size={11} />
+                      <span>Sign in</span>
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="gp-btn"

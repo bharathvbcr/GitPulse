@@ -353,6 +353,12 @@ impl MachineSupervisor {
         self.next_retry_at_ms.is_some_and(|at| now_ms >= at)
     }
 
+    /// Monotonic/wall millisecond timestamp when the next automatic reconnect is due,
+    /// or `None` when connected or halted pending manual user intervention.
+    pub fn next_retry_at_ms(&self) -> Option<u64> {
+        self.next_retry_at_ms
+    }
+
     /// Produces a UI/IPC-ready snapshot of this machine's connection state and
     /// remote posture badge (`"Remote · Ungated"` / `"Remote · Gated"`).
     pub fn snapshot(&self, now_ms: u64) -> MachineStatusSnapshot {

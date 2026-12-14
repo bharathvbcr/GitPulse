@@ -20,6 +20,12 @@ use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::supervisor::{
+    build_interactive_signin_command, classify_disconnect, DisconnectCause, MachineConnectionState,
+    MachineStatusSnapshot, MachineSupervisorRegistry,
+};
+use super::transport::RemotePosture;
+use super::tunnel::{MachineStateListener, RemoteWorkspaceClient};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
@@ -68,6 +74,8 @@ const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// A bundle bigger than this is not sent.
 pub const MAX_BUNDLE_BYTES: u64 = crate::engine::process::MAX_OUTPUT_BYTES as u64;
+/// Tauri event name emitted whenever a supervised machine changes connection state.
+pub const MACHINE_STATE_EVENT: &str = "runner-machine-state";
 /// How often the retry/cleanup tick looks.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const STARTUP_GRACE_MS: i64 = 2 * 60 * 1000;
@@ -165,6 +173,12 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Per-machine reconnect supervisor and heartbeat watchdog registry keyed by runner id.
+    supervisors: Arc<Mutex<MachineSupervisorRegistry>>,
+    /// Persistent `waylode daemon --serve-stdio` tunnels keyed by runner id.
+    tunnels: Mutex<BTreeMap<String, Arc<RemoteWorkspaceClient>>>,
+    /// Optional per-service machine state listener (used by tests and custom hosts).
+    state_emitter: Mutex<Option<MachineStateListener>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -178,6 +192,33 @@ pub struct RunnerService {
 }
 
 static SERVICE: OnceLock<RunnerService> = OnceLock::new();
+
+#[cfg(feature = "gui")]
+static MACHINE_EVENT_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// Registers the Tauri `AppHandle` used to emit `runner-machine-state` events
+/// whenever a supervised runner transitions connection state.
+#[cfg(feature = "gui")]
+pub fn set_app_handle(handle: tauri::AppHandle) {
+    let _ = MACHINE_EVENT_APP.set(handle);
+}
+
+#[cfg(feature = "gui")]
+fn emit_global_machine_state(snapshot: &MachineStatusSnapshot) {
+    if let Some(app) = MACHINE_EVENT_APP.get() {
+        use tauri::Emitter as _;
+        if let Err(error) = app.emit(MACHINE_STATE_EVENT, snapshot) {
+            log::warn!(
+                target: "runner",
+                "failed to emit {MACHINE_STATE_EVENT} for {}: {error}",
+                snapshot.machine_id
+            );
+        }
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+fn emit_global_machine_state(_snapshot: &MachineStatusSnapshot) {}
 
 /// Whether remote runners run on this OS: only on Unix, where their contract
 /// holds (an OpenSSH client, POSIX shell scripts on both ends, unix sockets for
@@ -499,10 +540,189 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                supervisors: Arc::new(Mutex::new(MachineSupervisorRegistry::new())),
+                tunnels: Mutex::new(BTreeMap::new()),
+                state_emitter: Mutex::new(None),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Registers a Tauri `AppHandle` for `runner-machine-state` event emission.
+    #[cfg(feature = "gui")]
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        set_app_handle(handle);
+    }
+
+    /// Registers a custom state listener (used by tests and custom hosts).
+    #[allow(dead_code)]
+    pub fn set_machine_state_listener(&self, listener: Option<MachineStateListener>) {
+        *self
+            .shared
+            .state_emitter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = listener;
+    }
+
+    fn emit_machine_state(&self, snapshot: MachineStatusSnapshot) {
+        emit_global_machine_state(&snapshot);
+        let listener = self
+            .shared
+            .state_emitter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = listener {
+            cb(snapshot);
+        }
+    }
+
+    fn now_ms_u64(&self) -> u64 {
+        u64::try_from(self.now_ms()).unwrap_or(0)
+    }
+
+    /// Returns the latest supervisor status snapshots for all tracked machines.
+    pub fn machine_statuses(&self) -> Vec<MachineStatusSnapshot> {
+        let now = self.now_ms_u64();
+        self.shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .all_snapshots(now)
+    }
+
+    fn record_fallback_connected(&self, runner_id: &str) {
+        let now = self.now_ms_u64();
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            let prev = sup.state();
+            sup.on_connected(now);
+            (prev != MachineConnectionState::Connected).then(|| sup.snapshot(now))
+        };
+        if let Some(snap) = snap {
+            self.emit_machine_state(snap);
+        }
+    }
+
+    fn record_fallback_disconnected(&self, runner_id: &str, err: &RunnerRefusal) {
+        let now = self.now_ms_u64();
+        let cause = match err.code {
+            Code::SshAuthFailed => {
+                if err
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("too many authentication failures")
+                {
+                    DisconnectCause::TooManyAuthFailures
+                } else {
+                    DisconnectCause::AuthDenied
+                }
+            }
+            Code::HostKeyUnknown | Code::HostKeyChanged | Code::HostKeyAlgorithm => {
+                DisconnectCause::HostKeyRejected
+            }
+            _ => classify_disconnect(&err.message, None),
+        };
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            sup.on_disconnect(cause, now);
+            sup.snapshot(now)
+        };
+        self.emit_machine_state(snap);
+    }
+
+    /// Opens an interactive `ControlMaster` sign-in PTY tab (`BatchMode=no`,
+    /// `ControlMaster=yes`, `ControlPersist=600` on a verified `0700` socket
+    /// directory) so the user can complete SSO/passphrase authentication when
+    /// a runner is in `NeedsLogin`.
+    pub fn interactive_signin(
+        &self,
+        runner_id: &str,
+        repo_path: Option<&str>,
+        spawner: &dyn TabSpawner,
+    ) -> Result<TerminalSpawned, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        let env = self.env_for(&runner);
+
+        let control_dir_base = if let Some(dir) = &env.control_dir {
+            if dir.file_name().and_then(|n| n.to_str()) == Some(ssh::CONTROL_DIR_NAME) {
+                dir.parent().unwrap_or(dir).to_path_buf()
+            } else {
+                dir.clone()
+            }
+        } else {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(std::env::temp_dir)
+        };
+
+        let spec = build_interactive_signin_command(
+            &env.ssh,
+            &runner.alias,
+            &control_dir_base,
+            env.config_file.as_deref(),
+            env.known_hosts_file.as_deref(),
+        )?;
+
+        let mut args: Vec<String> = Vec::new();
+        let mut scrubbed = BTreeSet::new();
+        for name in spec
+            .scrubbed_env
+            .into_iter()
+            .chain(ssh::scrubbed_env_names())
+        {
+            if scrubbed.insert(name.clone()) {
+                args.push("-u".into());
+                args.push(name);
+            }
+        }
+        args.push(spec.ssh_program.to_string_lossy().into_owned());
+        args.extend(spec.argv);
+
+        let cwd = repo_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned())
+            });
+
+        let tab = TabSpec {
+            repo_path: cwd,
+            program: "/usr/bin/env".into(),
+            args,
+            launcher: "shell".into(),
+            mode: None,
+            runner: runner.alias.clone(),
+            placement: Placement::Ssh {
+                runner_id: runner.id.clone(),
+                host_alias: runner.alias.clone(),
+                resolved_target_hash: String::new(),
+                host_key_set: Vec::new(),
+                remote_dir: String::new(),
+                workspace: Workspace::Snapshot,
+                tmux_session: String::new(),
+                runner_session_id: None,
+            },
+        };
+
+        spawner.spawn(&tab).map_err(RunnerError::Command)
     }
 
     /// [`platform_supported`] for this service.
@@ -1928,7 +2148,16 @@ impl RunnerService {
         self.gate(false)?;
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
-        let evaluated = self.probe_via(&self.env_for(&runner), &runner.alias)?;
+        let evaluated = match self.probe_via(&self.env_for(&runner), &runner.alias) {
+            Ok(evaluated) => {
+                self.record_fallback_connected(&runner.id);
+                evaluated
+            }
+            Err(err) => {
+                self.record_fallback_disconnected(&runner.id, &err);
+                return Err(err.into());
+            }
+        };
         let mut stored = evaluated.probe.clone();
         // Only the answer carries the label: what is stored is what the host
         // said, and the label follows the switch, which can change at any time.
@@ -3718,6 +3947,26 @@ impl RunnerService {
     /// not reach their runner. It acts only while the laptop is awake, GitPulse
     /// is running and the runner is reachable.
     pub fn tick_once(&self) -> TickReport {
+        let active_tunnels: Vec<(String, Arc<RemoteWorkspaceClient>)> = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, c)| (id.clone(), Arc::clone(c)))
+            .collect();
+        for (runner_id, client) in active_tunnels {
+            let (_verdict, _decision) = client.poll_heartbeat_now();
+            if !client.stats().connected {
+                if let Err(err) = client.try_reconnect_if_due() {
+                    log::debug!(
+                        target: "runner",
+                        "supervised tunnel reconnect deferred/failed for {runner_id}: {err}"
+                    );
+                }
+            }
+        }
+
         let mut report = TickReport::default();
         let file = match self.load() {
             Ok(file) => file,
