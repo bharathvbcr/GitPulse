@@ -38,6 +38,8 @@ pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
 pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
 pub const MANVI_GO_INSTALL: &str =
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
+pub const ANTHROPIC_ACCOUNT_GO_INSTALL: &str =
+    "github.com/bharathvbcr/Manvi/manvi/cmd/anthropic-account@785d9883bc0ee594626dad3584ddd2127b7878ea";
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -621,10 +623,27 @@ fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
             "cargo install --path <DevCouncil>/rust/devmap-cli --locked --force".into()
         }
         (ExternalTool::Manvi, Some(path)) => {
-            format!("go -C {} install ./cmd/manvi", path.display())
+            format!(
+                "go -C {} install ./cmd/manvi ./cmd/anthropic-account",
+                path.display()
+            )
         }
-        (ExternalTool::Manvi, None) => "go -C <Manvi>/manvi install ./cmd/manvi".into(),
+        (ExternalTool::Manvi, None) => {
+            "go -C <Manvi>/manvi install ./cmd/manvi ./cmd/anthropic-account".into()
+        }
     }
+}
+
+/// Arguments after `go` for a local Manvi checkout install. One owner so the
+/// build installs both `manvi` and `anthropic-account` into the same GOBIN.
+fn local_manvi_install_args(target: &Path) -> Vec<String> {
+    vec![
+        "-C".into(),
+        target.display().to_string(),
+        "install".into(),
+        "./cmd/manvi".into(),
+        "./cmd/anthropic-account".into(),
+    ]
 }
 
 /// Arguments after the program for the pinned remote install. One owner for
@@ -641,7 +660,7 @@ fn remote_install_args(tool: ExternalTool) -> Vec<&'static str> {
             "--force",
             "devmap-cli",
         ],
-        ExternalTool::Manvi => vec!["install", MANVI_GO_INSTALL],
+        ExternalTool::Manvi => vec!["install", MANVI_GO_INSTALL, ANTHROPIC_ACCOUNT_GO_INSTALL],
     }
 }
 
@@ -2170,12 +2189,7 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&go);
-            cmd.args([
-                "-C",
-                &target.display().to_string(),
-                "install",
-                "./cmd/manvi",
-            ]);
+            cmd.args(local_manvi_install_args(&target));
             cmd
         }
     };
@@ -2880,7 +2894,22 @@ mod tests {
 
         let cmd = documented_command(ExternalTool::Manvi, Some(Path::new("/x/manvi")));
         assert!(cmd.contains("go -C"));
-        assert!(cmd.contains("install ./cmd/manvi"));
+        assert!(cmd.contains("install ./cmd/manvi ./cmd/anthropic-account"));
+
+        let fallback = documented_command(ExternalTool::Manvi, None);
+        assert!(fallback.contains("install ./cmd/manvi ./cmd/anthropic-account"));
+
+        let local_args = local_manvi_install_args(Path::new("/x/manvi"));
+        assert_eq!(
+            local_args,
+            vec![
+                "-C",
+                "/x/manvi",
+                "install",
+                "./cmd/manvi",
+                "./cmd/anthropic-account"
+            ]
+        );
     }
 
     #[test]
@@ -2890,7 +2919,9 @@ mod tests {
         assert!(cmd.contains("devmap-cli"));
         let cmd = remote_install_command(ExternalTool::Manvi);
         assert!(cmd.contains(MANVI_GO_INSTALL));
+        assert!(cmd.contains(ANTHROPIC_ACCOUNT_GO_INSTALL));
         assert!(!MANVI_GO_INSTALL.ends_with("@latest"));
+        assert!(!ANTHROPIC_ACCOUNT_GO_INSTALL.ends_with("@latest"));
     }
 
     /// Remote installs name one commit: no `latest`, no branch, no tag that
@@ -2909,9 +2940,16 @@ mod tests {
         assert_eq!(devmap[at + 1], PUBLIC_DEVMAP_REV);
         assert!(devmap.contains(&"--locked"));
         let manvi = remote_install_args(ExternalTool::Manvi);
+        let expected_manvi = format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}");
+        let expected_account =
+            format!("github.com/bharathvbcr/Manvi/manvi/cmd/anthropic-account@{MANVI_GO_REV}");
         assert_eq!(
-            manvi.last().copied(),
-            Some(format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}").as_str())
+            manvi,
+            vec![
+                "install",
+                expected_manvi.as_str(),
+                expected_account.as_str(),
+            ]
         );
         assert!(remote_install_command(ExternalTool::Manvi).contains(MANVI_GO_REV));
     }
