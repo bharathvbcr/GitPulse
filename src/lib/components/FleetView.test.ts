@@ -569,4 +569,15 @@ describe("FleetView agent sessions", () => {
     );
     expect(agentKindsTitle([])).toBe("Show this repository in Agents.");
   });
+
+  it("uses PageHeader, gp-segmented filters, Escape/outside-click column menu dismissal, and unified plane live indicators", () => {
+    expect(source).toContain("<PageHeader");
+    expect(source).toContain('class="gp-segmented"');
+    expect(source).toContain("columnsAnchor");
+    expect(source).toContain("onWindowKey");
+    expect(source).toContain("onWindowPointerDown");
+    expect(source).toContain("repoLiveAgentsSummary($headerAgentPlane.plane, row.path, fleetPathOpts)");
+    expect(source).toContain('data-testid="fleet-live-agents"');
+    expect(source).toContain("liveAgentsLabel(liveAgents.liveTerminals, liveAgents.liveMavi)");
+  });
 });

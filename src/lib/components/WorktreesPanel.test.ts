@@ -116,9 +116,16 @@ describe("WorktreesPanel controls say what they do", () => {
 
   it("explains an empty list and offers the next step", () => {
     expect(source).toContain('data-testid="worktrees-empty"');
-    expect(source).toMatch(/onlyMain = \$derived\(\s*!isLoading && !error && worktrees\.length > 0 && worktrees\.every\(\(wt\) => wt\.is_main\)/);
+    expect(source).toMatch(/onlyMain = \$derived\(\s*!isLoading && !error && \(worktrees\.length === 0 \|\| worktrees\.every\(\(wt\) => wt\.is_main\)\)/);
     const empty = source.slice(source.indexOf('data-testid="worktrees-empty"'));
     expect(empty.slice(0, 600)).toContain("onclick={() => (showAddForm = true)}");
+  });
+
+  it("queries the unified Agent Plane for live terminal and Mavi chips on worktrees", () => {
+    expect(source).toContain("worktreeLiveAgents($headerAgentPlane.plane, wt.path, worktreePaths, pathOpts)");
+    expect(source).toContain('data-testid="worktree-live-terminal"');
+    expect(source).toContain('data-testid="worktree-live-mavi"');
+    expect(source).toContain("showMaviThread(");
   });
 });
 

@@ -102,6 +102,11 @@
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
+  import { dockMaviRowsFromPlane } from "../terminal/dockAgents";
+  import { projectAgentPlane } from "../agents/plane";
+  import { planeMaviThreads } from "../agents/repoAttention";
+  import { agentPlaneStore } from "../agents/store";
+  import { maviStore } from "../mavi/store.svelte";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
     clampExplorerSidebarWidth,
@@ -1803,10 +1808,24 @@
     return `Checkout: ${label.repository}${label.checkout ? ` · ${label.checkout}` : ""}${currentBranch ? ` (${currentBranch})` : ""}\n${repoPath}`;
   });
 
-  // The Agents lens. Agents are a view over the same tabs the strip shows —
-  // never a second list of sessions — so a row here selects a strip tab.
-  const agentRowsHere = $derived.by<DockAgentRow[]>(() =>
-    tabState.tabs
+  // The Agents lens. Agents are a view over the same tabs the strip shows plus
+  // active/actionable Mavi threads from the unified Agent Plane projection.
+  const dockMaviPlane = $derived(
+    projectAgentPlane({
+      probes: $agentPlaneStore.probes,
+      terminals: [],
+      tasks: null,
+      maviThreads: planeMaviThreads(
+        maviStore.records,
+        (record) => maviStore.summaryOf(record),
+        (record) => maviStore.status(record),
+      ),
+      paths: pathOpts,
+    }),
+  );
+  const dockMaviRows = $derived(dockMaviRowsFromPlane(dockMaviPlane, repoPath, pathOpts));
+  const agentRowsHere = $derived.by<DockAgentRow[]>(() => [
+    ...tabState.tabs
       .filter((tab) => isHandoffCapableLauncher(tab.launcher))
       .map((tab) => {
         const agentStatus = effectiveAgentStatuses[tab.id];
@@ -1860,7 +1879,8 @@
           isolation: tabIsolation[tab.id] ?? null,
         };
       }),
-  );
+    ...dockMaviRows.here,
+  ]);
   const agentSessionsElsewhere = $derived(
     $terminalSessions.filter(
       (session) =>
@@ -1869,8 +1889,8 @@
         !sessionRow(session, repoPath, checkouts, pathOpts).here,
     ),
   );
-  const agentRowsElsewhere = $derived.by<DockAgentRow[]>(() =>
-    agentSessionsElsewhere.map((session) => {
+  const agentRowsElsewhere = $derived.by<DockAgentRow[]>(() => [
+    ...agentSessionsElsewhere.map((session) => {
       const info = sessionRow(session, repoPath, checkouts, pathOpts);
       const live = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
       const liveStatus = activityToAgentStatus(live);
@@ -1925,7 +1945,8 @@
         isolation: session.isolation ?? null,
       };
     }),
-  );
+    ...dockMaviRows.elsewhere,
+  ]);
   const agentLaunchers = $derived(
     sessionTypes
       .filter((type) => isHandoffCapableLauncher(type.kind))
@@ -1949,6 +1970,10 @@
   const activeSessionListed = $derived(agentRowsHere.some((row) => row.active));
 
   function selectAgentRow(id: string) {
+    if (id.startsWith("mavi:")) {
+      void showMaviThread(id.slice(5));
+      return;
+    }
     selectTab(id);
     setSection("shell");
     void tick().then(() => revealTab(id));
@@ -1960,6 +1985,10 @@
     void tick().then(() => revealTab(created));
   }
   function goToAgentSession(key: string) {
+    if (key.startsWith("mavi:")) {
+      void showMaviThread(key.slice(5));
+      return;
+    }
     const session = $terminalSessions.find((candidate) => candidate.key === key);
     if (session) void goToSession(session);
   }

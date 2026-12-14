@@ -182,6 +182,39 @@ describe("groupAgentTreeByRepo", () => {
     expect(groups[1]).toMatchObject({ total: 1, running: 1, attention: 0, done: 0 });
     expect(groups[2]).toMatchObject({ total: 1, running: 0, attention: 1, done: 0 });
   });
+
+  it("groups SSH Mavi threads under SSH hosts and keeps local Mavi threads in their repository group", () => {
+    const roots = [
+      makeRow({
+        id: "mavi:local",
+        origin: "mavi",
+        maviKey: "local",
+        repoPath: "/code/Alpha",
+        repoLabel: "Alpha",
+        presence: "live",
+        maviStatus: "working",
+        maviPresenceLabel: "Working",
+      }),
+      makeRow({
+        id: "mavi:ssh",
+        origin: "mavi",
+        maviKey: "ssh",
+        repoPath: "",
+        repoLabel: "gpu:~/app",
+        maviSshHost: "gpu",
+        presence: "live",
+        maviStatus: "approval",
+        maviPresenceLabel: "Waiting for approval",
+        attention: ["needs-you"],
+        attentionUrgency: "blocking",
+      }),
+    ];
+    const groups = groupAgentTreeByRepo(roots, { caseInsensitive: false });
+    expect(groups.map((g) => ({ key: g.key, label: g.repoLabel, total: g.total, running: g.running, attention: g.attention }))).toEqual([
+      { key: "/code/Alpha", label: "Alpha", total: 1, running: 1, attention: 0 },
+      { key: "__ssh_hosts__", label: "SSH hosts", total: 1, running: 0, attention: 1 },
+    ]);
+  });
 });
 
 describe("countAgentFilters", () => {

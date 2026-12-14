@@ -53,6 +53,9 @@ function rowSearchText(row: AgentRow): string {
     row.attentionLabel,
     row.attentionDetail ?? "",
     row.worktreePath,
+    row.origin === "mavi" ? "mavi thread" : "",
+    row.maviPresenceLabel ?? "",
+    row.maviSshHost ?? "",
   ]
     .join("\n")
     .toLowerCase();
@@ -199,15 +202,22 @@ export function groupAgentTreeByRepo(
 ): AgentRepoGroup[] {
   const buckets = new Map<string, { repoPath: string; repoLabel: string; roots: AgentRow[] }>();
   for (const row of roots) {
+    const isSshMavi = row.origin === "mavi" && row.maviSshHost !== null && !row.repoPath;
     const rawPath = row.repoPath || row.checkoutPath || "";
-    const normalized = rawPath ? identityKey(rawPath, paths) || rawPath : "__unresolved__";
+    const normalized = isSshMavi
+      ? "__ssh_hosts__"
+      : rawPath
+        ? identityKey(rawPath, paths) || rawPath
+        : "__unresolved__";
     const existing = buckets.get(normalized);
     if (existing) {
       existing.roots.push(row);
     } else {
-      const repoLabel = row.repoLabel || (row.repoPath ? displayName(row.repoPath) : "Repository not resolved");
+      const repoLabel = isSshMavi
+        ? "SSH hosts"
+        : row.repoLabel || (row.repoPath ? displayName(row.repoPath) : "Repository not resolved");
       buckets.set(normalized, {
-        repoPath: row.repoPath || row.checkoutPath || "",
+        repoPath: isSshMavi ? "" : (row.repoPath || row.checkoutPath || ""),
         repoLabel,
         roots: [row],
       });

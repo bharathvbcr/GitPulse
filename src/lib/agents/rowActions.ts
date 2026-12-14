@@ -25,7 +25,7 @@ import { agentKindLabel } from "../work/agentWorktree";
 import { plural } from "../format";
 import type { AgentRow } from "./plane";
 
-export type AgentRowActionKind = "terminal" | "task" | "start" | "review" | "checkout";
+export type AgentRowActionKind = "terminal" | "task" | "start" | "review" | "checkout" | "mavi-open" | "mavi-end";
 
 export interface AgentRowAction {
   kind: AgentRowActionKind;
@@ -79,6 +79,26 @@ export function agentRowActions(
   defaultLauncher: SessionKind,
 ): AgentRowAction[] {
   const actions: AgentRowAction[] = [];
+
+  if (row.origin === "mavi") {
+    actions.push({
+      kind: "mavi-open",
+      label: "Open",
+      ariaLabel: `Open Mavi thread ${row.session}`,
+      title: "Open this conversation in Mavi",
+      target: row,
+    });
+    if (row.presence === "live") {
+      actions.push({
+        kind: "mavi-end",
+        label: "End",
+        ariaLabel: `End Mavi thread ${row.session}`,
+        title: "End this thread's agent; the conversation can be resumed",
+        target: row,
+      });
+    }
+    return actions;
+  }
 
   if (row.origin === "session") {
     // A child process: nothing here attaches to it, so the moves are its

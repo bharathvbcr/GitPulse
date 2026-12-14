@@ -19,6 +19,7 @@
   import { get } from "svelte/store";
   import {
     AlertCircle,
+    ArrowUpRight,
     Bell,
     Bot,
     Check,
@@ -35,11 +36,14 @@
     LayoutList,
     ListChecks,
     Loader2,
+    MessagesSquare,
     Play,
     RefreshCw,
     Rows3,
     Search,
+    Server,
     ShieldAlert,
+    Square,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
@@ -72,17 +76,16 @@
   import { openTaskForRun, requestTaskOpen } from "../workbench/taskOpen";
   import { queuedTerminalNote, showTaskTerminal } from "../workbench/taskTerminal";
   import { agentDirectories } from "../agents/cwd";
-  import { planeTerminals } from "../agents/repoAttention";
+  import { planeMaviThreads, planeTerminals } from "../agents/repoAttention";
   import { agentPlaneStore, sweepTargets } from "../agents/store";
   import { isMacOS } from "../platform";
   import { gapGroupTitle, gapsBlockReading, groupGaps, type GapNote } from "../agents/gapGroups";
   import { agentKindLabel } from "../work/agentWorktree";
   import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
   import { inboxFocusRequest, takeInboxFocus } from "../agents/inboxFocus";
-  import { displayName, sameRepo } from "../repos/paths";
+  import { displayName } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
-  import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
-  import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import { showMaviThread } from "../mavi/navigate";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -110,7 +113,6 @@
     isRowActivelyRunning,
     isRowDone,
     searchAgentTree,
-    searchMaviRows,
     type AgentRepoGroup,
   } from "../agents/viewModel";
 
@@ -136,11 +138,13 @@
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
+  let peerBusError = $state<string | null>(null);
 
   $effect(() => {
     const repo = activeRepoPath;
     if (!showing || !repo) {
       peerBusCounts = { peers: 0, handoffs: 0 };
+      peerBusError = null;
       return;
     }
     let cancelled = false;
@@ -149,9 +153,15 @@
         if (!cancelled) {
           // Only peers that can take a turn now: the registry also holds resumable and exited sessions.
           peerBusCounts = { peers: partitionPeersByLiveness(snap.peers).live.length, handoffs: snap.handoffs.length };
+          peerBusError = null;
         }
       })
-      .catch(() => {});
+      .catch((cause) => {
+        if (!cancelled) {
+          peerBusCounts = { peers: 0, handoffs: 0 };
+          peerBusError = failure("read", "agent peers", cause);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -183,10 +193,19 @@
     repositoryPath: (id) => repoPaths.get(id) ?? null,
   }));
 
+  const maviThreads = $derived(
+    planeMaviThreads(
+      maviStore.records,
+      (record) => maviStore.summaryOf(record),
+      (record) => maviStore.status(record),
+    ),
+  );
+
   const plane = $derived(projectAgentPlane({
     probes: $agentPlaneStore.probes,
     terminals,
     tasks: taskProbe,
+    maviThreads,
     paths: pathOpts,
   }));
   // The plane is a tree: a terminal that continues an attempt, and a child
@@ -213,16 +232,6 @@
   const visibleRowCount = $derived(countAgentRows(visible));
   const entries = $derived(flattenAgentTree(visible, collapsed));
   const scopeLabel = $derived($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "");
-  // Mavi threads are agents too: listed under the plane's rows, in its
-  // columns, under the same filter and scope, and counted in the headline.
-  const rawMaviRows = $derived(
-    maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-      filter,
-      scope: $agentsRepositoryScope || null,
-      sameRepo: (a, b) => sameRepo(a, b, pathOpts),
-    }),
-  );
-  const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
   const effectiveGrouped = $derived(
     filter !== "attention" &&
@@ -303,10 +312,7 @@
         .map((item) => [item.id, item.entry.row]),
     ),
   );
-  const maviClause = $derived(maviHeadline(maviRows));
-  const headline = $derived(
-    maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
-  );
+  const headline = $derived(planeHeadline(plane, countAgentRows(visible)));
   // Exactly one row is in the tab order (a roving tabindex), and it is the one
   // last focused while that row is still drawn.
   const activeId = $derived(
@@ -324,6 +330,9 @@
   const macos = isMacOS();
   const notes = $derived<GapNote[]>([
     ...plane.gaps,
+    ...(peerBusError
+      ? [{ kind: "partial" as const, repoPath: activeRepoPath, label: "Agent peers", reason: peerBusError }]
+      : []),
     ...($registeredStatus.error
       ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}` }]
       : !$registeredStatus.complete
@@ -562,6 +571,15 @@
     }
   }
 
+  async function endMaviThread(row: AgentRow) {
+    if (!row.maviKey) return;
+    try {
+      await maviStore.stop(row.maviKey);
+    } catch (cause) {
+      toastStore.warning(`Couldn't end “${row.session}”: ${cause instanceof Error ? cause.message : String(cause)}`);
+    }
+  }
+
   function runAction(action: AgentRowAction) {
     const row = action.target;
     switch (action.kind) {
@@ -575,6 +593,10 @@
         return void reviewChanges(row);
       case "checkout":
         return openCheckout(row);
+      case "mavi-open":
+        return row.maviKey ? void showMaviThread(row.maviKey) : undefined;
+      case "mavi-end":
+        return void endMaviThread(row);
     }
   }
 
@@ -1006,7 +1028,7 @@
           {allReposCollapsed ? "Expand all" : "Collapse all"}
         </button>
       {/if}
-      {#if informationalRows.length > 0}
+      {#if informationalRows.length > 0 && !showAttentionTray}
         <button
           type="button"
           class="gp-btn inline-flex items-center gap-1.5"
@@ -1162,12 +1184,23 @@
                 {#if row.repoPath}
                   <RepoLogo path={row.repoPath} name={row.repoLabel} size={16} />
                 {/if}
-                <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={13} class="shrink-0" />
+                {#if row.origin === "mavi"}
+                  {#if row.maviSshHost}
+                    <Server size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+                  {:else}
+                    <MessagesSquare size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+                  {/if}
+                {:else}
+                  <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={13} class="shrink-0" />
+                {/if}
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                     <span class="font-medium text-textPrimary truncate">{row.session}</span>
+                    {#if row.origin === "mavi"}
+                      <span class="gp-chip shrink-0" data-tone="neutral">Mavi thread</span>
+                    {/if}
                     <span class="text-meta text-textMuted truncate">
-                      {row.repoLabel}{row.checkout ? ` · ${row.checkout}` : ""}
+                      {row.repoLabel}{row.checkout && row.checkout !== row.repoLabel ? ` · ${row.checkout}` : ""}
                     </span>
                     <span
                       class="gp-chip font-medium"
@@ -1204,6 +1237,8 @@
                       {:else if primaryAction.kind === "task"}<ListChecks size={11} />
                       {:else if primaryAction.kind === "start"}<Play size={11} />
                       {:else if primaryAction.kind === "review"}<FileDiff size={11} />
+                      {:else if primaryAction.kind === "mavi-open"}<ArrowUpRight size={11} />
+                      {:else if primaryAction.kind === "mavi-end"}<Square size={11} />
                       {:else}<FolderOpen size={11} />{/if}
                       <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span>
                     </button>
@@ -1231,15 +1266,7 @@
     {/if}
 
   <div class="gp-page">
-    {#if visible.length === 0 && maviRows.length > 0}
-      <!-- Mavi threads below are agent work, so no "nothing here" state; an
-           unread or failed plane still says so rather than looking quiet. -->
-      {#if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
-        <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div></div>
-      {:else if plane.gaps.length > 0 || scanning}
-        <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div></div>
-      {/if}
-    {:else if visible.length === 0}
+    {#if visible.length === 0}
       <div class="gp-page-body" data-testid="agents-empty">
         {#if searchQuery.trim() !== ""}
           <EmptyState
@@ -1363,6 +1390,8 @@
                     </button>
                     {#if group.repoPath}
                       <RepoLogo path={group.repoPath} name={group.repoLabel} size={16} />
+                    {:else if group.key === "__ssh_hosts__"}
+                      <Server size={16} class="shrink-0 text-textMuted" aria-hidden="true" />
                     {:else}
                       <Bot size={16} class="shrink-0 text-textMuted" aria-hidden="true" />
                     {/if}
@@ -1443,16 +1472,33 @@
                   {:else if entry.level > 1}
                     <span class="w-4 shrink-0" aria-hidden="true"></span>
                   {/if}
-                  <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={14} class="mt-0.5 shrink-0" />
+                  {#if row.origin === "mavi"}
+                    {#if row.maviSshHost}
+                      <Server size={14} class="mt-0.5 shrink-0 text-textMuted" aria-hidden="true" />
+                    {:else}
+                      <MessagesSquare size={14} class="mt-0.5 shrink-0 text-textMuted" aria-hidden="true" />
+                    {/if}
+                  {:else}
+                    <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={14} class="mt-0.5 shrink-0" />
+                  {/if}
                   <span class="min-w-0">
                 <span class="flex items-center gap-1.5 font-medium text-textPrimary">
                   {#if activelyRunning && !columnVisible("attention")}
                     <Loader2 size={11} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" />
                   {/if}
                   <span class="truncate">{row.session}</span>
+                  {#if row.origin === "mavi"}
+                    <span class="gp-chip shrink-0" data-tone="neutral">Mavi thread</span>
+                  {/if}
                 </span>
                 <span class="mt-0.5 flex items-center gap-1.5 text-textMuted min-w-0">
-                  <span class="shrink-0">{agentKindLabel(row.kind)}</span>
+                  <span class="shrink-0">
+                    {#if row.origin === "mavi"}
+                      Mavi thread{row.maviSshHost ? " · SSH host" : ""}{!columnVisible("checkout") && row.checkout ? ` · ${row.checkout}` : ""}
+                    {:else}
+                      {agentKindLabel(row.kind)}
+                    {/if}
+                  </span>
                   {#if !effectiveGrouped && !$agentsRepositoryScope}
                     <span aria-hidden="true">·</span>
                     {#if row.repoPath}
@@ -1476,6 +1522,8 @@
                       {:else if action.kind === "task"}<ListChecks size={11} />
                       {:else if action.kind === "start"}<Play size={11} />
                       {:else if action.kind === "review"}<FileDiff size={11} />
+                      {:else if action.kind === "mavi-open"}<ArrowUpRight size={11} />
+                      {:else if action.kind === "mavi-end"}<Square size={11} />
                       {:else}<FolderOpen size={11} />{/if}
                       <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
                     </button>
@@ -1489,12 +1537,19 @@
               {/if}
               {#if columnVisible("presence")}
                 <td class="px-3 py-2 align-top" title={row.presenceDetail}>
-                  <span class="inline-flex items-center gap-1.5">
-                    {#if row.presence === "live"}
-                      <span class="gp-live-dot" aria-hidden="true"></span>
-                    {/if}
-                    <span>{presenceWord(row)}</span>
-                  </span>
+                  {#if row.origin === "mavi" && row.maviStatus === "working"}
+                    <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
+                      <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                      <span>{row.maviPresenceLabel || "Working"}</span>
+                    </span>
+                  {:else}
+                    <span class="inline-flex items-center gap-1.5">
+                      {#if row.presence === "live"}
+                        <span class="gp-live-dot" aria-hidden="true"></span>
+                      {/if}
+                      <span>{row.origin === "mavi" && row.maviPresenceLabel ? row.maviPresenceLabel : presenceWord(row)}</span>
+                    </span>
+                  {/if}
                   {#if under.presence}
                     <span class="block text-textMuted" data-testid="agents-row-rollup-presence">{under.presence}</span>
                   {/if}
@@ -1610,7 +1665,11 @@
               {/if}
               {#if columnVisible("changes")}
                 <td class="px-3 py-2 align-top tabular-nums">
-                  {row.dirtyKnown ? row.dirtyFiles : "Not read"}
+                  {#if row.origin === "mavi"}
+                    {row.dirtyKnown ? `${row.dirtyFiles} edited` : "Not read"}
+                  {:else}
+                    {row.dirtyKnown ? row.dirtyFiles : "Not read"}
+                  {/if}
                 </td>
               {/if}
             </tr>
@@ -1618,9 +1677,6 @@
           {/each}
         </tbody>
       </table>
-    {/if}
-    {#if maviRows.length > 0}
-      <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
     {/if}
   </div>
   {/if}

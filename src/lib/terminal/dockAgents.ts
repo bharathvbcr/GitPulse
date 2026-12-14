@@ -2,6 +2,7 @@ import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions
 import { launcherLabel, type TabKind } from "./tabs";
 import type { EffectiveIsolation } from "../isolation/types";
 import type { AgentOscStatus } from "./commandBlocks";
+import type { AgentPlane } from "../agents/plane";
 
 export interface DockAgentStatus {
   label: string;
@@ -34,6 +35,76 @@ export interface DockAgentRow {
   childAlias?: string | null;
   /** The isolation the session runs under, when it reported one; drawn only when reduced. */
   isolation?: EffectiveIsolation | null;
+  /** Source origin for unified dock rows (`mavi` for Mavi threads, omitted/`terminal` for PTY tabs). */
+  origin?: "terminal" | "mavi";
+  /** Mavi thread key when `origin === "mavi"`. */
+  maviKey?: string | null;
+}
+
+/**
+ * Projects active or actionable Mavi thread rows from the unified Agent Plane
+ * into dock `here` / `elsewhere` rows so TerminalPanel's Agents lens,
+ * `agentAttention`, and `agentsRunning` stay in sync with `projectAgentPlane`.
+ */
+export function dockMaviRowsFromPlane(
+  plane: AgentPlane,
+  currentRepoPath: string,
+  paths: PathIdentityOptions = defaultPathOptions(),
+): { here: DockAgentRow[]; elsewhere: DockAgentRow[] } {
+  const here: DockAgentRow[] = [];
+  const elsewhere: DockAgentRow[] = [];
+  const currentKey = currentRepoPath ? identityKey(currentRepoPath, paths) : "";
+
+  for (const row of plane.rows) {
+    if (row.origin !== "mavi" || !row.maviKey) continue;
+    if (row.presence !== "live" && row.attention.length === 0) continue;
+
+    const rowKey = !row.maviSshHost && row.repoPath ? identityKey(row.repoPath, paths) : "";
+    const isHere = Boolean(currentKey && rowKey && rowKey === currentKey);
+    const attention = row.attention.includes("error")
+      ? "Failed"
+      : row.attention.includes("needs-you")
+        ? (row.attentionLabel || "Waiting")
+        : null;
+    const done = !attention && (row.attention.includes("finished") || row.attention.includes("idle-waiting"));
+    const running = row.presence === "live" && !row.fullyIdle && !attention && !done;
+    const status: DockAgentStatus = running
+      ? { label: row.maviPresenceLabel || "Working", cls: "text-accent" }
+      : done
+        ? { label: "Done", cls: "text-ok" }
+        : attention
+          ? { label: attention, cls: attention === "Failed" ? "text-danger" : "text-warn" }
+          : row.presence === "live"
+            ? { label: "Idle", cls: "text-textMuted" }
+            : { label: "Ended", cls: "text-textMuted" };
+
+    const dockRow: DockAgentRow = {
+      id: `mavi:${row.maviKey}`,
+      origin: "mavi",
+      maviKey: row.maviKey,
+      launcher: "claude",
+      title: row.session,
+      detail: row.maviSshHost
+        ? row.worktreePath
+        : isHere
+          ? (row.checkout && row.checkout !== row.repoLabel ? row.checkout : "Mavi thread")
+          : `${row.repoLabel}${row.checkout && row.checkout !== row.repoLabel ? ` · ${row.checkout}` : ""}`,
+      status,
+      attention,
+      repoPath: row.maviSshHost ? null : (row.repoPath || null),
+      repoName: row.maviSshHost ? "SSH hosts" : row.repoLabel,
+      checkout: row.checkout || null,
+      running,
+      done,
+      attentionDetail: row.attentionDetail,
+      lastActivityAt: row.attentionAt,
+    };
+
+    if (isHere) here.push(dockRow);
+    else elsewhere.push(dockRow);
+  }
+
+  return { here, elsewhere };
 }
 
 export type DockAgentFilter = "all" | "running" | "attention" | "done";

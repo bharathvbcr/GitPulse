@@ -15,7 +15,7 @@ import { requestInboxFocus, takeInboxFocus } from "../agents/inboxFocus";
 import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
 import AgentInbox from "./AgentInbox.svelte";
 import AgentsView from "./AgentsView.svelte";
-import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+import { maviStore } from "../mavi/store.svelte";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
 
@@ -495,9 +495,18 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(html).toContain('data-testid="agents-repo-group-done"');
     expect(html).toContain("1 needs attention");
     expect(html).toContain("1 done");
-    expect(html).toContain('data-testid="agents-dismiss-all"');
+    // When the attention tray is visible, Dismiss all lives in the tray only (no duplicate toolbar button).
+    expect(html).toContain('data-testid="agents-tray-dismiss-all"');
+    expect(html).not.toContain('data-testid="agents-dismiss-all"');
     expect(html).toContain('data-testid="agents-search"');
     expect(html).toContain('data-testid="agents-columns-toggle"');
+
+    // In flat mode (tray hidden), toolbar Dismiss all appears.
+    interfaceStore.setAgentsGroupByRepo("flat");
+    const flatDismissHtml = render(AgentsView).body;
+    expect(flatDismissHtml).not.toContain('data-testid="agents-attention-tray"');
+    expect(flatDismissHtml).toContain('data-testid="agents-dismiss-all"');
+    interfaceStore.setAgentsGroupByRepo("auto");
 
     // Filtered Needs action / Notifications views render ungrouped without the tray.
     interfaceStore.setAgentsFilter("attention");
@@ -536,57 +545,111 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(source).toContain("No agents match");
   });
 
-  it("renders RepoLogo on local Mavi rows, checkout fallback when Checkout hidden, and animated running indicator", () => {
-    const rows = [
-      {
-        key: "m-local",
-        title: "Local working thread",
-        where: "GitPulse",
-        root: "/code/GitPulse",
-        ssh: false,
-        live: true,
-        presence: "Working",
-        status: "working" as const,
-        attention: "",
-        needsAction: false,
-        edited: 1,
-        lastActivityAt: 1000,
-      },
-      {
-        key: "m-ssh",
-        title: "Remote idle thread",
-        where: "gpu:~/app",
-        root: null,
-        ssh: true,
-        live: false,
-        presence: "Not running",
-        status: "not_running" as const,
-        attention: "",
-        needsAction: false,
-        edited: null,
-        lastActivityAt: 500,
-      },
-    ];
-    const body = render(MaviAgentsTable, {
-      props: {
-        rows,
-        compact: false,
-        columnVisible: () => true,
-      },
-    }).body;
-    expect(body).toContain('data-repo-logo');
-    expect(body).toContain('data-testid="mavi-running-indicator"');
-    expect(body).toContain("animate-spin");
+  it("renders local and SSH Mavi threads inline in the unified treegrid, SSH hosts group, and attention tray", () => {
+    const prevRecords = maviStore.records;
+    const prevSummaries = maviStore.summaries;
+    try {
+      maviStore.records = [
+        {
+          key: "m-local",
+          title: "Local working thread",
+          target: { kind: "local", root: "/code/GitPulse" },
+          sessionId: "sess-local",
+          conversationId: null,
+          backend: "claude",
+          mode: "claude",
+          model: null,
+          createdAt: 1000,
+          lastActivityAt: 1000,
+        },
+        {
+          key: "m-ask",
+          title: "Needs approval thread",
+          target: { kind: "local", root: "/code/GitPulse" },
+          sessionId: "sess-ask",
+          conversationId: null,
+          backend: "claude",
+          mode: "claude",
+          model: null,
+          createdAt: 1500,
+          lastActivityAt: 1500,
+        },
+        {
+          key: "m-ssh",
+          title: "Remote idle thread",
+          target: { kind: "ssh", host: "gpu", dir: "~/app" },
+          sessionId: null,
+          conversationId: null,
+          backend: "claude",
+          mode: "claude",
+          model: null,
+          createdAt: 500,
+          lastActivityAt: 500,
+        },
+      ];
+      maviStore.summaries = {
+        "sess-local": {
+          id: "sess-local",
+          backend: "claude",
+          target: { kind: "local", root: "/code/GitPulse" },
+          mode: "claude",
+          model: null,
+          phase: "working",
+          conversation_id: null,
+          pending: 0,
+          turns: 1,
+          cost_usd: 0,
+          touched: ["src/a.ts", "src/b.ts"],
+          background_tasks: 0,
+          started_at_ms: 900,
+          last_activity_ms: 1000,
+          exit: null,
+          exit_ok: false,
+          last_turn: null,
+        },
+        "sess-ask": {
+          id: "sess-ask",
+          backend: "claude",
+          target: { kind: "local", root: "/code/GitPulse" },
+          mode: "claude",
+          model: null,
+          phase: "approval",
+          conversation_id: null,
+          pending: 1,
+          turns: 2,
+          cost_usd: 0,
+          touched: [],
+          background_tasks: 0,
+          started_at_ms: 1400,
+          last_activity_ms: 1500,
+          exit: null,
+          exit_ok: false,
+          last_turn: null,
+        },
+      };
+      maviStore.notifyPlane();
 
-    const noCheckoutBody = render(MaviAgentsTable, {
-      props: {
-        rows,
-        compact: false,
-        columnVisible: (key) => key !== "checkout",
-      },
-    }).body;
-    expect(noCheckoutBody).toContain("Mavi thread · GitPulse");
-    expect(noCheckoutBody).toContain("Mavi thread · SSH host · gpu:~/app");
+      interfaceStore.setAgentsGroupByRepo("auto");
+      const html = render(AgentsView).body;
+      expect(source).not.toContain("MaviAgentsTable");
+      expect(source).toContain("peerBusError");
+      expect(html).toContain("Local working thread");
+      expect(html).toContain("Needs approval thread");
+      expect(html).toContain("Remote idle thread");
+      expect(html).toContain("SSH hosts");
+      expect(html).toContain("gpu:~/app");
+      expect(html).toContain("Mavi thread");
+      expect(html).toContain('data-repo-logo');
+      expect(html).toContain('data-testid="mavi-running-indicator"');
+      expect(html).toContain("animate-spin");
+      expect(html).toContain('data-testid="agents-attention-tray"');
+      expect(html).toContain("Waiting for you");
+      expect(html).toContain("2 edited");
+    } finally {
+      maviStore.records = prevRecords;
+      maviStore.summaries = prevSummaries;
+      maviStore.notifyPlane();
+    }
   });
 
   it("persists and resets agentsGroupByRepo on interfaceStore", () => {

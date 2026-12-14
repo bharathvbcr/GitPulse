@@ -42,6 +42,8 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    MessagesSquare,
+    SquareTerminal,
   } from "@lucide/svelte";
   import {
     buildBatchMergeLanes,
@@ -66,6 +68,11 @@
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { headerAgentPlane } from "../agents/headerPlane";
+  import { worktreeLiveAgents } from "../agents/repoAttention";
+  import { setAgentsRepositoryScope } from "../agents/scope";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { showMaviThread } from "../mavi/navigate";
 
 
   let worktrees = $state<WorktreeInfo[]>([]);
@@ -711,9 +718,12 @@
     $repoStore.openTabs.some((tab) => sameRepo(tab.path, wt.path, { caseInsensitive: isCaseInsensitiveFs() })),
   );
 
-  /** Nothing to list but the main checkout: the panel explains instead. */
+  const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+  const worktreePaths = $derived(worktrees.map((wt) => wt.path));
+
+  /** Nothing to list (empty or only the main checkout): the panel explains instead. */
   const onlyMain = $derived(
-    !isLoading && !error && worktrees.length > 0 && worktrees.every((wt) => wt.is_main),
+    !isLoading && !error && (worktrees.length === 0 || worktrees.every((wt) => wt.is_main)),
   );
 
   /** Keeps the armed merge confirm open for another few seconds; the squash choice counts as attention. */
@@ -1223,6 +1233,7 @@
     {/if}
     <div class="space-y-0.5">
       {#each worktrees as wt (wt.path)}
+        {@const liveAgents = worktreeLiveAgents($headerAgentPlane.plane, wt.path, worktreePaths, pathOpts)}
         <div
           class="px-2 py-1 rounded-2xl flex flex-col hover:bg-surfaceHover group transition-colors
             {wt.is_main ? '' : 'ring-1 ring-inset ring-accent/25'}"
@@ -1383,6 +1394,40 @@
                   title="{isGitPulseLane(kind) ? 'Waylode task worktree' : `Agent worktree (${agentKindLabel(kind)})`}{isGitPulseLane(kind) ? ' — no agent is running in it' : ''}{slug ? `: ${slug}` : ''}"
                 >{agentKindLabel(kind)}</span>
               {/if}
+            {/if}
+            {#if liveAgents.terminals.length > 0}
+              <button
+                type="button"
+                class="gp-chip shrink-0 cursor-pointer hover:bg-accent/20"
+                data-tone={liveAgents.attention ? "warn" : "accent"}
+                data-kind="count"
+                data-testid="worktree-live-terminal"
+                title="{liveAgents.terminals.length === 1 ? `Live terminal: ${liveAgents.terminals[0].session}` : `${liveAgents.terminals.length} live terminals`} in {wt.name}. Open Agents."
+                onclick={() => {
+                  setAgentsRepositoryScope(wt.path);
+                  interfaceStore.setGlobalSurface("agents");
+                }}
+              >
+                <SquareTerminal size={9} aria-hidden="true" />
+                <span>{liveAgents.terminals.length === 1 ? agentKindLabel(liveAgents.terminals[0].kind) : `${liveAgents.terminals.length} live`}</span>
+              </button>
+            {/if}
+            {#if liveAgents.mavi.length > 0}
+              <button
+                type="button"
+                class="gp-chip shrink-0 cursor-pointer hover:bg-accent/20"
+                data-tone={liveAgents.mavi.some((r) => r.attentionUrgency === "blocking" || r.attentionUrgency === "error") ? "warn" : "accent"}
+                data-kind="count"
+                data-testid="worktree-live-mavi"
+                title="{liveAgents.mavi.length === 1 ? `Live Mavi thread: ${liveAgents.mavi[0].session}` : `${liveAgents.mavi.length} live Mavi threads`} in {wt.name}. Open in Mavi."
+                onclick={() => {
+                  const key = liveAgents.mavi[0]?.maviKey;
+                  if (key) void showMaviThread(key);
+                }}
+              >
+                <MessagesSquare size={9} aria-hidden="true" />
+                <span>{liveAgents.mavi.length === 1 ? "Mavi" : `${liveAgents.mavi.length} Mavi`}</span>
+              </button>
             {/if}
             {#if wt.is_bare}
               <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>

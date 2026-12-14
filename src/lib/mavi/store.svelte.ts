@@ -231,6 +231,20 @@ class MaviStore {
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
+  #planeListeners = new Set<() => void>();
+
+  /** Subscribes to thread/summary changes relevant to the unified Agent Plane. */
+  subscribePlane(listener: () => void): () => void {
+    this.#planeListeners.add(listener);
+    return () => {
+      this.#planeListeners.delete(listener);
+    };
+  }
+
+  /** Notifies plane subscribers (also useful in tests after direct state mutations). */
+  notifyPlane(): void {
+    for (const listener of this.#planeListeners) listener();
+  }
 
   /**
    * Starts listening and reads what the host already runs. Idempotent; a
@@ -389,6 +403,7 @@ class MaviStore {
 
   #persist(): void {
     writeThreadRecords(storage(), this.records);
+    this.notifyPlane();
   }
 
   /** Writes every thread's unsent words: its draft, then anything queued. */
@@ -449,6 +464,7 @@ class MaviStore {
       if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
+    this.notifyPlane();
   }
 
   /**

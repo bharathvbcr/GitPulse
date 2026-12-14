@@ -168,3 +168,80 @@ describe("the bell setting and the Agents headline", () => {
     expect(plane().attention.needing).toBe(0);
   });
 });
+
+describe("Mavi threads remain distinct from disk checkouts and live terminals", () => {
+  it("counts plane.checkouts, plane.live, plane.maviThreads, and plane.maviLive separately", () => {
+    const plane = project({
+      probes: [probe({ snapshot: snapshot({ worktrees: listing(items) }) })],
+      terminals: records.map((record) => terminal({
+        key: record.key,
+        label: record.label,
+        status: record.status,
+        repoPath: record.repoPath,
+        sessionId: record.sessionId,
+        cwd: directories.get(record.sessionId) ?? null,
+      })),
+      maviThreads: [
+        {
+          key: "m-1",
+          title: "Refactor auth",
+          targetKind: "local",
+          repoPath: "/repo",
+          sshHost: null,
+          where: "repo",
+          live: true,
+          status: "working",
+          phase: "working",
+          edited: 2,
+          lastActivityAt: 1000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "m-2",
+          title: "Approve migration",
+          targetKind: "ssh",
+          repoPath: "",
+          sshHost: "gpu",
+          where: "gpu:~/app",
+          live: true,
+          status: "needs_you",
+          phase: "approval",
+          edited: 0,
+          lastActivityAt: 2000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "m-3",
+          title: "Stopped thread",
+          targetKind: "local",
+          repoPath: "/repo",
+          sshHost: null,
+          where: "repo",
+          live: false,
+          status: "not_running",
+          phase: null,
+          edited: null,
+          lastActivityAt: 500,
+          canResume: false,
+          movedToTerminalAt: null,
+        },
+      ],
+    });
+
+    // Disk checkouts and live terminals are unaffected by Mavi threads.
+    expect(plane.checkouts).toBe(facetSessions);
+    expect(plane.live).toBe(2);
+    // Mavi counts are tracked separately.
+    expect(plane.maviThreads).toBe(3);
+    expect(plane.maviLive).toBe(2);
+    // Attention includes the Mavi approval thread.
+    expect(plane.attention.needing).toBe(1);
+    const headline = planeHeadline(plane, plane.rows.length);
+    expect(headline).toContain("3 agent checkouts");
+    expect(headline).toContain("2 live terminals");
+    expect(headline).toContain("3 Mavi threads (2 running)");
+    expect(headline).toContain("1 need attention");
+  });
+});

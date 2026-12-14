@@ -15,13 +15,17 @@
 
 import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import type { AttentionKind, SessionAttentionUrgency } from "../terminal/sessionActivity";
+import type { MaviSummary } from "../mavi/types";
+import { targetLabel, type ThreadRecord, type ThreadStatus } from "../mavi/threads";
 import type { AgentRepoTarget } from "./store";
+import { nearestContaining } from "./cwd";
 import {
   ATTENTION_REASONS,
   scopeToRepository,
   type AgentPlane,
   type AgentRow,
   type AttentionReason,
+  type PlaneMaviThread,
   type PlaneProbe,
   type PlaneTerminal,
 } from "./plane";
@@ -135,6 +139,112 @@ export function planeTerminals(
       parentSessionId: record.parentSessionId ?? null,
     };
   });
+}
+
+/** Mavi threads as the plane reads them: shared by AgentsView, header pills, dock, Worktrees and Fleet. */
+export function planeMaviThreads(
+  records: readonly ThreadRecord[],
+  summaryOf: (record: ThreadRecord) => Pick<MaviSummary, "phase" | "touched"> | null,
+  statusOf: (record: ThreadRecord) => ThreadStatus,
+): PlaneMaviThread[] {
+  return records.map((record) => {
+    const summary = summaryOf(record);
+    const status = statusOf(record);
+    const live = !!summary && summary.phase !== "ended";
+    const isSsh = record.target.kind === "ssh";
+    return {
+      key: record.key,
+      title: record.title,
+      targetKind: record.target.kind,
+      repoPath: record.target.kind === "local" ? record.target.root : "",
+      sshHost: isSsh ? record.target.host : null,
+      sshDir: isSsh ? record.target.dir : null,
+      where: targetLabel(record.target),
+      status,
+      phase: summary?.phase ?? null,
+      live,
+      canResume: Boolean(record.conversationId),
+      movedToTerminalAt: record.movedToTerminalAt ?? null,
+      editedFiles: summary ? summary.touched.length : null,
+      lastActivityAt: record.lastActivityAt,
+    };
+  });
+}
+
+export interface WorktreeLiveAgents {
+  terminals: AgentRow[];
+  mavi: AgentRow[];
+  attention: boolean;
+}
+
+/**
+ * Live terminal and Mavi rows belonging to `worktreePath`, resolved against
+ * `allWorktreePaths` via nearest-containing path matching so a session inside
+ * a linked worktree never bleeds onto the main worktree.
+ */
+export function worktreeLiveAgents(
+  plane: AgentPlane,
+  worktreePath: string,
+  allWorktreePaths: readonly string[],
+  paths: PathIdentityOptions,
+): WorktreeLiveAgents {
+  const targetKey = identityKey(worktreePath, paths);
+  if (!targetKey) return { terminals: [], mavi: [], attention: false };
+  const byKey = new Map<string, string>();
+  for (const wt of allWorktreePaths) {
+    const k = identityKey(wt, paths);
+    if (k && !byKey.has(k)) byKey.set(k, k);
+  }
+  if (!byKey.has(targetKey)) byKey.set(targetKey, targetKey);
+
+  const terminals: AgentRow[] = [];
+  const mavi: AgentRow[] = [];
+  let attention = false;
+  for (const row of plane.rows) {
+    if (row.presence !== "live") continue;
+    const candidatePath = row.worktreePath || row.checkoutPath || "";
+    if (!candidatePath) continue;
+    const matched = nearestContaining(byKey, candidatePath, paths);
+    if (matched !== targetKey) continue;
+    if (row.origin === "mavi") {
+      mavi.push(row);
+    } else if (row.origin === "terminal" || row.liveKey !== null) {
+      terminals.push(row);
+    } else {
+      continue;
+    }
+    if (row.attention.some((reason) => ASKS.has(reason))) attention = true;
+  }
+  return { terminals, mavi, attention };
+}
+
+export interface RepoLiveAgentsSummary {
+  liveTerminals: number;
+  liveMavi: number;
+  totalLive: number;
+  attention: boolean;
+}
+
+/** Live terminal and Mavi session counts for a repository from the unified plane. */
+export function repoLiveAgentsSummary(
+  plane: AgentPlane,
+  repoPath: string,
+  paths: PathIdentityOptions,
+): RepoLiveAgentsSummary {
+  const rows = scopeToRepository(plane.roots, repoPath, paths);
+  let liveTerminals = 0;
+  let liveMavi = 0;
+  let attention = false;
+  const walk = (row: AgentRow) => {
+    if (row.origin !== "session" && row.presence === "live") {
+      if (row.origin === "mavi") liveMavi += 1;
+      else liveTerminals += 1;
+      if (row.attention.some((reason) => ASKS.has(reason))) attention = true;
+    }
+    for (const child of row.children) walk(child);
+  };
+  for (const row of rows) walk(row);
+  return { liveTerminals, liveMavi, totalLive: liveTerminals + liveMavi, attention };
 }
 
 function mostUrgent(rows: readonly AgentRow[], pick: ReadonlySet<AttentionReason>): AttentionReason | null {

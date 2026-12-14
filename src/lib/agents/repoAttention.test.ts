@@ -202,3 +202,63 @@ describe("planeTerminals", () => {
     expect(rows[0]).toMatchObject({ sessionId: "", attention: null, cwd: null });
   });
 });
+
+describe("unified Mavi attention and worktree/repo live summaries", () => {
+  it("reflects Mavi attention in repoAgentPill alongside terminals", async () => {
+    const { projectAgentPlane } = await import("./plane");
+    const { repoAgentPill, worktreeLiveAgents, repoLiveAgentsSummary } = await import("./repoAttention");
+    const plane = projectAgentPlane({
+      probes: [],
+      tasks: null,
+      paths: { caseInsensitive: false },
+      terminals: [
+        {
+          key: "t-wt",
+          label: "Claude Code",
+          launcher: "claude",
+          title: "wt-term",
+          sessionId: "s-wt",
+          repoPath: "/repo/main",
+          cwd: "/repo/main/.claude/worktrees/feat",
+          status: "running",
+          attention: null,
+          taskRunId: null,
+        },
+      ],
+      maviThreads: [
+        {
+          key: "m-main",
+          title: "Main Mavi",
+          targetKind: "local",
+          repoPath: "/repo/main",
+          sshHost: null,
+          where: "main",
+          live: true,
+          status: "needs_you",
+          phase: "approval",
+          edited: 1,
+          lastActivityAt: 1000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+      ],
+    });
+
+    const pill = repoAgentPill({ plane, probes: [], repoPath: "/repo/main", paths: { caseInsensitive: false } });
+    expect(pill).toMatchObject({ state: "attention", live: 2, reason: "needs-you", tone: "warn" });
+
+    // worktreeLiveAgents scopes linked worktree terminals to the linked worktree without bleeding onto main.
+    const paths = ["/repo/main", "/repo/main/.claude/worktrees/feat"];
+    const mainLive = worktreeLiveAgents(plane, "/repo/main", paths, { caseInsensitive: false });
+    expect(mainLive.terminals).toHaveLength(0);
+    expect(mainLive.mavi).toHaveLength(1);
+    expect(mainLive.attention).toBe(true);
+
+    const featLive = worktreeLiveAgents(plane, "/repo/main/.claude/worktrees/feat", paths, { caseInsensitive: false });
+    expect(featLive.terminals).toHaveLength(1);
+    expect(featLive.mavi).toHaveLength(0);
+
+    const repoSummary = repoLiveAgentsSummary(plane, "/repo/main", { caseInsensitive: false });
+    expect(repoSummary).toMatchObject({ liveTerminals: 1, liveMavi: 1, totalLive: 2, attention: true });
+  });
+});

@@ -13,8 +13,9 @@ import { readable, type Readable } from "svelte/store";
 import { isCaseInsensitiveFs } from "../repos/paths";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions } from "../terminal/sessionRegistry";
+import { maviStore } from "../mavi/store.svelte";
 import { agentDirectories } from "./cwd";
-import { planeTerminals } from "./repoAttention";
+import { planeMaviThreads, planeTerminals } from "./repoAttention";
 import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "./plane";
 import { agentPlaneStore } from "./store";
 
@@ -49,13 +50,18 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
     const terminals = planeTerminals(sessions, activity, directories).map((t) =>
       t.title === t.label ? t : { ...t, title: t.label },
     );
-    // Probes compare by identity (a sweep replaces the array); terminals by
-    // value, because an unrelated output tick republishes the same facts.
-    const next = `${JSON.stringify(terminals)}|${probes.length}`;
+    const maviThreads = planeMaviThreads(
+      maviStore.records,
+      (record) => maviStore.summaryOf(record),
+      (record) => maviStore.status(record),
+    );
+    // Probes compare by identity (a sweep replaces the array); terminals and
+    // Mavi threads by value, because an unrelated output tick republishes the same facts.
+    const next = `${JSON.stringify(terminals)}|${JSON.stringify(maviThreads)}|${probes.length}`;
     if (next === signature && probesSeen === probes) return;
     signature = next;
     probesSeen = probes;
-    set({ plane: projectAgentPlane({ probes, terminals, tasks: null, paths: paths() }), probes });
+    set({ plane: projectAgentPlane({ probes, terminals, tasks: null, maviThreads, paths: paths() }), probes });
   };
 
   const stops = [
@@ -63,6 +69,7 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
     sessionActivity.subscribeStructural((value) => { activity = value; refresh(); }),
     agentDirectories.subscribe((value) => { directories = value; refresh(); }),
     agentPlaneStore.subscribe((value) => { probes = value.probes; refresh(); }),
+    maviStore.subscribePlane(() => { refresh(); }),
   ];
   started = true;
   refresh();

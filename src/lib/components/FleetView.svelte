@@ -51,6 +51,10 @@
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import PageHeader from "./PageHeader.svelte";
+  import { isMacOS } from "../platform";
+  import { headerAgentPlane } from "../agents/headerPlane";
+  import { repoLiveAgentsSummary } from "../agents/repoAttention";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
   let runnersOpen = $state(false);
@@ -76,7 +80,6 @@
     FolderGit2,
     GitBranch,
     HardDrive,
-    LayoutGrid,
     ArrowDownToLine,
     ChevronDown,
     ChevronRight,
@@ -398,7 +401,34 @@
   const FLEET_ROW_COMPACT = 36;
   const fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS);
 
+  const fleetPathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+  const macos = isMacOS();
   let columnMenuOpen = $state(false);
+  let columnsAnchor = $state<HTMLElement | null>(null);
+  let columnsToggleBtn = $state<HTMLButtonElement | null>(null);
+
+  function onWindowKey(event: KeyboardEvent) {
+    if (!active || !columnMenuOpen) return;
+    if (event.key === "Escape") {
+      columnMenuOpen = false;
+      event.preventDefault();
+      columnsToggleBtn?.focus();
+    }
+  }
+
+  function onWindowPointerDown(event: PointerEvent) {
+    if (!columnMenuOpen) return;
+    if (columnsAnchor && event.target instanceof Node && !columnsAnchor.contains(event.target)) {
+      columnMenuOpen = false;
+    }
+  }
+
+  function liveAgentsLabel(liveTerminals: number, liveMavi: number): string {
+    const parts: string[] = [];
+    if (liveTerminals > 0) parts.push(`${liveTerminals} live`);
+    if (liveMavi > 0) parts.push(`${liveMavi} Mavi`);
+    return parts.join(" · ");
+  }
 
   function ariaSort(key: SortKey): "ascending" | "descending" | "none" {
     if (sort.key !== key) return "none";
@@ -668,6 +698,8 @@
   }
 </script>
 
+<svelte:window onkeydown={onWindowKey} onpointerdown={onWindowPointerDown} />
+
 <!-- `region` really is non-interactive, so the rule is right about the role
      — but every alternative is worse. A window listener would keep firing
      while Fleet is *hidden* rather than unmounted, stealing "/" and "s" from
@@ -688,43 +720,34 @@
   tabindex="-1"
   onkeydown={onGridKeydown}
 >
-  <!-- Header band: the one sentence, then the totals. -->
-  <header class="shrink-0 px-4 py-3 flex flex-col gap-3">
-    <div class="flex items-start gap-3">
-      <div class="flex items-center gap-2 min-w-0 flex-1">
-        <LayoutGrid size={16} class="text-accent shrink-0" />
-        <div class="min-w-0">
-          <h1 class="text-sm font-semibold text-textPrimary">Fleet</h1>
-          <p class="text-meta text-textMuted truncate" data-testid="fleet-headline">
-            {headline.sentence}
-          </p>
-        </div>
-      </div>
-      <div class="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          onclick={() => void fleetStore.refresh(sweepPaths)}
-          disabled={$fleetStore.snapshotLoading}
-          title="Re-read worktrees, agent sessions, commit history and last activity. Cheap: two git calls per repository, three for one that has been quiet all quarter."
-        >
-          <RefreshCw size={11} class={$fleetStore.snapshotLoading ? "animate-spin" : ""} />
-          <span>Refresh</span>
-        </button>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          onclick={() => interfaceStore.setFleetOpen(false)}
-          title="Close Fleet"
-          aria-label="Close Fleet"
-        >
-          <X size={14} />
-        </button>
-      </div>
-    </div>
+  <!-- Header band: standard PageHeader, then error notice and totals strip. -->
+  <PageHeader title="Fleet" level={1} description={headline.sentence} descriptionTestId="fleet-headline">
+    {#snippet actions()}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        onclick={() => void fleetStore.refresh(sweepPaths)}
+        disabled={$fleetStore.snapshotLoading}
+        title="Re-read worktrees, agent sessions, commit history and last activity. Cheap: two git calls per repository, three for one that has been quiet all quarter."
+      >
+        <RefreshCw size={11} class={$fleetStore.snapshotLoading ? "animate-spin" : ""} />
+        <span>Refresh</span>
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn"
+        data-size="sm"
+        onclick={() => interfaceStore.setFleetOpen(false)}
+        title="Close Fleet"
+        aria-label="Close Fleet"
+      >
+        <X size={14} />
+      </button>
+    {/snippet}
+  </PageHeader>
 
+  <div class="shrink-0 px-4 py-2 flex flex-col gap-2">
     {#if $fleetStore.snapshotError}
       {@const unread = describeFailure(
         { verb: "read", object: "worktrees, agent sessions, commit history or last activity for any repository" },
@@ -743,7 +766,7 @@
          — but only when there is something it could not count, which is what
          let five cards become one line. -->
     <FleetTotals totals={totalStrip} />
-  </header>
+  </div>
 
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
     <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
@@ -771,23 +794,29 @@
 
   <!-- Toolbar: filter, search, and the four scans that cost something. -->
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
-    <div class="flex items-center gap-1" role="group" aria-label="Filter repositories">
+    <div class="gp-segmented" class:gp-liquid-tabs={macos} role="group" aria-label="Filter repositories">
       <button
         type="button"
-        class="gp-chip cursor-pointer"
-        data-kind="label"
-        data-tone={filter === "all" ? "accent" : "neutral"}
+        class="gp-seg-btn inline-flex items-center gap-1.5 text-meta!"
+        data-active={filter === "all"}
         aria-pressed={filter === "all"}
-        onclick={() => (filter = "all")}>All ({rows.length})</button
+        onclick={() => (filter = "all")}
       >
+        <span>All</span>
+        <span class="gp-chip" data-kind="count" data-size="inline" data-tone="neutral">{rows.length}</span>
+      </button>
       <button
         type="button"
-        class="gp-chip cursor-pointer"
-        data-kind="label"
-        data-tone={filter === "attention" ? "accent" : "neutral"}
+        class="gp-seg-btn inline-flex items-center gap-1.5 text-meta!"
+        data-active={filter === "attention"}
         aria-pressed={filter === "attention"}
-        onclick={() => (filter = "attention")}>Needs attention ({headline.attention})</button
+        onclick={() => (filter = "attention")}
       >
+        <span>Needs attention</span>
+        {#if headline.attention > 0}
+          <span class="gp-chip" data-kind="count" data-size="inline" data-tone="warn">{headline.attention}</span>
+        {/if}
+      </button>
     </div>
 
     <!-- The one search field of the app: a gp-field pill with the icon and the
@@ -898,8 +927,9 @@
 
     <!-- Columns and density. A grid of eleven columns is not the same grid for
          someone auditing dependencies and someone reclaiming disk. -->
-    <div class="relative">
+    <div class="relative" bind:this={columnsAnchor}>
       <button
+        bind:this={columnsToggleBtn}
         type="button"
         class="gp-btn" data-size="sm"
         aria-expanded={columnMenuOpen}
@@ -1123,7 +1153,10 @@
                     <span class="flex items-center gap-1 text-micro text-textMuted">
                       {#if row.branch}
                         <GitBranch size={9} class="shrink-0" />
-                        <span class="truncate max-w-40">{row.branch}</span>
+                        <span
+                          class="truncate max-w-40"
+                          data-width-cap="truncating branch name in table cell"
+                        >{row.branch}</span>
                         <span aria-hidden="true">·</span>
                       {/if}
                       <span class="truncate">{row.headline}</span>
@@ -1200,6 +1233,7 @@
               {/if}
 
               {#if !hiddenColumns.has("work")}
+              {@const liveAgents = repoLiveAgentsSummary($headerAgentPlane.plane, row.path, fleetPathOpts)}
               <td class="{cellPad} align-top">
                 <FleetCell cell={row.work} label="Worktrees and agents">
                   {#if row.work.kind === "read"}
@@ -1219,6 +1253,21 @@
                           void openAgents(row);
                         }}
                         >{agentSessionsLabel(row.work.value.agentSessions)}</button
+                      >
+                    {/if}
+                    {#if liveAgents.totalLive > 0}
+                      <button
+                        type="button"
+                        class="gp-chip cursor-pointer hover:text-accent"
+                        data-kind="label"
+                        data-tone={liveAgents.attention ? "warn" : "accent"}
+                        data-testid="fleet-live-agents"
+                        title="Live agent sessions in {row.label}. Show them in Agents."
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          void openAgents(row);
+                        }}
+                        >{liveAgentsLabel(liveAgents.liveTerminals, liveAgents.liveMavi)}</button
                       >
                     {/if}
                   {/if}

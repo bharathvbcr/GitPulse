@@ -13,6 +13,7 @@
     Eye,
     Layers,
     Loader2,
+    MessagesSquare,
     Search,
     ShieldAlert,
     X,
@@ -295,7 +296,11 @@
       title={rowTitle(row, isHere)}
       onclick={() => onPick(row.id)}
     >
-      <LauncherIcon kind={row.launcher} size={14} class="shrink-0" />
+      {#if row.origin === "mavi"}
+        <MessagesSquare size={14} class="shrink-0 text-textMuted" aria-hidden="true" />
+      {:else}
+        <LauncherIcon kind={row.launcher} size={14} class="shrink-0" />
+      {/if}
       {#if showRepoLogo && row.repoPath}
         <RepoLogo path={row.repoPath} name={row.repoName ?? undefined} size={14} class="shrink-0" />
       {/if}
@@ -305,6 +310,9 @@
             <span class="text-accent shrink-0" title="Child session spawned by parent agent" data-testid="dock-agent-child-badge">↳</span>
           {/if}
           <span class="truncate font-medium text-textPrimary">{row.title}</span>
+          {#if row.origin === "mavi"}
+            <span class="gp-chip shrink-0" data-tone="neutral" data-kind="label">Mavi thread</span>
+          {/if}
           {#if row.childAlias}
             <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
           {/if}

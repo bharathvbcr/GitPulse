@@ -322,3 +322,97 @@ describe("isolation reduced badge (O1)", () => {
     expect(isolationReducedBadge({ ...asked, degraded_reason: "  " })).toBeNull();
   });
 });
+
+describe("dockMaviRowsFromPlane", () => {
+  it("projects local and remote Mavi threads from the unified plane into here and elsewhere dock rows", async () => {
+    const { projectAgentPlane } = await import("../agents/plane");
+    const { dockMaviRowsFromPlane } = await import("./dockAgents");
+    const plane = projectAgentPlane({
+      probes: [],
+      terminals: [],
+      tasks: null,
+      paths: { caseInsensitive: false },
+      maviThreads: [
+        {
+          key: "m-here",
+          title: "Local Mavi",
+          targetKind: "local",
+          repoPath: "/repo/alpha",
+          sshHost: null,
+          where: "alpha",
+          live: true,
+          status: "working",
+          phase: "working",
+          edited: 1,
+          lastActivityAt: 2000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "m-else",
+          title: "Other repo Mavi",
+          targetKind: "local",
+          repoPath: "/repo/beta",
+          sshHost: null,
+          where: "beta",
+          live: true,
+          status: "needs_you",
+          phase: "approval",
+          edited: 0,
+          lastActivityAt: 3000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "m-ssh",
+          title: "Remote SSH Mavi",
+          targetKind: "ssh",
+          repoPath: "",
+          sshHost: "gpu",
+          where: "gpu:~/app",
+          live: true,
+          status: "working",
+          phase: "working",
+          edited: null,
+          lastActivityAt: 1000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "m-stopped",
+          title: "Stopped Mavi",
+          targetKind: "local",
+          repoPath: "/repo/alpha",
+          sshHost: null,
+          where: "alpha",
+          live: false,
+          status: "not_running",
+          phase: null,
+          edited: null,
+          lastActivityAt: 500,
+          canResume: false,
+          movedToTerminalAt: null,
+        },
+      ],
+    });
+    const { here, elsewhere } = dockMaviRowsFromPlane(plane, "/repo/alpha", false);
+    expect(here).toHaveLength(1);
+    expect(here[0]).toMatchObject({
+      id: "mavi:m-here",
+      origin: "mavi",
+      maviKey: "m-here",
+      running: true,
+      title: "Local Mavi",
+    });
+    expect(elsewhere).toHaveLength(2);
+    expect(elsewhere.find((r) => r.maviKey === "m-else")).toMatchObject({
+      attention: "Waiting for you",
+      running: false,
+    });
+    expect(elsewhere.find((r) => r.maviKey === "m-ssh")).toMatchObject({
+      repoName: "SSH hosts",
+      detail: "gpu:~/app",
+      running: true,
+    });
+  });
+});

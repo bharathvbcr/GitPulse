@@ -154,7 +154,7 @@ export type AgentPresence = "live" | "exited" | "on-disk" | "missing";
  * terminal joins it. `session` is a child agent process the process table
  * shows under another session: it exists only nested under its parent.
  */
-export type AgentOrigin = "checkout" | "terminal" | "task" | "session";
+export type AgentOrigin = "checkout" | "terminal" | "task" | "session" | "mavi";
 
 export type GapKind = "failed" | "skipped" | "unread" | "partial";
 
@@ -236,11 +236,45 @@ export interface TaskProbe {
   tasks: readonly PlaneTask[];
 }
 
+export type PlaneMaviStatus =
+  | "needs_you"
+  | "working"
+  | "failed"
+  | "review"
+  | "done"
+  | "background"
+  | "idle"
+  | "not_running";
+
+export interface PlaneMaviThread {
+  key: string;
+  title: string;
+  targetKind: "local" | "ssh";
+  /** Repository / worktree root for local threads; empty string for SSH threads. */
+  repoPath: string;
+  /** Remote host name for SSH threads; null for local threads. */
+  sshHost: string | null;
+  /** Remote directory for SSH threads; null for local threads. */
+  sshDir: string | null;
+  /** Display label for the target (repo basename for local, `host:dir` for SSH). */
+  where: string;
+  status: PlaneMaviStatus;
+  phase: string | null;
+  live: boolean;
+  canResume?: boolean;
+  movedToTerminalAt?: number | null;
+  /** Files edited by Mavi's own tools; null when no host session is known. */
+  editedFiles: number | null;
+  lastActivityAt: number;
+}
+
 export interface PlaneInput {
   probes: readonly PlaneProbe[];
   terminals: readonly PlaneTerminal[];
   /** Null when the caller is not watching task attempts at all. */
   tasks: TaskProbe | null;
+  /** Mavi conversation threads to include in the unified plane. */
+  maviThreads?: readonly PlaneMaviThread[];
   paths: PathIdentityOptions;
 }
 
@@ -313,6 +347,14 @@ export interface AgentRow {
   dirtyKnown: boolean;
   liveKey: string | null;
   taskRunId: string | null;
+  /** Mavi thread key when `origin === "mavi"`; null for other origins. */
+  maviKey: string | null;
+  /** Mavi thread status when `origin === "mavi"`; null for other origins. */
+  maviStatus: PlaneMaviStatus | null;
+  /** Human-readable Mavi presence phrase when `origin === "mavi"`; null otherwise. */
+  maviPresenceLabel: string | null;
+  /** Remote SSH host when `origin === "mavi"` and targeting SSH; null otherwise. */
+  maviSshHost: string | null;
   /** Hook-reported active subagents owned by this session (`HubSessionState.active_subagents`). */
   activeSubagents: PlaneSubagent[];
   /**
@@ -353,6 +395,10 @@ export interface AgentPlane {
   checkoutsFloor: boolean;
   /** Live agent terminals this window started: `liveAgentCount` over the same terminals. */
   live: number;
+  /** Mavi threads projected into this plane, distinct from disk checkouts and live terminals. */
+  maviThreads: number;
+  /** Of those Mavi threads, how many currently have a live host session. */
+  maviLive: number;
   /** Task attempts the workbench returned. Null when they were not read or not watched. */
   taskAttempts: number | null;
   tasksWatched: boolean;
@@ -395,6 +441,10 @@ interface Draft {
   providerSessionId: string | null;
   liveKey: string | null;
   taskRunId: string | null;
+  maviKey: string | null;
+  maviStatus: PlaneMaviStatus | null;
+  maviPresenceLabel: string | null;
+  maviSshHost: string | null;
   dirtyFiles: number | null;
   dirtyKnown: boolean;
   parallelFloor: boolean;
@@ -746,6 +796,10 @@ function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<str
     providerSessionId: null,
     liveKey: null,
     taskRunId: null,
+    maviKey: null,
+    maviStatus: null,
+    maviPresenceLabel: null,
+    maviSshHost: null,
     dirtyFiles: item.dirty_files,
     dirtyKnown: item.dirty_files !== null,
     parallelFloor: family.floor,
@@ -797,6 +851,10 @@ function fromTerminal(terminal: PlaneTerminal, cwd: string | null, places: Reado
     providerSessionId: null,
     liveKey: null,
     taskRunId: null,
+    maviKey: null,
+    maviStatus: null,
+    maviPresenceLabel: null,
+    maviSshHost: null,
     dirtyFiles: null,
     dirtyKnown: false,
     parallelFloor: false,
@@ -863,10 +921,124 @@ function fromTask(task: PlaneTask, places: ReadonlyMap<string, Place>, paths: Pa
     providerSessionId: null,
     liveKey: null,
     taskRunId: task.runId,
+    maviKey: null,
+    maviStatus: null,
+    maviPresenceLabel: null,
+    maviSshHost: null,
     dirtyFiles: null,
     dirtyKnown: false,
     parallelFloor: false,
     diskSessions: null,
+    sessionId: null,
+    parentSessionId: null,
+    runRole: null,
+    parent: null,
+    activeSubagents: [],
+  };
+}
+
+function maviPresenceLabelOf(thread: PlaneMaviThread): string {
+  if (thread.movedToTerminalAt) return "In a terminal tab";
+  switch (thread.phase) {
+    case "working":
+      return "Working";
+    case "approval":
+      return "Waiting for you";
+    case "idle":
+    case "ready":
+      return "Running, idle";
+    default:
+      return thread.canResume ? "Not running (can resume)" : "Not running";
+  }
+}
+
+function maviAttentionOf(thread: PlaneMaviThread): {
+  reasons: AttentionReason[];
+  urgency: SessionAttentionUrgency | null;
+  label: string | null;
+} {
+  switch (thread.status) {
+    case "needs_you":
+      return { reasons: ["needs-you"], urgency: "blocking", label: "Waiting for you" };
+    case "failed":
+      return { reasons: ["error"], urgency: "error", label: "Failed" };
+    case "review":
+      return { reasons: ["needs-you"], urgency: "blocking", label: "Ready for review" };
+    case "done":
+      return { reasons: ["finished"], urgency: "informational", label: "Done" };
+    default:
+      return { reasons: [], urgency: null, label: null };
+  }
+}
+
+function fromMaviThread(
+  thread: PlaneMaviThread,
+  places: ReadonlyMap<string, Place>,
+  paths: PathIdentityOptions,
+): Draft {
+  const isSsh = thread.targetKind === "ssh";
+  const place = !isSsh && thread.repoPath ? nearestContaining(places, thread.repoPath, paths) : undefined;
+  const family = place?.family;
+  const repoPath = isSsh ? "" : (family?.repoPath || thread.repoPath);
+  const repoLabel = isSsh
+    ? "SSH hosts"
+    : (family?.repoLabel || clean(thread.where || thread.repoPath, 80));
+  const checkout = isSsh
+    ? clean(thread.where || thread.sshHost || "", 80)
+    : place && place.checkout !== "Main worktree"
+      ? place.checkout
+      : clean(thread.where || place?.checkout || "Main worktree", 80);
+  const presenceLabel = maviPresenceLabelOf(thread);
+  const presence: AgentPresence = thread.live
+    ? "live"
+    : thread.status === "failed"
+      ? "exited"
+      : "on-disk";
+  const presenceDetail = thread.live
+    ? `A Mavi conversation thread (${presenceLabel.toLowerCase()}).`
+    : thread.canResume
+      ? "A Mavi conversation thread. Not running now; can be resumed."
+      : "A Mavi conversation thread. Not running now.";
+  const att = maviAttentionOf(thread);
+  const fullyIdle = thread.live && (thread.status === "idle" || thread.status === "done" || thread.status === "review");
+  return {
+    repoPath,
+    repoLabel,
+    kind: "mavi",
+    launcher: "mavi",
+    session: clean(thread.title, 80) || "Untitled thread",
+    checkout,
+    worktreePath: isSsh ? clean(thread.where, 160) : thread.repoPath,
+    checkoutPath: isSsh ? null : (place?.path ?? (thread.repoPath || null)),
+    origin: "mavi",
+    presence,
+    presenceDetail,
+    attention: new Set(att.reasons),
+    terminalPrimaryReason: att.reasons[0] ?? null,
+    attentionUrgency: att.urgency,
+    attentionEvent: thread.status === "needs_you" ? "approval" : thread.status === "done" ? "turn_finished" : null,
+    attentionChannel: "mavi",
+    attentionLabel: att.label,
+    attentionDetail: null,
+    attentionAt:
+      typeof thread.lastActivityAt === "number" &&
+      Number.isFinite(thread.lastActivityAt) &&
+      thread.lastActivityAt > 0 &&
+      thread.lastActivityAt <= 8.64e15
+        ? thread.lastActivityAt
+        : null,
+    fullyIdle,
+    providerSessionId: null,
+    liveKey: null,
+    taskRunId: null,
+    maviKey: thread.key,
+    maviStatus: thread.status,
+    maviPresenceLabel: presenceLabel,
+    maviSshHost: isSsh ? clean(thread.sshHost || thread.where, 80) : null,
+    dirtyFiles: thread.editedFiles,
+    dirtyKnown: thread.editedFiles !== null,
+    parallelFloor: false,
+    diskSessions: family?.diskSessions ?? null,
     sessionId: null,
     parentSessionId: null,
     runRole: null,
@@ -1073,6 +1245,10 @@ function childSessionRow(id: string, process: LiveProcess, above: AgentRow): Age
     dirtyKnown: false,
     liveKey: null,
     taskRunId: null,
+    maviKey: null,
+    maviStatus: null,
+    maviPresenceLabel: null,
+    maviSshHost: null,
     activeSubagents: [],
     outsideSessions: 0,
   };
@@ -1373,6 +1549,19 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     taskAttempts = attempts.size;
   }
 
+  let maviThreads = 0;
+  let maviLive = 0;
+  if (input.maviThreads && input.maviThreads.length > 0) {
+    const seenMavi = new Set<string>();
+    for (const thread of input.maviThreads) {
+      if (!thread.key || seenMavi.has(thread.key)) continue;
+      seenMavi.add(thread.key);
+      maviThreads += 1;
+      if (thread.live) maviLive += 1;
+      drafts.push(fromMaviThread(thread, places, paths));
+    }
+  }
+
   // A terminal that continues an attempt nests under the row that stands for
   // that attempt. Only a terminal row moves: a continuation that joined a
   // checkout's row keeps being that checkout, and an attempt is never nested
@@ -1420,7 +1609,9 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     else if (wantsAttention(attention)) unread += 1;
     if (attention.some((reason) => NOTIFICATION_REASONS.has(reason))) notifications += 1;
     const id = uniqueRowId(
-      [keyOf(draft.repoPath, paths), keyOf(draft.worktreePath, paths), draft.liveKey ?? "", draft.taskRunId ?? ""].join("|"),
+      draft.maviKey
+        ? `mavi|${draft.maviKey}`
+        : [keyOf(draft.repoPath, paths), keyOf(draft.worktreePath, paths), draft.liveKey ?? "", draft.taskRunId ?? ""].join("|"),
       used,
     );
     used.add(id);
@@ -1457,6 +1648,10 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
       dirtyKnown: draft.dirtyKnown,
       liveKey: draft.liveKey,
       taskRunId: draft.taskRunId,
+      maviKey: draft.maviKey,
+      maviStatus: draft.maviStatus,
+      maviPresenceLabel: draft.maviPresenceLabel,
+      maviSshHost: draft.maviSshHost,
       activeSubagents: draft.activeSubagents,
       outsideSessions: 0,
     };
@@ -1542,6 +1737,8 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     checkouts: checkoutCount,
     checkoutsFloor,
     live,
+    maviThreads,
+    maviLive,
     taskAttempts,
     tasksWatched: input.tasks !== null,
     tasksFloor,
@@ -1681,6 +1878,10 @@ export function planeHeadline(plane: AgentPlane, visible: number): string {
     `${plane.checkoutsFloor ? "at least " : ""}${plural(plane.checkouts, "agent checkout", "agent checkouts")}`,
     plural(plane.live, "live terminal", "live terminals"),
   ];
+  if (plane.maviThreads > 0) {
+    const maviPart = plural(plane.maviThreads, "Mavi thread", "Mavi threads");
+    parts.push(plane.maviLive > 0 ? `${maviPart} (${plane.maviLive} running)` : maviPart);
+  }
   if (plane.tasksWatched) {
     parts.push(plane.taskAttempts === null
       ? "task runs not read"

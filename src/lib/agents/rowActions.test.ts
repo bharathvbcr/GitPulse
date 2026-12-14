@@ -138,3 +138,50 @@ describe("a child agent process", () => {
     expect(kinds(child, parent)).toEqual(["checkout"]);
   });
 });
+
+describe("Mavi thread rows", () => {
+  it("offers Open and End when live, and only Open when not running", () => {
+    const plane = project({
+      probes: [],
+      tasks: null,
+      maviThreads: [
+        {
+          key: "m-live",
+          title: "Active Mavi",
+          targetKind: "local",
+          repoPath: "/repo",
+          sshHost: null,
+          where: "repo",
+          live: true,
+          status: "working",
+          phase: "working",
+          edited: 1,
+          lastActivityAt: 1000,
+          canResume: true,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "m-idle",
+          title: "Stopped Mavi",
+          targetKind: "ssh",
+          repoPath: "",
+          sshHost: "gpu",
+          where: "gpu:~/app",
+          live: false,
+          status: "not_running",
+          phase: null,
+          edited: null,
+          lastActivityAt: 500,
+          canResume: false,
+          movedToTerminalAt: null,
+        },
+      ],
+    });
+    const liveRow = only(plane.rows, (r) => r.maviKey === "m-live");
+    const idleRow = only(plane.rows, (r) => r.maviKey === "m-idle");
+    expect(kinds(liveRow)).toEqual(["mavi-open", "mavi-end"]);
+    expect(agentRowActions(liveRow, null, "shell")[0].label).toBe("Open");
+    expect(agentRowActions(liveRow, null, "shell")[1].label).toBe("End");
+    expect(kinds(idleRow)).toEqual(["mavi-open"]);
+  });
+});
