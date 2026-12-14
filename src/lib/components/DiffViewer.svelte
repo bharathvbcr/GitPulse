@@ -2282,7 +2282,9 @@
             }
           }
           if (applied) {
-            highlightRev += 1;
+            untrack(() => {
+              highlightRev += 1;
+            });
           }
         });
     }

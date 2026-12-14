@@ -195,7 +195,9 @@
         .highlightFile(file.path, inputLines, { guard })
         .then((resolved) => {
           if (!guard.isLive() || !resolved) return;
-          fileTokensByKey = { ...fileTokensByKey, [key]: resolved };
+          untrack(() => {
+            fileTokensByKey = { ...fileTokensByKey, [key]: resolved };
+          });
         });
     }
   });
