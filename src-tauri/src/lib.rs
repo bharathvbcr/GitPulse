@@ -571,6 +571,7 @@ pub fn run() {
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();
+            ledger::search_catalog::start_background_indexer();
             if !mods::is_safe_mode() {
                 if let Ok(root) = mods::mods_root_dir() {
                     if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
@@ -1124,6 +1125,9 @@ pub fn run() {
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
             ledger::transcript_fts::cmd_transcript_fts_search,
+            ledger::search_catalog::cmd_global_search_query,
+            ledger::search_catalog::cmd_global_search_preview,
+            ledger::search_catalog::cmd_global_search_set_repo_excluded,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
             desktop::diagnostics::cmd_export_diagnostics_bundle,

@@ -1383,6 +1383,46 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
     })
 }
 
+/// Returns the touched file paths for a turn checkpoint commit compared against
+/// its `parent` (or the empty tree when `parent` is `None`).
+pub fn checkpoint_touched_paths(
+    repo_path: &str,
+    parent: Option<&str>,
+    commit: &str,
+) -> Vec<String> {
+    let Ok(repo) = validate_repo_git_safe(repo_path) else {
+        return Vec::new();
+    };
+    let base = match parent {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => match run_ok(&repo, &["hash-object", "-t", "tree", "--stdin"]) {
+            Ok(empty_tree) => empty_tree,
+            Err(_) => return Vec::new(),
+        },
+    };
+    let Ok((text, _)) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    ) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 // ── diff ──────────────────────────────────────────────────────────────────────
 
 /// The patch of one checkpoint.

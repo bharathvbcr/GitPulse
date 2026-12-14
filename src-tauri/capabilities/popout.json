@@ -422,6 +422,9 @@
     "allow-cmd-campaign-create",
     "allow-cmd-campaign-export-replay",
     "allow-cmd-transcript-fts-search",
+    "allow-cmd-global-search-query",
+    "allow-cmd-global-search-preview",
+    "allow-cmd-global-search-set-repo-excluded",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
     "allow-cmd-export-diagnostics-bundle"

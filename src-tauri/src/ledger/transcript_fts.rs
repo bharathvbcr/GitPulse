@@ -11,7 +11,7 @@
 
 #[cfg(feature = "gui")]
 use crate::commands::off_thread;
-use crate::engine::git_cli::validate_repo;
+use crate::engine::git_cli::{resolve_git_common_dir, validate_repo};
 use crate::engine::turn_checkpoint;
 use crate::idle_trim::trim_sqlite_connection;
 use crate::ipc_error::{CommandError, IpcError};
@@ -74,10 +74,24 @@ pub struct TranscriptFtsHit {
     pub score: f64,
 }
 
+/// Resolves a repository or linked worktree path to its canonical main
+/// repository anchor via [`resolve_git_common_dir`].
+pub fn resolve_repo_anchor(repo_path: &Path) -> PathBuf {
+    if let Ok(common_dir) = resolve_git_common_dir(repo_path) {
+        if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            if let Some(parent) = common_dir.parent() {
+                return std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            }
+        }
+        return std::fs::canonicalize(&common_dir).unwrap_or(common_dir);
+    }
+    std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf())
+}
+
 /// Canonical path to the FTS5 index database for `repo_path`.
 pub fn fts_db_path(repo_path: &str) -> PathBuf {
-    let canonical = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
-    canonical.join(".devcouncil").join("transcript_fts.sqlite")
+    let anchor = resolve_repo_anchor(Path::new(repo_path));
+    anchor.join(".devcouncil").join("transcript_fts.sqlite")
 }
 
 /// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
@@ -214,7 +228,7 @@ impl TranscriptFtsStore {
                         session_id,
                         NULLIF(file_path, ''),
                         timestamp,
-                        snippet(provenance_fts, 5, '[', ']', '…', 20),
+                        snippet(provenance_fts, 5, '[[', ']]', '…', 20),
                         -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
                  FROM provenance_fts
                  WHERE provenance_fts MATCH ?1
@@ -246,9 +260,9 @@ impl TranscriptFtsStore {
     pub fn sync_repo_sources(&mut self, repo_path: &str) -> Result<usize, String> {
         let mut docs = Vec::new();
 
-        // 1) Ledger events since last synced id.
+        // 1) Drain all ledger events since last synced id (no 1,000-row cap).
         if ledger::is_initialised(repo_path) {
-            let last_id: i64 = self
+            let mut cursor: i64 = self
                 .conn
                 .query_row(
                     "SELECT value FROM fts_sync_state WHERE key = 'last_ledger_id'",
@@ -258,18 +272,25 @@ impl TranscriptFtsStore {
                 .ok()
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0);
+            let initial_cursor = cursor;
 
-            let query = EventQuery {
-                after: last_id,
-                limit: 1000,
-                descending: false,
-                ..EventQuery::default()
-            };
-            if let Ok(Some(page)) = ledger::query_readonly_page(repo_path, &query, 4 << 20) {
-                let mut max_id = last_id;
+            loop {
+                let query = EventQuery {
+                    after: cursor,
+                    limit: 1000,
+                    descending: false,
+                    ..EventQuery::default()
+                };
+                let Ok(Some(page)) = ledger::query_readonly_page(repo_path, &query, 4 << 20) else {
+                    break;
+                };
+                if page.events.is_empty() {
+                    break;
+                }
+                let mut page_max = cursor;
                 for ev in page.events {
-                    if ev.id > max_id {
-                        max_id = ev.id;
+                    if ev.id > page_max {
+                        page_max = ev.id;
                     }
                     let source_kind = if ev.action.starts_with("session.")
                         || ev.action.starts_with("transcript.")
@@ -300,17 +321,25 @@ impl TranscriptFtsStore {
                         body: body_parts.join(" "),
                     });
                 }
-                if max_id > last_id {
-                    let _ = self.conn.execute(
-                        "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![max_id.to_string()],
-                    );
+                if page_max <= cursor {
+                    break;
                 }
+                cursor = page_max;
+                if !page.more {
+                    break;
+                }
+            }
+
+            if cursor > initial_cursor {
+                let _ = self.conn.execute(
+                    "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![cursor.to_string()],
+                );
             }
         }
 
-        // 2) Turn checkpoints (with branch, label, ref_name, session_id).
+        // 2) Turn checkpoints (with real touched file paths, branch, label, ref_name, session_id).
         if let Ok(list) = turn_checkpoint::list_turn_checkpoints(repo_path, 200) {
             for cp in list.entries {
                 let ts = crate::ledger::ids::iso8601_utc(
@@ -320,15 +349,33 @@ impl TranscriptFtsStore {
                 );
                 let branch = cp.branch.clone().unwrap_or_default();
                 let event = cp.event.clone().unwrap_or_default();
+                let touched = turn_checkpoint::checkpoint_touched_paths(
+                    repo_path,
+                    cp.parent.as_deref(),
+                    &cp.commit,
+                );
+                let primary_path = touched.first().cloned();
+                let touched_summary = if touched.is_empty() {
+                    String::new()
+                } else {
+                    format!(" paths={}", touched.join(","))
+                };
                 let body = format!(
-                    "turn checkpoint {} {} branch={} files={} +{} -{} ref={}",
-                    cp.label, event, branch, cp.files, cp.additions, cp.deletions, cp.ref_name
+                    "turn checkpoint {} {} branch={} files={} +{} -{} ref={}{}",
+                    cp.label,
+                    event,
+                    branch,
+                    cp.files,
+                    cp.additions,
+                    cp.deletions,
+                    cp.ref_name,
+                    touched_summary
                 );
                 docs.push(ProvenanceDoc {
                     doc_id: format!("turn:{}", cp.id),
                     source_kind: "turn_checkpoint".to_string(),
                     session_id: cp.session_id.unwrap_or_else(|| "turn".to_string()),
-                    file_path: Some(cp.ref_name),
+                    file_path: primary_path,
                     timestamp: ts,
                     body,
                 });
@@ -447,7 +494,7 @@ pub fn search_readonly_if_exists(
     let mut stmt = conn
         .prepare(
             "SELECT doc_id, source_kind, session_id, NULLIF(file_path, ''), timestamp,
-                    snippet(provenance_fts, 5, '[', ']', '…', 20),
+                    snippet(provenance_fts, 5, '[[', ']]', '…', 20),
                     -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
              FROM provenance_fts
              WHERE provenance_fts MATCH ?1
@@ -514,8 +561,8 @@ mod tests {
         assert!(hits.iter().all(|h| h.session_id == "sess-alpha"));
         assert!(hits.iter().all(|h| h.score > 0.0));
         assert!(
-            hits.iter().any(|h| h.snippet.contains("[auth")),
-            "expected highlighted snippet in {hits:?}"
+            hits.iter().any(|h| h.snippet.contains("[[auth")),
+            "expected [[...]] highlighted snippet in {hits:?}"
         );
     }
 

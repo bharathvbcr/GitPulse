@@ -39,6 +39,7 @@
 //! good. A worktree with no such row had no watermark at all and re-read the
 //! whole corpus on every call.
 
+pub mod catalog_adapters;
 mod codex;
 mod flight;
 mod lines;
