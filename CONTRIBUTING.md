@@ -178,9 +178,10 @@ exits 0.
 > Linux build regularly, so a change that only breaks there will not be caught
 > by a person — only by whatever assertion happens to cover it. If you are
 > touching anything platform-shaped, read
-> [platform coverage](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#platform-coverage) first: it
-> separates what is *known absent* off macOS from what is merely *unverified*,
-> and those need different treatment. Write the other platform's behaviour as a
+> [cross-platform testing](docs/CROSS_PLATFORM_TESTING.md) first (archived
+> platform-coverage notes remain in git history for `docs/QUALIFICATION.md`): it
+> documents how Linux and Windows are verified and what is not hand-tested on
+> macOS. Write the other platform's behaviour as a
 > `cfg` arm you can compile here rather than relying on a build nobody runs —
 > the Windows target cannot even be cross-checked from a macOS checkout
 > (`libsqlite3-sys` needs a Windows toolchain).

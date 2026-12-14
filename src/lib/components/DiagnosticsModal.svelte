@@ -360,7 +360,7 @@
     const generation = backendLoadGeneration;
     copying = "selected";
     const report = formatDiagnosticReport(entriesToCopy, new Date(), APP_VERSION);
-    const ok = await copyText(report);
+    const ok = await copyText(scrubHomeDir(report, logFiles?.home_dir ?? ""));
     copying = null;
     if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
     flashCopyOutcome("selected", ok);
@@ -369,7 +369,7 @@
   async function copyGroup(group: DiagnosticGroup) {
     const generation = backendLoadGeneration;
     const report = formatDiagnosticReport(group.entries, new Date(), APP_VERSION);
-    const ok = await copyText(report);
+    const ok = await copyText(scrubHomeDir(report, logFiles?.home_dir ?? ""));
     if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
     if (!ok) {
       copyFailedGroupKey = group.key;
@@ -402,7 +402,7 @@
       return;
     }
 
-    const ok = await copyText(assembleReport());
+    const ok = await copyText(scrubHomeDir(assembleReport(), logFiles?.home_dir ?? ""));
     copying = null;
     if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
     flashCopyOutcome("report", ok);

@@ -363,3 +363,45 @@ describe("DiagnosticsModal log files section", () => {
     expect(source).toMatch(/logsOpen = false;\s+logFiles = null;/);
   });
 });
+
+describe("DiagnosticsModal clipboard home-path scrubbing", () => {
+  function extractFunction(name: string): string {
+    const start = source.indexOf(`async function ${name}(`);
+    expect(start, `${name} must exist in DiagnosticsModal.svelte`).toBeGreaterThan(-1);
+    const next = source.indexOf("\n  async function ", start + 1);
+    const nextSync = source.indexOf("\n  function ", start + 1);
+    const ends = [next, nextSync].filter((idx) => idx > start);
+    const end = ends.length > 0 ? Math.min(...ends) : source.length;
+    return source.slice(start, end);
+  }
+
+  it("scrubs home directory paths in copyReport, copySelected, and copyGroup without eagerly reading log files", () => {
+    const copyReportBody = extractFunction("copyReport");
+    expect(copyReportBody).toContain('copyText(scrubHomeDir(assembleReport(), logFiles?.home_dir ?? ""))');
+    expect(copyReportBody).not.toContain("readLogFiles(");
+
+    const copySelectedBody = extractFunction("copySelected");
+    expect(copySelectedBody).toContain('copyText(scrubHomeDir(report, logFiles?.home_dir ?? ""))');
+    expect(copySelectedBody).not.toContain("readLogFiles(");
+
+    const copyGroupBody = extractFunction("copyGroup");
+    expect(copyGroupBody).toContain('copyText(scrubHomeDir(report, logFiles?.home_dir ?? ""))');
+    expect(copyGroupBody).not.toContain("readLogFiles(");
+  });
+
+  it("still scrubs account-shaped home paths when logFiles has not been loaded yet", async () => {
+    const { scrubHomeDir } = await import("../diagnostics/logReport");
+    const sample = [
+      "macOS: /Users/alice/dev/private-repo",
+      "Linux: /home/bob/work/secret-project",
+      "Windows: C:\\Users\\carol\\repos\\internal",
+    ].join("\n");
+    const scrubbed = scrubHomeDir(sample, "");
+    expect(scrubbed).toContain("macOS: ~/dev/private-repo");
+    expect(scrubbed).toContain("Linux: ~/work/secret-project");
+    expect(scrubbed).toContain("Windows: ~\\repos\\internal");
+    expect(scrubbed).not.toContain("alice");
+    expect(scrubbed).not.toContain("bob");
+    expect(scrubbed).not.toContain("carol");
+  });
+});

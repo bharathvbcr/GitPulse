@@ -1,5 +1,7 @@
 # Waylode Security Model & Policy
 
+> **Reporting a vulnerability:** Do not file public issues. See [Reporting a Vulnerability](#2-reporting-a-vulnerability) or the root [SECURITY.md](../SECURITY.md) for private reporting steps.
+>
 > **Related notices:** [Privacy Notice](../PRIVACY.md) · [Telemetry Notice](../TELEMETRY.md) · [Legal Checklist](LEGAL_CHECKLIST.md) · [Third-Party Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md)
 
 Waylode is a **local-first** developer desktop application (no analytics dependency added — full network audit pending).
