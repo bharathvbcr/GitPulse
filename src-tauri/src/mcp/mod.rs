@@ -46,6 +46,7 @@ mod adversarial_probe_tests;
 mod adversarial_tests;
 mod budget;
 pub mod complete;
+pub mod daemon;
 pub mod devmap_parity;
 #[cfg(test)]
 mod git_argv_injection_tests;
@@ -135,11 +136,142 @@ pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
 
+/// Per-session caller environment and identity transmitted from a stdio shim
+/// to the shared MCP daemon during connection handshake.
+///
+/// Bound via [`with_session_context`] on the thread serving a session's request
+/// so terminal ownership, agent identity, working directory, and catalog flags
+/// (`WAYLODE_MCP_NO_DEVMAP`, `WAYLODE_MCP_EXPOSE_LEGACY`) never leak across
+/// sibling sessions sharing one daemon process.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionContext {
+    pub pid: u32,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub terminal_session: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub terminal_session_token: Option<String>,
+    #[serde(default)]
+    pub no_devmap: bool,
+    #[serde(default)]
+    pub expose_legacy: bool,
+    #[serde(default)]
+    pub agent_marker: Option<String>,
+    #[serde(default)]
+    pub ancestor_pid: Option<u32>,
+    #[serde(default)]
+    pub ancestor_start_ns: Option<u64>,
+    #[serde(default)]
+    pub ancestor_provider: Option<String>,
+    #[serde(default)]
+    pub tool_config_path: Option<String>,
+}
+
+impl SessionContext {
+    /// Captures the current process's caller identity, environment flags, and
+    /// working directory for transmission in a shim handshake.
+    pub fn capture_current() -> Self {
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned));
+        let terminal_session = crate::env_compat::var_compat(
+            crate::terminal::TERMINAL_SESSION_ENV,
+            crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+        )
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        let session_id = crate::env_compat::var_compat(
+            crate::alerts::bridge::SESSION_ENV,
+            crate::alerts::bridge::LEGACY_SESSION_ENV,
+        )
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        let terminal_session_token = crate::env_compat::var_compat(
+            crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+            crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+        )
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        let no_devmap = crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV);
+        let expose_legacy =
+            crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV);
+        let agent_marker = crate::agent_env::running_under_current().map(str::to_owned);
+        let (ancestor_pid, ancestor_start_ns, ancestor_provider) =
+            match crate::sysload::procscan::ancestor_agent_process_identity() {
+                Some((pid, start_ns, kind)) => {
+                    let provider = match kind {
+                        crate::sysload::procscan::AgentKind::Claude => "claude",
+                        crate::sysload::procscan::AgentKind::Antigravity => "agy",
+                        crate::sysload::procscan::AgentKind::Codex => "codex",
+                        crate::sysload::procscan::AgentKind::Cursor => "cursor",
+                        crate::sysload::procscan::AgentKind::Grok => "grok",
+                        crate::sysload::procscan::AgentKind::DevCouncil => "devcouncil",
+                        crate::sysload::procscan::AgentKind::Manvi => "manvi",
+                    };
+                    (Some(pid), start_ns, Some(provider.to_owned()))
+                }
+                None => (None, None, None),
+            };
+        let tool_config_path = crate::env_compat::var_compat(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+        );
+        Self {
+            pid: std::process::id(),
+            cwd,
+            terminal_session,
+            session_id,
+            terminal_session_token,
+            no_devmap,
+            expose_legacy,
+            agent_marker,
+            ancestor_pid,
+            ancestor_start_ns,
+            ancestor_provider,
+            tool_config_path,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_SESSION_CONTEXT: std::cell::RefCell<Option<SessionContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `ctx` bound as the active per-session caller context on the
+/// current thread, restoring the previous binding on return or panic unwind.
+pub fn with_session_context<T>(ctx: &SessionContext, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<SessionContext>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = ACTIVE_SESSION_CONTEXT.try_with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = ACTIVE_SESSION_CONTEXT.with(|slot| slot.borrow_mut().replace(ctx.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn current_session_context() -> Option<SessionContext> {
+    ACTIVE_SESSION_CONTEXT.with(|slot| slot.borrow().clone())
+}
+
 pub(crate) fn expose_legacy_aliases() -> bool {
+    if let Some(ctx) = current_session_context() {
+        return ctx.expose_legacy;
+    }
     crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
 }
 
 pub(crate) fn suppress_devmap_tools() -> bool {
+    if let Some(ctx) = current_session_context() {
+        return ctx.no_devmap;
+    }
     crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
 }
 
@@ -2868,12 +3000,34 @@ fn collision_risk_output() -> Value {
 
 /// Advertised tools, in a stable order so clients can cache the catalog.
 ///
-/// Built once. The catalog is ~11 KB of `json!` and every `tools/call` used to
-/// rebuild all of it just to find one tool's `inputSchema` to validate against
-/// — measured at 68 µs per call, which is most of the cost of rejecting a bad
-/// argument. It is immutable and compiled in, so there is nothing to invalidate.
+/// Built once per `(modern, hide_devmap, expose_legacy)` combination and shared
+/// across all sessions in the process. Callers that only read or paginate the
+/// catalog should prefer [`tools_for_era`] to avoid cloning the full vector.
 pub fn tools() -> Vec<Value> {
+    tools_for_era(true).to_vec()
+}
+
+/// Borrowed pre-built tool catalog for the negotiated era (`modern == true`
+/// includes `outputSchema`; `modern == false` omits `outputSchema` because
+/// legacy sessions never receive `structuredContent`).
+pub fn tools_for_era(modern: bool) -> &'static [Value] {
     let hide_devmap = suppress_devmap_tools();
+    let expose_legacy = expose_legacy_aliases();
+    let idx = ((modern as usize) << 2) | ((hide_devmap as usize) << 1) | (expose_legacy as usize);
+    static VARIANTS: [std::sync::OnceLock<Vec<Value>>; 8] = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    VARIANTS[idx].get_or_init(|| build_catalog_variant(modern, hide_devmap, expose_legacy))
+}
+
+fn build_catalog_variant(modern: bool, hide_devmap: bool, expose_legacy: bool) -> Vec<Value> {
     let base: Vec<Value> = catalog()
         .iter()
         .filter(|entry| {
@@ -2882,9 +3036,19 @@ pub fn tools() -> Vec<Value> {
                     .as_str()
                     .is_some_and(|n| devmap_parity::TOOL_NAMES.contains(&n))
         })
-        .cloned()
+        .map(|entry| {
+            if modern {
+                entry.clone()
+            } else {
+                let mut stripped = entry.clone();
+                if let Some(obj) = stripped.as_object_mut() {
+                    obj.remove("outputSchema");
+                }
+                stripped
+            }
+        })
         .collect();
-    if !expose_legacy_aliases() {
+    if !expose_legacy {
         return base;
     }
     let mut expanded = Vec::with_capacity(base.len() * 2);
@@ -5207,6 +5371,28 @@ fn discover_result(modern: bool) -> Value {
     )
 }
 
+/// One paginated list result over a borrowed slice, avoiding full-catalog clones.
+fn list_result_borrowed(
+    modern: bool,
+    key: &str,
+    items: &[Value],
+    params: &Value,
+    list: &'static str,
+    ttl_ms: u64,
+) -> Result<Value, page::CursorError> {
+    let cursor = match params.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err(page::CursorError::Malformed),
+    };
+    let (slice, next_cursor) = page::slice_borrowed(items, cursor, list)?;
+    let mut body = json!({ key: slice });
+    if let Some(next) = next_cursor {
+        body["nextCursor"] = json!(next);
+    }
+    Ok(cacheable(modern, envelope(modern, body), ttl_ms))
+}
+
 /// One paginated list result, in whichever era's shape applies.
 fn list_result(
     modern: bool,
@@ -5541,46 +5727,79 @@ fn resolve_orchestrate_context_by(
     let root = crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path))
         .ok_or_else(|| format!("{repo_path} is not inside a git repository"))?;
     let repo = root.to_string_lossy().into_owned();
-    let (sid, tok, standalone) = read_caller_env(|| {
+    let (sid, tok, standalone) = if let Some(ctx) = current_session_context() {
         let sid = caller_session_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+                ctx.terminal_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
             })
             .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::alerts::bridge::SESSION_ENV,
-                    crate::alerts::bridge::LEGACY_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+                ctx.session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
             });
         let tok = caller_token
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::orchestrate::SESSION_TOKEN_ENV,
-                    crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
-                )
+                ctx.terminal_session_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let caller_pid = ctx.pid;
+        let standalone = (sid.is_none() && tok.is_none()).then(|| Ok(format!("mcp-{caller_pid}")));
+        (sid, tok, standalone)
+    } else {
+        read_caller_env(|| {
+            let sid = caller_session_id
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    crate::env_compat::var_compat(
+                        crate::terminal::TERMINAL_SESSION_ENV,
+                        crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+                    )
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    crate::env_compat::var_compat(
+                        crate::alerts::bridge::SESSION_ENV,
+                        crate::alerts::bridge::LEGACY_SESSION_ENV,
+                    )
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                });
+            let tok = caller_token
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    crate::env_compat::var_compat(
+                        crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+                        crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+                    )
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                });
+            // The standalone key is an environment read too: resolving it here
+            // keeps every identity variable inside the one locked read.
+            let standalone = (sid.is_none() && tok.is_none()).then(|| {
+                crate::terminal::orchestrate::standalone_caller_id(|| {
+                    format!("mcp-{}", std::process::id())
+                })
             });
-        // The standalone key is an environment read too: resolving it here
-        // keeps every identity variable inside the one locked read.
-        let standalone = (sid.is_none() && tok.is_none()).then(|| {
-            crate::terminal::orchestrate::standalone_caller_id(|| {
-                format!("mcp-{}", std::process::id())
-            })
-        });
-        (sid, tok, standalone)
-    });
+            (sid, tok, standalone)
+        })
+    };
 
     match (sid, tok) {
         (Some(sid), Some(tok)) => Ok((repo, Some(sid), Some(tok), None)),
@@ -7724,21 +7943,36 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
     let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
+    let caller_sid = if let Some(ctx) = current_session_context() {
         a.caller_session_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                ctx.terminal_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
             })
-    });
+    } else {
+        read_caller_env(|| {
+            a.caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    crate::env_compat::var_compat(
+                        crate::terminal::TERMINAL_SESSION_ENV,
+                        crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+                    )
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                })
+        })
+    };
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -8905,6 +9139,16 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
+/// Whether `method` is a pure in-memory JSON-RPC method that never touches
+/// disk, git, or SQLite and can be answered inline on the daemon's I/O loop
+/// without consuming a worker pool thread.
+pub fn is_inline_method(method: &str) -> bool {
+    !matches!(
+        method,
+        "tools/call" | "resources/read" | "prompts/get" | "completion/complete"
+    )
+}
+
 /// Execute an accepted request. This is the half that reads git and SQLite, so
 /// the transport runs it under a deadline and a panic guard.
 pub fn run(ready: Ready) -> JsonRpcResponse {
@@ -8927,7 +9171,14 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
+        "tools/list" => match list_result_borrowed(
+            modern,
+            "tools",
+            tools_for_era(modern),
+            params,
+            "tools",
+            TOOLS_TTL_MS,
+        ) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
         },

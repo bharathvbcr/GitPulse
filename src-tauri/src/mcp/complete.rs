@@ -192,10 +192,14 @@ fn worktrees_cached_by(
 }
 
 fn scan_worktrees() -> Vec<String> {
-    let Ok(cwd) = std::env::current_dir() else {
-        return Vec::new();
-    };
-    let Some(root) = cwd.to_str() else {
+    let cwd_owned = super::current_session_context()
+        .and_then(|ctx| ctx.cwd)
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_owned))
+        });
+    let Some(root) = cwd_owned.as_deref() else {
         return Vec::new();
     };
     match crate::engine::worktree::list_worktrees_lite(root) {

@@ -79,6 +79,14 @@ const ALLOWED: &[(&str, &str)] = &[
          deliberately not registered with procguard's quit sweep",
     ),
     (
+        "src/mcp/daemon.rs",
+        "the shared local MCP daemon (`waylode-mcp --daemon`): started once per \
+         user under an exclusive lock file, detached in its own session (`setsid`) \
+         so it outlives the individual stdio shim that spawned it. Spawned under \
+         the inheritance lock (`spawn_locked`) and deliberately not registered \
+         with procguard's quit sweep",
+    ),
+    (
         "src/procguard/mod.rs",
         "the Windows arm of the tree kill (`taskkill /T /F`), which moved here \
          from `git_cli::kill_process_tree` when process-group teardown became \
@@ -611,6 +619,15 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         Outside::Detached,
         "Unix only (`setsid` in `pre_exec`): the hosted Manvi is meant to outlive this app, \
          and is kept out of procguard so the quit sweep never reaches it",
+    ),
+    (
+        "src/mcp/daemon.rs",
+        ".spawn_locked(",
+        1,
+        Outside::Detached,
+        "Unix only (`setsid` in `pre_exec`): the shared MCP daemon (`waylode-mcp --daemon`) is \
+         auto-spawned by a thin stdio shim and must outlive any individual shim session until \
+         idle timeout or binary replacement, so it is kept out of procguard",
     ),
     (
         "src/procguard/mod.rs",

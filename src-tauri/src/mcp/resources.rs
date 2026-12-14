@@ -287,33 +287,18 @@ fn extraction_schema_version() -> Option<u64> {
 
 fn server_document(name: &str) -> Result<Value, ReadError> {
     match name {
-        "manifest" => Ok(json!({
-            "name": super::SERVER_NAME,
-            "version": super::server_version(),
-            "storeSchemaVersion": crate::codeintel::SUPPORTED_STORE_SCHEMA,
-            // The two dc-store schemas this build embeds, so a cross-app check
-            // can ask an installed binary rather than trust the source it
-            // might not have been built from (scripts/check-schema-parity.mjs).
-            "dcStoreSchemaVersion": dc_store::SCHEMA_VERSION,
-            "workbenchSchemaVersion": dc_store::workbench::WORKBENCH_SCHEMA,
-            "extractionSchemaVersion": extraction_schema_version(),
-            // The stack-lease format this build reads and writes, so the parity
-            // check can ask the installed binary (devmap prints it in --version).
-            "stackLeaseFormatVersion": devmap_query::STACK_FORMAT_VERSION,
-            "protocolVersion": super::PROTOCOL_VERSION,
-            "legacyVersions": super::LEGACY_VERSIONS,
-            // Derived from the tool annotations, so it cannot claim "read-only"
-            // while a tool writes. It said `true` after the task-board tools
-            // began writing the GitPulse task profile.
-            "readOnly": super::tools().iter().all(|tool| tool["annotations"]["readOnlyHint"] == true),
-            // True whenever any advertised mutating tool writes to Git refs,
-            // index, or worktrees (excluding lane-bus/overlay metadata tools
-            // such as claim, release, send_message, and overlay_sync).
-            "gitWrites": super::tools().iter().any(|tool| {
-                tool["annotations"]["readOnlyHint"] != true
-                    && tool["name"].as_str().is_some_and(|n| {
-                        matches!(
-                            n,
+        "manifest" => {
+            let tools = super::tools_for_era(true);
+            let mut read_only = true;
+            let mut git_writes = false;
+            let mut writes: Vec<&str> = Vec::new();
+            for tool in tools {
+                if tool["annotations"]["readOnlyHint"] != true {
+                    read_only = false;
+                    if let Some(name) = tool["name"].as_str() {
+                        writes.push(name);
+                        if matches!(
+                            name,
                             "waylode_worktree_create"
                                 | "waylode_worktree_switch"
                                 | "waylode_worktree_isolate"
@@ -324,19 +309,43 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                                 | "waylode_land_proposals"
                                 | "waylode_stack_restack"
                                 | "waylode_checkpoint_restore"
-                        )
-                    })
-            }),
-            "writes": super::tools().iter()
-                .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
-                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>(),
-            "capabilities": super::capabilities(),
-            "tools": super::tools(),
-            "resources": list(),
-            "resourceTemplates": templates(),
-            "prompts": super::prompts::list(),
-        })),
+                        ) {
+                            git_writes = true;
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "name": super::SERVER_NAME,
+                "version": super::server_version(),
+                "storeSchemaVersion": crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                // The two dc-store schemas this build embeds, so a cross-app check
+                // can ask an installed binary rather than trust the source it
+                // might not have been built from (scripts/check-schema-parity.mjs).
+                "dcStoreSchemaVersion": dc_store::SCHEMA_VERSION,
+                "workbenchSchemaVersion": dc_store::workbench::WORKBENCH_SCHEMA,
+                "extractionSchemaVersion": extraction_schema_version(),
+                // The stack-lease format this build reads and writes, so the parity
+                // check can ask the installed binary (devmap prints it in --version).
+                "stackLeaseFormatVersion": devmap_query::STACK_FORMAT_VERSION,
+                "protocolVersion": super::PROTOCOL_VERSION,
+                "legacyVersions": super::LEGACY_VERSIONS,
+                // Derived from the tool annotations, so it cannot claim "read-only"
+                // while a tool writes. It said `true` after the task-board tools
+                // began writing the GitPulse task profile.
+                "readOnly": read_only,
+                // True whenever any advertised mutating tool writes to Git refs,
+                // index, or worktrees (excluding lane-bus/overlay metadata tools
+                // such as claim, release, send_message, and overlay_sync).
+                "gitWrites": git_writes,
+                "writes": writes,
+                "capabilities": super::capabilities(),
+                "tools": tools,
+                "resources": list(),
+                "resourceTemplates": templates(),
+                "prompts": super::prompts::list(),
+            }))
+        }
         "health" => {
             let harness = crate::harness::HarnessStatus::probe();
             Ok(json!({

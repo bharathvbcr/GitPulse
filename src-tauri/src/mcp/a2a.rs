@@ -158,6 +158,37 @@ impl Drop for StandInProcess {
 }
 
 fn resolve_caller_identity() -> CallerIdentity {
+    if let Some(ctx) = super::current_session_context() {
+        let env_session_id = ctx
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+            .map(|s| s.to_ascii_lowercase());
+        let env_terminal_id = ctx
+            .terminal_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let anc_provider = match ctx.ancestor_provider.as_deref() {
+            Some("claude") => Some("claude"),
+            Some("agy") => Some("agy"),
+            Some("codex") => Some("codex"),
+            Some("cursor") => Some("cursor"),
+            Some("grok") => Some("grok"),
+            Some("devcouncil") => Some("devcouncil"),
+            Some("manvi") => Some("manvi"),
+            _ => None,
+        };
+        return CallerIdentity {
+            env_session_id,
+            env_terminal_id,
+            anc_pid: ctx.ancestor_pid,
+            anc_start_ns: ctx.ancestor_start_ns,
+            anc_provider,
+        };
+    }
     let (env_session_id, env_terminal_id) = super::read_caller_env(|| {
         let env_session_id =
             crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID")

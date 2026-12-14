@@ -106,6 +106,19 @@ pub struct Page {
     pub next_cursor: Option<String>,
 }
 
+/// Slice `items` at `cursor` and mint the follow-on cursor without taking ownership.
+pub fn slice_borrowed<'a>(
+    items: &'a [Value],
+    cursor: Option<&str>,
+    list: &'static str,
+) -> Result<(&'a [Value], Option<String>), CursorError> {
+    let total = items.len();
+    let start = offset(cursor, list, total)?;
+    let end = start.saturating_add(PAGE_SIZE).min(total);
+    let next_cursor = (end < total).then(|| encode(list, end, total));
+    Ok((&items[start..end], next_cursor))
+}
+
 /// Slice `items` at `cursor` and mint the follow-on cursor.
 ///
 /// Takes the whole list by value because every catalog in this server is built

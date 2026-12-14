@@ -1056,6 +1056,7 @@ waylode-mcp — Waylode MCP server
 
 USAGE:
     waylode-mcp
+    waylode-mcp --daemon [--socket <path>] [--idle-exit-ms <ms>]
     waylode-mcp tools [--json]
     waylode-mcp describe <tool>
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
@@ -1137,6 +1138,11 @@ ENVIRONMENT:
     WAYLODE_MCP_NO_DEVMAP=1           Suppress the 11 embedded devmap_* tools
                                       when standalone `devmap mcp` is loaded
                                       (legacy fallback: GITPULSE_MCP_NO_DEVMAP).
+    WAYLODE_MCP_STANDALONE=1          Bypass the shared local daemon and serve
+                                      JSON-RPC directly in this process.
+    WAYLODE_MCP_SOCKET                Override the shared daemon Unix socket path.
+    WAYLODE_MCP_DAEMON_IDLE_MS        Idle timeout in ms before the shared daemon
+                                      exits with zero connected shims (default 60000).
 ";
 
 const TRUST_FORMS_PERSON: &str =
@@ -1191,6 +1197,10 @@ fn usage(agent: bool) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Serve,
+    Daemon {
+        socket: Option<std::path::PathBuf>,
+        idle_ms: Option<u64>,
+    },
     Help,
     Version,
     /// A one-shot command ([`CLI_COMMANDS`]), with its whole argument list.
@@ -1198,9 +1208,42 @@ enum Invocation {
     Unknown(String),
 }
 
+fn parse_daemon_args(rest: &[String]) -> Result<(Option<std::path::PathBuf>, Option<u64>), ()> {
+    let mut socket = None;
+    let mut idle_ms = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--socket" => {
+                let val = rest.get(i + 1).ok_or(())?;
+                if val.is_empty() {
+                    return Err(());
+                }
+                socket = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--idle-exit-ms" => {
+                let val = rest.get(i + 1).ok_or(())?;
+                let parsed = val.parse::<u64>().map_err(|_| ())?;
+                if parsed == 0 {
+                    return Err(());
+                }
+                idle_ms = Some(parsed);
+                i += 2;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok((socket, idle_ms))
+}
+
 fn invocation(args: &[String]) -> Invocation {
     match args {
         [] => Invocation::Serve,
+        [first, rest @ ..] if first == "--daemon" => match parse_daemon_args(rest) {
+            Ok((socket, idle_ms)) => Invocation::Daemon { socket, idle_ms },
+            Err(()) => Invocation::Unknown(args.join(" ")),
+        },
         [only] if only == "--help" || only == "-h" => Invocation::Help,
         [only] if only == "--version" || only == "-V" => Invocation::Version,
         [first, ..] if CLI_COMMANDS.contains(&first.as_str()) => Invocation::Command(args.to_vec()),
@@ -1233,12 +1276,19 @@ fn utf8_arguments(
         .collect()
 }
 
-/// Answers a command line that is not a host's. Returns `None` to serve, or
-/// the arguments of a one-shot command for [`run_command`], which runs only
-/// after the process is set up as the server would be: logging, descriptor
-/// headroom and the signal handlers that take a tool's `git` children down
-/// with it when the caller's own timeout kills this process.
-fn answer_command_line() -> Option<Vec<String>> {
+enum RunMode {
+    Serve,
+    Daemon {
+        socket: Option<std::path::PathBuf>,
+        idle_ms: Option<u64>,
+    },
+    Command(Vec<String>),
+}
+
+/// Answers a command line that is not a host's. Returns [`RunMode::Serve`] to
+/// serve over stdio, [`RunMode::Daemon`] to run the shared local daemon, or
+/// [`RunMode::Command`] for a one-shot command.
+fn answer_command_line() -> RunMode {
     use std::io::Write;
     // Not `std::env::args()`, which panics on a non-Unicode argument (a Latin-1 directory
     // name on a Linux host) with status 101, outside the documented exit codes.
@@ -1253,8 +1303,9 @@ fn answer_command_line() -> Option<Vec<String>> {
         }
     };
     let text = match invocation(&args) {
-        Invocation::Serve => return None,
-        Invocation::Command(args) => return Some(args),
+        Invocation::Serve => return RunMode::Serve,
+        Invocation::Daemon { socket, idle_ms } => return RunMode::Daemon { socket, idle_ms },
+        Invocation::Command(args) => return RunMode::Command(args),
         Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
         Invocation::Unknown(given) => {
@@ -1284,9 +1335,23 @@ fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
-    let command = answer_command_line();
+    let mode = answer_command_line();
+
+    // Default stdio mode runs as a thin single-threaded shim against the shared
+    // local daemon before initializing logger/signal/watchdog threads, keeping
+    // each agent session to 1 OS thread. Falls back cleanly to standalone mode
+    // when WAYLODE_MCP_STANDALONE=1 is set or the daemon cannot be reached.
+    if matches!(mode, RunMode::Serve) && !mcp::daemon::standalone_requested() {
+        match mcp::daemon::run_shim() {
+            mcp::daemon::ShimOutcome::Served(code) => std::process::exit(code),
+            mcp::daemon::ShimOutcome::Fallback(_reason) => {
+                // Fall through to standalone stdio mode below.
+            }
+        }
+    }
+
     waylode_lib::logging::init();
-    if command.is_some() {
+    if matches!(mode, RunMode::Command(_)) {
         // A one-shot caller reads stderr beside the answer, and the setup
         // narration below is for a long-lived server's log. Warnings and
         // errors still reach both the log file and stderr.
@@ -1307,8 +1372,12 @@ fn main() {
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
 
-    if let Some(args) = command {
-        exit_reaping(run_one_shot(&args));
+    match mode {
+        RunMode::Command(args) => exit_reaping(run_one_shot(&args)),
+        RunMode::Daemon { socket, idle_ms } => {
+            exit_reaping(mcp::daemon::run_daemon(socket, idle_ms));
+        }
+        RunMode::Serve => {}
     }
 
     let wire = Arc::new(Wire::new());

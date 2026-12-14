@@ -250,6 +250,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("local_ai_live.rs", "no git spawn: ai against a local model server"),
     ("logging_process.rs", "subprocess-only: the logging module in processes of their own"),
     ("mcp_background_wait.rs", "measures the metered gate: background spawns waiting for budget"),
+    ("mcp_daemon.rs", "subprocess-only: drives waylode-mcp shims and shared daemon over Unix socket; uses LockedSpawn and handshake types only"),
     ("mcp_stdio.rs", "subprocess-only: drives gitpulse-mcp over stdio"),
     ("mcp_transport_stress.rs", "subprocess-only, measured: drives gitpulse-mcp; its in-process calls are repository_trust::inspect/grant (filesystem) and ledger::record, and with the gate instrumented the suite made 0 metered spawns"),
     ("native_event_unwind.rs", "subprocess-only: native event-loop fault injection in a child process"),

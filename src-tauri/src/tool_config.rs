@@ -3204,6 +3204,14 @@ fn explicit_config_path(var_name: &str) -> Option<Result<PathBuf, String>> {
 }
 
 pub fn config_path() -> Result<PathBuf, String> {
+    if let Some(explicit) =
+        crate::mcp::current_session_context().and_then(|ctx| ctx.tool_config_path)
+    {
+        if explicit.is_empty() {
+            return Err(format!("{TOOL_CONFIG_ENV} is set but empty"));
+        }
+        return Ok(PathBuf::from(explicit));
+    }
     if let Some(result) = explicit_config_path(TOOL_CONFIG_ENV) {
         return result;
     }
