@@ -1,6 +1,7 @@
 //! Remote commands: clone, identity, fetch, pull, push, remotes, submodules, repository operations.
 
 use super::*;
+use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 
 /// One step of a clone, sent as the `clone-progress` event while
@@ -257,7 +258,7 @@ pub async fn cmd_submodule_change(
 #[tauri::command(async)]
 pub async fn cmd_repo_operation(repo_path: String) -> Result<Option<RepoOperation>, IpcError> {
     off_thread(move || {
-        let repo = validate_repo(&repo_path)?;
+        let repo = validate_repo_git_safe(&repo_path)?;
         crate::engine::repo_op::detect(&repo)
     })
     .await
@@ -297,7 +298,7 @@ pub async fn cmd_note_tab_activated(repo_path: String) -> Result<(), IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_last_fetch_at(repo_path: String) -> Result<Option<i64>, IpcError> {
     off_thread(move || {
-        let repo = validate_repo(&repo_path)?;
+        let repo = validate_repo_git_safe(&repo_path)?;
         last_fetch_at_ms(&repo)
     })
     .await

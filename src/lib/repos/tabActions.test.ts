@@ -9,6 +9,7 @@ vi.mock("../stores/modalStore", () => ({
 }));
 
 import { createCommitDraftStore } from "../stores/commitDraftStore";
+import { createHydrationController } from "./hydration";
 import { createSession, createProjectionCache } from "./projection";
 import { createSessionBook } from "./sessionBook";
 import type { InternalState, RepoSession } from "./storeTypes";
@@ -431,5 +432,312 @@ describe("revoking trust says what it does for the repository's scope", () => {
     await harness.actions.revokeTrust(harness.getInternal().workspace.tabs[0].id);
     expect(calls).toEqual(["cmd_repository_trust"]);
     expect(harness.getInternal().workspace.tabs).toHaveLength(1);
+  });
+});
+
+describe("openRepo startup decoupling and two-phase metadata hydration", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function buildStartupHarness(overrides: {
+    acquireWatch?: () => Promise<void>;
+    invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+  } = {}) {
+    let internal: InternalState = {
+      workspace: emptyWorkspace(),
+      sessions: {},
+      workspaceError: null,
+    };
+    const sessionBook = createSessionBook((a, b) => sameRepo(a, b, OPTIONS));
+    const events: string[] = [];
+    let openEpoch = 0;
+
+    const applyToSession = (
+      id: string,
+      generation: number,
+      patchOrFn: Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>),
+    ) => {
+      const live = internal.sessions[id];
+      if (!live || live.generation !== generation) return false;
+      const patch = typeof patchOrFn === "function" ? patchOrFn(live) : patchOrFn;
+      internal = {
+        ...internal,
+        sessions: { ...internal.sessions, [id]: { ...live, ...patch } },
+      };
+      return true;
+    };
+
+    const invokeFn = (async (cmd: string, args?: Record<string, unknown>) => {
+      events.push(`invoke:${cmd}`);
+      if (overrides.invoke) return overrides.invoke(cmd, args);
+      return null;
+    }) as never;
+
+    const hydration = createHydrationController({
+      invoke: invokeFn,
+      sessionById: (id) => internal.sessions[id],
+      applyToSession,
+      sessionBook,
+      onContentRevision: () => {},
+    });
+
+    const acquireWatch = vi.fn(async () => {
+      events.push("acquireWatch:start");
+      if (overrides.acquireWatch) await overrides.acquireWatch();
+      events.push("acquireWatch:done");
+    });
+    const noteTabActivated = vi.fn(async () => {
+      events.push("noteTabActivated");
+    });
+    const revealGraph = vi.fn(() => {
+      events.push("revealGraph");
+    });
+
+    const actions = createTabActions({
+      invoke: invokeFn,
+      storage: null,
+      options: OPTIONS,
+      graph: {
+        showRepo: vi.fn(),
+        loadGraph: vi.fn(async () => {}),
+        evict: vi.fn(),
+      },
+      terminals: { countFor: () => 0 },
+      projection: createProjectionCache(),
+      sessionBook,
+      commitDrafts: createCommitDraftStore(),
+      watchCoordinator: {
+        noteTabActivated,
+        admitWatch: vi.fn(() => ({ admitted: true, evicted: null })),
+        hasWatch: vi.fn(() => true),
+        acquireWatch,
+        unwatch: vi.fn(async () => {}),
+        refreshOwedFor: vi.fn(() => false),
+        onActivated: vi.fn(),
+      },
+      hydration,
+      statusPoller: {
+        ensure: vi.fn(),
+        stop: vi.fn(),
+        rearm: vi.fn(),
+        resetDuration: vi.fn(),
+      },
+      getInternal: () => internal,
+      setWorkspaceError: (workspaceError) => {
+        internal = { ...internal, workspaceError };
+      },
+      setSessions: (sessions) => {
+        internal = { ...internal, sessions };
+      },
+      replaceWorkspace: (workspace) => {
+        internal = { ...internal, workspace };
+      },
+      putSession: (session) => {
+        internal = {
+          ...internal,
+          sessions: { ...internal.sessions, [session.id]: session },
+        };
+      },
+      activeSession: () => {
+        const id = internal.workspace.activeId;
+        return id ? internal.sessions[id] : undefined;
+      },
+      applyToSession,
+      bumped: (session: RepoSession) => ({
+        ...session,
+        generation: session.generation + 1,
+        statsPending: false,
+      }),
+      resolveTarget: () => null,
+      syncFilterFromSession: vi.fn(),
+      revealGraph,
+      publish: vi.fn(),
+      holdPublish: () => () => {},
+      commitEdit: vi.fn(),
+      flushPersist: vi.fn(),
+      suspendPersist: () => () => {},
+      resetLoadedWorkspace: () => {},
+      getOpenEpoch: () => openEpoch,
+      bumpOpenEpoch: () => ++openEpoch,
+      setError: vi.fn(),
+      forgetRepository: vi.fn(),
+    });
+
+    return {
+      actions,
+      getInternal: () => internal,
+      sessionBook,
+      events,
+      acquireWatch,
+      noteTabActivated,
+      revealGraph,
+    };
+  }
+
+  it("starts acquireWatch concurrently without blocking noteTabActivated, hydrate, or revealGraph, and defers cmd_branch_stats until after revealGraph", async () => {
+    const watchGate = deferred<void>();
+    const tagsGate = deferred<unknown>();
+    const stashGate = deferred<unknown>();
+    const opGate = deferred<unknown>();
+    const fetchGate = deferred<unknown>();
+
+    const h = buildStartupHarness({
+      acquireWatch: () => watchGate.promise,
+      invoke: async (cmd, args) => {
+        const repoPath = String(args?.repoPath ?? "");
+        switch (cmd) {
+          case "cmd_resolve_repo":
+            return { path: repoPath, name: "fast", is_bare: false, common_dir: `${repoPath}/.git` };
+          case "cmd_get_status":
+            return [{ path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];
+          case "cmd_list_branches":
+            return [{
+              name: "main",
+              is_current: true,
+              is_remote: false,
+              tip_commit_id: "aaaa1111",
+              ahead_count: 0,
+              behind_count: 0,
+              is_default: true,
+              is_gone: false,
+              last_commit_timestamp: 1700000000,
+              last_author: "Alice",
+              last_summary: "seed",
+            }];
+          case "cmd_list_tags":
+            return tagsGate.promise;
+          case "cmd_stash_list":
+            return stashGate.promise;
+          case "cmd_repo_operation":
+            return opGate.promise;
+          case "cmd_last_fetch_at":
+            return fetchGate.promise;
+          case "cmd_branch_stats":
+            return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+          default:
+            return null;
+        }
+      },
+    });
+
+    // openRepo must complete while acquireWatch and all four metadata reads are still pending.
+    expect(await h.actions.openRepo("/repo/fast")).toBe(true);
+
+    const activeId = h.getInternal().workspace.activeId!;
+    const sessionAfterCore = h.getInternal().sessions[activeId];
+    expect(sessionAfterCore.isLoading).toBe(false);
+    expect(sessionAfterCore.hasHydrated).toBe(true);
+    expect(sessionAfterCore.statuses).toHaveLength(1);
+    expect(sessionAfterCore.branches).toHaveLength(1);
+    expect(sessionAfterCore.tags).toEqual([]);
+    expect(sessionAfterCore.fetchedAt).toBeNull();
+
+    // Verify ordering: acquireWatch started concurrently (not yet done),
+    // noteTabActivated ran before status/branches, and revealGraph ran before cmd_branch_stats.
+    expect(h.events).toContain("acquireWatch:start");
+    expect(h.events).not.toContain("acquireWatch:done");
+    expect(h.events.indexOf("noteTabActivated")).toBeLessThan(
+      h.events.indexOf("invoke:cmd_get_status"),
+    );
+    expect(h.events.indexOf("revealGraph")).toBeGreaterThan(-1);
+    expect(h.events.indexOf("revealGraph")).toBeLessThan(
+      h.events.indexOf("invoke:cmd_branch_stats"),
+    );
+
+    // Resolving metadata later patches the same generation.
+    tagsGate.resolve({ tags: [{ name: "v1.0.0", commit_id: "aaaa1111" }], truncated: false });
+    stashGate.resolve({
+      entries: [
+        {
+          index: 0,
+          selector: "stash@{0}",
+          oid: "bbbb2222",
+          subject: "WIP on main: wip",
+          message: "wip",
+          branch: "main",
+          timestamp: 1700000010,
+        },
+      ],
+      truncated: false,
+    });
+    opGate.resolve(null);
+    fetchGate.resolve(1700000123);
+    watchGate.resolve();
+    await vi.waitFor(() => {
+      const updated = h.getInternal().sessions[activeId];
+      expect(updated.tags).toHaveLength(1);
+      expect(updated.stashEntries).toHaveLength(1);
+      expect(updated.fetchedAt).toBe(1700000123);
+    });
+  });
+
+  it("drops stale async metadata when generation or snapshotRuns advances before metadata resolves", async () => {
+    const staleTags = deferred<unknown>();
+    let tagCalls = 0;
+
+    const h = buildStartupHarness({
+      invoke: async (cmd, args) => {
+        const repoPath = String(args?.repoPath ?? "");
+        switch (cmd) {
+          case "cmd_resolve_repo":
+            return { path: repoPath, name: "stale", is_bare: false, common_dir: `${repoPath}/.git` };
+          case "cmd_get_status":
+            return [];
+          case "cmd_list_branches":
+            return [{
+              name: "main",
+              is_current: true,
+              is_remote: false,
+              tip_commit_id: "aaaa1111",
+              ahead_count: 0,
+              behind_count: 0,
+              is_default: true,
+              is_gone: false,
+              last_commit_timestamp: 1700000000,
+              last_author: "Alice",
+              last_summary: "seed",
+            }];
+          case "cmd_list_tags":
+            tagCalls += 1;
+            return tagCalls === 1
+              ? staleTags.promise
+              : { tags: [{ name: "v2-fresh", commit_id: "cccc3333" }], truncated: false };
+          case "cmd_stash_list":
+            return { entries: [], truncated: false };
+          case "cmd_repo_operation":
+            return null;
+          case "cmd_last_fetch_at":
+            return tagCalls === 1 ? 111 : 222;
+          case "cmd_branch_stats":
+            return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+          default:
+            return null;
+        }
+      },
+    });
+
+    expect(await h.actions.openRepo("/repo/stale")).toBe(true);
+    const tabId = h.getInternal().workspace.activeId!;
+
+    // Re-activate with force to bump generation and run a fresh hydration before the first metadata lands.
+    await h.actions.activateTab(tabId, { force: true });
+    await vi.waitFor(() => {
+      expect(h.getInternal().sessions[tabId].tags.map((t) => t.name)).toEqual(["v2-fresh"]);
+    });
+
+    // Now resolve the stale first metadata read — it must NOT overwrite the newer generation's tags.
+    staleTags.resolve({ tags: [{ name: "v1-stale", commit_id: "00000000" }], truncated: false });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(h.getInternal().sessions[tabId].tags.map((t) => t.name)).toEqual(["v2-fresh"]);
+    expect(h.getInternal().sessions[tabId].fetchedAt).toBe(222);
   });
 });

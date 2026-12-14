@@ -572,6 +572,7 @@ export function createHydrationController(deps: HydrationDeps) {
     path: string,
     generation: number,
     facet: HydrationFacet = "all",
+    options?: { deferBranchStats?: boolean },
   ): Promise<void> {
     if (!deps.sessionById(id)) return;
     const run = (snapshotRuns.get(id) ?? 0) + 1;
@@ -591,6 +592,7 @@ export function createHydrationController(deps: HydrationDeps) {
     try {
       let patch: Partial<RepoSession> = {};
       let drainVerified = false;
+      let pendingMetadata: Promise<MetadataFacetPayload> | undefined;
       if (facet === "status") {
         const pendingStatus = loadFileStatusFacet(path, statusController?.signal);
         previousStatus?.abort();
@@ -613,17 +615,24 @@ export function createHydrationController(deps: HydrationDeps) {
         if (snapshotRuns.get(id) !== run) return;
         patch = metaData;
       } else {
-        const pendingSnapshot = loadSnapshot(path, statusController?.signal);
+        const pendingStatus = loadFileStatusFacet(path, statusController?.signal);
+        const pendingBranches = loadBranchGraphFacet(path);
+        pendingMetadata = loadMetadataFacet(path);
+        void pendingMetadata.catch(() => {});
         previousStatus?.abort();
-        const raw = await pendingSnapshot;
+        const [fileStatus, branchGraph] = await Promise.all([
+          pendingStatus,
+          pendingBranches,
+        ]);
         if (snapshotRuns.get(id) !== run) return;
+        const core = { ...fileStatus, ...branchGraph };
         const live = deps.sessionById(id);
         if (live) {
-          const carried = withCarriedChurn(id, live, raw);
+          const carried = withCarriedChurn(id, live, core);
           patch = carried.patch;
           drainVerified = carried.drainVerified;
         } else {
-          patch = raw;
+          patch = core;
         }
       }
 
@@ -642,6 +651,15 @@ export function createHydrationController(deps: HydrationDeps) {
           ? { statusPollFailures: 0, statusUnavailableSince: null }
           : {}),
       });
+
+      if (pendingMetadata) {
+        void pendingMetadata.then((metaData) => {
+          if (snapshotRuns.get(id) !== run) return;
+          const current = deps.sessionById(id);
+          if (!current || current.generation !== generation) return;
+          deps.applyToSession(id, generation, metaData);
+        });
+      }
 
       if (facet === "all" || facet === "branches") {
         const current = deps.sessionById(id);
@@ -662,7 +680,9 @@ export function createHydrationController(deps: HydrationDeps) {
             sessionBook.hydratedAt.set(id, now());
             deps.onContentRevision(path, `${generation}:${run}`);
           }
-          void fetchBranchStats(id, path, generation);
+          if (!options?.deferBranchStats) {
+            void fetchBranchStats(id, path, generation);
+          }
         }
       }
     } catch (err: unknown) {
@@ -688,9 +708,10 @@ export function createHydrationController(deps: HydrationDeps) {
     path: string,
     generation: number,
     facet: HydrationFacet = "all",
+    options?: { deferBranchStats?: boolean },
   ): Promise<void> {
     return sessionBook.hydrates.run(id, generation, () =>
-      hydrateFacet(id, path, generation, facet),
+      hydrateFacet(id, path, generation, facet, options),
     );
   }
 

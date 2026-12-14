@@ -66,7 +66,7 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
 /// rejecting: "could not check" must stay distinct from "no alerts".
 #[tauri::command(async)]
 pub async fn cmd_github_dependabot_alerts(repo_path: String) -> DependabotReport {
-    off_thread(move || {
+    off_thread_background(move || {
         Ok::<_, String>(load_dependabot_alerts(&repo_path)).map_err(CommandError::from)
     })
     .await
@@ -95,7 +95,7 @@ pub async fn cmd_github_author_avatars(
 /// instead of rejecting: "could not check" must stay distinct from "no alerts".
 #[tauri::command(async)]
 pub async fn cmd_github_code_scanning_alerts(repo_path: String) -> CodeScanningReport {
-    off_thread(move || {
+    off_thread_background(move || {
         Ok::<_, String>(load_code_scanning_alerts(&repo_path)).map_err(CommandError::from)
     })
     .await

@@ -18,7 +18,7 @@
 //! object id directly (git allows it there), so it addresses the exact commit
 //! and needs no index at all.
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, validate_repo, validate_repo_git_safe};
 use crate::engine::git_reader::DiffPayload;
 use crate::engine::git_writer::{repo_mutation_lock, validate_oid};
 use crate::ipc_error::CommandError;
@@ -197,7 +197,7 @@ impl From<StashApplyError> for CommandError {
 
 /// Lists the stash stack, newest first.
 pub fn list(repo_path: &str) -> Result<StashList, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     list_in(&repo)
 }
 
@@ -1185,6 +1185,44 @@ mod tests {
                     vec!["reset", "--hard", "HEAD"],
                     vec!["clean", "-fd"],
                 ]
+            );
+        }
+
+        #[test]
+        fn list_admits_an_inert_unapproved_repository_while_writes_stay_refused() {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            git(dir.path(), &["init", "-b", "main"]);
+            std::fs::write(dir.path().join("README.md"), "# inert\n").unwrap();
+            git(dir.path(), &["add", "."]);
+            git(dir.path(), &["commit", "-m", "seed"]);
+            let repo_str = dir.path().to_str().unwrap();
+
+            let listed = list(repo_str).expect("inert repository admits read-only stash::list");
+            assert!(listed.entries.is_empty());
+            assert!(!listed.truncated);
+
+            let err = stash_create(repo_str)
+                .expect_err("write command must still refuse an unapproved inert repository");
+            assert_eq!(
+                err.kind(),
+                crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+            );
+        }
+
+        #[test]
+        fn list_refuses_a_non_inert_unapproved_repository() {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            git(dir.path(), &["init", "-b", "main"]);
+            std::fs::write(dir.path().join("README.md"), "# non-inert\n").unwrap();
+            git(dir.path(), &["add", "."]);
+            git(dir.path(), &["commit", "-m", "seed"]);
+            crate::test_support::name_a_program(dir.path());
+            let repo_str = dir.path().to_str().unwrap();
+
+            let err = list(repo_str).expect_err("non-inert unapproved repository must be refused");
+            assert_eq!(
+                err.kind(),
+                crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
             );
         }
     }

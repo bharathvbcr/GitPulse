@@ -2124,3 +2124,96 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
 }
+
+/// Read-only metadata probes (`cmd_repo_operation` and `cmd_last_fetch_at`) use
+/// `validate_repo_git_safe`, so an inert unapproved repository succeeds while a
+/// non-inert unapproved repository (naming a program in its Git config) is
+/// still refused with `RepositoryTrustRequired`.
+#[test]
+fn inert_repository_metadata_commands_admit_inert_and_refuse_non_inert() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        command
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output_locked()
+            .expect("git runs");
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(dir.path().join("README.md"), "# inert\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "seed"]);
+    let root = dir.path().to_string_lossy().to_string();
+
+    let op = tauri::async_runtime::block_on(cmd_repo_operation(root.clone()))
+        .expect("inert repository admits cmd_repo_operation");
+    assert!(op.is_none());
+    let fetched = tauri::async_runtime::block_on(cmd_last_fetch_at(root.clone()))
+        .expect("inert repository admits cmd_last_fetch_at");
+    assert!(fetched.is_none());
+
+    crate::test_support::name_a_program(dir.path());
+    let op_err = tauri::async_runtime::block_on(cmd_repo_operation(root.clone()))
+        .expect_err("non-inert unapproved repository must be refused");
+    assert_eq!(
+        op_err.kind,
+        crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+    );
+    let fetch_err = tauri::async_runtime::block_on(cmd_last_fetch_at(root))
+        .expect_err("non-inert unapproved repository must be refused");
+    assert_eq!(
+        fetch_err.kind,
+        crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+    );
+}
+
+/// Branch stats and GitHub alert scans run through `off_thread_background`
+/// (`Admission::Background`), so memory pressure at `Level::Warn` sheds
+/// `cmd_branch_stats` without shedding foreground `Admission::Reactive` reads,
+/// and all three command handlers route through `off_thread_background`.
+#[test]
+fn branch_stats_and_alert_scans_route_through_off_thread_background() {
+    use crate::sysload::{GovernorInput, Level};
+
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Warn));
+    let shed = crate::sysload::shed();
+    assert!(shed.background, "Level::Warn must shed background spawns");
+    assert!(!shed.reactive, "Level::Warn must keep reactive spawns open");
+
+    let stats_err = tauri::async_runtime::block_on(cmd_branch_stats(root))
+        .expect_err("cmd_branch_stats runs under Admission::Background and sheds at Level::Warn");
+    assert_eq!(
+        stats_err.kind,
+        crate::ipc_error::IpcErrorKind::DeferredUnderLoad
+    );
+
+    let commands_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    for (file, fn_name) in [
+        ("inspect.rs", "pub async fn cmd_branch_stats("),
+        ("forge.rs", "pub async fn cmd_github_dependabot_alerts("),
+        ("forge.rs", "pub async fn cmd_github_code_scanning_alerts("),
+    ] {
+        let source = std::fs::read_to_string(commands_dir.join(file)).expect("read command file");
+        let after = source
+            .split(fn_name)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {fn_name} in {file}"));
+        let body = after.split("\n#[tauri::command").next().unwrap_or(after);
+        assert!(
+            body.contains("off_thread_background("),
+            "{fn_name} in {file} must route through off_thread_background"
+        );
+        assert!(
+            !body.contains("off_thread("),
+            "{fn_name} in {file} must not route through foreground off_thread"
+        );
+    }
+}

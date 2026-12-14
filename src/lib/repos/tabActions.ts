@@ -114,7 +114,13 @@ export interface TabActionsDeps {
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
+  > &
+    Partial<
+      Pick<
+        ReturnType<typeof createHydrationController>,
+        "cancelStatus" | "fetchBranchStats"
+      >
+    >;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
     "ensure" | "stop" | "rearm" | "resetDuration"
@@ -523,11 +529,15 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.publish();
     if (!resolved) return true;
     if (extras.skipHydrate && !shouldPresent) return true;
-    await watchCoordinator.acquireWatch(opened.id, path, shouldPresent);
+    void Promise.resolve(
+      watchCoordinator.acquireWatch(opened.id, path, shouldPresent),
+    ).catch(() => {});
     if (shouldPresent && !extras.keepEpoch) {
       await watchCoordinator.noteTabActivated(path);
     }
-    await hydration.hydrate(opened.id, path, session.generation);
+    await hydration.hydrate(opened.id, path, session.generation, "all", {
+      deferBranchStats: true,
+    });
     const latest = deps.getInternal().sessions[opened.id];
     if (
       shouldPresent &&
@@ -535,6 +545,14 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.getInternal().workspace.activeId === opened.id
     ) {
       deps.revealGraph(latest);
+    }
+    if (
+      latest &&
+      latest.generation === session.generation &&
+      !latest.error &&
+      !latest.trustRequired
+    ) {
+      void hydration.fetchBranchStats?.(opened.id, path, session.generation);
     }
     if (
       shouldPresent &&

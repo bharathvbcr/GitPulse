@@ -1527,12 +1527,38 @@
         onError: (message) => diagnostics.warn("github-alerts:check", message),
       });
     };
+    let pendingGithubScanTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelPendingGithubScan = () => {
+      if (pendingGithubScanTimer !== null) {
+        clearTimeout(pendingGithubScanTimer);
+        pendingGithubScanTimer = null;
+      }
+    };
+    track(cancelPendingGithubScan);
     track(
       repoStore.subscribe((state) => {
         const path = state.currentPath;
-        if (!path || path === githubScanPath) return;
-        githubScanPath = path;
-        scanGithubAlerts(path);
+        if (!path || state.isLoading || state.trustRequired) {
+          cancelPendingGithubScan();
+          return;
+        }
+        if (path === githubScanPath) return;
+        cancelPendingGithubScan();
+        pendingGithubScanTimer = setTimeout(() => {
+          pendingGithubScanTimer = null;
+          if (listeners.disposed) return;
+          const current = get(repoStore);
+          if (
+            current.currentPath !== path ||
+            current.isLoading ||
+            current.trustRequired ||
+            path === githubScanPath
+          ) {
+            return;
+          }
+          githubScanPath = path;
+          scanGithubAlerts(path);
+        }, 0);
       }),
     );
     // Turning the setting on for a repository that is already open has to
@@ -1543,8 +1569,11 @@
       const turnedOn = enabled && !githubAlertsEnabled;
       githubAlertsEnabled = enabled;
       if (!turnedOn) return;
-      const path = get(repoStore).currentPath;
-      if (path) scanGithubAlerts(path);
+      const current = get(repoStore);
+      if (current.currentPath && !current.isLoading && !current.trustRequired) {
+        githubScanPath = current.currentPath;
+        scanGithubAlerts(current.currentPath);
+      }
     };
     track(interfaceStore.subscribe(reconsiderGithubScan));
     track(featureStore.subscribe(reconsiderGithubScan));

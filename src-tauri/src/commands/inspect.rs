@@ -28,7 +28,7 @@ pub async fn cmd_list_branches(repo_path: String) -> Result<Vec<BranchInfo>, Ipc
 /// churn cache, so repeat calls while browsing are cheap.
 #[tauri::command(async)]
 pub async fn cmd_branch_stats(repo_path: String) -> Result<BranchStatsReport, IpcError> {
-    off_thread(move || GitReader::branch_stats(&repo_path)).await
+    off_thread_background(move || GitReader::branch_stats(&repo_path)).await
 }
 
 /// `skip_if_unchanged` is the status poll's: when the repository's watch can

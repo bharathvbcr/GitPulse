@@ -532,14 +532,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     applyToSession(session.id, generation, {
       isLoading: !session.hasHydrated,
     });
-    await hydration.hydrate(session.id, session.path, generation, facet);
+    const wantsBranchStats = facet === "all" || facet === "branches";
+    await hydration.hydrate(session.id, session.path, generation, facet, {
+      deferBranchStats: wantsBranchStats,
+    });
     const latest = internal.sessions[session.id];
     if (
       latest &&
       internal.workspace.activeId === session.id &&
-      (facet === "all" || facet === "branches")
+      wantsBranchStats
     ) {
       void graph.loadGraph(latest.path, latest.searchQuery, latest.selectedBranch);
+    }
+    if (
+      wantsBranchStats &&
+      latest &&
+      latest.generation === generation &&
+      !latest.error &&
+      !latest.trustRequired
+    ) {
+      void hydration.fetchBranchStats(session.id, session.path, generation);
     }
   }
 
