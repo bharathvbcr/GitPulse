@@ -8,6 +8,7 @@
   "permissions": [
     "core:event:default",
     "core:window:allow-set-title",
+    "core:window:allow-close",
     "core:window:allow-set-badge-count",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
@@ -259,6 +260,10 @@
     "allow-cmd-open-in-editor",
     "allow-cmd-open-worktree-path",
     "allow-cmd-pick-folder",
+    "allow-cmd-popout-broadcast-diff-selection",
+    "allow-cmd-popout-claim",
+    "allow-cmd-popout-create",
+    "allow-cmd-popout-focus-main",
     "allow-cmd-preview-conflict",
     "allow-cmd-preview-worktree-hooks",
     "allow-cmd-provenance-freshness",

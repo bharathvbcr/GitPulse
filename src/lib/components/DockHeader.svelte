@@ -98,6 +98,8 @@
     expanded?: boolean;
     onToggleExpanded?: () => void;
     onPopout?: () => void;
+    onFocusMain?: () => void;
+    detached?: boolean;
     onClose?: () => void;
     /** The ⋯ button: the panel restores focus here when the session list closes. */
     overflowEl?: HTMLButtonElement | null;
@@ -142,6 +144,8 @@
     expanded = false,
     onToggleExpanded,
     onPopout,
+    onFocusMain,
+    detached = false,
     onClose,
     overflowEl = $bindable(null),
     menuOpen = $bindable(false),
@@ -377,7 +381,17 @@
       title="Dock options"
       onclick={() => (menuOpen = !menuOpen)}
     ><Ellipsis size={13} /></button>
-    {#if onPopout}
+    {#if onFocusMain}
+      <button
+        type="button"
+        class="h-7 rounded-lg px-2 text-meta font-medium text-textMuted hover:bg-surfaceHover hover:text-textPrimary {FOCUS_RING}"
+        aria-label="Focus main window"
+        title="Restore and focus the main Waylode window"
+        data-testid="terminal-focus-main-btn"
+        onclick={onFocusMain}
+      >Focus main</button>
+    {/if}
+    {#if onPopout && !detached}
       <button
         type="button"
         class="gp-icon-btn {FOCUS_RING}"

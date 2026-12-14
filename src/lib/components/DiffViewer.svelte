@@ -275,17 +275,21 @@
     FileCode,
     GitBranch,
     History,
+    Link2,
     MessageSquare,
     MessageSquarePlus,
     AlertTriangle,
     Palette,
     PanelLeftOpen,
     PictureInPicture2,
+    Search,
     Send,
     Trash2,
     WrapText,
   } from "@lucide/svelte";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWindow, type DiffHandoffContext } from "../windowing/popout";
+  import { displayName } from "../repos/paths";
+  import Logo from "./Logo.svelte";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -439,8 +443,45 @@
    * remounted per view switch, so a changed preference is picked up the next
    * time a diff is opened.
    */
+  let {
+    detached = false,
+    followMain = false,
+    onToggleFollowMain,
+    onFocusMain,
+    initialViewMode,
+  }: {
+    detached?: boolean;
+    followMain?: boolean;
+    onToggleFollowMain?: () => void;
+    onFocusMain?: () => void;
+    initialViewMode?: "unified" | "split";
+  } = $props();
+
   const diffDefaults = get(interfaceStore);
-  let viewMode = $state<"unified" | "split">(diffDefaults.diffLayout);
+  let viewMode = $state<"unified" | "split">(untrack(() => initialViewMode) ?? diffDefaults.diffLayout);
+  let detachedFileMenuOpen = $state(false);
+  const detachedMacos = isMacOS();
+  const detachedRepoLabel = $derived($currentRepoPath ? displayName($currentRepoPath) : "GitPulse");
+
+  async function popOutDiff(): Promise<void> {
+    const state = $repoStore;
+    const diff: DiffHandoffContext = {
+      filePath: state.selectedFilePath,
+      commitId: state.selectedCommitId,
+      compareBase: state.selectedCompareBase,
+      isStaged: state.selectedIsStaged,
+      selectionKind: state.selectionKind,
+      ignoreWhitespace: state.selectedIgnoreWhitespace,
+      viewMode,
+      followMain: true,
+    };
+    const result = await openPopoutWindow("diff", $currentRepoPath, {
+      handoff: { diff },
+    });
+    if (!result.opened) {
+      toastStore.error(result.reason ?? "Could not open detached diff window.");
+    }
+  }
   /**
    * The file list travels with the diff.
    *
@@ -2378,9 +2419,190 @@
 
 <!-- Root-level: `svelte:window` may not sit inside a block, and the
      shortcuts must work in every body branch. -->
-<svelte:window onkeydown={onWindowKeydown} />
+<svelte:window
+  onkeydown={onWindowKeydown}
+  onclick={() => {
+    if (detachedFileMenuOpen) detachedFileMenuOpen = false;
+  }}
+/>
 
 <div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
+  {#if detached}
+    <header
+      class="flex h-10 w-full shrink-0 select-none items-center justify-between border-b border-edge bg-surface px-3 font-sans z-20"
+      data-tauri-drag-region
+      data-testid="detached-diff-header"
+    >
+      <div class="flex min-w-0 items-center gap-2.5">
+        {#if detachedMacos}
+          <div class="gp-traffic-inset h-full shrink-0" data-tauri-drag-region></div>
+        {/if}
+        <div class="flex shrink-0 items-center gap-1.5" data-tauri-drag-region>
+          <Logo size={16} variant="badge" />
+          <span class="text-xs font-semibold tracking-tight text-accent">
+            {detachedRepoLabel}
+          </span>
+        </div>
+        <span class="text-edge">/</span>
+        <div class="relative min-w-0">
+          <button
+            type="button"
+            class="flex h-7 max-w-[340px] items-center gap-1.5 rounded-lg border border-edge/80 bg-background/70 px-2.5 font-mono text-meta text-textPrimary transition-colors hover:bg-surfaceHover"
+            data-testid="detached-file-selector"
+            aria-haspopup="listbox"
+            aria-expanded={detachedFileMenuOpen}
+            onclick={(event) => {
+              event.stopPropagation();
+              detachedFileMenuOpen = !detachedFileMenuOpen;
+            }}
+          >
+            {#if languagePath}
+              <LanguageLogo filePath={languagePath} size={14} class="shrink-0" />
+            {:else}
+              <FileCode size={14} class="shrink-0 text-accent" />
+            {/if}
+            <span class="truncate">{title}</span>
+            <ChevronDown size={13} class="shrink-0 text-textMuted" />
+          </button>
+          {#if detachedFileMenuOpen}
+            <div
+              role="listbox"
+              tabindex="-1"
+              aria-label="Changed files"
+              data-testid="detached-file-dropdown"
+              class="absolute left-0 top-8 z-30 max-h-80 w-[360px] overflow-y-auto rounded-xl border border-edge bg-surface py-1 shadow-float"
+              onclick={(event) => event.stopPropagation()}
+              onkeydown={(event) => {
+                if (event.key === "Escape") detachedFileMenuOpen = false;
+              }}
+            >
+              <div class="px-3 py-1 text-micro font-medium uppercase tracking-wider text-textMuted">
+                Changed Files ({rail.entries.length})
+              </div>
+              {#if rail.entries.length === 0}
+                <div class="px-3 py-2 text-meta text-textMuted">No changed files in this view.</div>
+              {:else}
+                {#each rail.entries as entry (`${entry.path}:${entry.isStaged ? 1 : 0}`)}
+                  {@const isCurrent =
+                    entry.path === $repoStore.selectedFilePath &&
+                    (rail.source !== "worktree" || entry.isStaged === $repoStore.selectedIsStaged)}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isCurrent}
+                    class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-meta transition-colors {isCurrent
+                      ? 'bg-accent/15 text-textPrimary'
+                      : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+                    onclick={() => {
+                      detachedFileMenuOpen = false;
+                      openRailEntry(entry);
+                    }}
+                  >
+                    <span class="truncate">{entry.path}</span>
+                    <span class="flex shrink-0 items-center gap-1.5 text-micro tabular-nums">
+                      {#if entry.additions > 0}
+                        <span class="text-ok">+{entry.additions}</span>
+                      {/if}
+                      {#if entry.deletions > 0}
+                        <span class="text-danger">-{entry.deletions}</span>
+                      {/if}
+                    </span>
+                  </button>
+                {/each}
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </div>
+
+      <div class="flex shrink-0 items-center gap-2">
+        {#if onToggleFollowMain}
+          <button
+            type="button"
+            aria-pressed={followMain}
+            data-testid="diff-follow-main-btn"
+            class="flex h-7 items-center gap-1.5 rounded-full border px-3 text-meta font-medium transition-colors {followMain
+              ? 'border-accent/60 bg-accent/15 text-accent'
+              : 'border-edge bg-background/60 text-textMuted hover:text-textPrimary'}"
+            onclick={onToggleFollowMain}
+            title={followMain
+              ? "Following file and commit selections from the main window"
+              : "Pinned to this diff — click to follow main window selections"}
+          >
+            <Link2 size={13} />
+            <span>Follow main</span>
+          </button>
+        {/if}
+        {#if onFocusMain}
+          <button
+            type="button"
+            data-testid="diff-focus-main-btn"
+            class="flex h-7 items-center gap-1 rounded-lg px-2.5 text-meta font-medium text-textMuted transition-colors hover:bg-surfaceHover hover:text-textPrimary"
+            onclick={onFocusMain}
+            title="Restore and focus the main Waylode window"
+          >
+            <span>Focus main</span>
+          </button>
+        {/if}
+        <div class="mx-0.5 h-4 w-px bg-edge/80"></div>
+        {#if !showingImage}
+          <div class="gp-segmented" role="group" aria-label="Diff layout">
+            <button
+              type="button"
+              onclick={() => setViewMode("unified")}
+              aria-pressed={viewMode === "unified"}
+              data-active={viewMode === "unified" ? "true" : "false"}
+              class="gp-seg-btn"
+            >
+              Unified
+            </button>
+            <button
+              type="button"
+              onclick={() => setViewMode("split")}
+              aria-pressed={viewMode === "split"}
+              data-active={viewMode === "split" ? "true" : "false"}
+              class="gp-seg-btn"
+            >
+              Split
+            </button>
+          </div>
+          <button
+            type="button"
+            class="gp-icon-btn {searchOpen ? PRESSED : 'text-textMuted'}"
+            data-size="sm"
+            data-testid="detached-diff-search-btn"
+            aria-label="Search in diff"
+            title="Search in diff ({shortcutTextLabel('⌘F', $hostPlatform.os)})"
+            onclick={() => {
+              searchOpen = !searchOpen;
+              if (searchOpen) void tick().then(() => searchInput?.focus());
+            }}
+          >
+            <Search size={14} />
+          </button>
+        {/if}
+      </div>
+    </header>
+    {#if searchOpen && !showingImage && !searchScope}
+      <div class="flex shrink-0 items-center justify-end border-b border-edge/60 bg-surface/60 px-3 py-1 font-sans">
+        <FindField
+          bind:open={searchOpen}
+          bind:query={searchQuery}
+          bind:caseSensitive={searchCase}
+          bind:regex={searchRegex}
+          bind:input={searchInput}
+          label="Find in this diff"
+          placeholder="Find in this diff…"
+          shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
+          status={matchLabel(search, searchIndex)}
+          invalid={search.invalid}
+          hasMatches={search.matches.length > 0}
+          onstep={stepSearch}
+          onclose={closeSearch}
+        />
+      </div>
+    {/if}
+  {:else}
   <!-- Identity: what is on screen, taken from the diff itself.
 
        `flex-wrap` is the narrow-pane behaviour, not the normal one. Every
@@ -2781,13 +3003,14 @@
           data-testid="diff-popout-btn"
           title="Pop out DiffViewer into a separate window"
           aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+          onclick={() => void popOutDiff()}
         >
           <PictureInPicture2 size={13} />
         </button>
       {/if}
     </div>
   </div>
+  {/if}
 
   {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
     <div

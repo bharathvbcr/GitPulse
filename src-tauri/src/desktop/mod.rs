@@ -25,12 +25,16 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod window_coordinator;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
 pub use state::MenuState;
 pub use tray::build_tray_menu;
+pub use window_coordinator::{
+    cmd_popout_broadcast_diff_selection, cmd_popout_claim, cmd_popout_create, cmd_popout_focus_main,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -61,6 +65,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub window_coordinator: window_coordinator::WindowCoordinator,
 }
 
 #[derive(Clone, Serialize)]

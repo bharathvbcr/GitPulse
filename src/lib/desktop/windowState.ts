@@ -140,10 +140,13 @@ export interface WindowStateStorage {
   setItem(key: string, value: string): void;
 }
 
-export function readWindowState(storage: WindowStateStorage | null): WindowRect | null {
+export function readWindowState(
+  storage: WindowStateStorage | null,
+  storageKey: string = STORAGE_KEY,
+): WindowRect | null {
   if (!storage) return null;
   try {
-    return parseWindowState(storage.getItem(STORAGE_KEY));
+    return parseWindowState(storage.getItem(storageKey));
   } catch {
     return null;
   }
@@ -158,12 +161,13 @@ export function readWindowState(storage: WindowStateStorage | null): WindowRect 
 export function writeWindowState(
   storage: WindowStateStorage | null,
   rect: WindowRect,
+  storageKey: string = STORAGE_KEY,
 ): void {
   if (!storage) return;
   try {
     const next = shouldPersist(rect)
       ? rect
-      : { ...(readWindowState(storage) ?? rect), maximized: rect.maximized };
+      : { ...(readWindowState(storage, storageKey) ?? rect), maximized: rect.maximized };
     if (
       !isFiniteNumber(next.x) ||
       !isFiniteNumber(next.y) ||
@@ -174,7 +178,7 @@ export function writeWindowState(
     ) {
       return;
     }
-    storage.setItem(STORAGE_KEY, JSON.stringify(next));
+    storage.setItem(storageKey, JSON.stringify(next));
   } catch {
     /* a full or unavailable store must never break window handling */
   }
@@ -214,6 +218,7 @@ export async function installWindowStatePersistence(
   storage: WindowStateStorage | null =
     typeof localStorage === "undefined" ? null : localStorage,
   debounceMs = 400,
+  storageKey: string = STORAGE_KEY,
 ): Promise<() => void> {
   if (!isTauriHost || !storage) return () => {};
 
@@ -228,7 +233,7 @@ export async function installWindowStatePersistence(
       height: monitor.size.height,
     }));
 
-    const restored = clampToMonitors(readWindowState(storage), monitors);
+    const restored = clampToMonitors(readWindowState(storage, storageKey), monitors);
     if (restored) {
       const { PhysicalPosition, PhysicalSize } = await import("@tauri-apps/api/dpi");
       await win.setSize(new PhysicalSize(restored.width, restored.height));
@@ -246,13 +251,17 @@ export async function installWindowStatePersistence(
           win.outerPosition(),
           win.isMaximized(),
         ]);
-        writeWindowState(storage, {
-          x: position.x,
-          y: position.y,
-          width: size.width,
-          height: size.height,
-          maximized,
-        });
+        writeWindowState(
+          storage,
+          {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+            maximized,
+          },
+          storageKey,
+        );
       } catch {
         /* the window can go away mid-capture during shutdown */
       }

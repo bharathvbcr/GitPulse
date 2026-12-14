@@ -241,9 +241,15 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { isShortcutAllowedInWindow } from "./lib/keyboard/windowShortcuts";
 
-  const isPopoutMode =
-    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
+  const popoutSearchParams =
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const isPopoutMode = Boolean(popoutSearchParams?.has("popout"));
+  const popoutQueryKind = popoutSearchParams?.get("popout");
+  const windowStateKey = isPopoutMode
+    ? `gitpulse_window_state:popout:${popoutQueryKind === "diff" || popoutQueryKind === "terminal" ? popoutQueryKind : "unknown"}`
+    : "gitpulse_window_state";
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1010,6 +1016,8 @@
       "zoom.reset",
     ]);
 
+    const shortcutSurface = isPopoutMode ? "popout" : "main";
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
@@ -1019,10 +1027,39 @@
       const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
       const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
+        if (!isShortcutAllowedInWindow(b.id, shortcutSurface)) return false;
         if (!b.allowInInput && isInput) return false;
         if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
         return eventMatchesBinding(e, b, os);
       });
+
+      if (isPopoutMode) {
+        if (!matched) return;
+        switch (matched.id) {
+          case "zoom.in":
+          case "zoom.out":
+          case "zoom.reset":
+            e.preventDefault();
+            if (matched.id === "zoom.in") interfaceStore.zoomIn();
+            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
+            else interfaceStore.resetZoom();
+            return;
+          case "search.find":
+            if (
+              !isImeComposition(e) &&
+              fieldOwnsFindChord({
+                hasRepository: Boolean($repoStore.currentPath),
+                defaultPrevented: e.defaultPrevented,
+              })
+            ) {
+              e.preventDefault();
+              focusPageSearch();
+              return;
+            }
+            break;
+        }
+        return;
+      }
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
@@ -1200,14 +1237,25 @@
     track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
     // Window geometry is remembered like everything else about a session.
-    // Detached from runBootSequence: a slow monitor enumeration must not delay
-    // the workspace restoring, and a refusal here is never fatal.
-    void installWindowStatePersistence(isTauri()).then(
+    // Detached windows use an isolated storage key so they never overwrite
+    // main-window bounds.
+    void installWindowStatePersistence(isTauri(), undefined, 400, windowStateKey).then(
       (dispose) => track(dispose),
       (error) => diagnostics.warn("boot:window-state", error),
     );
 
-    if (isTauri()) {
+    if (!isPopoutMode) {
+      void import("./lib/windowing/mainCoordinator")
+        .then(({ installMainPopoutCoordinator }) => {
+          if (listeners.disposed) return;
+          track(
+            installMainPopoutCoordinator((error) => diagnostics.warn("boot:popout-focus-main", error)),
+          );
+        })
+        .catch((error) => diagnostics.warn("boot:popout-coordinator", error));
+    }
+
+    if (isTauri() && !isPopoutMode) {
       loadModsBoot()
         .then((boot) => boot.startMods(track, reportMods))
         .catch((error) => {
@@ -1463,7 +1511,7 @@
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
-    if (isTauri()) {
+    if (isTauri() && !isPopoutMode) {
       void Promise.allSettled([
         bootPromise,
         waitForBootListeners(),
@@ -1863,12 +1911,8 @@
   {/if}
   </svelte:boundary>
 
-  <!-- Global Toast Notification Queue -->
-  <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
-  {#if !isPopoutMode}
-    <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
-  {/if}
+  <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />
@@ -2147,20 +2191,24 @@
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
     <LeaderHud />
-    <Tooltip />
   </svelte:boundary>
-  <div data-waylode-protected="true" class="contents">
-    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
-      <PromptModal />
-    </svelte:boundary>
-  </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
     {/if}
   </svelte:boundary>
-  <Splash />
   {:else}
     <LazyView load={loadPopoutShell} name="Detached Window" />
   {/if}
+
+  <!-- Shared overlays mounted in both main and detached windows so the boot
+       splash hands off cleanly and toasts, prompts, and tooltips work everywhere. -->
+  <Splash />
+  <ToastContainer />
+  <Tooltip />
+  <div data-waylode-protected="true" class="contents">
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
+      <PromptModal />
+    </svelte:boundary>
+  </div>
 </div>

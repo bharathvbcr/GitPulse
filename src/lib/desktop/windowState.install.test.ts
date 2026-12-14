@@ -171,4 +171,24 @@ describe("installWindowStatePersistence", () => {
     expect(() => dispose()).not.toThrow();
     expect(win.setSize).not.toHaveBeenCalled();
   });
+
+  it("isolates persisted geometry by storageKey so popout windows do not overwrite main state", async () => {
+    const popoutKey = "gitpulse_window_state:popout:diff";
+    const popoutSaved = JSON.stringify({ x: 300, y: 200, width: 960, height: 700, maximized: false });
+    const storage = memoryStorage({ [KEY]: SAVED, [popoutKey]: popoutSaved });
+    const dispose = await installWindowStatePersistence(true, storage, 50, popoutKey);
+    expect(win.setSize).toHaveBeenCalledWith(expect.objectContaining({ width: 960, height: 700 }));
+    expect(win.setPosition).toHaveBeenCalledWith(expect.objectContaining({ x: 300, y: 200 }));
+    (win.onMoved.mock.calls[0]![0] as () => void)();
+    await vi.advanceTimersByTimeAsync(60);
+    expect(storage.data.get(KEY)).toBe(SAVED);
+    expect(JSON.parse(storage.data.get(popoutKey)!)).toEqual({
+      x: 40,
+      y: 50,
+      width: 1300,
+      height: 900,
+      maximized: false,
+    });
+    dispose();
+  });
 });

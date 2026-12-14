@@ -94,7 +94,7 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWindow, type TerminalHandoffContext } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -325,6 +325,11 @@
     onOpenExternalInCodeView,
     onOpenExplorerPage,
     onCreateAgentWorktree,
+    onFocusMain,
+    onOpenGlobalAgents,
+    onAskMavi,
+    detached = false,
+    initialSession = null,
     checkouts = [],
   }: {
     repoPath?: string | null;
@@ -372,6 +377,11 @@
       targetPath: string,
       newBranch: string,
     ) => Promise<{ ok: true; path: string } | { ok: false; error: string | null }>;
+    onFocusMain?: () => void;
+    onOpenGlobalAgents?: () => void;
+    onAskMavi?: (prompt: string) => void;
+    detached?: boolean;
+    initialSession?: TerminalHandoffContext | null;
     /**
      * The open repository tabs, for naming the checkout each listed session
      * runs in (repository, checkout, agent worktree), and for deciding which
@@ -384,6 +394,48 @@
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
+
+  let handoffAppliedKey = $state<string | null>(null);
+  $effect(() => {
+    const handoff = initialSession;
+    if (!handoff || !repoPath) return;
+    const key = `${repoPath}:${handoff.sessionId ?? ""}:${handoff.section ?? ""}`;
+    if (handoffAppliedKey === key) return;
+    handoffAppliedKey = key;
+    if (handoff.sessionId) {
+      const attached = openAttachedChildTab(tabState, {
+        sessionId: handoff.sessionId,
+        launcher: handoff.launcher ?? undefined,
+        title: handoff.title ?? undefined,
+        startDir: handoff.startDir ?? undefined,
+        checkout: handoff.checkout ?? undefined,
+        focus: true,
+      });
+      if (attached.id) {
+        tabState = attached.state;
+      }
+    }
+    if (handoff.section === "shell" || handoff.section === "agents" || handoff.section === "console") {
+      setSection(handoff.section);
+    }
+  });
+
+  async function popOutTerminal(): Promise<void> {
+    const terminal: TerminalHandoffContext = {
+      sessionId: activeBackendSessionId,
+      launcher: activeTab?.launcher ?? null,
+      title: activeDisplay?.primary ?? activeTab?.name ?? null,
+      startDir: activeTab?.startDir ?? null,
+      checkout: activeTab?.checkout ?? null,
+      section,
+    };
+    const result = await openPopoutWindow("terminal", repoPath, {
+      handoff: { terminal },
+    });
+    if (!result.opened) {
+      toastStore.error(result.reason ?? "Could not open detached terminal window.");
+    }
+  }
 
   let commandInput = $state("");
   let history = $state<string[]>([]);
@@ -5285,7 +5337,9 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    {detached}
+    {onFocusMain}
+    onPopout={detached ? undefined : () => void popOutTerminal()}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
@@ -8451,7 +8505,7 @@
         canFollow={Boolean(repoPath)}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
-        onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
+        onOpenGlobalAgents={() => (onOpenGlobalAgents ? onOpenGlobalAgents() : interfaceStore.setGlobalSurface("agents"))}
         onSelect={selectAgentRow}
         onGoTo={goToAgentSession}
         onLaunch={launchAgent}
@@ -8490,7 +8544,7 @@
       onOpenInShell={openCommandInShell}
       onOpenSnippetSplit={openConsoleSnippetSplit}
       {onOpenInCodeView}
-      onAskMavi={(prompt) => composeMaviThread(prompt)}
+      onAskMavi={(prompt) => (onAskMavi ? onAskMavi(prompt) : composeMaviThread(prompt))}
     />
   {/if}
 </div>

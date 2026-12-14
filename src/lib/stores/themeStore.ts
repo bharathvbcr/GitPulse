@@ -1,10 +1,12 @@
 import { writable } from "svelte/store";
 import { prefersReducedMotion } from "../motion/easing";
+import { isTauri } from "../platform";
 
 export type Theme = "dark" | "light";
 export type ThemePreference = "system" | Theme;
 
-const STORAGE_KEY = "gitpulse_theme_preference";
+export const THEME_STORAGE_KEY = "gitpulse_theme_preference";
+export const THEME_CHANGED_EVENT = "waylode:theme-changed";
 
 function systemTheme(): Theme {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -13,11 +15,15 @@ function systemTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+function parsePreference(raw: string | null): ThemePreference | null {
+  if (raw === "light" || raw === "dark" || raw === "system") return raw;
+  return null;
+}
+
 function readPreference(): ThemePreference {
   if (typeof localStorage === "undefined") return "system";
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+    return parsePreference(localStorage.getItem(THEME_STORAGE_KEY)) ?? "system";
   } catch {
     /* ignore quota / private-mode failures */
   }
@@ -27,7 +33,7 @@ function readPreference(): ThemePreference {
 function persist(preference: ThemePreference) {
   if (typeof localStorage === "undefined") return;
   try {
-    localStorage.setItem(STORAGE_KEY, preference);
+    localStorage.setItem(THEME_STORAGE_KEY, preference);
   } catch {
     /* ignore quota / private-mode failures */
   }
@@ -70,43 +76,107 @@ function applyWithTransition(theme: Theme) {
   void transition.ready.catch(() => {});
 }
 
-export function createThemeStore() {
+export interface ThemeStoreDeps {
+  tauri?: boolean;
+  emitTheme?: (theme: Theme) => Promise<void> | void;
+  listenTheme?: (handler: (theme: Theme) => void) => Promise<() => void>;
+}
+
+export function createThemeStore(deps: ThemeStoreDeps = {}) {
   let preference = readPreference();
   const preferenceState = writable<ThemePreference>(preference);
   const initial = preference === "system" ? systemTheme() : preference;
   // First paint applies directly — there is nothing to crossfade from.
   applyResolved(initial);
+  let currentResolved: Theme = initial;
   const { subscribe, set } = writable<Theme>(initial);
 
-  /** Re-renders the runtime theme without touching stored preference state. */
-  function resolveTo(resolved: Theme) {
-    applyWithTransition(resolved);
-    set(resolved);
+  const inTauri = deps.tauri ?? isTauri();
+
+  function broadcastTheme(resolved: Theme) {
+    if (deps.emitTheme) {
+      void Promise.resolve(deps.emitTheme(resolved)).catch(() => {});
+      return;
+    }
+    if (!inTauri) return;
+    void import("@tauri-apps/api/event")
+      .then(({ emit }) => emit(THEME_CHANGED_EVENT, resolved))
+      .catch(() => {});
   }
 
-  function apply(nextPreference: ThemePreference) {
+  /** Re-renders the runtime theme without touching stored preference state. */
+  function resolveTo(resolved: Theme, broadcast = true) {
+    currentResolved = resolved;
+    applyWithTransition(resolved);
+    set(resolved);
+    if (broadcast) broadcastTheme(resolved);
+  }
+
+  function apply(nextPreference: ThemePreference, options: { persist?: boolean; broadcast?: boolean } = {}) {
     preference = nextPreference;
     preferenceState.set(preference);
     // Only an explicit user selection is durable; OS flips re-resolve at
     // runtime through the listener below instead of rewriting "system" on
     // every event.
-    persist(preference);
-    resolveTo(preference === "system" ? systemTheme() : preference);
+    if (options.persist !== false) {
+      persist(preference);
+    }
+    resolveTo(
+      preference === "system" ? systemTheme() : preference,
+      options.broadcast !== false,
+    );
   }
 
-  // A module-singleton store lives as long as the webview, so this listener
-  // is never torn down: there is no second consumer to leak into and no
-  // lifetime that outlives the document it watches.
+  // A module-singleton store lives as long as the webview, so these listeners
+  // are never torn down: there is no second consumer to leak into and no
+  // lifetime that outlives the document they watch.
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = () => {
-      if (preference === "system") resolveTo(systemTheme());
+      if (preference === "system") resolveTo(systemTheme(), true);
     };
     if (typeof media.addEventListener === "function") {
       media.addEventListener("change", onChange);
     } else if (typeof media.addListener === "function") {
       media.addListener(onChange);
     }
+  }
+
+  // Cross-window localStorage sync (works across browser tabs and same-origin webviews).
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event: StorageEvent) => {
+      if (event.key !== THEME_STORAGE_KEY) return;
+      const synced = parsePreference(event.newValue);
+      if (!synced) return;
+      apply(synced, { persist: false, broadcast: false });
+    });
+  }
+
+  // Cross-window Tauri event sync (keeps main, detached popouts, and StatusApp in sync).
+  const handleExternalTheme = (incoming: Theme) => {
+    if (incoming !== "dark" && incoming !== "light") return;
+    const stored = readPreference();
+    if (stored !== preference) {
+      preference = stored;
+      preferenceState.set(preference);
+    }
+    if (incoming !== currentResolved) {
+      resolveTo(incoming, false);
+    }
+  };
+
+  if (deps.listenTheme) {
+    void deps.listenTheme(handleExternalTheme).catch(() => {});
+  } else if (inTauri) {
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<string>(THEME_CHANGED_EVENT, ({ payload }) => {
+          if (payload === "dark" || payload === "light") {
+            handleExternalTheme(payload);
+          }
+        }),
+      )
+      .catch(() => {});
   }
 
   return {
