@@ -134,16 +134,13 @@ export function inspectBundles({ platform, version, paths }) {
  * @param {string} version
  */
 export function supplementNames(version) {
-  const checksums = `Waylode_${version}_SHA256SUMS.txt`;
-  const spdx = `Waylode_${version}_sbom.spdx.json`;
-  const cargo = `Waylode_${version}_sbom.cargo.cdx.json`;
   return {
-    checksums,
-    checksumsBundle: `${checksums}.sigstore.json`,
-    spdx,
-    spdxBundle: `${spdx}.sigstore.json`,
-    cargo,
-    cargoBundle: `${cargo}.sigstore.json`,
+    checksums: `Waylode_${version}_SHA256SUMS.txt`,
+    checksumsBundle: `Waylode_${version}_SHA256SUMS.txt.sigstore.json`,
+    spdx: `Waylode_${version}_sbom.spdx.json`,
+    spdxBundle: `Waylode_${version}_sbom.spdx.json.sigstore.json`,
+    cargo: `Waylode_${version}_sbom.cargo.cdx.json`,
+    cargoBundle: `Waylode_${version}_sbom.cargo.cdx.json.sigstore.json`,
   };
 }
 
