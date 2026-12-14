@@ -18,6 +18,9 @@ import {
   PROFILE_RETRY_BASE_MS,
   PROFILE_RETRY_CAP_MS,
   hostLoadPulse,
+  hostLoadRefusing,
+  hostLoadSummary,
+  hostLoadWallpaperRoom,
   hostLoadHistory,
   hostPressure,
   loadIdleReport,
@@ -909,6 +912,115 @@ describe("hostLoadStore", () => {
       // The waits start again from the first one: several reads in twelve seconds,
       // where the leveled-off cadence would allow at most one in a minute.
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("narrow stores and on-demand detail history subscription", () => {
+    it("does not notify hostLoadRefusing or hostLoadWallpaperRoom on unrelated metric ticks", () => {
+      const refusingCalls: boolean[] = [];
+      const wallpaperCalls: unknown[] = [];
+      const summaryCalls: unknown[] = [];
+
+      const unsubRefusing = hostLoadRefusing.subscribe((v) => refusingCalls.push(v));
+      const unsubWallpaper = hostLoadWallpaperRoom.subscribe((v) => wallpaperCalls.push(v));
+      const unsubSummary = hostLoadSummary.subscribe((v) => summaryCalls.push(v));
+
+      const base = pulseOf(status({ pressure: "normal" }));
+      publishHostLoadPulseForTests({
+        ...base,
+        cpu_pct: 20,
+        gpu_pct: 10,
+        mem_used_bytes: 16 * 2 ** 30,
+        disk_free_bytes: 200 * 2 ** 30,
+        thermal_temp_c: 50,
+        swap_used_bytes: 1 * 2 ** 30,
+        disk_write_rate: 100,
+        disk_fill_rate: 200,
+      });
+
+      const refusingBase = refusingCalls.length;
+      const wallpaperBase = wallpaperCalls.length;
+
+      // Five ticks mutating CPU/GPU/mem/disk/thermal/swap/write-rate only.
+      for (let i = 1; i <= 5; i++) {
+        publishHostLoadPulseForTests({
+          ...base,
+          cpu_pct: 20 + i * 5,
+          gpu_pct: 10 + i * 3,
+          mem_used_bytes: (16 + i) * 2 ** 30,
+          disk_free_bytes: (200 - i) * 2 ** 30,
+          thermal_temp_c: 50 + i,
+          swap_used_bytes: (1 + i) * 2 ** 30,
+          disk_write_rate: 100 * i,
+          disk_fill_rate: 200 * i,
+        });
+      }
+
+      expect(refusingCalls.length).toBe(refusingBase);
+      expect(wallpaperCalls.length).toBe(wallpaperBase);
+
+      // Mutating detail-only fields (swap/disk rates) does not notify hostLoadSummary.
+      const summaryBeforeDetailOnly = summaryCalls.length;
+      publishHostLoadPulseForTests({
+        ...base,
+        cpu_pct: 45,
+        gpu_pct: 25,
+        mem_used_bytes: 21 * 2 ** 30,
+        disk_free_bytes: 195 * 2 ** 30,
+        thermal_temp_c: 55,
+        swap_used_bytes: 9 * 2 ** 30,
+        disk_write_rate: 999_999,
+        disk_fill_rate: 888_888,
+      });
+      expect(summaryCalls.length).toBe(summaryBeforeDetailOnly);
+
+      // Flipping governor.admit immediately notifies hostLoadRefusing.
+      publishHostLoadPulseForTests({
+        ...base,
+        governor: { ...base.governor, admit: false },
+      });
+      expect(refusingCalls.at(-1)).toBe(true);
+      expect(refusingCalls.length).toBe(refusingBase + 1);
+
+      unsubRefusing();
+      unsubWallpaper();
+      unsubSummary();
+    });
+
+    it("subscribes to backend detail stream on 0->1, seeds ring buffer, and unsubscribes on 1->0", async () => {
+      const base = pulseOf(status({ pressure: "normal" }));
+      const seed = [
+        { ...base, cpu_pct: 11 },
+        { ...base, cpu_pct: 22 },
+        { ...base, cpu_pct: 33 },
+      ];
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "cmd_host_load_subscribe_detail") {
+          return ((args as { subscribed?: boolean })?.subscribed ? seed : []) as never;
+        }
+        return status() as never;
+      });
+
+      const unsub1 = hostLoadHistory.subscribe(() => {});
+      await vi.waitFor(() => expect(get(hostLoadHistory)).toHaveLength(3));
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_subscribe_detail", { subscribed: true });
+      expect(get(hostLoadHistory).map((p) => p.cpu_pct)).toEqual([11, 22, 33]);
+
+      // Second subscriber does not re-invoke subscribe.
+      const unsub2 = hostLoadHistory.subscribe(() => {});
+      expect(
+        vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_host_load_subscribe_detail"),
+      ).toHaveLength(1);
+
+      // Unsubscribing first consumer keeps detail stream active.
+      unsub1();
+      expect(
+        vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_host_load_subscribe_detail"),
+      ).toHaveLength(1);
+
+      // Unsubscribing last consumer sends subscribed: false.
+      unsub2();
+      expect(invoke).toHaveBeenLastCalledWith("cmd_host_load_subscribe_detail", { subscribed: false });
     });
   });
 });

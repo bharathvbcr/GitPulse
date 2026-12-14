@@ -1032,6 +1032,7 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
+    crate::sysload::app_ipc_gate().reset_detail_subscribers();
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
 
     if !drained.is_empty() {

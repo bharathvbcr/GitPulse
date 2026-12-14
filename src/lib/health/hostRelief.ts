@@ -5,12 +5,15 @@
  * The rule they share: a status that is stale or could not be read is never
  * shown as "nothing is paused". It says it could not be checked.
  */
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { readable, type Readable } from "svelte/store";
-import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 import { humanBytes } from "../storage/format";
 import { askConfirm } from "../stores/modalStore";
+
+/** Backend push event emitted whenever pressure-relief status changes. */
+export const HOST_RELIEF_CHANGED_EVENT = "host-relief-changed";
 
 export type ReliefMode = "off" | "advise" | "act";
 export type ReliefRung = "none" | "slow" | "freeze";
@@ -173,9 +176,6 @@ export function reliefSummary(status: ReliefStatus): ReliefSummary {
 export function reliefOffers(status: ReliefStatus): FrozenTree[] {
   return status.offers ?? [];
 }
-
-/** How often a watching view rereads the file; it is small and local. */
-export const HOST_RELIEF_POLL_MS = 5000;
 
 /** The trees that are actually stopped; an advised-only entry is not one. */
 export function pausedTrees(status: ReliefStatus): FrozenTree[] {
@@ -449,35 +449,61 @@ export async function loadHostRelief(): Promise<ReliefOutcome | null> {
   return invoke<ReliefOutcome>("cmd_host_relief_status");
 }
 
+function reliefOutcomesEqual(a: ReliefOutcome | null, b: ReliefOutcome | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.state !== b.state) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
- * The status as last read, kept fresh while anything subscribes. A read that
- * failed is an `unreadable` outcome, never the last good one: a status that
- * could not be read must not keep showing what it said before.
+ * The pressure-relief status, populated by a single initial IPC fetch and kept
+ * current reactively from backend `host-relief-changed` push events (zero
+ * periodic polling). A failed initial read is an `unreadable` outcome, never
+ * the last good one.
  */
 export const hostRelief: Readable<ReliefOutcome | null> = readable<ReliefOutcome | null>(
   null,
   (set) => {
     if (!isTauri()) return () => {};
     let live = true;
-    const read = () => {
-      void loadHostRelief()
-        .then((outcome) => {
-          if (live) set(outcome);
-        })
-        .catch((cause: unknown) => {
-          if (live) {
-            set({
-              state: "unreadable",
-              reason: cause instanceof Error ? cause.message : String(cause),
-            });
-          }
-        });
+    let current: ReliefOutcome | null = null;
+    const publish = (next: ReliefOutcome | null) => {
+      if (!live) return;
+      if (reliefOutcomesEqual(current, next)) return;
+      current = next;
+      set(next);
     };
-    read();
-    const stop = createAdaptiveTimer(read, HOST_RELIEF_POLL_MS);
+
+    void loadHostRelief()
+      .then((outcome) => {
+        publish(outcome);
+      })
+      .catch((cause: unknown) => {
+        publish({
+          state: "unreadable",
+          reason: cause instanceof Error ? cause.message : String(cause),
+        });
+      });
+
+    let unlisten: UnlistenFn | null = null;
+    void listen<ReliefOutcome>(HOST_RELIEF_CHANGED_EVENT, (event) => {
+      publish(event.payload);
+    })
+      .then((stop) => {
+        if (!live) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch(() => undefined);
+
     return () => {
       live = false;
-      stop();
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
     };
   },
 );

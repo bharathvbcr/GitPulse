@@ -754,6 +754,87 @@ export function thresholdsAreDefault(thresholds: Thresholds): boolean {
 
 /** The event the app's sampler emits after every tick. */
 export const HOST_LOAD_PULSE_EVENT = "host-load-pulse";
+export const HOST_LOAD_SUMMARY_EVENT = "host-load-summary";
+
+/** Narrow slice of a pulse consumed by `wallpaperMotion.ts`. */
+export interface HostLoadWallpaperRoom {
+  enabled: boolean;
+  state: SensorState;
+  power?: Power | null;
+  thermal?: Thermal | null;
+  pressure: PressureInput;
+  compressor_thrash: boolean;
+  load_per_core?: number | null;
+}
+
+function isHostLoadRefusing(pulse: HostLoadPulse | null): boolean {
+  return Boolean(
+    pulse &&
+      pulse.enabled &&
+      (pulse.state === "fresh" || pulse.state === "stale_recent") &&
+      pulse.role !== "unsupported" &&
+      pulse.role !== "not_sampling" &&
+      !pulse.governor.admit &&
+      !pulse.governor.overridden,
+  );
+}
+
+function wallpaperRoomOf(pulse: HostLoadPulse | null): HostLoadWallpaperRoom | null {
+  if (!pulse) return null;
+  return {
+    enabled: pulse.enabled,
+    state: pulse.state,
+    power: pulse.power ?? null,
+    thermal: pulse.thermal ?? null,
+    pressure: pulse.pressure,
+    compressor_thrash: pulse.compressor_thrash,
+    load_per_core: pulse.load_per_core ?? null,
+  };
+}
+
+function wallpaperRoomEqual(a: HostLoadWallpaperRoom | null, b: HostLoadWallpaperRoom | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.enabled === b.enabled &&
+    a.state === b.state &&
+    a.power === b.power &&
+    a.thermal === b.thermal &&
+    a.pressure === b.pressure &&
+    a.compressor_thrash === b.compressor_thrash &&
+    a.load_per_core === b.load_per_core
+  );
+}
+
+function summaryEqual(a: HostLoadPulse | null, b: HostLoadPulse | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.state === b.state &&
+    a.pressure === b.pressure &&
+    a.level === b.level &&
+    a.enabled === b.enabled &&
+    a.compressor_thrash === b.compressor_thrash &&
+    a.role === b.role &&
+    a.power === b.power &&
+    a.thermal === b.thermal &&
+    a.load_per_core === b.load_per_core &&
+    a.cpu_pct === b.cpu_pct &&
+    a.gpu_pct === b.gpu_pct &&
+    a.mem_used_bytes === b.mem_used_bytes &&
+    a.mem_total_bytes === b.mem_total_bytes &&
+    a.thermal_temp_c === b.thermal_temp_c &&
+    a.disk_free_bytes === b.disk_free_bytes &&
+    a.disk_total_bytes === b.disk_total_bytes &&
+    a.governor.admit === b.governor.admit &&
+    a.governor.shed_background === b.governor.shed_background &&
+    a.governor.shed_reactive === b.governor.shed_reactive &&
+    a.governor.binding === b.governor.binding &&
+    a.governor.notice === b.governor.notice &&
+    a.governor.overridden === b.governor.overridden &&
+    a.governor.largest_foreign === b.governor.largest_foreign
+  );
+}
 
 /** Whether a pulse represents an enabled, governing sensor reading (`fresh` or `stale_recent`). */
 export function isLiveHostLoadPulse(pulse: HostLoadPulse): boolean {
@@ -819,9 +900,36 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
 export const MAX_HOST_LOAD_HISTORY = 60;
 
 const pulseStore = writable<HostLoadPulse | null>(null);
+const summaryStore = writable<HostLoadPulse | null>(null);
+const refusingStore = writable<boolean>(false);
+const wallpaperRoomStore = writable<HostLoadWallpaperRoom | null>(null);
 const statusStore = writable<HostLoadStatus | null>(null);
 const historyStore = writable<readonly HostLoadPulse[]>([]);
 let lastReaderSeq: number | null = null;
+let detailSubscribers = 0;
+
+function publishNarrowSlices(pulse: HostLoadPulse | null): void {
+  const nextRefusing = isHostLoadRefusing(pulse);
+  if (get(refusingStore) !== nextRefusing) {
+    refusingStore.set(nextRefusing);
+  }
+  const nextRoom = wallpaperRoomOf(pulse);
+  if (!wallpaperRoomEqual(get(wallpaperRoomStore), nextRoom)) {
+    wallpaperRoomStore.set(nextRoom);
+  }
+  if (!summaryEqual(get(summaryStore), pulse)) {
+    summaryStore.set(pulse);
+  }
+}
+
+function seedHistoryBuffer(items: readonly HostLoadPulse[]): void {
+  const sanitized = items.map((p) => sanitizePulse(p));
+  const bounded =
+    sanitized.length > MAX_HOST_LOAD_HISTORY
+      ? sanitized.slice(sanitized.length - MAX_HOST_LOAD_HISTORY)
+      : sanitized;
+  historyStore.set(bounded);
+}
 
 function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
   const pulse = sanitizePulse(rawPulse);
@@ -902,6 +1010,7 @@ export function startHostLoad(): void {
   const attempt: Promise<UnlistenFn | null> = listen<HostLoadPulse>(HOST_LOAD_PULSE_EVENT, (event) => {
     const pulse = sanitizePulse(event.payload);
     pulseStore.set(pulse);
+    publishNarrowSlices(pulse);
     appendHistory(pulse);
     announceRefusal(pulse);
     rereadProfileIfUnsettled();
@@ -957,6 +1066,7 @@ export function refreshHostLoad(): Promise<HostLoadStatus | null> {
     statusStore.set(status);
     const pulse = pulseOf(status);
     pulseStore.set(pulse);
+    publishNarrowSlices(pulse);
     appendHistory(pulse, true);
     return status;
   })().finally(() => {
@@ -1188,12 +1298,58 @@ export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promi
 }
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
+export const hostLoadSummary: Readable<HostLoadPulse | null> = {
+  subscribe: summaryStore.subscribe,
+};
+export const hostLoadRefusing: Readable<boolean> = {
+  subscribe: refusingStore.subscribe,
+};
+export const hostLoadWallpaperRoom: Readable<HostLoadWallpaperRoom | null> = {
+  subscribe: wallpaperRoomStore.subscribe,
+};
 export const hostLoadStatus: Readable<HostLoadStatus | null> = {
   subscribe: statusStore.subscribe,
 };
+
+/**
+ * On-demand 60-sample history ring buffer. Subscribing registers a detail
+ * consumer with the backend (`cmd_host_load_subscribe_detail(true)`), seeds
+ * the in-memory ring buffer in one IPC response, and streams live 2-second
+ * updates only while at least one detail consumer stays subscribed.
+ */
 export const hostLoadHistory: Readable<readonly HostLoadPulse[]> = {
-  subscribe: historyStore.subscribe,
+  subscribe(run, invalidate) {
+    const wasIdle = detailSubscribers === 0;
+    detailSubscribers += 1;
+    if (wasIdle && isTauri()) {
+      void invoke<HostLoadPulse[]>("cmd_host_load_subscribe_detail", { subscribed: true })
+        .then((items) => {
+          if (Array.isArray(items) && items.length > 0 && detailSubscribers > 0) {
+            seedHistoryBuffer(items);
+          }
+        })
+        .catch(() => undefined);
+    }
+    const unsub = historyStore.subscribe(run, invalidate);
+    return () => {
+      unsub();
+      detailSubscribers = Math.max(0, detailSubscribers - 1);
+      if (detailSubscribers === 0 && isTauri()) {
+        void invoke<void>("cmd_host_load_subscribe_detail", { subscribed: false }).catch(
+          () => undefined,
+        );
+      }
+    };
+  },
 };
+
+/**
+ * Reads the currently buffered history snapshot without opening a backend
+ * detail subscription (used for SSR / initial render).
+ */
+export function getHostLoadHistorySnapshot(): readonly HostLoadPulse[] {
+  return get(historyStore);
+}
 
 /**
  * The resource profile the backend derived, or null until the first status
@@ -1221,6 +1377,7 @@ export const hostPressure: Readable<PressureInput> = derived(
 export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void {
   const sanitized = pulse === null ? null : sanitizePulse({ ...pulse });
   pulseStore.set(sanitized);
+  publishNarrowSlices(sanitized);
   if (sanitized !== null) appendHistory(sanitized);
 }
 
@@ -1230,9 +1387,13 @@ export function resetHostLoadForTests(): void {
   refreshing = null;
   noticeShown = false;
   lastReaderSeq = null;
+  detailSubscribers = 0;
   profileRetries = 0;
   profileRetryNotBefore = 0;
   pulseStore.set(null);
+  summaryStore.set(null);
+  refusingStore.set(false);
+  wallpaperRoomStore.set(null);
   statusStore.set(null);
   historyStore.set([]);
   settingsStore.set(null);

@@ -151,9 +151,37 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
-/// Starts the app's host-load sampler, emitting each tick's pulse as
-/// `host-load-pulse`. A platform with no sensor, or no config directory,
-/// logs why and runs without one; Health then reports the sensor dead.
+/// Routes one sampler tick to steward notifications (unconditionally) and to
+/// the WebView according to `gate` (visibility-aware, push-on-change summary
+/// or full pulse stream for active detail subscribers).
+#[cfg(feature = "gui")]
+fn dispatch_host_load_pulse<R: tauri::Runtime>(
+    emitter: &tauri::AppHandle<R>,
+    gate: &sysload::HostLoadIpcGate,
+    pulse: sysload::HostLoadPulse,
+) {
+    use tauri::Emitter as _;
+    harness::steward::notify_pulse(&pulse);
+    match gate.decide(pulse) {
+        sysload::EmitAction::Suppress => {}
+        sysload::EmitAction::Summary(summary) => {
+            if let Err(error) = emitter.emit(sysload::HOST_LOAD_PULSE_EVENT, summary) {
+                log::debug!(target: "host_load", "summary not delivered: {error}");
+            }
+        }
+        sysload::EmitAction::FullPulse(full) => {
+            if let Err(error) = emitter.emit(sysload::HOST_LOAD_PULSE_EVENT, full) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
+        }
+    }
+}
+
+/// Starts the app's host-load sampler, routing each tick's pulse through the
+/// visibility-aware IPC gate (`host-load-summary` / `host-load-pulse`) and
+/// pushing `host-relief-changed` on relief status transitions. A platform with
+/// no sensor, or no config directory, logs why and runs without one; Health
+/// then reports the sensor dead.
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
@@ -168,9 +196,12 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
-        harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
+        dispatch_host_load_pulse(&emitter, sysload::app_ipc_gate(), pulse);
+    }));
+    let relief_emitter = app.clone();
+    options.on_relief_change = Some(Box::new(move |outcome| {
+        if let Err(error) = relief_emitter.emit(sysload::HOST_RELIEF_CHANGED_EVENT, outcome) {
+            log::debug!(target: "host_load", "relief change not delivered: {error}");
         }
     }));
     match sysload::start_app(options) {
@@ -1050,6 +1081,7 @@ pub fn run() {
             cmd_lappi_settings,
             cmd_lappi_settings_save,
             cmd_host_load_status,
+            cmd_host_load_subscribe_detail,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,
             cmd_host_relief_request_terminate,

@@ -1262,29 +1262,23 @@ pub fn report(path: &Path, now: Clock) -> (SensorReport, Option<Snapshot>) {
     report_on(Platform::current(), path, now)
 }
 
-/// [`report`] for a reader on `platform`: a reader with no sensor has nothing
-/// to say about the sampler whatever the record holds. Named so the replay
-/// tests can read a record as a reader that has one on any host.
-pub(crate) fn report_on(
+/// Builds a [`SensorReport`] directly from an in-memory [`Snapshot`] without
+/// touching disk. Shared by both the disk reader ([`report_on`]) and the
+/// elected writer's in-memory status bus.
+pub(crate) fn report_from_snapshot(
     platform: Platform,
-    path: &Path,
+    snapshot: &Snapshot,
     now: Clock,
-) -> (SensorReport, Option<Snapshot>) {
-    let dead = |reason: String| SensorReport {
-        state: SensorState::Dead,
-        age_ms: None,
-        level: None,
-        enabled: None,
-        reason: Some(reason),
-    };
+) -> SensorReport {
     if platform == Platform::Unavailable {
-        return (dead("ungoverned: no sensor on this platform".into()), None);
+        return SensorReport {
+            state: SensorState::Dead,
+            age_ms: None,
+            level: None,
+            enabled: None,
+            reason: Some("ungoverned: no sensor on this platform".into()),
+        };
     }
-    let snapshot = match read(path) {
-        Ok(snapshot) => snapshot,
-        Err(SnapshotError::Missing) => return (dead("no sampler".into()), None),
-        Err(error) => return (dead(error.to_string()), None),
-    };
     let mut report = SensorReport {
         state: SensorState::Dead,
         age_ms: None,
@@ -1308,6 +1302,33 @@ pub(crate) fn report_on(
     } else if !snapshot.enabled && report.reason.is_none() {
         report.reason = Some("host_load.enabled is off".into());
     }
+    report
+}
+
+/// [`report`] for a reader on `platform`: a reader with no sensor has nothing
+/// to say about the sampler whatever the record holds. Named so the replay
+/// tests can read a record as a reader that has one on any host.
+pub(crate) fn report_on(
+    platform: Platform,
+    path: &Path,
+    now: Clock,
+) -> (SensorReport, Option<Snapshot>) {
+    let dead = |reason: String| SensorReport {
+        state: SensorState::Dead,
+        age_ms: None,
+        level: None,
+        enabled: None,
+        reason: Some(reason),
+    };
+    if platform == Platform::Unavailable {
+        return (dead("ungoverned: no sensor on this platform".into()), None);
+    }
+    let snapshot = match read(path) {
+        Ok(snapshot) => snapshot,
+        Err(SnapshotError::Missing) => return (dead("no sampler".into()), None),
+        Err(error) => return (dead(error.to_string()), None),
+    };
+    let report = report_from_snapshot(platform, &snapshot, now);
     (report, Some(snapshot))
 }
 
@@ -1359,6 +1380,11 @@ impl Writer {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The last sequence number written to disk.
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     /// Publishes `snap` under the sequence lock.

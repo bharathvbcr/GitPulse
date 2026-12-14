@@ -19,6 +19,7 @@
 use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 #[cfg(any(target_os = "macos", test))]
 use std::time::Instant;
@@ -35,6 +36,7 @@ pub(crate) const RING_TICKS: usize = 20;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_PROCS: usize = 64;
 /// Gap between samples.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// Lines a dump carries.
 #[cfg(any(target_os = "macos", test))]
@@ -232,25 +234,26 @@ pub(crate) fn collect(
         .collect()
 }
 
-/// Reads every WebContent process now and adds the sample to the ring.
+/// Records WebContent samples captured during the unified [`super::procscan::Scanner::scan`]
+/// pass into the process-wide ring.
 #[cfg(target_os = "macos")]
-pub(crate) fn sample_now() {
-    let sample = super::procscan::all_pids().map(|pids| {
-        collect(
-            &pids,
-            super::procscan::exec_path_of,
-            super::procscan::footprint_cpu_of,
-        )
-    });
-    let mut ring = ring();
-    match sample {
-        Ok(procs) => ring.record(Instant::now(), procs),
-        Err(reason) => ring.record_failure(reason),
-    }
+pub(crate) fn record_samples(at: Instant, procs: Vec<ProcSample>) {
+    ring().record(at, procs);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn sample_now() {}
+#[allow(dead_code)]
+pub(crate) fn record_samples(_at: std::time::Instant, _procs: Vec<()>) {}
+
+/// Records a process-table scan failure into the WebContent ring.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_failure(reason: String) {
+    ring().record_failure(reason);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn record_failure(_reason: String) {}
 
 #[cfg(test)]
 mod tests {

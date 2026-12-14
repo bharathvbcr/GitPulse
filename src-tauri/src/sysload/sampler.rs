@@ -25,6 +25,7 @@ use super::snapshot::{self, PublishedVerdict, Snapshot, TickStats, Writer, Write
 use super::trace::{self, PreviousBoot, TraceFeed, TraceRecord};
 use super::{Clock, Platform, SensorReport, SensorState, CADENCE_MS};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -35,6 +36,18 @@ use std::time::{Duration, Instant};
 /// verdict is clear with no active hold. Capped at <= 20 s so snapshot readers
 /// retain ample margin under `STALE_RECENT_MS`.
 pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
+
+/// Maximum interval between unchanged disk writes to `host-load.v1` while
+/// active. Strictly below [`super::FRESH_MS`] (10 s) so cross-process CLI
+/// readers never observe an active writer as stale.
+pub const ACTIVE_DISK_HEARTBEAT: Duration = Duration::from_secs(6);
+
+/// Maximum interval between unchanged disk writes to `host-load.v1` while
+/// hibernated and idle. Strictly below [`super::STALE_RECENT_MS`] (120 s).
+pub const HIBERNATED_DISK_HEARTBEAT: Duration = Duration::from_secs(60);
+
+/// Number of recent pulses retained in memory for on-demand detail subscribers.
+pub const PULSE_HISTORY_CAP: usize = 60;
 
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
@@ -56,6 +69,9 @@ fn notify_wake() {
 /// immediately to restore the activity token and normal cadence.
 pub fn set_app_hibernated(hibernated: bool) {
     let prev = APP_HIBERNATED.swap(hibernated, Ordering::SeqCst);
+    if hibernated {
+        super::ipc_gate::app_gate().set_visible(false);
+    }
     if prev != hibernated {
         notify_wake();
     }
@@ -435,6 +451,17 @@ pub struct SamplerOptions {
     /// sampler a test or the soak starts must never stop or slow the agents
     /// running on the machine. Only [`start_app`] sets it.
     pub(crate) relief: Option<Box<dyn Fn() -> super::relief::Relief + Send>>,
+    /// Maximum interval between unchanged `host-load.v1` disk writes while
+    /// active. Defaults to [`ACTIVE_DISK_HEARTBEAT`] (< `FRESH_MS`).
+    pub disk_heartbeat: Duration,
+    /// Maximum interval between unchanged `host-load.v1` disk writes while
+    /// hibernated and idle. Defaults to [`HIBERNATED_DISK_HEARTBEAT`] (< `STALE_RECENT_MS`).
+    pub hibernated_disk_heartbeat: Duration,
+    /// Lifecycle hook notified whenever the sampler enters or leaves an active
+    /// enabled state where [`super::exec_probe::ExecProbe`] may spawn probes.
+    pub on_probe_active: Option<Box<dyn Fn(bool) + Send>>,
+    /// Called whenever pressure-relief status semantically changes on a tick.
+    pub on_relief_change: Option<Box<dyn Fn(super::relief_status::ReliefOutcome) + Send>>,
 }
 
 impl SamplerOptions {
@@ -462,6 +489,10 @@ impl SamplerOptions {
             sensor_factory: None,
             watch_webcontent: false,
             relief: None,
+            disk_heartbeat: ACTIVE_DISK_HEARTBEAT,
+            hibernated_disk_heartbeat: HIBERNATED_DISK_HEARTBEAT,
+            on_probe_active: None,
+            on_relief_change: None,
         }
     }
 }
@@ -504,6 +535,9 @@ impl ActivityHold {
 struct Shared {
     dir: PathBuf,
     status: Mutex<Option<HostLoadStatus>>,
+    /// Bounded 60-sample in-memory pulse ring buffer served to detail
+    /// subscribers on demand without polling or disk round-trips.
+    history: Mutex<VecDeque<HostLoadPulse>>,
     /// Read once when the sampler starts; refreshed when the trace rotates.
     previous_boot: Mutex<Option<PreviousBoot>>,
     /// This sampler's governor. Only the app's is registered for the rest
@@ -542,6 +576,18 @@ impl StopHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    /// The in-memory pulse ring buffer (up to [`PULSE_HISTORY_CAP`] samples).
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> Vec<HostLoadPulse> {
+        self.shared
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
 }
 
 /// The app's own sampler, whose status [`status`] serves.
@@ -551,9 +597,10 @@ static APP_SAMPLER: OnceLock<Arc<Shared>> = OnceLock::new();
 /// `lib.rs::run`; a second call is refused rather than starting a second
 /// writer candidate in the same process.
 pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
-    // The probe belongs to the app's sampler only: it spawns a child every
-    // 15 s, which a sampler started by a test or a second process must not.
-    let probe = super::exec_probe::start();
+    // The probe belongs to the app's sampler only: started paused so the
+    // sampler lifecycle state machine activates it only while enabled and
+    // active (halted whenever disabled or hibernated-idle).
+    let probe = super::exec_probe::start_paused();
     options.watch_webcontent = true;
     let relief_dir = options.dir.clone();
     options.relief = Some(Box::new(move || {
@@ -561,6 +608,15 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     }));
     if let Some(probe) = &probe {
         options.exec_latency = Box::new(probe.reader());
+        if let Some(control) = probe.control() {
+            let previous_hook = options.on_probe_active.take();
+            options.on_probe_active = Some(Box::new(move |active| {
+                control.set_active(active);
+                if let Some(hook) = &previous_hook {
+                    hook(active);
+                }
+            }));
+        }
     }
     let mut handle = match start(options) {
         Ok(handle) => handle,
@@ -590,6 +646,7 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
     let shared = Arc::new(Shared {
         dir: options.dir.clone(),
         status: Mutex::new(None),
+        history: Mutex::new(VecDeque::with_capacity(PULSE_HISTORY_CAP)),
         previous_boot: Mutex::new(None),
         governor: Arc::new(Mutex::new(Governor::default())),
         stop: AtomicBool::new(false),
@@ -609,6 +666,21 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
         thread: Some(thread),
         probe: None,
     })
+}
+
+/// Returns the app sampler's in-memory pulse ring buffer (up to
+/// [`PULSE_HISTORY_CAP`] samples, oldest first) in one response.
+pub fn pulse_history() -> Vec<HostLoadPulse> {
+    let Some(shared) = APP_SAMPLER.get() else {
+        return Vec::new();
+    };
+    shared
+        .history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
 }
 
 /// Host load as this process can see it: the app's sampler's latest status,
@@ -774,6 +846,78 @@ fn reader_status(
     }
 }
 
+/// Builds the elected writer's [`HostLoadStatus`] directly from its in-memory
+/// [`Snapshot`] without reading `host-load.v1` back from disk.
+fn writer_status(
+    snap: Snapshot,
+    path: &Path,
+    procs: Option<ProcView>,
+    problems: Vec<String>,
+    tick: TickStats,
+    choice: ProfileChoice,
+) -> HostLoadStatus {
+    let platform = Platform::current();
+    let sensor = snapshot::report_from_snapshot(platform, &snap, Clock::now());
+    let role = if platform == Platform::Unavailable {
+        Role::Unsupported
+    } else {
+        Role::Writer
+    };
+    let writer = Some(snap.writer.clone());
+    HostLoadStatus {
+        platform,
+        role,
+        pressure: PressureInput::of(&sensor),
+        governor: governor::report(),
+        profile: current_profile(choice),
+        sensor,
+        snapshot_path: Some(path.to_string_lossy().into_owned()),
+        writer,
+        writer_is_self: true,
+        snapshot: Some(snap),
+        procs,
+        tick,
+        problems,
+        previous_boot: None,
+    }
+}
+
+/// State fields that trigger an immediate `host-load.v1` disk write when they
+/// change; unchanged ticks defer disk writes until the heartbeat timer elapses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DiskPublishKey {
+    enabled: bool,
+    pressure: Reading<Level>,
+    compressor_thrash: bool,
+    verdict: Reading<PublishedVerdict>,
+}
+
+impl DiskPublishKey {
+    fn of(snap: &Snapshot) -> Self {
+        Self {
+            enabled: snap.enabled,
+            pressure: snap.host.pressure,
+            compressor_thrash: snap.compressor_thrash,
+            verdict: snap.verdict,
+        }
+    }
+}
+
+fn should_publish_disk(
+    key: DiskPublishKey,
+    last_key: Option<DiskPublishKey>,
+    last_publish: Option<Instant>,
+    now: Instant,
+    heartbeat: Duration,
+) -> bool {
+    match (last_key, last_publish) {
+        (Some(prev_key), Some(prev_at)) => {
+            prev_key != key || now.saturating_duration_since(prev_at) >= heartbeat
+        }
+        _ => true,
+    }
+}
+
 fn own_identity() -> WriterIdentity {
     let pid = std::process::id();
     WriterIdentity {
@@ -891,7 +1035,12 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let mut trace_problem: Option<String> = None;
     let mut drops_seen: u64 = 0;
     let mut last_drop: Option<Instant> = None;
+    #[cfg(target_os = "macos")]
     let mut last_webcontent: Option<Instant> = None;
+    let mut last_disk_key: Option<DiskPublishKey> = None;
+    let mut last_disk_publish: Option<Instant> = None;
+    let mut last_probe_active: Option<bool> = None;
+    let mut mem_seq: u64 = 0;
     *shared
         .previous_boot
         .lock()
@@ -914,7 +1063,14 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         }
         if writer.is_none() {
             match Writer::elect(&shared.dir) {
-                Ok(elected) => writer = elected,
+                Ok(elected) => {
+                    if let Some(ref w) = elected {
+                        mem_seq = w.seq();
+                        last_disk_key = None;
+                        last_disk_publish = None;
+                    }
+                    writer = elected;
+                }
                 Err(why) => tick_problems.push(format!("election: {why}")),
             }
         }
@@ -948,15 +1104,6 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
         }
         tick_problems.extend(trace_problem.clone());
-        // The content processes' footprints, for the next one that is killed.
-        // Off with host-load sampling, and only in the app's own sampler.
-        if enabled
-            && options.watch_webcontent
-            && last_webcontent.is_none_or(|at| at.elapsed() >= super::webcontent::SAMPLE_EVERY)
-        {
-            last_webcontent = Some(Instant::now());
-            super::webcontent::sample_now();
-        }
         if let Some(at) = last_drop.filter(|at| at.elapsed() < DROP_NOTICE) {
             tick_problems.push(format!(
                 "trace: {drops_seen} reading(s) dropped while the trace write was blocked or failing (last {} s ago); the ring has a gap",
@@ -964,12 +1111,31 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             ));
         }
         let hibernated_idle;
-        let status = match writer.as_mut() {
+        let nap_allowed;
+        let mut status = match writer.as_ref() {
             Some(w) => {
                 let mut snap = Snapshot::empty(Clock::now(), identity.clone(), enabled);
                 let mut procs = None;
                 if enabled {
                     let view = scanner.scan(&ScanContext::here());
+                    // Unified single-pass WebContent collection: reuse the
+                    // facts already scanned by `scanner.scan()` instead of
+                    // running a second process-table scan.
+                    #[cfg(target_os = "macos")]
+                    if options.watch_webcontent
+                        && last_webcontent
+                            .is_none_or(|at| at.elapsed() >= super::webcontent::SAMPLE_EVERY)
+                    {
+                        last_webcontent = Some(Instant::now());
+                        if view.ok {
+                            super::webcontent::record_samples(
+                                Instant::now(),
+                                scanner.take_webcontent_samples(),
+                            );
+                        } else if let Some(err) = &view.error {
+                            super::webcontent::record_failure(err.clone());
+                        }
+                    }
                     #[cfg(test)]
                     fill(&mut snap, sensor.as_mut(), &mut trend, &view);
                     #[cfg(not(test))]
@@ -993,7 +1159,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 }
                 let active_work = (options.active_work)(procs.as_ref());
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
-                let nap_allowed = hibernated_idle && last_governor_clear;
+                nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
                     tick_problems.extend(
                         activity
@@ -1014,33 +1180,28 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     .as_millis(),
                 )
                 .unwrap_or(u32::MAX);
-                // The verdict the previous tick's count produced (pending on
-                // the first): the record is published before this tick's
-                // sample is counted.
                 snap.verdict = if enabled {
                     held_verdict
                 } else {
                     Reading::Unavailable(Why::Disabled)
                 };
-                if let Err(why) = w.publish(&snap) {
-                    tick_problems.push(format!("publish: {why}"));
-                }
-                let mut status = reader_status(
-                    &shared.dir,
-                    Role::Writer,
+                mem_seq = mem_seq.wrapping_add(2) & !1;
+                snap.seq = mem_seq;
+                // In-memory snapshot bus: construct writer status directly
+                // without reading `host-load.v1` back from disk.
+                writer_status(
+                    snap,
+                    w.path(),
+                    procs,
                     tick_problems,
                     tick,
                     (options.profile_choice)(),
-                );
-                status.writer_is_self = true;
-                status.snapshot_path = Some(w.path().to_string_lossy().into_owned());
-                status.procs = procs;
-                status
+                )
             }
             None => {
                 let active_work = (options.active_work)(None);
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
-                let nap_allowed = hibernated_idle && last_governor_clear;
+                nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
                     tick_problems.extend(
                         activity
@@ -1061,9 +1222,18 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
         };
 
+        // Manage ExecProbe lifecycle: run only in active enabled states, halt
+        // completely when disabled or hibernated-idle.
+        let probe_active = enabled && !nap_allowed;
+        if last_probe_active != Some(probe_active) {
+            last_probe_active = Some(probe_active);
+            if let Some(on_probe_active) = &options.on_probe_active {
+                on_probe_active(probe_active);
+            }
+        }
+
         let govern_launches = (options.govern_launches)();
         let thresholds = (options.thresholds)();
-        let mut status = status;
         let mut relief_input = None;
         {
             let mut governor = shared
@@ -1102,6 +1272,31 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             };
         }
 
+        // Lazy disk persistence for `host-load.v1`: write immediately on first
+        // tick or when pressure, compressor thrash, verdict, or enabled state
+        // changes; otherwise write only when the heartbeat timer approaches
+        // `FRESH_MS` (active) or `STALE_RECENT_MS` (hibernated).
+        if let (Some(w), Some(snap)) = (writer.as_mut(), status.snapshot.as_mut()) {
+            let disk_key = DiskPublishKey::of(snap);
+            let heartbeat = if nap_allowed {
+                options.hibernated_disk_heartbeat
+            } else {
+                options.disk_heartbeat
+            };
+            let now = Instant::now();
+            if should_publish_disk(disk_key, last_disk_key, last_disk_publish, now, heartbeat) {
+                match w.publish(snap) {
+                    Ok(()) => {
+                        last_disk_key = Some(disk_key);
+                        last_disk_publish = Some(now);
+                        snap.seq = w.seq();
+                        mem_seq = w.seq();
+                    }
+                    Err(why) => status.problems.push(format!("publish: {why}")),
+                }
+            }
+        }
+
         // The pressure relief: on the elected writer's tick, from the scan this
         // tick just made, with no Manvi, spawn gate or subprocess. It reads the
         // memory inputs itself, so the governor's hysteresis does not decide
@@ -1114,9 +1309,13 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             let refuses = held_verdict.value().is_some_and(|verdict| {
                 super::lease::capacity(1, &super::lease::Load::Verdict(verdict)).refuses
             });
-            relief.tick(Instant::now(), input, refuses, &|| {
+            if let Some(outcome) = relief.tick(Instant::now(), input, refuses, &|| {
                 scanner.relief_table(me_pid)
-            });
+            }) {
+                if let Some(on_relief_change) = &options.on_relief_change {
+                    on_relief_change(outcome);
+                }
+            }
         }
 
         // One record every fifth tick (10 s), from the elected writer only.
@@ -1151,6 +1350,16 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             && !status.governor.verdict.shed.reactive;
         last_governor_clear = governor_clear;
         let pulse = pulse_of(&status);
+        {
+            let mut history = shared
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if history.len() == PULSE_HISTORY_CAP {
+                history.pop_front();
+            }
+            history.push_back(pulse);
+        }
         *shared
             .status
             .lock()
@@ -1220,9 +1429,14 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
         }
     }
-    // Stopped: close the feed. The thread writes a record still in its slot;
-    // a write blocked in the kernel is detached after `STOP_WAIT` rather than
-    // held up, so stopping the sampler stays bounded.
+    // Stopped: halt the exec probe and close the trace feed. The thread writes
+    // a record still in its slot; a write blocked in the kernel is detached
+    // after `STOP_WAIT` rather than held up, so stopping the sampler stays bounded.
+    if last_probe_active != Some(false) {
+        if let Some(on_probe_active) = &options.on_probe_active {
+            on_probe_active(false);
+        }
+    }
     if let Some(mut feed) = trace_feed.take() {
         feed.stop(trace::STOP_WAIT);
     }
@@ -2004,6 +2218,7 @@ mod tests {
         let gate = Gate::new();
         let mut options = SamplerOptions::new(dir.path().to_path_buf());
         options.cadence = Duration::from_millis(20);
+        options.disk_heartbeat = Duration::ZERO;
         options.trace_opener = blocked_writes(gate.clone());
         let sampler = start(options).unwrap();
         let snapshot_path = dir.path().join(snapshot::SNAPSHOT_FILE_NAME);
@@ -2063,6 +2278,7 @@ mod tests {
         let gate = Gate::new();
         let mut options = SamplerOptions::new(dir.path().to_path_buf());
         options.cadence = Duration::from_millis(20);
+        options.disk_heartbeat = Duration::ZERO;
         options.trace_opener = blocked_open(gate.clone());
         let sampler = start(options).unwrap();
         let wait = crate::test_support::coverage_relaxed(Duration::from_secs(30));
@@ -2698,5 +2914,203 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn should_publish_disk_triggers_on_first_tick_state_change_or_heartbeat() {
+        let base = Instant::now();
+        let calm = DiskPublishKey {
+            enabled: true,
+            pressure: Reading::Value(Level::Normal),
+            compressor_thrash: false,
+            verdict: Reading::Value(PublishedVerdict {
+                tier: super::super::Tier::Clear,
+                binding: None,
+                admit: true,
+                shed_background: false,
+                shed_reactive: false,
+            }),
+        };
+
+        // First tick always writes.
+        assert!(should_publish_disk(
+            calm,
+            None,
+            None,
+            base,
+            ACTIVE_DISK_HEARTBEAT
+        ));
+
+        // Unchanged tick before heartbeat skips disk write.
+        assert!(!should_publish_disk(
+            calm,
+            Some(calm),
+            Some(base),
+            base + Duration::from_secs(2),
+            ACTIVE_DISK_HEARTBEAT
+        ));
+
+        // Heartbeat elapsed triggers disk write (strictly below FRESH_MS = 10s).
+        assert!(ACTIVE_DISK_HEARTBEAT < Duration::from_millis(crate::sysload::FRESH_MS));
+        assert!(HIBERNATED_DISK_HEARTBEAT < Duration::from_millis(crate::sysload::STALE_RECENT_MS));
+        assert!(should_publish_disk(
+            calm,
+            Some(calm),
+            Some(base),
+            base + ACTIVE_DISK_HEARTBEAT,
+            ACTIVE_DISK_HEARTBEAT
+        ));
+
+        // Any change in pressure, enabled, compressor_thrash, or verdict writes immediately.
+        let mut pressure_changed = calm;
+        pressure_changed.pressure = Reading::Value(Level::Warn);
+        assert!(should_publish_disk(
+            pressure_changed,
+            Some(calm),
+            Some(base),
+            base + Duration::from_millis(500),
+            ACTIVE_DISK_HEARTBEAT
+        ));
+
+        let mut thrash_changed = calm;
+        thrash_changed.compressor_thrash = true;
+        assert!(should_publish_disk(
+            thrash_changed,
+            Some(calm),
+            Some(base),
+            base + Duration::from_millis(500),
+            ACTIVE_DISK_HEARTBEAT
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn lazy_disk_persistence_skips_unchanged_ticks_and_populates_in_memory_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(40);
+        options.disk_heartbeat = Duration::from_millis(500);
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached_ticks = crate::test_support::wait_until(Duration::from_secs(5), || {
+            sampler.status().is_some_and(|s| s.tick.ticks >= 8)
+        });
+        assert!(reached_ticks, "sampler must advance at least 8 ticks");
+
+        // In-memory ring buffer holds all recent pulses without reading disk.
+        let history = sampler.history();
+        assert!(
+            history.len() >= 8,
+            "expected >=8 in-memory pulses, got {}",
+            history.len()
+        );
+
+        // Disk snapshot stays fresh and skipped redundant unchanged writes.
+        // Note: snapshot::Writer increments seq by 2 per publish (odd = in-flight).
+        let snapshot_path = dir.path().join(snapshot::SNAPSHOT_FILE_NAME);
+        let (report, snap) = snapshot::report(&snapshot_path, Clock::now());
+        if Platform::current() != Platform::Unavailable {
+            assert_eq!(report.state, SensorState::Fresh);
+        }
+        let seq_before_heartbeat = snap.map(|s| s.seq).unwrap_or(0);
+        let disk_writes = seq_before_heartbeat / 2;
+        let ticks_now = sampler.status().map(|s| s.tick.ticks).unwrap_or(0);
+        assert!(
+            disk_writes < ticks_now,
+            "lazy persistence must write fewer times ({disk_writes}) than total ticks ({ticks_now})"
+        );
+
+        // Waiting past disk_heartbeat triggers a heartbeat write.
+        let heartbeat_wrote = crate::test_support::wait_until(Duration::from_secs(3), || {
+            snapshot::report(&snapshot_path, Clock::now())
+                .1
+                .map(|s| s.seq)
+                .unwrap_or(0)
+                > seq_before_heartbeat
+        });
+        assert!(
+            heartbeat_wrote,
+            "heartbeat timer must advance disk snapshot seq"
+        );
+
+        sampler.stop();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn sampler_halts_exec_probe_when_disabled_or_hibernated_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let hibernated = Arc::new(AtomicBool::new(false));
+        let probe_active = Arc::new(AtomicBool::new(false));
+
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(40);
+        options.hibernated_cadence = Duration::from_millis(80);
+        let en = enabled.clone();
+        options.enabled = Box::new(move || en.load(Ordering::Acquire));
+        let hib = hibernated.clone();
+        options.hibernated = Box::new(move || hib.load(Ordering::Acquire));
+        options.active_work = Box::new(|_| false);
+        options.awake_active = Box::new(|| false);
+        let pa = probe_active.clone();
+        options.on_probe_active = Some(Box::new(move |active| {
+            pa.store(active, Ordering::Release);
+        }));
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let disabled_tick = crate::test_support::wait_until(Duration::from_secs(5), || {
+            sampler.status().is_some_and(|s| s.tick.ticks >= 2)
+        });
+        assert!(disabled_tick);
+        assert!(
+            !probe_active.load(Ordering::Acquire),
+            "ExecProbe must remain halted while sampling is disabled"
+        );
+
+        // Enabling activates ExecProbe.
+        enabled.store(true, Ordering::Release);
+        let activated = crate::test_support::wait_until(Duration::from_secs(5), || {
+            probe_active.load(Ordering::Acquire)
+        });
+        assert!(
+            activated,
+            "ExecProbe must activate when sampling is enabled"
+        );
+
+        // Hibernating while idle halts ExecProbe.
+        hibernated.store(true, Ordering::Release);
+        let halted_on_hibernate = crate::test_support::wait_until(Duration::from_secs(5), || {
+            !probe_active.load(Ordering::Acquire)
+        });
+        assert!(
+            halted_on_hibernate,
+            "ExecProbe must halt when hibernated-idle"
+        );
+
+        // Waking re-activates ExecProbe.
+        hibernated.store(false, Ordering::Release);
+        let reactivated = crate::test_support::wait_until(Duration::from_secs(5), || {
+            probe_active.load(Ordering::Acquire)
+        });
+        assert!(reactivated, "ExecProbe must reactivate on wake");
+
+        sampler.stop();
+        assert!(
+            !probe_active.load(Ordering::Acquire),
+            "ExecProbe must halt when sampler stops"
+        );
     }
 }

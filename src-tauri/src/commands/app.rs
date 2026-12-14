@@ -294,6 +294,27 @@ pub async fn cmd_host_load_status() -> Result<crate::sysload::HostLoadStatus, Ip
     off_thread(|| Ok(crate::sysload::status())).await
 }
 
+/// Registers (`subscribed = true`) or unregisters (`subscribed = false`) a
+/// detail consumer (the host-load popover or Health view). On subscribe,
+/// returns the sampler's in-memory 60-sample pulse ring buffer in one response
+/// and enables live 2-second `host-load-pulse` streaming while visible.
+#[tauri::command(async)]
+pub async fn cmd_host_load_subscribe_detail(
+    subscribed: bool,
+) -> Result<Vec<crate::sysload::HostLoadPulse>, IpcError> {
+    off_thread(move || {
+        let gate = crate::sysload::app_ipc_gate();
+        if subscribed {
+            gate.subscribe_detail();
+            Ok(crate::sysload::pulse_history())
+        } else {
+            gate.unsubscribe_detail();
+            Ok(Vec::new())
+        }
+    })
+    .await
+}
+
 /// The build leases as Health shows them: who holds each slot, who waits, how
 /// many may run and why, builds that ran unleased, and heavy builds running
 /// with no slot. Read-only: nothing here takes, frees or moves a slot.

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import {
+  hostLoadWallpaperRoom,
+  publishHostLoadPulseForTests,
+  resetHostLoadForTests,
+  type HostLoadPulse,
+  type HostLoadWallpaperRoom,
+} from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, BUILTIN_BACKDROP_IDS, builtinBackdropUrl } from "./backdrops";
 import {
   BUSY_LOAD,
@@ -212,5 +218,47 @@ describe("motionPlan", () => {
     expect(motionPlan("custom", { ...ready, videoUrl: null })).toBeNull();
     expect(motionPlan("none", { status: "none" })).toBeNull();
     expect(motionPlan("custom", { status: "loading" })).toBeNull();
+  });
+});
+
+describe("hostLoadWallpaperRoom narrow store for wallpaper motion", () => {
+  it("does not notify wallpaper motion consumers on unrelated CPU/GPU/memory/disk metric ticks", () => {
+    resetHostLoadForTests();
+    const seen: Array<HostLoadWallpaperRoom | null> = [];
+    const unsub = hostLoadWallpaperRoom.subscribe((v) => seen.push(v));
+
+    publishHostLoadPulseForTests({ ...quietPulse, cpu_pct: 10, gpu_pct: 5, mem_used_bytes: 8 << 30 });
+    const countAfterFirst = seen.length;
+    expect(seen.at(-1)).toEqual({
+      state: "fresh",
+      enabled: true,
+      pressure: "normal",
+      compressor_thrash: false,
+      power: "ac",
+      thermal: "nominal",
+      load_per_core: 0.2,
+    });
+
+    for (let i = 1; i <= 4; i++) {
+      publishHostLoadPulseForTests({
+        ...quietPulse,
+        cpu_pct: 10 + i * 10,
+        gpu_pct: 5 + i * 5,
+        mem_used_bytes: (8 + i) << 30,
+        disk_free_bytes: (100 - i) << 30,
+        thermal_temp_c: 45 + i,
+      });
+    }
+    expect(seen.length).toBe(countAfterFirst);
+
+    // Changing a wallpaper-room field (power) notifies immediately and stops motion.
+    publishHostLoadPulseForTests({ ...quietPulse, power: "battery" });
+    expect(seen.length).toBe(countAfterFirst + 1);
+    const next = decideMotion(MOTION_IDLE, inputs({ pulse: seen.at(-1) }));
+    expect(next.play).toBe(false);
+    expect(next.reason).toBe("battery");
+
+    unsub();
+    resetHostLoadForTests();
   });
 });

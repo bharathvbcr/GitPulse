@@ -42,6 +42,7 @@ mod disk;
 mod diskrate;
 mod exec_probe;
 mod governor;
+pub(crate) mod ipc_gate;
 pub mod isolation;
 pub mod lease;
 mod probe;
@@ -84,6 +85,10 @@ pub(crate) use governor::{
     inject as inject_governor, inject_with_history as inject_governor_with_history,
     injected_input as injected_governor_input,
 };
+pub use ipc_gate::{
+    app_gate as app_ipc_gate, EmitAction, HostLoadIpcGate, HOST_LOAD_PULSE_EVENT,
+    HOST_LOAD_SUMMARY_EVENT, HOST_RELIEF_CHANGED_EVENT,
+};
 pub use procscan::{
     observe_sessions, observe_sessions_with_caller, process_start_us, terminate_orphan, AgentKind,
     AgentSession, CallerIdentity, ForeignProcess, LaunchedTree, MemguardHealth, Orphan, ProcView,
@@ -94,8 +99,9 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    profile, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse, HostLoadStatus,
-    PressureInput, Role, SamplerOptions, StopHandle,
+    profile, pulse_history, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse,
+    HostLoadStatus, PressureInput, Role, SamplerOptions, StopHandle, ACTIVE_DISK_HEARTBEAT,
+    HIBERNATED_DISK_HEARTBEAT, PULSE_HISTORY_CAP,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,

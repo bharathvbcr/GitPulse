@@ -23,9 +23,12 @@
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { hostRelief, reliefChipInput } from "../health/hostRelief";
   import {
+    getHostLoadHistorySnapshot,
     hostLoadHistory,
     hostLoadPulse,
     hostLoadStatus,
+    hostLoadSummary,
+    type HostLoadPulse,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
@@ -47,10 +50,17 @@
 
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
+  let liveHistory = $state<readonly HostLoadPulse[]>([]);
 
-  let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));
+  let bar = $derived(bottomBarMetrics($hostLoadSummary, detail, reliefChipInput($hostRelief)));
   let panelModel = $derived(
-    $hostLoadPulse ? popoverDetailModel($hostLoadPulse, $hostLoadStatus, $hostLoadHistory) : null,
+    open && $hostLoadSummary
+      ? popoverDetailModel(
+          $hostLoadPulse ?? $hostLoadSummary,
+          $hostLoadStatus,
+          liveHistory.length > 0 ? liveHistory : getHostLoadHistorySnapshot(),
+        )
+      : null,
   );
 
   function openPanel(): void {
@@ -79,6 +89,16 @@
 
   $effect(() => {
     if (bar.visible && open) return pollHostLoad();
+  });
+
+  $effect(() => {
+    if (!bar.visible || !open) {
+      liveHistory = [];
+      return;
+    }
+    return hostLoadHistory.subscribe((items) => {
+      liveHistory = items;
+    });
   });
 
   function formatPeak(peak: number, unit: "%" | "x" | "°C"): string {

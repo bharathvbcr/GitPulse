@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import HostReliefPanel from "../components/health/HostReliefPanel.svelte";
 import {
+  HOST_RELIEF_CHANGED_EVENT,
   endRequestOutcome,
   hostRelief,
   loadHostRelief,
@@ -24,6 +26,7 @@ import { bottomBarMetrics } from "./hostLoadMetrics";
 import type { HostLoadPulse } from "../stores/hostLoadStore";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("../platform", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../platform")>();
   return { ...actual, isTauri: () => true };
@@ -31,6 +34,7 @@ vi.mock("../platform", async (importOriginal) => {
 
 afterEach(() => {
   vi.mocked(invoke).mockReset();
+  vi.mocked(listen).mockReset().mockResolvedValue(() => {});
 });
 
 const NOW = 1_000_000;
@@ -497,5 +501,49 @@ describe("reading and resuming", () => {
     await vi.waitFor(() => expect(seen.at(-1)?.state).toBe("unreadable"));
     stopAgain();
     expect(seen.at(-1)).toMatchObject({ state: "unreadable", reason: "ipc down" });
+  });
+
+  it("updates reactively from host-relief-changed push events with zero periodic polling", async () => {
+    vi.useFakeTimers();
+    try {
+      let pushHandler: ((event: { payload: ReliefOutcome }) => void) | undefined;
+      const unlisten = vi.fn();
+      vi.mocked(listen).mockImplementationOnce(async (eventName, cb) => {
+        expect(eventName).toBe(HOST_RELIEF_CHANGED_EVENT);
+        pushHandler = cb as typeof pushHandler;
+        return unlisten;
+      });
+      const initial = fresh(status({ slowed: 1 }));
+      vi.mocked(invoke).mockResolvedValueOnce(initial);
+
+      const notifications: Array<ReliefOutcome | null> = [];
+      const stop = hostRelief.subscribe((value) => notifications.push(value));
+      await vi.waitFor(() => expect(get(hostRelief)).toEqual(initial));
+
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).toHaveBeenCalledWith("cmd_host_relief_status");
+      expect(listen).toHaveBeenCalledTimes(1);
+
+      // Advance well past the old 5s polling interval: zero additional invoke polls.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      const countAfterInitial = notifications.length;
+
+      // Identical semantic payload is suppressed by structural equality gating.
+      pushHandler?.({ payload: fresh(status({ slowed: 1 })) });
+      expect(notifications.length).toBe(countAfterInitial);
+
+      // Semantic change updates the store immediately.
+      const updated = fresh(status({ slowed: 4 }));
+      pushHandler?.({ payload: updated });
+      expect(get(hostRelief)).toEqual(updated);
+      expect(notifications.length).toBe(countAfterInitial + 1);
+
+      stop();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

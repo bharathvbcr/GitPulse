@@ -28,7 +28,7 @@
   import { featureStore } from "../features/featureStore";
   import { elementHidden } from "../features/clamp";
   import { resolveStatusBarMode } from "../ui/statusBarMode";
-  import { hostLoadPulse, startHostLoad } from "../stores/hostLoadStore";
+  import { hostLoadRefusing as hostLoadRefusingStore, startHostLoad } from "../stores/hostLoadStore";
   import { diagnostics } from "../diagnostics/diagnostics";
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
@@ -113,17 +113,7 @@
    * operation, unresolved conflicts, a degraded watcher, a status poll that
    * stopped answering, and the host-load governor actively refusing launches.
    */
-  let hostLoadRefusing = $derived(
-    Boolean(
-      $hostLoadPulse &&
-        $hostLoadPulse.enabled &&
-        ($hostLoadPulse.state === "fresh" || $hostLoadPulse.state === "stale_recent") &&
-        $hostLoadPulse.role !== "unsupported" &&
-        $hostLoadPulse.role !== "not_sampling" &&
-        !$hostLoadPulse.governor.admit &&
-        !$hostLoadPulse.governor.overridden,
-    ),
-  );
+  let hostLoadRefusing = $derived($hostLoadRefusingStore);
   let resolved = $derived(
     resolveStatusBarMode($interfaceStore.statusBarMode, {
       operationParked: Boolean(operationMarker),

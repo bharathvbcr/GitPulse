@@ -53,7 +53,7 @@ import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
-import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
+import { hostLoadWallpaperRoom, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
@@ -1522,7 +1522,7 @@ installWallpaperMotion({
   prefs: interfaceStore,
   platform: hostPlatform,
   custom: customWallpaper,
-  pulse: hostLoadPulse,
+  pulse: hostLoadWallpaperRoom,
   startPulse: startHostLoad,
 });
 installHeaderLabels(interfaceStore);

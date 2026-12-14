@@ -173,4 +173,13 @@ describe("HostLoadSegment", () => {
     expect(source).toContain("{#if bar.visible && open && panelModel}");
     expect(source).toContain("{#if panelModel.thermal.available && panelModel.thermal.series.some");
   });
+
+  it("uses narrow hostLoadSummary when closed and only subscribes to hostLoadHistory when open", () => {
+    publishHostLoadPulseForTests(samplePulse());
+    render(HostLoadSegment, { props: { detail: "full", open: false } });
+    expect(invoke).not.toHaveBeenCalledWith("cmd_host_load_subscribe_detail", expect.anything());
+    expect(source).toContain("hostLoadSummary");
+    expect(source).toContain("if (!bar.visible || !open)");
+    expect(source).toContain("hostLoadHistory.subscribe(");
+  });
 });

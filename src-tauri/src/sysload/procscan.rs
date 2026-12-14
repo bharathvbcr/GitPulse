@@ -1225,6 +1225,8 @@ pub struct Scanner {
     cpu_before: HashMap<(i32, u64), u64>,
     cpu_now: HashMap<(i32, u64), u64>,
     previous_us: Option<u64>,
+    #[cfg(any(target_os = "macos", test))]
+    webcontent_samples: Vec<super::webcontent::ProcSample>,
 }
 
 const UNSEEN: Option<u32> = None;
@@ -1244,6 +1246,8 @@ impl Scanner {
             cpu_before: HashMap::with_capacity(4096),
             cpu_now: HashMap::with_capacity(4096),
             previous_us: None,
+            #[cfg(any(target_os = "macos", test))]
+            webcontent_samples: Vec::new(),
         }
     }
 
@@ -1254,6 +1258,8 @@ impl Scanner {
 
     /// Reads the whole table once and attributes it.
     pub fn scan(&mut self, ctx: &ScanContext) -> ProcView {
+        #[cfg(any(target_os = "macos", test))]
+        self.webcontent_samples.clear();
         if let Err(error) = self.source.read(&mut self.facts) {
             self.previous_us = None;
             return ProcView::failed(error, ctx.governed);
@@ -1262,6 +1268,19 @@ impl Scanner {
         self.index.clear();
         for (i, f) in self.facts.iter().enumerate() {
             self.index.insert(f.pid, i);
+            #[cfg(any(target_os = "macos", test))]
+            if f.pid > 0
+                && f.ident
+                    .exec
+                    .as_deref()
+                    .is_some_and(|path| path.contains(super::webcontent::MARKER))
+            {
+                self.webcontent_samples.push(super::webcontent::ProcSample {
+                    pid: f.pid,
+                    footprint: f.footprint.value(),
+                    cpu_ns: f.cpu_ns.value(),
+                });
+            }
         }
         self.assign_trees();
         let sessions_at = self.assign_sessions(me_uid);
@@ -1270,6 +1289,13 @@ impl Scanner {
         std::mem::swap(&mut self.written_before, &mut self.written_now);
         std::mem::swap(&mut self.cpu_before, &mut self.cpu_now);
         view
+    }
+
+    /// The WebKit content-process samples captured during the most recent
+    /// [`Scanner::scan`] pass, without re-scanning the process table.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn take_webcontent_samples(&mut self) -> Vec<super::webcontent::ProcSample> {
+        std::mem::take(&mut self.webcontent_samples)
     }
 
     fn parent_of(&self, i: usize) -> Option<usize> {
@@ -1843,6 +1869,35 @@ fn memguard_of(f: &ProcFacts, ctx: &ScanContext, source: &dyn ProcSource) -> Mem
         warn: !warnings.is_empty(),
         warnings,
     }
+}
+
+/// Each process's executable path, read once per (pid, start time) and reused
+/// while that same process lives.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) type PathCache = HashMap<i32, (u64, Option<String>)>;
+
+/// The cached executable path of `pid` when the cache holds this very process,
+/// or a fresh lookup from `read`. A different `start_us` (PID reuse) or a
+/// `start_us` of 0 (unreadable start time) always bypasses the cached entry.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn cached_path(
+    cache: &mut PathCache,
+    pid: i32,
+    start_us: u64,
+    read: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if start_us != 0 {
+        if let Some((start, path)) = cache.get(&pid) {
+            if *start == start_us {
+                return path.clone();
+            }
+        }
+    }
+    let path = read();
+    if start_us != 0 {
+        cache.insert(pid, (start_us, path.clone()));
+    }
+    path
 }
 
 /// Each process's identity, read once per (pid, start time) and reused while
@@ -4316,7 +4371,14 @@ mod os {
         })
     }
 
-    fn read_identity(pid: i32, basic: &Basic, me: u32, buf: &mut Vec<u8>) -> Identity {
+    fn read_identity(
+        pid: i32,
+        basic: &Basic,
+        me: u32,
+        buf: &mut Vec<u8>,
+        path_cache: &mut super::PathCache,
+        path_buf: &mut Vec<u8>,
+    ) -> Identity {
         if basic.uid != me {
             return Identity::new(basic.name.clone(), None, Vec::new(), None);
         }
@@ -4324,7 +4386,12 @@ mod os {
             Some((exec, argv, launch)) => {
                 Identity::new(basic.name.clone(), Some(exec), argv, launch)
             }
-            None => Identity::new(basic.name.clone(), None, Vec::new(), None),
+            None => {
+                let exec = super::cached_path(path_cache, pid, basic.start_us, || {
+                    pidpath_into(pid, path_buf)
+                });
+                Identity::new(basic.name.clone(), exec, Vec::new(), None)
+            }
         }
     }
 
@@ -4460,8 +4527,17 @@ mod os {
     pub(crate) fn probe_one(pid: i32) -> Option<ProcFacts> {
         let me = uid();
         let mut buf = vec![0u8; argmax()];
+        let mut path_cache = super::PathCache::new();
+        let mut path_buf = Vec::new();
         facts(pid, me, timebase(), |basic| {
-            Arc::new(read_identity(pid, basic, me, &mut buf))
+            Arc::new(read_identity(
+                pid,
+                basic,
+                me,
+                &mut buf,
+                &mut path_cache,
+                &mut path_buf,
+            ))
         })
     }
 
@@ -4472,9 +4548,11 @@ mod os {
     pub(super) struct OsSource {
         pids: Vec<i32>,
         args: Vec<u8>,
+        path_buf: Vec<u8>,
         timebase: (u32, u32),
         me: u32,
         cache: super::IdentityCache,
+        path_cache: super::PathCache,
         seen: Vec<i32>,
     }
 
@@ -4483,9 +4561,11 @@ mod os {
             Self {
                 pids: Vec::with_capacity(4096),
                 args: vec![0u8; argmax()],
+                path_buf: vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize],
                 timebase: timebase(),
                 me: uid(),
                 cache: HashMap::with_capacity(4096),
+                path_cache: HashMap::with_capacity(4096),
                 seen: Vec::with_capacity(4096),
             }
         }
@@ -4502,10 +4582,12 @@ mod os {
                     continue;
                 }
                 let cache = &mut self.cache;
+                let path_cache = &mut self.path_cache;
                 let args = &mut self.args;
+                let path_buf = &mut self.path_buf;
                 let fact = facts(pid, me, timebase, |basic| {
                     super::cached_identity(cache, pid, basic.start_us, || {
-                        read_identity(pid, basic, me, args)
+                        read_identity(pid, basic, me, args, path_cache, path_buf)
                     })
                 });
                 if let Some(fact) = fact {
@@ -4513,11 +4595,14 @@ mod os {
                     out.push(fact);
                 }
             }
-            // Forget processes that are gone, so the cache is bounded by the
-            // table rather than by everything that ever ran.
-            if self.cache.len() > self.seen.len() * 2 + 64 {
+            // Forget processes that are gone, so the caches stay bounded by the
+            // live table rather than by everything that ever ran.
+            if self.cache.len() > self.seen.len() * 2 + 64
+                || self.path_cache.len() > self.seen.len() * 2 + 64
+            {
                 let live: std::collections::HashSet<i32> = self.seen.iter().copied().collect();
                 self.cache.retain(|pid, _| live.contains(pid));
+                self.path_cache.retain(|pid, _| live.contains(pid));
             }
             Ok(())
         }
@@ -4550,21 +4635,29 @@ mod os {
         }
     }
 
-    pub(crate) fn pidpath(pid: i32) -> Option<String> {
-        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        // SAFETY: `buf` is PROC_PIDPATHINFO_MAXSIZE bytes, which is what the
-        // call writes into.
-        let written = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    pub(crate) fn pidpath_into(pid: i32, buf: &mut Vec<u8>) -> Option<String> {
+        let cap = libc::PROC_PIDPATHINFO_MAXSIZE as usize;
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        // SAFETY: `buf` is at least PROC_PIDPATHINFO_MAXSIZE bytes, which is
+        // what `proc_pidpath` writes into.
+        let written = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), cap as u32) };
         if written <= 0 {
             return None;
         }
-        let written = usize::try_from(written).ok()?.min(buf.len());
+        let written = usize::try_from(written).ok()?.min(cap);
         let end = buf[..written]
             .iter()
             .position(|b| *b == 0)
             .unwrap_or(written);
         let path = String::from_utf8_lossy(&buf[..end]);
         path.starts_with('/').then(|| path.into_owned())
+    }
+
+    pub(crate) fn pidpath(pid: i32) -> Option<String> {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        pidpath_into(pid, &mut buf)
     }
 
     #[allow(dead_code)]
@@ -10418,5 +10511,144 @@ pub(crate) mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cached_path_reuses_entries_and_invalidates_on_pid_reuse_or_zero_start_us() {
+        let mut cache = PathCache::new();
+        let mut calls = 0usize;
+
+        let first = cached_path(&mut cache, 42, 1_000, || {
+            calls += 1;
+            Some("/usr/bin/foo".to_string())
+        });
+        assert_eq!(first.as_deref(), Some("/usr/bin/foo"));
+        assert_eq!(calls, 1);
+
+        // Same (pid, start_us) hits the cache without calling the resolver.
+        let second = cached_path(&mut cache, 42, 1_000, || {
+            calls += 1;
+            Some("/usr/bin/other".to_string())
+        });
+        assert_eq!(second.as_deref(), Some("/usr/bin/foo"));
+        assert_eq!(calls, 1);
+
+        // Same pid with a different start_us (PID reuse) must invalidate and re-resolve.
+        let reused = cached_path(&mut cache, 42, 2_000, || {
+            calls += 1;
+            Some("/usr/bin/bar".to_string())
+        });
+        assert_eq!(reused.as_deref(), Some("/usr/bin/bar"));
+        assert_eq!(calls, 2);
+
+        // start_us == 0 is never cached because PID reuse cannot be distinguished.
+        let z1 = cached_path(&mut cache, 99, 0, || {
+            calls += 1;
+            Some("/usr/bin/zero1".to_string())
+        });
+        let z2 = cached_path(&mut cache, 99, 0, || {
+            calls += 1;
+            Some("/usr/bin/zero2".to_string())
+        });
+        assert_eq!(z1.as_deref(), Some("/usr/bin/zero1"));
+        assert_eq!(z2.as_deref(), Some("/usr/bin/zero2"));
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn scanner_collects_webcontent_samples_in_same_single_pass() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct CountingSource {
+            reads: Arc<AtomicUsize>,
+            facts: Vec<ProcFacts>,
+        }
+
+        impl ProcSource for CountingSource {
+            fn read(&mut self, out: &mut Vec<ProcFacts>) -> Result<(), String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                out.extend(self.facts.iter().cloned());
+                Ok(())
+            }
+            fn cwd(&self, _pid: i32) -> Option<PathBuf> {
+                None
+            }
+            fn fd_path(&self, _pid: i32, _fd: i32) -> Reading<String> {
+                Reading::Unavailable(Why::Unsupported)
+            }
+            fn me_uid(&self) -> u32 {
+                501
+            }
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let web_ident = Arc::new(Identity::new(
+            "WebContent".to_string(),
+            Some(format!(
+                "/System/Library/Frameworks/WebKit.framework/{}",
+                crate::sysload::webcontent::MARKER
+            )),
+            Vec::new(),
+            None,
+        ));
+        let other_ident = Arc::new(Identity::new(
+            "zsh".to_string(),
+            Some("/bin/zsh".to_string()),
+            Vec::new(),
+            None,
+        ));
+
+        let source = CountingSource {
+            reads: reads.clone(),
+            facts: vec![
+                ProcFacts {
+                    pid: 5001,
+                    ppid: 1,
+                    uid: 501,
+                    start_us: 100,
+                    ident: web_ident,
+                    footprint: Reading::Value(128 << 20),
+                    written: Reading::Value(0),
+                    cpu_ns: Reading::Value(42_000),
+                },
+                ProcFacts {
+                    pid: 5002,
+                    ppid: 1,
+                    uid: 501,
+                    start_us: 101,
+                    ident: other_ident,
+                    footprint: Reading::Value(8 << 20),
+                    written: Reading::Value(0),
+                    cpu_ns: Reading::Value(1_000),
+                },
+            ],
+        };
+
+        let mut scanner = Scanner::new(Box::new(source));
+        let view = scanner.scan(&ScanContext {
+            me_pid: 9999,
+            now_us: 1_000_000,
+            home: None,
+            governed: true,
+        });
+        assert!(view.ok);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "scanner and webcontent must share one process-table read"
+        );
+        let samples = scanner.take_webcontent_samples();
+        assert_eq!(
+            samples,
+            vec![crate::sysload::webcontent::ProcSample {
+                pid: 5001,
+                footprint: Some(128 << 20),
+                cpu_ns: Some(42_000),
+            }]
+        );
+        assert!(scanner.take_webcontent_samples().is_empty());
     }
 }

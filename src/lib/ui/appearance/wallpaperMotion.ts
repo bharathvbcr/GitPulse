@@ -28,7 +28,7 @@
 import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
-import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import type { HostLoadWallpaperRoom } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
@@ -84,7 +84,7 @@ export interface MotionInputs {
   readonly visible: boolean;
   /** This window refused to play the chosen video (an autoplay policy, an unplayable file). */
   readonly refused: boolean;
-  readonly pulse: HostLoadPulse | null;
+  readonly pulse: HostLoadWallpaperRoom | null;
   /** Milliseconds since the last pulse arrived, or null when none has. */
   readonly pulseAgeMs: number | null;
   /** Increments once per pulse that arrived; hysteresis counts these. */
@@ -322,7 +322,7 @@ export interface MotionSources {
   }>;
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
-  readonly pulse: Readable<HostLoadPulse | null>;
+  readonly pulse: Readable<HostLoadWallpaperRoom | null>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
   readonly startPulse: () => void;
   readonly doc?: Document | null;

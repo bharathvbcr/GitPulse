@@ -2728,11 +2728,11 @@ impl Relief {
         input: &GovernorInput,
         refuses: bool,
         table: &dyn Fn() -> ReliefTable,
-    ) {
+    ) -> Option<super::relief_status::ReliefOutcome> {
         self.take_resume_request();
         self.take_target_requests();
         self.tick_locked(now, input, refuses, table);
-        self.publish_file();
+        self.publish_file()
     }
 
     /// Resumes what a banner or Health "Resume now" asked for
@@ -2887,30 +2887,32 @@ impl Relief {
 
     /// Writes the status file: every tick while it claims activity, and once
     /// on each change (including the one back to rest, and the first). Called
-    /// with no lock held.
-    fn publish_file(&mut self) {
-        let Some(dir) = self.status_dir.clone() else {
-            return;
-        };
+    /// with no lock held. Returns `Some(ReliefOutcome::Fresh { status })` when
+    /// the semantic relief status changed so the app can push an IPC event.
+    fn publish_file(&mut self) -> Option<super::relief_status::ReliefOutcome> {
+        let dir = self.status_dir.clone()?;
         if STOPPING.load(Ordering::SeqCst) {
-            return;
+            return None;
         }
         let status = self.file_status();
         let mut key = status.clone();
         key.written_at_ms = 0;
-        if !status.claims_activity() && self.last_written.as_ref() == Some(&key) {
-            return;
+        let semantic_changed = self.last_written.as_ref() != Some(&key);
+        if !status.claims_activity() && !semantic_changed {
+            return None;
         }
         match super::relief_status::write_status(&dir, &status) {
             Ok(()) => {
                 self.last_written = Some(key);
                 self.status_write_failed = false;
+                semantic_changed.then_some(super::relief_status::ReliefOutcome::Fresh { status })
             }
             Err(why) => {
                 if !self.status_write_failed {
                     log::warn!(target: "relief", "the status file could not be written: {why}");
                 }
                 self.status_write_failed = true;
+                None
             }
         }
     }

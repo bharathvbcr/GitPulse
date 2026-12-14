@@ -214,3 +214,46 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn paused_probe_runs_zero_spawns_until_activated_and_halts_on_pause() {
+    use std::sync::atomic::AtomicUsize;
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_counter = runs.clone();
+    let probe = start_with_runner(false, Duration::from_millis(5), move || {
+        runs_counter.fetch_add(1, Ordering::SeqCst);
+        ms(12)
+    })
+    .expect("probe");
+    let control = probe.control().expect("control handle");
+
+    assert!(!control.is_active());
+    std::thread::sleep(Duration::from_millis(35));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "paused probe must not spawn any subprocesses"
+    );
+
+    control.set_active(true);
+    assert!(control.is_active());
+    let ran = crate::test_support::wait_until(Duration::from_secs(2), || {
+        runs.load(Ordering::SeqCst) >= 3
+    });
+    assert!(ran, "activating probe must resume probe execution");
+
+    probe.set_active(false);
+    assert!(!control.is_active());
+    // Allow any single in-flight probe iteration to settle, then verify no further spawns.
+    std::thread::sleep(Duration::from_millis(20));
+    let paused_count = runs.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(45));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        paused_count,
+        "pausing probe must halt further probe spawns"
+    );
+
+    probe.stop();
+}

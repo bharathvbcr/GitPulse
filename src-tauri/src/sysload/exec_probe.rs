@@ -206,11 +206,37 @@ pub(super) fn probe_once(
         .push(now(), outcome);
 }
 
-/// The running probe: its window, and the thread that feeds it.
+/// The running probe: its window, lifecycle active flag, and the thread that feeds it.
 pub struct ExecProbe {
     window: Arc<Mutex<Window>>,
+    active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Cloneable lifecycle handle that lets the sampler activate or pause the
+/// [`ExecProbe`] thread without owning its [`JoinHandle`].
+#[derive(Clone)]
+pub struct ExecProbeControl {
+    active: Arc<AtomicBool>,
+    thread: std::thread::Thread,
+}
+
+impl ExecProbeControl {
+    /// Activates (`true`) or pauses (`false`) probe scheduling. When paused,
+    /// the probe thread parks indefinitely with zero process spawns until
+    /// re-activated or stopped.
+    pub fn set_active(&self, active: bool) {
+        let prev = self.active.swap(active, Ordering::AcqRel);
+        if prev != active {
+            self.thread.unpark();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
 }
 
 impl ExecProbe {
@@ -218,6 +244,25 @@ impl ExecProbe {
     pub fn reader(&self) -> impl Fn() -> Reading<ExecLatency> + Send + 'static {
         let window = self.window.clone();
         move || reading_of(&window)
+    }
+
+    /// A cloneable handle that toggles whether the probe thread is active.
+    pub fn control(&self) -> Option<ExecProbeControl> {
+        self.thread.as_ref().map(|handle| ExecProbeControl {
+            active: self.active.clone(),
+            thread: handle.thread().clone(),
+        })
+    }
+
+    /// Activates or pauses probe scheduling.
+    #[cfg(test)]
+    pub fn set_active(&self, active: bool) {
+        let prev = self.active.swap(active, Ordering::AcqRel);
+        if prev != active {
+            if let Some(thread) = &self.thread {
+                thread.thread().unpark();
+            }
+        }
     }
 
     /// Stops the thread and waits for it. A probe in flight finishes first,
@@ -252,27 +297,58 @@ fn probe_program() -> Option<std::path::PathBuf> {
 }
 
 /// Starts the probe on its own supervised thread, or `None` when this
-/// platform has no program to start. The first probe runs at once.
-pub fn start() -> Option<ExecProbe> {
+/// platform has no program to start. When `initially_active` is `false`, the
+/// thread parks immediately with zero process spawns until [`ExecProbe::set_active`]
+/// activates it.
+pub fn start_with_state(initially_active: bool) -> Option<ExecProbe> {
     let program = probe_program()?;
+    start_with_runner(initially_active, CADENCE, move || {
+        use crate::engine::process::ExecProbeRun;
+        match crate::engine::process::time_exec_probe(&program, DEADLINE) {
+            ExecProbeRun::Ran(took) => Outcome::Sample(took),
+            ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
+            ExecProbeRun::Failed => Outcome::Failed,
+        }
+    })
+}
+
+/// Starts the probe in paused state so the sampler lifecycle state machine
+/// decides when probing is allowed (active and enabled only).
+pub fn start_paused() -> Option<ExecProbe> {
+    start_with_state(false)
+}
+
+/// Starts the probe on its own supervised thread, or `None` when this
+/// platform has no program to start. The first probe runs at once.
+#[allow(dead_code)]
+pub fn start() -> Option<ExecProbe> {
+    start_with_state(true)
+}
+
+pub(crate) fn start_with_runner<F>(
+    initially_active: bool,
+    cadence: Duration,
+    mut run: F,
+) -> Option<ExecProbe>
+where
+    F: FnMut() -> Outcome + Send + 'static,
+{
     let window = Arc::new(Mutex::new(Window::default()));
+    let active = Arc::new(AtomicBool::new(initially_active));
     let stop = Arc::new(AtomicBool::new(false));
-    let (body_window, body_stop) = (window.clone(), stop.clone());
+    let (body_window, body_active, body_stop) = (window.clone(), active.clone(), stop.clone());
     let thread = crate::supervisor::spawn_service(SUBSYSTEM, move || {
         while !body_stop.load(Ordering::Acquire) {
+            if !body_active.load(Ordering::Acquire) {
+                std::thread::park();
+                continue;
+            }
             let began = Instant::now();
-            probe_once(&body_window, &Instant::now, &mut || {
-                use crate::engine::process::ExecProbeRun;
-                match crate::engine::process::time_exec_probe(&program, DEADLINE) {
-                    ExecProbeRun::Ran(took) => Outcome::Sample(took),
-                    ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
-                    ExecProbeRun::Failed => Outcome::Failed,
-                }
-            });
-            // Parked rather than slept so a stop wakes it; spurious wakeups
-            // just re-check the clock.
-            while !body_stop.load(Ordering::Acquire) {
-                let left = CADENCE.saturating_sub(began.elapsed());
+            probe_once(&body_window, &Instant::now, &mut run);
+            // Parked rather than slept so stop or pause wakes it; spurious
+            // wakeups just re-check the active flag and clock.
+            while !body_stop.load(Ordering::Acquire) && body_active.load(Ordering::Acquire) {
+                let left = cadence.saturating_sub(began.elapsed());
                 if left.is_zero() {
                     break;
                 }
@@ -283,6 +359,7 @@ pub fn start() -> Option<ExecProbe> {
     .ok()?;
     Some(ExecProbe {
         window,
+        active,
         stop,
         thread: Some(thread),
     })
