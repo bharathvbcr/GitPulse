@@ -74,6 +74,72 @@ export function detectLanguageFromPath(filePath: string): SupportedLanguage {
   return "plaintext";
 }
 
+const PLAINTEXT_OR_DIFF_HINTS = new Set(["plaintext", "text", "txt", "diff", "patch"]);
+
+const KNOWN_FILENAME_HINTS: Readonly<Record<string, string>> = {
+  dockerfile: "dockerfile",
+  containerfile: "containerfile",
+  makefile: "makefile",
+  gnumakefile: "makefile",
+  justfile: "justfile",
+  "cmakelists.txt": "cmake",
+  ".bashrc": "sh",
+  ".zshrc": "sh",
+  ".bash_profile": "sh",
+  ".zprofile": "sh",
+  ".profile": "sh",
+  ".env": "env",
+  gemfile: "rb",
+  rakefile: "rb",
+  podfile: "rb",
+  fastfile: "rb",
+  vagrantfile: "rb",
+  brewfile: "rb",
+  "cargo.lock": "toml",
+  "poetry.lock": "toml",
+};
+
+const MAX_LANGUAGE_HINT_LENGTH = 64;
+
+/**
+ * Extracts a normalized language hint (extension or known filename) for the
+ * Rust `cmd_syntax_highlight` backend (Tree-sitter + 100+ syntect grammars).
+ *
+ * Unlike {@link detectLanguageFromPath}, which maps to the smaller
+ * `SupportedLanguage` union used by the synchronous JS fallback tokenizer,
+ * this forwards arbitrary source extensions (`java`, `kt`, `swift`, `rb`,
+ * `php`, `cs`, etc.) directly to Rust while still excluding plaintext and
+ * diff/patch paths.
+ */
+export function detectLanguageHintFromPath(filePath: string): string | null {
+  if (!filePath) return null;
+  const normalized = filePath.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1).trim().toLowerCase();
+  if (!base) return null;
+
+  if (Object.hasOwn(KNOWN_FILENAME_HINTS, base)) {
+    return KNOWN_FILENAME_HINTS[base];
+  }
+  if (base.startsWith("dockerfile.")) return "dockerfile";
+  if (base.startsWith("containerfile.")) return "containerfile";
+  if (base.startsWith("makefile.")) return "makefile";
+  if (base.startsWith("justfile.")) return "justfile";
+  if (base.startsWith(".env.")) return "env";
+
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot >= base.length - 1) return null;
+  const ext = base.slice(dot + 1);
+  if (
+    ext.length === 0 ||
+    ext.length > MAX_LANGUAGE_HINT_LENGTH ||
+    /[\s\0]/.test(ext) ||
+    PLAINTEXT_OR_DIFF_HINTS.has(ext)
+  ) {
+    return null;
+  }
+  return ext;
+}
+
 const JS_KEYWORDS = new Set([
   "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
   "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",

@@ -55,6 +55,7 @@ const fixtures={
  cmd_external_tools_status:()=>({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
  cmd_get_head_id:()=>hex(0),
  cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture"}),
+ cmd_syntax_highlight:()=>[],
  cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
  cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
  cmd_repo_operation:()=>null,cmd_stash_list:()=>({entries:[],truncated:false}),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,

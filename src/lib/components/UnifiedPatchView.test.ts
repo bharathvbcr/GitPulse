@@ -24,4 +24,24 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders syntax-colored token spans with instant fallback and highlights expanded files lazily via diffHighlightCoordinator", () => {
+    expect(source).toContain("diffHighlightCoordinator");
+    expect(source).toContain("createAsyncGuard");
+    expect(source).toContain("tokenClass(");
+
+    const patch = [
+      "diff --git a/src/example.ts b/src/example.ts",
+      "--- a/src/example.ts",
+      "+++ b/src/example.ts",
+      "@@ -1,1 +1,2 @@",
+      " const existing = 1;",
+      "+const added = 42;",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, { props: { patch } });
+    expect(body).toContain('data-testid="unified-line-code"');
+    expect(body).toContain("text-syntax-keyword");
+    expect(body).toContain("text-syntax-number");
+  });
 });

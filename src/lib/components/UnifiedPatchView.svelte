@@ -1,7 +1,17 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { diffHighlightCoordinator, type DiffHighlightInputLine } from "../diff/diffHighlight";
+  import { MAX_HIGHLIGHT_CHARS } from "../diff/highlight";
+  import { splitUnifiedPatch, type UnifiedDiffLine, type UnifiedFileStatus, type UnifiedPatchFile } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    detectLanguageFromPath,
+    tokenClass,
+    tokenizeLine,
+    type SyntaxToken,
+  } from "../files/syntaxHighlight";
 
   interface Props {
     patch: string;
@@ -87,6 +97,44 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let fileTokensByKey = $state.raw<Record<string, readonly (readonly SyntaxToken[] | undefined)[]>>({});
+  let highlightGuard: AsyncGuard | null = null;
+  let highlightedFilesRef: readonly UnifiedPatchFile[] | null = null;
+  let requestedFileKeys = new Set<string>();
+
+  function buildUnifiedFileInputLines(file: UnifiedPatchFile): DiffHighlightInputLine[] {
+    const input: DiffHighlightInputLine[] = [];
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        input.push({
+          kind: line.kind === "meta" ? "other" : line.kind,
+          text: line.text,
+        });
+      }
+    }
+    return input;
+  }
+
+  function tokensForUnifiedLine(
+    fileKey: string,
+    filePath: string,
+    flatIndex: number,
+    line: UnifiedDiffLine,
+  ): readonly SyntaxToken[] {
+    if (line.text.length === 0) return [];
+    if (line.kind === "meta" || line.text.length > MAX_HIGHLIGHT_CHARS) {
+      return [{ text: line.text, type: "text" }];
+    }
+    const resolved = fileTokensByKey[fileKey]?.[flatIndex];
+    if (resolved && resolved.map((t) => t.text).join("") === line.text) {
+      return resolved;
+    }
+    const fallbackLang = detectLanguageFromPath(filePath);
+    if (fallbackLang === "plaintext" || fallbackLang === "diff") {
+      return [{ text: line.text, type: "text" }];
+    }
+    return tokenizeLine(line.text, fallbackLang);
+  }
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -108,6 +156,51 @@
     lineLimits = {};
     fileFilter = "";
   });
+
+  $effect(() => {
+    const currentFiles = files;
+    const currentExpanded = expandedMap;
+    const expandAllDefault = currentFiles.length <= defaultExpandLimit;
+
+    if (currentFiles !== highlightedFilesRef) {
+      highlightGuard?.cancel();
+      highlightGuard = createAsyncGuard();
+      highlightedFilesRef = currentFiles;
+      requestedFileKeys = new Set();
+      fileTokensByKey = {};
+    }
+
+    const guard = highlightGuard ?? createAsyncGuard();
+    highlightGuard = guard;
+
+    for (let i = 0; i < currentFiles.length; i += 1) {
+      const file = currentFiles[i];
+      if (file.binary || file.hunks.length === 0) continue;
+      const key = `${i}:${file.path}`;
+      const open =
+        key in currentExpanded ? currentExpanded[key] : expandAllDefault || i < 2;
+      if (!open || requestedFileKeys.has(key)) continue;
+      requestedFileKeys.add(key);
+
+      const inputLines = buildUnifiedFileInputLines(file);
+      const cached = diffHighlightCoordinator.getCached(file.path, inputLines);
+      if (cached) {
+        untrack(() => {
+          fileTokensByKey = { ...fileTokensByKey, [key]: cached };
+        });
+        continue;
+      }
+
+      void diffHighlightCoordinator
+        .highlightFile(file.path, inputLines, { guard })
+        .then((resolved) => {
+          if (!guard.isLive() || !resolved) return;
+          fileTokensByKey = { ...fileTokensByKey, [key]: resolved };
+        });
+    }
+  });
+
+  $effect(() => () => highlightGuard?.cancel());
 
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
@@ -300,7 +393,7 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1" data-testid="unified-line-code">{#each tokensForUnifiedLine(key, file.path, priorLines + lineIdx, line) as token}<span class={token.type === "text" ? "" : tokenClass(token.type)}>{token.text}</span>{/each}</span>
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">

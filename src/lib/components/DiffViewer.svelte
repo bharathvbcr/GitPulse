@@ -8,7 +8,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
-  import type { SupportedLanguage } from "../files/syntaxHighlight";
+  import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -34,8 +34,10 @@
     language: SupportedLanguage,
     syntax: boolean,
     matches: Range[],
+    documentTokens: readonly SyntaxToken[] | undefined,
+    highlightRev: number,
   ): DiffSpan[] {
-    const sig = `${language}|${syntax ? 1 : 0}|${line.segments ? 1 : 0}|${matches
+    const sig = `${language}|${syntax ? 1 : 0}|${highlightRev}|${line.segments ? 1 : 0}|${matches
       .map((r) => `${r.start}:${r.end}`)
       .join(",")}`;
     const hit = spanCache.get(line);
@@ -46,7 +48,7 @@
       line.segments,
       line.type === "del" ? "Removed" : "Added",
       matches,
-      { syntax },
+      { syntax, documentTokens },
     );
     spanCache.set(line, { sig, spans });
     return spans;
@@ -353,6 +355,7 @@
     type LineMatch,
   } from "../text/lineSearch";
   import { detectLanguageFromPath, tokenClass } from "../files/syntaxHighlight";
+  import { diffHighlightCoordinator, type DiffHighlightInputLine } from "../diff/diffHighlight";
   import {
     getImpactAtRung,
     getImpactLayeredMany,
@@ -2161,13 +2164,141 @@
     return row;
   }
 
+  /**
+   * Async Rust syntax tokens resolved per diff line index via `diffHighlightCoordinator`.
+   * Kept outside reactive proxies and paired with `highlightRev` so visible rows
+   * repaint cleanly once IPC resolves while keeping instant sync fallback while in flight.
+   */
+  let diffHighlightTokens = new Map<number, readonly SyntaxToken[]>();
+  let highlightRev = $state(0);
+  let diffHighlightGuard: AsyncGuard | null = null;
+  let highlightedLinesRef: readonly AnnotatedDiffLine[] | null = null;
+  let highlightedSectionKeys = new Set<string>();
+
+  const visibleHighlightSections = $derived.by(() => {
+    if (!syntaxActive || lines.length === 0) return [];
+    const sections = outline.files;
+    if (sections.length === 0) return [];
+    if (sections.length === 1) return sections;
+    const estimatedRows = Math.max(40, Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2);
+    const startRow = Math.max(0, Math.floor(activeScroll / ROW_HEIGHT));
+    const endRow = Math.min(Math.max(0, renderedRowCount - 1), startRow + estimatedRows);
+    const startLine =
+      viewMode === "split"
+        ? lineForSplitRow(splitModel, startRow)
+        : Math.min(startRow, lines.length - 1);
+    const endLine =
+      viewMode === "split"
+        ? lineForSplitRow(splitModel, endRow)
+        : Math.min(endRow, lines.length - 1);
+    const lo = Math.min(startLine, endLine);
+    const hi = Math.max(startLine, endLine);
+    const visible = sections.filter((section) => section.end > lo && section.index <= hi);
+    if (visible.length === 0 && currentSection) return [currentSection];
+    return visible;
+  });
+
+  function sectionHighlightInputLines(
+    sourceLines: readonly AnnotatedDiffLine[],
+    start: number,
+    end: number,
+  ): DiffHighlightInputLine[] {
+    const input: DiffHighlightInputLine[] = [];
+    for (let i = start; i < end; i += 1) {
+      const line = sourceLines[i];
+      if (!line) {
+        input.push({ kind: "other", text: "" });
+        continue;
+      }
+      if (line.type === "add" || line.type === "del" || line.type === "ctx") {
+        input.push({ kind: line.type, text: renderedText(line) });
+      } else {
+        input.push({ kind: "other", text: "" });
+      }
+    }
+    return input;
+  }
+
+  $effect(() => {
+    const sourceLines = lines;
+    const active = syntaxActive;
+    const fallbackPath = currentFilePath;
+    const sections = visibleHighlightSections;
+
+    if (!active || sourceLines !== highlightedLinesRef) {
+      diffHighlightGuard?.cancel();
+      diffHighlightGuard = active ? createAsyncGuard() : null;
+      highlightedLinesRef = active ? sourceLines : null;
+      highlightedSectionKeys = new Set();
+      if (diffHighlightTokens.size > 0) {
+        diffHighlightTokens = new Map();
+        untrack(() => {
+          highlightRev += 1;
+        });
+      }
+    }
+
+    if (!active || sections.length === 0) return;
+    const guard = diffHighlightGuard ?? createAsyncGuard();
+    diffHighlightGuard = guard;
+
+    for (const section of sections) {
+      if (section.binary) continue;
+      const sectionPath = section.path || fallbackPath || "";
+      if (!sectionPath) continue;
+      const sectionKey = `${section.index}:${section.end}:${sectionPath}`;
+      if (highlightedSectionKeys.has(sectionKey)) continue;
+      highlightedSectionKeys.add(sectionKey);
+
+      const inputLines = sectionHighlightInputLines(sourceLines, section.index, section.end);
+      const cached = diffHighlightCoordinator.getCached(sectionPath, inputLines);
+      if (cached) {
+        let applied = false;
+        for (let offset = 0; offset < cached.length; offset += 1) {
+          const tokens = cached[offset];
+          if (tokens) {
+            diffHighlightTokens.set(section.index + offset, tokens);
+            applied = true;
+          }
+        }
+        if (applied) {
+          untrack(() => {
+            highlightRev += 1;
+          });
+        }
+        continue;
+      }
+
+      void diffHighlightCoordinator
+        .highlightFile(sectionPath, inputLines, { guard })
+        .then((resolved) => {
+          if (!guard.isLive() || !resolved) return;
+          let applied = false;
+          for (let offset = 0; offset < resolved.length; offset += 1) {
+            const tokens = resolved[offset];
+            if (tokens) {
+              diffHighlightTokens.set(section.index + offset, tokens);
+              applied = true;
+            }
+          }
+          if (applied) {
+            highlightRev += 1;
+          }
+        });
+    }
+  });
+
+  $effect(() => () => diffHighlightGuard?.cancel());
+
   /** Spans for one rendered line, with its search hits marked. */
   function rowSpans(line: AnnotatedDiffLine | undefined, index: number): DiffSpan[] {
     if (!line) return [];
     const text = renderedText(line);
     const hits = matchesByLine.get(index);
     const ranges = hits ? shiftMatches(hits, markerOffset(line), text.length) : [];
-    return spansFor(line, text, languageForLine(index), syntaxActive, ranges);
+    const rev = highlightRev;
+    const documentTokens = syntaxActive ? diffHighlightTokens.get(index) : undefined;
+    return spansFor(line, text, languageForLine(index), syntaxActive, ranges, documentTokens, rev);
   }
 
   /**

@@ -160,13 +160,13 @@ describe("composeSpans / composeLineSpans", () => {
     expect(spans.some((s) => s.token === "keyword")).toBe(true);
   });
 
-  it("prefers documentTokens over the sync tokenizer", () => {
+  it("prefers documentTokens over the sync tokenizer, including when fallback language is plaintext", () => {
     const documentTokens = [
       { text: "let", type: "keyword" as const },
       { text: " x", type: "text" as const },
     ];
-    const tokens = resolveLineTokens("let x", "go", { documentTokens });
-    expect(tokens).toEqual(documentTokens);
+    expect(resolveLineTokens("let x", "go", { documentTokens })).toEqual(documentTokens);
+    expect(resolveLineTokens("let x", "plaintext", { documentTokens })).toEqual(documentTokens);
   });
 
   it("reproduces the line for every language it claims to support", () => {
@@ -237,12 +237,14 @@ describe("tree-sitter and syntect backend highlight owner", () => {
       "shell",
       "typescript",
     ]);
-    for (const lang of ["rust", "go", "svelte", "html", "css", "yaml", "markdown", "c", "cpp", "sql", "toml", "xml"] as const) {
+    for (const lang of ["rust", "go", "svelte", "html", "css", "yaml", "markdown", "c", "cpp", "sql", "toml", "xml", "java", "kt", "swift", "rb", "php", "cs", "dockerfile", "makefile"] as const) {
       expect(usesBackendHighlight(lang), lang).toBe(true);
       expect(usesTreeSitter(lang), lang).toBe(true);
     }
-    expect(usesBackendHighlight("plaintext")).toBe(false);
-    expect(usesTreeSitter("plaintext")).toBe(false);
+    for (const ignored of ["plaintext", "text", "txt", "diff", "patch", "", null, undefined] as const) {
+      expect(usesBackendHighlight(ignored), String(ignored)).toBe(false);
+      expect(usesTreeSitter(ignored), String(ignored)).toBe(false);
+    }
   });
 
   it("maps highlight kinds onto the shared palette", () => {
@@ -292,6 +294,14 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     const goLines = await highlightDocument("go", "package main");
     expect(syntaxHighlight).toHaveBeenCalledWith("go", "package main");
     expect(goLines?.[0]?.[0]).toEqual({ text: "package", type: "keyword" });
+
+    // Raw extension hints outside SupportedLanguage also forward to cmd_syntax_highlight.
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+      { start: 0, end: 6, kind: "keyword" },
+    ] satisfies TreeSitterSpan[]);
+    const swiftLines = await highlightDocument(".SWIFT", "struct App {}");
+    expect(syntaxHighlight).toHaveBeenCalledWith("swift", "struct App {}");
+    expect(swiftLines?.[0]?.[0]).toEqual({ text: "struct", type: "keyword" });
 
     // Empty span list falls back cleanly to regex tokenizer (`null`) rather than plain text.
     vi.mocked(syntaxHighlight).mockResolvedValueOnce([]);

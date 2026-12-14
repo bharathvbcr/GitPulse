@@ -152,10 +152,11 @@ describe("CodeViewer", () => {
     expect(source).toContain("linesTruncated");
   });
 
-  it("does not request a whole-document highlight for a file past the render cap", () => {
+  it("does not request a whole-document highlight for a file past the render cap and routes via path hints", () => {
     // ft-0ff882a6: the byte limit lives in highlightDocument (diff/highlight
     // tests); the render cap is this viewer's, so the skip is here.
-    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
+    expect(source).toContain("detectLanguageHintFromPath(filePath)");
+    expect(source).toContain("if (!lang || !usesBackendHighlight(lang) || isEditing || linesTruncated) return;");
   });
 
   it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {
@@ -163,6 +164,10 @@ describe("CodeViewer", () => {
       props: { filePath: "main.go", content: "package main\nfunc main() {}\n", readOnly: true },
     });
     expect(body).toContain("package");
+    const { body: swiftBody } = render(CodeViewer, {
+      props: { filePath: "App.swift", content: "struct App {}\n", readOnly: true },
+    });
+    expect(swiftBody).toContain("struct App {}");
   });
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {

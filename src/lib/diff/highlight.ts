@@ -65,10 +65,17 @@ export const TREE_SITTER_LANGUAGES: ReadonlySet<SupportedLanguage> = new Set([
   "shell",
 ]);
 
-/** Whether `language` should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect). */
-export function usesBackendHighlight(language: SupportedLanguage): boolean {
-  const name = language as string;
-  return name !== "plaintext" && name !== "diff";
+const NON_BACKEND_HINTS = new Set(["", "plaintext", "text", "txt", "diff", "patch"]);
+
+function normalizeBackendHint(language: string | null | undefined): string {
+  if (!language) return "";
+  return language.trim().replace(/^\.+/, "").toLowerCase();
+}
+
+/** Whether `language` (a `SupportedLanguage` or raw extension/filename hint) should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect). */
+export function usesBackendHighlight(language: string | null | undefined): boolean {
+  const hint = normalizeBackendHint(language);
+  return !NON_BACKEND_HINTS.has(hint);
 }
 
 /**
@@ -109,7 +116,7 @@ export function exceedsUtf8Bytes(text: string, limit: number): boolean {
 }
 
 /** Whether `language` should be highlighted in Rust when a whole file is available. */
-export function usesTreeSitter(language: SupportedLanguage): boolean {
+export function usesTreeSitter(language: string | null | undefined): boolean {
   return usesBackendHighlight(language);
 }
 
@@ -289,13 +296,14 @@ export function resolveLineTokens(
   options: { syntax?: boolean; documentTokens?: readonly SyntaxToken[] } = {},
 ): SyntaxToken[] {
   if (text.length === 0) return [];
-  const wantSyntax =
-    options.syntax !== false && language !== "plaintext" && text.length <= MAX_HIGHLIGHT_CHARS;
-  if (!wantSyntax) return [{ text, type: "text" }];
+  if (options.syntax === false || text.length > MAX_HIGHLIGHT_CHARS) {
+    return [{ text, type: "text" }];
+  }
   if (options.documentTokens) {
     const joined = options.documentTokens.map((t) => t.text).join("");
-    return joined === text ? [...options.documentTokens] : tokenizeLine(text, language);
+    if (joined === text) return [...options.documentTokens];
   }
+  if (language === "plaintext") return [{ text, type: "text" }];
   return tokenizeLine(text, language);
 }
 
@@ -405,13 +413,14 @@ export function composeLineSpans(
  * an empty success: failure is `null`.
  */
 export async function highlightDocument(
-  language: SupportedLanguage,
+  language: string | null | undefined,
   code: string,
 ): Promise<SyntaxToken[][] | null> {
-  if (!usesBackendHighlight(language) || code.length === 0) return null;
+  const hint = normalizeBackendHint(language);
+  if (!usesBackendHighlight(hint) || code.length === 0) return null;
   if (exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) return null;
   try {
-    const spans = await syntaxHighlight(language, code);
+    const spans = await syntaxHighlight(hint, code);
     if (spans.length === 0) return null;
     return lineTokensFromSpans(code, spans);
   } catch {

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { expectWithinBudget, STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
-import { detectLanguageFromPath, tokenizeLine, tokenClass } from "./syntaxHighlight";
+import {
+  detectLanguageFromPath,
+  detectLanguageHintFromPath,
+  tokenizeLine,
+  tokenClass,
+} from "./syntaxHighlight";
 
 describe("syntaxHighlight", () => {
   it("detects languages accurately from file extensions", () => {
@@ -16,6 +21,28 @@ describe("syntaxHighlight", () => {
     expect(detectLanguageFromPath("query.sql")).toBe("sql");
     expect(detectLanguageFromPath("Dockerfile")).toBe("shell");
     expect(detectLanguageFromPath("unknown.xyz")).toBe("plaintext");
+  });
+
+  it("extracts normalized path hints for arbitrary languages and known filenames while excluding plaintext and diff", () => {
+    expect(detectLanguageHintFromPath("src/Main.java")).toBe("java");
+    expect(detectLanguageHintFromPath("src/App.kt")).toBe("kt");
+    expect(detectLanguageHintFromPath("Sources/View.swift")).toBe("swift");
+    expect(detectLanguageHintFromPath("lib/tasks.rb")).toBe("rb");
+    expect(detectLanguageHintFromPath("public/index.php")).toBe("php");
+    expect(detectLanguageHintFromPath("src/Program.cs")).toBe("cs");
+    expect(detectLanguageHintFromPath("win\\path\\Model.CS")).toBe("cs");
+    expect(detectLanguageHintFromPath("Dockerfile")).toBe("dockerfile");
+    expect(detectLanguageHintFromPath("deploy/Dockerfile.prod")).toBe("dockerfile");
+    expect(detectLanguageHintFromPath("Containerfile.linux-test")).toBe("containerfile");
+    expect(detectLanguageHintFromPath("Makefile")).toBe("makefile");
+    expect(detectLanguageHintFromPath("justfile")).toBe("justfile");
+    expect(detectLanguageHintFromPath("CMakeLists.txt")).toBe("cmake");
+    expect(detectLanguageHintFromPath("README.txt")).toBeNull();
+    expect(detectLanguageHintFromPath("notes.text")).toBeNull();
+    expect(detectLanguageHintFromPath("changes.diff")).toBeNull();
+    expect(detectLanguageHintFromPath("fix.patch")).toBeNull();
+    expect(detectLanguageHintFromPath("LICENSE")).toBeNull();
+    expect(detectLanguageHintFromPath("")).toBeNull();
   });
 
   it("tokenizes typescript / javascript keywords and types", () => {

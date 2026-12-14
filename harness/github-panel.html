@@ -250,6 +250,7 @@
         }),
         cmd_ci_local: () => new Promise((resolve) => ciPending.push(resolve)),
         cmd_provenance_freshness_batch: () => [],
+        cmd_syntax_highlight: () => [],
         cmd_firebase_status: () => ({
           configured: false, firebaserc_error: null, firebasejson_error: null, cli: { present: false, reason: "not installed" },
           projects: [], projects_truncated: false, default_alias: null, has_apphosting_config: false,
