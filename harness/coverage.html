@@ -101,7 +101,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           }
           // Starting an agent asks whether this repository is trusted before it spawns; "repository" is the approval that needs no prompt.
           case "cmd_repository_trust": return { path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture", scope: "repository", worktrees: 1 };
-          case "cmd_github_create_issue": return { output: "https://example.invalid/issues/7" };
+          case "cmd_forge_create_issue": return { output: "https://example.invalid/issues/7" };
           case "cmd_terminal_spawn": {
             if (mode === "spawn-error" && args.program) { mode = "empty"; throw new Error("Fixture agent executable unavailable"); }
             const id = `coverage-${++sequence}`;

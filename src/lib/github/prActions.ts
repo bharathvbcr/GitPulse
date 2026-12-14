@@ -1,7 +1,7 @@
 import type { PrAction, PullRequestDetail } from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
-import { invalidateGitHubContext } from "../ipc/githubContext";
+import { invalidateForgeContext } from "../ipc/forgeContext";
 import { askConfirm } from "../stores/modalStore";
 import { harnessStore, verdictLabel, type Guarded, type PolicyVerdict } from "../stores/harnessStore";
 import { worktreeSetupNotices, type WorktreeCreated } from "../branches/types";
@@ -57,7 +57,7 @@ export async function openPullRequestWorktree(
   repoPath: string,
   number: number,
 ): Promise<Guarded<PrWorktreeOpened>> {
-  const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
+  const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_forge_open_pr_worktree", {
     repoPath,
     number,
     cowCaches: true,
@@ -75,7 +75,7 @@ export async function checkoutPullRequestInPlace(
   repoPath: string,
   number: number,
 ): Promise<Guarded<string>> {
-  const result = await invoke<Guarded<string>>("cmd_github_checkout_pr", {
+  const result = await invoke<Guarded<string>>("cmd_forge_checkout_pr", {
     repoPath,
     number,
   });
@@ -101,7 +101,7 @@ export async function confirmAndRunPrAction(
   if (!confirmed) return null;
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result = await invoke<Guarded<string>>("cmd_forge_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -109,10 +109,9 @@ export async function confirmAndRunPrAction(
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
     throw error;
   } finally {
-    // Merged, closed or created: every reader of the shared GitHub context
-    // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
-    // before the action.
-    invalidateGitHubContext(repoPath);
+    // Merged, closed or created: every reader of the shared forge context
+    // (Work, RemoteForgePanel, CodeStackViewer) must see it, not a stale read.
+    invalidateForgeContext(repoPath);
   }
 }
 

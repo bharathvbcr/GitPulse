@@ -9,58 +9,58 @@ vi.mock("../stores/harnessStore", () => ({
   verdictLabel: () => "",
 }));
 
-import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "../ipc/githubContext";
+import { invalidateForgeContext, invalidateOnReturn, readForgeContext } from "../ipc/forgeContext";
 import { confirmAndRunPrAction } from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
-const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
+const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_forge_context").length;
 const merge = { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: "c".repeat(40) } as const;
 
 beforeEach(() => {
   invoke.mockReset();
-  invalidateGitHubContext();
+  invalidateForgeContext();
   confirmed.value = true;
   invoke.mockImplementation(async (command: string) => {
-    if (command === "cmd_github_context") return context;
-    if (command === "cmd_github_pr_action") return { output: "merged", policy: null };
+    if (command === "cmd_forge_context") return context;
+    if (command === "cmd_forge_pr_action") return { output: "merged", policy: null };
     throw new Error(`unexpected ${command}`);
   });
 });
 
-describe("a pull-request action invalidates the shared GitHub context", () => {
+describe("a pull-request action invalidates the shared forge context", () => {
   it("a read taken before a merge is not served after it, for any consumer", async () => {
-    await readGitHubContext("/repo");
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(1);
     await confirmAndRunPrAction("/repo", merge, "o/r", {});
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(2);
   });
 
   it("a refused or failed action invalidates too, since it may have been applied in part", async () => {
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     invoke.mockImplementation(async (command: string) => {
-      if (command === "cmd_github_pr_action") throw new Error("merge conflict");
+      if (command === "cmd_forge_pr_action") throw new Error("merge conflict");
       return context;
     });
     await expect(confirmAndRunPrAction("/repo", merge, "o/r", {})).rejects.toThrow("merge conflict");
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(2);
   });
 
   it("an action the person cancelled changes nothing", async () => {
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     confirmed.value = false;
     await expect(confirmAndRunPrAction("/repo", merge, "o/r", {})).resolves.toBeNull();
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(1);
   });
 
   it("only that repository's read is dropped", async () => {
-    await readGitHubContext("/repo");
-    await readGitHubContext("/other");
+    await readForgeContext("/repo");
+    await readForgeContext("/other");
     await confirmAndRunPrAction("/repo", merge, "o/r", {});
-    await readGitHubContext("/other");
+    await readForgeContext("/other");
     expect(contextReads()).toBe(2);
   });
 });
@@ -69,16 +69,16 @@ describe("a sign-in, sign-out or token change", () => {
   it("is picked up when the person returns to the window, because that is the only signal", async () => {
     const target = new EventTarget();
     const stop = invalidateOnReturn(target);
-    await readGitHubContext("/repo");
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(1);
     target.dispatchEvent(new Event("focus")); // `gh auth login` ran in a terminal; the window is back
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(2);
     stop();
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     target.dispatchEvent(new Event("focus"));
-    await readGitHubContext("/repo");
+    await readForgeContext("/repo");
     expect(contextReads()).toBe(2);
   });
 });

@@ -134,9 +134,9 @@ describe("check:ipc contract", { timeout: 30_000 }, () => {
       path.join(nested, "nested.ts"),
       'import { invoke } from "@tauri-apps/api/core";\n'
         + 'interface Guarded<T> { output: T }\n'
-        + 'const r = invoke<Guarded<string>>("cmd_github_cancel_run", { runId: 1 });\n'
-        + 'const s = await invoke<Guarded<Guarded<string>>>("cmd_github_rerun_run", { runId: 2 });\n'
-        + 'const t = await invoke<Guarded<Guarded<string[]>>>("cmd_github_checkout_pr", { number: 3 });\n'
+        + 'const r = invoke<Guarded<string>>("cmd_forge_cancel_pipeline", { runId: 1 });\n'
+        + 'const s = await invoke<Guarded<Guarded<string>>>("cmd_forge_rerun_pipeline", { runId: 2 });\n'
+        + 'const t = await invoke<Guarded<Guarded<string[]>>>("cmd_forge_checkout_pr", { number: 3 });\n'
         + 'console.log(r, s, t);\n',
     );
     const ok = await runScript(["--extra-dir", nested]);
@@ -414,8 +414,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 470 after unifying the 12 GitHub-only commands and 3 superseded Wave-2
+    // forge commands (cmd_forge_discover, _load_context, _post_note) into the
+    // 12 provider-neutral cmd_forge_* commands (-3 net).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(470);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

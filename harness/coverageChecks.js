@@ -661,7 +661,7 @@ export async function runCoverageChecks(ctx) {
     await switchTo("Other"); await switchTo("GitPulse");
     await until(() => header().includes("62.5%") && idle());
     const issueButton = () => button("Create a guarded GitHub issue from this coverage snapshot");
-    const created = () => ipcLog.filter(entry => entry.cmd === "cmd_github_create_issue");
+    const created = () => ipcLog.filter(entry => entry.cmd === "cmd_forge_create_issue");
     issueButton().click(); await wait();
     ok("filing an issue asks first, and promises no local path",
       () => get(promptState)?.options.title === "Create coverage issue" && get(promptState).options.message.includes("The draft excludes the local checkout path and command output."));

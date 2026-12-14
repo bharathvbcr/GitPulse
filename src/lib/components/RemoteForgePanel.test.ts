@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import GitHubPanel from "./GitHubPanel.svelte";
+import RemoteForgePanel from "./RemoteForgePanel.svelte";
 import { stripMarkupTags } from "../dom/markupText";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 
@@ -14,13 +14,13 @@ import { VIEW_REGISTRY } from "../views/viewRegistry";
 // left here pin timer lifecycles that a rendered check cannot reach within a
 // harness deadline.
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "GitHubPanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "RemoteForgePanel.svelte"),
   "utf8",
 );
 
-describe("GitHubPanel", () => {
+describe("RemoteForgePanel", () => {
   it("renders header and action buttons", () => {
-    const { body } = render(GitHubPanel);
+    const { body } = render(RemoteForgePanel);
     // The heading names the section the reader clicked. Which forge this is
     // stays legible from the owner/repo link beside it, which needs a context
     // this render has not got. The bar is the shared PageHeader, which carries
@@ -36,7 +36,7 @@ describe("GitHubPanel", () => {
     // unsure whether they arrived where they clicked.
     const section = VIEW_REGISTRY.work.sections?.find((s) => s.id === "remote");
     expect(section?.label).toBe("Remote");
-    const heading = /<h2[^>]*>([\s\S]*?)<\/h2>/.exec(render(GitHubPanel).body)?.[1] ?? "";
+    const heading = /<h2[^>]*>([\s\S]*?)<\/h2>/.exec(render(RemoteForgePanel).body)?.[1] ?? "";
     expect(stripMarkupTags(heading).trim()).toBe(section?.label);
   });
 });
@@ -101,13 +101,13 @@ describe("GitHubPanel silent background refresh", () => {
     expect(body).not.toContain("loading = true");
     expect(body).not.toContain("actionNotice");
     expect(body).not.toContain("actionError");
-    expect(body).toContain("readGitHubContext<GitHubContext>(repo, { force: false })");
+    expect(body).toContain("readForgeContext<GitHubContext>(repo, { force: false })");
   });
 
   it("keeps what is on screen when the background read fails, and says so beside the stamp", () => {
     const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
     expect(body).toContain("if (next.error) {");
-    expect(body).toContain("Couldn't refresh GitHub in the background.");
+    expect(body).toContain("Couldn't refresh ${forgeLabel} in the background.");
     expect(source).toContain("{#if backgroundError}");
     // Only an explicit Refresh may revive a run poll that gave up.
     expect(body).not.toContain("livePoll");

@@ -175,6 +175,12 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Which Git hosting forge produced this context (`git_hub`, `git_lab`, `bitbucket`).
+    #[serde(default)]
+    pub forge_kind: Option<forge::ForgeKind>,
+    /// Capability flags advertised by the forge provider so the UI adapts controls dynamically.
+    #[serde(default)]
+    pub capabilities: Option<forge::ForgeCapabilities>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -3193,6 +3199,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
+                forge_kind: None,
+                capabilities: None,
             };
         }
         Err(e) => {
@@ -3217,6 +3225,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                forge_kind: None,
+                capabilities: None,
             };
         }
     };
@@ -3243,6 +3253,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
+            forge_kind: Some(forge::ForgeKind::GitHub),
+            capabilities: Some(forge::ForgeCapabilities::github()),
         };
     }
 
@@ -3383,6 +3395,8 @@ fn assemble_github_context(
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        forge_kind: Some(forge::ForgeKind::GitHub),
+        capabilities: Some(forge::ForgeCapabilities::github()),
     }
 }
 

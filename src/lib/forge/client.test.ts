@@ -7,19 +7,15 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
-  discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
-  loadForgeContext,
-  postForgeNote,
-  type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
 
-describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
+describe("forge/client — forge helpers & tracker IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
   });
@@ -32,31 +28,7 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
   });
 
-  it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
-    const repo: ForgeRepoRef = {
-      kind: "git_lab",
-      host: "gitlab.com",
-      owner: "acme/core",
-      name: "app",
-      full_path: "acme/core/app",
-    };
-
-    invokeMock.mockResolvedValueOnce(repo);
-    expect(await discoverForgeRemote("/repo")).toEqual(repo);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_discover", { repoPath: "/repo" });
-
-    invokeMock.mockResolvedValueOnce({ pull_requests: [] });
-    await loadForgeContext(repo);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
-
-    invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
-    await postForgeNote(repo, 42, "LGTM");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
-      repo,
-      prNumber: 42,
-      body: "LGTM",
-    });
-
+  it("invokes linear and jira tracker imports with exact Rust arg names", async () => {
     invokeMock.mockResolvedValueOnce([]);
     await importLinearIssues(" ENG ", 15);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {

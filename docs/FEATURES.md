@@ -114,15 +114,15 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Agents file tasks over MCP**, with duplicate gating, `expected_revision` protection and
   `waylode_import_tasks` to load Markdown task briefs (`tasks/*.md`) and `waylode_merge_tasks` to fold duplicate cards into one.
 
-## 6. Remote and GitHub
+## 6. Remote Forges (GitHub, GitLab, Bitbucket)
 
-- **Pull requests**: view, review, approve, merge, check out, open as a worktree, create.
-- **Issues**, and issue to task.
-- **Actions**: workflows, runs, dispatch, rerun, cancel and timelines.
+- **Pull requests / Merge requests**: view, review, approve, merge, check out, open as a worktree, create across GitHub, GitLab (cloud and self-hosted), and Bitbucket via a unified provider-neutral IPC contract and capability-driven Remote UI.
+- **Issues**, and issue to task (plus Linear and Jira external tracker imports).
+- **CI / Pipelines**: workflows/pipelines, runs, dispatch, rerun, cancel and timelines.
 - **Releases** and tag publishing with a preflight.
 - **Firebase App Hosting** rollouts.
-- **GitHub avatars** on the graph.
-- **Dependabot and code-scanning alerts**, in Health.
+- **GitHub avatars** on the graph (GitHub capability).
+- **Dependabot and code-scanning alerts**, in Health (GitHub capability).
 
 ## 7. Git client
 

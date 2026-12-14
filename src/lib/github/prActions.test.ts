@@ -142,7 +142,7 @@ describe("opening a pull request", () => {
     const result = await openPullRequestWorktree("/repo", 7);
     expect(result.output).toEqual(opened);
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(invoke).toHaveBeenCalledWith("cmd_github_open_pr_worktree", {
+    expect(invoke).toHaveBeenCalledWith("cmd_forge_open_pr_worktree", {
       repoPath: "/repo",
       number: 7,
       cowCaches: true,
@@ -153,7 +153,7 @@ describe("opening a pull request", () => {
   it("keeps in-place checkout as a separate command", async () => {
     invoke.mockResolvedValue({ policy: null, output: "Switched" });
     await checkoutPullRequestInPlace("/repo", 7);
-    expect(invoke).toHaveBeenCalledWith("cmd_github_checkout_pr", { repoPath: "/repo", number: 7 });
+    expect(invoke).toHaveBeenCalledWith("cmd_forge_checkout_pr", { repoPath: "/repo", number: 7 });
   });
 
   it("rejects with the backend's refusal and records nothing", async () => {

@@ -8,25 +8,16 @@ describe("ForgeImportModal", () => {
     expect(body).not.toContain('data-testid="forge-import-modal"');
   });
 
-  it("renders GitLab/Bitbucket forge controls when open on forge tab", () => {
-    const { body } = render(ForgeImportModal, {
-      props: { isOpen: true, initialTab: "forge" },
-    });
-    expect(body).toContain('data-testid="forge-import-modal"');
-    expect(body).toContain('aria-labelledby="forge-import-modal-title"');
-    expect(body).toContain('data-testid="forge-discover-btn"');
-    expect(body).toContain('data-testid="forge-load-btn"');
-    expect(body).toContain("GitLab");
-    expect(body).toContain("Bitbucket");
-  });
-
-  it("renders Linear/Jira tracker controls when open on trackers tab", () => {
+  it("renders Linear/Jira tracker controls when open", () => {
     const { body } = render(ForgeImportModal, {
       props: { isOpen: true, initialTab: "trackers", repositoryId: "repo-1" },
     });
+    expect(body).toContain('data-testid="forge-import-modal"');
+    expect(body).toContain('aria-labelledby="forge-import-modal-title"');
     expect(body).toContain('data-testid="tracker-fetch-btn"');
     expect(body).toContain('data-testid="linear-team-input"');
     expect(body).toContain("Linear");
     expect(body).toContain("Jira");
+    expect(body).not.toContain('data-testid="forge-discover-btn"');
   });
 });

@@ -23,6 +23,7 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { forgeKindLabel, forgePrNoun, type ForgeCapabilities, type ForgeKind } from "../../forge/client";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -44,6 +45,8 @@
     repoPath,
     number,
     slug,
+    forgeKind = "git_hub",
+    capabilities = null,
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +56,8 @@
     repoPath: string;
     number: number;
     slug: string;
+    forgeKind?: ForgeKind | null;
+    capabilities?: ForgeCapabilities | null;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -70,6 +75,22 @@
     onBusyChange?: (busy: boolean) => void;
   } = $props();
 
+  const MERGE_METHOD_LABELS: Record<PrMergeMethod, string> = {
+    squash: "squash",
+    merge: "merge commit",
+    rebase: "rebase",
+  };
+  const ALL_MERGE_METHODS: PrMergeMethod[] = ["squash", "merge", "rebase"];
+
+  const forgeLabel = $derived(forgeKindLabel(forgeKind ?? "git_hub"));
+  const prNoun = $derived(forgePrNoun(forgeKind ?? "git_hub"));
+  const supportsReview = $derived(capabilities?.pr_review ?? true);
+  const supportedMergeMethods = $derived<PrMergeMethod[]>(
+    capabilities
+      ? ALL_MERGE_METHODS.filter((m) => capabilities.merge_methods.includes(m))
+      : ALL_MERGE_METHODS,
+  );
+
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
@@ -78,6 +99,12 @@
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
   let inflight: AsyncGuard | null = null;
+
+  $effect(() => {
+    if (supportedMergeMethods.length > 0 && !supportedMergeMethods.includes(mergeMethod)) {
+      mergeMethod = supportedMergeMethods[0];
+    }
+  });
 
   /** "Couldn't <verb> <object>. <Reason>" for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -96,7 +123,7 @@
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = await invoke<PullRequestDetail>("cmd_forge_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
@@ -223,7 +250,7 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await invoke<PullRequestDiff>("cmd_forge_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
@@ -377,7 +404,7 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeLabel} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
@@ -401,43 +428,47 @@
     </div>
 
     {#if open}
-      <div class="space-y-1.5">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
-          bind:value={reviewBody}
-          disabled={busy || locked}
-        ></textarea>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+      {#if supportsReview}
+        <div class="space-y-1.5">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Review comment (required to comment or request changes)"
+            aria-label="Review comment for #{number}"
+            bind:value={reviewBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          </div>
         </div>
-      </div>
-      <div class="flex flex-wrap items-center gap-2 pt-3">
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
-            <option value="squash">squash</option>
-            <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
-          delete branch
-        </label>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="danger"
-          data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
-        >Merge…</button>
-      </div>
+      {/if}
+      {#if supportedMergeMethods.length > 0}
+        <div class="flex flex-wrap items-center gap-2 pt-3">
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            Merge as
+            <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+              {#each supportedMergeMethods as method (method)}
+                <option value={method}>{MERGE_METHOD_LABELS[method]}</option>
+              {/each}
+            </select>
+          </label>
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
+            delete branch
+          </label>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="danger"
+            data-size="sm"
+            disabled={busy || locked || detail.is_draft}
+            title={detail.is_draft ? `A draft ${prNoun.toLowerCase()} cannot be merged` : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+            onclick={merge}
+          >Merge…</button>
+        </div>
+      {/if}
     {/if}
     {/if}
   {/if}

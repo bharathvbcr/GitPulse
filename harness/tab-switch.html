@@ -246,13 +246,13 @@
           ok: true, truncated: false, overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1, unscanned_worktrees: 0,
           failed_worktrees: 0, shared_worktree_files: 0, sessions_ok: true, sessions_error: "", shared_worktrees: [], items: [], error: "",
         }),
-        cmd_github_context: () => ({
+        cmd_forge_context: () => ({
           available: false, error: "", runs_error: "", warnings: [], pull_requests: [], workflow_runs: [], issues: [], releases: [],
         }),
         // The glance's pull request chip opens Work's Remote section, whose
         // panels ask for these when they mount (shapes from github-panel.html).
-        cmd_github_workflows: () => ({ available: false, cli_present: true, workflows: [], truncated: false, error: null }),
-        cmd_github_runs: () => ({ available: false, checked: false, cli_present: true, owner: "", repo: "", runs: [], truncated: false, error: null, went_red: [] }),
+        cmd_forge_workflows: () => ({ available: false, cli_present: true, workflows: [], truncated: false, error: null }),
+        cmd_forge_runs: () => ({ available: false, checked: false, cli_present: true, owner: "", repo: "", runs: [], truncated: false, error: null, went_red: [] }),
         cmd_firebase_status: () => ({
           configured: false, firebaserc_error: null, firebasejson_error: null, cli: { present: false, reason: "not installed" },
           projects: [], projects_truncated: false, default_alias: null, has_apphosting_config: false,

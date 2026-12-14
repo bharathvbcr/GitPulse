@@ -1,6 +1,7 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type { ForgeCapabilities, ForgeKind } from "../forge/client";
 
-export type { ReleaseInfo };
+export type { ForgeCapabilities, ForgeKind, ReleaseInfo };
 
 /**
  * Wire types for GitHub payloads returned by the Tauri commands. These are
@@ -238,14 +239,14 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
-/** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
+/** Mirrors the `PrAction` enum `cmd_forge_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**
- * The full context payload. Declared inside GitHubPanel until `check:types`
+ * The full context payload. Declared inside RemoteForgePanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
  * fields it inherits.
  */
@@ -262,4 +263,8 @@ export interface GitHubContext extends GitHubContextBase {
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
   issues_error?: string | null;
+  /** Active forge provider kind when detected. */
+  forge_kind?: ForgeKind | null;
+  /** Capability flags advertised by the active forge provider. */
+  capabilities?: ForgeCapabilities | null;
 }

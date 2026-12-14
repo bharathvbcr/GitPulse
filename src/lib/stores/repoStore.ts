@@ -1361,7 +1361,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       target?: { repoPath: string },
     ): Promise<MutationOutcome<string>> => {
       const create = (path: string) =>
-        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels });
+        invokeFn("cmd_forge_create_issue", { repoPath: path, title, body, labels });
       const label = title.slice(0, 80);
       if (!target) return runMutating<string>("issue-report", label, create);
       const path = target.repoPath.trim();

@@ -47,7 +47,7 @@
     upsertStackNavigationBody,
     type StackPrPlan,
   } from "../stack/submitStack";
-  import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
+  import { invalidateForgeContext, readForgeContext } from "../ipc/forgeContext";
   import type { GitHubContext, PrAction } from "../github/types";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
@@ -141,11 +141,11 @@
     try {
       let existingPrs: GitHubContext["pull_requests"] = [];
       try {
-        const ctx = await readGitHubContext<GitHubContext>(repoPath);
+        const ctx = await readForgeContext<GitHubContext>(repoPath);
         existingPrs = ctx.pull_requests ?? [];
-        if (ctx.prs_error) submitNotice = `GitHub PR lookup partial: ${ctx.prs_error}`;
+        if (ctx.prs_error) submitNotice = `Remote PR lookup partial: ${ctx.prs_error}`;
       } catch {
-        submitNotice = "Could not fetch open GitHub PRs; preview assumes no PRs exist yet.";
+        submitNotice = "Could not fetch open remote PRs; preview assumes no PRs exist yet.";
       }
       const plan = planStackPrChain(
         stackNodes,
@@ -204,7 +204,7 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
+          const res: Guarded<string> = await invoke("cmd_forge_pr_action", { repoPath, action });
           harnessStore.recordVerdict(res.policy, repoPath);
           harnessStore.recordAction({
             repoPath,
@@ -220,7 +220,7 @@
           );
         }
       }
-      invalidateGitHubContext(repoPath);
+      invalidateForgeContext(repoPath);
       await repoStore.refresh();
       await loadStack(repoPath);
       const summary = [

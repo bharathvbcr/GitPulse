@@ -143,7 +143,7 @@
       const lastArgs = (cmd) => calls.filter((c) => c.cmd === cmd).at(-1)?.args;
       /** Answers for the narrow runs poll, in order. */
       const pollAnswers = [];
-      /** A held cmd_github_context: resolves when released. */
+      /** A held cmd_forge_context: resolves when released. */
       let contextGate = null;
       let contextMode = "ok";
       const holdContext = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
@@ -185,7 +185,7 @@
         cmd_devmap_maybe_refresh: () => ({
           decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null,
         }),
-        cmd_github_context: async (a) => {
+        cmd_forge_context: async (a) => {
           if (contextGate) await contextGate.promise;
           // "throw": the command itself fails (offline). "error": gh answers with a
           // context that carries an error and no listings (rate limit).
@@ -195,22 +195,22 @@
           }
           return structuredClone(contexts[a.repoPath]);
         },
-        cmd_github_pr_view: (a) => ({
+        cmd_forge_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
         // A merge takes the pull request out of the next listing, as on GitHub.
-        cmd_github_pr_action: (a) => {
+        cmd_forge_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
           return { policy: null, output: `Merged #${a.action.number} into main.` };
         },
-        cmd_github_workflows: (a) => workflowsFor(a.repoPath),
+        cmd_forge_workflows: (a) => workflowsFor(a.repoPath),
         cmd_review_outgoing_commits: () => ({
           range: "origin/feat/search..HEAD", total_commits: 2, reviewed_commits: 2, truncated: false, conventional_commits: 1, issue_linked_commits: 0,
           findings: [{ commit_id: "f".repeat(40), short_id: "fffffff", severity: "warning", code: "not-conventional", subject: "wip stuff", detail: "Use type(scope): summary." }],
         }),
-        cmd_github_create_issue: () => ({ policy: VERDICT, output: "https://github.com/acme/app/issues/99" }),
+        cmd_forge_create_issue: () => ({ policy: VERDICT, output: "https://github.com/acme/app/issues/99" }),
         cmd_publish_release: (a) => ({ policy: VERDICT, output: { tag: a.tag, remote: "origin", created_tag: true, tag_policy: null, output: "" } }),
         cmd_workbench_register_repository: (a) => JSON.stringify({
           ok: true, repository: { id: repoId(a.repoPath), revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null },
@@ -229,12 +229,12 @@
           unexpected.push(`cmd_workbench_request:${a.method}`);
           return null;
         },
-        cmd_github_runs: (a) => pollAnswers.shift() ?? { available: true, checked: false, cli_present: true, owner: "acme", repo: "app", runs: [], truncated: false, error: "no answer queued", went_red: [] },
-        cmd_github_trigger_workflow: () => ({ policy: VERDICT, output: actionOutput }),
-        cmd_github_rerun_run: () => ({ policy: null, output: "rerun queued by gh" }),
-        cmd_github_cancel_run: () => ({ policy: null, output: "" }),
-        cmd_github_checkout_pr: () => ({ policy: VERDICT, output: "Switched to branch 'topic-4'" }),
-        cmd_github_open_pr_worktree: (a) => ({
+        cmd_forge_runs: (a) => pollAnswers.shift() ?? { available: true, checked: false, cli_present: true, owner: "acme", repo: "app", runs: [], truncated: false, error: "no answer queued", went_red: [] },
+        cmd_forge_trigger_pipeline: () => ({ policy: VERDICT, output: actionOutput }),
+        cmd_forge_rerun_pipeline: () => ({ policy: null, output: "rerun queued by gh" }),
+        cmd_forge_cancel_pipeline: () => ({ policy: null, output: "" }),
+        cmd_forge_checkout_pr: () => ({ policy: VERDICT, output: "Switched to branch 'topic-4'" }),
+        cmd_forge_open_pr_worktree: (a) => ({
           policy: VERDICT,
           output: {
             path: `/tmp/app.pr-${a.number}`,
@@ -286,7 +286,7 @@
       const { filterStore } = await import("../src/lib/stores/filterStore.ts");
       const { harnessStore } = await import("../src/lib/stores/harnessStore.ts");
       const { isMacOS } = await import("../src/lib/platform.ts");
-      const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
+      const GitHubPanel = (await import("../src/lib/components/RemoteForgePanel.svelte")).default;
 
       const verdicts = [];
       const recordVerdict = harnessStore.recordVerdict;
@@ -437,7 +437,7 @@
             !text().includes("[object Object]"));
           check("and files its verdict against the repository", () =>
             verdicts.at(-1)?.verdict?.status === "warned" && verdicts.at(-1)?.repoPath === A &&
-            lastArgs("cmd_github_trigger_workflow")?.workflow === ".github/workflows/w1.yml" && lastArgs("cmd_github_trigger_workflow")?.gitRef === "feat/search");
+            lastArgs("cmd_forge_trigger_pipeline")?.workflow === ".github/workflows/w1.yml" && lastArgs("cmd_forge_trigger_pipeline")?.gitRef === "feat/search");
           actionOutput = "gh: created workflow_dispatch event";
           await settle();
           buttonLabelled("Dispatch Workflow 1 at feat/search").click();
@@ -465,7 +465,7 @@
           await until(() => count("cmd_get_commit_graph") > graphsBefore);
           await settle();
           check("checking out a pull request files its verdict", () =>
-            lastArgs("cmd_github_checkout_pr")?.number === 4 && verdicts.at(-1)?.verdict?.status === "warned");
+            lastArgs("cmd_forge_checkout_pr")?.number === 4 && verdicts.at(-1)?.verdict?.status === "warned");
           check("and reloads the graph with the filter the reader can see", () =>
             lastArgs("cmd_get_commit_graph")?.query === "author:ada" && lastArgs("cmd_get_commit_graph")?.revision === "main");
           const graphsAtWorktree = count("cmd_get_commit_graph");
@@ -474,9 +474,9 @@
           check("opening a pull request in a worktree names where it landed and leaves the checkout", () =>
             text().includes("Opened worktree pr/4 at /tmp/app.pr-4") &&
             count("cmd_get_commit_graph") === graphsAtWorktree &&
-            lastArgs("cmd_github_open_pr_worktree")?.number === 4 &&
-            lastArgs("cmd_github_open_pr_worktree")?.cowCaches === true &&
-            lastArgs("cmd_github_open_pr_worktree")?.runHooks === false &&
+            lastArgs("cmd_forge_open_pr_worktree")?.number === 4 &&
+            lastArgs("cmd_forge_open_pr_worktree")?.cowCaches === true &&
+            lastArgs("cmd_forge_open_pr_worktree")?.runHooks === false &&
             verdicts.at(-1)?.verdict?.status === "warned");
           filterStore.clear();
 
@@ -595,11 +595,11 @@
           unmount(panel);
           await settle();
           contextGate = holdContext();
-          const contextsBefore = count("cmd_github_context");
+          const contextsBefore = count("cmd_forge_context");
           panel = mount(GitHubPanel, { target: stage });
           await tick();
           check("a remount draws the cached context at once, while the refetch is still out", () =>
-            text().includes("PR 5") && count("cmd_github_context") === contextsBefore + 1);
+            text().includes("PR 5") && count("cmd_forge_context") === contextsBefore + 1);
           check("a hydrated listing carries no fetch stamp until the refetch lands", () => !/fetched /.test(text()));
           check("and the refetch blanks nothing behind a full-pane placeholder", () => !!section("Open pull requests") && prCards() === 5);
           button("this branch").click();
@@ -623,11 +623,11 @@
             { available: true, checked: true, cli_present: true, owner: "acme", repo: "app", truncated: false, error: null, runs: redRows, went_red: [] },
             { available: true, checked: true, cli_present: true, owner: "acme", repo: "app", truncated: false, error: null, runs: redRows, went_red: [redTen] },
           );
-          const contextsDuringPoll = count("cmd_github_context");
-          await until(() => count("cmd_github_runs") >= 1, 15000);
+          const contextsDuringPoll = count("cmd_forge_context");
+          await until(() => count("cmd_forge_runs") >= 1, 15000);
           await settle();
           check("a filtered-off, collapsed in-flight run is still polled — on the narrow runs command", () =>
-            count("cmd_github_runs") >= 1 && count("cmd_github_context") === contextsDuringPoll);
+            count("cmd_forge_runs") >= 1 && count("cmd_forge_context") === contextsDuringPoll);
           check("a poll that could not run leaves the fetched rows in place", () =>
             runTitles().join() === "run 1,run 2,run 3" && !text().includes("Run listing unavailable"));
           await until(() => runTitles()[0] === "polled 1", 15000);
@@ -654,12 +654,12 @@
           const rescanButton = buttons().find((b) => b.textContent.trim() === "Rescan");
           check("a run listing that could not be checked offers Rescan on the timeline", () => Boolean(rescanButton));
           contexts[A].runs_error = null;
-          const contextsBeforeRescan = count("cmd_github_context");
+          const contextsBeforeRescan = count("cmd_forge_context");
           rescanButton.click();
-          await until(() => count("cmd_github_context") > contextsBeforeRescan);
+          await until(() => count("cmd_forge_context") > contextsBeforeRescan);
           await settle();
           check("Rescan makes exactly one full context read, not a new fetch path", () =>
-            count("cmd_github_context") === contextsBeforeRescan + 1);
+            count("cmd_forge_context") === contextsBeforeRescan + 1);
           check("and a Rescan that answers clears the could-not-check notice", () =>
             !buttons().find((b) => b.textContent.trim() === "Rescan") && runTitles()[0] === "run 1");
 
@@ -778,15 +778,15 @@
             $('input[aria-label="Issue labels"]', issues()).value === "bug");
           check("and cannot send without a title", () => button("Report issue", issues()).disabled);
           await input($('input[aria-label="Issue title"]', issues()), "Search is slow");
-          const contextsBeforeReport = count("cmd_github_context");
+          const contextsBeforeReport = count("cmd_forge_context");
           button("Report issue", issues()).click();
           await until(() => text().includes("Issue reported"));
           await settle();
           check("a reported issue is filed with its labels", () =>
-            lastArgs("cmd_github_create_issue")?.title === "Search is slow" && lastArgs("cmd_github_create_issue")?.labels.join() === "bug");
+            lastArgs("cmd_forge_create_issue")?.title === "Search is slow" && lastArgs("cmd_forge_create_issue")?.labels.join() === "bug");
           check("and says so with the policy verdict, then opens it", () =>
             text().includes("Issue reported — ") && opened.some((url) => url === "https://github.com/acme/app/issues/99"));
-          check("and Remote re-reads GitHub so the issue can appear", () => count("cmd_github_context") > contextsBeforeReport);
+          check("and Remote re-reads GitHub so the issue can appear", () => count("cmd_forge_context") > contextsBeforeReport);
 
           const addButton = (n) => $$("button", issues()).filter((el) => words(el) === "Add to tasks")[n];
           const putsBefore = taskStore.length;
@@ -865,7 +865,7 @@
           await input($('input[aria-label="Release tag"]', releases()), "");
           check("an empty tag disables it again", () => button("Push release tag", releases()).disabled);
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.1");
-          const contextsBeforePush = count("cmd_github_context");
+          const contextsBeforePush = count("cmd_forge_context");
           button("Push release tag", releases()).click();
           await until(() => text().includes("Pushed v3.0.1 to origin"));
           await settle();
@@ -873,7 +873,7 @@
             lastArgs("cmd_publish_release")?.tag === "v3.0.1" && lastArgs("cmd_publish_release")?.message === "Release v3.0.1" &&
             text().includes("Pushed v3.0.1 to origin — ") && text().includes("the release workflow can now build the app"));
           check("the form closes and Remote re-reads GitHub", () =>
-            !$('input[aria-label="Release tag"]', releases()) && count("cmd_github_context") > contextsBeforePush);
+            !$('input[aria-label="Release tag"]', releases()) && count("cmd_forge_context") > contextsBeforePush);
           // A message the person wrote is theirs, even one that starts with
           // "Release ": the tag rewrites only a message nobody has typed.
           button("Push release tag…", releases()).click();

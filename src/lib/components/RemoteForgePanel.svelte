@@ -27,7 +27,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { readForgeContext } from "../ipc/forgeContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -113,27 +113,18 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    forgeKindLabel,
+    forgePrNoun,
+    type ForgeCapabilities,
+    type ForgeKind,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
-  let discoveredForge = $state<ForgeRepoRef | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
-  });
-  $effect(() => {
-    const repo = $currentRepoPath;
-    if (!repo) {
-      discoveredForge = null;
-      return;
-    }
-    void discoverForgeRemote(repo).then(
-      (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
-      },
-      () => {},
-    );
   });
 
   const BACKGROUND_REFRESH_MS = 60_000;
@@ -141,6 +132,24 @@
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let ctx = $state<GitHubContext | null>(null);
+  const forgeKind = $derived<ForgeKind>(ctx?.forge_kind ?? "git_hub");
+  const forgeLabel = $derived(forgeKindLabel(forgeKind));
+  const prNoun = $derived(forgePrNoun(forgeKind));
+  const prShort = $derived(forgeKind === "git_lab" ? "MR" : "PR");
+  const prNounLower = $derived(prNoun.toLowerCase());
+  const prPluralLower = $derived(forgeKind === "git_lab" ? "merge requests" : "pull requests");
+  const capabilities = $derived<ForgeCapabilities | null>(ctx?.capabilities ?? null);
+  const supportsPipelineDispatch = $derived(capabilities?.pipeline_dispatch ?? true);
+  const actionsUrl = $derived(
+    ctx?.html_url
+      ? forgeKind === "git_lab"
+        ? `${ctx.html_url}/-/pipelines`
+        : forgeKind === "bitbucket"
+          ? `${ctx.html_url}/pipelines`
+          : `${ctx.html_url}/actions`
+      : "",
+  );
+  const actionsLabel = $derived(forgeKind === "git_hub" ? "Actions" : "Pipelines");
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -339,7 +348,7 @@
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
     try {
-      const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
+      const report = await invoke<GitHubRunsReport>("cmd_forge_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
       liveRuns = report;
       if (report.checked) {
@@ -461,7 +470,7 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next = await readForgeContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -511,13 +520,13 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const next = await readForgeContext<GitHubContext>(repo, { force: false });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
       if (next.error) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
+        backgroundError = `Couldn't refresh ${forgeLabel} in the background. ${next.error}`;
         return;
       }
       backgroundError = null;
@@ -528,7 +537,7 @@
       ctxCache.set(repo, next);
     } catch (err) {
       if ($repoStore.currentPath === repo) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
+        backgroundError = `Couldn't refresh ${forgeLabel} in the background. ${formatError(err)}`;
       }
     } finally {
       quietRefreshing = false;
@@ -552,7 +561,7 @@
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
-      const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
+      const next = await invoke<WorkflowsReport>("cmd_forge_workflows", { repoPath: repo });
       if (!guard.isLive()) return;
       workflows = next;
       workflowsCache.set(repo, next);
@@ -837,7 +846,7 @@
     try {
       // The backend returns { policy, output }; treating that object as a
       // string used to render "[object Object]" in the success banner.
-      const result = await invoke<Guarded<string>>("cmd_github_trigger_workflow", {
+      const result = await invoke<Guarded<string>>("cmd_forge_trigger_pipeline", {
         repoPath: repo,
         workflow: workflow.path,
         gitRef: refName,
@@ -862,7 +871,7 @@
     actionError = null;
     actionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
+      const result = await invoke<Guarded<string>>("cmd_forge_rerun_pipeline", {
         repoPath: repo,
         runId: run.id,
       });
@@ -883,7 +892,7 @@
     actionError = null;
     actionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
+      const result = await invoke<Guarded<string>>("cmd_forge_cancel_pipeline", {
         repoPath: repo,
         runId: run.id,
       });
@@ -929,12 +938,15 @@
   <PageHeader title="Remote">
     {#snippet meta()}
       {#if ctx?.owner}
+        {#if ctx.forge_kind}
+          <span class="gp-chip" data-tone="neutral" data-testid="remote-forge-kind">{forgeLabel}</span>
+        {/if}
         {#if ctx.html_url}
           <button
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {forgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -952,12 +964,12 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if prCreateUrl && forgeKind === "git_hub"}
         <button
           type="button"
           class="gp-btn"
           onclick={() => prCreateUrl && openExternal(prCreateUrl)}
-          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+          title="Open {forgeLabel}'s new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
         >
           <span class="inline-flex items-center gap-1.5">
             <Plus size={13} />
@@ -965,9 +977,9 @@
           </span>
         </button>
       {/if}
-      {#if ctx?.html_url}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+      {#if actionsUrl}
+        <button type="button" class="gp-btn" onclick={() => actionsUrl && openExternal(actionsUrl)}>
+          {actionsLabel}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -982,7 +994,7 @@
         onclick={() => (forgeModalOpen = true)}
         data-testid="remote-forge-modal-btn"
       >
-        <span>Forge &amp; Trackers</span>
+        <span>Issue Trackers</span>
       </button>
       <!-- Busy whenever a read is out, not only on the first one: a refresh over
            data already on screen shows nothing else changing, so without this the
@@ -1000,21 +1012,6 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1171,7 +1168,7 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {prPluralLower}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1184,7 +1181,7 @@
                 data-size="sm"
                 aria-expanded={creatingPr}
                 onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              ><Plus size={12} /> New {prNounLower}</button>
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1193,6 +1190,8 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forgeKind={forgeKind}
+              capabilities={capabilities}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
@@ -1338,8 +1337,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeLabel}"
+                        aria-label={`Open ${prShort} #${pr.number} on ${forgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1349,8 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeKind={forgeKind}
+                      capabilities={capabilities}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1426,8 +1427,8 @@
                       type="button"
                       onclick={() => openExternal(issue.url)}
                       class="gp-icon-btn shrink-0"
-                      title="Open on GitHub"
-                      aria-label={`Open issue #${issue.number} on GitHub`}
+                      title="Open on {forgeLabel}"
+                      aria-label={`Open issue #${issue.number} on ${forgeLabel}`}
                     >
                       <ExternalLink size={14} />
                     </button>
@@ -1447,8 +1448,9 @@
       <!-- The CI rail: what can be dispatched, what it produced, and what was
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
+        {#if supportsPipelineDispatch}
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <h3 class="gp-label mb-2">{forgeKind === "git_hub" ? "Workflows" : "Pipelines"}</h3>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1518,6 +1520,7 @@
             {/if}
           {/if}
         </section>
+        {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
              produce them, rather than in a section of their own: a Firebase
@@ -1755,8 +1758,8 @@
                       type="button"
                       onclick={() => openExternal(release.url)}
                       class="gp-icon-btn shrink-0"
-                      title="Open release on GitHub"
-                      aria-label={`Open release ${release.tag_name || release.name} on GitHub`}
+                      title="Open release on {forgeLabel}"
+                      aria-label={`Open release ${release.tag_name || release.name} on ${forgeLabel}`}
                     >
                       <ExternalLink size={14} />
                     </button>
@@ -1781,10 +1784,10 @@
   {#if forgeModalMounted}
     <LazyMount
       load={loadForgeImportModal}
-      name="Forge & Trackers"
+      name="Issue Trackers"
       props={{
         isOpen: forgeModalOpen,
-        initialTab: "forge",
+        initialTab: "trackers",
         onClose: () => (forgeModalOpen = false),
       }}
     />

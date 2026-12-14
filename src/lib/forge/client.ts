@@ -1,9 +1,19 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { PrMergeMethod } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
+
+/** Mirrors Rust `ForgeCapabilities` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeCapabilities {
+  pr_review: boolean;
+  draft_toggle: boolean;
+  merge_methods: PrMergeMethod[];
+  pipeline_dispatch: boolean;
+  security_alerts: boolean;
+  avatars: boolean;
+}
 
 export interface ForgeRepoRef {
   kind: ForgeKind;
@@ -59,26 +69,6 @@ export function forgeKindLabel(kind: ForgeKind): string {
 
 export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
-}
-
-export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
-  return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
-}
-
-export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
-  return invoke<GitHubContext>("cmd_forge_load_context", { repo });
-}
-
-export function postForgeNote(
-  repo: ForgeRepoRef,
-  prNumber: number,
-  body: string,
-): Promise<ForgeNoteReceipt> {
-  return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
-    repo,
-    prNumber,
-    body,
-  });
 }
 
 export function importLinearIssues(

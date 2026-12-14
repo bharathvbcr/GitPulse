@@ -205,7 +205,7 @@ mockIPC(async (cmd, args) => {
   // Never reaches `gh`: filing an issue is published the moment it runs, so
   // the fixture records what the board sent and answers the way the guarded
   // command does — a policy verdict plus gh's printed URL.
-  if (cmd === "cmd_github_create_issue") {
+  if (cmd === "cmd_forge_create_issue") {
     issueCalls.push(structuredClone(args));
     if (holdIssue) await new Promise(resolve => { releaseIssue = resolve; });
     if (issueFailure && (!issueFailOnCall || issueCalls.length === issueFailOnCall)) throw issueFailure;

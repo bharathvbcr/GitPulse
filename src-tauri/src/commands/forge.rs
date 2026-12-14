@@ -1,50 +1,48 @@
-//! GitHub, Firebase and local CI commands.
+//! Provider-neutral Git forge (GitHub, GitLab, Bitbucket), Firebase and local CI commands.
 
 use super::*;
+use crate::github::forge::ForgeService;
+use crate::github::GitHubContext;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
-pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
-    // `load_github_context` shells out to `gh` (up to 45s per call), so it
-    // must not occupy an async worker thread. A pool failure surfaces the
-    // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+pub async fn cmd_forge_context(repo_path: String) -> GitHubContext {
+    off_thread(move || {
+        Ok::<_, String>(ForgeService::load_context(&repo_path)).map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+        forge_kind: None,
+        capabilities: None,
+    })
 }
 
-/// The workflow-run listing alone, for the live delivery poll.
-///
-/// One `gh` call where [`cmd_github_context`] makes four, because this one is
-/// on a repeating timer while a run is in flight. Like every other report
-/// here it carries its own failure rather than rejecting, and `checked:
-/// false` is what stops a failed poll from rendering as "no runs".
+/// The workflow/pipeline-run listing alone, for the live delivery poll.
 #[tauri::command(async)]
-pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
+pub async fn cmd_forge_runs(repo_path: String) -> crate::github::GitHubRunsReport {
     off_thread(move || {
-        Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
+        Ok::<_, String>(ForgeService::load_runs(&repo_path)).map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -62,7 +60,7 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
 }
 
 /// Open Dependabot alerts for the Health view, via `gh api`. Like
-/// [`cmd_github_context`], the report carries its own error state instead of
+/// [`cmd_forge_context`], the report carries its own error state instead of
 /// rejecting: "could not check" must stay distinct from "no alerts".
 #[tauri::command(async)]
 pub async fn cmd_github_dependabot_alerts(repo_path: String) -> DependabotReport {
@@ -104,56 +102,43 @@ pub async fn cmd_github_code_scanning_alerts(repo_path: String) -> CodeScanningR
 }
 
 #[tauri::command(async)]
-pub async fn cmd_github_create_issue(
+pub async fn cmd_forge_create_issue(
     repo_path: String,
     title: String,
     body: String,
     labels: Vec<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // Validate before anything external runs, then judge the exact argv
-        // create_issue executes — built once by the shared `issue_create_argv`
-        // builder (program name included) and consumed by both the gate and
-        // the executor, so the judged line can never drift from the run one.
-        validate_issue_payload(&title, &body, &labels)?;
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
+        let (named, provider) = ForgeService::resolve(&repo_path)?;
+        let argv_owned = provider.create_issue_gate_argv(&named.repo, &title, &body, &labels)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = create_issue(&repo_path, &remote, &title, &body, &labels)?;
+        let output = provider.create_issue(&repo_path, &named.repo, &title, &body, &labels)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
 #[tauri::command(async)]
-pub async fn cmd_github_checkout_pr(
+pub async fn cmd_forge_checkout_pr(
     repo_path: String,
     number: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // pr_checkout_argv refuses a fabricated number before discovery, so
-        // an invalid request never produces a judged-but-unexecutable line.
-        // One remote discovery feeds both the gate and the executor: the
-        // `--repo` the gate approved is exactly the one gh is pinned to.
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned = pr_checkout_argv(&remote, number)?;
+        let (named, provider) = ForgeService::resolve(&repo_path)?;
+        let argv_owned = provider.checkout_pr_gate_argv(&named.repo, &named.remote_name, number)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = checkout_pull_request(&repo_path, &remote, number)?;
+        let output = provider.checkout_pr(&repo_path, &named.repo, &named.remote_name, number)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
-/// Opens pull request `number` in a new linked worktree. The main checkout is
-/// not switched. `cow_caches` and `run_hooks` are the same options
-/// [`cmd_add_worktree`] takes; the argv is built in `github::pr_worktree` and
-/// `engine::worktree`, and every line is judged before it runs.
+/// Opens pull/merge request `number` in a new linked worktree across GitHub,
+/// GitLab, and Bitbucket. Every git/gh step is judged before it runs.
 #[tauri::command(async)]
-pub async fn cmd_github_open_pr_worktree(
+pub async fn cmd_forge_open_pr_worktree(
     repo_path: String,
     number: u64,
     cow_caches: bool,
@@ -166,7 +151,7 @@ pub async fn cmd_github_open_pr_worktree(
             fold.record(verdict);
             Ok(())
         };
-        let opened = crate::github::pr_worktree::open_pull_request_worktree(
+        let opened = crate::github::pr_worktree::open_forge_pr_worktree(
             &repo_path, number, cow_caches, run_hooks, &gate,
         )?;
         let policy = fold
@@ -180,117 +165,104 @@ pub async fn cmd_github_open_pr_worktree(
     .await
 }
 
-/// One pull request in detail (`gh pr view`). Read-only and ungated, like the
-/// listings in [`cmd_github_context`].
+/// One pull/merge request in detail. Read-only and ungated.
 #[tauri::command(async)]
-pub async fn cmd_github_pr_view(
+pub async fn cmd_forge_pr_view(
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
-    off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+    off_thread(move || ForgeService::view_pull_request(&repo_path, number)).await
 }
 
 #[tauri::command(async)]
-pub async fn cmd_github_pr_diff(
+pub async fn cmd_forge_pr_diff(
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    off_thread(move || ForgeService::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Creates, reviews or merges a pull/merge request through the active forge
+/// provider. The gate judges the canonical action before any mutation executes.
 #[tauri::command(async)]
-pub async fn cmd_github_pr_action(
+pub async fn cmd_forge_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let (named, provider) = ForgeService::resolve(&repo_path)?;
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        let argv = provider.pr_action_gate_argv(&named.repo, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output =
+            provider.run_pr_action(&repo_path, &named.repo, &action, head.as_deref(), &argv)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
-/// The repository's Actions workflows (`gh workflow list`). A separate,
-/// lazily-loaded command rather than another section of
-/// [`cmd_github_context`]: that call already serializes four gh round trips,
-/// and the workflows list is only needed on its own panel.
+/// Dispatchable workflows/pipelines for the repository's configured forge.
 #[tauri::command(async)]
-pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::WorkflowsReport {
+pub async fn cmd_forge_workflows(repo_path: String) -> crate::github::actions::WorkflowsReport {
     off_thread(move || {
-        Ok::<_, String>(crate::github::actions::load_workflows_report(&repo_path))
-            .map_err(CommandError::from)
+        Ok::<_, String>(ForgeService::load_workflows(&repo_path)).map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
     .unwrap_or_else(|e| crate::github::actions::WorkflowsReport::unavailable(false, Some(e)))
 }
 
-/// Dispatches a workflow (`gh workflow run <selector> --ref <ref>`), after
-/// the command gate has judged the exact line. The selector is the workflow's
-/// file path from the listing; only dispatchable workflows succeed upstream.
+/// Dispatches a workflow/pipeline on the configured forge after policy gating.
 #[tauri::command(async)]
-pub async fn cmd_github_trigger_workflow(
+pub async fn cmd_forge_trigger_pipeline(
     repo_path: String,
     workflow: String,
     git_ref: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned =
-            crate::github::actions::trigger_workflow_argv(&remote, &workflow, &git_ref)?;
+        let (named, provider) = ForgeService::resolve(&repo_path)?;
+        let argv_owned = provider.trigger_pipeline_gate_argv(&named.repo, &workflow, &git_ref)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output =
-            crate::github::actions::trigger_workflow(&repo_path, &remote, &workflow, &git_ref)?;
+        let output = provider.trigger_pipeline(&repo_path, &named.repo, &workflow, &git_ref)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
-/// Re-runs a workflow run (`gh run rerun <id>`), gated like every action.
+/// Re-runs a pipeline/workflow run on the configured forge, gated.
 #[tauri::command(async)]
-pub async fn cmd_github_rerun_run(
+pub async fn cmd_forge_rerun_pipeline(
     repo_path: String,
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
+        let (named, provider) = ForgeService::resolve(&repo_path)?;
+        let argv_owned = provider.rerun_pipeline_gate_argv(&named.repo, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id)?;
+        let output = provider.rerun_pipeline(&repo_path, &named.repo, run_id)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
-/// Cancels an in-flight workflow run (`gh run cancel <id>`), gated.
+/// Cancels an in-flight pipeline/workflow run on the configured forge, gated.
 #[tauri::command(async)]
-pub async fn cmd_github_cancel_run(
+pub async fn cmd_forge_cancel_pipeline(
     repo_path: String,
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
+        let (named, provider) = ForgeService::resolve(&repo_path)?;
+        let argv_owned = provider.cancel_pipeline_gate_argv(&named.repo, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::cancel_workflow_run(&repo_path, &remote, run_id)?;
+        let output = provider.cancel_pipeline(&repo_path, &named.repo, run_id)?;
         Ok(Guarded { policy, output })
     })
     .await

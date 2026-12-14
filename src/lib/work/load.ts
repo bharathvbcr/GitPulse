@@ -2,7 +2,7 @@ import { withDeadline } from "../async/deadline";
 import { WORK_DEADLINE_MESSAGE, workTimeout } from "./request";
 import { validateWorkResponse } from "./contracts";
 import { invoke } from "../ipc/invoke";
-import { readGitHubContext } from "../ipc/githubContext";
+import { readForgeContext } from "../ipc/forgeContext";
 import { formatError } from "../ui/formatError";
 import { mapItems, DEFAULT_FAN_OUT } from "../async/pool";
 import type { GitHubContext } from "../github/types";
@@ -91,8 +91,8 @@ export async function loadWork(
   const deadline = Date.now() + workTimeout(deps.timeoutMs);
   const call: typeof invoke = async <T>(command: string, args?: Parameters<typeof invoke>[1], options?: Parameters<typeof invoke>[2]): Promise<T> => {
     if (deps.signal?.aborted) throw new Error("Overview refresh superseded");
-    const read = sharesGitHub && command === "cmd_github_context"
-      ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
+    const read = sharesGitHub && command === "cmd_forge_context"
+      ? () => readForgeContext<T>(repoPath, { force: deps.forceGitHub === true })
       : () => nativeCall<T>(command, args, options);
     const result = await withDeadline(read, deadline - Date.now(), { signal: deps.signal, message: WORK_DEADLINE_MESSAGE });
     validateWorkResponse(command, result);
@@ -132,7 +132,7 @@ export async function loadWork(
       (v) => ({ ok: true as const, v }),
       (e) => ({ ok: false as const, e }),
     ),
-    call<GitHubContext>("cmd_github_context", { repoPath }).then(
+    call<GitHubContext>("cmd_forge_context", { repoPath }).then(
       (v) => ({ ok: true as const, v }),
       (e) => ({ ok: false as const, e }),
     ),
