@@ -41,6 +41,9 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
   const core = initial.split("-")[0];
 
   await mkdir(path.join(dir, "src-tauri", "crates", "waylode-protocol"), { recursive: true });
+  await mkdir(path.join(dir, "src-tauri", "crates", "waylode-vt"), { recursive: true });
+  await mkdir(path.join(dir, "apps", "mobile", "plugins", "templates", "ios"), { recursive: true });
+  await mkdir(path.join(dir, "packages", "waylode-core"), { recursive: true });
   await mkdir(path.join(dir, "crates", "waylode-worktree"), { recursive: true });
   await mkdir(path.join(dir, "crates", "waylode-gate-proxy"), { recursive: true });
   await mkdir(path.join(dir, "plugins", "waylode", ".claude-plugin"), { recursive: true });
@@ -80,15 +83,39 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
   );
   await writeFile(
     path.join(dir, "src-tauri", "Cargo.lock"),
-    `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${initial}"\ndependencies = [\n "waylode-protocol",\n]\n\n[[package]]\nname = "waylode-protocol"\nversion = "0.1.0"\n`,
+    `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${initial}"\ndependencies = [\n "waylode-protocol",\n]\n\n[[package]]\nname = "waylode-protocol"\nversion = "${initial}"\n`,
   );
   await writeFile(
     path.join(dir, "src-tauri", "crates", "waylode-protocol", "Cargo.toml"),
-    `[package]\nname = "waylode-protocol"\nversion = "0.1.0"\nedition = "2021"\n`,
+    `[package]\nname = "waylode-protocol"\nversion = "${initial}"\nedition = "2021"\n`,
   );
   await writeFile(
     path.join(dir, "src-tauri", "crates", "waylode-protocol", "Cargo.lock"),
-    `version = 4\n\n[[package]]\nname = "waylode-protocol"\nversion = "0.1.0"\n`,
+    `version = 4\n\n[[package]]\nname = "waylode-protocol"\nversion = "${initial}"\n`,
+  );
+  await writeFile(
+    path.join(dir, "src-tauri", "crates", "waylode-vt", "Cargo.toml"),
+    `[package]\nname = "waylode-vt"\nversion = "${initial}"\nedition = "2021"\n`,
+  );
+  await writeFile(
+    path.join(dir, "src-tauri", "crates", "waylode-vt", "Cargo.lock"),
+    `version = 4\n\n[[package]]\nname = "waylode-vt"\nversion = "${initial}"\n`,
+  );
+  await writeFile(
+    path.join(dir, "apps", "mobile", "package.json"),
+    `${JSON.stringify({ name: "@waylode/mobile", version: initial }, null, 2)}\n`,
+  );
+  await writeFile(
+    path.join(dir, "apps", "mobile", "app.config.ts"),
+    `export const WAYLODE_OTA_RUNTIME_VERSION = "expo-sdk-58";\nexport const config = {\n  version: "${initial}",\n  runtimeVersion: WAYLODE_OTA_RUNTIME_VERSION,\n};\n`,
+  );
+  await writeFile(
+    path.join(dir, "apps", "mobile", "plugins", "templates", "ios", "Info.plist"),
+    `<plist><dict>\n  <key>CFBundleShortVersionString</key>\n  <string>${core}</string>\n</dict></plist>\n`,
+  );
+  await writeFile(
+    path.join(dir, "packages", "waylode-core", "package.json"),
+    `${JSON.stringify({ name: "@waylode/core", version: initial }, null, 2)}\n`,
   );
   await writeFile(
     path.join(dir, "crates", "waylode-worktree", "Cargo.toml"),
@@ -96,7 +123,7 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
   );
   await writeFile(
     path.join(dir, "crates", "waylode-worktree", "Cargo.lock"),
-    `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${initial}"\n\n[[package]]\nname = "waylode-protocol"\nversion = "0.1.0"\n\n[[package]]\nname = "waylode-worktree"\nversion = "${initial}"\n`,
+    `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${initial}"\n\n[[package]]\nname = "waylode-protocol"\nversion = "${initial}"\n\n[[package]]\nname = "waylode-worktree"\nversion = "${initial}"\n`,
   );
   // Its lock never records the app crate, so only its name finds it.
   await writeFile(
@@ -165,6 +192,20 @@ describe("bump-release-version", () => {
     );
     expect(await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"), "utf8")).toContain(
       'name = "waylode-gate-proxy"\nversion = "0.4.0-beta.2"',
+    );
+    expect(JSON.parse(await readFile(path.join(dir, "apps", "mobile", "package.json"), "utf8")).version).toBe("0.4.0-beta.2");
+    expect(JSON.parse(await readFile(path.join(dir, "packages", "waylode-core", "package.json"), "utf8")).version).toBe("0.4.0-beta.2");
+    const appConfig = await readFile(path.join(dir, "apps", "mobile", "app.config.ts"), "utf8");
+    expect(appConfig).toContain('version: "0.4.0-beta.2"');
+    expect(appConfig).toContain("runtimeVersion: WAYLODE_OTA_RUNTIME_VERSION");
+    expect(await readFile(path.join(dir, "apps", "mobile", "plugins", "templates", "ios", "Info.plist"), "utf8")).toContain(
+      "<string>0.4.0</string>",
+    );
+    expect(await readFile(path.join(dir, "src-tauri", "crates", "waylode-protocol", "Cargo.toml"), "utf8")).toContain(
+      'version = "0.4.0-beta.2"',
+    );
+    expect(await readFile(path.join(dir, "src-tauri", "crates", "waylode-vt", "Cargo.toml"), "utf8")).toContain(
+      'version = "0.4.0-beta.2"',
     );
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0-beta.2" }).ok).toBe(true);
   });

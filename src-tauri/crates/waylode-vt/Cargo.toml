@@ -1,6 +1,6 @@
 [package]
 name = "waylode-vt"
-version = "0.1.0"
+version = "0.2.0-beta.2"
 edition = "2021"
 rust-version = "1.85"
 description = "Terminal state core for Waylode: an alacritty_terminal engine behind a Handler wrapper that fixes soft-wrap, ED 2 and SGR 21 behaviour"

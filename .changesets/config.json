@@ -1,0 +1,7 @@
+{
+  "repo": "bharathvbcr/GitPulse",
+  "productName": "Waylode",
+  "changelogIntro": "All notable changes to Waylode are documented here.",
+  "releaseNotesPattern": "docs/RELEASE_NOTES_v{major}.{minor}.{patch}.md",
+  "updateReadmeChannel": true
+}

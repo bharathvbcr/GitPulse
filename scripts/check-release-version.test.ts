@@ -135,9 +135,17 @@ describe("release version gate", () => {
       "crates/waylode-worktree/Cargo.lock (waylode-worktree)",
       "crates/waylode-gate-proxy/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.lock (waylode-gate-proxy)",
+      "apps/mobile/package.json",
+      "packages/waylode-core/package.json",
+      "apps/mobile/app.config.ts",
+      "src-tauri/crates/waylode-protocol/Cargo.toml",
+      "src-tauri/crates/waylode-protocol/Cargo.lock (waylode-protocol)",
+      "src-tauri/crates/waylode-vt/Cargo.toml",
+      "src-tauri/crates/waylode-vt/Cargo.lock (waylode-vt)",
       "plugins/waylode/plugin.json",
       "plugins/waylode/.claude-plugin/plugin.json",
       "plugins/waylode/.codex-plugin/plugin.json",
+      "plugins/waylode/.cursor-plugin/plugin.json",
     ]) {
       expect(stdout).toContain(label);
     }
@@ -265,6 +273,34 @@ describe("release version gate", () => {
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
     expect(stdout).toMatch(/internal crate lock drift: src-tauri\/crates\/waylode-protocol\/Cargo\.lock \(waylode-protocol\) = "0\.1\.0"/);
+  });
+
+  it("fails when apps/mobile, packages/waylode-core, or apps/mobile/app.config.ts drifts from lockstep", async () => {
+    const dir = await scratchTree("workspace-lockstep-drift");
+    await mkdir(path.join(dir, "apps", "mobile", "plugins", "templates", "ios"), { recursive: true });
+    await mkdir(path.join(dir, "packages", "waylode-core"), { recursive: true });
+    await writeFile(
+      path.join(dir, "apps", "mobile", "package.json"),
+      JSON.stringify({ name: "@waylode/mobile", version: "0.2.0" }, null, 2),
+    );
+    await writeFile(
+      path.join(dir, "apps", "mobile", "app.config.ts"),
+      `export const config = {\n  version: "0.2.0",\n  runtimeVersion: "expo-sdk-58",\n};\n`,
+    );
+    await writeFile(
+      path.join(dir, "packages", "waylode-core", "package.json"),
+      JSON.stringify({ name: "@waylode/core", version: "0.1.0" }, null, 2),
+    );
+    await writeFile(
+      path.join(dir, "apps", "mobile", "plugins", "templates", "ios", "Info.plist"),
+      `<plist><dict><key>CFBundleShortVersionString</key><string>0.4.2-beta.1</string></dict></plist>\n`,
+    );
+    const { code, stdout } = await runScript(["--root", dir]);
+    expect(code).toBe(1);
+    expect(stdout).toContain('apps/mobile/package.json = "0.2.0"');
+    expect(stdout).toContain('packages/waylode-core/package.json = "0.1.0"');
+    expect(stdout).toContain('apps/mobile/app.config.ts = "0.2.0"');
+    expect(stdout).toContain("CFBundleShortVersionString");
   });
 
   it("checks optional version fields in root marketplace manifests when present", async () => {

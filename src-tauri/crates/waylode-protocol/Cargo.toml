@@ -1,6 +1,6 @@
 [package]
 name = "waylode-protocol"
-version = "0.1.0"
+version = "0.2.0-beta.2"
 edition = "2021"
 rust-version = "1.87"
 description = "Mobile-safe shared protocol, Noise IK E2EE tunnel, P-256 approval verification, and canonicalization crate for GitPulse"

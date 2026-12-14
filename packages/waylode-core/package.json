@@ -1,6 +1,6 @@
 {
   "name": "@waylode/core",
-  "version": "0.1.0",
+  "version": "0.2.0-beta.2",
   "private": true,
   "type": "module",
   "description": "Pure TypeScript Waylode control-plane domain logic, diff engine, and transport-injected client (zero Svelte/DOM/Tauri imports)",

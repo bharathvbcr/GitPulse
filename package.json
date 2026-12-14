@@ -56,6 +56,8 @@
     "release:bump": "node scripts/bump-release-version.mjs",
     "release:notes": "node scripts/release-notes.mjs",
     "release:ready": "node scripts/release-state.mjs ready",
+    "changelog:generate": "node scripts/generate-changelog.mjs",
+    "check:release-docs": "node scripts/generate-changelog.mjs --check",
     "ci:local": "node scripts/ci-local.mjs",
     "test": "vitest run",
     "test:tz": "node scripts/test-timezones.mjs",

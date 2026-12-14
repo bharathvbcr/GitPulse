@@ -21,7 +21,7 @@ across all your repositories. An agent can get its own worktree (a task attempt 
 agents also get Manvi's command gate and the collision hook. A host-load scheduler keeps the machine responsive. A full Git client sits in the same window. It is a
 native Rust and Tauri 2 app with a Svelte 5 frontend, free and dual-licensed under `MIT OR Apache-2.0`.
 
-[Download the 0.2.0 beta](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2) ·
+<!-- release-download:start -->[Download the 0.2.0 beta (v0.2.0-beta.2)](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2)<!-- release-download:end --> ·
 [Getting started](docs/GETTING_STARTED.md) ·
 [Onboarding & permissions](docs/ONBOARDING.md) ·
 [Why Waylode](docs/WHY_WAYLODE.md) ·
@@ -76,13 +76,15 @@ they are stronger. The [agents guide](docs/AGENTS_GUIDE.md) covers running agent
 - **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Everything on your machine requires zero sign-in and has zero local paywalls, including the full desktop app, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness and policy enforcement, and local MarkDev. beta.1 has no remote execution. From beta.2, Mavi (Claude Code conversations) can run on your SSH hosts, and on `main` an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers. Bring-your-own-key runners are planned, not shipped.
 - **Waylode Labs (Hosted Cloud & Team Collaboration — *in development & testing*):** Optional signed-in tiers (*Labs Geek*, *Labs Geek Squad*, *Enterprise*, served by the separate `gitpulse-relay` / `GitPulse-labs` stack) add **DevMap on Cloud** (R2 index cache and cross-repo team blast), **Team Collaboration** (Spaces, live team presence and cross-machine Space Radar, task sharing, Cloud A2A, team spend rollups, and team kill switch), **E2EE Device Sync & Mobile Steering**, and **Private PR Gates & Enterprise Governance** (org-signed policy bundles, SIEM/SOC 2 export, OIDC/SCIM, BYOC relay, MDM). Labs features are currently being built and tested, so rollout may take a while and plans or features may change. Primary stays offline unless you opt in, and E2EE capabilities remain fail-closed pending external crypto review. See [Waylode Labs](docs/LABS.md) and [Waylode Primary & Labs](docs/FEATURES.md#waylode-primary-free--waylode-labs).
 
-## Waylode 0.2.0 (beta) and `main`
+<!-- release-channel:start -->
+## Waylode 0.2.0 (beta 2) and `main`
 
-Waylode 0.2.0 is out in beta as [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2),
-a GitHub pre-release for macOS, Windows and Linux; the stable 0.2.0 release follows. The first beta (`v0.2.0-beta.1`, macOS only) shipped under the pre-rename names (`GitPulse.app`, `gitpulse-mcp`, `gitpulse-hook`, `gitpulse_*` tools); beta.2 uses the Waylode names. `StackedStore` DevMap overlays shipped in the beta. `main` ahead of the beta adds `git replay` stack restacking, the Land Queue engine with its `waylode-worktree land-batch` CLI, pressure relief, crash and reboot recovery, and Manvi System Steward; a batch UI button and MCP tool are planned. Versions restart at 0.x because
+Waylode 0.2.0 is out in beta as [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2) (2026-12-06), a GitHub pre-release for macOS, Windows and Linux; the stable 0.2.0 release follows. Packaged builds ship under the Waylode names (`Waylode.app`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `wayloded`) in lockstep at `0.2.0-beta.2` (the earlier `v0.2.0-beta.1` pre-rename build was macOS-only). See the [0.2.0 release notes](docs/RELEASE_NOTES_v0.2.0.md) and [versioning](docs/INSTALLATION.md#versions-and-channels).
+<!-- release-channel:end -->
+
+`StackedStore` DevMap overlays shipped in the beta. `main` ahead of the beta adds `git replay` stack restacking, the Land Queue engine with its `waylode-worktree land-batch` CLI, pressure relief, crash and reboot recovery, and Manvi System Steward; a batch UI button and MCP tool are planned. Versions restart at 0.x because
 only macOS is tested so far, and 1.0.0 is kept for the first release tested on all three systems.
-Releases come on two channels: betas are tagged `vX.Y.Z-beta.N`, stable releases `vX.Y.Z`. See the
-[0.2.0 release notes](docs/RELEASE_NOTES_v0.2.0.md) and [versioning](docs/INSTALLATION.md#versions-and-channels).
+Releases come on two channels: betas are tagged `vX.Y.Z-beta.N`, stable releases `vX.Y.Z`.
 The [feature reference](docs/FEATURES.md) lists every area.
 
 - **Agents (*Whale Song* & *Whale Pod*):** six launchers (Shell, Claude Code, Codex, Manvi, Grok, Antigravity) plus a Browser tab (macOS), live session detection (Claude Code, Codex, Antigravity CLI and IDE, DevCouncil, Manvi and Cursor sessions Waylode did not launch; not Grok), a collapsible agent tree, opt-in worktrees for agents (a task attempt when you choose one or the checkout is busy, the dock's **Isolated Worktree Agent Split…**, or Claude Code's own worktrees through Waylode's `WorktreeCreate` hook; a plain dock launch runs in the current checkout) with APFS copy-on-write dependency caches, a peer bus for Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs (`waylode_agent_register`, `_peers`, `_send`, `_inbox`, `_wait` with file-watch waits up to 45s; Claude Code and Antigravity sessions Waylode launched get messages live; Codex and Cursor sessions get them at hook boundaries (`peer-inbox`, on `main`) and can poll with `waylode_agent_inbox` / `waylode_agent_wait`), structured asks (`waylode_inbox_post`, `_read`, `_withdraw`), worktree lane messages, **Send to agent** (a live Claude Code or Antigravity session, or a Manvi managed run), 3-layer CSR/ODB collision radar, file claims with a Claude Code `PreToolUse` hook, and opt-in turn checkpoints on macOS (`refs/gitpulse/turns/`; Claude Code at turn start and end, Antigravity at turn end; switched on only by hand-editing `turn_checkpoints.enabled` in `tools.json`, with no setting in the app; capture and an MCP tool in beta.1, an in-app list and diff on `main`, no restore button). The `waylode-mcp` server exposes 86 tools (74 `waylode_*`, with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them, plus 12 `devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`), and 12 `waylode://` resources (10 facets, a manifest and a health document).
@@ -119,8 +121,8 @@ The [feature reference](docs/FEATURES.md) lists every area.
 4. Open a repository and review **Trust and Open**. Trust allows its hooks,
    helpers, and project tools to run with your account permissions.
 5. Connect your coding agents via **Settings → Agents → Connect your agent** to link
-   the bundled MCP and hook binaries (`waylode-mcp`, 86 tools, and `waylode-hook` on `main`; `gitpulse-mcp`, 66 tools, and `gitpulse-hook` in beta.1) into `~/.local/bin`
-   without needing a source checkout or Rust toolchain.
+   the bundled MCP and hook binaries (`waylode-mcp`, 86 tools, and `waylode-hook`) into `~/.local/bin`
+   without needing a source checkout or Rust toolchain (the retired `v0.2.0-beta.1` build used `gitpulse-mcp` and `gitpulse-hook`).
 
 GitHub CLI, DevMap, Manvi, and local model servers are optional; install the
 ones needed for the features you use (**Help → Set Up Optional Tools**). The
@@ -131,7 +133,7 @@ walk through first launch, permissions, reviews, and multi-agent setup.
 
 ## Quick install & agent setup
 
-If you installed the packaged desktop app, **Settings → Agents → Connect** symlinks the bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin` without needing a source checkout or Rust toolchain, and registers the MCP server in Claude Code or Codex; **Copy setup prompt** only copies the same steps as text for your agent. The beta still bundles these as `gitpulse-mcp` and `gitpulse-hook` inside `GitPulse.app`. The `PreToolUse` hook gates run in Claude Code; Antigravity gets the plugin synced automatically (when the session alerts' configure-agents option is on; Unix) and registers no `PreToolUse` hook, and Cursor is not registered. **Help → Set Up Optional Tools** installs DevMap, the analysis suite, or Manvi interactively.
+If you installed the packaged desktop app (`Waylode.app` in `v0.2.0-beta.2` and `main`), **Settings → Agents → Connect** symlinks the bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin` without needing a source checkout or Rust toolchain, and registers the MCP server in Claude Code or Codex; **Copy setup prompt** only copies the same steps as text for your agent. The `PreToolUse` hook gates run in Claude Code; Antigravity gets the plugin synced automatically (when the session alerts' configure-agents option is on; Unix) and registers no `PreToolUse` hook, and Cursor is not registered. **Help → Set Up Optional Tools** installs DevMap, the analysis suite, or Manvi interactively.
 
 <details>
 <summary>Build the complete Waylode + DevCouncil + Manvi stack from source (optional)</summary>

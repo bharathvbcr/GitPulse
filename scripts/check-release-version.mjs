@@ -131,6 +131,45 @@ export function msiVersion(version) {
 }
 
 /**
+ * The numeric `CFBundleShortVersionString` iOS requires for `version`.
+ * Apple's Info.plist rejects `-beta.N` suffixes, so `X.Y.Z-beta.N` maps to `X.Y.Z`.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function iosShortVersion(version) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return null;
+  return `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+}
+
+/**
+ * Read the literal `version: "..."` property from `apps/mobile/app.config.ts`.
+ *
+ * @param {string} source
+ * @returns {string | null}
+ */
+export function parseMobileAppConfigVersion(source) {
+  for (const rawLine of source.split(/\r?\n/)) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    const match = /^version\s*:\s*"([^"]*)"/.exec(line);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * Read `CFBundleShortVersionString` from an iOS Info.plist file.
+ *
+ * @param {string} source
+ * @returns {string | null}
+ */
+export function parseIosShortVersion(source) {
+  const match = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(source);
+  return match ? match[1] : null;
+}
+
+/**
  * A tag this repo's release workflow can trigger on (`tags: ['v*']`), carrying
  * a stable `X.Y.Z` or beta `X.Y.Z-beta.N` version. Any other suffix is
  * rejected rather than guessed at.
@@ -397,6 +436,56 @@ export function discoverInternalCrateManifests(root) {
 }
 
 /**
+ * Every `apps/<name>/package.json` and `packages/<name>/package.json`, in stable order.
+ *
+ * @param {string} root
+ * @returns {string[]} absolute package.json paths
+ */
+export function discoverWorkspacePackageManifests(root) {
+  /** @type {string[]} */
+  const manifests = [];
+  for (const parent of ["apps", "packages"]) {
+    const dir = path.join(root, parent);
+    if (!isDirectory(dir)) continue;
+    for (const name of readdirSync(dir).sort()) {
+      const manifest = path.join(dir, name, "package.json");
+      if (existsSync(manifest)) manifests.push(manifest);
+    }
+  }
+  return manifests;
+}
+
+export const MOBILE_APP_CONFIG_PATH = path.join("apps", "mobile", "app.config.ts");
+export const IOS_NSE_INFO_PLIST_PATH = path.join("apps", "mobile", "plugins", "templates", "ios", "Info.plist");
+
+/**
+ * Validate `apps/mobile/plugins/templates/ios/Info.plist` carries a strictly numeric
+ * `CFBundleShortVersionString` matching `iosShortVersion(version)` when present.
+ *
+ * @param {string} version
+ * @param {string} root
+ * @returns {string[]} violations
+ */
+export function checkIosShortVersion(version, root) {
+  const plistPath = path.join(root, IOS_NSE_INFO_PLIST_PATH);
+  if (!existsSync(plistPath)) return [];
+  const expected = iosShortVersion(version);
+  if (!expected) return [];
+  let actual;
+  try {
+    actual = parseIosShortVersion(readFileSync(plistPath, "utf8"));
+  } catch (err) {
+    return [`unreadable: ${IOS_NSE_INFO_PLIST_PATH.split(path.sep).join("/")} (${/** @type {Error} */ (err).message})`];
+  }
+  if (actual !== expected) {
+    return [
+      `iOS CFBundleShortVersionString in ${IOS_NSE_INFO_PLIST_PATH.split(path.sep).join("/")} must be numeric ${JSON.stringify(expected)} for ${version} (found ${JSON.stringify(actual)})`,
+    ];
+  }
+  return [];
+}
+
+/**
  * Root marketplace manifests that may optionally carry a version field.
  * Checked when present and carrying a version so they can never drift silently.
  */
@@ -586,6 +675,85 @@ export function collectVersions(sources) {
       }
     }
   }
+  // Workspace JS packages (`apps/*/package.json`, `packages/*/package.json`) and
+  // `apps/mobile/app.config.ts` follow the root lockstep version.
+  for (const manifest of discoverWorkspacePackageManifests(sources.root)) {
+    const rel = path.relative(sources.root, manifest).split(path.sep).join("/");
+    add(rel, manifest, () => {
+      const pkg = /** @type {{ version?: unknown }} */ (readJson(manifest));
+      return typeof pkg.version === "string" ? pkg.version : null;
+    });
+  }
+  const mobileAppConfig = path.join(sources.root, MOBILE_APP_CONFIG_PATH);
+  if (existsSync(mobileAppConfig)) {
+    add(MOBILE_APP_CONFIG_PATH.split(path.sep).join("/"), mobileAppConfig, () =>
+      parseMobileAppConfigVersion(readFileSync(mobileAppConfig, "utf8")),
+    );
+  }
+
+  // Internal crates under `src-tauri/crates/<name>/` (e.g. `waylode-protocol`,
+  // `waylode-vt`) follow the root lockstep version along with their own lockfile
+  // and any shared lockfile that records them.
+  const sharedLocks = [sources.cargoLockPath, ...discoverCrateLocks(sources.root)]
+    .filter((lock) => existsSync(lock))
+    .map((lock) => {
+      try {
+        return {
+          file: lock,
+          label: path.relative(sources.root, lock).split(path.sep).join("/") || path.basename(lock),
+          text: readFileSync(lock, "utf8"),
+        };
+      } catch {
+        return null;
+      }
+    })
+    .filter((entry) => entry !== null);
+
+  for (const manifest of discoverInternalCrateManifests(sources.root)) {
+    const rel = path.relative(sources.root, manifest).split(path.sep).join("/");
+    /** @type {string | null} */
+    let crateName = null;
+    add(rel, manifest, () => {
+      const text = readFileSync(manifest, "utf8");
+      crateName = parseCargoTomlName(text);
+      return parseCargoTomlVersion(text);
+    });
+    if (!crateName) continue;
+    const internalName = crateName;
+    const ownLock = path.join(path.dirname(manifest), "Cargo.lock");
+    if (existsSync(ownLock)) {
+      const ownRel = path.relative(sources.root, ownLock).split(path.sep).join("/");
+      add(`${ownRel} (${internalName})`, ownLock, () =>
+        parseCargoLockVersion(readFileSync(ownLock, "utf8"), internalName),
+      );
+    }
+    const fuzzLock = path.join(path.dirname(manifest), "fuzz", "Cargo.lock");
+    if (existsSync(fuzzLock)) {
+      try {
+        const fuzzText = readFileSync(fuzzLock, "utf8");
+        if (parseCargoLockVersion(fuzzText, internalName) !== null) {
+          const fuzzRel = path.relative(sources.root, fuzzLock).split(path.sep).join("/");
+          add(`${fuzzRel} (${internalName})`, fuzzLock, () => parseCargoLockVersion(fuzzText, internalName));
+        }
+      } catch (err) {
+        const fuzzRel = path.relative(sources.root, fuzzLock).split(path.sep).join("/");
+        found.push({
+          label: `${fuzzRel} (${internalName})`,
+          file: fuzzLock,
+          version: null,
+          error: /** @type {Error} */ (err).message,
+        });
+      }
+    }
+    for (const shared of sharedLocks) {
+      if (parseCargoLockVersion(shared.text, internalName) !== null) {
+        add(`${shared.label} (${internalName})`, shared.file, () =>
+          parseCargoLockVersion(shared.text, internalName),
+        );
+      }
+    }
+  }
+
   // Root marketplace manifests do not require a version field today, but if
   // one is present (top-level, metadata.version, or per-plugin entry) it must
   // match so a published marketplace cannot advertise a stale version.
@@ -684,6 +852,7 @@ export function runVersionCheck({ sources, tag }) {
   if (msiTargetVersion !== null) {
     violations.push(...checkMsiVersion(msiTargetVersion, sources.tauriConfPath));
     violations.push(...checkBundleTargets(msiTargetVersion, sources.tauriConfPath));
+    violations.push(...checkIosShortVersion(msiTargetVersion, sources.root));
   }
 
   violations.push(...checkInternalCrateLocks(sources));

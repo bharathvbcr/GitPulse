@@ -5,6 +5,13 @@ export const WAYLODE_BUNDLE_ID = "com.gitpulse.mobile";
 export const WAYLODE_NSE_BUNDLE_ID = "com.gitpulse.mobile.NotificationService";
 export const WAYLODE_ANDROID_PACKAGE = "com.gitpulse.mobile";
 export const WAYLODE_CODE_SIGNING_CERT_PATH = "./certificates/code-signing-certificate.pem";
+/**
+ * Explicit Expo OTA runtime identity keyed by Expo SDK major, decoupled from `version`
+ * so mobile can follow the monorepo lockstep version (including `-beta.N` prereleases)
+ * without ever matching an Expo SDK 58 bundle to an Expo SDK 55 binary.
+ * https://docs.expo.dev/eas-update/runtime-versions/
+ */
+export const WAYLODE_OTA_RUNTIME_VERSION = "expo-sdk-58";
 
 export interface WaylodeUpdatesConfig {
   url: string;
@@ -33,19 +40,18 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     ...base,
     name: "Waylode",
     slug: "gitpulse-mobile",
-    // The OTA runtime (policy "appVersion" below): one value per Expo SDK major, so an update
-    // built for one SDK never reaches a binary built for another. Moving the SDK major means
-    // a new value here, in package.json, in plugins/templates/ios/Info.plist and in
-    // __tests__/runtime-identity.test.ts. https://docs.expo.dev/eas-update/runtime-versions/
-    version: "0.2.0",
+    // Lockstep monorepo release version (synced with package.json by scripts/bump-release-version.mjs).
+    // OTA update compatibility is governed by `runtimeVersion` below, NOT by `version`, so
+    // desktop `-beta.N` releases can share one version string without breaking Expo SDK boundaries.
+    // Native iOS CFBundleShortVersionString in plugins/templates/ios/Info.plist carries the
+    // numeric `X.Y.Z` base version. https://docs.expo.dev/eas-update/runtime-versions/
+    version: "0.2.0-beta.2",
     orientation: "portrait",
     scheme: "gitpulse",
     userInterfaceStyle: "dark",
     // React Native New Architecture (Fabric + TurboModules) mandatory for JSI/Expo Modules
     newArchEnabled: true,
-    runtimeVersion: {
-      policy: "appVersion",
-    },
+    runtimeVersion: WAYLODE_OTA_RUNTIME_VERSION,
     // Opus M3: Mandatory offline-key code-signed OTA updates.
     // Security-critical approval sheet & P-256 hardware signing remain strictly native/Rust.
     updates: {

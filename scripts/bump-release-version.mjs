@@ -22,13 +22,18 @@ import { fileURLToPath } from "node:url";
 import {
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
+  IOS_NSE_INFO_PLIST_PATH,
   MARKETPLACE_MANIFESTS,
+  MOBILE_APP_CONFIG_PATH,
   OPTIONAL_PLUGIN_MANIFESTS,
   REQUIRED_PLUGIN_MANIFEST,
   crateFollowsAppVersion,
   defaultSources,
   discoverCrateLocks,
+  discoverInternalCrateManifests,
   discoverPluginPackages,
+  discoverWorkspacePackageManifests,
+  iosShortVersion,
   msiVersion,
   parseCargoLockVersion,
   parseCargoTomlName,
@@ -36,6 +41,16 @@ import {
   runVersionCheck,
 } from "./check-release-version.mjs";
 import { extractNotes } from "./release-notes.mjs";
+import {
+  README_CHANNEL_START,
+  RELEASE_NOTES_HEADER_START,
+  buildPromotedChangelog,
+  loadConfig,
+  readChangesets,
+  renderReadme,
+  renderReleaseNotesDoc,
+  resolveReleaseNotesPath,
+} from "./generate-changelog.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -125,6 +140,46 @@ export function rewriteCargoLockVersion(source, crateName, nextVersion) {
   });
   if (!replaced) throw new Error(`Cargo.lock has no [[package]] entry for ${crateName}`);
   return updated.join("");
+}
+
+/**
+ * Replace the literal `version: "..."` line in `apps/mobile/app.config.ts`
+ * without touching `runtimeVersion` or comments.
+ *
+ * @param {string} source
+ * @param {string} nextVersion
+ * @returns {string}
+ */
+export function rewriteMobileAppConfigVersion(source, nextVersion) {
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const lines = source.split(/\r?\n/);
+  let replaced = false;
+  const out = lines.map((rawLine) => {
+    if (replaced) return rawLine;
+    const code = rawLine.replace(/\/\/.*$/, "").trim();
+    if (/^version\s*:\s*"[^"]*"/.test(code)) {
+      replaced = true;
+      return rawLine.replace(/^(\s*version\s*:\s*)"[^"]*"/, `$1"${nextVersion}"`);
+    }
+    return rawLine;
+  });
+  if (!replaced) throw new Error("apps/mobile/app.config.ts has no version property to update");
+  return out.join(eol);
+}
+
+/**
+ * Replace `CFBundleShortVersionString` in an iOS Info.plist with a numeric `X.Y.Z` string.
+ *
+ * @param {string} source
+ * @param {string} nextShortVersion
+ * @returns {string}
+ */
+export function rewriteIosShortVersion(source, nextShortVersion) {
+  const re = /(<key>CFBundleShortVersionString<\/key>\s*<string>)[^<]*(<\/string>)/;
+  if (!re.test(source)) {
+    throw new Error("Info.plist has no CFBundleShortVersionString entry to update");
+  }
+  return source.replace(re, `$1${nextShortVersion}$2`);
 }
 
 /**
@@ -352,9 +407,27 @@ export function bumpReleaseVersion(options) {
     }),
   );
 
+  // Discover internal crates under src-tauri/crates/<name>/ up front so their
+  // lockfile entries can be updated in the same pass as src-tauri/Cargo.lock
+  // and crates/<name>/Cargo.lock (never planning two edits for one file).
+  const internalCrates = discoverInternalCrateManifests(root).map((manifest) => {
+    const text = readFileSync(manifest, "utf8");
+    const name = parseCargoTomlName(text);
+    if (!name) throw new Error(`${rel(manifest)} has no [package] name`);
+    return { manifest, name };
+  });
+
   // 3. src-tauri/Cargo.toml & src-tauri/Cargo.lock
   plan(sources.cargoTomlPath, (src) => rewriteCargoTomlVersion(src, version));
-  plan(sources.cargoLockPath, (src) => rewriteCargoLockVersion(src, CRATE_NAME, version));
+  plan(sources.cargoLockPath, (src) => {
+    let next = rewriteCargoLockVersion(src, CRATE_NAME, version);
+    for (const crate of internalCrates) {
+      if (parseCargoLockVersion(next, crate.name) !== null) {
+        next = rewriteCargoLockVersion(next, crate.name, version);
+      }
+    }
+    return next;
+  });
 
   // 4. Companion crates under crates/<name>/ that track the app version: their
   // Cargo.lock records the app crate, or they are named in APP_VERSIONED_CRATES
@@ -371,8 +444,49 @@ export function bumpReleaseVersion(options) {
       if (companionName && companionName !== CRATE_NAME && parseCargoLockVersion(next, companionName) !== null) {
         next = rewriteCargoLockVersion(next, companionName, version);
       }
+      for (const crate of internalCrates) {
+        if (parseCargoLockVersion(next, crate.name) !== null) {
+          next = rewriteCargoLockVersion(next, crate.name, version);
+        }
+      }
       return next;
     });
+  }
+
+  // 4b. Internal crates under src-tauri/crates/<name>/ (manifest + own/fuzz Cargo.lock)
+  for (const crate of internalCrates) {
+    plan(crate.manifest, (src) => rewriteCargoTomlVersion(src, version));
+    const ownLock = path.join(path.dirname(crate.manifest), "Cargo.lock");
+    if (existsSync(ownLock)) {
+      plan(ownLock, (src) =>
+        parseCargoLockVersion(src, crate.name) !== null ? rewriteCargoLockVersion(src, crate.name, version) : src,
+      );
+    }
+    const fuzzLock = path.join(path.dirname(crate.manifest), "fuzz", "Cargo.lock");
+    if (existsSync(fuzzLock)) {
+      plan(fuzzLock, (src) =>
+        parseCargoLockVersion(src, crate.name) !== null ? rewriteCargoLockVersion(src, crate.name, version) : src,
+      );
+    }
+  }
+
+  // 4c. Workspace JS packages (`apps/*/package.json`, `packages/*/package.json`),
+  // `apps/mobile/app.config.ts`, and numeric iOS Info.plist `CFBundleShortVersionString`
+  for (const manifest of discoverWorkspacePackageManifests(root)) {
+    plan(manifest, (src) =>
+      rewriteJson(src, (doc) => {
+        doc.version = version;
+      }),
+    );
+  }
+  const mobileAppConfig = path.join(root, MOBILE_APP_CONFIG_PATH);
+  if (existsSync(mobileAppConfig)) {
+    plan(mobileAppConfig, (src) => rewriteMobileAppConfigVersion(src, version));
+  }
+  const iosPlist = path.join(root, IOS_NSE_INFO_PLIST_PATH);
+  const expectedIosShort = iosShortVersion(version);
+  if (existsSync(iosPlist) && expectedIosShort !== null) {
+    plan(iosPlist, (src) => rewriteIosShortVersion(src, expectedIosShort));
   }
 
   // 5. Discovered plugin manifests under plugins/<name>/
@@ -426,10 +540,57 @@ export function bumpReleaseVersion(options) {
     );
   }
 
-  // 7. Optional CHANGELOG.md promotion
+  // 7. Optional CHANGELOG.md promotion + automated release notes & README channel sync
+  /** @type {string[]} */
+  const changesetsToConsume = [];
   if (doPromote) {
     const changelogPath = path.join(root, "CHANGELOG.md");
-    plan(changelogPath, (src) => promoteChangelog(src, version, date));
+    const hasChangesetsConfig = existsSync(path.join(root, ".changesets", "config.json"));
+    let promotedChangelog = "";
+    if (hasChangesetsConfig) {
+      const config = loadConfig(root);
+      const entries = readChangesets(root);
+      for (const entry of entries) changesetsToConsume.push(path.join(root, entry.file));
+      plan(changelogPath, (src) => {
+        promotedChangelog = buildPromotedChangelog({
+          markdown: src,
+          config,
+          version,
+          date,
+          entries,
+        });
+        return promotedChangelog;
+      });
+      const notes = extractNotes(promotedChangelog, version);
+      const { abs: releaseNotesAbs } = resolveReleaseNotesPath(root, config, version);
+      const existingNotes = existsSync(releaseNotesAbs) ? readFileSync(releaseNotesAbs, "utf8") : null;
+      if (existingNotes === null || existingNotes.includes(RELEASE_NOTES_HEADER_START)) {
+        const afterNotes = renderReleaseNotesDoc({
+          existing: existingNotes,
+          config,
+          version,
+          date,
+          changelogBody: notes.found ? notes.body : "",
+        });
+        edits.push({
+          file: releaseNotesAbs,
+          rel: rel(releaseNotesAbs),
+          before: existingNotes ?? "",
+          after: afterNotes,
+        });
+      }
+      if (config.updateReadmeChannel) {
+        const readmePath = path.join(root, "README.md");
+        if (existsSync(readmePath)) {
+          const readmeSrc = readFileSync(readmePath, "utf8");
+          if (readmeSrc.includes(README_CHANNEL_START)) {
+            plan(readmePath, (src) => renderReadme({ readme: src, config, version, date }));
+          }
+        }
+      }
+    } else {
+      plan(changelogPath, (src) => promoteChangelog(src, version, date));
+    }
   }
 
   const updated = edits.filter((e) => e.before !== e.after).map((e) => e.rel);
@@ -458,6 +619,10 @@ export function bumpReleaseVersion(options) {
     if (!check.ok) {
       rollbackEdits(applied);
       violations.push(...check.violations);
+    } else if (changesetsToConsume.length > 0) {
+      for (const file of changesetsToConsume) {
+        if (existsSync(file)) unlinkSync(file);
+      }
     }
   }
 
