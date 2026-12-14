@@ -1,0 +1,102 @@
+name: PR Symbol Gate
+
+on:
+  pull_request:
+    branches: [main, master, develop]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: advisory or enforce"
+        required: false
+        default: advisory
+        type: choice
+        options:
+          - advisory
+          - enforce
+      max_peers:
+        description: "Maximum number of concurrent open pull requests to compare"
+        required: false
+        default: "20"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  symbol-gate:
+    name: PR Symbol Collision Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve Gate Mode and Peer Open PR Refs
+        id: peers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          DISPATCH_MAX_PEERS: ${{ inputs.max_peers }}
+          VAR_MODE: ${{ vars.PR_SYMBOL_GATE_MODE }}
+          CURRENT_PR: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          MODE="${DISPATCH_MODE:-${VAR_MODE:-advisory}}"
+          case "$MODE" in
+            advisory|enforce|off) ;;
+            *)
+              echo "::error::PR Symbol Gate: invalid mode '$MODE' (expected advisory, enforce, or off)"
+              exit 2
+              ;;
+          esac
+
+          MAX_PEERS="${DISPATCH_MAX_PEERS:-20}"
+          if ! [[ "$MAX_PEERS" =~ ^[1-9][0-9]*$ ]]; then
+            MAX_PEERS="20"
+          fi
+
+          PEER_REFS=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$CURRENT_PR" ]; then
+            PEER_NUMS="$(gh pr list --repo "$REPO_FULL" --state open --base "$BASE_REF" --limit "$((MAX_PEERS + 1))" --json number --jq ".[] | select(.number != ${CURRENT_PR}) | .number" | head -n "$MAX_PEERS" || true)"
+            REFS_ARR=()
+            for pr_num in $PEER_NUMS; do
+              if git -c http.extraheader="AUTHORIZATION: bearer ${GH_TOKEN}" fetch --no-tags --depth=1 origin "refs/pull/${pr_num}/head:refs/peers/pr-${pr_num}" >/dev/null 2>&1; then
+                REFS_ARR+=("refs/peers/pr-${pr_num}")
+              fi
+            done
+            if [ "${#REFS_ARR[@]}" -gt 0 ]; then
+              PEER_REFS="$(IFS=,; echo "${REFS_ARR[*]}")"
+            fi
+          fi
+
+          {
+            echo "mode=$MODE"
+            echo "max_peers=$MAX_PEERS"
+            echo "peer_refs=$PEER_REFS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run DevCouncil PR Symbol Gate
+        if: ${{ github.event_name == 'pull_request' && steps.peers.outputs.mode != 'off' }}
+        uses: bharathvbcr/DevCouncil@50c59247868fa3ffa0a9958ffefe97ce8e29e918 # devmap-pin
+        with:
+          mode: ${{ steps.peers.outputs.mode }}
+          peer-refs: ${{ steps.peers.outputs.peer_refs }}
+          max-peers: ${{ steps.peers.outputs.max_peers }}
+          post-comment: "false"
+          post-status: "false"
+          upload-sarif: "false"

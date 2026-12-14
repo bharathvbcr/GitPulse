@@ -144,6 +144,7 @@ SUBCOMMANDS:
 
     radar                Run 3-layer collision radar (claims + 1-hop CSR semantic + ODB merge-tree)
       --repo <path>      Repository checkout path (required)
+      --fail-on <level>  Exit 1 when collisions meet threshold: none (default), file, symbol, claim, or merge (exit 3 on incomplete scan when active)
 
     verify               Run the 6-point branch integration verification algorithm
       --repo <path>      Repository checkout path (required)
@@ -204,6 +205,40 @@ SUBCOMMANDS:
     ref-inventory        Read-only inventory of non-standard ref namespaces (refs/backup, refs/gitpulse, etc.)
       --repo <path>      Repository checkout path (required)
 ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadarFailOn {
+    None,
+    File,
+    Symbol,
+    Claim,
+    Merge,
+}
+
+impl RadarFailOn {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "file" => Ok(Self::File),
+            "symbol" => Ok(Self::Symbol),
+            "claim" => Ok(Self::Claim),
+            "merge" => Ok(Self::Merge),
+            other => Err(format!(
+                "invalid --fail-on {other:?} (expected none, file, symbol, claim, or merge)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::File => "file",
+            Self::Symbol => "symbol",
+            Self::Claim => "claim",
+            Self::Merge => "merge",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliDevmapMode {
@@ -315,6 +350,7 @@ enum Subcommand {
     },
     Radar {
         repo: String,
+        fail_on: RadarFailOn,
     },
     Verify {
         repo: String,
@@ -764,16 +800,27 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
         }
         "radar" => {
             let mut repo = None;
+            let mut fail_on = RadarFailOn::None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                let arg = rest[i].as_str();
+                match arg {
                     "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--fail-on" => {
+                        let raw = take_val(rest, &mut i, "--fail-on").map_err(map_err)?;
+                        fail_on = RadarFailOn::parse(&raw).map_err(map_err)?;
+                    }
+                    _ if arg.starts_with("--fail-on=") => {
+                        let raw = &arg["--fail-on=".len()..];
+                        fail_on = RadarFailOn::parse(raw).map_err(map_err)?;
+                    }
                     other => return Err((json_mode, format!("unknown flag for radar: {other}"))),
                 }
                 i += 1;
             }
             Subcommand::Radar {
                 repo: require_flag(repo, "--repo", "radar").map_err(map_err)?,
+                fail_on,
             }
         }
         "verify" => {
@@ -1750,14 +1797,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inbox": inbox,
             }))
         }
-        Subcommand::Radar { repo } => {
+        Subcommand::Radar { repo, fail_on } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "radar": radar,
-            }))
+            Ok(evaluate_radar_response(fail_on, radar))
         }
         Subcommand::Verify {
             repo,
@@ -2601,6 +2645,78 @@ fn emit_error(json_mode: bool, error: &str) {
 /// current; the same number waylode-mcp gives an answer that says it is incomplete.
 const EXIT_INCOMPLETE: i32 = 3;
 
+fn evaluate_radar_response(
+    fail_on: RadarFailOn,
+    radar: waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+) -> Value {
+    if fail_on == RadarFailOn::None {
+        return json!({
+            "ok": true,
+            "radar": radar,
+        });
+    }
+
+    let claim_count = radar.claim_conflicts.len();
+    let semantic_count = radar.semantic_conflicts.len();
+    let merge_count = radar
+        .odb_merge_conflicts
+        .iter()
+        .filter(|c| c.state == "conflict")
+        .count();
+    let odb_unknown = radar
+        .odb_merge_conflicts
+        .iter()
+        .any(|c| c.state == "unknown");
+
+    let threshold_met = match fail_on {
+        RadarFailOn::None => false,
+        RadarFailOn::File => claim_count > 0 || semantic_count > 0 || merge_count > 0,
+        RadarFailOn::Symbol => semantic_count > 0 || merge_count > 0,
+        RadarFailOn::Claim => claim_count > 0,
+        RadarFailOn::Merge => merge_count > 0,
+    };
+    let incomplete = radar.worktrees_unscanned > 0
+        || radar.truncated
+        || !radar.scan_errors.is_empty()
+        || odb_unknown;
+
+    if threshold_met {
+        json!({
+            "ok": false,
+            "incomplete": false,
+            "fail_on": fail_on.as_str(),
+            "error": format!(
+                "radar collision threshold `{}` met (claims={}, semantic={}, merges={})",
+                fail_on.as_str(),
+                claim_count,
+                semantic_count,
+                merge_count
+            ),
+            "radar": radar,
+        })
+    } else if incomplete {
+        json!({
+            "ok": false,
+            "incomplete": true,
+            "fail_on": fail_on.as_str(),
+            "error": format!(
+                "radar scan incomplete (unscanned={}, truncated={}, errors={})",
+                radar.worktrees_unscanned,
+                radar.truncated,
+                radar.scan_errors.len()
+            ),
+            "radar": radar,
+        })
+    } else {
+        json!({
+            "ok": true,
+            "incomplete": false,
+            "fail_on": fail_on.as_str(),
+            "radar": radar,
+        })
+    }
+}
+
 fn main() {
     waylode_lib::engine::process::run_process_as_background();
     waylode_lib::engine::process::run_process_awaiting_background_budget();
@@ -2654,7 +2770,9 @@ fn main() {
             // is "done but incomplete" (exit 3, as in gitpulse-mcp); any other
             // `ok: false` is a failure (exit 1).
             let succeeded = val["ok"] != json!(false);
-            let incomplete = !succeeded && val["devmap_refresh"]["index_current"] == json!(false);
+            let incomplete = !succeeded
+                && (val["devmap_refresh"]["index_current"] == json!(false)
+                    || val["incomplete"] == json!(true));
             if !succeeded {
                 if let Some(error) = val["error"].as_str() {
                     let mut err = io::stderr().lock();
@@ -3332,5 +3450,129 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_handles_radar_fail_on_default_and_explicit_levels() {
+        assert_eq!(
+            parse_cli(&vec_str(&["radar", "--repo", "/tmp/r"])),
+            Ok(Invocation::Command {
+                json: false,
+                cmd: Subcommand::Radar {
+                    repo: "/tmp/r".to_string(),
+                    fail_on: RadarFailOn::None,
+                },
+            })
+        );
+        assert_eq!(
+            parse_cli(&vec_str(&[
+                "radar",
+                "--repo",
+                "/tmp/r",
+                "--fail-on",
+                "symbol"
+            ])),
+            Ok(Invocation::Command {
+                json: false,
+                cmd: Subcommand::Radar {
+                    repo: "/tmp/r".to_string(),
+                    fail_on: RadarFailOn::Symbol,
+                },
+            })
+        );
+        assert_eq!(
+            parse_cli(&vec_str(&["radar", "--repo", "/tmp/r", "--fail-on=merge"])),
+            Ok(Invocation::Command {
+                json: false,
+                cmd: Subcommand::Radar {
+                    repo: "/tmp/r".to_string(),
+                    fail_on: RadarFailOn::Merge,
+                },
+            })
+        );
+        assert!(parse_cli(&vec_str(&[
+            "radar",
+            "--repo",
+            "/tmp/r",
+            "--fail-on",
+            "bogus"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn evaluate_radar_response_maps_thresholds_and_incomplete_scans() {
+        use waylode_lib::engine::agent_bus::{
+            OdbPairConflict, ParallelAgentRadarReport, RadarScanError, SemanticLaneConflict,
+        };
+
+        let base = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 2,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+
+        // Default none -> always ok: true even with scan errors.
+        let mut with_err = base.clone();
+        with_err.scan_errors.push(RadarScanError {
+            worktree: "/tmp/wt".into(),
+            error: "boom".into(),
+        });
+        assert_eq!(
+            evaluate_radar_response(RadarFailOn::None, with_err.clone())["ok"],
+            json!(true)
+        );
+
+        // Active fail-on with scan errors -> ok: false, incomplete: true (EXIT_INCOMPLETE = 3).
+        let inc = evaluate_radar_response(RadarFailOn::Symbol, with_err);
+        assert_eq!(inc["ok"], json!(false));
+        assert_eq!(inc["incomplete"], json!(true));
+
+        // Active fail-on symbol with semantic conflict -> ok: false, incomplete: false (exit 1).
+        let mut sem = base.clone();
+        sem.semantic_conflicts.push(SemanticLaneConflict {
+            worktree_a: "/a".into(),
+            branch_a: Some("a".into()),
+            worktree_b: "/b".into(),
+            branch_b: Some("b".into()),
+            relation: "same_csr_node".into(),
+            direct_dirty_node_overlap: 1,
+            caller_callee_linked_nodes: 0,
+        });
+        let sem_res = evaluate_radar_response(RadarFailOn::Symbol, sem.clone());
+        assert_eq!(sem_res["ok"], json!(false));
+        assert_eq!(sem_res["incomplete"], json!(false));
+        assert_eq!(
+            evaluate_radar_response(RadarFailOn::Merge, sem)["ok"],
+            json!(true)
+        );
+
+        // Merge conflict triggers both --fail-on merge and --fail-on symbol.
+        let mut merge = base;
+        merge.odb_merge_conflicts.push(OdbPairConflict {
+            worktree_a: "/a".into(),
+            branch_a: Some("a".into()),
+            worktree_b: "/b".into(),
+            branch_b: Some("b".into()),
+            state: "conflict".into(),
+            paths: vec!["src/lib.rs".into()],
+            paths_total: 1,
+            reason: None,
+        });
+        assert_eq!(
+            evaluate_radar_response(RadarFailOn::Merge, merge.clone())["ok"],
+            json!(false)
+        );
+        assert_eq!(
+            evaluate_radar_response(RadarFailOn::Symbol, merge)["ok"],
+            json!(false)
+        );
     }
 }

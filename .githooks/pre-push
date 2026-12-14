@@ -101,13 +101,56 @@ $(printf '%s\n' "$listing" | head -20 | sed 's/^/        /')$([ "$count" -gt 20 
   fi
 }
 
+collisions_checked=0
+
+# Checks sibling worktree/lane collisions on non-tag branch pushes using
+# `waylode collisions` (or `waylode-worktree radar` as fallback). Plain-Git
+# contributors without either binary receive a single stderr warning and exit 0.
+check_collisions() {
+  if [ "${WAYLODE_SKIP_COLLISIONS:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ "$collisions_checked" -eq 1 ]; then
+    return 0
+  fi
+  collisions_checked=1
+
+  local cmd_name=""
+  local -a cmd=()
+  if command -v waylode >/dev/null 2>&1; then
+    cmd_name="waylode collisions"
+    cmd=(waylode collisions --fail-on symbol --repo "$repo_root")
+  elif command -v waylode-worktree >/dev/null 2>&1; then
+    cmd_name="waylode-worktree radar"
+    cmd=(waylode-worktree radar --fail-on symbol --repo "$repo_root")
+  else
+    echo "pre-push: warning: waylode/waylode-worktree not found on PATH; skipping collision check." >&2
+    return 0
+  fi
+
+  local out code=0
+  out=$("${cmd[@]}" 2>&1) || code=$?
+  if [ "$code" -ne 0 ]; then
+    fail "$cmd_name failed (exit $code) for repository $repo_root:
+$(printf '%s\n' "$out" | head -40 | sed 's/^/        /')
+        Resolve overlapping symbol/lane edits before pushing, or bypass deliberately with:
+          git push --no-verify
+        or skip only the collision check with:
+          WAYLODE_SKIP_COLLISIONS=1 git push"
+  fi
+}
+
 while read -r local_ref local_sha _remote_ref remote_sha; do
   # A deletion pushes the zero oid; there is nothing to build.
   [ "$local_sha" = "$zero" ] && continue
   check_identities "$local_ref" "$local_sha" "$remote_sha"
   case "$local_ref" in
     refs/tags/v*) ;;
-    *) continue ;;
+    refs/tags/*) continue ;;
+    *)
+      check_collisions
+      continue
+      ;;
   esac
 
   tag=${local_ref#refs/tags/}

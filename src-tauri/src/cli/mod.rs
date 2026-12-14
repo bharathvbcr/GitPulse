@@ -1,5 +1,6 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `collisions`).
 
+pub mod collisions;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
@@ -28,6 +29,12 @@ pub enum CliCommand {
     Daemon {
         serve_stdio: bool,
         repo: Option<String>,
+    },
+    Collisions {
+        repo: Option<String>,
+        base: Option<String>,
+        json: bool,
+        fail_on: collisions::CollisionFailOn,
     },
     Help(&'static str),
 }
@@ -79,6 +86,26 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const COLLISIONS_USAGE: &str = "\
+waylode collisions — Detect file, symbol, claim, and merge collisions across worktrees
+
+USAGE:
+    waylode collisions [--repo <path>] [--base <ref>] [--json] [--fail-on <none|file|symbol|claim|merge>]
+
+OPTIONS:
+    --repo <path>        Repository path (defaults to current git checkout)
+    --base <ref>         Optional base ref for comparison context
+    --json               Emit machine-readable JSON
+    --fail-on <level>    Exit 1 when collisions meet threshold: none, file, symbol (default), claim, or merge
+    -h, --help           Print this help message
+
+EXIT CODES:
+    0   Clean (or --fail-on none)
+    1   Active collision meets or exceeds --fail-on threshold
+    2   Invalid CLI usage
+    3   Incomplete scan (worktree error, stale DevMap index, or truncated radar)
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -99,6 +126,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "collisions" => Some(parse_collisions(rest)),
         _ => None,
     }
 }
@@ -218,6 +246,78 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     Ok(CliCommand::Daemon { serve_stdio, repo })
 }
 
+fn parse_collisions(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut repo: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut json = false;
+    let mut fail_on = collisions::CollisionFailOn::Symbol;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode collisions`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(COLLISIONS_USAGE)),
+            "--json" => json = true,
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--repo` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--repo=") => {
+                let val = &arg["--repo=".len()..];
+                if val.is_empty() {
+                    return Err("`--repo=` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+            }
+            "--base" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--base` requires a ref argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--base` requires a non-empty ref".to_string());
+                }
+                base = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--base=") => {
+                let val = &arg["--base=".len()..];
+                if val.is_empty() {
+                    return Err("`--base=` requires a non-empty ref".to_string());
+                }
+                base = Some(val.to_string());
+            }
+            "--fail-on" => {
+                let val = args.get(i + 1).and_then(|v| v.to_str()).ok_or_else(|| {
+                    "`--fail-on` requires a level (none, file, symbol, claim, or merge)".to_string()
+                })?;
+                fail_on = collisions::CollisionFailOn::parse(val)?;
+                i += 1;
+            }
+            _ if arg.starts_with("--fail-on=") => {
+                let val = &arg["--fail-on=".len()..];
+                fail_on = collisions::CollisionFailOn::parse(val)?;
+            }
+            other => return Err(format!("unknown option `{other}` for `waylode collisions`")),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Collisions {
+        repo,
+        base,
+        json,
+        fail_on,
+    })
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     match cmd {
@@ -231,6 +331,12 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Collisions {
+            repo,
+            base,
+            json,
+            fail_on,
+        } => collisions::run(repo.as_deref(), base.as_deref(), json, fail_on),
     }
 }
 
@@ -355,6 +461,63 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&os(&["daemon", "--serve-stdio", "--bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_collisions_options() {
+        assert_eq!(
+            parse_args(&os(&["collisions"])),
+            Some(Ok(CliCommand::Collisions {
+                repo: None,
+                base: None,
+                json: false,
+                fail_on: collisions::CollisionFailOn::Symbol,
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "collisions",
+                "--repo",
+                "/tmp/r",
+                "--base",
+                "main",
+                "--json",
+                "--fail-on",
+                "file",
+            ])),
+            Some(Ok(CliCommand::Collisions {
+                repo: Some("/tmp/r".into()),
+                base: Some("main".into()),
+                json: true,
+                fail_on: collisions::CollisionFailOn::File,
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "collisions",
+                "--repo=/tmp/r2",
+                "--base=origin/main",
+                "--fail-on=merge",
+            ])),
+            Some(Ok(CliCommand::Collisions {
+                repo: Some("/tmp/r2".into()),
+                base: Some("origin/main".into()),
+                json: false,
+                fail_on: collisions::CollisionFailOn::Merge,
+            }))
+        );
+        assert!(matches!(
+            parse_args(&os(&["collisions", "--help"])),
+            Some(Ok(CliCommand::Help(_)))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["collisions", "--fail-on", "invalid"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["collisions", "--bogus"])),
             Some(Err(_))
         ));
     }

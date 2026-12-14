@@ -1,5 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -135,5 +137,63 @@ describe("pre-push release hook", () => {
       encoding: "utf8",
     });
     expect(result).toBe("");
+  });
+
+  it.skipIf(!hasBash)("skips cleanly with a stderr warning when waylode binaries are absent", () => {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+    const res = spawnSync("bash", [".githooks/pre-push", "origin", "unused-url"], {
+      cwd: REPO_ROOT,
+      input: `refs/heads/feat/test ${head} refs/heads/feat/test ${head}\n`,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: "/usr/bin:/bin",
+        WAYLODE_SKIP_COLLISIONS: "0",
+      },
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("skipping collision check");
+  });
+
+  it.skipIf(!hasBash)("blocks colliding branch push and honors WAYLODE_SKIP_COLLISIONS=1", () => {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+    const fakeBinDir = mkdtempSync(join(tmpdir(), "waylode-hook-bin-"));
+    try {
+      const fakeWaylode = join(fakeBinDir, "waylode");
+      writeFileSync(
+        fakeWaylode,
+        "#!/usr/bin/env bash\necho 'collision: src/lib.rs (SharedSymbol) [foo]' >&2\nexit 1\n",
+        "utf8",
+      );
+      chmodSync(fakeWaylode, 0o755);
+
+      const envWithFake = {
+        ...process.env,
+        PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      };
+
+      const blocked = spawnSync("bash", [".githooks/pre-push", "origin", "unused-url"], {
+        cwd: REPO_ROOT,
+        input: `refs/heads/feat/collide ${head} refs/heads/feat/collide ${head}\n`,
+        encoding: "utf8",
+        env: { ...envWithFake, WAYLODE_SKIP_COLLISIONS: "0" },
+      });
+      expect(blocked.status).toBe(1);
+      expect(blocked.stderr).toContain("SharedSymbol");
+      expect(blocked.stderr).toContain("--no-verify");
+      expect(blocked.stderr).toContain("WAYLODE_SKIP_COLLISIONS=1");
+
+      const bypassed = spawnSync("bash", [".githooks/pre-push", "origin", "unused-url"], {
+        cwd: REPO_ROOT,
+        input: `refs/heads/feat/collide ${head} refs/heads/feat/collide ${head}\n`,
+        encoding: "utf8",
+        env: { ...envWithFake, WAYLODE_SKIP_COLLISIONS: "1" },
+      });
+      expect(bypassed.status).toBe(0);
+      expect(bypassed.stdout).toBe("");
+    } finally {
+      rmSync(fakeBinDir, { recursive: true, force: true });
+    }
   });
 });
