@@ -14,8 +14,11 @@
 //! worktree whose add returned. Two opens of one pull request therefore
 //! cannot tear each other down.
 
+use super::forge::{
+    configured_self_hosted_gitlab_hosts, pick_forge_remote, provider_for, ForgeKind, ForgeRepoRef,
+};
 use super::{
-    bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli,
+    bounded_error, forge_pr_fetch_refspec, gh_repo_flags, gh_unavailable_reason, probe_gh_cli,
     GitHubRepoRef,
 };
 use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
@@ -198,20 +201,27 @@ pub fn open_pull_request_worktree(
             "Invalid pull request number",
         ));
     }
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(refused(PrWorktreeRefusalCode::GhMissing, reason));
-    }
 
     let repo = validate_repo(repo_path).map_err(PrWorktreeError::Command)?;
     let repo_key = utf8_path(&repo, "repository path")?;
+    let is_non_github_forge = super::forge::discover_named_forge_remote(repo_path)
+        .ok()
+        .flatten()
+        .is_some_and(|named| named.repo.kind != ForgeKind::GitHub);
+    if !is_non_github_forge {
+        if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+            return Err(refused(PrWorktreeRefusalCode::GhMissing, reason));
+        }
+    }
     let remote_text = judged_git(&repo, &repo_key, &["remote", "-v"], gate).map_err(step_error)?;
-    let named = pick_named_github_remote(&remote_text).ok_or_else(|| {
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    let named = pick_forge_remote(&remote_text, &extra_hosts).ok_or_else(|| {
         refused(
             PrWorktreeRefusalCode::FetchFailed,
             "No GitHub remote configured",
         )
     })?;
-    fetchable_remote_name(&named.name)?;
+    fetchable_remote_name(&named.remote_name)?;
 
     let branch = format!("pr/{number}");
     validate_ref_name(&branch).map_err(PrWorktreeError::Command)?;
@@ -243,8 +253,8 @@ pub fn open_pull_request_worktree(
         return reuse_worktree(
             &repo,
             &repo_key,
-            &named.name,
-            &named.github,
+            &named.remote_name,
+            &named.repo,
             number,
             &branch,
             path,
@@ -252,7 +262,16 @@ pub fn open_pull_request_worktree(
         );
     }
 
-    let view = view_pull_request(&repo, &repo_key, &named.github, number, gate)?;
+    let view = view_pull_request(&repo, &repo_key, &named.repo, number, gate)?;
+    let (remote_ref, _) =
+        forge_pr_fetch_refspec(named.repo.kind, number, Some(&view.head_ref_name)).map_err(
+            |err| {
+                refused(
+                    PrWorktreeRefusalCode::FetchFailed,
+                    format!("Could not resolve pull request ref: {}", err.into_message()),
+                )
+            },
+        )?;
     let mut attempt = Attempt {
         repo: repo.clone(),
         repo_key: repo_key.clone(),
@@ -265,8 +284,8 @@ pub fn open_pull_request_worktree(
     };
     create_worktree(
         &mut attempt,
-        &named.name,
-        number,
+        &named.remote_name,
+        &remote_ref,
         &view,
         cow_caches,
         run_hooks,
@@ -304,7 +323,7 @@ fn pull_request_open_lock(main_checkout: &Path, number: u64) -> Arc<Mutex<()>> {
 fn create_worktree(
     attempt: &mut Attempt,
     remote_name: &str,
-    number: u64,
+    remote_ref: &str,
     view: &GhPrWorktreeView,
     cow_caches: bool,
     run_hooks: bool,
@@ -319,7 +338,7 @@ fn create_worktree(
     let mut existed = ref_exists(&repo, &repo_key, &branch_ref, gate)?;
     if !existed {
         // `fetch_staging` rolls this call back itself when it fails.
-        fetch_staging(attempt, remote_name, number, gate)?;
+        fetch_staging(attempt, remote_name, remote_ref, gate)?;
         // Create the branch only if it is still absent. A branch somebody
         // else made in the meantime (GitHub's own `git fetch origin
         // pull/N/head:pr/N` recipe makes one at this very commit) is theirs:
@@ -373,7 +392,7 @@ fn create_worktree(
 
     let mut update_error = None;
     if existed {
-        match update_in_worktree(Path::new(&target), &repo_key, remote_name, number, gate) {
+        match update_in_worktree(Path::new(&target), &repo_key, remote_name, remote_ref, gate) {
             Ok(outcome) => update_error = outcome,
             Err(error) => return Err(rollback(attempt, error, gate)),
         }
@@ -486,23 +505,33 @@ fn reuse_worktree(
     repo: &Path,
     repo_key: &str,
     remote_name: &str,
-    github: &GitHubRepoRef,
+    forge_repo: &ForgeRepoRef,
     number: u64,
     branch: &str,
     path: String,
     gate: Gate<'_>,
 ) -> Result<PrWorktreeOpened, PrWorktreeError> {
-    let view = view_pull_request(repo, repo_key, github, number, gate)?;
+    let view = view_pull_request(repo, repo_key, forge_repo, number, gate)?;
+    let (remote_ref, _) =
+        forge_pr_fetch_refspec(forge_repo.kind, number, Some(&view.head_ref_name)).map_err(
+            |err| {
+                refused(
+                    PrWorktreeRefusalCode::FetchFailed,
+                    format!("Could not resolve pull request ref: {}", err.into_message()),
+                )
+            },
+        )?;
     // Update only this worktree. A gate refusal stops here; this worktree
     // already existed, so it is not removed.
-    let update_error = update_in_worktree(Path::new(&path), repo_key, remote_name, number, gate)?;
+    let update_error =
+        update_in_worktree(Path::new(&path), repo_key, remote_name, &remote_ref, gate)?;
     let head_oid = head_oid(repo, repo_key, &format!("refs/heads/{branch}"), gate)?;
     let mut opened = opened_from(path, branch.to_string(), true, head_oid, &view, None);
     opened.update_error = update_error;
     Ok(opened)
 }
 
-/// Fast-forward the branch checked out in `cwd` to `pull/<number>/head`.
+/// Fast-forward the branch checked out in `cwd` to `remote_ref`.
 ///
 /// `Ok(None)` is an update (or nothing to do). `Ok(Some(reason))` is a failed
 /// fetch or a branch that cannot fast-forward; the checked-out tip stays where
@@ -514,14 +543,13 @@ fn update_in_worktree(
     cwd: &Path,
     repo_key: &str,
     remote_name: &str,
-    number: u64,
+    remote_ref: &str,
     gate: Gate<'_>,
 ) -> Result<Option<String>, PrWorktreeError> {
-    let pull = format!("pull/{number}/head");
     match judged_git_network(
         cwd,
         repo_key,
-        &["fetch", "--no-tags", "--", remote_name, &pull],
+        &["fetch", "--no-tags", "--", remote_name, remote_ref],
         gate,
     ) {
         Err(StepError::Gate(message)) => Err(PrWorktreeError::Command(CommandError::plain(message))),
@@ -549,10 +577,10 @@ fn update_in_worktree(
 fn fetch_staging(
     attempt: &mut Attempt,
     remote_name: &str,
-    number: u64,
+    remote_ref: &str,
     gate: Gate<'_>,
 ) -> Result<(), PrWorktreeError> {
-    let spec = format!("+pull/{number}/head:{}", attempt.staging);
+    let spec = format!("+{remote_ref}:{}", attempt.staging);
     // Recorded before the fetch: a fetch that fails after creating the ref
     // must still be cleaned up, and deleting an absent ref is a no-op.
     attempt.fetched_staging = true;
@@ -589,11 +617,43 @@ fn fetch_staging(
 fn view_pull_request(
     repo: &Path,
     repo_key: &str,
-    github: &GitHubRepoRef,
+    forge_repo: &ForgeRepoRef,
     number: u64,
     gate: Gate<'_>,
 ) -> Result<GhPrWorktreeView, PrWorktreeError> {
-    let argv = pr_worktree_view_argv(github, number);
+    if let Some(provider) = provider_for(forge_repo.kind) {
+        let detail = provider
+            .get_pull_request(forge_repo, number)
+            .map_err(|error| {
+                refused(
+                    PrWorktreeRefusalCode::FetchFailed,
+                    format!(
+                        "Could not read the {}: {}",
+                        forge_repo.kind.pr_noun().to_ascii_lowercase(),
+                        bounded_error(error.into_message())
+                    ),
+                )
+            })?;
+        return Ok(GhPrWorktreeView {
+            number: detail.number,
+            is_cross_repository: false,
+            head_ref_name: detail.head_ref,
+            head_repository_owner: if detail.author.is_empty() {
+                None
+            } else {
+                Some(GhPrHeadOwner {
+                    login: detail.author,
+                })
+            },
+        });
+    }
+    let github = forge_repo.to_github_ref().ok_or_else(|| {
+        refused(
+            PrWorktreeRefusalCode::FetchFailed,
+            "No GitHub remote configured",
+        )
+    })?;
+    let argv = pr_worktree_view_argv(&github, number);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     gate(repo_key, &refs)
         .map_err(|message| PrWorktreeError::Command(CommandError::plain(message)))?;

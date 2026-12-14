@@ -39,4 +39,20 @@ describe("pullRequestCreateUrl", () => {
     expect(pullRequestCreateUrl("https://github.com/acme/app", "a...b", "feat")).toBeNull();
     expect(pullRequestCreateUrl("http://github.com/acme/app", "main", "feat")).toBeNull();
   });
+
+  it("builds GitLab merge-request URLs including nested subgroups", () => {
+    expect(
+      pullRequestCreateUrl("https://gitlab.example.com/group/sub/app", "main", "feat/x", "git_lab"),
+    ).toBe(
+      "https://gitlab.example.com/group/sub/app/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=main",
+    );
+  });
+
+  it("builds Bitbucket pull-request URLs", () => {
+    expect(
+      pullRequestCreateUrl("https://bitbucket.org/acme/app", "main", "feat/x", "bitbucket"),
+    ).toBe(
+      "https://bitbucket.org/acme/app/pull-requests/new?source=feat%2Fx&dest=main",
+    );
+  });
 });

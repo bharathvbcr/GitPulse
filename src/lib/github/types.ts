@@ -1,6 +1,21 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type { ForgeKind } from "../forge/client";
 
-export type { ReleaseInfo };
+export type { ForgeKind, ReleaseInfo };
+
+/** Mirrors `ForgeCapabilities` in src-tauri/src/github/mod.rs. */
+export interface ForgeCapabilities {
+  pr_create: boolean;
+  pr_review: boolean;
+  pr_merge: boolean;
+  pr_diff: boolean;
+  issue_create: boolean;
+  pipeline_trigger: boolean;
+  pipeline_retry: boolean;
+  pipeline_cancel: boolean;
+  releases: boolean;
+  security_alerts: boolean;
+}
 
 /**
  * Wire types for GitHub payloads returned by the Tauri commands. These are
@@ -180,6 +195,10 @@ export interface GitHubContextBase {
    * PR-listing parse failure). Empty while everything fetched cleanly.
    */
   warnings?: string[];
+  /** Detected Git forge backend (omitted for legacy payloads, defaulting to GitHub). */
+  forge_kind?: ForgeKind;
+  /** Feature capabilities supported by the detected Git forge. */
+  forge_capabilities?: ForgeCapabilities;
 }
 
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */

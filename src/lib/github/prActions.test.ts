@@ -75,6 +75,37 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("uses Merge Request and GitLab wording when forgeKind is git_lab", () => {
+    const create = describePrAction(
+      { kind: "create", title: "Ship parser", body: "", base: "main", draft: false },
+      "group/repo",
+      { headBranch: "feat/parser", forgeKind: "git_lab" },
+    );
+    expect(create.title).toBe("Open Merge Request");
+    expect(create.message).toContain("Open a merge request from feat/parser into main?");
+    expect(create.message).toContain("published on GitLab (group/repo)");
+    expect(create.message).not.toContain("gh refuses");
+
+    const merge = describePrAction(
+      { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "group/repo",
+      { pr, forgeKind: "git_lab" },
+    );
+    expect(merge.title).toBe("Merge Merge Request");
+    expect(merge.message).toContain("published on GitLab (group/repo)");
+    expect(merge.message).toContain("deleted on GitLab");
+  });
+
+  it("uses Pull Request and Bitbucket wording when forgeKind is bitbucket", () => {
+    const approve = describePrAction(
+      { kind: "review", number: 7, verdict: "approve", body: "LGTM" },
+      "ws/repo",
+      { pr, forgeKind: "bitbucket" },
+    );
+    expect(approve.title).toBe("Approve Pull Request");
+    expect(approve.message).toContain("published on Bitbucket (ws/repo)");
+  });
 });
 
 const opened: PrWorktreeOpened = {

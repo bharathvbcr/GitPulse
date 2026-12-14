@@ -1,4 +1,5 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type { ForgeKind, PrAction, PullRequestDetail } from "./types";
+import { forgeKindLabel, forgePrNoun } from "../forge/client";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -94,7 +95,7 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; forgeKind?: ForgeKind },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
@@ -136,9 +137,9 @@ const METHOD_LABEL = {
 } as const;
 
 /**
- * The confirmation every pull-request action shows before it is sent.
+ * The confirmation every pull/merge-request action shows before it is sent.
  *
- * Each of these is published on GitHub under the person's account and is
+ * Each of these is published on the forge under the person's account and is
  * visible to everyone with access to the repository, which every message
  * says. `slug` names where it lands; `pr` is the detail the reader looked at
  * (for review and merge), so the message can name the exact head commit a
@@ -147,26 +148,33 @@ const METHOD_LABEL = {
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; forgeKind?: ForgeKind },
 ): PrActionConfirmation {
-  const published = `This is published on GitHub (${slug}) under your account.`;
+  const kind: ForgeKind = context.forgeKind ?? "git_hub";
+  const forgeName = forgeKindLabel(kind);
+  const prNoun = forgePrNoun(kind);
+  const prNounLower = prNoun.toLowerCase();
+  const isGitHub = kind === "git_hub";
+  const published = `This is published on ${forgeName} (${slug}) under your account.`;
   switch (action.kind) {
     case "create":
       return {
-        title: "Open Pull Request",
+        title: `Open ${prNoun}`,
         message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
+          `Open ${action.draft ? "a draft" : "a"} ${prNounLower} from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
           `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+          isGitHub
+            ? "Waylode does not push: the branch must already be on GitHub, or gh refuses."
+            : `Waylode does not push: the branch must already be on ${forgeName}, or the request is refused.`,
           published,
         ].join("\n\n"),
-        confirmLabel: "Open Pull Request",
+        confirmLabel: `Open ${prNoun}`,
         destructive: false,
       };
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
       return {
-        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
+        title: action.verdict === "approve" ? `Approve ${prNoun}` : "Submit Review",
         message: [
           `${VERDICT_LABEL[action.verdict]} ${subject}?`,
           action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
@@ -180,16 +188,20 @@ export function describePrAction(
       const pr = context.pr;
       const lines = [
         `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
-        `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
+        isGitHub
+          ? `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`
+          : `Only if its head is still ${shortHash(action.head_oid)} — a newer push refuses the merge rather than merging commits not shown here.`,
       ];
       if (action.delete_branch) {
         lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          isGitHub
+            ? `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`
+            : `The source branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on ${forgeName}.`,
         );
       }
       lines.push(`${published} A merge cannot be undone from here.`);
       return {
-        title: "Merge Pull Request",
+        title: `Merge ${prNoun}`,
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,

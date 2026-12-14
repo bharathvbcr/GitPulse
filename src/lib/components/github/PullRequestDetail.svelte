@@ -22,7 +22,8 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type { ForgeKind, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { forgeKindLabel, forgePrNoun } from "../../forge/client";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -44,6 +45,7 @@
     repoPath,
     number,
     slug,
+    forgeKind = "git_hub",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +55,7 @@
     repoPath: string;
     number: number;
     slug: string;
+    forgeKind?: ForgeKind;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -69,6 +72,10 @@
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
   } = $props();
+
+  const forgeLabel = $derived(forgeKindLabel(forgeKind));
+  const prNoun = $derived(forgePrNoun(forgeKind));
+  const prNounLower = $derived(prNoun.toLowerCase());
 
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
@@ -116,7 +123,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail, forgeKind });
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -138,7 +145,7 @@
     actionError = null;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      onCheckedOut(withVerdict(result.output || `Checked out ${prNounLower} #${number} in place.`, result.policy));
     } catch (error) {
       actionError = failure("check out", `#${number}`, error);
     } finally {
@@ -279,7 +286,7 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="{prNoun} view">
       <button
         type="button"
         role="tab"
@@ -367,7 +374,7 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
+          emptyMessage={`No textual file changes in this ${prNounLower}.`}
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
@@ -377,7 +384,7 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeLabel} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>

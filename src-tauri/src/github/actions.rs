@@ -10,8 +10,8 @@
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
 use super::{
-    discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
-    GitHubRepoRef, MAX_GH_ERROR_BYTES,
+    forge, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli, GitHubRepoRef,
+    MAX_GH_ERROR_BYTES,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
@@ -273,21 +273,114 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
     Ok(output.stdout_text().trim().to_string())
 }
 
-/// Loads the workflow list for the opened repository, degrading exactly like
-/// [`super::load_github_context`] does: every preventing condition comes back
-/// as an unavailable report with an explicit reason, never as "no workflows".
+/// Builds a policy-gate argv for triggering a non-GitHub forge pipeline.
+pub fn forge_trigger_pipeline_argv(
+    remote: &forge::ForgeRepoRef,
+    selector: &str,
+    r#ref: &str,
+) -> Result<Vec<String>, CommandError> {
+    let selector = validate_workflow_selector(selector)?;
+    validate_ref_name(r#ref)?;
+    let forge_tag = match remote.kind {
+        forge::ForgeKind::GitLab => "gitlab",
+        forge::ForgeKind::Bitbucket => "bitbucket",
+        forge::ForgeKind::GitHub => "github",
+    };
+    Ok(vec![
+        "forge".to_string(),
+        forge_tag.to_string(),
+        "pipeline".to_string(),
+        "trigger".to_string(),
+        selector,
+        "--ref".to_string(),
+        r#ref.to_string(),
+        "--repo".to_string(),
+        remote.full_path.clone(),
+    ])
+}
+
+/// Builds a policy-gate argv for retrying a non-GitHub forge pipeline run.
+pub fn forge_retry_pipeline_argv(
+    remote: &forge::ForgeRepoRef,
+    run_id: u64,
+) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let forge_tag = match remote.kind {
+        forge::ForgeKind::GitLab => "gitlab",
+        forge::ForgeKind::Bitbucket => "bitbucket",
+        forge::ForgeKind::GitHub => "github",
+    };
+    Ok(vec![
+        "forge".to_string(),
+        forge_tag.to_string(),
+        "pipeline".to_string(),
+        "retry".to_string(),
+        run_id.to_string(),
+        "--repo".to_string(),
+        remote.full_path.clone(),
+    ])
+}
+
+/// Builds a policy-gate argv for canceling a non-GitHub forge pipeline run.
+pub fn forge_cancel_pipeline_argv(
+    remote: &forge::ForgeRepoRef,
+    run_id: u64,
+) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let forge_tag = match remote.kind {
+        forge::ForgeKind::GitLab => "gitlab",
+        forge::ForgeKind::Bitbucket => "bitbucket",
+        forge::ForgeKind::GitHub => "github",
+    };
+    Ok(vec![
+        "forge".to_string(),
+        forge_tag.to_string(),
+        "pipeline".to_string(),
+        "cancel".to_string(),
+        run_id.to_string(),
+        "--repo".to_string(),
+        remote.full_path.clone(),
+    ])
+}
+
+/// Loads the workflow or pipeline list for the opened repository across GitHub,
+/// GitLab, and Bitbucket, degrading exactly like [`super::load_github_context`] does.
 pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
-    let gh = probe_gh_cli();
-    let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
+    let forge_remote = match forge::discover_forge_remote(repo_path) {
         Ok(Some(r)) => r,
         Ok(None) => {
+            let cli_present = gh_cli_reported_present(&probe_gh_cli());
             return WorkflowsReport::unavailable(
                 cli_present,
-                Some("No GitHub remote configured".into()),
-            )
+                Some("No supported Git forge remote configured".into()),
+            );
         }
-        Err(e) => return WorkflowsReport::unavailable(cli_present, Some(e.into_message())),
+        Err(e) => {
+            let cli_present = gh_cli_reported_present(&probe_gh_cli());
+            return WorkflowsReport::unavailable(cli_present, Some(e.into_message()));
+        }
+    };
+
+    if let Some(provider) = forge::provider_for(forge_remote.kind) {
+        return match provider.list_workflows(&forge_remote) {
+            Ok(workflows) => WorkflowsReport {
+                available: true,
+                cli_present: true,
+                workflows,
+                truncated: false,
+                error: None,
+            },
+            Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
+        };
+    }
+
+    let gh = probe_gh_cli();
+    let cli_present = gh_cli_reported_present(&gh);
+    let Some(remote) = forge_remote.to_github_ref() else {
+        return WorkflowsReport::unavailable(
+            cli_present,
+            Some("No GitHub remote configured".into()),
+        );
     };
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));

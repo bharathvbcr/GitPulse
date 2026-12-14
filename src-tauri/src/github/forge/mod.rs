@@ -10,8 +10,11 @@ pub mod keychain;
 pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
+use crate::github::actions::WorkflowInfo;
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, ForgeCapabilities, GitHubContext, GitHubRepoRef, IssueInfo,
+    PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff, PullRequestInfo,
+    WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -75,6 +78,18 @@ impl ForgeRepoRef {
 
     pub fn slug(&self) -> String {
         self.full_path.clone()
+    }
+
+    /// Converts a GitHub [`ForgeRepoRef`] into a [`GitHubRepoRef`] for `gh` CLI paths.
+    pub fn to_github_ref(&self) -> Option<GitHubRepoRef> {
+        if self.kind != ForgeKind::GitHub {
+            return None;
+        }
+        Some(GitHubRepoRef {
+            host: self.host.clone(),
+            owner: self.owner.clone(),
+            name: self.name.clone(),
+        })
     }
 }
 
@@ -206,6 +221,89 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn get_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        head_branch: &str,
+        base_branch: &str,
+        draft: bool,
+    ) -> Result<String, CommandError>;
+    fn review_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError>;
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<String, CommandError>;
+    fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<String, CommandError>;
+    fn list_workflows(&self, repo: &ForgeRepoRef) -> Result<Vec<WorkflowInfo>, CommandError>;
+    fn trigger_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        workflow: &str,
+        git_ref: &str,
+    ) -> Result<String, CommandError>;
+    fn retry_pipeline(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, CommandError>;
+    fn cancel_pipeline(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, CommandError>;
+}
+
+/// Returns the REST [`ForgeProvider`] implementation for a non-GitHub forge.
+pub fn provider_for(kind: ForgeKind) -> Option<Box<dyn ForgeProvider>> {
+    match kind {
+        ForgeKind::GitLab => Some(Box::new(gitlab::GitLabProvider::new())),
+        ForgeKind::Bitbucket => Some(Box::new(bitbucket::BitbucketProvider::new())),
+        ForgeKind::GitHub => None,
+    }
+}
+
+/// Formats actionable, non-interactive OS Keychain and environment variable setup guidance
+/// when a GitLab or Bitbucket API call fails with HTTP 401/403 or lacks credentials.
+pub fn forge_auth_guidance(kind: ForgeKind, host: &str, status: Option<u16>) -> String {
+    let (label, service, env_hint) = match kind {
+        ForgeKind::GitLab => (
+            "GitLab",
+            gitlab::GITLAB_KEYCHAIN_SERVICE,
+            "GITLAB_TOKEN or GL_TOKEN",
+        ),
+        ForgeKind::Bitbucket => (
+            "Bitbucket",
+            bitbucket::BITBUCKET_KEYCHAIN_SERVICE,
+            "BITBUCKET_TOKEN or BITBUCKET_APP_PASSWORD",
+        ),
+        ForgeKind::GitHub => return "GitHub authentication required (run `gh auth login`).".into(),
+    };
+    let status_part = status
+        .map(|code| format!(" (HTTP {code})"))
+        .unwrap_or_default();
+    format!(
+        "{label} authentication required for {host}{status_part}. Store a token in your OS Keychain under service '{service}' (account '{host}') or set {env_hint}."
+    )
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -372,43 +470,49 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
         .collect()
 }
 
-/// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
-pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+/// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket)
+/// along with its Git remote name (e.g. `origin`).
+pub fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    Ok(pick_forge_remote(&stdout, &extra_hosts))
+}
+
+/// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
+pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
 pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
-    let provider: Box<dyn ForgeProvider> = match repo.kind {
-        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
-        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
-        ForgeKind::GitHub => {
-            return GitHubContext {
-                available: false,
-                cli_present: false,
-                host: repo.host.clone(),
-                owner: repo.owner.clone(),
-                repo: repo.name.clone(),
-                html_url: repo.html_url(),
-                pull_requests: Vec::new(),
-                prs_truncated: false,
-                prs_error: None,
-                issues: Vec::new(),
-                issues_truncated: false,
-                issues_error: None,
-                workflow_runs: Vec::new(),
-                runs_error: None,
-                runs_truncated: false,
-                releases: Vec::new(),
-                releases_truncated: false,
-                releases_error: None,
-                error: Some("Use GitHub provider for GitHub remotes".to_string()),
-                warnings: Vec::new(),
-            };
-        }
+    let Some(provider) = provider_for(repo.kind) else {
+        return GitHubContext {
+            available: false,
+            cli_present: false,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            html_url: repo.html_url(),
+            pull_requests: Vec::new(),
+            prs_truncated: false,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            issues_error: None,
+            workflow_runs: Vec::new(),
+            runs_error: None,
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_error: None,
+            error: Some("Use GitHub provider for GitHub remotes".to_string()),
+            warnings: Vec::new(),
+            forge_kind: Some(repo.kind),
+            forge_capabilities: Some(ForgeCapabilities::for_kind(repo.kind)),
+        };
     };
 
     let mut warnings = Vec::new();
@@ -465,6 +569,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         releases_error: None,
         error: top_error,
         warnings,
+        forge_kind: Some(repo.kind),
+        forge_capabilities: Some(ForgeCapabilities::for_kind(repo.kind)),
     }
 }
 
@@ -612,9 +718,13 @@ pub(crate) fn forge_http_request(
 ) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let has_accept = headers
+        .iter()
+        .any(|(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    let mut req = client.request(method, url);
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;

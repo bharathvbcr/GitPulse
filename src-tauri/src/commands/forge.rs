@@ -32,6 +32,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             releases_error: None,
             releases_truncated: false,
             warnings: Vec::new(),
+            forge_kind: None,
+            forge_capabilities: None,
         })
 }
 
@@ -111,12 +113,18 @@ pub async fn cmd_github_create_issue(
     labels: Vec<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // Validate before anything external runs, then judge the exact argv
-        // create_issue executes — built once by the shared `issue_create_argv`
-        // builder (program name included) and consumed by both the gate and
-        // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
-        let remote = discover_github_remote(&repo_path)?
+        let forge_remote = crate::github::forge::discover_forge_remote(&repo_path)?
+            .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+        if let Some(provider) = crate::github::forge::provider_for(forge_remote.kind) {
+            let argv_owned = crate::github::forge_issue_create_argv(&forge_remote, &title);
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = provider.create_issue(&forge_remote, &title, &body, &labels)?;
+            return Ok(Guarded { policy, output });
+        }
+        let remote = forge_remote
+            .to_github_ref()
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -133,11 +141,28 @@ pub async fn cmd_github_checkout_pr(
     number: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // pr_checkout_argv refuses a fabricated number before discovery, so
-        // an invalid request never produces a judged-but-unexecutable line.
-        // One remote discovery feeds both the gate and the executor: the
-        // `--repo` the gate approved is exactly the one gh is pinned to.
-        let remote = discover_github_remote(&repo_path)?
+        let named = crate::github::forge::discover_named_forge_remote(&repo_path)?
+            .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+        if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+            let fold = VerdictFold::default();
+            let output = crate::github::checkout_forge_pull_request_with_gate(
+                &repo_path,
+                &named,
+                number,
+                |argv| {
+                    let verdict = guard(&repo_path, argv).map_err(CommandError::from)?;
+                    fold.record(verdict);
+                    Ok(())
+                },
+            )?;
+            let policy = fold.finish().ok_or_else(|| {
+                CommandError::plain("Checking out the pull request judged no command.")
+            })?;
+            return Ok(Guarded { policy, output });
+        }
+        let remote = named
+            .repo
+            .to_github_ref()
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = pr_checkout_argv(&remote, number)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -207,12 +232,24 @@ pub async fn cmd_github_pr_action(
     action: crate::github::PrAction,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let forge_remote = crate::github::forge::discover_forge_remote(&repo_path)?
+            .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
+        if forge_remote.kind != crate::github::forge::ForgeKind::GitHub {
+            let argv =
+                crate::github::forge_pr_action_argv(&forge_remote, &action, head.as_deref())?;
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output =
+                crate::github::run_forge_pr_action(&forge_remote, &action, head.as_deref())?;
+            return Ok(Guarded { policy, output });
+        }
+        let remote = forge_remote
+            .to_github_ref()
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -247,7 +284,21 @@ pub async fn cmd_github_trigger_workflow(
     git_ref: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
+        let forge_remote = crate::github::forge::discover_forge_remote(&repo_path)?
+            .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+        if let Some(provider) = crate::github::forge::provider_for(forge_remote.kind) {
+            let argv_owned = crate::github::actions::forge_trigger_pipeline_argv(
+                &forge_remote,
+                &workflow,
+                &git_ref,
+            )?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = provider.trigger_pipeline(&forge_remote, &workflow, &git_ref)?;
+            return Ok(Guarded { policy, output });
+        }
+        let remote = forge_remote
+            .to_github_ref()
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned =
             crate::github::actions::trigger_workflow_argv(&remote, &workflow, &git_ref)?;
@@ -260,14 +311,25 @@ pub async fn cmd_github_trigger_workflow(
     .await
 }
 
-/// Re-runs a workflow run (`gh run rerun <id>`), gated like every action.
+/// Re-runs a workflow run (`gh run rerun <id>`) or retries a forge pipeline, gated like every action.
 #[tauri::command(async)]
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
+        let forge_remote = crate::github::forge::discover_forge_remote(&repo_path)?
+            .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+        if let Some(provider) = crate::github::forge::provider_for(forge_remote.kind) {
+            let argv_owned =
+                crate::github::actions::forge_retry_pipeline_argv(&forge_remote, run_id)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = provider.retry_pipeline(&forge_remote, run_id)?;
+            return Ok(Guarded { policy, output });
+        }
+        let remote = forge_remote
+            .to_github_ref()
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -278,14 +340,25 @@ pub async fn cmd_github_rerun_run(
     .await
 }
 
-/// Cancels an in-flight workflow run (`gh run cancel <id>`), gated.
+/// Cancels an in-flight workflow run (`gh run cancel <id>`) or forge pipeline, gated.
 #[tauri::command(async)]
 pub async fn cmd_github_cancel_run(
     repo_path: String,
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
+        let forge_remote = crate::github::forge::discover_forge_remote(&repo_path)?
+            .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+        if let Some(provider) = crate::github::forge::provider_for(forge_remote.kind) {
+            let argv_owned =
+                crate::github::actions::forge_cancel_pipeline_argv(&forge_remote, run_id)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = provider.cancel_pipeline(&forge_remote, run_id)?;
+            return Ok(Guarded { policy, output });
+        }
+        let remote = forge_remote
+            .to_github_ref()
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();

@@ -132,6 +132,64 @@ pub struct ReleaseInfo {
     pub url: String,
 }
 
+/// Feature capabilities supported by the detected Git forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCapabilities {
+    pub pr_create: bool,
+    pub pr_review: bool,
+    pub pr_merge: bool,
+    pub pr_diff: bool,
+    pub issue_create: bool,
+    pub pipeline_trigger: bool,
+    pub pipeline_retry: bool,
+    pub pipeline_cancel: bool,
+    pub releases: bool,
+    pub security_alerts: bool,
+}
+
+impl ForgeCapabilities {
+    pub fn for_kind(kind: forge::ForgeKind) -> Self {
+        match kind {
+            forge::ForgeKind::GitHub => Self {
+                pr_create: true,
+                pr_review: true,
+                pr_merge: true,
+                pr_diff: true,
+                issue_create: true,
+                pipeline_trigger: true,
+                pipeline_retry: true,
+                pipeline_cancel: true,
+                releases: true,
+                security_alerts: true,
+            },
+            forge::ForgeKind::GitLab => Self {
+                pr_create: true,
+                pr_review: true,
+                pr_merge: true,
+                pr_diff: true,
+                issue_create: true,
+                pipeline_trigger: true,
+                pipeline_retry: true,
+                pipeline_cancel: true,
+                releases: false,
+                security_alerts: false,
+            },
+            forge::ForgeKind::Bitbucket => Self {
+                pr_create: true,
+                pr_review: true,
+                pr_merge: true,
+                pr_diff: true,
+                issue_create: true,
+                pipeline_trigger: true,
+                pipeline_retry: false,
+                pipeline_cancel: true,
+                releases: false,
+                security_alerts: false,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubContext {
     pub available: bool,
@@ -175,6 +233,14 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Detected forge kind (`git_hub`, `git_lab`, `bitbucket`) when a forge
+    /// remote was discovered. Optional for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_kind: Option<forge::ForgeKind>,
+    /// Feature capabilities supported by the detected forge. Optional for
+    /// backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_capabilities: Option<ForgeCapabilities>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -259,21 +325,58 @@ fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
 }
 
 fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let gh = probe_gh_cli();
-    let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
+    let forge_remote = match forge::discover_forge_remote(repo_path) {
         Ok(Some(remote)) => remote,
         Ok(None) => {
+            let cli_present = gh_cli_reported_present(&probe_gh_cli());
             return GitHubRunsReport::unavailable(
                 cli_present,
                 None,
-                "No GitHub remote configured".to_string(),
+                "No supported Git forge remote configured".to_string(),
             );
         }
         Err(error) => {
-            return GitHubRunsReport::unavailable(cli_present, None, error.into_message())
+            let cli_present = gh_cli_reported_present(&probe_gh_cli());
+            return GitHubRunsReport::unavailable(cli_present, None, error.into_message());
         }
     };
+
+    if let Some(provider) = forge::provider_for(forge_remote.kind) {
+        return match provider.list_pipelines(&forge_remote) {
+            Ok(runs) => GitHubRunsReport {
+                available: true,
+                checked: true,
+                cli_present: true,
+                owner: forge_remote.owner.clone(),
+                repo: forge_remote.name.clone(),
+                runs: runs.into_iter().map(WorkflowRunInfo::from).collect(),
+                truncated: false,
+                error: None,
+                went_red: Vec::new(),
+            },
+            Err(error) => GitHubRunsReport {
+                available: false,
+                checked: false,
+                cli_present: true,
+                owner: forge_remote.owner.clone(),
+                repo: forge_remote.name.clone(),
+                runs: Vec::new(),
+                truncated: false,
+                error: Some(error.into_message()),
+                went_red: Vec::new(),
+            },
+        };
+    }
+
+    let Some(remote) = forge_remote.to_github_ref() else {
+        return GitHubRunsReport::unavailable(
+            false,
+            None,
+            "No supported Git forge remote configured".to_string(),
+        );
+    };
+    let gh = probe_gh_cli();
+    let cli_present = gh_cli_reported_present(&gh);
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
@@ -2196,6 +2299,93 @@ pub fn checkout_pull_request(
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+/// Resolves the Git fetch refspec and local branch name for checking out a non-GitHub
+/// pull/merge request natively via Git.
+pub fn forge_pr_fetch_refspec(
+    kind: forge::ForgeKind,
+    number: u64,
+    head_ref: Option<&str>,
+) -> Result<(String, String), CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    match kind {
+        forge::ForgeKind::GitHub => Ok((format!("pull/{number}/head"), format!("pr/{number}"))),
+        forge::ForgeKind::GitLab => Ok((
+            format!("refs/merge-requests/{number}/head"),
+            format!("mr/{number}"),
+        )),
+        forge::ForgeKind::Bitbucket => {
+            let branch = head_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CommandError::from("Bitbucket pull request has no source branch name")
+                })?;
+            crate::engine::git_writer::validate_ref_name(branch)?;
+            Ok((format!("refs/heads/{branch}"), format!("pr/{number}")))
+        }
+    }
+}
+
+/// Checks out a GitLab MR or Bitbucket PR natively via Git, judging every Git command
+/// through `gate` before running it.
+pub fn checkout_forge_pull_request_with_gate<F>(
+    repo_path: &str,
+    named: &forge::NamedForgeRemote,
+    number: u64,
+    mut gate: F,
+) -> Result<String, CommandError>
+where
+    F: FnMut(&[&str]) -> Result<(), CommandError>,
+{
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    if named.remote_name.is_empty() || named.remote_name.starts_with('-') {
+        return Err(CommandError::from(format!(
+            "The remote name {:?} cannot be fetched from safely",
+            named.remote_name
+        )));
+    }
+    let head_ref = if named.repo.kind == forge::ForgeKind::Bitbucket {
+        let provider = forge::provider_for(named.repo.kind)
+            .ok_or_else(|| CommandError::from("Unsupported forge provider"))?;
+        let detail = provider.get_pull_request(&named.repo, number)?;
+        Some(detail.head_ref)
+    } else {
+        None
+    };
+    let (remote_ref, local_branch) =
+        forge_pr_fetch_refspec(named.repo.kind, number, head_ref.as_deref())?;
+    crate::engine::git_writer::validate_ref_name(&local_branch)?;
+    let refspec = format!("+{remote_ref}:refs/heads/{local_branch}");
+
+    let fetch_argv = [
+        "git",
+        "fetch",
+        "--no-tags",
+        "--",
+        named.remote_name.as_str(),
+        refspec.as_str(),
+    ];
+    gate(&fetch_argv)?;
+    crate::engine::git_cli::git_text_network(&repo, &fetch_argv[1..])
+        .map_err(|e| e.wrap(|m| bounded_error(m.to_string())))?;
+
+    let checkout_argv = ["git", "checkout", local_branch.as_str()];
+    gate(&checkout_argv)?;
+    crate::engine::git_cli::git_text(&repo, &checkout_argv[1..])
+        .map_err(|e| e.wrap(|m| bounded_error(m.to_string())))?;
+
+    Ok(format!(
+        "Checked out {} #{} as {local_branch}.",
+        named.repo.kind.pr_noun(),
+        number
+    ))
+}
+
 /// Unicode bidirectional-override characters: in titles, labels, and bodies
 /// they can visually reorder rendered text around them, so `#12 fixed` or
 /// reviewed code snippets can read as something they are not.
@@ -2217,7 +2407,7 @@ fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool
 
 /// Strips Unicode bidirectional-override/hidden format characters and control
 /// characters from inbound GitHub issue/PR titles.
-fn sanitize_gh_title(title: &str) -> String {
+pub(crate) fn sanitize_gh_title(title: &str) -> String {
     title
         .chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, false))
@@ -2226,7 +2416,7 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
-fn sanitize_gh_body(body: &str) -> String {
+pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
         .collect()
@@ -2235,7 +2425,7 @@ fn sanitize_gh_body(body: &str) -> String {
 /// The title rule every text payload sent to GitHub shares: non-empty, at
 /// most 256 characters, no control characters, no bidi overrides. `subject`
 /// names the thing in the error ("Issue", "Pull request").
-fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
+pub(crate) fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
     let title = title.trim();
     if title.is_empty() {
         return Err(format!("{subject} title must not be empty"));
@@ -2260,7 +2450,7 @@ fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
 /// The body rule every text payload sent to GitHub shares: at most 64 KiB,
 /// no bidi overrides, and no control characters other than the newlines and
 /// tabs markdown uses.
-fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
+pub(crate) fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
     if body.len() > 64 * 1024 {
         return Err(format!("{subject} body exceeds the 64 KiB limit"));
     }
@@ -2910,16 +3100,23 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     })
 }
 
-/// Reads one pull request with `gh pr view`. Read-only, like the listings.
+/// Reads one pull request or merge request across GitHub, GitLab, and Bitbucket.
+/// Read-only, like the listings.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    let forge_remote = forge::discover_forge_remote(repo_path)?
+        .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+    if let Some(provider) = forge::provider_for(forge_remote.kind) {
+        return provider.get_pull_request(&forge_remote, number);
+    }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
+    let remote = forge_remote
+        .to_github_ref()
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
     let number = number.to_string();
     let stdout = run_gh(
@@ -2972,7 +3169,8 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
     }
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
+/// Fetches the unified diff for one pull/merge request across GitHub, GitLab, and Bitbucket.
+/// Read-only.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
@@ -2981,10 +3179,16 @@ pub fn fetch_pull_request_diff(
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    let forge_remote = forge::discover_forge_remote(repo_path)?
+        .ok_or_else(|| "No supported Git forge remote configured".to_string())?;
+    if let Some(provider) = forge::provider_for(forge_remote.kind) {
+        return provider.get_pull_request_diff(&forge_remote, number);
+    }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
+    let remote = forge_remote
+        .to_github_ref()
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
     let num_str = number.to_string();
     let stdout = run_gh(
@@ -3166,12 +3370,169 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+/// Builds a deterministic policy-gate argv for a non-GitHub forge [`PrAction`]
+/// and validates all inputs before execution.
+pub fn forge_pr_action_argv(
+    remote: &forge::ForgeRepoRef,
+    action: &PrAction,
+    head_branch: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
+    let forge_tag = match remote.kind {
+        forge::ForgeKind::GitLab => "gitlab",
+        forge::ForgeKind::Bitbucket => "bitbucket",
+        forge::ForgeKind::GitHub => "github",
+    };
+    let mut args = vec!["forge".to_string(), forge_tag.to_string(), "pr".to_string()];
+    match action {
+        PrAction::Create {
+            title,
+            body,
+            base,
+            draft,
+        } => {
+            validate_gh_title(remote.kind.pr_noun(), title)?;
+            validate_gh_body(remote.kind.pr_noun(), body)?;
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            let head =
+                head_branch.ok_or("A pull request is opened from a branch; HEAD is detached")?;
+            crate::engine::git_writer::validate_ref_name(head)
+                .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+            if head == base {
+                return Err(format!("The head and base branch are both {head}").into());
+            }
+            args.extend([
+                "create".to_string(),
+                "--repo".to_string(),
+                remote.full_path.clone(),
+                "--base".to_string(),
+                base.clone(),
+                "--head".to_string(),
+                head.to_string(),
+                "--title".to_string(),
+                title.trim().to_string(),
+            ]);
+            if *draft {
+                args.push("--draft".to_string());
+            }
+        }
+        PrAction::Review {
+            number,
+            verdict,
+            body,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_gh_body("Review", body)?;
+            if !matches!(verdict, PrReviewVerdict::Approve) && body.trim().is_empty() {
+                return Err("A review that comments or requests changes needs a body".into());
+            }
+            let flag = match verdict {
+                PrReviewVerdict::Approve => "--approve",
+                PrReviewVerdict::RequestChanges => "--request-changes",
+                PrReviewVerdict::Comment => "--comment",
+            };
+            args.extend([
+                "review".to_string(),
+                number.to_string(),
+                flag.to_string(),
+                "--repo".to_string(),
+                remote.full_path.clone(),
+            ]);
+        }
+        PrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            head_oid,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            let oid = head_oid.trim();
+            if !(7..=64).contains(&oid.len()) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("Merge needs the head commit the pull request was reviewed at".into());
+            }
+            let flag = match method {
+                PrMergeMethod::Merge => "--merge",
+                PrMergeMethod::Squash => "--squash",
+                PrMergeMethod::Rebase => "--rebase",
+            };
+            args.extend([
+                "merge".to_string(),
+                number.to_string(),
+                flag.to_string(),
+                "--match-head-commit".to_string(),
+                oid.to_string(),
+                "--repo".to_string(),
+                remote.full_path.clone(),
+            ]);
+            if *delete_branch {
+                args.push("--delete-branch".to_string());
+            }
+        }
+    }
+    Ok(args)
+}
+
+/// Executes a validated [`PrAction`] against a non-GitHub [`forge::ForgeProvider`].
+pub fn run_forge_pr_action(
+    remote: &forge::ForgeRepoRef,
+    action: &PrAction,
+    head_branch: Option<&str>,
+) -> Result<String, CommandError> {
+    let provider = forge::provider_for(remote.kind)
+        .ok_or_else(|| CommandError::from("Unsupported forge provider"))?;
+    match action {
+        PrAction::Create {
+            title,
+            body,
+            base,
+            draft,
+        } => {
+            let head =
+                head_branch.ok_or("A pull request is opened from a branch; HEAD is detached")?;
+            provider.create_pull_request(remote, title, body, head, base, *draft)
+        }
+        PrAction::Review {
+            number,
+            verdict,
+            body,
+        } => provider.review_pull_request(remote, *number, *verdict, body),
+        PrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            head_oid,
+        } => provider.merge_pull_request(remote, *number, *method, *delete_branch, head_oid),
+    }
+}
+
+/// Builds a deterministic policy-gate argv for creating an issue on a non-GitHub forge.
+pub fn forge_issue_create_argv(remote: &forge::ForgeRepoRef, title: &str) -> Vec<String> {
+    let forge_tag = match remote.kind {
+        forge::ForgeKind::GitLab => "gitlab",
+        forge::ForgeKind::Bitbucket => "bitbucket",
+        forge::ForgeKind::GitHub => "github",
+    };
+    vec![
+        "forge".to_string(),
+        forge_tag.to_string(),
+        "issue".to_string(),
+        "create".to_string(),
+        "--repo".to_string(),
+        remote.full_path.clone(),
+        "--title".to_string(),
+        title.trim().to_string(),
+    ]
+}
+
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
-    let gh = probe_gh_cli();
-    let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
+    let forge_remote = match forge::discover_forge_remote(repo_path) {
         Ok(Some(r)) => r,
         Ok(None) => {
+            let cli_present = gh_cli_reported_present(&probe_gh_cli());
             return GitHubContext {
                 available: false,
                 cli_present,
@@ -3191,11 +3552,14 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases: Vec::new(),
                 releases_truncated: false,
                 releases_error: None,
-                error: Some("No GitHub remote configured".into()),
+                error: Some("No supported Git forge remote configured".into()),
                 warnings: Vec::new(),
+                forge_kind: None,
+                forge_capabilities: None,
             };
         }
         Err(e) => {
+            let cli_present = gh_cli_reported_present(&probe_gh_cli());
             return GitHubContext {
                 available: false,
                 cli_present,
@@ -3217,10 +3581,45 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                forge_kind: None,
+                forge_capabilities: None,
             };
         }
     };
 
+    if forge_remote.kind != forge::ForgeKind::GitHub {
+        return forge::load_non_github_forge_context(&forge_remote);
+    }
+
+    let Some(remote) = forge_remote.to_github_ref() else {
+        return GitHubContext {
+            available: false,
+            cli_present: false,
+            host: String::new(),
+            owner: String::new(),
+            repo: String::new(),
+            html_url: String::new(),
+            pull_requests: Vec::new(),
+            prs_truncated: false,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            runs_error: None,
+            issues_error: None,
+            workflow_runs: Vec::new(),
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_error: None,
+            error: Some("No GitHub remote configured".into()),
+            warnings: Vec::new(),
+            forge_kind: None,
+            forge_capabilities: None,
+        };
+    };
+
+    let gh = probe_gh_cli();
+    let cli_present = gh_cli_reported_present(&gh);
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubContext {
             available: false,
@@ -3243,6 +3642,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
+            forge_kind: Some(forge::ForgeKind::GitHub),
+            forge_capabilities: Some(ForgeCapabilities::for_kind(forge::ForgeKind::GitHub)),
         };
     }
 
@@ -3378,11 +3779,13 @@ fn assemble_github_context(
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
-        releases,
+        releases: releases,
         releases_truncated,
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        forge_kind: Some(forge::ForgeKind::GitHub),
+        forge_capabilities: Some(ForgeCapabilities::for_kind(forge::ForgeKind::GitHub)),
     }
 }
 

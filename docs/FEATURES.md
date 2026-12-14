@@ -114,15 +114,16 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Agents file tasks over MCP**, with duplicate gating, `expected_revision` protection and
   `waylode_import_tasks` to load Markdown task briefs (`tasks/*.md`) and `waylode_merge_tasks` to fold duplicate cards into one.
 
-## 6. Remote and GitHub
+## 6. Remote and Forges (GitHub, GitLab, Bitbucket)
 
-- **Pull requests**: view, review, approve, merge, check out, open as a worktree, create.
-- **Issues**, and issue to task.
-- **Actions**: workflows, runs, dispatch, rerun, cancel and timelines.
-- **Releases** and tag publishing with a preflight.
+- **Multi-forge remote detection**: GitHub (via `gh`), GitLab (gitlab.com and self-hosted instances via REST v4), and Bitbucket Cloud (via REST 2.0) dispatch automatically behind the primary Remote panel, Work view, stack viewer, and view-bar glance.
+- **Pull / Merge requests**: view, inspect unified diffs with inline review comments, review, approve, request changes, merge (with head SHA verification), check out in place, open as a worktree, and create across GitHub, GitLab, and Bitbucket.
+- **Issues**: browse, create, and convert issues to workbench tasks across GitHub, GitLab, and Bitbucket.
+- **Actions & Pipelines**: list workflows/pipelines, inspect runs and delivery timelines, trigger, retry (GitHub & GitLab), and cancel runs.
+- **Releases** and tag publishing with a preflight (GitHub).
 - **Firebase App Hosting** rollouts.
-- **GitHub avatars** on the graph.
-- **Dependabot and code-scanning alerts**, in Health.
+- **GitHub avatars** on the graph (GitHub).
+- **Dependabot and code-scanning alerts**, in Health (GitHub).
 
 ## 7. Git client
 
