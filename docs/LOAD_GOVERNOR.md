@@ -1310,13 +1310,19 @@ reboot a reused pid starts no walk, and its children are not restored.
 
 ### Not verified
 
-- No run on a host under real memory exhaustion. The thresholds above (60 s,
-  256 MiB, 1 point, 15 samples, 10 minutes) are a starting guess; the trigger is
-  tested with fabricated samples and the signals with real child processes, not
-  with a machine that is actually failing.
-- Whether `SIGSTOP` of a build's subtree lowers pressure, rather than only
-  stopping new allocation, was not measured: a stopped process keeps its pages
-  until the kernel compresses or swaps them.
+- No run on a host under real memory exhaustion yet. The thresholds above (60 s,
+  256 MiB, 1 point, 15 samples, 10 minutes) remain a starting guess until the
+  dedicated Apple Silicon runner executes the consented scenario in
+  `scripts/stress-lab/real-pressure-test.mjs` (`.github/workflows/stress-soak.yml`,
+  see [Dedicated macOS Stress Lab](MACOS_STRESS_LAB.md)); the trigger is
+  currently tested with fabricated samples and the signals with real child
+  processes, not with a machine that is actually failing.
+- Whether `SIGSTOP` of a build's subtree lowers pressure within `FREEZE_CAP`
+  (10 minutes), rather than only stopping new allocation, has not yet been
+  measured on macOS hardware: a stopped process keeps its pages until the kernel
+  compresses or swaps them. `scripts/stress-lab/real-pressure-test.mjs` and
+  `scripts/stress-lab/guards.mjs` automate this measurement and threshold
+  calibration on the isolated runner.
 - Linux: the sensor only advises there, so the relief never acts.
 - Selection was run read-only on this host's real trees (no signals): Waylode-
   launched Claude sessions showed root-child shells and launch ids, and
@@ -1639,11 +1645,11 @@ Every result is tagged **real** (this machine's kernel and process table),
 | PID recycle | `a_recycled_pid_never_inherits_the_cached_identity`, `a_registry_entry_never_enriches_a_later_process_on_the_same_pid` | simulated | pass |
 | `WAYLODE_RUN_ID` / `GITPULSE_RUN_ID` set, removed, unspoofable | `a_task_terminal_carries_its_run_id_and_a_plain_one_none_whatever_the_caller_sent` | real | pass |
 | Sampler only in the app | `tests/host_load_sampler_scope.rs` | real (source) | pass |
-| Sampler cost | `cargo bench --bench host_load` (results below) | real | recorded |
+| Sampler cost | `cargo bench --bench host_load` (migrated onto `benches/common/mod.rs` and wired into `.github/workflows/benches.yml`; results below) | real | recorded |
 | 10-minute soak | `cargo test --release --test host_load_soak -- --ignored` (results below) | real (test process, not the app's hidden window) | recorded |
-| 4-hour hidden-window soak | the installed app with its window hidden | real | **not run**: needs the installed app |
-| Installed-app check | Health's sampler pid matches `pgrep`, snapshot age < 5 s, memguard green, "no sampler" when stopped | real | **not run**: needs the installed app |
-| Real memory pressure | — | — | **not run**: no consented pressure stage; `memory_pressure -S -l critical` is forbidden while memguard is live, and no allocation over 512 MiB is made |
+| 4-hour hidden-window soak | `scripts/stress-lab/hidden-window-soak.sh` via `.github/workflows/stress-soak.yml` against installed `Waylode.app` | real | **automated, pending dedicated macOS runner run** (see [MACOS_STRESS_LAB.md](MACOS_STRESS_LAB.md)) |
+| Installed-app check | `scripts/stress-lab/installed-app-check.sh` via `.github/workflows/stress-soak.yml` (sampler pid matches `pgrep`, snapshot age < 5 s, memguard check, clean stop) | real | **automated, pending dedicated macOS runner run** |
+| Real memory pressure | `scripts/stress-lab/real-pressure-test.mjs` via `.github/workflows/stress-soak.yml` (fail-closed `assertIsolatedMacRunner` refuses developer workstations and live `memguard`) | real | **automated, pending dedicated macOS runner run** (`memory_pressure -S -l critical` remains forbidden on developer hosts and while `memguard` is live) |
 
 ### Benchmark
 

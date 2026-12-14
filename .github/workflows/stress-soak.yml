@@ -1,0 +1,176 @@
+name: macOS Stress Lab & Soak
+
+# Weekly and pre-release stress suite on the dedicated, isolated Apple Silicon
+# runner (`[self-hosted, macOS, ARM64, stress-lab]`). Never runs on pull
+# requests or shared GitHub-hosted runners.
+#
+# Covers:
+#   1. Interleaved governed-vs-ungoverned 4-build and 8-build Cargo waves (n >= 5)
+#   2. Installed Waylode.app sampler verification + 4-hour hidden-window soak
+#   3. Consented real kernel memory-pressure verification (Rung A + Rung B SIGSTOP)
+#
+# Every job enforces strict timeouts and runs `scripts/stress-lab/cleanup.sh`
+# (`SIGCONT` journal replay + worktree pruning) with `if: always()`.
+on:
+  schedule:
+    # Weekly Sunday at 03:19 UTC (off the hour, off nightly benches).
+    - cron: "19 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Which stress-lab suite to run"
+        type: choice
+        default: all
+        options:
+          - all
+          - cargo-waves
+          - soak
+          - real-pressure
+      pairs:
+        description: "Interleaved governed/ungoverned pairs per wave size (min 5 for release)"
+        type: string
+        default: "5"
+      soak_secs:
+        description: "Hidden-window soak duration in seconds (14400 = 4 hours)"
+        type: string
+        default: "14400"
+      confirm_isolated_runner:
+        description: "Type 'isolated-runner' to authorize real kernel memory-pressure test"
+        type: string
+        default: "isolated-runner"
+
+concurrency:
+  group: ${{ github.workflow }}-stress-lab
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-waves:
+    name: Governed vs Ungoverned Cargo Waves (4 & 8 builds)
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'cargo-waves'
+    runs-on: [self-hosted, macOS, ARM64, stress-lab]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Run interleaved 4-build and 8-build Cargo waves
+        shell: bash
+        run: |
+          set -euo pipefail
+          pairs="${{ inputs.pairs || '5' }}"
+          node scripts/stress-lab/cargo-wave-stress.mjs \
+            --waves 4,8 \
+            --pairs "$pairs" \
+            --output stress-results/cargo-waves
+
+      - name: Post-run SIGCONT & worktree cleanup
+        if: always()
+        shell: bash
+        run: bash scripts/stress-lab/cleanup.sh "$GITHUB_WORKSPACE"
+
+      - name: Upload Cargo wave stress report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-cargo-waves
+          path: stress-results/cargo-waves/*.json
+          if-no-files-found: warn
+
+  installed-app-and-soak:
+    name: Installed App Check & 4-Hour Hidden-Window Soak
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'soak'
+    runs-on: [self-hosted, macOS, ARM64, stress-lab]
+    timeout-minutes: 300
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Verify installed Waylode.app sampler
+        shell: bash
+        run: bash scripts/stress-lab/installed-app-check.sh stress-results/installed-app-check.json
+
+      - name: Run hidden-window soak
+        shell: bash
+        run: |
+          set -euo pipefail
+          soak_secs="${{ inputs.soak_secs || '14400' }}"
+          bash scripts/stress-lab/hidden-window-soak.sh \
+            --duration-secs "$soak_secs" \
+            --output stress-results/hidden-window-soak.json
+
+      - name: Post-run SIGCONT & worktree cleanup
+        if: always()
+        shell: bash
+        run: bash scripts/stress-lab/cleanup.sh "$GITHUB_WORKSPACE"
+
+      - name: Upload soak and installed-app reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-installed-app-soak
+          path: |
+            stress-results/installed-app-check.json
+            stress-results/hidden-window-soak.json
+            stress-results/hidden-window-soak.jsonl
+          if-no-files-found: warn
+
+  real-memory-pressure:
+    name: Consented Real Kernel Memory-Pressure Relief (Rung A & B)
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'real-pressure'
+    runs-on: [self-hosted, macOS, ARM64, stress-lab]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Run consented kernel memory-pressure relief check
+        shell: bash
+        env:
+          WAYLODE_STRESS_LAB_CONSENT: ${{ inputs.confirm_isolated_runner || 'isolated-runner' }}
+        run: |
+          set -euo pipefail
+          node scripts/stress-lab/real-pressure-test.mjs \
+            --duration-secs 180 \
+            --output stress-results/real-pressure
+
+      - name: Post-run SIGCONT & worktree cleanup
+        if: always()
+        shell: bash
+        run: bash scripts/stress-lab/cleanup.sh "$GITHUB_WORKSPACE"
+
+      - name: Upload pressure-relief trace & calibration report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-real-pressure
+          path: |
+            stress-results/real-pressure/pressure-report.json
+            stress-results/real-pressure/pressure-trace.jsonl
+          if-no-files-found: warn

@@ -1,30 +1,32 @@
 //! What one host-load sampler tick costs, on this machine's real process
 //! table.
 //!
-//! Run with `cargo bench --bench host_load`. Deliberately not Criterion, for
-//! the reasons `mcp_protocol.rs` gives. Every row reports min, p50, p95 and
-//! worst over `SAMPLES` runs after `WARMUP`; the min is the figure to compare
-//! between builds (min-of-N), the tail is what the 2 s cadence has to absorb.
+//! Run with `cargo bench --manifest-path src-tauri/Cargo.toml --bench host_load`
+//! (add `-- --smoke` for CI smoke mode, `-- --json <path>` or
+//! `GITPULSE_BENCH_JSON_DIR` for machine-readable reports). Uses the shared
+//! harness in `benches/common/mod.rs` so `scripts/bench-compare.mjs` can track
+//! regressions across builds on the same runner class.
 //!
 //! Results are **real**: no fixture processes are started — the card caps a
 //! fixture wave at 16 processes, so a ~1,000-process table is measured where
-//! it already exists, and the row says how many processes it actually read.
-//! A machine with fewer will report fewer; the number is printed rather than
-//! assumed.
+//! it already exists, and each row reports how many processes it actually read
+//! via `.metric("processes", ...)`. A machine with fewer reports fewer rather
+//! than assuming a fixed count.
 //!
 //! Rows:
 //! * `scan (cold)`: a fresh scanner, so every process's identity
-//!   (`KERN_PROCARGS2`) is read. The sampler still pays this.
+//!   (`KERN_PROCARGS2` / `/proc`) is read. The sampler still pays this.
 //!   `observe_sessions` does not; its cost is the fresh-process table below.
 //! * `scan (warm)`: the sampler's steady state — identities cached by pid and
 //!   start time, so only footprints, disk writes and CPU are read per process.
-//! * `host probe`: the host-wide sysctls, `host_statistics64`, load, disk,
-//!   thermal and power.
+//! * `host probe`: the host-wide sysctls / `/proc` reads, `host_statistics64`,
+//!   load, disk, thermal and power.
 //! * `publish + read`: one snapshot write under the sequence lock and one
-//!   reader decode, in a temp directory.
+//!   reader decode, in a temp directory (deterministic `ops=1` counter,
+//!   time-gated).
 //!
 //! `GITPULSE_HOST_LOAD_ONCE=scan|sessions|mcp_sessions|collision` runs one sample
-//! in this process and exits. `gitpulse-hook` and `gitpulse_sessions` inspect
+//! in this process and exits. `waylode-hook` and `waylode_sessions` inspect
 //! a cold process scan, so those are the figures for CLI/MCP one-shot callers;
 //! the rows above reuse one process.
 //!
@@ -55,49 +57,16 @@
 //! | `sessions` (`observe_sessions`) | 9.73 ms | 40.39 ms | 89.90 ms | 161.52 ms |
 //! | `mcp_sessions` (`insights::sessions`, 4 repo sessions) | 11.90 ms | 16.03 ms | 32.16 ms | 36.49 ms |
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::time::{Duration, Instant};
+mod common;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const SAMPLES: usize = 60;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const WARMUP: usize = 5;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-struct Row {
-    name: &'static str,
-    min: Duration,
-    p50: Duration,
-    p95: Duration,
-    worst: Duration,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn measure(name: &'static str, samples: usize, mut run: impl FnMut()) -> Row {
-    for _ in 0..WARMUP {
-        run();
-    }
-    let mut times: Vec<Duration> = (0..samples)
-        .map(|_| {
-            let started = Instant::now();
-            run();
-            started.elapsed()
-        })
-        .collect();
-    times.sort();
-    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
-    Row {
-        name,
-        min: times[0],
-        p50: at(0.5),
-        p95: at(0.95),
-        worst: *times.last().unwrap(),
-    }
-}
-
 /// One sample in this process, then exit.
 ///
-/// `gitpulse-hook` is a new process per call, so the figure that matters is
+/// `waylode-hook` is a new process per call, so the figure that matters is
 /// the first scan, not a warm repeat inside one process. Launch this binary
 /// once per sample with `GITPULSE_HOST_LOAD_ONCE=scan` (the sampler's full
 /// table read), `sessions` (`observe_sessions`, what the hook's collision
@@ -198,11 +167,13 @@ fn main() {
     if one_shot() {
         return;
     }
+    use common::{interleave, measure, Case, Report, Sample};
     use waylode_lib::sysload::{
         Clock, OsSensor, ProcessScanner, ScanContext, Sensor, Snapshot, SnapshotWriter,
         WriterIdentity,
     };
 
+    let mut report = Report::new("host_load");
     let ctx = ScanContext::here();
     let mut probe_scan = ProcessScanner::os();
     let view = probe_scan.scan(&ctx);
@@ -211,30 +182,39 @@ fn main() {
         "the process table could not be read: {:?}",
         view.error
     );
-    println!(
-        "real: {} processes in the table ({} other users', {} unreadable), {} agent sessions",
+    report.note(format!(
+        "real process table: {} processes ({} other users', {} unreadable), {} agent sessions",
         view.processes,
         view.other_users,
         view.unreadable,
         view.sessions.len()
-    );
+    ));
 
-    let mut rows = Vec::new();
-    // A cold scan reads every identity; fewer samples, it is the slow one.
-    rows.push(measure("scan (cold)", SAMPLES / 4, || {
-        let mut fresh = ProcessScanner::os();
-        std::hint::black_box(fresh.scan(&ScanContext::here()));
-    }));
+    let cold_samples = report.opts.samples(SAMPLES / 4);
+    let warm_samples = report.opts.samples(SAMPLES);
+    let warmup = report.opts.warmup(WARMUP);
+
+    // Cold scan reads every process identity; fewer samples and ungated on
+    // wall-clock because the live host process table size varies between runs.
+    let cold_row = measure(
+        Case::new("scan (cold)", || {
+            let mut fresh = ProcessScanner::os();
+            let view = fresh.scan(&ScanContext::here());
+            assert!(view.ok, "cold scan failed: {:?}", view.error);
+            Sample::default()
+                .metric("processes", view.processes as f64)
+                .metric("sessions", view.sessions.len() as f64)
+        })
+        .ungated(),
+        cold_samples,
+        warmup,
+    );
+    report.push(cold_row);
+
     let mut warm = ProcessScanner::os();
     warm.scan(&ctx);
-    rows.push(measure("scan (warm)", SAMPLES, || {
-        std::hint::black_box(warm.scan(&ScanContext::here()));
-    }));
     let dir = tempfile::tempdir().expect("temp dir");
     let mut sensor = OsSensor::new(dir.path());
-    rows.push(measure("host probe", SAMPLES, || {
-        std::hint::black_box(sensor.sample());
-    }));
     let snapshot_dir = tempfile::tempdir().expect("temp dir");
     let path = snapshot_dir
         .path()
@@ -243,25 +223,39 @@ fn main() {
         .expect("elect")
         .expect("a fresh directory has no other writer");
     let snap = Snapshot::empty(Clock::now(), WriterIdentity::default(), true);
-    rows.push(measure("publish + read", SAMPLES, || {
-        writer.publish(&snap).expect("publish");
-        std::hint::black_box(waylode_lib::sysload::read(&path).expect("decodes"));
-    }));
 
-    println!(
-        "{:<16} {:>10} {:>10} {:>10} {:>10}",
-        "row", "min", "p50", "p95", "worst"
+    let steady_rows = interleave(
+        vec![
+            Case::new("scan (warm)", || {
+                let view = warm.scan(&ScanContext::here());
+                assert!(view.ok, "warm scan failed: {:?}", view.error);
+                Sample::default()
+                    .metric("processes", view.processes as f64)
+                    .metric("sessions", view.sessions.len() as f64)
+            })
+            .ungated(),
+            Case::new("host probe", || {
+                let sample = sensor.sample();
+                std::hint::black_box(sample);
+                Sample::default().counter("probes", 1)
+            })
+            .ungated(),
+            Case::new("publish + read", || {
+                writer.publish(&snap).expect("publish");
+                let decoded = waylode_lib::sysload::read(&path).expect("decodes");
+                std::hint::black_box(decoded);
+                Sample::default().counter("ops", 1)
+            }),
+        ],
+        warm_samples,
+        warmup,
     );
-    for row in &rows {
-        println!(
-            "{:<16} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
-            row.name, row.min, row.p50, row.p95, row.worst
-        );
-    }
-    let tick = rows[1].p95 + rows[2].p95 + rows[3].p95;
-    println!(
+    let tick = steady_rows[0].p95() + steady_rows[1].p95() + steady_rows[2].p95();
+    report.note(format!(
         "steady-state tick (warm scan + probe + publish, p95 sum): {tick:.2?} of the 2 s cadence"
-    );
+    ));
+    report.extend(steady_rows);
+    report.finish();
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
