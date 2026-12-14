@@ -46,4 +46,21 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("isolates Cloud VM failures in cloudError, routes host keys/CA/blank inputs, and wires interactive BringBackReview", () => {
+    const refresh = source.slice(source.indexOf("async function refreshAll"), source.indexOf("$effect("));
+    expect(refresh).toContain("Promise.allSettled([");
+    expect(refresh).toContain("getProvisionStatus()");
+    expect(refresh).toContain("getCloudVmsConfig()");
+    expect(refresh).toContain("cloudError =");
+    expect(source).toContain('data-testid="cloud-vms-error"');
+
+    expect(source).toContain("routeAddRunnerHostKey(trimmedHostKey)");
+    expect(source).toContain("addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine)");
+
+    expect(source).toContain("repoPath={lastBringBackRepo}");
+    expect(source).toContain("onAccepted=");
+    expect(source).toContain("onDiscarded=");
+    expect(source).toContain("onClose=");
+  });
 });

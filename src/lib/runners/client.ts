@@ -85,7 +85,7 @@ export interface StopOutcome {
   detail: string;
 }
 
-export interface SnapshotManifest {
+export interface RunnerSnapshotManifest {
   format_version: number;
   source_repo_fingerprint: string;
   lane: string;
@@ -95,22 +95,47 @@ export interface SnapshotManifest {
   files_changed: number;
 }
 
-export interface ReviewedFile {
+export interface RunnerReviewedFile {
   path: string;
   status: string;
   old_mode: string;
   new_mode: string;
 }
 
-export interface SnapshotReview {
+export interface RunnerSecretFinding {
+  path: string;
+  line: number | null;
+  reason: string;
+}
+
+export interface RunnerQuarantineEntry {
   id: string;
   lane: string;
   quarantine_ref: string;
-  manifest: SnapshotManifest;
+  tip_oid: string;
+}
+
+export interface RunnerQuarantineAcceptOutcome {
+  branch: string;
+  before_oid: string | null;
+  after_oid: string;
+  created: boolean;
+}
+
+export interface RunnerBringBackReview {
+  id: string;
+  lane: string;
+  quarantine_ref: string;
+  manifest: RunnerSnapshotManifest;
   merge_base: string;
-  files: ReviewedFile[];
+  files: RunnerReviewedFile[];
   files_total: number;
   files_truncated: boolean;
+  diff: string;
+  diff_truncated: boolean;
+  secrets: RunnerSecretFinding[];
+  secrets_scan_incomplete: string | null;
+  diverged: boolean;
 }
 
 export interface CloudVmView {
@@ -187,15 +212,64 @@ export interface CloudVmsConfigView {
   max_lifetime_s?: number;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+const CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(kind: string): boolean {
+  return (kind.startsWith("ssh-") || kind.startsWith("ecdsa-")) && !kind.includes("-cert-");
+}
+
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
+/**
+ * Validates an explicit SSH host key (`<type> <base64>` or `<host> <type> <base64>`)
+ * or host certificate authority line (`@cert-authority <host> <type> <base64>`),
+ * matching `hostkey.rs` (`parse_pasted_key` and `parse_host_ca`).
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
   const parts = key.split(/\s+/);
-  if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+  if (parts[0] === "@cert-authority") {
+    if (key.length > 2048 || parts.length < 4) return false;
+    const [, pattern, kind, b64] = parts;
+    if (!pattern || /[,!*?|]/.test(pattern)) return false;
+    if (!kind || !CA_KEY_TYPES.has(kind)) return false;
+    return isBase64Token(b64);
+  }
+  if (parts.length >= 2 && isPlainHostKeyType(parts[0]!) && isBase64Token(parts[1])) {
+    return true;
+  }
+  if (parts.length >= 3 && isPlainHostKeyType(parts[1]!) && isBase64Token(parts[2])) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Splits the Runners panel host-key field into the `hostPublicKey` and
+ * `hostCaLine` arguments expected by `addRunner`: blank input passes `null`
+ * for both (triggering `ssh-keyscan` + native SHA-256 fingerprint confirmation),
+ * `@cert-authority ...` routes to `hostCaLine`, and plain or host-prefixed keys
+ * route to `hostPublicKey`.
+ */
+export function routeAddRunnerHostKey(raw: string): {
+  hostPublicKey: string | null;
+  hostCaLine: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostPublicKey: null, hostCaLine: null };
+  if (trimmed.split(/\s+/)[0] === "@cert-authority") {
+    return { hostPublicKey: null, hostCaLine: trimmed };
+  }
+  return { hostPublicKey: trimmed, hostCaLine: null };
 }
 
 export function formatCentsUsd(cents: number): string {
@@ -462,8 +536,28 @@ export function stopRunnerSession(sessionId: string): Promise<StopOutcome> {
   return invoke<StopOutcome>("cmd_runner_stop", { sessionId });
 }
 
-export function bringBackRunnerSession(sessionId: string): Promise<SnapshotReview> {
-  return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
+export function bringBackRunnerSession(sessionId: string): Promise<RunnerBringBackReview> {
+  return invoke<RunnerBringBackReview>("cmd_runner_bring_back", { sessionId });
+}
+
+export function listRunnerQuarantine(repoPath: string): Promise<RunnerQuarantineEntry[]> {
+  return invoke<RunnerQuarantineEntry[]>("cmd_runner_quarantine_list", { repoPath });
+}
+
+export function reviewRunnerQuarantine(repoPath: string, id: string): Promise<RunnerBringBackReview> {
+  return invoke<RunnerBringBackReview>("cmd_runner_quarantine_review", { repoPath, id });
+}
+
+export function acceptRunnerQuarantine(
+  repoPath: string,
+  id: string,
+  branch: string,
+): Promise<RunnerQuarantineAcceptOutcome> {
+  return invoke<RunnerQuarantineAcceptOutcome>("cmd_runner_quarantine_accept", { repoPath, id, branch });
+}
+
+export function rejectRunnerQuarantine(repoPath: string, id: string): Promise<void> {
+  return invoke<void>("cmd_runner_quarantine_reject", { repoPath, id });
 }
 
 export function cleanupRunnerSession(sessionId: string): Promise<void> {
@@ -542,7 +636,7 @@ export function probeNotice(probe: RunnerProbe): string {
 
 /** A sentence when the bring-back list is a capped sample; `null` when it is the whole list. */
 export function truncationNotice(
-  review: Pick<SnapshotReview, "files" | "files_total" | "files_truncated" | "merge_base" | "quarantine_ref">,
+  review: Pick<RunnerBringBackReview, "files" | "files_total" | "files_truncated" | "merge_base" | "quarantine_ref">,
 ): string | null {
   if (!review.files_truncated) return null;
   return `Showing first ${review.files.length} of ${review.files_total} files. Inspect the rest with git diff ${review.merge_base}..${review.quarantine_ref}`;

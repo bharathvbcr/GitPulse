@@ -119,8 +119,8 @@ pub fn agent_flags(
 }
 
 /// How long `start.sh` waits for the Mac's sign-in before it gives up. Longer
-/// than the Mac's own delivery bound (20 s), so a delivery in progress wins.
-pub const MAC_SIGNIN_WAIT_SECS: u32 = 30;
+/// than the Mac's own delivery bound (90 s), so a delivery in progress wins.
+pub const MAC_SIGNIN_WAIT_SECS: u32 = 120;
 
 /// The variable that makes Claude Code strip credentials from the subprocesses
 /// it starts (Bash commands, hooks, stdio MCP servers). Set with the Mac's
@@ -701,9 +701,9 @@ mod tests {
         };
         // Bounded: the pipe is opened read-write (so the open never blocks), and a
         // watchdog ends the wait; the descriptor is closed before the pipe goes.
-        assert!(at(&open) < at("sleep 30"), "{mac}");
+        assert!(at(&open) < at("sleep 120"), "{mac}");
         assert!(
-            at("sleep 30") < at(&read),
+            at("sleep 120") < at(&read),
             "the watchdog is armed before the read"
         );
         assert!(at(&read) < at("exec 3<&-") && at("exec 3<&-") < at("rm -f"));

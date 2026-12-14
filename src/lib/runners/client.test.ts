@@ -6,6 +6,7 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  acceptRunnerQuarantine,
   addRunner,
   bringBackRunnerSession,
   cleanupRunnerSession,
@@ -18,11 +19,15 @@ import {
   grantRunnerApproval,
   isValidHostPublicKeyFormat,
   listRunnerApprovals,
+  listRunnerQuarantine,
   parseBudgetCapCents,
   parseHourlyEstimateCents,
   parseWholeNumber,
   probeFindings,
   probeNotice,
+  rejectRunnerQuarantine,
+  reviewRunnerQuarantine,
+  routeAddRunnerHostKey,
   tokenSavedLabel,
   truncationNotice,
   type ApprovalList,
@@ -52,12 +57,29 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     invokeMock.mockReset();
   });
 
-  it("validates pinned host public key format and formatting helpers", () => {
+  it("validates pinned host public key format, CA lines, routing, and formatting helpers", () => {
     expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
     expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    expect(isValidHostPublicKeyFormat("devbox.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("[devbox.example.com]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("@cert-authority *.example.com ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
     expect(isValidHostPublicKeyFormat("")).toBe(false);
     expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
     expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+
+    expect(routeAddRunnerHostKey("")).toEqual({ hostPublicKey: null, hostCaLine: null });
+    expect(routeAddRunnerHostKey("   ")).toEqual({ hostPublicKey: null, hostCaLine: null });
+    expect(routeAddRunnerHostKey("  @cert-authority devbox ssh-ed25519 AAAAC3Nza  ")).toEqual({
+      hostPublicKey: null,
+      hostCaLine: "@cert-authority devbox ssh-ed25519 AAAAC3Nza",
+    });
+    expect(routeAddRunnerHostKey("  devbox ssh-ed25519 AAAAC3Nza  ")).toEqual({
+      hostPublicKey: "devbox ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");
@@ -156,6 +178,22 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await bringBackRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_bring_back", { sessionId: "s-1" });
+
+    await listRunnerQuarantine("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_list", { repoPath: "/repo" });
+
+    await reviewRunnerQuarantine("/repo", "q-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_review", { repoPath: "/repo", id: "q-1" });
+
+    await acceptRunnerQuarantine("/repo", "q-1", "runner/q-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_accept", {
+      repoPath: "/repo",
+      id: "q-1",
+      branch: "runner/q-1",
+    });
+
+    await rejectRunnerQuarantine("/repo", "q-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_reject", { repoPath: "/repo", id: "q-1" });
 
     await cleanupRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_cleanup", { sessionId: "s-1" });

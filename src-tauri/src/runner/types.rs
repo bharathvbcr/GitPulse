@@ -1,7 +1,7 @@
 //! The wire payloads of the `cmd_runner_*` commands, and the probe result the
 //! registry stores.
 
-use super::bundle::SnapshotReview;
+use super::bundle::RunnerBringBackReview as BundleBringBackReview;
 use serde::{Deserialize, Serialize};
 
 /// How a runner was added. Stored in `runners.json` and sent as `RunnerView.origin`.
@@ -176,7 +176,7 @@ pub struct TickReport {
 }
 
 /// Result of bringing remote runner work back into a local quarantine ref.
-pub type RunnerBringBackReview = SnapshotReview;
+pub type RunnerBringBackReview = BundleBringBackReview;
 
 /// One approval of a host or folder, as the list shows it (`cmd_runner_approval_*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

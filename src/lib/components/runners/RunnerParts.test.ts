@@ -4,7 +4,7 @@ import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
 import UngatedChip from "./UngatedChip.svelte";
 import BringBackReview from "./BringBackReview.svelte";
 import RunnerApprovals from "./RunnerApprovals.svelte";
-import type { ApprovalList, ApprovalView, SnapshotReview } from "../../runners/client";
+import type { ApprovalList, ApprovalView, RunnerBringBackReview } from "../../runners/client";
 
 const noop = () => {};
 const handlers = {
@@ -88,10 +88,10 @@ describe("UngatedChip", () => {
 });
 
 describe("BringBackReview", () => {
-  const review = (extra: Partial<SnapshotReview>): SnapshotReview => ({
+  const review = (extra: Partial<RunnerBringBackReview>): RunnerBringBackReview => ({
     id: "s",
     lane: "l",
-    quarantine_ref: "refs/waylode/quarantine/x",
+    quarantine_ref: "refs/gitpulse/quarantine-runner/s/l",
     manifest: {
       format_version: 1,
       source_repo_fingerprint: "f",
@@ -105,18 +105,48 @@ describe("BringBackReview", () => {
     files: [{ path: "a.txt", status: "M", old_mode: "100644", new_mode: "100644" }],
     files_total: 600,
     files_truncated: false,
+    diff: "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+    diff_truncated: false,
+    secrets: [],
+    secrets_scan_incomplete: null,
+    diverged: false,
     ...extra,
   });
 
   it("says the list is partial, with both numbers and how to see the rest", () => {
     const { body } = render(BringBackReview, { props: { review: review({ files_truncated: true }) } });
     expect(body).toContain("Showing first 1 of 600 files");
-    expect(body).toContain("git diff abc123..refs/waylode/quarantine/x");
+    expect(body).toContain("git diff abc123..refs/gitpulse/quarantine-runner/s/l");
   });
 
   it("says nothing of truncation for a complete list", () => {
     const { body } = render(BringBackReview, { props: { review: review({ files_truncated: false }) } });
     expect(body).not.toContain("Showing first");
+  });
+
+  it("renders unified diff, secret alerts, divergence warning, branch input, Accept and Discard", () => {
+    const { body } = render(BringBackReview, {
+      props: {
+        repoPath: "/tmp/repo",
+        review: review({
+          id: "194a-deadbeef",
+          lane: "runners/mini/sess-1",
+          diverged: true,
+          diff_truncated: true,
+          secrets: [{ path: "secret.txt", line: 4, reason: "Possible secret or credential detected by dc_redact" }],
+        }),
+      },
+    });
+    expect(body).toContain('data-testid="runner-bringback-diverged"');
+    expect(body).toContain("History rewritten");
+    expect(body).toContain('data-testid="runner-bringback-secrets"');
+    expect(body).toContain("secret.txt:4");
+    expect(body).toContain('data-testid="runner-bringback-diff"');
+    expect(body).toContain('data-testid="runner-bringback-diff-truncated"');
+    expect(body).toContain('data-testid="runner-bringback-branch-input"');
+    expect(body).toContain("runner/rebased-sess-1-deadbeef");
+    expect(body).toContain('data-testid="runner-bringback-accept"');
+    expect(body).toContain('data-testid="runner-bringback-discard"');
   });
 });
 

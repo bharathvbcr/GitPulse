@@ -1,6 +1,6 @@
 //! Coded refusals and errors for remote runners (100% Primary / sign-in-free).
 
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -111,9 +111,11 @@ impl RunnerError {
 
     pub fn into_command_error(self) -> CommandError {
         match self {
-            Self::Refused(refusal) => {
-                CommandError::plain(format!("[{}] {}", refusal.code.as_str(), refusal.message))
-            }
+            Self::Refused(refusal) => CommandError::typed_with_detail(
+                IpcErrorKind::RunnerRefused,
+                refusal.message,
+                serde_json::json!({ "code": refusal.code.as_str() }),
+            ),
             Self::Command(command) => command,
         }
     }
@@ -136,7 +138,14 @@ mod tests {
             "Host key is not pinned yet.",
         ));
         let cmd: CommandError = err.into();
-        assert!(cmd.message().contains("host_key_unknown"));
-        assert!(cmd.message().contains("Host key is not pinned yet."));
+        assert_eq!(cmd.message(), "Host key is not pinned yet.");
+        let typed = crate::ipc_error::run_command_as(None, || Err::<(), _>(cmd))
+            .expect_err("the refusal is an error");
+        assert_eq!(typed.kind, IpcErrorKind::RunnerRefused);
+        assert_eq!(
+            typed.detail.as_ref().and_then(|detail| detail.get("code")),
+            Some(&serde_json::json!("host_key_unknown"))
+        );
+        assert_eq!(typed.message, "Host key is not pinned yet.");
     }
 }

@@ -41,6 +41,7 @@
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
+    routeAddRunnerHostKey,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
     listRunnerSessions,
@@ -65,7 +66,7 @@
     startSigninChoices,
     type RunnerStatus,
     type RunnerView,
-    type SnapshotReview,
+    type RunnerBringBackReview,
   } from "../../runners/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
@@ -82,6 +83,7 @@
   let cloudConfig = $state<CloudVmsConfigView | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
+  let cloudError = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let busyId = $state<string | null>(null);
 
@@ -99,7 +101,8 @@
   let startAccount = $state("");
   /** The accounts this start can pick from; empty hides the picker. */
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
-  let lastBringBack = $state<SnapshotReview | null>(null);
+  let lastBringBack = $state<RunnerBringBackReview | null>(null);
+  let lastBringBackRepo = $state<string | null>(null);
 
   // Cloud VMs config & budget form
   let budgetCapDollars = $state("50");
@@ -123,21 +126,36 @@
   async function refreshAll() {
     loading = true;
     error = null;
+    cloudError = null;
     try {
-      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg] = await Promise.all([
-        getRunnerStatus(),
-        listRunners(),
-        listRunnerSessions($currentRepoPath),
+      try {
+        const [nextStatus, nextRunners, nextSessions] = await Promise.all([
+          getRunnerStatus(),
+          listRunners(),
+          listRunnerSessions($currentRepoPath),
+        ]);
+        status = nextStatus;
+        runners = nextRunners;
+        sessions = nextSessions;
+        if (!startRunnerId && nextRunners[0]) {
+          startRunnerId = nextRunners[0].id;
+        }
+      } catch (err) {
+        error = formatError(err);
+      }
+
+      const [budgetResult, cfgResult] = await Promise.allSettled([
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
-      status = nextStatus;
-      runners = nextRunners;
-      sessions = nextSessions;
+      const nextBudget = budgetResult.status === "fulfilled" ? budgetResult.value : null;
+      const nextCfg = cfgResult.status === "fulfilled" ? cfgResult.value : null;
       budget = nextBudget;
       cloudConfig = nextCfg;
-      if (!startRunnerId && nextRunners[0]) {
-        startRunnerId = nextRunners[0].id;
+      if (budgetResult.status === "rejected") {
+        cloudError = formatError(budgetResult.reason);
+      } else if (cfgResult.status === "rejected") {
+        cloudError = formatError(cfgResult.reason);
       }
       if (nextCfg) {
         cfgRegion = nextCfg.region || "us-east-1";
@@ -145,10 +163,8 @@
         cfgOwnerTag = nextCfg.owner_tag || "solo";
         cfgInstanceType = nextCfg.instance_type ?? "t3.large";
         cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
-        budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
+        budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget?.monthly_cap_cents || 5000) / 100));
       }
-    } catch (err) {
-      error = formatError(err);
     } finally {
       loading = false;
     }
@@ -170,21 +186,26 @@
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+    const trimmedHostKey = newHostKey.trim();
+    if (trimmedHostKey && !isValidHostPublicKeyFormat(trimmedHostKey)) {
+      error =
+        "Enter a valid SSH host key (<type> <base64>, <host> <type> <base64>, or @cert-authority <host> <type> <base64>), or leave blank to confirm the fingerprint via ssh-keyscan (no TOFU).";
       return;
     }
+    const { hostPublicKey, hostCaLine } = routeAddRunnerHostKey(trimmedHostKey);
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const added = await addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine);
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      notice = hostCaLine
+        ? `Added SSH runner "${added.label}" with pinned host CA.`
+        : `Added SSH runner "${added.label}" with pinned host key.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -290,8 +311,10 @@
     busyId = `bringback:${sessionId}`;
     error = null;
     try {
+      const session = sessions.find((s) => s.id === sessionId);
       const review = await bringBackRunnerSession(sessionId);
       lastBringBack = review;
+      lastBringBackRepo = session?.repo_path ?? $currentRepoPath ?? null;
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
@@ -532,13 +555,13 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Host public key or @cert-authority line (optional — leave blank to verify fingerprint)"
           bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
+          aria-label="Pinned SSH host public key or host CA line"
           data-testid="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Leave blank to confirm SHA-256 fingerprint via ssh-keyscan, or paste a host key / @cert-authority line (no TOFU).</span>
           <button
             type="submit"
             class="gp-btn"
@@ -692,6 +715,10 @@
         <Cloud size={12} />
         <span>Cloud VMs (BYOK AWS)</span>
       </h4>
+
+      {#if cloudError}
+        <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="cloud-vms-error">{cloudError}</div>
+      {/if}
 
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
@@ -865,6 +892,23 @@
   </div>
 
   {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+    <BringBackReview
+      review={lastBringBack}
+      repoPath={lastBringBackRepo}
+      onAccepted={(outcome) => {
+        notice = `${outcome.created ? "Created" : "Updated"} branch ${outcome.branch} at ${outcome.after_oid.slice(0, 10)}.`;
+        lastBringBack = null;
+        lastBringBackRepo = null;
+      }}
+      onDiscarded={(id) => {
+        notice = `Discarded runner quarantine ${id}.`;
+        lastBringBack = null;
+        lastBringBackRepo = null;
+      }}
+      onClose={() => {
+        lastBringBack = null;
+        lastBringBackRepo = null;
+      }}
+    />
   {/if}
 </section>
