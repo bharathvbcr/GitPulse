@@ -377,6 +377,7 @@ jobs:
     uses: ./.github/workflows/build-installers.yml
     with:
       commit: ${{ needs.preflight.outputs.commit }}
+      tag: ${{ inputs.tag || github.ref_name }}
       # A week, not a day. When the tests job fails, "Re-run failed jobs"
       # re-runs it and the jobs skipped behind it, and `sign` and `publish`
       # then download these artifacts from the first attempt, so the builds

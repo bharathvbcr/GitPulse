@@ -92,12 +92,18 @@ const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).sp
  * The comparison has to run every time and its failure has to fail the job: a
  * step-level `if`, or `continue-on-error` on the step or the job, is refused.
  */
-function pinsCheckoutFirst(block: string): boolean {
+function pinsCheckoutFirst(
+  block: string,
+  {
+    ref = "refs/tags/${{ env.RELEASE_TAG }}",
+    commit = "${{ needs.preflight.outputs.commit }}",
+  }: { ref?: string; commit?: string } = {},
+): boolean {
   const [first = "", second = ""] = steps(block);
   return first.includes("uses: actions/checkout@")
-    && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
+    && first.includes(`ref: ${ref}`)
     && second.includes("- name: Confirm Checkout Is The Preflight Commit")
-    && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
+    && second.includes(`PREFLIGHT_COMMIT: ${commit}`)
     && exitsWhenHeadDiffers(second)
     && !/^ {8}(?:if|continue-on-error):/m.test(second)
     && !/^ {4}continue-on-error:/m.test(block);
@@ -201,6 +207,7 @@ describe("release workflow contracts", () => {
     // The builds are build-installers.yml: a matrix for Linux and Windows and three jobs for macOS.
     expect(calledWorkflow(job("release"))).toBe("build-installers.yml");
     expect(job("release")).toContain("      commit: ${{ needs.preflight.outputs.commit }}\n");
+    expect(job("release")).toContain("      tag: ${{ inputs.tag || github.ref_name }}\n");
     expect(buildJobNames).toEqual(["build", "macos-frontend", "macos-arch", "macos-bundle"]);
     expect(needsIn(buildJob("build"))).toEqual([]);
     expect(needsIn(buildJob("macos-frontend"))).toEqual([]);
@@ -244,15 +251,21 @@ describe("release workflow contracts", () => {
     const tests = job("tests");
     expect(tests).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
     expect(pinsCheckoutFirst(tests)).toBe(true);
-    // The build jobs are handed that commit as an input, and each checks it out
-    // by SHA as its first step: a tag moved after preflight cannot reach them.
+    // The build jobs check out refs/tags/${{ inputs.tag }} as step 1 and immediately
+    // confirm HEAD matches ${{ inputs.commit }} as step 2 before running any
+    // checked-out code (matching `tests` so CodeQL does not flag inputs.commit
+    // as an untrusted checkout while a moved tag still stops the job).
     for (const name of buildJobNames) {
-      const [first = ""] = steps(buildJob(name));
-      expect(first, name).toContain("uses: actions/checkout@");
-      expect(first, name).toContain("          ref: ${{ inputs.commit }}\n");
+      expect(buildJob(name), name).not.toContain("ref: ${{ inputs.commit }}");
+      expect(
+        pinsCheckoutFirst(buildJob(name), {
+          ref: "refs/tags/${{ inputs.tag }}",
+          commit: "${{ inputs.commit }}",
+        }),
+        name,
+      ).toBe(true);
       expect(buildJob(name).split("uses: actions/checkout@"), name).toHaveLength(2);
     }
-    expect(buildWorkflow).not.toContain("refs/tags/");
     const verify = job("verify");
     expect(verify).toContain("if: always()");
     expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
