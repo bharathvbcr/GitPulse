@@ -771,7 +771,7 @@ export function usage() {
       { flag: "--promote", description: "promote pending .changesets/*.md and ## [Unreleased] into ## [<version>] - <date>" },
       { flag: "--consume", description: "delete consumed .changesets/*.md files after --promote" },
       { flag: "--from-git", description: "include conventional commits / merged PRs from git log" },
-      { flag: "--since <ref>", description: "git ref range start for --from-git (e.g. v0.2.0-beta.2)" },
+      { flag: "--since <ref>", description: "git ref range start for --from-git (e.g. v0.1.0)" },
       { flag: "--version <ver>", description: "override target version (default: package.json version)" },
       { flag: "--date <YYYY-MM-DD>", description: "override release date" },
       { flag: "--root <dir>", description: "repository root directory" },
