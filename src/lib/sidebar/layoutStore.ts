@@ -151,11 +151,18 @@ export interface LayoutStore extends Readable<SidebarLayout> {
 
 export function createLayoutStore(): LayoutStore {
   const initial = loadLayout(readStorage()?.getItem(STORAGE_KEY) ?? null);
-  const { subscribe, update } = writable<SidebarLayout>(initial);
+  const { subscribe, update, set } = writable<SidebarLayout>(initial);
 
   function commit(next: SidebarLayout) {
     saveLayout(next);
     return next;
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      set(loadLayout(event.newValue));
+    });
   }
 
   return {

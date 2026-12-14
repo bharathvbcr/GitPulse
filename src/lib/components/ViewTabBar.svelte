@@ -11,6 +11,7 @@
   import { sectionIcon, VIEW_ICONS } from "../views/viewIcons";
   import { sectionAttention, viewAttention, type AttentionContext } from "../views/viewAttention";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { effectiveFocusHiddenViews, focusModeStore } from "../stores/focusModeStore";
   import { featureStore } from "../features/featureStore";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
@@ -77,11 +78,15 @@
       $featureStore.disabled,
     );
   }
-  // The header lists only the views the user kept, plus the ones visibility
-  // pins on regardless (the active view, and Work while conflicts stand).
+  // The header lists only the views the user kept (with transient Agent Focus
+  // overlaid at runtime so persisted hiddenViews are never mutated), plus the
+  // ones visibility pins on regardless (the active view, and Work while conflicts stand).
+  let effectiveHiddenViews = $derived(
+    effectiveFocusHiddenViews($interfaceStore.hiddenViews, $focusModeStore),
+  );
   let navItems = $derived(
     visibleViewNav(
-      $interfaceStore.hiddenViews,
+      effectiveHiddenViews,
       { activeTab, conflictedCount, viewOrder: $interfaceStore.viewOrder },
       undefined,
       $featureStore.disabled,

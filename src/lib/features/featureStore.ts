@@ -1,10 +1,13 @@
 import { writable, get, type Readable } from "svelte/store";
+import { listen } from "@tauri-apps/api/event";
 import { invoke as defaultInvoke } from "../ipc/invoke";
+import { isTauri } from "../platform";
 import { browserStorage, type StorageLike } from "../repos/persist";
 import { reconcileDisabled, unknownDisabled, withFeatureState } from "./clamp";
 
 /** Last-known copy for the first synchronous render; Rust stays the owner. */
 export const FEATURES_CACHE_KEY = "waylode_features_cache_v1";
+export const FEATURES_CHANGED_EVENT = "waylode:features-changed";
 
 /** What `cmd_features` and `cmd_features_save` answer (camelCase on the wire). */
 export interface FeaturesView {
@@ -100,16 +103,34 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     return next;
   }
 
+  const load = () =>
+    serial(async () => {
+      try {
+        adopt(await invoke<FeaturesView>("cmd_features"));
+      } catch (error) {
+        state.update((current) => ({ ...current, error: message(error) }));
+      }
+    });
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== FEATURES_CACHE_KEY) return;
+      const cached = readCache(storage);
+      state.update((current) => ({ ...current, disabled: cached }));
+    });
+  }
+
+  if (isTauri()) {
+    void listen(FEATURES_CHANGED_EVENT, () => {
+      void load();
+    }).catch(() => {
+      /* ignore listener setup failures in non-Tauri or test contexts */
+    });
+  }
+
   return {
     subscribe: state.subscribe,
-    load: () =>
-      serial(async () => {
-        try {
-          adopt(await invoke<FeaturesView>("cmd_features"));
-        } catch (error) {
-          state.update((current) => ({ ...current, error: message(error) }));
-        }
-      }),
+    load,
     save: (disabled) => serial(() => saveNow(() => disabled)),
     setFeature: (id, on) =>
       serial(() => saveNow((current) => withFeatureState(current, id, on))),

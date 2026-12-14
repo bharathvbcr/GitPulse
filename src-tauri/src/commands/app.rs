@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ipc_error::CommandError;
+use tauri::Emitter;
 
 /// Checks whether a newer Waylode release has been published.
 ///
@@ -603,17 +604,23 @@ pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError
     off_thread(move || Ok(crate::tool_config::features_view())).await
 }
 
+/// Broadcast event emitted whenever `tools.json` feature toggles change.
+pub const EVENT_FEATURES_CHANGED: &str = "waylode:features-changed";
+
 /// Replaces the list of turned-off features. Refused while the stored block is
 /// unreadable, and for an id that fails the shape or bounds.
 #[tauri::command(async)]
 pub async fn cmd_features_save(
+    app: AppHandle,
     disabled: Vec<String>,
 ) -> Result<crate::tool_config::FeaturesView, IpcError> {
-    off_thread(move || {
+    let view = off_thread(move || {
         crate::tool_config::set_features(disabled).map_err(CommandError::from)?;
         Ok(crate::tool_config::features_view())
     })
-    .await
+    .await?;
+    let _ = app.emit(EVENT_FEATURES_CHANGED, ());
+    Ok(view)
 }
 
 /// Reports which terminal sessions the user can actually see.

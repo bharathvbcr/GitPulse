@@ -109,6 +109,20 @@ export function createThemeStore() {
     }
   }
 
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const next: ThemePreference =
+        event.newValue === "light" || event.newValue === "dark" || event.newValue === "system"
+          ? event.newValue
+          : "system";
+      if (next === preference) return;
+      preference = next;
+      preferenceState.set(preference);
+      resolveTo(preference === "system" ? systemTheme() : preference);
+    });
+  }
+
   return {
     subscribe,
     preferenceState: { subscribe: preferenceState.subscribe },

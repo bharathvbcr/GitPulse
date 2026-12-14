@@ -7,7 +7,20 @@ import {
   exitAgentFocus,
   type FocusPresetState,
 } from "../views/focusPreset";
-import { VIEW_TABS, type ViewTab } from "../repos/persist";
+import type { ViewTab } from "../repos/persist";
+
+/**
+ * Computes the effective hidden-view list for the header bar by overlaying
+ * transient Agent Focus visibility on top of persisted `interfaceStore.hiddenViews`
+ * without ever mutating persisted preferences.
+ */
+export function effectiveFocusHiddenViews(
+  persistedHiddenViews: readonly ViewTab[],
+  focusState: Pick<FocusPresetState, "active" | "hiddenViews">,
+): readonly ViewTab[] {
+  if (!focusState.active) return persistedHiddenViews;
+  return [...new Set<ViewTab>([...persistedHiddenViews, ...focusState.hiddenViews])];
+}
 
 function createFocusModeStore() {
   const state = writable<FocusPresetState>(
@@ -18,11 +31,12 @@ function createFocusModeStore() {
     }),
   );
 
-  function applyToApp(next: FocusPresetState) {
-    const hiddenSet = new Set(next.hiddenViews);
-    for (const tab of VIEW_TABS) {
-      interfaceStore.setViewHidden(tab, hiddenSet.has(tab));
-    }
+  /**
+   * Applies only transient session navigation (active tab + dock visibility).
+   * Persisted `interfaceStore.hiddenViews` is intentionally NEVER mutated so
+   * reloading during Agent Focus always restores the exact pre-focus workspace.
+   */
+  function applyTransientSession(next: FocusPresetState) {
     if (get(repoStore).currentPath) {
       repoStore.setActiveTab(next.activeTab);
       repoStore.setTerminalOpen(next.dockExpanded);
@@ -45,7 +59,7 @@ function createFocusModeStore() {
           });
       const next = enterAgentFocus(base, preferredTab);
       state.set(next);
-      applyToApp(next);
+      applyTransientSession(next);
       return next;
     },
     exit(): FocusPresetState {
@@ -53,7 +67,7 @@ function createFocusModeStore() {
       if (!current.active) return current;
       const next = exitAgentFocus(current);
       state.set(next);
-      applyToApp(next);
+      applyTransientSession(next);
       return next;
     },
     toggle(preferredTab: "work" | "mavi" = "work"): FocusPresetState {

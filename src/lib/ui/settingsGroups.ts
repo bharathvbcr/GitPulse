@@ -85,6 +85,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
+  { section: "profiles", label: "Split layouts", settings: ["profiles-layouts"] },
 
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
   { section: "keybindings", label: "Export & import", settings: ["config-portability"] },

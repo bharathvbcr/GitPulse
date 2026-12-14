@@ -143,6 +143,8 @@
   const loadTerminalPanel = () => import("./lib/components/TerminalPanel.svelte");
   const loadCodeStackViewer = () => import("./lib/components/CodeStackViewer.svelte");
   const loadGitHubPanel = () => import("./lib/components/GitHubPanel.svelte");
+  const loadSplitLayoutHost = () => import("./lib/components/SplitLayoutHost.svelte");
+  import { layoutEngineStore } from "./lib/layouts/layoutEngineStore";
   const loadReflogViewer = () => import("./lib/components/ReflogViewer.svelte");
   const loadSuspectsList = () => import("./lib/components/SuspectsList.svelte");
   const loadRepoMapPanel = () => import("./lib/components/RepoMapPanel.svelte");
@@ -1954,7 +1956,16 @@
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
             <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
-              {#if $repoStore.activeTab === "work"}
+              {#if $layoutEngineStore.activeLayout}
+                <LazyMount
+                  load={loadSplitLayoutHost}
+                  name="Split layout"
+                  props={{
+                    layout: $layoutEngineStore.activeLayout,
+                    layoutRef: $layoutEngineStore.activeLayoutRef,
+                  }}
+                />
+              {:else if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}
                   loadGitHub={loadGitHubPanel}

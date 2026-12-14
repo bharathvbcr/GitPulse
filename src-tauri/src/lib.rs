@@ -111,6 +111,7 @@ pub mod tool_install;
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
 pub mod updates;
+pub mod user_config;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
@@ -1083,6 +1084,10 @@ pub fn run() {
             cmd_mods_safe_mode,
             cmd_config_export,
             cmd_config_import,
+            cmd_list_layouts,
+            cmd_preview_repo_layouts,
+            cmd_approve_repo_layout,
+            cmd_apply_layout,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)

@@ -118,6 +118,20 @@ export const CONTRACTS = Object.freeze([
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
   { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView"] },
+  // Declarative split-pane layouts (`cmd_list_layouts`, `cmd_preview_repo_layouts`, `cmd_apply_layout`).
+  {
+    label: "layouts",
+    rustPath: rust("user_config", "layouts.rs"),
+    tsPath: ts("layouts", "types.ts"),
+    structs: [
+      "LayoutDocument",
+      "ExecutablePaneAction",
+      "RepoLayoutPreview",
+      "UserLayoutEntry",
+      "LayoutListResult",
+      "LayoutApplyResult",
+    ],
+  },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },

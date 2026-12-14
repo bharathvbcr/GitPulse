@@ -1528,6 +1528,11 @@
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
                     {/if}
                   </div>
+                  <div data-setting="profiles-layouts" hidden={!shown("profiles-layouts")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "layouts" }} />
+                    {/if}
+                  </div>
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">

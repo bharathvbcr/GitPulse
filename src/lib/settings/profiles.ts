@@ -10,7 +10,15 @@ import { formatHex, parseHex } from "../ui/color/oklch";
 import { normalizeFamily } from "../ui/appearance/fonts";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
-import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
+import { clampSidebarWidth } from "../sidebar/metrics";
+import { isPanelMode, type PanelModes } from "../ui/panelMode";
+import type { ThemePreference } from "../stores/themeStore";
+import type { LayoutRef } from "../layouts/types";
+import { clampTerminalDockHeight } from "../terminal/dockMetrics";
+import {
+  type InterfacePrefs,
+  type SavedInterfaceProfile,
+} from "../stores/interfaceStore";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
 
@@ -94,6 +102,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "statusBarWidgets",
   "sidebarSide",
   "terminalDockPosition",
+  "terminalDockHeight",
   "zenMode",
   "hiddenViews",
   "hiddenSections",
@@ -115,8 +124,28 @@ export const PROFILE_ALLOWLIST_KEYS = [
  */
 export const PROFILE_FEATURES_KEY = "disabledFeatures";
 
-const ALLOWLIST_SET: ReadonlySet<string> = new Set([...PROFILE_ALLOWLIST_KEYS, PROFILE_FEATURES_KEY]);
+export const PROFILE_EXTERNAL_KEYS = [
+  "sidebarWidth",
+  "sidebarCollapsed",
+  "panelModes",
+  "themePreference",
+  "layoutRef",
+] as const;
+
+const ALLOWLIST_SET: ReadonlySet<string> = new Set([
+  ...PROFILE_ALLOWLIST_KEYS,
+  PROFILE_FEATURES_KEY,
+  ...PROFILE_EXTERNAL_KEYS,
+]);
 const SURFACE_IDS: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
+
+export interface ProfileExternalState {
+  readonly sidebarWidth?: number;
+  readonly sidebarCollapsed?: boolean;
+  readonly panelModes?: PanelModes;
+  readonly themePreference?: ThemePreference;
+  readonly layoutRef?: LayoutRef | null;
+}
 
 export interface ProfileDocument {
   readonly schema: typeof PROFILE_SCHEMA_ID;
@@ -129,12 +158,33 @@ export function exportProfileDocument(
   prefs: InterfacePrefs,
   name: string,
   disabledFeatures: readonly string[] = [],
+  external?: ProfileExternalState,
 ): ProfileDocument {
   const settings: Record<string, unknown> = {};
   for (const key of PROFILE_ALLOWLIST_KEYS) {
     settings[key] = prefs[key];
   }
   settings[PROFILE_FEATURES_KEY] = [...disabledFeatures];
+  if (external) {
+    if (typeof external.sidebarWidth === "number" && Number.isFinite(external.sidebarWidth)) {
+      settings.sidebarWidth = clampSidebarWidth(external.sidebarWidth);
+    }
+    if (typeof external.sidebarCollapsed === "boolean") {
+      settings.sidebarCollapsed = external.sidebarCollapsed;
+    }
+    if (external.panelModes) {
+      settings.panelModes = {
+        sidebar: external.panelModes.sidebar,
+        dock: external.panelModes.dock,
+      };
+    }
+    if (external.themePreference) {
+      settings.themePreference = external.themePreference;
+    }
+    if (external.layoutRef !== undefined) {
+      settings.layoutRef = external.layoutRef;
+    }
+  }
   return {
     schema: PROFILE_SCHEMA_ID,
     name: name.trim() || "Waylode Profile",
@@ -153,6 +203,11 @@ export interface ProfileImportValidation {
    * applies it through the feature store.
    */
   readonly disabledFeatures: readonly string[] | null;
+  readonly sidebarWidth?: number;
+  readonly sidebarCollapsed?: boolean;
+  readonly panelModes?: PanelModes;
+  readonly themePreference?: ThemePreference;
+  readonly layoutRef?: LayoutRef | null;
   readonly skippedFields: readonly string[];
   readonly errors: readonly string[];
 }
@@ -190,6 +245,11 @@ export function validateProfileImport(
   const patch: { -readonly [K in keyof InterfacePrefs]?: InterfacePrefs[K] } = {};
   const skippedFields: string[] = [];
   let disabledFeatures: string[] | null = null;
+  let sidebarWidth: number | undefined;
+  let sidebarCollapsed: boolean | undefined;
+  let panelModes: PanelModes | undefined;
+  let themePreference: ThemePreference | undefined;
+  let layoutRef: LayoutRef | null | undefined;
 
   for (const [key, val] of Object.entries(rawSettings as Record<string, unknown>)) {
     if (!ALLOWLIST_SET.has(key)) {
@@ -250,6 +310,57 @@ export function validateProfileImport(
       case "terminalDockPosition":
         if (val === "bottom" || val === "right") patch.terminalDockPosition = val;
         else skippedFields.push(key);
+        break;
+      case "terminalDockHeight":
+        if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+          patch.terminalDockHeight = clampTerminalDockHeight(val);
+        } else skippedFields.push(key);
+        break;
+      case "sidebarWidth":
+        if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+          sidebarWidth = clampSidebarWidth(val);
+        } else skippedFields.push(key);
+        break;
+      case "sidebarCollapsed":
+        if (typeof val === "boolean") sidebarCollapsed = val;
+        else skippedFields.push(key);
+        break;
+      case "panelModes":
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          const rec = val as Record<string, unknown>;
+          if (isPanelMode(rec.sidebar) && isPanelMode(rec.dock)) {
+            panelModes = { sidebar: rec.sidebar, dock: rec.dock };
+          } else {
+            skippedFields.push(key);
+          }
+        } else skippedFields.push(key);
+        break;
+      case "themePreference":
+        if (val === "system" || val === "dark" || val === "light") {
+          themePreference = val;
+        } else skippedFields.push(key);
+        break;
+      case "layoutRef":
+        if (val === null) {
+          layoutRef = null;
+        } else if (val && typeof val === "object" && !Array.isArray(val)) {
+          const rec = val as Record<string, unknown>;
+          const trimmed = typeof rec.name === "string" ? rec.name.trim() : "";
+          const hasControl = [...trimmed].some((ch) => {
+            const code = ch.charCodeAt(0);
+            return code < 32 || code === 127;
+          });
+          if (
+            (rec.source === "user" || rec.source === "repo") &&
+            trimmed.length > 0 &&
+            trimmed.length <= 128 &&
+            !hasControl
+          ) {
+            layoutRef = { source: rec.source, name: trimmed };
+          } else {
+            skippedFields.push(key);
+          }
+        } else skippedFields.push(key);
         break;
       case "zenMode":
       case "reduceMotion":
@@ -359,7 +470,19 @@ export function validateProfileImport(
       patch.hiddenSections = patch.hiddenSections.filter((key) => !off.has(`section:${key}`));
     }
   }
-  return { ok: true, name, patch, disabledFeatures, skippedFields, errors: [] };
+  return {
+    ok: true,
+    name,
+    patch,
+    disabledFeatures,
+    ...(sidebarWidth !== undefined ? { sidebarWidth } : {}),
+    ...(sidebarCollapsed !== undefined ? { sidebarCollapsed } : {}),
+    ...(panelModes !== undefined ? { panelModes } : {}),
+    ...(themePreference !== undefined ? { themePreference } : {}),
+    ...(layoutRef !== undefined ? { layoutRef } : {}),
+    skippedFields,
+    errors: [],
+  };
 }
 
 export function buildSavedProfile(
@@ -367,13 +490,14 @@ export function buildSavedProfile(
   id: string,
   name: string,
   disabledFeatures: readonly string[] = [],
+  external?: ProfileExternalState,
 ): SavedInterfaceProfile {
   return {
     id,
     name: name.trim() || "Custom Profile",
     schema: PROFILE_SCHEMA_ID,
     createdAt: Date.now(),
-    payload: exportProfileDocument(prefs, name, disabledFeatures).settings,
+    payload: exportProfileDocument(prefs, name, disabledFeatures, external).settings,
   };
 }
 

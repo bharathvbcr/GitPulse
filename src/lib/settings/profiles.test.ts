@@ -221,3 +221,67 @@ describe("an imported keymap is judged on the real host", () => {
     }
   });
 });
+
+describe("extended waylode-profile/1 geometry, theme, panelModes, and layoutRef fields", () => {
+  it("exports and validates terminalDockHeight, sidebarWidth, sidebarCollapsed, panelModes, themePreference, and layoutRef", () => {
+    interfaceStore.reset();
+    interfaceStore.setTerminalDockHeight(320);
+
+    const doc = exportProfileDocument(get(interfaceStore), "Split Review", ["view:mavi"], {
+      sidebarWidth: 280,
+      sidebarCollapsed: true,
+      panelModes: { sidebar: "overlay", dock: "docked" },
+      themePreference: "dark",
+      layoutRef: { source: "repo", name: "Dual Review" },
+    });
+
+    expect(doc.settings.terminalDockHeight).toBe(320);
+    expect(doc.settings.sidebarWidth).toBe(280);
+    expect(doc.settings.sidebarCollapsed).toBe(true);
+    expect(doc.settings.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(doc.settings.themePreference).toBe("dark");
+    expect(doc.settings.layoutRef).toEqual({ source: "repo", name: "Dual Review" });
+
+    const imported = validateProfileImport(doc);
+    expect(imported.ok).toBe(true);
+    expect(imported.patch.terminalDockHeight).toBe(320);
+    expect(imported.sidebarWidth).toBe(280);
+    expect(imported.sidebarCollapsed).toBe(true);
+    expect(imported.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(imported.themePreference).toBe("dark");
+    expect(imported.layoutRef).toEqual({ source: "repo", name: "Dual Review" });
+    expect(imported.skippedFields).toEqual([]);
+  });
+
+  it("rejects malformed extended profile fields into skippedFields", () => {
+    const imported = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Bad Extended",
+      settings: {
+        terminalDockHeight: -5,
+        sidebarWidth: "wide",
+        sidebarCollapsed: "yes",
+        panelModes: { sidebar: "floating", dock: "docked" },
+        themePreference: "neon",
+        layoutRef: { source: "evil", name: "x" },
+      },
+    });
+    expect(imported.ok).toBe(true);
+    expect(imported.patch.terminalDockHeight).toBeUndefined();
+    expect(imported.sidebarWidth).toBeUndefined();
+    expect(imported.sidebarCollapsed).toBeUndefined();
+    expect(imported.panelModes).toBeUndefined();
+    expect(imported.themePreference).toBeUndefined();
+    expect(imported.layoutRef).toBeUndefined();
+    expect(imported.skippedFields).toEqual(
+      expect.arrayContaining([
+        "terminalDockHeight",
+        "sidebarWidth",
+        "sidebarCollapsed",
+        "panelModes",
+        "themePreference",
+        "layoutRef",
+      ]),
+    );
+  });
+});

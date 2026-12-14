@@ -788,6 +788,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "export import profile json tools.json backup restore portable share copy settings",
   },
   {
+    id: "profiles-layouts",
+    section: "profiles",
+    label: "Declarative split layouts",
+    keywords: "split layout pane declarative waylode-layout/1 .gitpulse/layouts.json workspace consent approve",
+  },
+  {
     id: "update-now",
     section: "updates",
     label: "Check now",

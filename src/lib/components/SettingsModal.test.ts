@@ -898,12 +898,13 @@ describe("SettingsModal group pills and rail tooltips", () => {
       ["terminal-input", "input"],
       ["profiles-presets", "presets"],
       ["profiles-portable", "portable"],
+      ["profiles-layouts", "layouts"],
     ] as const) {
       const row = source.slice(source.indexOf(`data-setting="${id}"`));
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(3);
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {

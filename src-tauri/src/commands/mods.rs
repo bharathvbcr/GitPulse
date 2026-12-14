@@ -216,8 +216,8 @@ fn parse_config_import(payload: &Value) -> Result<ConfigImport, String> {
 }
 
 #[tauri::command(async)]
-pub async fn cmd_config_import(payload: Value) -> Result<ToolConfig, IpcError> {
-    off_thread(move || {
+pub async fn cmd_config_import(app: AppHandle, payload: Value) -> Result<ToolConfig, IpcError> {
+    let cfg = off_thread(move || {
         let import = parse_config_import(&payload).map_err(CommandError::from)?;
         tool_config::update(|cfg| {
             if let Some(next) = import.session_alerts {
@@ -233,7 +233,9 @@ pub async fn cmd_config_import(payload: Value) -> Result<ToolConfig, IpcError> {
         })
         .map_err(CommandError::from)
     })
-    .await
+    .await?;
+    let _ = app.emit(super::EVENT_FEATURES_CHANGED, ());
+    Ok(cfg)
 }
 
 #[cfg(test)]

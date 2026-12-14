@@ -62,7 +62,7 @@ export interface PanelModeStore extends Readable<PanelModes> {
 }
 
 export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem"> | null = readStorage()): PanelModeStore {
-  const { subscribe, update } = writable<PanelModes>(parsePanelModes(storage?.getItem(PANEL_MODE_STORAGE_KEY) ?? null));
+  const { subscribe, update, set } = writable<PanelModes>(parsePanelModes(storage?.getItem(PANEL_MODE_STORAGE_KEY) ?? null));
 
   function commit(next: PanelModes): PanelModes {
     try {
@@ -71,6 +71,13 @@ export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem
       /* quota or private mode: keep the in-memory choice */
     }
     return next;
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== PANEL_MODE_STORAGE_KEY) return;
+      set(parsePanelModes(event.newValue));
+    });
   }
 
   return {
