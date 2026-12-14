@@ -4,12 +4,18 @@
 
   // Survives the per-tab remount so revisiting the reflog view renders the
   // last-known table instantly; the fetch then refreshes it in place.
-  const reflogCache = createRepoPanelCache<ReflogEntry[]>();
+  interface CachedReflog {
+    entries: ReflogEntry[];
+    meta: PageMeta;
+  }
+  const reflogCache = createRepoPanelCache<CachedReflog>();
   const opCache = createRepoPanelCache<OpSnapshotSummary[]>();
 </script>
 
 <script lang="ts">
-  import type { ReflogEntry } from "../branches/types";
+  import type { ReflogEntry, ReflogPage } from "../branches/types";
+  import { mergePageItems, type PageMeta } from "../pagination/types";
+  import LoadMoreFooter from "./LoadMoreFooter.svelte";
   import type {
     OpRefEntry,
     OpSnapshotList,
@@ -47,8 +53,11 @@
 
   let mode: ReflogMode = $state("reflog");
   let entries: ReflogEntry[] = $state([]);
+  let reflogMeta = $state<PageMeta | null>(null);
   let loading = $state(false);
+  let loadingMore = $state(false);
   let errorMsg = $state<string | null>(null);
+  let loadMoreError = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
   /** The entry last selected here; several entries can name one commit. */
   let selectedSelector = $state<string | null>(null);
@@ -202,21 +211,50 @@
     inflight = guard;
     loading = true;
     errorMsg = null;
+    loadMoreError = null;
     try {
-      const next = await invoke<ReflogEntry[]>("cmd_get_reflog", {
+      const page = await invoke<ReflogPage>("cmd_get_reflog_page", {
         repoPath: repo,
-        maxEntries: REFLOG_ENTRY_LIMIT,
+        cursor: null,
+        limit: REFLOG_ENTRY_LIMIT,
       });
       if (!guard.isLive()) return;
-      entries = next;
-      reflogCache.set(repo, next);
+      entries = page.entries;
+      reflogMeta = page.meta;
+      reflogCache.set(repo, { entries: page.entries, meta: page.meta });
     } catch (err) {
       if (!guard.isLive()) return;
       const reported = reportPanelError("reflog", err);
       errorMsg = `${describeFailure({ verb: "load", object: "the reflog" }, err).headline} ${reported}`;
       entries = [];
+      reflogMeta = null;
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function loadMore() {
+    const repo = $repoStore.currentPath;
+    const cursor = reflogMeta?.next_cursor;
+    if (!repo || !cursor || loadingMore) return;
+    loadingMore = true;
+    loadMoreError = null;
+    try {
+      const page = await invoke<ReflogPage>("cmd_get_reflog_page", {
+        repoPath: repo,
+        cursor,
+        limit: REFLOG_ENTRY_LIMIT,
+      });
+      if ($repoStore.currentPath !== repo) return;
+      entries = mergePageItems(entries, page.entries, (e) => e.selector);
+      reflogMeta = page.meta;
+      reflogCache.set(repo, { entries, meta: page.meta });
+    } catch (err) {
+      if ($repoStore.currentPath !== repo) return;
+      const reported = reportPanelError("reflog", err);
+      loadMoreError = `${describeFailure({ verb: "load", object: "more reflog entries" }, err).headline} ${reported}`;
+    } finally {
+      loadingMore = false;
     }
   }
 
@@ -277,8 +315,11 @@
         inflight?.cancel();
         opInflight?.cancel();
         entries = [];
+        reflogMeta = null;
         errorMsg = null;
+        loadMoreError = null;
         loading = false;
+        loadingMore = false;
         opEntries = [];
         opTotal = 0;
         opErrorMsg = null;
@@ -292,7 +333,10 @@
       // Hydrate last-known entries synchronously so a revisit renders
       // instantly and the refresh below updates the table in place.
       const cached = reflogCache.get(repo);
-      if (cached) entries = cached;
+      if (cached) {
+        entries = cached.entries;
+        reflogMeta = cached.meta;
+      }
       void load();
       const started = inflight;
       if (mode === "ops") {
@@ -329,7 +373,7 @@
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        HEAD's reflog · {#if reflogMeta?.total_count != null && reflogMeta.total_count > entries.length}{entries.length} of {reflogMeta.total_count} entries{:else}{plural(reflogMeta?.total_count ?? entries.length, "entry", "entries")}{/if}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -360,13 +404,6 @@
         hint="The commit filter narrows the entries already loaded. Clear it to see them all."
       />
     {:else}
-      {#if entries.length >= REFLOG_ENTRY_LIMIT}
-        <div class="shrink-0 px-3 pt-2">
-          <div class="gp-notice text-meta" data-tone="warn" role="status">
-            Showing the 200 most recent reflog entries. Older reflog history may exist.
-          </div>
-        </div>
-      {/if}
       <div class="flex-1 min-h-0 overflow-auto">
         <table class="w-full text-left">
           <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
@@ -413,6 +450,20 @@
           </tbody>
         </table>
       </div>
+      {#if reflogMeta?.has_more || loadMoreError}
+        <div class="shrink-0 px-3 py-2 bg-surface/40">
+          <LoadMoreFooter
+            loaded={entries.length}
+            totalCount={reflogMeta?.total_count ?? null}
+            totalExact={reflogMeta?.total_exact ?? true}
+            hasMore={reflogMeta?.has_more === true && !!reflogMeta?.next_cursor}
+            loading={loadingMore}
+            error={loadMoreError}
+            noun="entries"
+            onLoadMore={loadMore}
+          />
+        </div>
+      {/if}
     {/if}
     {:else}
       {#if undoSuccess}

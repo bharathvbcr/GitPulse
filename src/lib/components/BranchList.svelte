@@ -1249,7 +1249,7 @@
       <GitBranch size={11} class="shrink-0" />
     {/if}
     <span class="truncate">{row.section.label}</span>
-    <span class="font-normal text-faint">({row.section.branchCount})</span>
+    <span class="font-normal text-faint tabular-nums">({row.section.kind === "tags" && !debouncedQuery && $repoStore.tagsTotal !== null ? $repoStore.tagsTotal : row.section.branchCount})</span>
   </button>
 {/snippet}
 
@@ -1339,11 +1339,39 @@
       <AlertTriangle size={11} class="mt-0.5 shrink-0" />
       <span>The tag list couldn't be read, so this may not be complete.</span>
     </p>
-  {:else if $repoStore.tagsTruncated}
-    <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>Showing the newest {$repoStore.tags.length} tags. Older tags exist and are not listed.</span>
-    </p>
+  {:else if $repoStore.tagsTruncated || $repoStore.tagsLoadMoreError}
+    <div class="px-2 {gapBand} flex flex-col gap-1">
+      {#if $repoStore.tagsTruncated}
+        <div class="flex items-center justify-between gap-1.5 text-meta text-warn">
+          <span class="flex items-start gap-1.5 min-w-0">
+            <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+            <span class="tabular-nums">
+              {#if $repoStore.tagsTotal !== null}
+                Showing {$repoStore.tags.length} of {$repoStore.tagsTotal} tags.
+              {:else}
+                Showing the newest {$repoStore.tags.length} tags. Older tags exist.
+              {/if}
+            </span>
+          </span>
+          {#if $repoStore.tagsNextCursor}
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              disabled={$repoStore.tagsLoadingMore}
+              onclick={() => void repoStore.loadMoreTags()}
+            >
+              {$repoStore.tagsLoadingMore ? "Loading…" : "Load more tags"}
+            </button>
+          {/if}
+        </div>
+      {/if}
+      {#if $repoStore.tagsLoadMoreError}
+        <p class="text-meta text-danger" role="alert">
+          Couldn't load more tags: {$repoStore.tagsLoadMoreError}
+        </p>
+      {/if}
+    </div>
   {/if}
 
   <!-- Search Box -->

@@ -4,10 +4,14 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePage, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
+use crate::pagination::{
+    extract_url_query_param, parse_link_next_url, parse_page_number_cursor, PageMeta,
+};
 use http::Method;
 use serde::Deserialize;
 use url::Url;
@@ -52,7 +56,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,7 +80,36 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+}
+
+/// Derives unified [`PageMeta`] from GitLab REST v4 pagination headers
+/// (`x-total`, `x-next-page`, and fallback `link` `rel="next"`).
+pub fn parse_gitlab_page_meta(
+    x_total: Option<&str>,
+    x_next_page: Option<&str>,
+    link: Option<&str>,
+) -> PageMeta {
+    let total_count = x_total
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok());
+    let next_from_header = x_next_page
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.to_string());
+    let next_cursor = next_from_header.or_else(|| {
+        link.and_then(parse_link_next_url)
+            .and_then(|u| extract_url_query_param(&u, "page"))
+    });
+    PageMeta {
+        total_count,
+        total_exact: total_count.is_some(),
+        has_more: next_cursor.is_some(),
+        next_cursor,
     }
 }
 
@@ -84,19 +121,62 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let page = parse_page_number_cursor(cursor)?;
+        let per_page = limit.clamp(1, 50);
+        let resp = self.get_response(
+            repo,
+            &format!("merge_requests?state=opened&per_page={per_page}&page={page}"),
+        )?;
+        let items = parse_gitlab_mrs(&resp.body)?;
+        let meta = parse_gitlab_page_meta(
+            resp.x_total.as_deref(),
+            resp.x_next_page.as_deref(),
+            resp.link.as_deref(),
+        );
+        Ok(ForgePage { items, meta })
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+        let page = parse_page_number_cursor(cursor)?;
+        let per_page = limit.clamp(1, 50);
+        let resp =
+            self.get_response(repo, &format!("pipelines?per_page={per_page}&page={page}"))?;
+        let items = parse_gitlab_pipelines(&resp.body)?;
+        let meta = parse_gitlab_page_meta(
+            resp.x_total.as_deref(),
+            resp.x_next_page.as_deref(),
+            resp.link.as_deref(),
+        );
+        Ok(ForgePage { items, meta })
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ForgePage<ForgeIssue>, CommandError> {
+        let page = parse_page_number_cursor(cursor)?;
+        let per_page = limit.clamp(1, 50);
+        let resp = self.get_response(
+            repo,
+            &format!("issues?state=opened&per_page={per_page}&page={page}"),
+        )?;
+        let items = parse_gitlab_issues(&resp.body)?;
+        let meta = parse_gitlab_page_meta(
+            resp.x_total.as_deref(),
+            resp.x_next_page.as_deref(),
+            resp.link.as_deref(),
+        );
+        Ok(ForgePage { items, meta })
     }
 
     fn post_note(
@@ -381,5 +461,30 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_pagination_headers_and_exact_boundary() {
+        let meta = parse_gitlab_page_meta(Some("184"), Some("2"), None);
+        assert_eq!(meta.total_count, Some(184));
+        assert!(meta.total_exact);
+        assert!(meta.has_more);
+        assert_eq!(meta.next_cursor.as_deref(), Some("2"));
+
+        let last_page = parse_gitlab_page_meta(Some("50"), Some(""), None);
+        assert_eq!(last_page.total_count, Some(50));
+        assert!(last_page.total_exact);
+        assert!(!last_page.has_more);
+        assert_eq!(last_page.next_cursor, None);
+
+        let via_link = parse_gitlab_page_meta(
+            None,
+            None,
+            Some(r#"<https://gitlab.com/api/v4/projects/1/issues?page=3>; rel="next""#),
+        );
+        assert_eq!(via_link.total_count, None);
+        assert!(!via_link.total_exact);
+        assert!(via_link.has_more);
+        assert_eq!(via_link.next_cursor.as_deref(), Some("3"));
     }
 }

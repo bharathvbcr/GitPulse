@@ -386,11 +386,29 @@ pub async fn cmd_list_tags(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_list_tags_page(
+    repo_path: String,
+    cursor: Option<String>,
+    limit: Option<usize>,
+) -> Result<crate::engine::git_reader::TagList, IpcError> {
+    off_thread(move || GitReader::list_tags_page(&repo_path, cursor.as_deref(), limit)).await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_get_reflog(
     repo_path: String,
     max_entries: Option<usize>,
 ) -> Result<Vec<ReflogEntry>, IpcError> {
     off_thread(move || GitReader::get_reflog(&repo_path, max_entries.unwrap_or(200))).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_reflog_page(
+    repo_path: String,
+    cursor: Option<String>,
+    limit: Option<usize>,
+) -> Result<crate::engine::git_reader::ReflogPage, IpcError> {
+    off_thread(move || GitReader::get_reflog_page(&repo_path, cursor.as_deref(), limit)).await
 }
 
 /// Repository-wide content search (using `dcgrep` when installed for the

@@ -1,4 +1,5 @@
 import type { LowDisk } from "../stores/hostLoadStore";
+import type { PageMeta } from "../pagination/types";
 
 export interface BranchInfo {
   name: string;
@@ -106,6 +107,8 @@ export interface TagInfo {
 export interface TagList {
   tags: TagInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
 }
 
 /**
@@ -118,12 +121,19 @@ export interface TagList {
 export function parseTagList(value: unknown): {
   tags: TagInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   failed: boolean;
 } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return { tags: [], truncated: false, failed: true };
   }
-  const rec = value as { tags?: unknown; truncated?: unknown };
+  const rec = value as {
+    tags?: unknown;
+    truncated?: unknown;
+    total_count?: unknown;
+    next_cursor?: unknown;
+  };
   if (!Array.isArray(rec.tags) || typeof rec.truncated !== "boolean") {
     return { tags: [], truncated: false, failed: true };
   }
@@ -164,7 +174,13 @@ export function parseTagList(value: unknown): {
       compared_to: typeof t.compared_to === "string" ? t.compared_to : null,
     });
   }
-  return { tags, truncated: rec.truncated, failed: false };
+  return {
+    tags,
+    truncated: rec.truncated,
+    total_count: typeof rec.total_count === "number" ? rec.total_count : undefined,
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : undefined,
+    failed: false,
+  };
 }
 
 export interface BranchFolder {
@@ -198,6 +214,12 @@ export interface ReflogEntry {
   action: string;
   message: string;
   timestamp: number;
+}
+
+/** Wire shape of `cmd_get_reflog_page`. */
+export interface ReflogPage {
+  entries: ReflogEntry[];
+  meta: PageMeta;
 }
 
 /** One commit named in a `ResetPreview` (Rust `git_reader::PreviewCommit`). */

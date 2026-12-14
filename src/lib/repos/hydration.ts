@@ -47,6 +47,8 @@ export interface BranchGraphFacetPayload {
 export interface MetadataFacetPayload {
   tags: TagInfo[];
   tagsTruncated: boolean;
+  tagsTotal: number | null;
+  tagsNextCursor: string | null;
   tagsFailed: boolean;
   operation: OperationState;
   stashEntries: StashEntry[];
@@ -182,7 +184,13 @@ export function createHydrationController(deps: HydrationDeps) {
     const [tags, operation, stash, fetchedAt] = await Promise.all([
       invokeFn<unknown>("cmd_list_tags", { repoPath: path })
         .then((raw) => parseTagList(raw))
-        .catch(() => ({ tags: [] as TagInfo[], truncated: false, failed: true })),
+        .catch(() => ({
+          tags: [] as TagInfo[],
+          truncated: false,
+          total_count: undefined,
+          next_cursor: undefined,
+          failed: true,
+        })),
       invokeFn<RepoOperation | null>("cmd_repo_operation", { repoPath: path })
         .then((value) => ({ operation: value ?? null, probeFailed: false }))
         .catch(() => ({ operation: null, probeFailed: true })),
@@ -196,6 +204,8 @@ export function createHydrationController(deps: HydrationDeps) {
     return {
       tags: tags.tags,
       tagsTruncated: tags.truncated,
+      tagsTotal: tags.total_count ?? null,
+      tagsNextCursor: tags.next_cursor ?? null,
       tagsFailed: tags.failed,
       operation,
       stashEntries: stash.entries,

@@ -20,17 +20,25 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_next_cursor: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
             runs_truncated: false,
+            runs_total: None,
+            runs_next_cursor: None,
             error: Some(e),
             issues: Vec::new(),
             issues_error: None,
             issues_truncated: false,
+            issues_total: None,
+            issues_next_cursor: None,
             releases: Vec::new(),
             releases_error: None,
             releases_truncated: false,
+            releases_total: None,
+            releases_next_cursor: None,
             warnings: Vec::new(),
         })
 }
@@ -56,9 +64,26 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         repo: String::new(),
         runs: Vec::new(),
         truncated: false,
+        total_count: None,
+        next_cursor: None,
         error: Some(e),
         went_red: Vec::new(),
     })
+}
+
+/// Fetches a single cursor-addressed page for any GitHub section (PRs, issues,
+/// releases, workflow runs, workflows, Dependabot alerts, or code scanning alerts).
+#[tauri::command(async)]
+pub async fn cmd_github_list_page(
+    repo_path: String,
+    section: crate::github::GitHubPageSection,
+    cursor: Option<String>,
+    limit: Option<usize>,
+) -> Result<crate::github::GitHubListPage, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_github_list_page(&repo_path, section, cursor.as_deref(), limit)
+    })
+    .await
 }
 
 /// Open Dependabot alerts for the Health view, via `gh api`. Like

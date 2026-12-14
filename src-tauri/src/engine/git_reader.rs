@@ -166,6 +166,12 @@ pub struct TagInfo {
 pub struct TagList {
     pub tags: Vec<TagInfo>,
     pub truncated: bool,
+    /// True total number of tags in the repository before slicing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+    /// Next integer offset cursor when more tags exist past this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +331,13 @@ pub struct ReflogEntry {
     /// move, not the committer date of the commit it moved to. `0` when git's
     /// output named no readable time.
     pub timestamp: i64,
+}
+
+/// Paginated `cmd_get_reflog_page` payload with true local reflog total count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflogPage {
+    pub entries: Vec<ReflogEntry>,
+    pub meta: crate::pagination::PageMeta,
 }
 
 /// Splits `HEAD@{1785000000}`, a reflog selector rendered with `--date=unix`,
@@ -2128,6 +2141,14 @@ impl GitReader {
     }
 
     pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
+        Self::list_tags_page(repo_path, 0, TAG_LIST_CAP)
+    }
+
+    pub fn list_tags_page(
+        repo_path: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<TagList, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         // A tag row could name a commit but never say where that commit stood.
         // Work parked on a tag (`retired/...`) sits on no branch, so the branch
@@ -2152,7 +2173,8 @@ impl GitReader {
             .then(|| default_base.map(|(name, _)| name))
             .flatten();
 
-        let mut tags = Vec::new();
+        let page_limit = limit.clamp(1, TAG_LIST_CAP);
+        let mut all_tags = Vec::new();
         for row in listing.rows()? {
             let parts = row.fields;
             // Lightweight tags have no peeled id; theirs is already a commit.
@@ -2165,7 +2187,7 @@ impl GitReader {
                 .and_then(|name| row.counts.map(|counts| (counts, name.clone())));
             let (commits_ahead_of_base, commits_behind_base) =
                 measured.as_ref().map(|(c, _)| *c).unwrap_or((0, 0));
-            tags.push(TagInfo {
+            all_tags.push(TagInfo {
                 name: parts[0].to_string(),
                 commit_id: commit_id.to_string(),
                 message: Some(parts[2]).filter(|s| !s.is_empty()).map(String::from),
@@ -2174,9 +2196,21 @@ impl GitReader {
                 compared_to: measured.map(|(_, name)| name),
             });
         }
-        let truncated = tags.len() > TAG_LIST_CAP;
-        tags.truncate(TAG_LIST_CAP);
-        Ok(TagList { tags, truncated })
+        let total = all_tags.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(page_limit).min(total);
+        let tags = all_tags
+            .into_iter()
+            .skip(start)
+            .take(end - start)
+            .collect::<Vec<_>>();
+        let meta = crate::pagination::PageMeta::from_offset(total as u64, start, tags.len());
+        Ok(TagList {
+            tags,
+            truncated: meta.has_more,
+            total_count: meta.total_count,
+            next_cursor: meta.next_cursor,
+        })
     }
 
     pub fn get_reflog(
@@ -2184,6 +2218,54 @@ impl GitReader {
         max_entries: usize,
     ) -> Result<Vec<ReflogEntry>, CommandError> {
         Self::get_reflog_within(repo_path, "HEAD", max_entries, None)
+    }
+
+    /// Paginated reflog reader supporting `--skip` offset and returning true
+    /// total reflog entry count alongside the slice.
+    pub fn get_reflog_page(
+        repo_path: &str,
+        ref_name: &str,
+        offset: usize,
+        limit: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ReflogPage, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        validate_ref_name(ref_name)?;
+        let cap = limit.clamp(1, 10_000);
+        let count_args = ["rev-list", "--walk-reflogs", "--count", ref_name];
+        let count_read = match timeout {
+            Some(t) => crate::engine::git_cli::git_text_with_timeout(&repo, &count_args, t),
+            None => git_text(&repo, &count_args),
+        };
+        let total_count: Option<u64> = match count_read {
+            Ok(out) => out.trim().parse::<u64>().ok(),
+            Err(_) if ref_name != "HEAD" => {
+                let probe = git_cli::git_captured(&repo, &["reflog", "exists", ref_name]);
+                if matches!(probe, Ok(run) if run.status_code == 1) {
+                    return Ok(ReflogPage {
+                        entries: Vec::new(),
+                        meta: crate::pagination::PageMeta::exact_complete(0),
+                    });
+                }
+                None
+            }
+            Err(_) => None,
+        };
+
+        let entries = Self::get_reflog_slice(&repo, ref_name, offset, cap, timeout)?;
+        let meta = match total_count {
+            Some(total) => crate::pagination::PageMeta::from_offset(total, offset, entries.len()),
+            None => {
+                let has_more = entries.len() >= cap;
+                crate::pagination::PageMeta {
+                    total_count: None,
+                    total_exact: false,
+                    has_more,
+                    next_cursor: has_more.then(|| offset.saturating_add(entries.len()).to_string()),
+                }
+            }
+        };
+        Ok(ReflogPage { entries, meta })
     }
 
     /// The newest `max_entries` of `ref_name`'s reflog (`HEAD`, or a full ref
@@ -2203,28 +2285,51 @@ impl GitReader {
     ) -> Result<Vec<ReflogEntry>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_ref_name(ref_name)?;
-        let limit = format!("-n{}", max_entries.clamp(1, 10_000));
+        Self::get_reflog_slice(&repo, ref_name, 0, max_entries.clamp(1, 10_000), timeout)
+    }
+
+    fn get_reflog_slice(
+        repo: &std::path::Path,
+        ref_name: &str,
+        offset: usize,
+        limit: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Vec<ReflogEntry>, CommandError> {
+        let limit_arg = format!("-n{}", limit.clamp(1, 10_000));
+        let skip_arg = format!("--skip={offset}");
         // `%gd` under `--date=unix` is `HEAD@{<seconds the ref moved at>}`:
         // the reflog's own time. `%ct` is the committer date of the commit
         // HEAD landed on, which a checkout of an old commit leaves where it was.
-        let args = [
-            "reflog",
-            "show",
-            limit.as_str(),
-            "--date=unix",
-            "--format=%H%x00%gd%x00%gs",
-            ref_name,
-        ];
+        let args: Vec<&str> = if offset > 0 {
+            vec![
+                "reflog",
+                "show",
+                skip_arg.as_str(),
+                limit_arg.as_str(),
+                "--date=unix",
+                "--format=%H%x00%gd%x00%gs",
+                ref_name,
+            ]
+        } else {
+            vec![
+                "reflog",
+                "show",
+                limit_arg.as_str(),
+                "--date=unix",
+                "--format=%H%x00%gd%x00%gs",
+                ref_name,
+            ]
+        };
         let read = match timeout {
-            Some(timeout) => crate::engine::git_cli::git_text_with_timeout(&repo, &args, timeout),
-            None => git_text(&repo, &args),
+            Some(timeout) => crate::engine::git_cli::git_text_with_timeout(repo, &args, timeout),
+            None => git_text(repo, &args),
         };
         let stdout = match read {
             Ok(stdout) => stdout,
             Err(error) if ref_name != "HEAD" => {
                 // `git reflog exists` answers 1 for "no log", which is not
                 // a failure to read one.
-                let probe = git_cli::git_captured(&repo, &["reflog", "exists", ref_name]);
+                let probe = git_cli::git_captured(repo, &["reflog", "exists", ref_name]);
                 return match probe {
                     Ok(run) if run.status_code == 1 => Ok(Vec::new()),
                     _ => Err(error),
@@ -2233,15 +2338,16 @@ impl GitReader {
             Err(error) => return Err(error),
         };
         let mut entries = Vec::new();
-        for (idx, line) in stdout.lines().enumerate() {
+        for (local_idx, line) in stdout.lines().enumerate() {
             let parts: Vec<&str> = line.split('\x00').collect();
             if parts.len() < 3 {
                 continue;
             }
+            let global_idx = offset.saturating_add(local_idx);
             // The selector the pane hands back to git as a revision stays
             // positional; the time is read out of the dated spelling.
             let (selector, timestamp) = match split_dated_selector(parts[1]) {
-                Some((name, seconds)) => (format!("{name}@{{{idx}}}"), seconds),
+                Some((name, seconds)) => (format!("{name}@{{{global_idx}}}"), seconds),
                 None => (parts[1].to_string(), 0),
             };
             let full_msg = parts[2];
@@ -2254,7 +2360,7 @@ impl GitReader {
                 ("action".to_string(), full_msg.to_string())
             };
             entries.push(ReflogEntry {
-                index: idx,
+                index: global_idx,
                 commit_id: parts[0].to_string(),
                 selector,
                 action,
@@ -10399,7 +10505,92 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             listed.truncated,
             "a cap that hid older tags must say so, not look like the whole history"
         );
+        assert_eq!(
+            listed.total_count,
+            Some((TAG_LIST_CAP + 7) as u64),
+            "true total tag count must be returned"
+        );
+        assert_eq!(
+            listed.next_cursor.as_deref(),
+            Some("400"),
+            "next_cursor must point at offset 400"
+        );
         assert!(listed.tags.iter().all(|t| t.name.starts_with("bulk-")));
+
+        let page2 = GitReader::list_tags_page(&dir.path().to_string_lossy(), TAG_LIST_CAP, 50)
+            .expect("second tag page");
+        assert_eq!(page2.tags.len(), 7, "second page returns remaining 7 tags");
+        assert!(!page2.truncated);
+        assert_eq!(page2.next_cursor, None);
+        assert_eq!(page2.total_count, Some((TAG_LIST_CAP + 7) as u64));
+    }
+
+    #[test]
+    fn get_reflog_page_supports_offset_and_reports_true_total() {
+        let dir = init_repo_with_remotes(&[], "main");
+        for i in 0..6 {
+            git_in(
+                dir.path(),
+                &["commit", "--allow-empty", "-m", &format!("reflog-{i}")],
+            );
+        }
+        let repo_str = dir.path().to_string_lossy();
+        let page1 = GitReader::get_reflog_page(&repo_str, "HEAD", 0, 3, None).expect("page1");
+        assert_eq!(page1.entries.len(), 3);
+        assert_eq!(page1.meta.total_count, Some(7));
+        assert!(page1.meta.total_exact);
+        assert!(page1.meta.has_more);
+        assert_eq!(page1.meta.next_cursor.as_deref(), Some("3"));
+        assert_eq!(page1.entries[0].selector, "HEAD@{0}");
+
+        let page2 = GitReader::get_reflog_page(&repo_str, "HEAD", 3, 3, None).expect("page2");
+        assert_eq!(page2.entries.len(), 3);
+        assert_eq!(page2.entries[0].index, 3);
+        assert_eq!(page2.entries[0].selector, "HEAD@{3}");
+        assert!(page2.meta.has_more);
+        assert_eq!(page2.meta.next_cursor.as_deref(), Some("6"));
+
+        let page3 = GitReader::get_reflog_page(&repo_str, "HEAD", 6, 3, None).expect("page3");
+        assert_eq!(page3.entries.len(), 1);
+        assert_eq!(page3.entries[0].index, 6);
+        assert!(!page3.meta.has_more);
+        assert_eq!(page3.meta.next_cursor, None);
+    }
+
+    /// Regression test for `gp-remote-branch-50-cap`: a repository with 533
+    /// remote-tracking refs must return all 533 remote branches without a
+    /// 50-item cap.
+    #[test]
+    fn list_branches_returns_all_533_remote_branches_uncapped() {
+        use std::io::Write as _;
+        let dir = init_repo_with_remotes(&[("origin", "https://github.com/acme/repo.git")], "main");
+        let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD");
+        let head = head.trim().to_string();
+
+        let mut stdin_cmd = std::process::Command::new("git")
+            .args(["update-ref", "--stdin"])
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .expect("spawn update-ref");
+        {
+            let stdin = stdin_cmd.stdin.as_mut().expect("stdin pipe");
+            for i in 0..533 {
+                writeln!(stdin, "create refs/remotes/origin/feature-{i:03} {head}").unwrap();
+            }
+        }
+        assert!(stdin_cmd.wait().unwrap().success());
+        drop(stdin_cmd);
+
+        let branches = GitReader::list_branches(&dir.path().to_string_lossy()).expect("branches");
+        let remote_count = branches.iter().filter(|b| b.is_remote).count();
+        assert_eq!(
+            remote_count, 533,
+            "list_branches must return all 533 remote branches without truncation"
+        );
     }
 
     #[test]

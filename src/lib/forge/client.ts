@@ -1,5 +1,7 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PullRequestInfo, WorkflowRunInfo } from "../github/types";
+import type { IssueInfo } from "../ops/model";
+import type { PageMeta } from "../pagination/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -78,6 +80,69 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export type ForgePageSection =
+  | "pull_requests"
+  | "issues"
+  | "pipelines"
+  | "linear_issues"
+  | "jira_issues";
+
+/** Mirrors `ForgeListPageRequest` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeListPageRequest {
+  section: ForgePageSection;
+  repo?: ForgeRepoRef;
+  team_key?: string;
+  site_base_url?: string;
+  jql?: string;
+  email?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+/** Mirrors `ForgeListPage` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeListPage {
+  section: ForgePageSection;
+  pull_requests?: PullRequestInfo[];
+  issues?: IssueInfo[];
+  workflow_runs?: WorkflowRunInfo[];
+  tracker_tasks?: WorkbenchImportedTask[];
+  meta: PageMeta;
+}
+
+export function fetchForgeListPage(request: ForgeListPageRequest): Promise<ForgeListPage> {
+  return invoke<ForgeListPage>("cmd_forge_list_page", { request });
+}
+
+export function fetchLinearIssuesPage(params: {
+  teamKey?: string | null;
+  cursor?: string | null;
+  limit?: number;
+}): Promise<ForgeListPage> {
+  return fetchForgeListPage({
+    section: "linear_issues",
+    team_key: params.teamKey?.trim() ? params.teamKey.trim() : undefined,
+    cursor: params.cursor?.trim() ? params.cursor.trim() : undefined,
+    limit: params.limit ?? 50,
+  });
+}
+
+export function fetchJiraIssuesPage(params: {
+  siteBaseUrl: string;
+  jql: string;
+  email?: string | null;
+  cursor?: string | null;
+  limit?: number;
+}): Promise<ForgeListPage> {
+  return fetchForgeListPage({
+    section: "jira_issues",
+    site_base_url: params.siteBaseUrl.trim(),
+    jql: params.jql.trim(),
+    email: params.email?.trim() ? params.email.trim() : undefined,
+    cursor: params.cursor?.trim() ? params.cursor.trim() : undefined,
+    limit: params.limit ?? 50,
   });
 }
 

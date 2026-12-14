@@ -3,10 +3,11 @@
   import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
     discoverForgeRemote,
+    fetchForgeListPage,
+    fetchJiraIssuesPage,
+    fetchLinearIssuesPage,
     forgeKindLabel,
     forgePrNoun,
-    importJiraIssues,
-    importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
     postForgeNote,
@@ -15,6 +16,8 @@
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
+  import { mergePageItems, type PageMeta } from "../../pagination/types";
+  import LoadMoreFooter from "../LoadMoreFooter.svelte";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -51,6 +54,8 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let forgePrsLoadingMore = $state(false);
+  let forgePrsLoadMoreError = $state<string | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -63,6 +68,9 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let trackerMeta = $state<PageMeta | null>(null);
+  let trackerLoadingMore = $state(false);
+  let trackerLoadMoreError = $state<string | null>(null);
   let selectedIds = $state<Set<string>>(new Set());
 
   $effect(() => {
@@ -125,12 +133,45 @@
     notice = null;
     try {
       forgeContext = await loadForgeContext(ref);
+      forgePrsLoadMoreError = null;
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
       notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreForgePrs() {
+    const ref = currentForgeRef();
+    const cursor = forgeContext?.prs_next_cursor;
+    if (!ref || !forgeContext || !cursor || forgePrsLoadingMore) return;
+    forgePrsLoadingMore = true;
+    forgePrsLoadMoreError = null;
+    try {
+      const page = await fetchForgeListPage({
+        section: "pull_requests",
+        repo: ref,
+        cursor,
+        limit: 50,
+      });
+      const merged = mergePageItems(
+        forgeContext.pull_requests,
+        page.pull_requests ?? [],
+        (pr) => pr.number,
+      );
+      forgeContext = {
+        ...forgeContext,
+        pull_requests: merged,
+        prs_truncated: page.meta.has_more,
+        prs_total: page.meta.total_count ?? forgeContext.prs_total,
+        prs_next_cursor: page.meta.next_cursor ?? undefined,
+      };
+    } catch (err) {
+      forgePrsLoadMoreError = formatError(err);
+    } finally {
+      forgePrsLoadingMore = false;
     }
   }
 
@@ -157,23 +198,59 @@
     busy = true;
     error = null;
     notice = null;
+    trackerLoadMoreError = null;
     try {
-      const items =
+      const page =
         trackerKind === "linear"
-          ? await importLinearIssues(linearTeamKey || null, fetchLimit)
-          : await importJiraIssues({
+          ? await fetchLinearIssuesPage({ teamKey: linearTeamKey || null, limit: fetchLimit })
+          : await fetchJiraIssuesPage({
               siteBaseUrl: jiraBaseUrl,
               jql: jiraJql,
               email: jiraEmail || null,
               limit: fetchLimit,
             });
+      const items = page.tracker_tasks ?? [];
       fetchedTasks = items;
+      trackerMeta = page.meta;
       selectedIds = new Set(items.map((item) => item.id));
       notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreTrackerIssues() {
+    const cursor = trackerMeta?.next_cursor;
+    if (!cursor || trackerLoadingMore) return;
+    trackerLoadingMore = true;
+    trackerLoadMoreError = null;
+    try {
+      const page =
+        trackerKind === "linear"
+          ? await fetchLinearIssuesPage({
+              teamKey: linearTeamKey || null,
+              cursor,
+              limit: fetchLimit,
+            })
+          : await fetchJiraIssuesPage({
+              siteBaseUrl: jiraBaseUrl,
+              jql: jiraJql,
+              email: jiraEmail || null,
+              cursor,
+              limit: fetchLimit,
+            });
+      const incoming = page.tracker_tasks ?? [];
+      fetchedTasks = mergePageItems(fetchedTasks, incoming, (item) => item.id);
+      trackerMeta = page.meta;
+      const nextSelected = new Set(selectedIds);
+      for (const item of incoming) nextSelected.add(item.id);
+      selectedIds = nextSelected;
+    } catch (err) {
+      trackerLoadMoreError = formatError(err);
+    } finally {
+      trackerLoadingMore = false;
     }
   }
 
@@ -313,8 +390,8 @@
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="text-meta text-textMuted tabular-nums">
+                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.prs_total ?? forgeContext.pull_requests.length} open · {forgeContext.issues_total ?? forgeContext.issues.length} issue(s) · {forgeContext.runs_total ?? forgeContext.workflow_runs.length} pipeline(s)
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -341,6 +418,16 @@
                     </li>
                   {/each}
                 </ul>
+                <LoadMoreFooter
+                  loaded={forgeContext.pull_requests.length}
+                  totalCount={forgeContext.prs_total ?? null}
+                  totalExact={forgeContext.prs_total !== undefined}
+                  hasMore={forgeContext.prs_truncated === true && !!forgeContext.prs_next_cursor}
+                  loading={forgePrsLoadingMore}
+                  error={forgePrsLoadMoreError}
+                  noun={forgePrNoun(manualKind).toLowerCase() + "s"}
+                  onLoadMore={handleLoadMoreForgePrs}
+                />
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
@@ -437,7 +524,9 @@
           {#if fetchedTasks.length > 0}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
+                <span class="text-meta text-textMuted tabular-nums">
+                  {selectedIds.size} of {fetchedTasks.length} selected{#if trackerMeta?.total_count != null} · {trackerMeta.total_exact ? "" : "~"}{trackerMeta.total_count} total{/if}
+                </span>
                 <button
                   type="button"
                   class="gp-btn"
@@ -470,6 +559,16 @@
                   </li>
                 {/each}
               </ul>
+              <LoadMoreFooter
+                loaded={fetchedTasks.length}
+                totalCount={trackerMeta?.total_count ?? null}
+                totalExact={trackerMeta?.total_exact ?? false}
+                hasMore={trackerMeta?.has_more === true && !!trackerMeta?.next_cursor}
+                loading={trackerLoadingMore}
+                error={trackerLoadMoreError}
+                noun="issues"
+                onLoadMore={handleLoadMoreTrackerIssues}
+              />
             </div>
           {/if}
         {/if}

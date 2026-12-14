@@ -1,4 +1,6 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type { PageMeta } from "../pagination/types";
+import type { CodeScanningAlertInfo, DependabotAlertInfo } from "../health/types";
 
 export type { ReleaseInfo };
 
@@ -70,6 +72,8 @@ export interface GitHubRunsReport {
   repo: string;
   runs: WorkflowRunInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   error: string | null;
   /**
    * Runs that finished red (`outcome: "failed"`) since the previous look at
@@ -96,6 +100,8 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   error: string | null;
 }
 
@@ -169,12 +175,16 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_total?: number;
+  releases_next_cursor?: string;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_total?: number;
+  runs_next_cursor?: string;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -256,10 +266,36 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_total?: number;
+  prs_next_cursor?: string;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_total?: number;
+  issues_next_cursor?: string;
   issues_error?: string | null;
+}
+
+export type GitHubPageSection =
+  | "pull_requests"
+  | "issues"
+  | "releases"
+  | "workflow_runs"
+  | "workflows"
+  | "dependabot_alerts"
+  | "code_scanning_alerts";
+
+/** Mirrors `GitHubListPage` in src-tauri/src/github/mod.rs (`cmd_github_list_page`). */
+export interface GitHubListPage {
+  section: GitHubPageSection;
+  pull_requests?: PullRequestInfo[];
+  issues?: IssueInfo[];
+  releases?: ReleaseInfo[];
+  workflow_runs?: WorkflowRunInfo[];
+  workflows?: WorkflowInfo[];
+  dependabot_alerts?: DependabotAlertInfo[];
+  code_scanning_alerts?: CodeScanningAlertInfo[];
+  meta: PageMeta;
 }

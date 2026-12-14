@@ -164,6 +164,8 @@ export interface DependabotReport {
   slug: string;
   alerts: DependabotAlertInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   /**
    * Severity tiers whose alerts are missing because that tier's request failed
    * or the fetch deadline cut it off. Non-empty means `alerts` is a lower
@@ -208,6 +210,8 @@ export interface CodeScanningReport {
   slug: string;
   alerts: CodeScanningAlertInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   /** Same contract as {@link DependabotReport.partial_tiers}. */
   partial_tiers?: string[];
   error?: string | null;
@@ -251,6 +255,8 @@ function parseGithubSecurityEnvelope<TAlert>(
   slug: string;
   alerts: TAlert[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   partial_tiers: string[];
   error?: string | null;
   unavailable_reason?: GithubUnavailableReason;
@@ -282,6 +288,8 @@ function parseGithubSecurityEnvelope<TAlert>(
     slug: typeof value.slug === "string" ? value.slug : "",
     alerts: Array.isArray(value.alerts) ? (value.alerts as TAlert[]) : [],
     truncated: value.truncated === true,
+    total_count: typeof value.total_count === "number" ? value.total_count : undefined,
+    next_cursor: typeof value.next_cursor === "string" ? value.next_cursor : undefined,
     partial_tiers: stringArray(value.partial_tiers, `${kind} partial_tiers`),
     error: typeof error === "string" ? error : error === null ? null : undefined,
     unavailable_reason: parseUnavailableReason(value.unavailable_reason),

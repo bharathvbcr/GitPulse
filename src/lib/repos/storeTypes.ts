@@ -342,6 +342,14 @@ export interface RepoSession {
   stashTruncated: boolean;
   /** True when older tags exist beyond the listing cap. */
   tagsTruncated: boolean;
+  /** True total tag count when reported by git, or null if unknown. */
+  tagsTotal: number | null;
+  /** Offset cursor for loading the next page of tags. */
+  tagsNextCursor: string | null;
+  /** True while an explicit Load more tags page fetch is in flight. */
+  tagsLoadingMore: boolean;
+  /** Inline error from the last Load more tags attempt; preserves loaded tags. */
+  tagsLoadMoreError: string | null;
   /** True when the tag list could not be read, so empty is not "no tags". */
   tagsFailed: boolean;
   /**
@@ -445,6 +453,14 @@ export interface RepoState {
   stashTruncated: boolean;
   /** True when older tags exist beyond the listing cap. */
   tagsTruncated: boolean;
+  /** True total tag count when reported by git, or null if unknown. */
+  tagsTotal: number | null;
+  /** Offset cursor for loading the next page of tags. */
+  tagsNextCursor: string | null;
+  /** True while an explicit Load more tags page fetch is in flight. */
+  tagsLoadingMore: boolean;
+  /** Inline error from the last Load more tags attempt; preserves loaded tags. */
+  tagsLoadMoreError: string | null;
   /** True when the active session's tag list could not be read. */
   tagsFailed: boolean;
   /** Whether the active session is receiving live filesystem updates. */

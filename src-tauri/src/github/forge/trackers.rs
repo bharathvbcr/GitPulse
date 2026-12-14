@@ -6,8 +6,9 @@
 //! - Outbox seeds always start with `confirmed: false`, canonical JSON payload, deterministic
 //!   SHA-256 `payload_digest`, and `idempotency_key` matching `dc-store/src/workbench/queue_outbox.sql`.
 
-use super::{forge_http_request, lookup_forge_token, validate_https_api_base};
+use super::{forge_http_request, lookup_forge_token, validate_https_api_base, ForgePage};
 use crate::ipc_error::CommandError;
+use crate::pagination::{validate_page_cursor, PageMeta};
 use base64::Engine;
 use http::Method;
 use serde::{Deserialize, Serialize};
@@ -188,6 +189,15 @@ pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+    Ok(fetch_linear_issues_page(team_key, limit, None)?.items)
+}
+
+/// Fetches a single cursor-paginated page of Linear issues using GraphQL `after` and `pageInfo`.
+pub fn fetch_linear_issues_page(
+    team_key: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<ForgePage<WorkbenchImportedTask>, CommandError> {
     let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
         .ok_or_else(|| {
             CommandError::from(
@@ -196,26 +206,32 @@ pub fn fetch_linear_issues(
         })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
     let cap = limit.clamp(1, 50);
+    let after = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_page_cursor(raw)?.to_string()),
+        None => None,
+    };
 
     let (query, variables) = if let Some(team) = team_key.map(str::trim).filter(|t| !t.is_empty()) {
         (
-            "query WaylodeLinearIssues($team: String!, $first: Int!) { \
-               issues(first: $first, filter: { team: { key: { eq: $team } } }) { \
+            "query WaylodeLinearIssues($team: String!, $first: Int!, $after: String) { \
+               issues(first: $first, after: $after, filter: { team: { key: { eq: $team } } }) { \
+                 pageInfo { hasNextPage endCursor } \
                  nodes { id identifier title description priorityLabel url updatedAt \
                    state { name type } assignee { name } labels { nodes { name } } } \
                } \
              }",
-            serde_json::json!({ "team": team, "first": cap }),
+            serde_json::json!({ "team": team, "first": cap, "after": after }),
         )
     } else {
         (
-            "query WaylodeLinearIssues($first: Int!) { \
-               issues(first: $first) { \
+            "query WaylodeLinearIssues($first: Int!, $after: String) { \
+               issues(first: $first, after: $after) { \
+                 pageInfo { hasNextPage endCursor } \
                  nodes { id identifier title description priorityLabel url updatedAt \
                    state { name type } assignee { name } labels { nodes { name } } } \
                } \
              }",
-            serde_json::json!({ "first": cap }),
+            serde_json::json!({ "first": cap, "after": after }),
         )
     };
 
@@ -228,11 +244,15 @@ pub fn fetch_linear_issues(
             resp.status
         )));
     }
-    let issues = parse_linear_issues_response(&resp.body)?;
-    Ok(issues
-        .iter()
-        .map(map_tracker_issue_to_workbench_task)
-        .collect())
+    let page = parse_linear_issues_page(&resp.body)?;
+    Ok(ForgePage {
+        items: page
+            .items
+            .iter()
+            .map(map_tracker_issue_to_workbench_task)
+            .collect(),
+        meta: page.meta,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,10 +274,20 @@ struct LinearData {
     issues: LinearIssueConnection,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct LinearPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct LinearIssueConnection {
     #[serde(default)]
     nodes: Vec<LinearIssueNode>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<LinearPageInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,6 +333,11 @@ struct LinearIssueNode {
 
 /// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries.
 pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, CommandError> {
+    Ok(parse_linear_issues_page(bytes)?.items)
+}
+
+/// Parses a Linear GraphQL `issues` response including `pageInfo` cursor metadata.
+pub fn parse_linear_issues_page(bytes: &[u8]) -> Result<ForgePage<TrackerIssue>, CommandError> {
     let parsed: LinearGraphQlResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Linear GraphQL response: {e}")))?;
     if !parsed.errors.is_empty() {
@@ -312,8 +347,27 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
             joined.join("; ")
         )));
     }
-    let nodes = parsed.data.map(|d| d.issues.nodes).unwrap_or_default();
-    Ok(nodes
+    let (nodes, page_info) = match parsed.data {
+        Some(d) => (d.issues.nodes, d.issues.page_info.unwrap_or_default()),
+        None => (Vec::new(), LinearPageInfo::default()),
+    };
+    let next_cursor = if page_info.has_next_page {
+        page_info
+            .end_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let meta = PageMeta {
+        total_count: None,
+        total_exact: false,
+        has_more: page_info.has_next_page && next_cursor.is_some(),
+        next_cursor,
+    };
+    let items = nodes
         .into_iter()
         .map(|n| {
             let status_raw = n
@@ -344,7 +398,8 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
                 updated_at: n.updated_at,
             }
         })
-        .collect())
+        .collect();
+    Ok(ForgePage { items, meta })
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +413,18 @@ pub fn fetch_jira_issues(
     email: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+    Ok(fetch_jira_issues_page(site_base_url, jql, email, limit, None)?.items)
+}
+
+/// Fetches a single cursor-paginated page from Jira Cloud REST v3 (`/rest/api/3/search/jql`)
+/// with `nextPageToken`, `isLast`, and best-effort approximate total count on page 1.
+pub fn fetch_jira_issues_page(
+    site_base_url: &str,
+    jql: &str,
+    email: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<ForgePage<WorkbenchImportedTask>, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
     let host = base.host_str().unwrap_or("jira").to_string();
     let token =
@@ -370,6 +437,10 @@ pub fn fetch_jira_issues(
     let mut search_url = base.clone();
     search_url.set_path("/rest/api/3/search/jql");
     let cap = limit.clamp(1, 50);
+    let next_token = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_page_cursor(raw)?.to_string()),
+        None => None,
+    };
 
     let auth_header = if let Some(addr) = email.map(str::trim).filter(|e| !e.is_empty()) {
         let encoded =
@@ -382,11 +453,14 @@ pub fn fetch_jira_issues(
         format!("Bearer {}", token.as_str())
     };
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "jql": jql,
         "maxResults": cap,
         "fields": ["summary", "description", "status", "priority", "labels", "assignee", "updated"]
     });
+    if let Some(ref tok) = next_token {
+        payload["nextPageToken"] = serde_json::Value::String(tok.clone());
+    }
     let headers = [("Authorization", auth_header.as_str(), true)];
     let resp = forge_http_request(Method::POST, search_url, &headers, Some(&payload))?;
     if !(200..300).contains(&resp.status) {
@@ -395,17 +469,50 @@ pub fn fetch_jira_issues(
             resp.status
         )));
     }
-    let issues = parse_jira_search_response(&resp.body, base.as_str().trim_end_matches('/'))?;
-    Ok(issues
-        .iter()
-        .map(map_tracker_issue_to_workbench_task)
-        .collect())
+    let mut page = parse_jira_search_page(&resp.body, base.as_str().trim_end_matches('/'))?;
+    if next_token.is_none() && page.meta.total_count.is_none() {
+        // Best-effort approximate total count on first page; never fails the search.
+        let mut count_url = base.clone();
+        count_url.set_path("/rest/api/3/search/approximate-count");
+        let count_payload = serde_json::json!({ "jql": jql });
+        if let Ok(count_resp) =
+            forge_http_request(Method::POST, count_url, &headers, Some(&count_payload))
+        {
+            if (200..300).contains(&count_resp.status) {
+                if let Ok(parsed) = serde_json::from_slice::<JiraApproxCountResp>(&count_resp.body)
+                {
+                    page.meta.total_count = parsed.count;
+                    page.meta.total_exact = false;
+                }
+            }
+        }
+    }
+    Ok(ForgePage {
+        items: page
+            .items
+            .iter()
+            .map(map_tracker_issue_to_workbench_task)
+            .collect(),
+        meta: page.meta,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct JiraApproxCountResp {
+    #[serde(default)]
+    count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct JiraSearchResp {
     #[serde(default)]
     issues: Vec<JiraIssueRaw>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+    #[serde(rename = "isLast", default)]
+    is_last: Option<bool>,
+    #[serde(default)]
+    total: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -446,10 +553,35 @@ pub fn parse_jira_search_response(
     bytes: &[u8],
     site_base_url: &str,
 ) -> Result<Vec<TrackerIssue>, CommandError> {
+    Ok(parse_jira_search_page(bytes, site_base_url)?.items)
+}
+
+/// Parses a Jira REST v3 search response including `nextPageToken`, `isLast`, and optional total.
+pub fn parse_jira_search_page(
+    bytes: &[u8],
+    site_base_url: &str,
+) -> Result<ForgePage<TrackerIssue>, CommandError> {
     let parsed: JiraSearchResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Jira REST v3 JSON: {e}")))?;
+    let next_cursor = parsed
+        .next_page_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_more = match parsed.is_last {
+        Some(true) => false,
+        Some(false) => next_cursor.is_some(),
+        None => next_cursor.is_some(),
+    };
+    let meta = PageMeta {
+        total_count: parsed.total,
+        total_exact: parsed.total.is_some(),
+        has_more,
+        next_cursor: has_more.then_some(next_cursor).flatten(),
+    };
     let base = site_base_url.trim_end_matches('/');
-    Ok(parsed
+    let items = parsed
         .issues
         .into_iter()
         .map(|issue| {
@@ -482,7 +614,8 @@ pub fn parse_jira_search_response(
                 updated_at: issue.fields.updated,
             }
         })
-        .collect())
+        .collect();
+    Ok(ForgePage { items, meta })
 }
 
 /// Extracts readable plain text from Jira's Atlassian Document Format (ADF) JSON tree
@@ -615,5 +748,37 @@ mod tests {
         assert_eq!(task.status, "done");
         assert_eq!(task.priority, "urgent");
         assert_eq!(task.outbox_seed.canonical_payload["state"], "closed");
+    }
+
+    #[test]
+    fn parses_linear_and_jira_cursor_pagination_metadata() {
+        let linear_json = br#"{
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": "lin-cur-2" },
+                    "nodes": []
+                }
+            }
+        }"#;
+        let linear_page = parse_linear_issues_page(linear_json).unwrap();
+        assert!(linear_page.meta.has_more);
+        assert_eq!(linear_page.meta.next_cursor.as_deref(), Some("lin-cur-2"));
+
+        let jira_json = br#"{
+            "issues": [],
+            "nextPageToken": "jira-tok-2",
+            "isLast": false,
+            "total": 120
+        }"#;
+        let jira_page = parse_jira_search_page(jira_json, "https://acme.atlassian.net").unwrap();
+        assert!(jira_page.meta.has_more);
+        assert_eq!(jira_page.meta.next_cursor.as_deref(), Some("jira-tok-2"));
+        assert_eq!(jira_page.meta.total_count, Some(120));
+
+        let jira_last = br#"{ "issues": [], "isLast": true }"#;
+        let jira_last_page =
+            parse_jira_search_page(jira_last, "https://acme.atlassian.net").unwrap();
+        assert!(!jira_last_page.meta.has_more);
+        assert_eq!(jira_last_page.meta.next_cursor, None);
     }
 }

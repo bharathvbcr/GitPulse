@@ -78,6 +78,7 @@ pub mod native_rendering;
 pub mod ndjson;
 pub mod ops;
 pub mod output;
+pub mod pagination;
 mod pools;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
@@ -758,7 +759,9 @@ pub fn run() {
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
             cmd_list_tags,
+            cmd_list_tags_page,
             cmd_get_reflog,
+            cmd_get_reflog_page,
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
@@ -823,6 +826,7 @@ pub fn run() {
             cmd_submodule_change,
             cmd_discard_changes,
             cmd_github_context,
+            cmd_github_list_page,
             cmd_github_runs,
             cmd_github_dependabot_alerts,
             cmd_github_author_avatars,
@@ -1088,6 +1092,7 @@ pub fn run() {
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,
             cmd_forge_load_context,
+            cmd_forge_list_page,
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,

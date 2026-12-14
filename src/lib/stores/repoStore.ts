@@ -10,6 +10,7 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
+  parseTagList,
   type BranchInfo,
   type DeadbranchCleanResult,
   type DeadbranchRestoreResult,
@@ -1440,6 +1441,52 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target: { tabId: session.id, path: session.path } },
       );
+    },
+    loadMoreTags: async () => {
+      const session = activeSession();
+      if (!session || session.tagsLoadingMore) return;
+      const cursor = session.tagsNextCursor;
+      if (!cursor) return;
+      const sessionId = session.id;
+      const generation = session.generation;
+      applyToSession(sessionId, generation, {
+        tagsLoadingMore: true,
+        tagsLoadMoreError: null,
+      });
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_tags_page", {
+          repoPath: session.path,
+          cursor,
+          limit: 400,
+        });
+        const parsed = parseTagList(raw);
+        if (parsed.failed) {
+          throw new Error("Couldn't parse the next page of tags.");
+        }
+        applyToSession(sessionId, generation, (current) => {
+          const seen = new Set(current.tags.map((t) => t.name));
+          const merged = [...current.tags];
+          for (const tag of parsed.tags) {
+            if (!seen.has(tag.name)) {
+              seen.add(tag.name);
+              merged.push(tag);
+            }
+          }
+          return {
+            tags: merged,
+            tagsTruncated: parsed.truncated,
+            tagsTotal: parsed.total_count ?? current.tagsTotal,
+            tagsNextCursor: parsed.next_cursor ?? null,
+            tagsLoadingMore: false,
+            tagsLoadMoreError: null,
+          };
+        });
+      } catch (err) {
+        applyToSession(sessionId, generation, {
+          tagsLoadingMore: false,
+          tagsLoadMoreError: err instanceof Error ? err.message : String(err),
+        });
+      }
     },
   };
 

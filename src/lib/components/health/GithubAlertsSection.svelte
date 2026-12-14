@@ -2,6 +2,7 @@
   import HealthSection from "./HealthSection.svelte";
   import HealthTable from "./HealthTable.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
+  import LoadMoreFooter from "../LoadMoreFooter.svelte";
   import { healthSection } from "../../health/sections";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import type { SectionCount } from "../../health/counts";
@@ -67,6 +68,9 @@
     expanded = $bindable(false),
     columns,
     row,
+    loadingMore = false,
+    loadMoreError = null,
+    onLoadMore,
   }: {
     id: string;
     report: AlertsReport | null;
@@ -78,6 +82,9 @@
     expanded?: boolean;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
     row: import("svelte").Snippet;
+    loadingMore?: boolean;
+    loadMoreError?: string | null;
+    onLoadMore?: () => void;
   } = $props();
 
   const spec = $derived(healthSection(id));
@@ -148,5 +155,18 @@
       {@render row()}
     </HealthTable>
     <ListPreviewToggle total={rowCount} {noun} bind:expanded />
+    {#if (report.truncated || loadMoreError) && onLoadMore}
+      <LoadMoreFooter
+        class="mt-1.5"
+        loaded={rowCount}
+        totalCount={report.total_count ?? null}
+        totalExact={report.total_count !== undefined}
+        hasMore={report.truncated && !!report.next_cursor}
+        loading={loadingMore}
+        error={loadMoreError}
+        {noun}
+        {onLoadMore}
+      />
+    {/if}
   {/if}
 </HealthSection>

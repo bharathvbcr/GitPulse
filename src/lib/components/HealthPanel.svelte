@@ -122,6 +122,8 @@
   import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
   import HostReliefSection from "./health/HostReliefSection.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
+  import type { GitHubListPage } from "../github/types";
+  import { mergePageItems } from "../pagination/types";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import { formatError } from "../ui/formatError";
@@ -151,9 +153,13 @@
   let dependabot = $state<DependabotReport | null>(null);
   let dependabotCheckedAt = $state<number | null>(null);
   let dependabotRequestFailed = $state(false);
+  let dependabotLoadingMore = $state(false);
+  let dependabotLoadMoreError = $state<string | null>(null);
   let codeScanning = $state<CodeScanningReport | null>(null);
   let codeScanningCheckedAt = $state<number | null>(null);
   let codeScanningRequestFailed = $state(false);
+  let codeScanningLoadingMore = $state(false);
+  let codeScanningLoadMoreError = $state<string | null>(null);
   let deadSymbols = $state<CodeintelDeadSymbol[]>([]);
   let deadSymbolsAvailable = $state(false);
   let deadSymbolsReason = $state<string | null>(null);
@@ -278,7 +284,7 @@
 
   /** Open Dependabot alerts, for the header badge. */
   let openDependabotCount = $derived(
-    dependabot?.available ? dependabot.alerts.length : 0,
+    dependabot?.available ? (dependabot.total_count ?? dependabot.alerts.length) : 0,
   );
   let dependabotBadgeClass = $derived(
     dependabot?.available ? badgeClassFor(dependabot.alerts) : "",
@@ -288,7 +294,7 @@
   );
   /** Open code scanning alerts, for the header badge. */
   let openCodeScanningCount = $derived(
-    codeScanning?.available ? codeScanning.alerts.length : 0,
+    codeScanning?.available ? (codeScanning.total_count ?? codeScanning.alerts.length) : 0,
   );
   let codeScanningBadgeClass = $derived(
     codeScanning?.available ? badgeClassFor(codeScanning.alerts) : "",
@@ -457,14 +463,82 @@
   }));
   let dependabotCount = $derived.by<SectionCount>(() => ({
     shown: dependabot?.alerts.length ?? 0,
-    total: dependabot?.alerts.length ?? 0,
-    atLeast: dependabot?.truncated === true,
+    total: dependabot?.total_count ?? dependabot?.alerts.length ?? 0,
+    atLeast: dependabot?.truncated === true && dependabot?.total_count === undefined,
   }));
   let codeScanningCount = $derived.by<SectionCount>(() => ({
     shown: codeScanning?.alerts.length ?? 0,
-    total: codeScanning?.alerts.length ?? 0,
-    atLeast: codeScanning?.truncated === true,
+    total: codeScanning?.total_count ?? codeScanning?.alerts.length ?? 0,
+    atLeast: codeScanning?.truncated === true && codeScanning?.total_count === undefined,
   }));
+
+  async function loadMoreDependabot() {
+    const repo = $currentRepoPath;
+    const cursor = dependabot?.next_cursor;
+    if (!repo || !dependabot || !cursor || dependabotLoadingMore) return;
+    dependabotLoadingMore = true;
+    dependabotLoadMoreError = null;
+    try {
+      const page = await invoke<GitHubListPage>("cmd_github_list_page", {
+        repoPath: repo,
+        section: "dependabot_alerts",
+        cursor,
+        limit: 50,
+      });
+      if ($currentRepoPath !== repo || !dependabot) return;
+      const merged = mergePageItems(
+        dependabot.alerts,
+        page.dependabot_alerts ?? [],
+        (a) => a.number,
+      );
+      dependabot = {
+        ...dependabot,
+        alerts: merged,
+        truncated: page.meta.has_more,
+        total_count: page.meta.total_count ?? dependabot.total_count,
+        next_cursor: page.meta.next_cursor ?? undefined,
+      };
+    } catch (err) {
+      if ($currentRepoPath !== repo) return;
+      dependabotLoadMoreError = err instanceof Error ? err.message : String(err);
+    } finally {
+      dependabotLoadingMore = false;
+    }
+  }
+
+  async function loadMoreCodeScanning() {
+    const repo = $currentRepoPath;
+    const cursor = codeScanning?.next_cursor;
+    if (!repo || !codeScanning || !cursor || codeScanningLoadingMore) return;
+    codeScanningLoadingMore = true;
+    codeScanningLoadMoreError = null;
+    try {
+      const page = await invoke<GitHubListPage>("cmd_github_list_page", {
+        repoPath: repo,
+        section: "code_scanning_alerts",
+        cursor,
+        limit: 50,
+      });
+      if ($currentRepoPath !== repo || !codeScanning) return;
+      const merged = mergePageItems(
+        codeScanning.alerts,
+        page.code_scanning_alerts ?? [],
+        (a) => a.number,
+      );
+      codeScanning = {
+        ...codeScanning,
+        alerts: merged,
+        truncated: page.meta.has_more,
+        total_count: page.meta.total_count ?? codeScanning.total_count,
+        next_cursor: page.meta.next_cursor ?? undefined,
+      };
+    } catch (err) {
+      if ($currentRepoPath !== repo) return;
+      codeScanningLoadMoreError = err instanceof Error ? err.message : String(err);
+    } finally {
+      codeScanningLoadingMore = false;
+    }
+  }
 
   /**
    * Why the dead-code answer is not an all-clear, above the table rather than
@@ -1260,6 +1334,9 @@
       bind:expanded={expandedLists.dependabot}
       columns={DEPENDABOT_COLUMNS}
       row={dependabotRows}
+      loadingMore={dependabotLoadingMore}
+      loadMoreError={dependabotLoadMoreError}
+      onLoadMore={loadMoreDependabot}
     />
     <GithubAlertsSection
       id="code-scanning"
@@ -1272,6 +1349,9 @@
       bind:expanded={expandedLists["code-scanning"]}
       columns={CODE_SCANNING_COLUMNS}
       row={codeScanningRows}
+      loadingMore={codeScanningLoadingMore}
+      loadMoreError={codeScanningLoadMoreError}
+      onLoadMore={loadMoreCodeScanning}
     />
   {/snippet}
 
@@ -1307,13 +1387,13 @@
            state worth spending header room on, and its tint carries the worst
            open severity. -->
       {#if openDependabotCount > 0}
-        <span class={`shrink-0 ${dependabotBadgeClass}`}>
-          · Dependabot {openDependabotCount}{dependabot?.truncated ? "+" : ""}
+        <span class={`shrink-0 tabular-nums ${dependabotBadgeClass}`}>
+          · Dependabot {openDependabotCount}{dependabot?.truncated && dependabot?.total_count === undefined ? "+" : ""}
         </span>
       {/if}
       {#if openCodeScanningCount > 0}
-        <span class={`shrink-0 ${codeScanningBadgeClass}`}>
-          · Code scanning {openCodeScanningCount}{codeScanning?.truncated ? "+" : ""}
+        <span class={`shrink-0 tabular-nums ${codeScanningBadgeClass}`}>
+          · Code scanning {openCodeScanningCount}{codeScanning?.truncated && codeScanning?.total_count === undefined ? "+" : ""}
         </span>
       {/if}
     {/snippet}

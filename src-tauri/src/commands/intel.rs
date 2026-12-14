@@ -623,3 +623,11 @@ pub async fn cmd_tracker_import_jira(
     })
     .await
 }
+
+/// Fetch one cursor-addressed page for GitLab, Bitbucket, Linear, or Jira.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_page(
+    request: crate::github::forge::ForgeListPageRequest,
+) -> Result<crate::github::forge::ForgeListPage, IpcError> {
+    off_thread(move || crate::github::forge::fetch_forge_list_page(&request)).await
+}

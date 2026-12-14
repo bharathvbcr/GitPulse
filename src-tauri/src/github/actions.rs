@@ -17,6 +17,7 @@ use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::process::capture_command;
 use crate::ipc_error::CommandError;
+use crate::pagination::{parse_page_number_cursor, PageMeta};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -44,6 +45,10 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
 }
 
@@ -54,6 +59,8 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error,
         }
     }
@@ -116,6 +123,78 @@ pub fn parse_workflow_list(
 /// `.github/workflows/release.yml` → `release.yml`.
 fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflowsRestResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
+}
+
+fn map_gh_workflow(wf: GhWorkflow) -> WorkflowInfo {
+    WorkflowInfo {
+        id: wf.id,
+        name: if wf.name.trim().is_empty() {
+            // A workflow file with no top-level `name:` falls back to
+            // its file name in the UI; empty would render as nothing.
+            workflow_file_label(&wf.path)
+        } else {
+            wf.name
+        },
+        path: wf.path,
+        state: wf.state,
+    }
+}
+
+pub fn parse_workflows_rest_page(
+    stdout: &[u8],
+    page: u32,
+    per_page: usize,
+) -> Result<(Vec<WorkflowInfo>, PageMeta), String> {
+    let payload: GhWorkflowsRestResponse = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflows REST output: {error}"))?;
+    let items: Vec<WorkflowInfo> = payload.workflows.into_iter().map(map_gh_workflow).collect();
+    let fetched_through = u64::from(page).saturating_mul(per_page as u64);
+    let (total_count, total_exact, has_more) = match payload.total_count {
+        Some(total) => {
+            let more = fetched_through < total && !items.is_empty();
+            (Some(total), true, more)
+        }
+        None => {
+            let more = items.len() >= per_page && per_page > 0;
+            (None, false, more)
+        }
+    };
+    let next_cursor = has_more.then(|| page.saturating_add(1).to_string());
+    Ok((
+        items,
+        PageMeta {
+            total_count,
+            total_exact,
+            has_more,
+            next_cursor,
+        },
+    ))
+}
+
+pub fn list_workflows_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<WorkflowInfo>, PageMeta), CommandError> {
+    let page = parse_page_number_cursor(cursor).map_err(CommandError::from)?;
+    let per_page = limit.clamp(1, 100);
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    );
+    let out = super::capture_gh_api(remote, &endpoint, GH_CALL_TIMEOUT)?;
+    if !out.success {
+        return Err(super::gh_api_error_message(&out).into());
+    }
+    parse_workflows_rest_page(&out.stdout, page, per_page).map_err(CommandError::from)
 }
 
 pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
@@ -292,12 +371,14 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
-    match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
+    match list_workflows_page(&remote, None, WORKFLOW_DISPLAY_LIMIT) {
+        Ok((workflows, meta)) => WorkflowsReport {
             available: true,
             cli_present: true,
             workflows,
-            truncated,
+            truncated: meta.has_more,
+            total_count: meta.total_count,
+            next_cursor: meta.next_cursor,
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
@@ -443,5 +524,37 @@ mod tests {
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn rest_workflows_page_reports_exact_total_and_boundary() {
+        let exact_json = serde_json::json!({
+            "total_count": 2,
+            "workflows": [
+                { "id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active" },
+                { "id": 2, "name": "", "path": ".github/workflows/release.yml", "state": "active" }
+            ]
+        });
+        let (items, meta) =
+            parse_workflows_rest_page(&serde_json::to_vec(&exact_json).unwrap(), 1, 2).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].name, "release.yml");
+        assert_eq!(meta.total_count, Some(2));
+        assert!(meta.total_exact);
+        assert!(!meta.has_more);
+        assert_eq!(meta.next_cursor, None);
+
+        let paged_json = serde_json::json!({
+            "total_count": 75,
+            "workflows": [
+                { "id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active" }
+            ]
+        });
+        let (_items, meta) =
+            parse_workflows_rest_page(&serde_json::to_vec(&paged_json).unwrap(), 1, 50).unwrap();
+        assert_eq!(meta.total_count, Some(75));
+        assert!(meta.total_exact);
+        assert!(meta.has_more);
+        assert_eq!(meta.next_cursor.as_deref(), Some("2"));
     }
 }

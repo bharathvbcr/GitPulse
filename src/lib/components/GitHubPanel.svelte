@@ -64,7 +64,11 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    GitHubListPage,
+    GitHubPageSection,
   } from "../github/types";
+  import { mergePageItems } from "../pagination/types";
+  import LoadMoreFooter from "./LoadMoreFooter.svelte";
   import {
     canCancelRun,
     canRerunRun,
@@ -255,6 +259,114 @@
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
   );
+  const runsTotal = $derived(
+    runsFromPoll ? (liveRuns?.total_count ?? null) : (ctx?.runs_total ?? null),
+  );
+  const runsNextCursor = $derived(
+    runsFromPoll ? (liveRuns?.next_cursor ?? null) : (ctx?.runs_next_cursor ?? null),
+  );
+
+  let sectionLoadingMore = $state<Record<string, boolean>>({});
+  let sectionLoadMoreError = $state<Record<string, string | null>>({});
+
+  async function loadMoreSection(section: GitHubPageSection) {
+    const repoPath = $currentRepoPath;
+    if (!repoPath || sectionLoadingMore[section]) return;
+    let cursor: string | null = null;
+    let limit = 50;
+    if (section === "pull_requests") cursor = ctx?.prs_next_cursor ?? null;
+    else if (section === "issues") cursor = ctx?.issues_next_cursor ?? null;
+    else if (section === "releases") cursor = ctx?.releases_next_cursor ?? null;
+    else if (section === "workflow_runs") {
+      cursor = runsNextCursor;
+      limit = 20;
+    } else if (section === "workflows") cursor = workflows?.next_cursor ?? null;
+    if (!cursor) return;
+
+    sectionLoadingMore = { ...sectionLoadingMore, [section]: true };
+    sectionLoadMoreError = { ...sectionLoadMoreError, [section]: null };
+    try {
+      const page = await invoke<GitHubListPage>("cmd_github_list_page", {
+        repoPath,
+        section,
+        cursor,
+        limit,
+      });
+      if ($currentRepoPath !== repoPath) return;
+      if (section === "pull_requests" && ctx) {
+        const merged = mergePageItems(ctx.pull_requests, page.pull_requests ?? [], (p) => p.number);
+        ctx = {
+          ...ctx,
+          pull_requests: merged,
+          prs_truncated: page.meta.has_more,
+          prs_total: page.meta.total_count ?? ctx.prs_total,
+          prs_next_cursor: page.meta.next_cursor ?? undefined,
+        };
+        ctxCache.set(repoPath, ctx);
+      } else if (section === "issues" && ctx) {
+        const merged = mergePageItems(ctx.issues, page.issues ?? [], (i) => i.number);
+        ctx = {
+          ...ctx,
+          issues: merged,
+          issues_truncated: page.meta.has_more,
+          issues_total: page.meta.total_count ?? ctx.issues_total,
+          issues_next_cursor: page.meta.next_cursor ?? undefined,
+        };
+        ctxCache.set(repoPath, ctx);
+      } else if (section === "releases" && ctx) {
+        const merged = mergePageItems(
+          ctx.releases ?? [],
+          page.releases ?? [],
+          (r) => r.tag_name || r.name || r.url,
+        );
+        ctx = {
+          ...ctx,
+          releases: merged,
+          releases_truncated: page.meta.has_more,
+          releases_total: page.meta.total_count ?? ctx.releases_total,
+          releases_next_cursor: page.meta.next_cursor ?? undefined,
+        };
+        ctxCache.set(repoPath, ctx);
+      } else if (section === "workflow_runs") {
+        const incoming = page.workflow_runs ?? [];
+        if (runsFromPoll && liveRuns) {
+          liveRuns = {
+            ...liveRuns,
+            runs: mergePageItems(liveRuns.runs, incoming, (r) => r.id),
+            truncated: page.meta.has_more,
+            total_count: page.meta.total_count ?? liveRuns.total_count,
+            next_cursor: page.meta.next_cursor ?? undefined,
+          };
+        } else if (ctx) {
+          ctx = {
+            ...ctx,
+            workflow_runs: mergePageItems(ctx.workflow_runs, incoming, (r) => r.id),
+            runs_truncated: page.meta.has_more,
+            runs_total: page.meta.total_count ?? ctx.runs_total,
+            runs_next_cursor: page.meta.next_cursor ?? undefined,
+          };
+          ctxCache.set(repoPath, ctx);
+        }
+      } else if (section === "workflows" && workflows) {
+        workflows = {
+          ...workflows,
+          workflows: mergePageItems(workflows.workflows, page.workflows ?? [], (w) => w.id),
+          truncated: page.meta.has_more,
+          total_count: page.meta.total_count ?? workflows.total_count,
+          next_cursor: page.meta.next_cursor ?? undefined,
+        };
+        workflowsCache.set(repoPath, workflows);
+      }
+    } catch (err) {
+      if ($currentRepoPath !== repoPath) return;
+      sectionLoadMoreError = {
+        ...sectionLoadMoreError,
+        [section]: formatError(err),
+      };
+    } finally {
+      sectionLoadingMore = { ...sectionLoadingMore, [section]: false };
+    }
+  }
   /**
    * Whether the source the rows on screen actually came from ran.
    *
@@ -1171,7 +1283,14 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if (ctx.prs_total ?? ctx.pull_requests.length) > 0}
+                <span class="gp-chip tabular-nums" data-kind="count" data-tone="neutral">
+                  {ctx.prs_total ?? ctx.pull_requests.length}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1361,15 +1480,32 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if ctx.prs_truncated || sectionLoadMoreError.pull_requests}
+              <LoadMoreFooter
+                class="mt-2"
+                loaded={ctx.pull_requests.length}
+                totalCount={ctx.prs_total ?? null}
+                totalExact={ctx.prs_total !== undefined}
+                hasMore={ctx.prs_truncated === true && !!ctx.prs_next_cursor}
+                loading={sectionLoadingMore.pull_requests === true}
+                error={sectionLoadMoreError.pull_requests ?? null}
+                noun="pull requests"
+                onLoadMore={() => loadMoreSection("pull_requests")}
+              />
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if (ctx.issues_total ?? ctx.issues.length) > 0}
+                <span class="gp-chip tabular-nums" data-kind="count" data-tone="neutral">
+                  {ctx.issues_total ?? ctx.issues.length}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1436,8 +1572,18 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+          {#if c.issues_truncated || sectionLoadMoreError.issues}
+            <LoadMoreFooter
+              class="mt-2"
+              loaded={c.issues.length}
+              totalCount={c.issues_total ?? null}
+              totalExact={c.issues_total !== undefined}
+              hasMore={c.issues_truncated === true && !!c.issues_next_cursor}
+              loading={sectionLoadingMore.issues === true}
+              error={sectionLoadMoreError.issues ?? null}
+              noun="issues"
+              onLoadMore={() => loadMoreSection("issues")}
+            />
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1594,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && (workflows.total_count ?? workflows.workflows.length) > 0}
+              <span class="gp-chip tabular-nums" data-kind="count" data-tone="neutral">
+                {workflows.total_count ?? workflows.workflows.length}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1513,8 +1666,18 @@
               noun="workflows"
               bind:expanded={workflowsExpanded}
             />
-            {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+            {#if workflows.truncated || sectionLoadMoreError.workflows}
+              <LoadMoreFooter
+                class="mt-1.5"
+                loaded={workflows.workflows.length}
+                totalCount={workflows.total_count ?? null}
+                totalExact={workflows.total_count !== undefined}
+                hasMore={workflows.truncated === true && !!workflows.next_cursor}
+                loading={sectionLoadingMore.workflows === true}
+                error={sectionLoadMoreError.workflows ?? null}
+                noun="workflows"
+                onLoadMore={() => loadMoreSection("workflows")}
+              />
             {/if}
           {/if}
         </section>
@@ -1681,8 +1844,18 @@
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+          {#if runsTruncated || sectionLoadMoreError.workflow_runs}
+            <LoadMoreFooter
+              class="mt-1.5"
+              loaded={runs.length}
+              totalCount={runsTotal}
+              totalExact={runsTotal !== null}
+              hasMore={runsTruncated && !!runsNextCursor}
+              loading={sectionLoadingMore.workflow_runs === true}
+              error={sectionLoadMoreError.workflow_runs ?? null}
+              noun="runs"
+              onLoadMore={() => loadMoreSection("workflow_runs")}
+            />
           {/if}
         </section>
 
@@ -1690,8 +1863,8 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if (ctx.releases_total ?? ctx.releases?.length ?? 0) > 0}
+                <span class="gp-chip tabular-nums" data-kind="count" data-tone="neutral">{ctx.releases_total ?? ctx.releases.length}</span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1764,8 +1937,18 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+            {#if ctx.releases_truncated || sectionLoadMoreError.releases}
+              <LoadMoreFooter
+                class="mt-2"
+                loaded={ctx.releases.length}
+                totalCount={ctx.releases_total ?? null}
+                totalExact={ctx.releases_total !== undefined}
+                hasMore={ctx.releases_truncated === true && !!ctx.releases_next_cursor}
+                loading={sectionLoadingMore.releases === true}
+                error={sectionLoadMoreError.releases ?? null}
+                noun="releases"
+                onLoadMore={() => loadMoreSection("releases")}
+              />
             {/if}
           {/if}
           <ReleasePublish
