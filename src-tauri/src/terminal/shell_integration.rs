@@ -99,6 +99,26 @@ if [[ -o interactive && "$__gp_shell_integration" != "0" && -z "${__GITPULSE_OSC
     REPLY="$encoded"
   }
 
+  __gitpulse_urlencode_text() {
+    emulate -L zsh
+    setopt extendedglob
+    unsetopt multibyte
+    local LC_ALL=C
+    local raw="${1:0:2048}"
+    local encoded=""
+    local i ch hex
+    for (( i = 1; i <= ${#raw}; i++ )); do
+      ch="${raw[i]}"
+      if [[ "$ch" == [/._~A-Za-z0-9-] ]]; then
+        encoded+="$ch"
+      else
+        printf -v hex '%%%02X' "'$ch"
+        encoded+="$hex"
+      fi
+    done
+    REPLY="$encoded"
+  }
+
   __gitpulse_precmd() {
     local exit_status=$?
     if (( __GITPULSE_CMD_ACTIVE )); then
@@ -112,6 +132,11 @@ if [[ -o interactive && "$__gp_shell_integration" != "0" && -z "${__GITPULSE_OSC
 
   __gitpulse_preexec() {
     __GITPULSE_CMD_ACTIVE=1
+    local REPLY=""
+    if [[ -n "${1:-}" ]]; then
+      __gitpulse_urlencode_text "$1"
+      builtin printf '\e]633;E;%s\a' "$REPLY"
+    fi
     builtin printf '\e]133;C\a'
   }
 
@@ -159,6 +184,25 @@ if [[ $- == *i* && "${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1
     printf '%s' "$out"
   }
 
+  __gitpulse_urlencode_text() {
+    local LC_ALL=C
+    local raw="${1:0:2048}"
+    local i ch ord hex out=""
+    for (( i = 0; i < ${#raw}; i++ )); do
+      ch="${raw:i:1}"
+      case "$ch" in
+        [/._~A-Za-z0-9-]) out+="$ch" ;;
+        *)
+          printf -v ord '%d' "'$ch"
+          (( ord < 0 )) && (( ord += 256 ))
+          printf -v hex '%%%02X' "$ord"
+          out+="$hex"
+          ;;
+      esac
+    done
+    printf '%s' "$out"
+  }
+
   __gitpulse_precmd() {
     local exit_status=$?
     __GITPULSE_IN_PROMPT=1
@@ -188,7 +232,26 @@ if [[ $- == *i* && "${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1
     case "$1" in __gitpulse_*) return $ret ;; esac
     if [[ "${__GITPULSE_IN_PROMPT:-0}" == "0" && "${__GITPULSE_CMD_ACTIVE:-0}" == "0" ]]; then
       __GITPULSE_CMD_ACTIVE=1
+      if [[ -n "$1" ]]; then
+        local encoded_cmd
+        encoded_cmd="$(__gitpulse_urlencode_text "$1")"
+        printf '\e]633;E;%s\a' "$encoded_cmd"
+      fi
       printf '\e]133;C\a'
+    fi
+    return $ret
+  }
+
+  __gitpulse_debug_mark() {
+    local ret=$?
+    case "$1" in __gitpulse_*) return $ret ;; esac
+    if [[ "${__GITPULSE_IN_PROMPT:-0}" == "0" && "${__GITPULSE_CMD_ACTIVE:-0}" == "0" ]]; then
+      __GITPULSE_CMD_ACTIVE=1
+      if [[ -n "$1" ]]; then
+        local encoded_cmd
+        encoded_cmd="$(__gitpulse_urlencode_text "$1")"
+        printf '\e]633;E;%s\a' "$encoded_cmd"
+      fi
     fi
     return $ret
   }
@@ -204,7 +267,7 @@ if [[ $- == *i* && "${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1
   # first prompt.
   if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
     PS0=$'\e]133;C\a'"${PS0:-}"
-    trap '[[ "${__GITPULSE_IN_PROMPT:-0}" == "1" || "$BASH_COMMAND" == __gitpulse_* ]] || __GITPULSE_CMD_ACTIVE=1' DEBUG
+    trap '__gitpulse_debug_mark "$BASH_COMMAND"' DEBUG
   else
     trap '__gitpulse_preexec "$BASH_COMMAND"' DEBUG
   fi
@@ -230,6 +293,11 @@ if status is-interactive; and test "$WAYLODE_SHELL_INTEGRATION" != "0"; and test
 
     function __gitpulse_fish_preexec --on-event fish_preexec
         set -g __GITPULSE_CMD_ACTIVE 1
+        if test (count $argv) -gt 0; and test -n "$argv[1]"
+            set -l raw_cmd (string sub -l 2048 -- "$argv[1]")
+            set -l encoded_cmd (string escape --style=url -- "$raw_cmd")
+            printf '\e]633;E;%s\a' $encoded_cmd
+        end
         printf '\e]133;C\a'
     end
 end

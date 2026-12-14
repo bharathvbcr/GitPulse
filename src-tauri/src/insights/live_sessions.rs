@@ -1755,6 +1755,10 @@ pub struct SessionRow {
     pub state_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collision_warnings: Vec<super::post_hoc_collision::PostHocCollisionAlert>,
 }
 
 /// Bounded read-only session snapshot for `gitpulse_sessions`.
@@ -2000,14 +2004,47 @@ fn assemble_sessions_report_with(
     let hub_index = hub_snap
         .as_ref()
         .map(|snap| HubIndex::build(snap, &attributed));
+    let pty_activity = crate::terminal::pty_observer::activity_snapshot();
+    let fs_activity = crate::watcher::fs_attribution::global_activity_snapshot();
+    let mut worktree_session_counts: HashMap<String, usize> = HashMap::new();
+    for (wt, _) in &attributed {
+        *worktree_session_counts.entry(wt.clone()).or_insert(0) += 1;
+    }
     let mut run_task_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut wt_task_cache: HashMap<String, Option<String>> = HashMap::new();
 
     let mut rows: Vec<SessionRow> = attributed
         .into_iter()
         .map(|(worktree, live)| {
-            let (state, state_source, state_age_s) =
-                resolve_session_state(&live, reg, hub_index.as_ref(), now_ms);
+            let sole_owner = worktree_session_counts.get(&worktree).copied().unwrap_or(0) == 1;
+            let fs_for_wt = fs_activity.get(&worktree);
+            let (state, state_source, state_age_s) = resolve_session_state_with(
+                &live,
+                reg,
+                hub_index.as_ref(),
+                &pty_activity,
+                fs_for_wt,
+                sole_owner,
+                now_ms,
+            );
+            let recent_files = fs_for_wt
+                .filter(|fs| {
+                    !fs.ambiguous
+                        && (sole_owner
+                            || live
+                                .session_id
+                                .as_deref()
+                                .is_some_and(|sid| fs.last_session_id.as_deref() == Some(sid)))
+                })
+                .map(|fs| fs.recent_files.clone())
+                .unwrap_or_default();
+            let collision_warnings = super::post_hoc_collision::global_alerts_for_session(
+                live.session_id
+                    .as_deref()
+                    .or(live.terminal_session_id.as_deref()),
+                &worktree,
+                now_ms,
+            );
             let task_id = live
                 .run_id
                 .as_deref()
@@ -2040,6 +2077,8 @@ fn assemble_sessions_report_with(
                 state,
                 state_source,
                 state_age_s,
+                recent_files,
+                collision_warnings,
             }
         })
         .collect();
@@ -2161,10 +2200,57 @@ fn hook_key_matches_kind(key: &str, kind: &str) -> bool {
         .any(|k| rest.starts_with(&format!("{}-", k.name())))
 }
 
+/// Active-write window during which a worktree FS write marks a session as `running`.
+const FS_ACTIVE_WINDOW_MS: u64 = 15_000;
+/// Idle retention window during which an older FS write still marks a session as `idle`.
+const FS_IDLE_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// Returns active sessions attributed to `worktree_path` for filesystem attribution.
+pub fn active_sessions_for_worktree(
+    repo_root: &str,
+    worktree_path: &str,
+) -> Vec<crate::watcher::fs_attribution::WorktreeActiveSession> {
+    let Ok(report) = sessions(repo_root, Some(DEFAULT_SESSIONS_CAP), &|_| None) else {
+        return Vec::new();
+    };
+    report
+        .sessions
+        .into_iter()
+        .filter(|row| row.worktree == worktree_path)
+        .map(|row| {
+            let session_id = row
+                .session_id
+                .unwrap_or_else(|| format!("{}-pid-{}", row.kind, row.pid));
+            let ungated = row.kind == "antigravity"
+                || !crate::watcher::fs_attribution::has_transcript_parser(&row.kind);
+            crate::watcher::fs_attribution::WorktreeActiveSession {
+                session_id,
+                provider: row.kind,
+                worktree: row.worktree,
+                ungated,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn resolve_session_state(
     live: &LiveSession,
     reg: &ClaudeRegistrySnapshot,
     hub: Option<&HubIndex<'_>>,
+    now_ms: u64,
+) -> (String, String, Option<u64>) {
+    resolve_session_state_with(live, reg, hub, &[], None, false, now_ms)
+}
+
+fn resolve_session_state_with(
+    live: &LiveSession,
+    reg: &ClaudeRegistrySnapshot,
+    hub: Option<&HubIndex<'_>>,
+    pty_activity: &[crate::terminal::pty_observer::PtyActivityEntry],
+    fs_activity: Option<&crate::watcher::fs_attribution::WorktreeFsActivity>,
+    sole_worktree_owner: bool,
     now_ms: u64,
 ) -> (String, String, Option<u64>) {
     if let Some(entry) = hub.and_then(|idx| idx.find(live)) {
@@ -2182,6 +2268,43 @@ fn resolve_session_state(
         }
         if reg.has_corruption_for(live.pid) {
             return ("unknown".into(), "unknown".into(), None);
+        }
+    }
+    // Derive state from Waylode PTY command observation when available.
+    if let Some(pty) = pty_activity.iter().find(|entry| {
+        live.terminal_session_id
+            .as_deref()
+            .is_some_and(|tid| entry.session_id == tid)
+            || live.session_id.as_deref().is_some_and(|sid| {
+                entry.session_id == sid || entry.provider_thread_id.as_deref() == Some(sid)
+            })
+    }) {
+        let state = if pty.command_running {
+            "running"
+        } else {
+            "idle"
+        };
+        let age = Some(now_ms.saturating_sub(pty.last_activity_ms) / 1000);
+        return (state.into(), "pty".into(), age);
+    }
+    // Fallback to recent worktree filesystem writes when unambiguous.
+    if let Some(fs) = fs_activity {
+        let owned = !fs.ambiguous
+            && (sole_worktree_owner
+                || live
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|sid| fs.last_session_id.as_deref() == Some(sid)));
+        if owned {
+            if let Some(last_write_ms) = fs.last_write_ms {
+                let elapsed = now_ms.saturating_sub(last_write_ms);
+                if elapsed <= FS_ACTIVE_WINDOW_MS {
+                    return ("running".into(), "fs".into(), Some(elapsed / 1000));
+                }
+                if elapsed <= FS_IDLE_WINDOW_MS {
+                    return ("idle".into(), "fs".into(), Some(elapsed / 1000));
+                }
+            }
         }
     }
     ("unknown".into(), "none".into(), None)
@@ -3753,6 +3876,96 @@ mod ide_peer_identity_tests {
         let without: IdePeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+
+    #[test]
+    fn non_claude_session_derives_state_from_pty_and_fs_observers() {
+        let reg = ClaudeRegistrySnapshot::default();
+        let now_ms = 1_760_000_050_000u64;
+        let live = LiveSession {
+            kind: "codex".into(),
+            pid: 4242,
+            entrypoint: "cli".into(),
+            status: String::new(),
+            cwd: "/repo".into(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: Some("codex-thread-1".into()),
+            proc_start: None,
+            registry_cwd: None,
+            start_us: None,
+            is_caller: false,
+            ide_hosted: false,
+            terminal_session_id: Some("pty-42".into()),
+        };
+
+        // 1. Active PTY command -> state="running", state_source="pty"
+        let pty_running = vec![crate::terminal::pty_observer::PtyActivityEntry {
+            session_id: "pty-42".into(),
+            provider_thread_id: Some("codex-thread-1".into()),
+            cwd: "/repo".into(),
+            command_running: true,
+            last_activity_ms: now_ms - 3_000,
+            last_exit_code: None,
+        }];
+        assert_eq!(
+            resolve_session_state_with(&live, &reg, None, &pty_running, None, true, now_ms),
+            ("running".into(), "pty".into(), Some(3))
+        );
+
+        // 2. Finished PTY command -> state="idle", state_source="pty"
+        let pty_idle = vec![crate::terminal::pty_observer::PtyActivityEntry {
+            session_id: "pty-42".into(),
+            provider_thread_id: Some("codex-thread-1".into()),
+            cwd: "/repo".into(),
+            command_running: false,
+            last_activity_ms: now_ms - 12_000,
+            last_exit_code: Some(0),
+        }];
+        assert_eq!(
+            resolve_session_state_with(&live, &reg, None, &pty_idle, None, true, now_ms),
+            ("idle".into(), "pty".into(), Some(12))
+        );
+
+        // 3. No PTY entry, recent FS write on sole-owned worktree -> state="running", state_source="fs"
+        let fs_recent = crate::watcher::fs_attribution::WorktreeFsActivity {
+            worktree: "/repo".into(),
+            last_write_ms: Some(now_ms - 4_000),
+            recent_files: vec!["src/main.rs".into()],
+            last_session_id: Some("codex-thread-1".into()),
+            ambiguous: false,
+        };
+        assert_eq!(
+            resolve_session_state_with(&live, &reg, None, &[], Some(&fs_recent), true, now_ms),
+            ("running".into(), "fs".into(), Some(4))
+        );
+
+        // 4. Older FS write -> state="idle", state_source="fs"
+        let fs_older = crate::watcher::fs_attribution::WorktreeFsActivity {
+            worktree: "/repo".into(),
+            last_write_ms: Some(now_ms - 45_000),
+            recent_files: vec!["src/main.rs".into()],
+            last_session_id: Some("codex-thread-1".into()),
+            ambiguous: false,
+        };
+        assert_eq!(
+            resolve_session_state_with(&live, &reg, None, &[], Some(&fs_older), true, now_ms),
+            ("idle".into(), "fs".into(), Some(45))
+        );
+
+        // 5. Ambiguous worktree fails closed -> state="unknown", state_source="none"
+        let fs_ambiguous = crate::watcher::fs_attribution::WorktreeFsActivity {
+            worktree: "/repo".into(),
+            last_write_ms: Some(now_ms - 2_000),
+            recent_files: vec!["src/main.rs".into()],
+            last_session_id: None,
+            ambiguous: true,
+        };
+        assert_eq!(
+            resolve_session_state_with(&live, &reg, None, &[], Some(&fs_ambiguous), false, now_ms),
+            ("unknown".into(), "none".into(), None)
+        );
     }
 }
 

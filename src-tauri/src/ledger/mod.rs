@@ -698,7 +698,7 @@ impl EventStamp {
                 == Some(self.occurred_at.as_str())
             && matches!(
                 self.occurred_at_basis.as_str(),
-                "transcript" | "reflog" | "ingest"
+                "transcript" | "reflog" | "ingest" | "pty" | "fs"
             )
             && matches!(self.task_basis.as_str(), "bound" | "unbound" | "unresolved")
     }

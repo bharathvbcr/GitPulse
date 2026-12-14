@@ -192,6 +192,8 @@ pub enum TelemetryEvent {
     OscTitle(String),
     Osc7Cwd(String),
     Osc133(ShellMark),
+    /// Executed command line reported by shell integration (`OSC 633;E;<cmd>`).
+    Osc633CommandLine(String),
     Osc7501(HerdrStatus),
     Osc7501Clear,
     Osc7501Probe,
@@ -640,6 +642,12 @@ impl Scanner {
             b"133" => {
                 if let Some(mark) = osc133(&payload) {
                     self.record_telemetry(TelemetryEvent::Osc133(mark));
+                }
+                None
+            }
+            b"633" => {
+                if let Some(cmd) = osc633_command_line(&payload) {
+                    self.record_telemetry(TelemetryEvent::Osc633CommandLine(cmd));
                 }
                 None
             }
@@ -1105,6 +1113,47 @@ fn osc133(payload: &[u8]) -> Option<ShellMark> {
         }
         _ => None,
     }
+}
+
+/// Maximum decoded bytes kept for an `OSC 633;E;<cmd>` command line.
+const MAX_OSC633_CMD_BYTES: usize = 2048;
+
+/// Parses shell-integration command line markers (`OSC 633;E;<urlencoded_cmd>`).
+/// Only the executed command line is kept; control characters are stripped and
+/// length is bounded.
+fn osc633_command_line(payload: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(payload).ok()?;
+    let rest = raw.strip_prefix("E;")?;
+    // Ignore optional trailing `;nonce` field if present.
+    let encoded = rest.split(';').next().unwrap_or("");
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len().min(MAX_OSC633_CMD_BYTES));
+    let mut i = 0;
+    while i < bytes.len() && decoded.len() < MAX_OSC633_CMD_BYTES {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&decoded);
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Parses Herdr terminal agent coordination sequences (`OSC 7501`).

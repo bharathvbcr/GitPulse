@@ -401,7 +401,11 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, Option<i64>), LedgerError> 
             let is_command = text(row, 2)?.as_deref() == Some("session.command");
             let at = text(row, 8)?;
             let stamp_basis = text(row, 9)?;
-            let trusted = if is_command { "transcript" } else { "reflog" };
+            let basis_trusted = if is_command {
+                matches!(stamp_basis.as_deref(), Some("transcript" | "pty"))
+            } else {
+                stamp_basis.as_deref() == Some("reflog")
+            };
             Ok(Row {
                 id: row.get(0)?,
                 worktree: text(row, 1)?.unwrap_or_default(),
@@ -428,7 +432,7 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, Option<i64>), LedgerError> 
                 // Only a plain `true` is a cwd known to be where the call ran.
                 cwd_trusted: matches!(row.get_ref(15)?, ValueRef::Integer(1)),
                 at_ms: at
-                    .filter(|_| stamp_basis.as_deref() == Some(trusted))
+                    .filter(|_| basis_trusted)
                     .and_then(|text| ids::parse_event_time(&text)),
             })
         })

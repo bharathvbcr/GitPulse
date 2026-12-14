@@ -170,6 +170,8 @@ fn oversized_sessions_report_cuts_within_budget_and_conforms_to_schema() {
             state: "working".into(),
             state_source: "registry".into(),
             state_age_s: Some(3),
+            recent_files: Vec::new(),
+            collision_warnings: Vec::new(),
         })
         .collect();
     let report = crate::insights::SessionsReport {

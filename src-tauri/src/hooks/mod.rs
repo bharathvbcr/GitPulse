@@ -5628,6 +5628,59 @@ fn report_agent_touched_file(input: &HookInput) {
 #[cfg(not(target_os = "macos"))]
 fn report_agent_touched_file(_input: &HookInput) {}
 
+/// Feeds successful file-modifying `PostToolUse` hook events into the
+/// post-hoc collision detector so ungated providers (such as Antigravity
+/// `<= 2.32.1`, which runs without `PreToolUse` per `PRE_TOOL_USE_UNLOCK_GATE`)
+/// surface non-blocking collision alerts when editing files touched by another
+/// active session.
+fn record_post_hoc_collision_edit(input: &HookInput) {
+    if input.incoming.is_none()
+        || input.hook_event_name == "PostToolUseFailure"
+        || !input.error.trim().is_empty()
+        || input.file_path.trim().is_empty()
+        || input.cwd.trim().is_empty()
+    {
+        return;
+    }
+    let Some(here) = find_git_root(Path::new(&input.cwd)) else {
+        return;
+    };
+    let raw_file = if Path::new(&input.file_path).is_absolute() {
+        PathBuf::from(&input.file_path)
+    } else {
+        Path::new(&input.cwd).join(&input.file_path)
+    };
+    let rel = raw_file
+        .strip_prefix(&here)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| input.file_path.replace('\\', "/"));
+    let provider = match input.host {
+        HostKind::Antigravity => "antigravity",
+        HostKind::Cursor => "cursor",
+        HostKind::Claude => "claude",
+    };
+    let ungated = input.host == HostKind::Antigravity
+        && crate::insights::post_hoc_collision::is_antigravity_ungated(None);
+    let session_id = if !input.session_id.trim().is_empty() {
+        input.session_id.clone()
+    } else {
+        format!("{provider}-hook")
+    };
+    let worktree = here.to_string_lossy().into_owned();
+    let _ = crate::insights::post_hoc_collision::record_global_edit(
+        crate::insights::post_hoc_collision::ObservedEdit {
+            repo_root: worktree.clone(),
+            rel_path: rel,
+            session_id,
+            provider: provider.to_string(),
+            worktree,
+            ungated,
+            observed_at_ms: crate::ledger::ids::now_millis(),
+        },
+    );
+}
+
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
@@ -6708,6 +6761,7 @@ fn run_notify(
     );
     if argument == Some("tool_finished") {
         report_agent_touched_file(input);
+        record_post_hoc_collision_edit(input);
     }
     out
 }

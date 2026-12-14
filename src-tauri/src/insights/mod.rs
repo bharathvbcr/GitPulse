@@ -20,6 +20,7 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
+pub mod post_hoc_collision;
 pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;
@@ -37,6 +38,7 @@ pub use entity_collision::{
 pub use live_sessions::{
     sessions, AppStateFacet, SessionRow, SessionsReport, DEFAULT_SESSIONS_CAP,
 };
+pub use post_hoc_collision::PostHocCollisionAlert;
 
 use crate::codeintel::{self, CodeintelStatus};
 use crate::engine::git_cli::git_text;

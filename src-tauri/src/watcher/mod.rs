@@ -5,6 +5,7 @@ mod ancestors;
 pub mod bench_seam;
 pub mod debouncer;
 pub(crate) mod filter;
+pub mod fs_attribution;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;
@@ -1596,6 +1597,9 @@ pub fn start_watch(
         repo_path,
         scope,
         move |payload| {
+            if !payload.change.paths.is_empty() {
+                fs_attribution::observe_watcher_paths(&payload.path, &payload.change.paths);
+            }
             if let Err(e) = app.emit("repo-changed", &payload) {
                 log::warn!(target: "watcher", "repo-changed emit failed for {}: {e}", payload.path);
             }

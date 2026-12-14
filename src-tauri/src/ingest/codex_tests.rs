@@ -156,14 +156,32 @@ fn rollout_path(root: &std::path::Path, thread: &str) -> std::path::PathBuf {
         .join(format!("rollout-2026-09-01T12-00-00-{thread}.jsonl"))
 }
 
+fn mark_still(path: &std::path::Path, extra_ms: u64) {
+    let past = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_millis(
+            transcript::PENDING_MAX_AGE_MS + extra_ms,
+        ))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(past);
+    }
+}
+
 fn write_lines(path: &std::path::Path, lines: &[String]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    // Synthetic fixtures in this module often omit `function_call_output` /
+    // `custom_tool_call_output`. Now that `CodexParser` holds calls with a
+    // `call_id` until their output arrives (or the file goes still), age the
+    // fixture's mtime past `PENDING_MAX_AGE_MS` just like Claude's unpaired
+    // rollout fixtures do.
+    mark_still(path, 60_000);
 }
 
 fn append_text(path: &std::path::Path, text: &str) {
     let mut file = std::fs::File::options().append(true).open(path).unwrap();
     std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    mark_still(path, 30_000);
 }
 
 fn rows(ledger_repo: &str) -> Vec<ledger::LedgerEvent> {
@@ -870,6 +888,92 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
         default.starts_with(crate::test_support::env::hermetic::root()),
         "{default:?} is outside the hermetic root"
     );
+}
+
+#[test]
+fn codex_git_commit_with_paired_output_links_via_attribution() {
+    use crate::ledger::attribution::{self, basis};
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "THREAD-COMMIT");
+
+    // 1. Fresh rollout with only `function_call` (no output yet) holds the call
+    //    until its `function_call_output` arrives.
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        [
+            session_meta("THREAD-COMMIT", repo),
+            run(10, "git commit -m 'codex fix'", repo),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let first = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(
+        first.recorded, 0,
+        "fresh call without output must stay held: {first:?}"
+    );
+
+    // 2. Append the matching `function_call_output` (2s later, exit code 0) and
+    //    re-ingest while the file is still fresh.
+    let output_line = envelope(
+        12,
+        "response_item",
+        serde_json::json!({
+            "type": "function_call_output",
+            "call_id": "call_10",
+            "output": "Chunk ID: 1\nProcess exited with code 0\nOutput:\n[main abc1234] codex fix\n"
+        }),
+    );
+    let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut f, (output_line + "\n").as_bytes()).unwrap();
+
+    let second = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!(second.recorded, 1, "paired output flushes call: {second:?}");
+
+    let cmd_rows = rows(repo);
+    assert_eq!(cmd_rows.len(), 1);
+    let row = &cmd_rows[0];
+    assert_eq!(row.session_id.as_deref(), Some("THREAD-COMMIT"));
+    assert_eq!(row.duration_ms, Some(2_000));
+    let detail: serde_json::Value =
+        serde_json::from_str(row.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["result"], "ok");
+    assert_eq!(detail["cwd_trusted"], true);
+
+    // 3. Record a matching reflog commit 1s after the command started and verify
+    //    `attribution::link_commits` links it with `inferred_from_command`.
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    ledger::append(ledger::Draft {
+        repo_path: repo.to_string(),
+        action: "reflog.commit".into(),
+        object: Some(format!("{sha} codex fix")),
+        after_ref: Some(sha.into()),
+        actor_kind: Some(ledger::ActorKind::System),
+        outcome: Some(ledger::Outcome::Ok),
+        event_stamp: Some(ledger::EventStamp {
+            occurred_at: stamp(11),
+            occurred_at_basis: "reflog".into(),
+            task_basis: "unbound".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let links = attribution::link_commits(repo, &[sha.to_string()]);
+    let link = links.get(sha).expect("commit link present");
+    assert_eq!(link.basis, basis::INFERRED, "{link:?}");
+    assert_eq!(link.session_id.as_deref(), Some("THREAD-COMMIT"));
 }
 
 mod adv2_w4l1;

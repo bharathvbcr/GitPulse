@@ -29,6 +29,7 @@ mod jobs;
 pub mod lifecycle;
 pub mod orchestrate;
 pub mod port_probe;
+pub mod pty_observer;
 #[cfg(unix)]
 mod readiness;
 mod ring;
@@ -2674,6 +2675,7 @@ pub(crate) fn apply_telemetry_events(
                     notify = true;
                 }
             },
+            crate::alerts::scan::TelemetryEvent::Osc633CommandLine(_) => {}
             crate::alerts::scan::TelemetryEvent::Osc7501(status) => {
                 if state.herdr_status.as_ref() != Some(&status) {
                     herdr_notices.push(status.clone());
@@ -2829,6 +2831,8 @@ struct SessionWatcher {
     prompt_announced: bool,
     /// The label that dialog notice went out under, so its resolution says the same.
     prompt_label: Option<String>,
+    /// Local-first PTY command observer emitting `session.command` rows and live state.
+    command_observer: pty_observer::PtyCommandObserver,
 }
 
 impl SessionWatcher {
@@ -2844,6 +2848,13 @@ impl SessionWatcher {
         // one may be typed. Claude and Codex report theirs through hooks.
         let mut scanner = crate::alerts::scan::Scanner::new();
         scanner.set_agent_prompts(launcher_kind(program).is_none_or(|kind| kind == "agy"));
+        let actor_id = launcher_kind(program).unwrap_or("pty");
+        let command_observer = pty_observer::PtyCommandObserver::new(
+            session_id,
+            actor_id,
+            agent.is_some(),
+            cwd.to_string_lossy().into_owned(),
+        );
         Self {
             key: session_id.to_owned(),
             label: agent.unwrap_or("Terminal").to_owned(),
@@ -2861,6 +2872,7 @@ impl SessionWatcher {
             foreground_seen: None,
             prompt_announced: false,
             prompt_label: None,
+            command_observer,
         }
     }
 
@@ -2960,6 +2972,8 @@ impl SessionWatcher {
         self.resolve_answered_prompt();
         let mut notify_waiters = false;
         if !telemetry_events.is_empty() {
+            self.command_observer
+                .observe_events(&telemetry_events, clock_ms());
             let (herdr_notices, saw_probe, raised) = {
                 let (lock, cvar) = &*self.telemetry;
                 let mut state = lock

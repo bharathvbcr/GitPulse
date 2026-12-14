@@ -7,14 +7,23 @@ import { RUN_ACTIVITY_ROWS, readRunRows, runSessionIds, runWindowOf } from "./ru
 import { segmentsFrom } from "./runTimeline";
 
 describe("runSessionIds", () => {
-  it("is the agent's own id and the terminal's, once each", () => {
+  it("is the agent's own id, the terminal's, and provider_thread_id, once each", () => {
     expect(runSessionIds({ id: "claude-uuid", session_id: "pty-1" })).toEqual(["claude-uuid", "pty-1"]);
     expect(runSessionIds({ id: "same", session_id: "same" })).toEqual(["same"]);
+    expect(
+      runSessionIds({ id: "run-1", session_id: "pty-1", provider_thread_id: "codex-thread-1" }),
+    ).toEqual(["run-1", "pty-1", "codex-thread-1"]);
+    expect(
+      runSessionIds({ id: "run-1", session_id: "pty-1", provider_thread_id: "run-1" }),
+    ).toEqual(["run-1", "pty-1"]);
   });
 
-  it("leaves out a terminal id the run does not have", () => {
+  it("leaves out a terminal id or provider_thread_id the run does not have", () => {
     expect(runSessionIds({ id: "claude-uuid", session_id: null })).toEqual(["claude-uuid"]);
     expect(runSessionIds({ id: "claude-uuid", session_id: "" })).toEqual(["claude-uuid"]);
+    expect(runSessionIds({ id: "claude-uuid", session_id: null, provider_thread_id: "" })).toEqual([
+      "claude-uuid",
+    ]);
   });
 });
 
@@ -66,15 +75,20 @@ describe("runWindowOf", () => {
 describe("readRunRows", () => {
   beforeEach(() => invoke.mockReset());
 
-  it("asks the one tail command for the newest rows of both ids", async () => {
+  it("asks the one tail command for the newest rows of all run ids including provider_thread_id", async () => {
     invoke.mockResolvedValue([]);
-    await readRunRows({ id: "claude-uuid", session_id: "pty-1", cwd: "/work/tree" });
+    await readRunRows({
+      id: "run-1",
+      session_id: "pty-1",
+      provider_thread_id: "codex-thread-9",
+      cwd: "/work/tree",
+    });
     expect(invoke).toHaveBeenCalledWith("cmd_ledger_tail", {
       repoPath: "/work/tree",
       cursor: 0,
       limit: RUN_ACTIVITY_ROWS,
       newest: true,
-      sessionIds: ["claude-uuid", "pty-1"],
+      sessionIds: ["run-1", "pty-1", "codex-thread-9"],
       action: null,
     });
   });

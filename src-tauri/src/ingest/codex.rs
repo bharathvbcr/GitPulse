@@ -43,12 +43,13 @@
 //! extracted; prompts, reasoning and prose are never kept.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
-use super::transcript::ToolCall;
+use super::transcript::{CallResult, LineOrigin, ToolCall, PENDING_MAX_AGE_MS};
 
 mod js;
 
@@ -154,6 +155,14 @@ fn first_line_is_session_meta(path: &Path) -> bool {
         .is_ok_and(|head| head.kind.as_deref() == Some("session_meta") && head.payload.is_some())
 }
 
+/// Maximum pending Codex tool calls held awaiting their output line.
+const MAX_PENDING_CALLS: usize = 256;
+
+struct HeldCall {
+    call: ToolCall,
+    offset: u64,
+}
+
 /// What a rollout's earlier lines said about the ones after them.
 #[derive(Default)]
 struct CodexParser {
@@ -163,6 +172,15 @@ struct CodexParser {
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
+    /// Byte offset and digest of the line currently being parsed, supplied by
+    /// [`RecordParser::locate`].
+    line: Option<(u64, u64)>,
+    /// Calls held awaiting their matching `function_call_output` /
+    /// `custom_tool_call_output` line.
+    pending: VecDeque<HeldCall>,
+    /// Newest event timestamp seen in this rollout (ms since epoch), used to
+    /// expire abandoned pending calls after [`PENDING_MAX_AGE_MS`].
+    newest_ms: Option<u64>,
 }
 
 /// The envelope, read without building the payload.
@@ -191,6 +209,9 @@ const CALL_NEEDLES: [&str; 3] = [
     "\"local_shell_call\"",
 ];
 
+/// Payload `type`s of a `response_item` that carry a tool call's result.
+const OUTPUT_NEEDLES: [&str; 2] = ["\"function_call_output\"", "\"custom_tool_call_output\""];
+
 impl RecordParser for CodexParser {
     fn parse(&mut self, line: &str) -> Parsed {
         let Ok(head) = serde_json::from_str::<Head<'_>>(line) else {
@@ -208,6 +229,15 @@ impl RecordParser for CodexParser {
                 Parsed::skipped()
             }
             "response_item" => {
+                if OUTPUT_NEEDLES.iter().any(|needle| line.contains(needle)) {
+                    if self.pending.is_empty() {
+                        return Parsed::nothing();
+                    }
+                    let Some(record) = parse_value(line) else {
+                        return Parsed::nothing();
+                    };
+                    return self.pair_output(&record["payload"], head.timestamp.as_deref());
+                }
                 if !CALL_NEEDLES.iter().any(|needle| line.contains(needle)) {
                     return Parsed::nothing();
                 }
@@ -224,6 +254,24 @@ impl RecordParser for CodexParser {
             }
             other if INERT.contains(&other) => Parsed::nothing(),
             _ => Parsed::skipped(),
+        }
+    }
+
+    fn locate(&mut self, offset: u64, digest: u64) {
+        self.line = Some((offset, digest));
+    }
+
+    fn held_from(&self) -> Option<u64> {
+        self.pending.iter().map(|held| held.offset).min()
+    }
+
+    fn finish(&mut self, give_up: bool) -> Parsed {
+        if !give_up {
+            return Parsed::nothing();
+        }
+        Parsed {
+            calls: self.pending.drain(..).map(|held| held.call).collect(),
+            skipped: 0,
         }
     }
 }
@@ -357,7 +405,73 @@ impl CodexParser {
         }
     }
 
-    fn calls_in(&self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
+    fn note_time(&mut self, timestamp: &str) {
+        if let Some(at) = crate::ledger::ids::parse_event_time(timestamp) {
+            self.newest_ms = Some(self.newest_ms.map_or(at, |newest| newest.max(at)));
+        }
+    }
+
+    fn expire(&mut self) -> Vec<ToolCall> {
+        let Some(newest) = self.newest_ms else {
+            return Vec::new();
+        };
+        let mut expired = Vec::new();
+        while let Some(front) = self.pending.front() {
+            let too_old = crate::ledger::ids::parse_event_time(&front.call.ts_utc)
+                .is_some_and(|at| newest.saturating_sub(at) > PENDING_MAX_AGE_MS);
+            if !too_old {
+                break;
+            }
+            if let Some(held) = self.pending.pop_front() {
+                expired.push(held.call);
+            }
+        }
+        expired
+    }
+
+    fn pair_output(&mut self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
+        let kind = payload["type"].as_str().unwrap_or_default();
+        if !matches!(kind, "function_call_output" | "custom_tool_call_output") {
+            return Parsed::nothing();
+        }
+        let at_ms = timestamp
+            .filter(|ts| !ts.is_empty())
+            .and_then(crate::ledger::ids::parse_event_time);
+        if let Some(at) = at_ms {
+            self.newest_ms = Some(self.newest_ms.map_or(at, |newest| newest.max(at)));
+        }
+        let Some(call_id) = payload["call_id"].as_str().filter(|id| !id.is_empty()) else {
+            return Parsed {
+                calls: self.expire(),
+                skipped: 0,
+            };
+        };
+        let result = parse_codex_output_result(payload);
+        let mut out = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending.len());
+        while let Some(mut held) = self.pending.pop_front() {
+            if held.call.tool_use_id.as_deref() == Some(call_id) {
+                held.call.result = result;
+                held.call.duration_ms = at_ms
+                    .zip(crate::ledger::ids::parse_event_time(&held.call.ts_utc))
+                    .and_then(|(done, began)| {
+                        done.checked_sub(began)
+                            .and_then(|span| i64::try_from(span).ok())
+                    });
+                out.push(held.call);
+            } else {
+                remaining.push_back(held);
+            }
+        }
+        self.pending = remaining;
+        out.extend(self.expire());
+        Parsed {
+            calls: out,
+            skipped: 0,
+        }
+    }
+
+    fn calls_in(&mut self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
         let Some(found) = scan_payload(payload) else {
             return Parsed::nothing();
         };
@@ -379,28 +493,42 @@ impl CodexParser {
                 i64::try_from(found.commands.len() + found.patched.len()).unwrap_or(i64::MAX);
             return parsed;
         };
-        let call =
-            |tool: &str, cwd: &str, file_path: Option<String>, command: Option<String>| ToolCall {
-                session_id: self.thread.clone(),
-                ts_utc: ts_utc.to_string(),
-                version: self.version.clone(),
-                cwd: cwd.to_string(),
-                git_branch: None,
-                tool: tool.to_string(),
-                file_path,
-                command,
-                ..ToolCall::default()
-            };
+        self.note_time(ts_utc);
+        let call_id = payload["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let mut built: Vec<ToolCall> =
+            Vec::with_capacity(found.commands.len() + found.patched.len());
+        let make_call = |tool: &str,
+                         cwd: &str,
+                         file_path: Option<String>,
+                         command: Option<String>,
+                         cwd_trusted: bool| ToolCall {
+            session_id: self.thread.clone(),
+            ts_utc: ts_utc.to_string(),
+            version: self.version.clone(),
+            cwd: cwd.to_string(),
+            git_branch: None,
+            tool: tool.to_string(),
+            file_path,
+            command,
+            tool_use_id: call_id.clone(),
+            cwd_trusted,
+            ..ToolCall::default()
+        };
         for command in found.commands {
             // A relative workdir is relative to the turn's directory.
+            // Each Codex shell/exec invocation spawns a fresh process in its
+            // explicit workdir (or the turn's cwd), so the recorded cwd is
+            // trusted whenever it is non-empty and context was not lost.
             let cwd = match command.workdir {
                 Some(dir) if super::transcript::is_absolute_text(&dir) => dir,
                 Some(dir) => format!("{}/{dir}", self.cwd.trim_end_matches('/')),
                 None => self.cwd.clone(),
             };
-            parsed
-                .calls
-                .push(call("Bash", &cwd, None, Some(command.cmd)));
+            let trusted = !cwd.is_empty() && !self.lost;
+            built.push(make_call("Bash", &cwd, None, Some(command.cmd), trusted));
         }
         for path in found.patched {
             let absolute = if super::transcript::is_absolute_text(&path) {
@@ -408,12 +536,100 @@ impl CodexParser {
             } else {
                 format!("{}/{path}", self.cwd.trim_end_matches('/'))
             };
-            parsed
-                .calls
-                .push(call("Edit", &self.cwd, Some(absolute), None));
+            built.push(make_call("Edit", &self.cwd, Some(absolute), None, false));
         }
+        for (ordinal, mut call) in built.into_iter().enumerate() {
+            call.origin = self.line.map(|(offset, digest)| LineOrigin {
+                offset,
+                ordinal,
+                digest,
+            });
+            if let (Some(_), Some(origin)) = (&call.tool_use_id, call.origin) {
+                if self.pending.len() >= MAX_PENDING_CALLS {
+                    if let Some(evicted) = self.pending.pop_front() {
+                        parsed.calls.push(evicted.call);
+                    }
+                }
+                self.pending.push_back(HeldCall {
+                    call,
+                    offset: origin.offset,
+                });
+            } else {
+                parsed.calls.push(call);
+            }
+        }
+        parsed.calls.extend(self.expire());
         parsed
     }
+}
+
+/// Classifies a Codex `function_call_output` or `custom_tool_call_output`
+/// payload into [`CallResult::Succeeded`] or [`CallResult::Errored`].
+fn parse_codex_output_result(payload: &serde_json::Value) -> CallResult {
+    if payload["is_error"].as_bool() == Some(true) {
+        return CallResult::Errored;
+    }
+    if let Some(code) = extract_exit_code_from_value(payload) {
+        return if code == 0 {
+            CallResult::Succeeded
+        } else {
+            CallResult::Errored
+        };
+    }
+    if let Some(output) = payload.get("output") {
+        if let Some(code) = extract_exit_code_from_value(output) {
+            return if code == 0 {
+                CallResult::Succeeded
+            } else {
+                CallResult::Errored
+            };
+        }
+        if let Some(text) = output.as_str() {
+            let trimmed = text.trim_start();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(code) = extract_exit_code_from_value(&parsed) {
+                        return if code == 0 {
+                            CallResult::Succeeded
+                        } else {
+                            CallResult::Errored
+                        };
+                    }
+                }
+            }
+            if let Some(code) = parse_exit_code_marker(text) {
+                return if code == 0 {
+                    CallResult::Succeeded
+                } else {
+                    CallResult::Errored
+                };
+            }
+        }
+    }
+    CallResult::Succeeded
+}
+
+fn extract_exit_code_from_value(v: &serde_json::Value) -> Option<i64> {
+    v.get("metadata")
+        .and_then(|m| m.get("exit_code"))
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| v.get("exit_code").and_then(serde_json::Value::as_i64))
+}
+
+fn parse_exit_code_marker(text: &str) -> Option<i64> {
+    for prefix in ["Process exited with code ", "Exit code: "] {
+        if let Some(idx) = text.find(prefix) {
+            let rest = &text[idx + prefix.len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = token.parse::<i64>() {
+                return Some(code);
+            }
+        }
+    }
+    None
 }
 
 /// What a tool-call payload of a `response_item` holds; `None` for one that
@@ -672,5 +888,54 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn codex_pairs_function_call_with_output_duration_and_cwd_trusted() {
+        let mut parser = started();
+        let call_line = r#"{"timestamp":"2026-09-01T12:00:10.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_git_1","arguments":"{\"cmd\":\"git commit -m feat\",\"workdir\":\"/repo\"}"}}"#;
+        let out_line = r#"{"timestamp":"2026-09-01T12:00:12.500Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_git_1","output":"Process exited with code 0\n[main abc1234] feat"}}"#;
+
+        parser.locate(100, 42);
+        let p1 = parser.parse(call_line);
+        assert!(p1.calls.is_empty(), "call should be held awaiting output");
+        assert_eq!(parser.held_from(), Some(100));
+
+        parser.locate(300, 99);
+        let p2 = parser.parse(out_line);
+        assert_eq!(parser.held_from(), None);
+        assert_eq!(p2.calls.len(), 1);
+        let call = &p2.calls[0];
+        assert_eq!(call.tool, "Bash");
+        assert_eq!(call.command.as_deref(), Some("git commit -m feat"));
+        assert_eq!(call.cwd, "/repo");
+        assert!(call.cwd_trusted);
+        assert_eq!(call.result, CallResult::Succeeded);
+        assert_eq!(call.duration_ms, Some(2500));
+        assert_eq!(call.tool_use_id.as_deref(), Some("call_git_1"));
+        assert_eq!(
+            call.origin,
+            Some(LineOrigin {
+                offset: 100,
+                ordinal: 0,
+                digest: 42
+            })
+        );
+    }
+
+    #[test]
+    fn codex_nonzero_exit_code_marks_call_errored() {
+        let mut parser = started();
+        let call_line = r#"{"timestamp":"2026-09-01T12:00:10.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fail","arguments":"{\"cmd\":\"git commit -m bad\"}"}}"#;
+        let out_line = r#"{"timestamp":"2026-09-01T12:00:11.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_fail","output":"Process exited with code 1\nnothing to commit"}}"#;
+
+        parser.locate(10, 1);
+        assert!(parser.parse(call_line).calls.is_empty());
+        parser.locate(20, 2);
+        let p2 = parser.parse(out_line);
+        assert_eq!(p2.calls.len(), 1);
+        assert_eq!(p2.calls[0].result, CallResult::Errored);
+        assert_eq!(p2.calls[0].duration_ms, Some(1000));
+        assert!(p2.calls[0].cwd_trusted);
     }
 }
