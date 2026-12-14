@@ -109,7 +109,11 @@ export interface CodeintelResponse<T> {
   items: T[];
   total: number;
   shown: number;
+  /** Number of items omitted from this page, when reported by the process module. */
+  hidden?: number;
   truncated: boolean;
+  /** Token budget consumed by the query, when reported by the process module. */
+  tokens_used?: number;
   /** Producer stopped early — distinct from budget truncation. Omitted when absent. */
   walk_incomplete?: string;
   /** What the uncommitted-worktree overlay contributed or could not (fallback-scan symbols, an unreadable overlay, a failed or capped live change list). Present means the answer is not a plain index read; it is not an early stop. Omitted when absent. */
@@ -125,8 +129,10 @@ export interface CodeintelStatus {
   /** A stale generation can remain available for navigation. */
   is_fresh?: boolean | null;
   freshness_reason?: string | null;
-  /** Independent evidence; null or absent means unverified. */
-  source_freshness?: boolean | null;
+  /** Host Contract v2 structured freshness; null or absent means unverified. */
+  source_freshness?: SourceFreshness | null;
+  /** Transitional v1 boolean alias from devmap status --json. */
+  source_freshness_verified?: boolean;
   analyzer_freshness?: boolean | null;
   pending_count?: number | null;
   db_path: string;
@@ -422,6 +428,36 @@ export function parseCodeintelFileSymbols(
   };
 }
 
+function parseStatusSourceFreshness(
+  value: unknown,
+  verifiedFallback: boolean | null | undefined,
+  command: string,
+): SourceFreshness | null | undefined {
+  if (value === undefined) {
+    return typeof verifiedFallback === "boolean" ? { fresh: verifiedFallback } : undefined;
+  }
+  if (value === null) {
+    return typeof verifiedFallback === "boolean" ? { fresh: verifiedFallback } : null;
+  }
+  if (typeof value === "boolean") {
+    return { fresh: value };
+  }
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned a corrupt source_freshness`);
+  }
+  const normalized: Record<string, unknown> = { fresh: value.fresh };
+  if (value.generation_id !== undefined && value.generation_id !== null) {
+    normalized.generation_id = value.generation_id;
+  }
+  if (value.reason !== undefined && value.reason !== null) {
+    normalized.reason = value.reason;
+  }
+  if (value.verified_age_ms !== undefined && value.verified_age_ms !== null) {
+    normalized.verified_age_ms = value.verified_age_ms;
+  }
+  return parseSourceFreshness(normalized, command);
+}
+
 /**
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
@@ -439,6 +475,7 @@ export function parseCodeintelStatus(
   if (value.available && typeof value.db_path !== "string") {
     throw new Error(`${command} claimed availability without db_path`);
   }
+  const source_freshness_verified = optionalBoolean(value.source_freshness_verified);
   return {
     available: value.available,
     is_fresh: optionalBoolean(value.is_fresh),
@@ -447,7 +484,14 @@ export function parseCodeintelStatus(
     // checked. Bounded here for the same reason `reason` is, so no panel has
     // to remember.
     freshness_reason: boundStatusReason(optionalString(value.freshness_reason)),
-    source_freshness: optionalBoolean(value.source_freshness),
+    source_freshness: parseStatusSourceFreshness(
+      value.source_freshness,
+      source_freshness_verified,
+      command,
+    ),
+    ...(typeof source_freshness_verified === "boolean"
+      ? { source_freshness_verified }
+      : {}),
     analyzer_freshness: optionalBoolean(value.analyzer_freshness),
     pending_count: optionalFiniteNumber(value.pending_count),
     db_path: typeof value.db_path === "string" ? value.db_path : "",

@@ -448,8 +448,10 @@ fn probe_located_with(
         )
     };
     // The component answered as itself. One held to a workbench schema is
-    // installed only if it said it opens that schema; `answer` is `None`
-    // when it said nothing a schema could be read from.
+    // installed when it opens at least Waylode's minimum workbench schema
+    // (`reported >= required`): Waylode routes shared workbench profile
+    // operations through the installed `dcstore` CLI seam, so newer DevCouncil
+    // workbench schemas (such as schema 18) are compatible.
     let accept = |version: VersionReading, answer: Option<&serde_json::Value>| {
         let Some(required) = spec.workbench_schema else {
             return base(true, Some(path.clone()), version, None);
@@ -458,19 +460,15 @@ fn probe_located_with(
             .and_then(|answer| answer.get("workbench_schema"))
             .and_then(serde_json::Value::as_i64);
         let reason = match reported {
-            Some(reported) if reported == required => {
+            Some(reported) if reported >= required => {
                 return base(true, Some(path.clone()), version, None);
             }
-            Some(reported) if reported < required => format!(
-                "`{path}` opens workbench schema {reported}, and Waylode's task board is schema {required}. Manvi runs this `{}` against the board and it refuses the profile: update it to one that opens schema {required}.",
-                spec.id
-            ),
             Some(reported) => format!(
-                "`{path}` opens workbench schema {reported}, newer than Waylode's task board (schema {required}); Manvi running it would migrate the profile past what Waylode reads. Install a `{}` that opens schema {required}, or update Waylode.",
+                "`{path}` opens workbench schema {reported}, older than Waylode's minimum task board schema {required}. Update `{}` to one that opens at least schema {required}.",
                 spec.id
             ),
             None => format!(
-                "`{path}` does not report the workbench schema it opens (`workbench_schema` in `{} --version`), so it predates the check for schema {required}, the one Waylode's task board needs. Manvi runs it against the board: update it.",
+                "`{path}` does not report the workbench schema it opens (`workbench_schema` in `{} --version`), so it predates the check for schema {required}, the minimum Waylode's task board needs. Update it.",
                 spec.id
             ),
         };
@@ -1042,13 +1040,21 @@ mod tests {
         assert!(status.reason.is_none(), "{status:?}");
     }
 
-    /// Manvi runs whichever `dcstore` it resolves against the profile. One
-    /// that does not open GitPulse's workbench schema refuses the profile (or,
-    /// newer, would migrate it past what GitPulse reads), so it is not an
-    /// installed dcstore: it is one that needs updating, and says which.
+    /// Waylode routes shared workbench operations through the installed
+    /// `dcstore` CLI seam. A `dcstore` on a newer workbench schema
+    /// (`>= WORKBENCH_SCHEMA`) is compatible, while one on an older schema or
+    /// missing `workbench_schema` needs updating.
     #[test]
     fn a_dcstore_on_another_workbench_schema_needs_updating() {
         let required = crate::workbench::WORKBENCH_SCHEMA;
+        let newer = format!(
+            "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.3.0\",\"workbench_schema\":{}}}\n",
+            required + 1
+        );
+        let newer_status = dcstore_answering(&newer);
+        assert!(newer_status.installed, "{newer}: {newer_status:?}");
+        assert!(newer_status.reason.is_none(), "{newer_status:?}");
+
         for (payload, says) in [
             (
                 "{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\"}\n".to_string(),
@@ -1057,10 +1063,6 @@ mod tests {
             (
                 format!("{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.3\",\"workbench_schema\":{}}}\n", required - 1),
                 format!("workbench schema {}", required - 1),
-            ),
-            (
-                format!("{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.3.0\",\"workbench_schema\":{}}}\n", required + 1),
-                format!("workbench schema {}", required + 1),
             ),
             (
                 format!("{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"workbench_schema\":\"{required}\"}}\n"),
@@ -1072,7 +1074,8 @@ mod tests {
             let reason = status.reason.as_deref().unwrap_or_default();
             assert!(reason.contains(&says), "{payload}: {reason}");
             assert!(
-                reason.contains(&format!("schema {required}")) && reason.contains("update"),
+                reason.contains(&format!("schema {required}"))
+                    && reason.to_lowercase().contains("update"),
                 "the reason names what Waylode needs and what to do: {reason}"
             );
             assert!(

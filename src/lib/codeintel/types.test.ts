@@ -281,6 +281,69 @@ describe("parseCodeintelStatus", () => {
         .freshness_reason,
     ).toBeNull();
   });
+
+  it("parses Host Contract v2 SourceFreshness objects without throwing", () => {
+    const parsed = parseCodeintelStatus({
+      available: true,
+      db_path: "/repo/.devmap/devmap.sqlite",
+      generation_id: 12,
+      source_freshness: {
+        fresh: true,
+        generation_id: 12,
+        reason: null,
+        verified_age_ms: 42,
+      },
+      source_freshness_verified: true,
+    });
+    expect(parsed.source_freshness).toEqual({
+      fresh: true,
+      generation_id: 12,
+      verified_age_ms: 42,
+    });
+    expect(parsed.source_freshness_verified).toBe(true);
+  });
+
+  it("accepts unverified v2 SourceFreshness objects with null fresh and a reason", () => {
+    const parsed = parseCodeintelStatus({
+      available: true,
+      db_path: "/repo/.devmap/devmap.sqlite",
+      source_freshness: {
+        fresh: null,
+        reason: "pending queue is non-empty",
+      },
+    });
+    expect(parsed.source_freshness).toEqual({
+      fresh: null,
+      reason: "pending queue is non-empty",
+    });
+  });
+
+  it("accepts legacy boolean source_freshness and source_freshness_verified fallback", () => {
+    const legacyBool = parseCodeintelStatus({
+      available: true,
+      db_path: "/repo/.devmap/devmap.sqlite",
+      source_freshness: false,
+    });
+    expect(legacyBool.source_freshness).toEqual({ fresh: false });
+
+    const verifiedFallback = parseCodeintelStatus({
+      available: true,
+      db_path: "/repo/.devmap/devmap.sqlite",
+      source_freshness_verified: true,
+    });
+    expect(verifiedFallback.source_freshness).toEqual({ fresh: true });
+    expect(verifiedFallback.source_freshness_verified).toBe(true);
+  });
+
+  it("rejects corrupt non-boolean non-object source_freshness values", () => {
+    expect(() =>
+      parseCodeintelStatus({
+        available: true,
+        db_path: "/repo/.devmap/devmap.sqlite",
+        source_freshness: "yes",
+      }),
+    ).toThrow(/corrupt source_freshness/);
+  });
 });
 
 describe("buildFailureReason", () => {

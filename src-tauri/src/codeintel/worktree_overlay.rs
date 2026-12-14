@@ -2860,7 +2860,11 @@ mod tests {
         let st = crate::codeintel::status(wt_str);
         assert!(st.available, "zero-copy status failed: {st:?}");
         assert_eq!(st.is_fresh, Some(true), "{st:?}");
-        assert_eq!(st.source_freshness, Some(true), "{st:?}");
+        assert_eq!(
+            st.source_freshness.as_ref().and_then(|s| s.fresh),
+            Some(true),
+            "{st:?}"
+        );
 
         let hits = crate::codeintel::search(wt_str, "probe_caller", None);
         assert!(hits.available, "zero-copy search failed: {hits:?}");
@@ -2946,7 +2950,11 @@ mod tests {
         .unwrap();
 
         let dirty_st = crate::codeintel::status(wt_str);
-        assert_eq!(dirty_st.source_freshness, Some(false), "{dirty_st:?}");
+        assert_eq!(
+            dirty_st.source_freshness.as_ref().and_then(|s| s.fresh),
+            Some(false),
+            "{dirty_st:?}"
+        );
         assert_eq!(dirty_st.is_fresh, Some(false));
 
         let dirty_selected = crate::codeintel::affected_tests(
@@ -3618,7 +3626,11 @@ mod tests {
             Some(false),
             "BLOCK 3: synced stacked delta changes must NEVER force status.is_fresh = true: {st:?}"
         );
-        assert_eq!(st.source_freshness, Some(false), "{st:?}");
+        assert_eq!(
+            st.source_freshness.as_ref().and_then(|s| s.fresh),
+            Some(false),
+            "{st:?}"
+        );
         assert!(
             st.freshness_reason
                 .as_deref()

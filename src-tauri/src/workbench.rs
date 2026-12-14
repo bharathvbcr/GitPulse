@@ -21,6 +21,7 @@ pub(crate) mod agy_plugin;
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
+pub(crate) mod dcstore_cli;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
 pub mod external_changes;
@@ -68,9 +69,11 @@ const MAX_INPUT: usize = 1024 * 1024;
 const MAX_MODEL_BASE_URL: usize = 512;
 const MAX_MODEL_ID: usize = 128;
 
-/// The workbench schema the vendored dc-store opens, and so the only one a
-/// `dcstore` Manvi runs against this profile may open: an older one refuses
-/// the profile, a newer one would migrate it past what GitPulse can read.
+/// Minimum workbench schema required by Waylode's task board (and the schema
+/// opened by the vendored in-process `dc-store` fallback). When an installed
+/// `dcstore` CLI reports `workbench_schema >= WORKBENCH_SCHEMA`, Waylode routes
+/// shared profile upgrades and queries through that version-negotiated CLI seam
+/// so newer DevCouncil schemas (such as schema 18) keep working seamlessly.
 pub(crate) use dc_store::workbench::WORKBENCH_SCHEMA;
 
 /// Identity of the Manvi child environment. Changing it retires the worker.
@@ -124,6 +127,9 @@ impl From<dc_store::workbench::Error> for WorkbenchError {
 #[derive(Default)]
 struct Inner {
     store: Mutex<Option<Store>>,
+    /// Validated `dcstore` CLI binary path once probed and profile-upgraded via
+    /// `dcstore --db <path> work --method store.upgrade`, if installed.
+    dcstore_binary: Mutex<Option<String>>,
     closed: AtomicBool,
     admission: Mutex<Admission>,
     /// Signalled when a slot frees, and on shutdown.
@@ -583,6 +589,65 @@ impl WorkbenchState {
         )
     }
 
+    /// Probes for a version-compatible `dcstore` binary and runs the desktop
+    /// host's single backed-up `store.upgrade` gate once before caching the
+    /// binary path.
+    ///
+    /// Returns `Ok(Some(binary))` when `dcstore` is installed and ready,
+    /// `Ok(None)` when no `dcstore` binary is installed (so callers fall back
+    /// to the vendored in-process SQLite store), and `Err(...)` when an
+    /// installed `dcstore` is incompatible or fails the backed-up upgrade gate.
+    fn dcstore_ready(&self, path: &Path) -> Result<Option<String>, WorkbenchError> {
+        let mut guard = crate::supervisor::lock_or_recover(&self.0.dcstore_binary);
+        self.check_open()?;
+        if let Some(binary) = guard.as_ref() {
+            return Ok(Some(binary.clone()));
+        }
+        let cfg = dcstore_cli::DcstoreConfig::default();
+        let version = match dcstore_cli::probe_version(&cfg) {
+            Ok(version) => version,
+            Err(err) if err.is_binary_missing() => return Ok(None),
+            Err(err) => return Err(err.into_workbench_error()),
+        };
+        let subsystem = profile_upgrade_subsystem(path);
+        match dcstore_cli::upgrade_profile_with_binary(&version.binary, path, &cfg) {
+            Ok(report) => {
+                crate::supervisor::note_recovered(&subsystem);
+                if let Some(backup) = report.backup {
+                    log::info!(
+                        target: "workbench",
+                        "profile upgraded via dcstore ({}) from schema {} to {}; backup at {backup}",
+                        version.version,
+                        report.from,
+                        report.to
+                    );
+                }
+                *guard = Some(version.binary.clone());
+                Ok(Some(version.binary))
+            }
+            Err(err) => {
+                let reason = format!("{}: {}", err.code, err.message);
+                log::error!(target: "workbench", "dcstore profile upgrade failed: {reason}");
+                crate::supervisor::note_degraded(&subsystem, &reason);
+                Err(err)
+            }
+        }
+    }
+
+    /// Executes a standard workbench `method` + `input` through the
+    /// version-negotiated `dcstore` CLI seam when installed, falling back to
+    /// the vendored in-process `dc-store` handle only when no `dcstore` binary
+    /// is present.
+    fn query_profile(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+        self.check_open()?;
+        let path = self.profile_path()?;
+        if let Some(binary) = self.dcstore_ready(&path)? {
+            let cfg = dcstore_cli::DcstoreConfig::default();
+            return dcstore_cli::work_request_with_binary(&binary, &path, method, input, &cfg);
+        }
+        self.with_store(|store| query(store, method, input))
+    }
+
     /// Runs the desktop host's single backed-up schema upgrade gate when the
     /// profile already exists on disk. Never creates a new profile file.
     pub(crate) fn ensure_existing_profile_upgraded(&self) -> Result<bool, WorkbenchError> {
@@ -590,6 +655,9 @@ impl WorkbenchState {
         let path = self.profile_path()?;
         if !path.exists() {
             return Ok(false);
+        }
+        if self.dcstore_ready(&path)?.is_some() {
+            return Ok(true);
         }
         self.with_store(|_| Ok(()))?;
         Ok(true)
@@ -912,7 +980,7 @@ impl WorkbenchState {
             // here is genuinely destined for the sidecar.
             return self.worker_call(&format!("work.{method}"), params, selection);
         }
-        let result = self.with_store(|store| query(store, method, input));
+        let result = self.query_profile(method, input);
         // When `runs.get` or `runs.list` observes a managed run that Manvi has
         // moved to `ready` with a `provider_thread_id`, refresh `peers.json` so
         // A2A callers learn its real `provider_session_id` without waiting.
@@ -1418,7 +1486,17 @@ fn upgrade_owned_profile(store: &Store, profile: &Path) -> Result<(), WorkbenchE
             let reason = format!("{}: {}", error.code, error.message);
             log::error!(target: "workbench", "profile upgrade failed: {reason}");
             crate::supervisor::note_degraded(&subsystem, &reason);
-            Err(error.into())
+            if error.code == "schema_unsupported" {
+                Err(WorkbenchError::new(
+                    "schema_unsupported",
+                    format!(
+                        "{} Install or update `dcstore` from DevCouncil so Waylode can access newer workbench schemas via the dcstore CLI seam.",
+                        error.message
+                    ),
+                ))
+            } else {
+                Err(error.into())
+            }
         }
     }
 }

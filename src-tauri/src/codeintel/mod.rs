@@ -22,6 +22,7 @@ pub use blast::{
     CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload, CodeintelBlastScope,
     CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed, MAX_BLAST_DEPTH,
 };
+pub mod process;
 pub mod suspects;
 pub use suspects::{
     suspects, CodeintelSuspect, CodeintelSuspectScope, CodeintelSuspectsPayload,
@@ -180,7 +181,13 @@ pub struct CodeintelResponse<T> {
     pub items: Vec<T>,
     pub total: u32,
     pub shown: u32,
+    /// Number of items omitted from this page, when reported by the process module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<u32>,
     pub truncated: bool,
+    /// Token budget consumed by the query, when reported by the process module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_used: Option<u32>,
     /// Set when the producer stopped early — distinct from budget truncation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
@@ -213,7 +220,9 @@ impl<T> CodeintelResponse<T> {
             items: Vec::new(),
             total: 0,
             shown: 0,
+            hidden: None,
             truncated: false,
+            tokens_used: None,
             walk_incomplete: None,
             overlay_note: None,
             rungs: None,
@@ -229,7 +238,9 @@ impl<T> CodeintelResponse<T> {
             items,
             total,
             shown,
+            hidden: None,
             truncated,
+            tokens_used: None,
             walk_incomplete: None,
             overlay_note: None,
             rungs: None,
@@ -256,9 +267,12 @@ pub struct CodeintelStatus {
     pub is_fresh: Option<bool>,
     #[serde(default)]
     pub freshness_reason: Option<String>,
-    /// Independent checks; null means this reader could not verify that facet.
+    /// Host Contract v2 structured freshness; null means this reader could not verify that facet.
     #[serde(default)]
-    pub source_freshness: Option<bool>,
+    pub source_freshness: Option<SourceFreshness>,
+    /// Transitional v1 boolean alias from `devmap status --json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness_verified: Option<bool>,
     #[serde(default)]
     pub analyzer_freshness: Option<bool>,
     #[serde(default)]
@@ -539,7 +553,9 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
         items,
         total,
         shown,
+        hidden,
         truncated,
+        tokens_used,
         resolution,
         walk_incomplete,
         rungs,
@@ -556,6 +572,8 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
             truncated,
         ),
     };
+    out.hidden = Some(hidden);
+    out.tokens_used = Some(tokens_used);
     out.walk_incomplete = walk_incomplete.and_then(|reason| {
         fold_qualification_reason(std::iter::once(reason), QUALIFICATION_MAX_CHARS)
     });
@@ -1145,6 +1163,7 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         is_fresh: None,
         freshness_reason: Some(reason.clone()),
         source_freshness: None,
+        source_freshness_verified: None,
         analyzer_freshness: None,
         pending_count: None,
         db_path,
@@ -1154,6 +1173,23 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_edges: None,
         reason: Some(reason),
     }
+}
+
+fn status_source_freshness_from_bool(
+    verified: Option<bool>,
+    gen_id: u32,
+    reason: Option<&str>,
+) -> Option<SourceFreshness> {
+    verified.map(|fresh| SourceFreshness {
+        fresh: Some(fresh),
+        generation_id: Some(gen_id),
+        reason: if fresh {
+            None
+        } else {
+            reason.map(str::to_string)
+        },
+        verified_age_ms: None,
+    })
 }
 
 fn evaluate_zero_copy_status(
@@ -1209,11 +1245,32 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
         Ok(repo) => repo,
         Err(e) => return status_unavailable(String::new(), e.into_message()),
     };
+
+    // Prefer the version-negotiated `devmap --json status` process seam when a
+    // `devmap` binary is installed so Waylode tracks DevCouncil schema upgrades
+    // (e.g. schema 34 / extraction 118) without re-vendoring SQLite readers.
+    let process_cfg = process::ProcessModuleConfig::default();
+    let process_missing_reason = match process::probe_status(&repo, &process_cfg) {
+        Ok(probed) => return probed.into_codeintel_status(),
+        Err(err) if !err.is_binary_missing() => {
+            return status_unavailable(err.db_path(), err.diagnostic());
+        }
+        Err(err) => err.diagnostic(),
+    };
+
     let default_db_str = map_path(&repo).to_string_lossy().into_owned();
 
     let opened = match open_store_any(&repo) {
         Ok(s) => s,
-        Err(e) => return status_unavailable(default_db_str, e),
+        Err(e) => {
+            let reason =
+                if e.contains("map built by devmap schema") || e.contains("No devmap database") {
+                    format!("{e}; {process_missing_reason}")
+                } else {
+                    e
+                };
+            return status_unavailable(default_db_str, reason);
+        }
     };
 
     match opened {
@@ -1230,12 +1287,19 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                     "No generation indexed in database".into(),
                 );
             };
+            let freshness_reason = summary.freshness_reason();
+            let source_freshness = status_source_freshness_from_bool(
+                summary.source_freshness,
+                gen_id,
+                freshness_reason.as_deref(),
+            );
 
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(summary.is_fresh()),
-                freshness_reason: summary.freshness_reason(),
-                source_freshness: summary.source_freshness,
+                freshness_reason,
+                source_freshness,
+                source_freshness_verified: summary.source_freshness,
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
                 db_path: default_db_str,
@@ -1270,12 +1334,15 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 && summary.analyzer_freshness == Some(true)
                 && wt_fresh == Some(true)
                 && combined_reason.is_none();
+            let source_freshness =
+                status_source_freshness_from_bool(wt_fresh, gen_id, combined_reason.as_deref());
 
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(is_fresh),
                 freshness_reason: combined_reason,
-                source_freshness: wt_fresh,
+                source_freshness,
+                source_freshness_verified: wt_fresh,
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
                 db_path: db_str,
@@ -1591,6 +1658,16 @@ pub fn search_with(
         Ok(filter) => filter,
         Err(e) => return CodeintelResponse::unavailable(e),
     };
+    if let Ok(repo) = resolve_repo(repo_path) {
+        let cfg = process::ProcessModuleConfig::default();
+        match process::search(&repo, query, token_budget, options, &cfg) {
+            Ok(env) => return env.into_codeintel_response(),
+            Err(err) if !err.is_binary_missing() => {
+                return CodeintelResponse::unavailable(err.diagnostic());
+            }
+            Err(_) => {}
+        }
+    }
     let opened = match open_repo_map_checked(repo_path, options.verify_freshness) {
         Ok(opened) => opened,
         Err(e) => return CodeintelResponse::unavailable(e.into_message()),
@@ -1879,6 +1956,24 @@ pub fn impact_at_rung(
     bounds: WalkBounds,
     cancel: Option<Cancel>,
 ) -> CodeintelResponse<CodeintelEdge> {
+    if let Err(e) = require_argument("target", target) {
+        return CodeintelResponse::unavailable(e);
+    }
+    if let Err(e) = parse_min_rung(min_rung) {
+        return CodeintelResponse::unavailable(e);
+    }
+    if let Ok((_, max_depth)) = bounds.resolve() {
+        if let Ok(repo) = resolve_repo(repo_path) {
+            let cfg = process::ProcessModuleConfig::default();
+            match process::impact(&repo, target, token_budget, Some(max_depth), min_rung, &cfg) {
+                Ok(env) => return env.into_codeintel_response(),
+                Err(err) if !err.is_binary_missing() => {
+                    return CodeintelResponse::unavailable(err.diagnostic());
+                }
+                Err(_) => {}
+            }
+        }
+    }
     at_rung_query(
         AtRungQuery {
             repo_path,
@@ -2055,6 +2150,24 @@ pub fn trace_between_at_rung(
         Ok(b) => b,
         Err(e) => return CodeintelResponse::unavailable(e),
     };
+    if let Ok(repo) = resolve_repo(repo_path) {
+        let cfg = process::ProcessModuleConfig::default();
+        match process::trace(
+            &repo,
+            from,
+            Some(to),
+            token_budget,
+            Some(max_depth),
+            min_rung,
+            &cfg,
+        ) {
+            Ok(env) => return env.into_codeintel_response(),
+            Err(err) if !err.is_binary_missing() => {
+                return CodeintelResponse::unavailable(err.diagnostic());
+            }
+            Err(_) => {}
+        }
+    }
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
         Err(e) => return CodeintelResponse::unavailable(e.into_message()),
@@ -5166,7 +5279,11 @@ pub(crate) mod tests {
         // Matching source bytes must not carry them to `is_fresh`.
         let repo = freshness_audit_matching_source_fixture();
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, Some(true), "{response:?}");
+        assert_eq!(
+            response.source_freshness.as_ref().and_then(|s| s.fresh),
+            Some(true),
+            "{response:?}"
+        );
         assert_eq!(response.analyzer_freshness, Some(false));
         assert_eq!(response.is_fresh, Some(false));
         assert!(response
@@ -5185,7 +5302,11 @@ pub(crate) mod tests {
         let repo = freshness_audit_matching_source_fixture();
         stamp_current_payload_identity(repo.path());
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, Some(true), "{response:?}");
+        assert_eq!(
+            response.source_freshness.as_ref().and_then(|s| s.fresh),
+            Some(true),
+            "{response:?}"
+        );
         assert_eq!(response.analyzer_freshness, Some(true), "{response:?}");
         assert_eq!(response.is_fresh, Some(true), "{response:?}");
     }
@@ -5215,18 +5336,33 @@ pub(crate) mod tests {
         let path = repo.path().join("src/caller.rs");
         for iteration in 0..100 {
             std::fs::write(&path, format!("fn changed_{iteration}() {{}}\n")).unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(
+                status(root).source_freshness.as_ref().and_then(|s| s.fresh),
+                Some(false)
+            );
             std::fs::write(&path, CALLER_SOURCE).unwrap();
-            assert_eq!(status(root).source_freshness, Some(true));
+            assert_eq!(
+                status(root).source_freshness.as_ref().and_then(|s| s.fresh),
+                Some(true)
+            );
             let new_path = repo.path().join("src/additional.rs");
             std::fs::write(&new_path, "fn added() {}\n").unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(
+                status(root).source_freshness.as_ref().and_then(|s| s.fresh),
+                Some(false)
+            );
             std::fs::remove_file(new_path).unwrap();
             std::fs::remove_file(&path).unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(
+                status(root).source_freshness.as_ref().and_then(|s| s.fresh),
+                Some(false)
+            );
             std::fs::write(&path, CALLER_SOURCE).unwrap();
             let current = status(root);
-            assert_eq!(current.source_freshness, Some(true));
+            assert_eq!(
+                current.source_freshness.as_ref().and_then(|s| s.fresh),
+                Some(true)
+            );
             assert_eq!(current.analyzer_freshness, Some(false));
             assert_eq!(current.is_fresh, Some(false));
         }
