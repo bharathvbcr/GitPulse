@@ -27,7 +27,7 @@
     /** Whether line text wraps. */
     wrapping?: boolean;
     /** Optional additional classes for the outer container span. */
-    className?: string;
+    class?: string;
     /** Called on Cmd/Ctrl+Click of an identifier token with the exact extracted symbol name. */
     onSymbolClick?: (symbolName: string, event: MouseEvent) => void;
     /** Called when hovering an identifier token with the extracted symbol name and anchor element. */
@@ -45,7 +45,7 @@
     lineKind = "ctx",
     isActiveMatch = false,
     wrapping = false,
-    className = "",
+    class: className = "",
     onSymbolClick,
     onSymbolHover,
     onSymbolLeave,

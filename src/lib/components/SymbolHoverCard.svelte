@@ -123,7 +123,7 @@
         <div class="max-h-52 overflow-auto bg-background px-2 py-1.5 font-mono text-micro leading-[17px]">
           {#each snippetLines as row (row.lineNo)}
             <div class="flex items-baseline whitespace-pre">
-              <span class="w-9 shrink-0 pr-2 text-right select-none text-textMuted/60">{row.lineNo}</span>
+              <span class="w-9 shrink-0 pr-2 text-right select-none text-faint">{row.lineNo}</span>
               <span class="min-w-0 flex-1"
                 >{#each row.tokens as tok, tokIdx (tokIdx)}<span class={tokenClass(tok.type)}>{tok.text}</span>{/each}</span
               >

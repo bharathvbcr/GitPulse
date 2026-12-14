@@ -1927,7 +1927,7 @@
             <span class={ciClass(preview.ci_status)}>CI {preview.ci_status}</span>
           {/if}
           {#if preview.cached}
-            <span class="ml-auto text-textMuted/70">cached</span>
+            <span class="ml-auto text-faint">cached</span>
           {/if}
         </div>
       {/if}

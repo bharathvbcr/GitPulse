@@ -3359,7 +3359,7 @@
     lineKind={line.type}
     isActiveMatch={activeMatch?.lineIndex === index}
     {wrapping}
-    className="gp-diff-text min-w-0"
+    class="gp-diff-text min-w-0"
     onSymbolClick={handleDiffTokenClick}
     onSymbolHover={handleDiffSymbolHover}
     onSymbolLeave={handleDiffSymbolLeave}

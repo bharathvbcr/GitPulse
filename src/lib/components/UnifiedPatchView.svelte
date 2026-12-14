@@ -429,7 +429,7 @@
                           filePath={file.path}
                           syntaxActive={line.kind !== "meta"}
                           lineKind={line.kind}
-                          className="px-1.5 flex-1 min-w-0"
+                          class="px-1.5 flex-1 min-w-0"
                           onSymbolClick={onSymbolNavigate ? (sym) => triggerSymbolNavigate(sym, file.path) : undefined}
                           onSymbolHover={repoPath ? (sym, el) => handleSymbolHover(sym, file.path, el) : undefined}
                           onSymbolLeave={repoPath ? handleSymbolLeave : undefined}

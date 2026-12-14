@@ -451,11 +451,11 @@
               : 'hover:bg-surfaceHover/40'}"
             onclick={() => (activeLine = row.lineNo)}
           >
-            <span class="w-10 shrink-0 pr-2 text-right select-none text-textMuted/60">{row.lineNo}</span>
+            <span class="w-10 shrink-0 pr-2 text-right select-none text-faint">{row.lineNo}</span>
             <TokenizedCodeLine
               spans={row.spans}
               lineText={row.text}
-              className="flex-1 min-w-0"
+              class="flex-1 min-w-0"
               onSymbolClick={(sym) => void jumpToSymbol(sym)}
               onSymbolHover={handleSymbolHover}
               onSymbolLeave={handleSymbolLeave}
