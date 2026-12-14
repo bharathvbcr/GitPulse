@@ -2126,9 +2126,11 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
 }
 
 /// Read-only metadata probes (`cmd_repo_operation` and `cmd_last_fetch_at`) use
-/// `validate_repo_git_safe`, so an inert unapproved repository succeeds while a
-/// non-inert unapproved repository (naming a program in its Git config) is
-/// still refused with `RepositoryTrustRequired`.
+/// `validate_repo_git_safe`, so on Unix an inert unapproved repository succeeds
+/// while a non-inert unapproved repository (naming a program in its Git config)
+/// is still refused with `RepositoryTrustRequired`. On non-Unix platforms
+/// `repository_trust::inert::assess` is unavailable, so an unapproved plain
+/// repository is refused.
 #[test]
 fn inert_repository_metadata_commands_admit_inert_and_refuse_non_inert() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -2151,12 +2153,34 @@ fn inert_repository_metadata_commands_admit_inert_and_refuse_non_inert() {
     run(&["commit", "-m", "seed"]);
     let root = dir.path().to_string_lossy().to_string();
 
-    let op = tauri::async_runtime::block_on(cmd_repo_operation(root.clone()))
-        .expect("inert repository admits cmd_repo_operation");
-    assert!(op.is_none());
-    let fetched = tauri::async_runtime::block_on(cmd_last_fetch_at(root.clone()))
-        .expect("inert repository admits cmd_last_fetch_at");
-    assert!(fetched.is_none());
+    // Inert admission is Unix-only (`repository_trust::inert::assess`); on
+    // non-Unix platforms an unapproved plain repository is refused.
+    #[cfg(unix)]
+    {
+        let op = tauri::async_runtime::block_on(cmd_repo_operation(root.clone()))
+            .expect("inert repository admits cmd_repo_operation");
+        assert!(op.is_none());
+        let fetched = tauri::async_runtime::block_on(cmd_last_fetch_at(root.clone()))
+            .expect("inert repository admits cmd_last_fetch_at");
+        assert!(fetched.is_none());
+    }
+    #[cfg(not(unix))]
+    {
+        let op_err = tauri::async_runtime::block_on(cmd_repo_operation(root.clone())).expect_err(
+            "unapproved repository must be refused where inert admission is unavailable",
+        );
+        assert_eq!(
+            op_err.kind,
+            crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+        );
+        let fetch_err = tauri::async_runtime::block_on(cmd_last_fetch_at(root.clone())).expect_err(
+            "unapproved repository must be refused where inert admission is unavailable",
+        );
+        assert_eq!(
+            fetch_err.kind,
+            crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+        );
+    }
 
     crate::test_support::name_a_program(dir.path());
     let op_err = tauri::async_runtime::block_on(cmd_repo_operation(root.clone()))

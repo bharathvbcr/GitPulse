@@ -1197,9 +1197,24 @@ mod tests {
             git(dir.path(), &["commit", "-m", "seed"]);
             let repo_str = dir.path().to_str().unwrap();
 
-            let listed = list(repo_str).expect("inert repository admits read-only stash::list");
-            assert!(listed.entries.is_empty());
-            assert!(!listed.truncated);
+            // Inert admission is Unix-only (`repository_trust::inert::assess`);
+            // on non-Unix platforms an unapproved plain repository is refused.
+            #[cfg(unix)]
+            {
+                let listed = list(repo_str).expect("inert repository admits read-only stash::list");
+                assert!(listed.entries.is_empty());
+                assert!(!listed.truncated);
+            }
+            #[cfg(not(unix))]
+            {
+                let list_err = list(repo_str).expect_err(
+                    "unapproved repository must be refused where inert admission is unavailable",
+                );
+                assert_eq!(
+                    list_err.kind(),
+                    crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+                );
+            }
 
             let err = stash_create(repo_str)
                 .expect_err("write command must still refuse an unapproved inert repository");
