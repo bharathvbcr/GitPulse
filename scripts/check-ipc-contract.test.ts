@@ -280,6 +280,8 @@ describe("report alignment (A3)", () => {
       unregistered: [] as string[],
       annotatedCount: 95,
       ungranted: [] as string[] | null,
+      popoutUngranted: [] as string[] | null,
+      staleHostOnly: [] as string[],
       hostWorkbench: null,
       ok: true,
     };
@@ -414,8 +416,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 474 with cmd_open_popout_window (Rust pop-out window builder).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(474);
+    expect(found.has("cmd_open_popout_window")).toBe(true);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -568,6 +572,56 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     const granted = runContractCheck({ libPath, srcDirs: [frontend] });
     expect(granted.ungranted).toEqual([]);
     expect(granted.violations.filter((v) => v.startsWith("ungranted:"))).toEqual([]);
+  });
+
+  it("enforces popout capability parity between main and waylode-popout-* against host-only exclusions", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-popout-parity-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    await mkdir(srcDir, { recursive: true });
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_workspace_op, commands::cmd_main_ready];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "commands.rs"),
+      "#[tauri::command]\npub fn cmd_workspace_op() {}\n#[tauri::command]\npub fn cmd_main_ready() {}\n",
+    );
+    const frontend = path.join(dir, "src");
+    await mkdir(frontend, { recursive: true });
+    await writeFile(path.join(frontend, "app.ts"), 'invoke("cmd_workspace_op");\ninvoke("cmd_main_ready");\n');
+    const libPath = path.join(srcDir, "lib.rs");
+
+    const capabilities = path.join(dir, "src-tauri", "capabilities");
+    await mkdir(capabilities, { recursive: true });
+    // Grant both commands to main, but neither to waylode-popout-* -> cmd_workspace_op fails parity,
+    // while host-only cmd_main_ready is excluded.
+    await writeFile(
+      path.join(capabilities, "default.json"),
+      JSON.stringify({
+        identifier: "default",
+        windows: ["main"],
+        permissions: ["allow-cmd-workspace-op", "allow-cmd-main-ready"],
+      }),
+    );
+    const missingPopout = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(missingPopout.ok).toBe(false);
+    expect(missingPopout.ungranted).toEqual([]);
+    expect(missingPopout.popoutUngranted).toEqual(["cmd_workspace_op"]);
+    expect(missingPopout.violations.join(" ")).toContain("popout-ungranted:");
+
+    // Moving cmd_workspace_op into a shared workspace capability targeting main + waylode-popout-* passes.
+    await writeFile(
+      path.join(capabilities, "workspace.json"),
+      JSON.stringify({
+        identifier: "workspace",
+        windows: ["main", "waylode-popout-*"],
+        permissions: ["allow-cmd-workspace-op"],
+      }),
+    );
+    const parityOk = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(parityOk.ok).toBe(true);
+    expect(parityOk.popoutUngranted).toEqual([]);
   });
 
   it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {

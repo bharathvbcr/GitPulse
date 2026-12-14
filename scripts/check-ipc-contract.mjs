@@ -49,9 +49,28 @@ export const DEFAULT_LIB_RS = path.join(REPO_ROOT, "src-tauri", "src", "lib.rs")
 export const DEFAULT_SRC_DIR = path.join(REPO_ROOT, "src");
 
 /**
- * The main window's capability file, beside `src/` in the crate. build.rs puts
- * every `generate_handler!` command into the ACL, so a command the frontend
- * invokes is refused at runtime unless this file grants `allow-<command>`.
+ * Commands intentionally granted only to the `"main"` host window (never to
+ * detached `"waylode-popout-*"` windows). Every entry must stay registered in
+ * `lib.rs`; stale entries fail the check, and any workspace command missing
+ * from `"waylode-popout-*"` without being listed here fails CI.
+ */
+export const POPOUT_HOST_ONLY_COMMANDS = Object.freeze({
+  cmd_exit_app: "Main-window quit coordinator",
+  cmd_exit_request_answer: "Main-window quit confirmation reply",
+  cmd_main_hibernate: "Main-window idle hibernation teardown",
+  cmd_main_ready: "Main-window cold boot / wake handshake",
+  cmd_set_exit_guard_ready: "Main-window exit-guard arming",
+  cmd_set_menu_state: "Main-window native menu bar synchronization",
+  cmd_set_recent_menu: "Main-window native recent-repos menu",
+  cmd_take_pending_open: "Main-window cold-launch pending open queue",
+  cmd_webview_idle_hint: "Main-window WebView idle memory shedding hint",
+});
+
+/**
+ * The crate's capability directory (or legacy default.json path), beside `src/`.
+ * build.rs puts every `generate_handler!` command into the ACL, so a command the
+ * frontend invokes is refused at runtime unless a capability targeting the
+ * invoking window grants `allow-<command>`.
  *
  * @param {string} libPath
  */
@@ -69,7 +88,63 @@ export function allowPermissionFor(command) {
 }
 
 /**
- * Invoked, registered commands that the capability file does not grant.
+ * Reads all capability JSON files in the directory containing `capabilitiesPath`
+ * and computes permission sets granted to `"main"` and `"waylode-popout-*"`.
+ * Returns null if neither `capabilitiesPath` nor its directory exists with JSON files.
+ *
+ * @param {string} capabilitiesPath
+ * @returns {{
+ *   dir: string,
+ *   mainGranted: Set<string>,
+ *   popoutGranted: Set<string>,
+ *   hasWindowTargets: boolean,
+ * } | null}
+ */
+export function readCapabilityGrants(capabilitiesPath) {
+  const dir = capabilitiesPath.endsWith(".json")
+    ? path.dirname(capabilitiesPath)
+    : capabilitiesPath;
+  if (!existsSync(dir)) return null;
+  const jsonFiles = readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .map((name) => path.join(dir, name));
+  if (jsonFiles.length === 0) return null;
+
+  /** @type {Set<string>} */
+  const mainGranted = new Set();
+  /** @type {Set<string>} */
+  const popoutGranted = new Set();
+  let hasWindowTargets = false;
+
+  for (const file of jsonFiles) {
+    const capability = JSON.parse(readFileSync(file, "utf8"));
+    const permissions = Array.isArray(capability?.permissions) ? capability.permissions : [];
+    const windows = Array.isArray(capability?.windows) ? capability.windows : null;
+    if (windows) hasWindowTargets = true;
+    const targetsMain = windows
+      ? windows.includes("main") || windows.includes("*")
+      : path.basename(file) === "default.json";
+    const targetsPopout = windows
+      ? windows.includes("waylode-popout-*") || windows.includes("*")
+      : false;
+    for (const entry of permissions) {
+      const id =
+        typeof entry === "string"
+          ? entry
+          : entry && typeof entry.identifier === "string"
+            ? entry.identifier
+            : null;
+      if (!id) continue;
+      if (targetsMain) mainGranted.add(id);
+      if (targetsPopout) popoutGranted.add(id);
+    }
+  }
+  return { dir, mainGranted, popoutGranted, hasWindowTargets };
+}
+
+/**
+ * Invoked, registered commands that capabilities targeting `"main"` do not grant.
  * Returns null when there is no capability file to read, so a caller can say
  * the grant check did not run rather than report it as passed.
  *
@@ -79,17 +154,41 @@ export function allowPermissionFor(command) {
  * @returns {string[] | null}
  */
 export function ungrantedCommands(capabilitiesPath, registered, invoked) {
-  if (!existsSync(capabilitiesPath)) return null;
-  const capability = JSON.parse(readFileSync(capabilitiesPath, "utf8"));
-  const permissions = Array.isArray(capability?.permissions) ? capability.permissions : [];
-  /** @type {Set<string>} */
-  const granted = new Set();
-  for (const entry of permissions) {
-    if (typeof entry === "string") granted.add(entry);
-    else if (entry && typeof entry.identifier === "string") granted.add(entry.identifier);
-  }
+  const grants = readCapabilityGrants(capabilitiesPath);
+  if (!grants) return null;
   return [...invoked.keys()]
-    .filter((name) => registered.has(name) && !granted.has(allowPermissionFor(name)))
+    .filter((name) => registered.has(name) && !grants.mainGranted.has(allowPermissionFor(name)))
+    .sort();
+}
+
+/**
+ * Invoked, registered workspace commands (not in `POPOUT_HOST_ONLY_COMMANDS`)
+ * that capabilities targeting `"waylode-popout-*"` do not grant.
+ * Returns null when there are no capability files or no `windows` targets in a
+ * synthetic single-file test fixture.
+ *
+ * @param {string} capabilitiesPath
+ * @param {Map<string, unknown>} registered
+ * @param {Map<string, unknown>} invoked
+ * @param {boolean} requirePopout
+ * @returns {string[] | null}
+ */
+export function ungrantedPopoutCommands(
+  capabilitiesPath,
+  registered,
+  invoked,
+  requirePopout = false,
+) {
+  const grants = readCapabilityGrants(capabilitiesPath);
+  if (!grants) return null;
+  if (!grants.hasWindowTargets && !requirePopout) return null;
+  return [...invoked.keys()]
+    .filter(
+      (name) =>
+        registered.has(name) &&
+        !Object.hasOwn(POPOUT_HOST_ONLY_COMMANDS, name) &&
+        !grants.popoutGranted.has(allowPermissionFor(name)),
+    )
     .sort();
 }
 
@@ -724,16 +823,39 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   for (const name of staleAllowlist) {
     violations.push(`allowlist: "${name}" is listed in ORPHAN_ALLOWLIST but not registered`);
   }
+  const isRealCrate = path.resolve(libPath) === DEFAULT_LIB_RS;
   const ungranted = ungrantedCommands(capabilitiesPath, registered, invoked);
   for (const name of ungranted ?? []) {
     const sites = invoked.get(name) ?? [];
     violations.push(
-      `ungranted: "${name}" is invoked at ${sites.map((s) => `${s.file}:${s.line}`).join(", ")} but ${repoRelative(capabilitiesPath)} has no "${allowPermissionFor(name)}", so Tauri refuses it`,
+      `ungranted: "${name}" is invoked at ${sites.map((s) => `${s.file}:${s.line}`).join(", ")} but no capability targeting "main" grants "${allowPermissionFor(name)}", so Tauri refuses it`,
     );
   }
-  // The real crate always has a capability file; not finding it there is a
+  const popoutUngranted = ungrantedPopoutCommands(
+    capabilitiesPath,
+    registered,
+    invoked,
+    isRealCrate,
+  );
+  for (const name of popoutUngranted ?? []) {
+    const sites = invoked.get(name) ?? [];
+    violations.push(
+      `popout-ungranted: "${name}" is invoked at ${sites.map((s) => `${s.file}:${s.line}`).join(", ")} but no capability targeting "waylode-popout-*" grants "${allowPermissionFor(name)}" (and it is not listed in POPOUT_HOST_ONLY_COMMANDS)`,
+    );
+  }
+  const staleHostOnly = isRealCrate
+    ? Object.keys(POPOUT_HOST_ONLY_COMMANDS)
+        .filter((name) => !registered.has(name))
+        .sort()
+    : [];
+  for (const name of staleHostOnly) {
+    violations.push(
+      `host-only-allowlist: "${name}" is listed in POPOUT_HOST_ONLY_COMMANDS but not registered`,
+    );
+  }
+  // The real crate always has a capability directory; not finding it there is a
   // check that could not run, not one that passed.
-  if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
+  if (ungranted === null && isRealCrate) {
     violations.push(`capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`);
   }
   for (const review of manualReviews) {
@@ -822,6 +944,8 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     allowedOrphans,
     staleAllowlist,
     ungranted,
+    popoutUngranted,
+    staleHostOnly,
     manualReviews,
     hostWorkbench,
     violations,
@@ -860,7 +984,15 @@ export function formatReport(result, libLabel) {
     {
       label: "ungranted commands",
       value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
-      note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+      note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* for main in capabilities/*.json",
+    },
+    {
+      label: "popout ungranted",
+      value: result.popoutUngranted === null || result.popoutUngranted === undefined ? "not checked" : String(result.popoutUngranted.length),
+      note:
+        result.popoutUngranted === null || result.popoutUngranted === undefined
+          ? "no window-targeted capabilities to check"
+          : `invoked, non-host-only, missing allow-* for waylode-popout-* (${Object.keys(POPOUT_HOST_ONLY_COMMANDS).length} host-only excluded)`,
     },
     {
       label: "manual-review sites",

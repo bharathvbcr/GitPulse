@@ -16,6 +16,9 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { PictureInPicture2 } from "@lucide/svelte";
+  import { repoStore } from "../../stores/repoStore";
+  import { isDetachedSurface, openPopoutWindow } from "../../windowing/popout";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -380,6 +383,19 @@
   </div>
 
   {#snippet customize()}
+    {#if !isDetachedSurface("mavi")}
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted hover:text-textPrimary"
+        data-size="sm"
+        data-testid="mavi-popout-btn"
+        title="Pop out Mavi into a separate window"
+        aria-label="Pop out Mavi"
+        onclick={() => void openPopoutWindow("mavi", root ?? $repoStore.currentPath)}
+      >
+        <PictureInPicture2 size={13} />
+      </button>
+    {/if}
     <MaviCustomizePopover bind:open={customizeOpen} />
   {/snippet}
 

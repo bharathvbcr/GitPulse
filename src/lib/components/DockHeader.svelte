@@ -37,6 +37,7 @@
   import { DOCK_SECTIONS, dockSectionChordLabel, type DockSection, type DockStatus } from "../terminal/dockSections";
   import type { TabKind } from "../terminal/tabs";
   import type { HostOS } from "../platform";
+  import { isDetachedSurface } from "../windowing/popout";
 
   interface ActiveSessionSummary {
     launcher: TabKind;
@@ -377,7 +378,7 @@
       title="Dock options"
       onclick={() => (menuOpen = !menuOpen)}
     ><Ellipsis size={13} /></button>
-    {#if onPopout}
+    {#if onPopout && !isDetachedSurface("terminal")}
       <button
         type="button"
         class="gp-icon-btn {FOCUS_RING}"

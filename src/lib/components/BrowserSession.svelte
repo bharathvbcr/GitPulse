@@ -25,7 +25,8 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, PictureInPicture2, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { isDetachedSurface, openPopoutWindow } from "../windowing/popout";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
@@ -648,6 +649,16 @@
       >
         {#if capturing && !picking}<LoaderCircle size={13} class="animate-spin" />{:else}<Camera size={13} />{/if}
       </button>
+    {/if}
+    {#if !isDetachedSurface("preview")}
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted hover:text-textPrimary"
+        aria-label="Pop out browser preview"
+        title="Pop out browser preview into a separate window"
+        data-testid="browser-popout-btn"
+        onclick={() => void openPopoutWindow("preview", $currentRepoPath, { previewUrl: address || null })}
+      ><PictureInPicture2 size={13} /></button>
     {/if}
     <button type="button" class="gp-icon-btn" aria-label="Open in your browser" title="Open this address in your system browser" onclick={() => void openOutside()}><ExternalLink size={13} /></button>
     <button

@@ -34,6 +34,12 @@ describe("Waylode DOM moddability and protected contracts", () => {
 
     expect(dock).toContain('data-waylode-moddable="true"');
     expect(dock).toContain('data-waylode-region="terminal-dock"');
+
+    const popout = read("src/lib/components/PopoutShell.svelte");
+    expect(popout).toContain('data-waylode-moddable="true"');
+    expect(popout).toContain('data-waylode-region="titlebar"');
+    expect(popout).toContain('data-waylode-region="workspace"');
+    expect(popout).toContain("gp-traffic-inset");
   });
 
   it("places PromptModal inside a sibling [data-waylode-protected='true'] boundary, never inside a moddable ancestor", () => {
@@ -105,6 +111,7 @@ describe("recovery doors are outside what a mod can style", () => {
       "src/lib/components/ViewBar.svelte",
       "src/lib/components/TerminalDock.svelte",
       "src/lib/components/Sidebar.svelte",
+      "src/lib/components/PopoutShell.svelte",
     ]);
     // Read in-process: CI runners have no ripgrep, and the list must not
     // depend on what tools a machine happens to have.

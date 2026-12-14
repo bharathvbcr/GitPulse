@@ -27,10 +27,11 @@ fn loadable(url: &str) -> Result<String, String> {
         .map_err(|why| format!("Browser sessions open local development servers only: {why}"))
 }
 
-/// Opens session `id`'s pane at `bounds` in the main window, showing `url`.
+/// Opens session `id`'s pane at `bounds` in the invoking window, showing `url`.
 #[tauri::command]
 pub async fn cmd_browser_open(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     id: String,
     url: String,
     bounds: Bounds,
@@ -38,6 +39,7 @@ pub async fn cmd_browser_open(
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url)?;
+    let host_label = window.label().to_string();
     // wry reports no failed navigation, so whether anything answers there is
     // asked first, and said before the load (`browser::unreachable_event`).
     // A check that could not run says nothing.
@@ -50,7 +52,7 @@ pub async fn cmd_browser_open(
         .ok()
         .flatten()
     };
-    imp::open(app, id, url, bounds, unreachable).await
+    imp::open(app, host_label, id, url, bounds, unreachable).await
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -218,6 +220,7 @@ mod imp {
 
     pub async fn open(
         app: AppHandle,
+        host_label: String,
         id: String,
         url: String,
         bounds: Bounds,
@@ -226,8 +229,8 @@ mod imp {
         report(&app, unreachable);
         on_main_thread(app, move |app| {
             let window = app
-                .get_webview_window("main")
-                .ok_or("the main window is not open")?;
+                .get_webview_window(&host_label)
+                .ok_or_else(|| format!("host window '{host_label}' is not open"))?;
             browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
         })
         .await
@@ -384,6 +387,7 @@ mod imp {
         _: AppHandle,
         _: String,
         _: String,
+        _: String,
         _: Bounds,
         _: Option<PaneEvent>,
     ) -> Result<(), String> {
@@ -451,7 +455,7 @@ mod tests {
         for (command, call) in [
             (
                 "cmd_browser_open",
-                "imp::open(app, id, url, bounds, unreachable)",
+                "imp::open(app, host_label, id, url, bounds, unreachable)",
             ),
             (
                 "cmd_browser_navigate",

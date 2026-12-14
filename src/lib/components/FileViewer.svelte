@@ -55,8 +55,10 @@
     ShieldAlert,
     Activity,
     Columns2,
+    PictureInPicture2,
     XCircle,
   } from "@lucide/svelte";
+  import { isDetachedSurface, openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
@@ -1024,6 +1026,20 @@
         <Activity size={12} />
         <span>Live pulse</span>
       </button>
+
+      {#if !isDetachedSurface("explorer")}
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary"
+          data-size="sm"
+          data-testid="explorer-popout-btn"
+          title="Pop out File Explorer into a separate window"
+          aria-label="Pop out File Explorer"
+          onclick={() => void openPopoutWindow("explorer", $currentRepoPath)}
+        >
+          <PictureInPicture2 size={13} />
+        </button>
+      {/if}
     </div>
   </div>
 

@@ -19,6 +19,7 @@
     Link2,
     ImageDown,
     Pause,
+    PictureInPicture2,
     Play,
     Info,
     Shield,
@@ -32,6 +33,7 @@
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { copyImageBlob, copyText } from "../../desktop/clipboard";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { isDetachedSurface, openPopoutWindow } from "../../windowing/popout";
   import { describeError } from "../../ui/copy/describeFailure";
   import { consumeReveal, REVEAL_TTL_MS, revealRequest } from "../../files/revealRequests";
   import {
@@ -1384,6 +1386,20 @@
               <span class="hidden @2xl/svgview:inline">PNG</span>
             {/if}
           </button>
+
+          {#if !isDetachedSurface("preview")}
+            <button
+              type="button"
+              onclick={() => void openPopoutWindow("preview", repoPathOverride ?? $currentRepoPath, { filePath })}
+              aria-label="Pop out SVG preview"
+              title="Pop out SVG preview into a separate window"
+              data-testid="svg-popout-btn"
+              class="gp-icon-btn text-textMuted hover:text-textPrimary"
+              data-size="sm"
+            >
+              <PictureInPicture2 size={12} />
+            </button>
+          {/if}
 
           {#if !readOnly}
           <button

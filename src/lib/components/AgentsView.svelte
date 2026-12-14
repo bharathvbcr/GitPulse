@@ -35,6 +35,7 @@
     LayoutList,
     ListChecks,
     Loader2,
+    PictureInPicture2,
     Play,
     RefreshCw,
     Rows3,
@@ -75,6 +76,7 @@
   import { planeTerminals } from "../agents/repoAttention";
   import { agentPlaneStore, sweepTargets } from "../agents/store";
   import { isMacOS } from "../platform";
+  import { isDetachedSurface, openPopoutWindow } from "../windowing/popout";
   import { gapGroupTitle, gapsBlockReading, groupGaps, type GapNote } from "../agents/gapGroups";
   import { agentKindLabel } from "../work/agentWorktree";
   import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
@@ -127,7 +129,9 @@
   const registered = createRegisteredRepositories();
   const registeredStatus = registered.status;
 
-  const showing = $derived($interfaceStore.globalSurface === "agents");
+  let { active = false }: { active?: boolean } = $props();
+
+  const showing = $derived(active || $interfaceStore.globalSurface === "agents");
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
@@ -824,15 +828,28 @@
             Cancel
           </button>
         {/if}
-        <button
-          type="button"
-          class="gp-icon-btn"
-          onclick={() => interfaceStore.setAgentsOpen(false)}
-          title="Close Agents"
-          aria-label="Close Agents"
-        >
-          <X size={14} />
-        </button>
+        {#if !isDetachedSurface("agents")}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            data-testid="agents-popout-btn"
+            onclick={() => void openPopoutWindow("agents", activeRepoPath || null)}
+            title="Pop out Agents into a separate window"
+            aria-label="Pop out Agents"
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            onclick={() => interfaceStore.setAgentsOpen(false)}
+            title="Close Agents"
+            aria-label="Close Agents"
+          >
+            <X size={14} />
+          </button>
+        {/if}
     {/snippet}
   </PageHeader>
 

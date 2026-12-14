@@ -15,6 +15,7 @@ pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
+pub mod popout;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -29,6 +30,7 @@ pub mod webview_perf;
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
+pub use popout::cmd_open_popout_window;
 pub use state::MenuState;
 pub use tray::build_tray_menu;
 

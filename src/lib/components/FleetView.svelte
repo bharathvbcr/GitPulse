@@ -82,6 +82,7 @@
     ChevronRight,
     CloudDownload,
     Columns3,
+    PictureInPicture2,
     RefreshCw,
     Search,
     ShieldAlert,
@@ -91,6 +92,7 @@
     X,
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
+  import { isDetachedSurface, openPopoutWindow } from "../windowing/popout";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
@@ -712,16 +714,29 @@
           <RefreshCw size={11} class={$fleetStore.snapshotLoading ? "animate-spin" : ""} />
           <span>Refresh</span>
         </button>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          onclick={() => interfaceStore.setFleetOpen(false)}
-          title="Close Fleet"
-          aria-label="Close Fleet"
-        >
-          <X size={14} />
-        </button>
+        {#if !isDetachedSurface("fleet")}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            data-testid="fleet-popout-btn"
+            onclick={() => void openPopoutWindow("fleet", $repoStore.currentPath)}
+            title="Pop out Fleet into a separate window"
+            aria-label="Pop out Fleet"
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            onclick={() => interfaceStore.setFleetOpen(false)}
+            title="Close Fleet"
+            aria-label="Close Fleet"
+          >
+            <X size={14} />
+          </button>
+        {/if}
       </div>
     </div>
 

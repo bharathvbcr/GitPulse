@@ -12,9 +12,11 @@
     ListTree,
     BookOpen,
     Clock,
+    PictureInPicture2,
     Sparkles,
     WrapText,
   } from "@lucide/svelte";
+  import { isDetachedSurface, openPopoutWindow } from "../../windowing/popout";
   import { observeResize } from "../../dom/observeResize";
   import { resolveMarkDevLayout } from "../../files/markdevLayout";
   import { openInDefaultApp } from "../../desktop/openInShell";
@@ -557,6 +559,20 @@
           <span class="hidden @xl/markdev:inline">Copy</span>
         {/if}
       </button>
+
+      {#if !isDetachedSurface("preview")}
+        <button
+          type="button"
+          onclick={() => void openPopoutWindow("preview", repoPathOverride ?? $currentRepoPath, { filePath })}
+          aria-label="Pop out Markdown preview"
+          title="Pop out Markdown preview into a separate window"
+          data-testid="markdev-popout-btn"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary"
+          data-size="sm"
+        >
+          <PictureInPicture2 size={12} />
+        </button>
+      {/if}
 
       {#if !readOnly}
       <button

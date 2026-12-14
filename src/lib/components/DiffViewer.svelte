@@ -285,7 +285,7 @@
     Trash2,
     WrapText,
   } from "@lucide/svelte";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { isDetachedSurface, openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -2774,6 +2774,7 @@
             Split
           </button>
         </div>
+        {#if !isDetachedSurface("diff")}
         <button
           type="button"
           class="gp-icon-btn text-textMuted"
@@ -2785,6 +2786,7 @@
         >
           <PictureInPicture2 size={13} />
         </button>
+        {/if}
       {/if}
     </div>
   </div>
