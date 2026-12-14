@@ -367,15 +367,6 @@ impl Drop for WaitCallSlot<'_> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn next_rpc_id(prefix: &str) -> String {
-    let seq = RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-    format!("{prefix}-{}-{ms}-{seq}", std::process::id())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reach_desktop_agent_deliver(
     repo_root: &str,
@@ -387,30 +378,9 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
-    #[cfg(target_os = "macos")]
-    {
-        let profile = crate::browser::profile_dir()?;
-        let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
-        let req = crate::desktop::instance::Request::AgentDeliver {
-            id: next_rpc_id("agtdlv"),
-            repo: repo_root.to_string(),
-            peer_id: peer_id.to_string(),
-            msg_id: msg_id.to_string(),
-            spawn,
-            provider,
-            branch,
-            prompt,
-            task_id,
-        };
-        Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
-        );
-        None
-    }
+    crate::control_plane_daemon::client::agent_deliver(
+        repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
+    )
 }
 
 pub(crate) struct KickoffSpawnOutcome {

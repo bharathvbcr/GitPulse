@@ -110,6 +110,58 @@ impl ControlPlaneLock {
             }
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+            const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                event: *mut std::ffi::c_void,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn LockFileEx(
+                    file: std::os::windows::io::RawHandle,
+                    flags: u32,
+                    reserved: u32,
+                    bytes_low: u32,
+                    bytes_high: u32,
+                    overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                event: std::ptr::null_mut(),
+            };
+            // SAFETY: `file` is an open handle and `ov` is a valid zeroed OVERLAPPED.
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut ov,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+                    return Ok(None);
+                }
+                return Err(format!("could not lock {}: {err}", path.display()));
+            }
+        }
+
         let pid = std::process::id();
         let start_us = crate::sysload::process_start_us(pid).unwrap_or(0);
         let owner = ControlPlaneOwner {
@@ -145,6 +197,37 @@ impl Drop for ControlPlaneLock {
             use std::os::unix::io::AsRawFd;
             // SAFETY: `self.file` remains valid until after `drop` returns.
             let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                event: *mut std::ffi::c_void,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn UnlockFileEx(
+                    file: std::os::windows::io::RawHandle,
+                    reserved: u32,
+                    bytes_low: u32,
+                    bytes_high: u32,
+                    overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                event: std::ptr::null_mut(),
+            };
+            // SAFETY: `self.file` remains valid until after `drop` returns.
+            let _ = unsafe { UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut ov) };
         }
     }
 }
@@ -312,17 +395,15 @@ impl ControlPlaneService for InProcessControlPlane {
 }
 
 /// Read-only socket-backed client consumed when another process (e.g.
-/// `wayloded --relay`) holds `control-plane.lock`.
+/// `wayloded`) holds `control-plane.lock`.
 ///
 /// Enforces Opus #15: mutating/resolution calls are rejected on the socket
-/// client and never sent over the local Unix socket.
-#[cfg(unix)]
+/// client and never sent over local IPC.
 pub struct SocketControlPlaneClient {
     broker_socket: PathBuf,
     snapshot_path: Option<PathBuf>,
 }
 
-#[cfg(unix)]
 impl SocketControlPlaneClient {
     pub fn new(broker_socket: PathBuf, snapshot_path: Option<PathBuf>) -> Self {
         Self {
@@ -332,7 +413,6 @@ impl SocketControlPlaneClient {
     }
 }
 
-#[cfg(unix)]
 impl ControlPlaneService for SocketControlPlaneClient {
     fn alerts_status(&self) -> SessionAlertStatus {
         super::status()

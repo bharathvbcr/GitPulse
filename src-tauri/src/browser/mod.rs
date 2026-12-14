@@ -107,39 +107,21 @@ pub(crate) fn profile_dir() -> Option<std::path::PathBuf> {
     crate::tool_config::default_config_dir()
 }
 
-/// How long `ask_app_to_browse` waits for the running app's greeting.
-#[cfg(target_os = "macos")]
+/// How long `ask_app_to_browse` waits for `wayloded`.
 const BROWSE_HELLO: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Asks the GitPulse that owns profile directory `dir` to open a browser
-/// session on `url` in repository `repo`'s dock, through its single-instance
-/// mailbox (`desktop::instance`, this user only). `Ok` means the app took the
-/// request; the window then opens the repository and the tab. The URL is
-/// checked here and again by the app.
+/// Asks `wayloded` (which delegates to an attached Desktop window) to open a
+/// browser session on `url` in repository `repo`'s dock. `Ok` means `wayloded`
+/// took the request. The URL is checked here and again by the daemon.
 pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result<(), String> {
     policy::check_loopback(url)?;
-    #[cfg(target_os = "macos")]
-    {
-        use crate::desktop::instance::{reach_owner, Request};
-        let owner = reach_owner(dir, BROWSE_HELLO)
-            .ok_or("Waylode is not running, so there is no window to open a browser session in")?;
-        owner
-            .forward(&Request::Browse {
-                repo: repo.to_owned(),
-                url: url.to_owned(),
-            })
-            .map_err(|why| {
-                format!(
-                    "Waylode did not take the request ({why}). A Waylode built before browser \
-                     sessions refuses it: rebuild and reinstall the app."
-                )
-            })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (dir, repo);
-        Err(UNSUPPORTED.to_owned())
-    }
+    let req = crate::control_plane_daemon::ControlPlaneRequest::Browse {
+        repo: repo.to_owned(),
+        url: url.to_owned(),
+    };
+    crate::control_plane_daemon::client::send_request_at(dir, &req, BROWSE_HELLO, !cfg!(test))
+        .map(|_| ())
+        .map_err(|why| format!("Waylode control-plane did not take the browser request ({why})."))
 }
 
 /// What the commands answer where browser sessions are not built.

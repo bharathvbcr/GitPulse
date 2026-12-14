@@ -2333,46 +2333,36 @@ pub fn run_session_cli(args: &[std::ffi::OsString]) -> i32 {
     };
     let action = parsed.action.as_str();
 
-    // Only a running macOS app takes the session request; elsewhere the CLI
-    // answers from disk below.
-    #[cfg(target_os = "macos")]
     {
         let duration_secs = parsed.duration_secs;
         let auto_agents = parsed.auto_agents;
         let screen_awake = parsed.screen_awake;
-        if let Some(dir) = crate::tool_config::default_config_dir() {
-            if let Some(owner) = crate::desktop::instance::reach_owner(&dir, Duration::from_secs(2))
+        if let Some(dir) = crate::control_plane_daemon::client::default_config_dir() {
+            let req_id = format!("cli-awake-{}", now_unix_ms());
+            let (req, timeout) = match action {
+                "status" => (
+                    crate::control_plane_daemon::ControlPlaneRequest::AwakeStatus { id: req_id },
+                    Duration::from_secs(5),
+                ),
+                _ => (
+                    crate::control_plane_daemon::ControlPlaneRequest::AwakeSession {
+                        id: req_id,
+                        action: action.to_string(),
+                        duration_secs,
+                        auto_agents,
+                        screen_awake,
+                    },
+                    Duration::from_secs(25),
+                ),
+            };
+            if let Ok(value) =
+                crate::control_plane_daemon::client::send_request_at(&dir, &req, timeout, false)
             {
-                let req_id = format!("cli-awake-{}", now_unix_ms());
-                let res = match action {
-                    "status" => owner.awake_status(
-                        &crate::desktop::instance::Request::AwakeStatus { id: req_id },
-                        Duration::from_secs(5),
-                    ),
-                    _ => owner.awake_session(
-                        &crate::desktop::instance::Request::AwakeSession {
-                            id: req_id,
-                            action: action.to_string(),
-                            duration_secs,
-                            auto_agents,
-                            screen_awake,
-                        },
-                        Duration::from_secs(25),
-                    ),
-                };
-                match res {
-                    Ok(value) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
-                        );
-                        return 0;
-                    }
-                    Err(err) => {
-                        eprintln!("Keep Awake {action} failed: {err}");
-                        return 1;
-                    }
-                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
+                );
+                return 0;
             }
         }
     }

@@ -95,12 +95,12 @@ fn kickoff_carries_no_placement() {
     }
 }
 
-/// The desktop side: the kickoff spawn reaches the app as an `agent_deliver`
-/// instance request, which names a repository checkout and never a machine.
-#[cfg(target_os = "macos")]
+/// The control-plane side: the kickoff spawn reaches `wayloded` as an
+/// `agent_deliver` control-plane request, which names a repository checkout
+/// and never a machine.
 #[test]
-fn kickoff_carries_no_placement_on_the_desktop_spawn() {
-    use crate::desktop::instance::Request;
+fn kickoff_carries_no_placement_on_the_control_plane_spawn() {
+    use crate::control_plane_daemon::protocol::ControlPlaneRequest;
     let base = json!({
         "kind": "agent_deliver",
         "id": "1",
@@ -113,7 +113,8 @@ fn kickoff_carries_no_placement_on_the_desktop_spawn() {
         "prompt": "do the task",
         "task_id": "ft-0000",
     });
-    let request: Request = serde_json::from_value(base.clone()).expect("a kickoff spawn parses");
+    let request: ControlPlaneRequest =
+        serde_json::from_value(base.clone()).expect("a kickoff spawn parses");
     let echoed = serde_json::to_value(&request).expect("serializes");
     let fields: Vec<&str> = echoed
         .as_object()
@@ -133,8 +134,8 @@ fn kickoff_carries_no_placement_on_the_desktop_spawn() {
         let mut sent = base.clone();
         sent[field] = json!("build-box");
         assert!(
-            serde_json::from_value::<Request>(sent).is_err(),
-            "the desktop kickoff spawn accepted {field}"
+            serde_json::from_value::<ControlPlaneRequest>(sent).is_err(),
+            "the control-plane kickoff spawn accepted {field}"
         );
     }
 }

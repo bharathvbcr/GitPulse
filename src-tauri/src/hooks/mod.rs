@@ -2791,12 +2791,9 @@ pub fn serve_gate(cwd: &str, command: &str) -> Result<Value, String> {
 /// enough for the app's hook-lane sidecar to start cold, which the first
 /// verdict after the app launches pays.
 ///
-/// Only the macOS app answers a hook's gate request (`judged_by_app`).
-#[cfg(target_os = "macos")]
 const GATE_APP_DEADLINE: Duration = Duration::from_millis(750);
 
-/// An id no other request of this machine carries, for the app to echo back.
-#[cfg(target_os = "macos")]
+/// An id no other request of this machine carries, for the daemon to echo back.
 fn mailbox_id(kind: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -2811,49 +2808,52 @@ fn mailbox_id(kind: &str) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
 fn judged_by_app(cwd: &str, command: &str) -> Option<ScopedVerdict> {
-    judged_by_app_in(crate::tool_config::default_config_dir()?, cwd, command)
+    judged_by_app_in(
+        crate::control_plane_daemon::client::default_config_dir()?,
+        cwd,
+        command,
+    )
 }
 
-/// [`judged_by_app`] against the app that owns profile directory `dir`.
-#[cfg(target_os = "macos")]
+/// [`judged_by_app`] against `wayloded` in profile directory `dir`.
 fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerdict> {
-    use crate::desktop::instance::{reach_owner, Request};
-
-    let request = Request::GateCommand {
+    let request = crate::control_plane_daemon::ControlPlaneRequest::GateCommand {
         id: mailbox_id("gate"),
         cwd: cwd.to_string(),
         command: command.to_string(),
     };
     // Detached at the deadline, like every other wait on another process here.
     let answer = within_budget(GATE_APP_DEADLINE + Duration::from_millis(100), move || {
-        reach_owner(&dir, GATE_APP_DEADLINE)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .gate(&request, GATE_APP_DEADLINE)
+        crate::control_plane_daemon::client::send_request_at(
+            &dir,
+            &request,
+            GATE_APP_DEADLINE,
+            false,
+        )
     });
     let reply = match answer {
         Some(Ok(reply)) => reply,
         Some(Err(why)) => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app did not: {why}");
+            log::debug!(target: "hooks", "command gate: judging it here, wayloded did not: {why}");
             return None;
         }
         None => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app missed its deadline");
+            log::debug!(target: "hooks", "command gate: judging it here, wayloded missed its deadline");
             return None;
         }
     };
     let reply: GateReply = match serde_json::from_value(reply) {
         Ok(reply) => reply,
         Err(error) => {
-            log::warn!(target: "hooks", "command gate: judging it here, the app's verdict was malformed: {error}");
+            log::warn!(target: "hooks", "command gate: judging it here, wayloded's verdict was malformed: {error}");
             return None;
         }
     };
     // A reply that says it was not judged is not a verdict. Taking it would
     // let a peer pick between "unchecked" and a real answer.
     if !reply.verdict.checked || reply.verdict.status == PolicyStatus::Unchecked {
-        log::warn!(target: "hooks", "command gate: judging it here, the app sent an unchecked verdict");
+        log::warn!(target: "hooks", "command gate: judging it here, wayloded sent an unchecked verdict");
         return None;
     }
     Some(ScopedVerdict {
@@ -2863,36 +2863,14 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
     })
 }
 
-/// There is no mailbox off macOS; the hook judges the command itself.
-#[cfg(not(target_os = "macos"))]
-fn judged_by_app(_cwd: &str, _command: &str) -> Option<ScopedVerdict> {
-    None
-}
+/* ── the collision scan, asked of wayloded first ──────────────────────────── */
 
-/* ── the collision scan, asked of the app first ───────────────────────────── */
-
-/// How long a hook gives the app to answer one collision scan.
-///
-/// Longer than [`GATE_APP_DEADLINE`] on purpose: a cold scan reads `git status`
-/// in up to 16 worktrees (about 150 ms each on the loaded machine this was
-/// measured on, in parallel but not free), where a verdict is one sidecar
-/// round trip. The first edit after the memo expires pays the scan; the app
-/// finishes it whether or not this hook is still waiting, so the next ask is
-/// answered from memory either way. Still well inside [`BUDGET`] and the host's
-/// timeout, and the hook scans for itself when it passes.
-#[cfg(target_os = "macos")]
 const COLLISION_APP_DEADLINE: Duration = Duration::from_secs(2);
 
-#[cfg(target_os = "macos")]
 const SESSION_BRIEF_APP_DEADLINE: Duration = COLLISION_APP_DEADLINE;
-#[cfg(not(target_os = "macos"))]
-const SESSION_BRIEF_APP_DEADLINE: Duration = Duration::from_secs(2);
 
-/// The oldest app answer a hook believes, in milliseconds: twice the age the
-/// app promises to serve ([`insights::COLLISION_MEMO_TTL`]), so a clock hiccup
-/// does not discard a good answer and a wedged or foreign peer cannot hand over
-/// a stale one.
-#[cfg(target_os = "macos")]
+/// The oldest daemon answer a hook believes, in milliseconds: twice the age
+/// promised ([`insights::COLLISION_MEMO_TTL`]).
 const COLLISION_MAX_AGE_MS: u64 = 2 * insights::COLLISION_MEMO_TTL.as_millis() as u64;
 
 /// The app's half of collision-guard: the scan for an edit of `path` in the
@@ -2937,43 +2915,24 @@ pub fn serve_insights(repo: &str) -> Result<Value, String> {
 /// saying why not, and the caller scans for itself. The app supplies the
 /// `worktrees`, `changes` and `collisions` facets and the agent counts; the
 /// ledger and the code graph are read here, and neither starts a `git` child.
-#[cfg(target_os = "macos")]
 pub fn insights_from_app(repo: &str) -> Result<(insights::InsightsSnapshot, u64), String> {
     insights_from_app_within(repo, COLLISION_APP_DEADLINE)
 }
 
 /// [`insights_from_app`] bounded by `deadline`, used by [`run_session_brief`]
-/// so a slow app leaves room inside [`BUDGET`] for the hook's own scan.
-#[cfg(target_os = "macos")]
+/// so a slow daemon leaves room inside [`BUDGET`] for the hook's own scan.
 pub(crate) fn insights_from_app_within(
     repo: &str,
     deadline: Duration,
 ) -> Result<(insights::InsightsSnapshot, u64), String> {
     insights_from_app_in(
-        scan_profile(repo).ok_or("no profile directory to find the app in")?,
+        scan_profile(repo).ok_or("no profile directory to find wayloded in")?,
         repo,
         deadline,
     )
 }
 
-/// There is no mailbox off macOS; the caller scans for itself.
-#[cfg(not(target_os = "macos"))]
-pub fn insights_from_app(_repo: &str) -> Result<(insights::InsightsSnapshot, u64), String> {
-    Err("only the macOS app answers an insights read".into())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn insights_from_app_within(
-    _repo: &str,
-    _deadline: Duration,
-) -> Result<(insights::InsightsSnapshot, u64), String> {
-    Err("only the macOS app answers an insights read".into())
-}
-
-/// The oldest insights answer an asker believes, in milliseconds: twice the age
-/// the app promises ([`insights::APP_FACETS_TTL`]), tighter than the collision
-/// scan's because a negative here is what an agent about to edit acts on.
-#[cfg(target_os = "macos")]
+/// The oldest insights answer an asker believes, in milliseconds.
 const INSIGHTS_MAX_AGE_MS: u64 = 2 * insights::APP_FACETS_TTL.as_millis() as u64;
 
 /// Apps that cannot be relied on to answer, and until when to leave them alone.
@@ -2998,14 +2957,12 @@ const INSIGHTS_MAX_AGE_MS: u64 = 2 * insights::APP_FACETS_TTL.as_millis() as u64
 /// (see [`insights_from_app_in`]). The entry names the app by its socket's
 /// identity, so a new app instance, which binds a new socket, is asked at once,
 /// and it keeps the reason so that "not asking" says why.
-#[cfg(target_os = "macos")]
 mod ask_backoff {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
     use std::time::{Duration, Instant};
-
-    use crate::desktop::instance::Paths;
 
     pub(super) const INTERVAL: Duration = Duration::from_secs(30);
     pub(super) const UNUSABLE_LIMIT: u32 = 3;
@@ -3016,7 +2973,7 @@ mod ask_backoff {
     struct Entry {
         dir: PathBuf,
         id: Identity,
-        /// Leave the app alone until then; in the past when only counting.
+        /// Leave the daemon alone until then; in the past when only counting.
         until: Instant,
         /// Unusable answers in a row.
         strikes: u32,
@@ -3025,11 +2982,19 @@ mod ask_backoff {
 
     static DOWN: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
-    /// The profile directory and the identity of the socket in it.
+    /// The profile directory and the identity of the control-plane endpoint in it.
     fn identity(dir: &Path) -> Option<(PathBuf, Identity)> {
         let dir = dir.canonicalize().ok()?;
-        let meta = std::fs::symlink_metadata(Paths::in_dir(&dir).socket).ok()?;
-        Some((dir, (meta.dev(), meta.ino())))
+        #[cfg(unix)]
+        {
+            let sock = crate::control_plane_daemon::client::control_socket_path(&dir);
+            let meta = std::fs::symlink_metadata(sock).ok()?;
+            Some((dir, (meta.dev(), meta.ino())))
+        }
+        #[cfg(not(unix))]
+        {
+            Some((dir, (0, 0)))
+        }
     }
 
     fn entries() -> std::sync::MutexGuard<'static, Vec<Entry>> {
@@ -3126,14 +3091,11 @@ mod ask_backoff {
 /// - **received but unusable** (too old, partial, about another repository,
 ///   malformed): counted; [`ask_backoff::UNUSABLE_LIMIT`] in a row start the
 ///   same quiet interval, and the first usable answer resets the count.
-#[cfg(target_os = "macos")]
 fn insights_from_app_in(
     dir: PathBuf,
     repo: &str,
     deadline: Duration,
 ) -> Result<(insights::InsightsSnapshot, u64), String> {
-    use crate::desktop::instance::{is_busy_refusal, reach_owner, Request};
-
     let started = std::time::Instant::now();
     if let Some((left, why)) = ask_backoff::holding(&dir, started) {
         return Err(format!(
@@ -3141,26 +3103,24 @@ fn insights_from_app_in(
             left.as_secs()
         ));
     }
-    let request = Request::InsightsRead {
+    let request = crate::control_plane_daemon::ControlPlaneRequest::InsightsRead {
         id: mailbox_id("insights"),
         repo: repo.to_string(),
     };
     let asked_dir = dir.clone();
     let answer = within_budget(deadline + Duration::from_millis(100), move || {
-        reach_owner(&asked_dir, deadline)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .insights(&request, deadline)
+        crate::control_plane_daemon::client::send_request_at(&asked_dir, &request, deadline, false)
     });
     let answer = match answer {
         Some(Ok(answer)) => answer,
         // Alive and answering, just full: scan for this call, ask on the next.
-        Some(Err(why)) if is_busy_refusal(&why) => return Err(why),
+        Some(Err(why)) if why.contains("busy") => return Err(why),
         Some(Err(why)) => {
             ask_backoff::note_failure(&dir, started, &why);
             return Err(why);
         }
         None => {
-            let why = "the app missed its deadline";
+            let why = "wayloded missed its deadline";
             ask_backoff::note_failure(&dir, started, why);
             return Err(why.into());
         }
@@ -3172,16 +3132,15 @@ fn insights_from_app_in(
         }
         Err(why) => {
             if ask_backoff::note_unusable(&dir, started, &why) {
-                log::debug!(target: "hooks", "insights: not asking the app again for a while: {why}");
+                log::debug!(target: "hooks", "insights: not asking wayloded again for a while: {why}");
             }
             Err(why)
         }
     }
 }
 
-/// An answer the app sent, checked: the snapshot and its age when it can be
+/// An answer the daemon sent, checked: the snapshot and its age when it can be
 /// believed, otherwise why not.
-#[cfg(target_os = "macos")]
 fn usable(
     answer: Value,
     repo: &str,
@@ -3245,33 +3204,32 @@ fn scan_collisions(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn scanned_by_app(root: &str, target: &str) -> Result<CollisionRisk, String> {
     scanned_by_app_in(
-        scan_profile(root).ok_or("no profile directory to find the app in")?,
+        scan_profile(root).ok_or("no profile directory to find wayloded in")?,
         root,
         target,
         COLLISION_APP_DEADLINE,
     )
 }
 
-/// The profile directory whose app is asked to scan `root`.
+/// The profile directory whose daemon is asked to scan `root`.
 ///
 /// Under test it is the one a test registered for exactly this repository, and
-/// otherwise none: a test of the hook must not reach a GitPulse the developer
+/// otherwise none: a test of the hook must not reach a daemon the developer
 /// has running, and parallel tests must not reach each other's.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(not(test))]
 fn scan_profile(_root: &str) -> Option<PathBuf> {
-    crate::tool_config::default_config_dir()
+    crate::control_plane_daemon::client::default_config_dir()
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(test)]
 fn scan_profile(root: &str) -> Option<PathBuf> {
     test_apps::profile_for(root)
 }
 
 /// Which temporary profile answers collision scans for which repository.
-#[cfg(all(target_os = "macos", test))]
+#[cfg(test)]
 mod test_apps {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
@@ -3308,57 +3266,44 @@ mod test_apps {
     }
 }
 
-/// [`scanned_by_app`] against the app that owns profile directory `dir`, given
+/// [`scanned_by_app`] against `wayloded` in profile directory `dir`, given
 /// `deadline` to answer ([`COLLISION_APP_DEADLINE`] from the hook).
-#[cfg(target_os = "macos")]
 fn scanned_by_app_in(
     dir: PathBuf,
     root: &str,
     target: &str,
     deadline: Duration,
 ) -> Result<CollisionRisk, String> {
-    use crate::desktop::instance::{reach_owner, Request};
-
-    let request = Request::CollisionScan {
+    let request = crate::control_plane_daemon::ControlPlaneRequest::CollisionScan {
         id: mailbox_id("scan"),
         repo: root.to_string(),
         path: target.to_string(),
     };
     // Detached at the deadline, like every other wait on another process here.
     let answer = within_budget(deadline + Duration::from_millis(100), move || {
-        reach_owner(&dir, deadline)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .collisions(&request, deadline)
+        crate::control_plane_daemon::client::send_request_at(&dir, &request, deadline, false)
     })
-    .ok_or("the app missed its deadline")??;
+    .ok_or("wayloded missed its deadline")??;
     let answer: insights::MemoizedCollision = serde_json::from_value(answer)
         .map_err(|error| format!("the answer is malformed: {error}"))?;
     if answer.age_ms > COLLISION_MAX_AGE_MS {
         return Err(format!(
-            "the app's answer is {} ms old; {COLLISION_MAX_AGE_MS} is the most believed",
+            "wayloded's answer is {} ms old; {COLLISION_MAX_AGE_MS} is the most believed",
             answer.age_ms
         ));
     }
-    // A reply that read nothing is not a scan; `serve_collision` never sends
-    // one, so this is a peer that is not the app.
     if answer.risk.scanned_worktrees == 0 {
-        return Err("the app's answer read no worktree".into());
+        return Err("wayloded's answer read no worktree".into());
     }
     log::debug!(
         target: "hooks",
-        "collision guard: the app answered, age {} ms, scanned={} unscanned={} failed={}",
+        "collision guard: wayloded answered, age {} ms, scanned={} unscanned={} failed={}",
         answer.age_ms,
         answer.risk.scanned_worktrees,
         answer.risk.unscanned_worktrees,
         answer.risk.failed_worktrees,
     );
     Ok(answer.risk)
-}
-
-/// There is no mailbox off macOS; the hook scans for itself.
-#[cfg(not(target_os = "macos"))]
-fn scanned_by_app(_root: &str, _target: &str) -> Result<CollisionRisk, String> {
-    Err("only the macOS app answers a collision scan".into())
 }
 
 /// One harness judgement, built on the caller's thread and run on whichever
@@ -4423,28 +4368,8 @@ fn maybe_record_git_op(input: &HookInput, output: HookOutput) -> HookOutput {
     }
 }
 
-/// How long the hook waits for the app to greet it before it asks for an op
-/// snapshot. The same number the command gate gives the same mailbox
-/// ([`GATE_APP_DEADLINE`]): a loaded but live app has answered the gate inside
-/// it in production, and a wedged one costs the write under a second before the
-/// existing "unsnapshotted" fallback. The wait for the answer is separate and a
-/// full [`crate::desktop::instance::OP_RECORD_DEADLINE`]; a slow greeting never
-/// shortens it.
-#[cfg(target_os = "macos")]
 const OP_RECORD_REACH: Duration = GATE_APP_DEADLINE;
 
-/// The waits of one op-record ask.
-///
-/// The invariant they keep, with the app's half stated at
-/// `desktop::instance::answer`: the app counts its budget from an instant no
-/// later than the asker's send; the asker waits at least `answer_wait` after its
-/// send (the socket's read timeout, which starts when the write completes); so
-/// the app's deadline never falls after the asker has stopped waiting. `outer`
-/// is the one timer around reach and ask together, and is long enough that it
-/// cannot end the answer wait early: a send is only allowed within `reach` of
-/// the start ([`send_window_open`]), so `outer` ends no sooner than
-/// `answer_wait` plus the margin after any send.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OpRecordBudgets {
     reach: Duration,
@@ -4452,45 +4377,28 @@ struct OpRecordBudgets {
     outer: Duration,
 }
 
-#[cfg(target_os = "macos")]
 fn op_record_budgets(reach: Duration, answer_wait: Duration) -> OpRecordBudgets {
     OpRecordBudgets {
         reach,
         answer_wait,
-        // The margin `within_budget` adds to every wait on the app.
         outer: reach + answer_wait + Duration::from_millis(100),
     }
 }
 
-/// Whether a request may still be sent: only within `reach` of the start of
-/// the ask. A connect that blocks past it must not send afterwards, because the
-/// outer timer would then end the wait before a full answer budget after the
-/// send, and the app's deadline could fall after the hook gave up.
-#[cfg(target_os = "macos")]
 fn send_window_open(cutoff: std::time::Instant, now: std::time::Instant) -> bool {
     now < cutoff
 }
 
-/// Whether the hook's own total budget still holds the whole ask: reach, the
-/// answer wait and the margin.
-///
-/// `within_budget` clamps its wait to what is left of [`TOTAL_BUDGET`]
-/// ([`clamp_to_total`]), and no request field can tell the app. A clamped wait
-/// would end before a full budget after the send, so the app could capture state
-/// after the write began. A hook without the room does not ask. `elapsed` is how
-/// much of [`TOTAL_BUDGET`] is already spent.
-#[cfg(target_os = "macos")]
 fn op_record_wait_fits(elapsed: Duration, budgets: &OpRecordBudgets) -> bool {
     budgets.outer <= TOTAL_BUDGET.saturating_sub(elapsed)
 }
 
-#[cfg(target_os = "macos")]
 fn record_op_by_app(root: &str, input: &HookInput) -> OpRecordAttempt {
     let Some(dir) = scan_profile(root) else {
         return OpRecordAttempt {
             request_id: None,
             outcome: OpRecordOutcome::TransportFailed(
-                "no GitPulse app profile directory to record op snapshot".into(),
+                "no Waylode profile directory to record op snapshot".into(),
             ),
         };
     };
@@ -4500,26 +4408,15 @@ fn record_op_by_app(root: &str, input: &HookInput) -> OpRecordAttempt {
         input,
         op_record_budgets(
             OP_RECORD_REACH,
-            crate::desktop::instance::OP_RECORD_DEADLINE,
+            crate::control_plane_daemon::OP_RECORD_DEADLINE,
         ),
         STARTED.get().copied(),
     )
 }
 
-#[cfg(not(target_os = "macos"))]
-fn record_op_by_app(_root: &str, _input: &HookInput) -> OpRecordAttempt {
-    OpRecordAttempt {
-        request_id: None,
-        outcome: OpRecordOutcome::TransportFailed(
-            "app-side op recorder is unavailable off macOS".into(),
-        ),
-    }
-}
-
-/// [`record_op_by_app`] against the app that owns profile directory `dir`,
+/// [`record_op_by_app`] against `wayloded` in profile directory `dir`,
 /// within `budgets`. `started` is when this process began (`None` where nothing
 /// called [`start_deadline`]).
-#[cfg(target_os = "macos")]
 fn record_op_by_app_in(
     dir: PathBuf,
     root: &str,
@@ -4527,7 +4424,6 @@ fn record_op_by_app_in(
     budgets: OpRecordBudgets,
     started: Option<std::time::Instant>,
 ) -> OpRecordAttempt {
-    use crate::desktop::instance::{reach_owner, AskFailure, Request};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let request_id = mailbox_id("op");
@@ -4540,7 +4436,7 @@ fn record_op_by_app_in(
             "there was no time left to wait for a snapshot, so none was asked for".into(),
         ));
     }
-    let request = Request::RecordGitOp {
+    let request = crate::control_plane_daemon::ControlPlaneRequest::RecordGitOp {
         id: request_id.clone(),
         cwd: root.to_string(),
         command: input.command.clone(),
@@ -4549,37 +4445,46 @@ fn record_op_by_app_in(
     };
     let sent = std::sync::Arc::new(AtomicBool::new(false));
     let worker_sent = std::sync::Arc::clone(&sent);
-    // The one place the hook's wait is set. App start <= asker's send; the
-    // asker waits `answer_wait` after its send (the read timeout runs from the
-    // completed write, whatever the reach took); so the app's deadline cannot
-    // fall after the hook has stopped waiting. A send after `cutoff` is not made.
     let cutoff = std::time::Instant::now() + budgets.reach;
     let answer = within_budget(budgets.outer, move || {
-        let owner = reach_owner(&dir, budgets.reach)
-            .ok_or_else(|| AskFailure::not_sent("no GitPulse app is answering"))?;
+        let mut stream =
+            crate::control_plane_daemon::client::ensure_running(&dir, budgets.reach, false)
+                .map_err(|e| (false, e))?;
         if !send_window_open(cutoff, std::time::Instant::now()) {
-            return Err(AskFailure::not_sent(
-                "the app greeted too late to leave a full wait for its answer",
+            return Err((
+                false,
+                "wayloded greeted too late to leave a full wait for its answer".into(),
             ));
         }
-        owner.record_git_op(&request, budgets.answer_wait, &worker_sent)
+        let encoded =
+            serde_json::to_value(&request).map_err(|e| (false, format!("encode request: {e}")))?;
+        crate::local_ipc::write_json_line(&mut stream, &encoded).map_err(|e| (false, e))?;
+        worker_sent.store(true, Ordering::Release);
+        let raw = crate::local_ipc::read_json_line(
+            &mut stream,
+            crate::control_plane_daemon::MAX_FRAME_BYTES,
+            budgets.answer_wait,
+        )
+        .map_err(|e| (true, e))?;
+        let resp: crate::control_plane_daemon::ControlPlaneResponse = serde_json::from_slice(&raw)
+            .map_err(|e| (true, format!("malformed control-plane reply: {e}")))?;
+        if resp.ok {
+            Ok(resp.result.unwrap_or(Value::Null))
+        } else {
+            Err((
+                false,
+                resp.error
+                    .unwrap_or_else(|| "control-plane request refused".into()),
+            ))
+        }
     });
     attempt(classify_op_answer(answer, sent.load(Ordering::Acquire)))
 }
 
-/// Sorts what came back from the app into the one of three things that
-/// happened: never sent, answered (success, or a refusal, including the
-/// deadline one), or sent and not usably answered. Only the last is unknown.
-///
-/// `answer` is `None` when the hook's own wait ended first, and `sent` says
-/// whether the request had been completely written by then.
-#[cfg(target_os = "macos")]
 fn classify_op_answer(
-    answer: Option<Result<Value, crate::desktop::instance::AskFailure>>,
+    answer: Option<Result<Value, (bool, String)>>,
     sent: bool,
 ) -> OpRecordOutcome {
-    use crate::desktop::instance::Reached;
-
     match answer {
         Some(Ok(reply)) => {
             if reply
@@ -4592,23 +4497,20 @@ fn classify_op_answer(
                 let err = reply
                     .get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("app-side op snapshot failed")
+                    .unwrap_or("daemon-side op snapshot failed")
                     .to_string();
                 OpRecordOutcome::FailedAlreadyLogged(err)
             }
         }
-        Some(Err(failure)) => match failure.reached {
-            Reached::NotSent | Reached::Refused => OpRecordOutcome::TransportFailed(failure.why),
-            Reached::SentUnanswered => OpRecordOutcome::Unknown(format!(
-                "the request was sent and the app gave no usable answer: {}",
-                failure.why
-            )),
-        },
+        Some(Err((false, why))) => OpRecordOutcome::TransportFailed(why),
+        Some(Err((true, why))) => OpRecordOutcome::Unknown(format!(
+            "the request was sent and wayloded gave no usable answer: {why}"
+        )),
         None if sent => OpRecordOutcome::Unknown(
-            "the request was sent and the app missed its op-snapshot deadline".into(),
+            "the request was sent and wayloded missed its op-snapshot deadline".into(),
         ),
         None => OpRecordOutcome::TransportFailed(
-            "the app was not reached before its op-snapshot deadline".into(),
+            "wayloded was not reached before its op-snapshot deadline".into(),
         ),
     }
 }
@@ -5450,12 +5352,10 @@ fn run_session_brief_with(
 }
 
 /// Reports an agent's authoritative `conversationId` and `artifactDirectoryPath`
-/// back to the owning GitPulse PTY session (`GITPULSE_SESSION_ID`) so multi-tab
-/// Antigravity / Claude sessions bind exact resume IDs and companion plan panes.
-#[cfg(target_os = "macos")]
+/// back to `wayloded` for the owning PTY session (`WAYLODE_SESSION_ID` /
+/// `GITPULSE_SESSION_ID`) so multi-tab Antigravity / Claude sessions bind exact
+/// resume IDs and companion plan panes on all platforms.
 fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
-    use crate::desktop::instance::{reach_owner, Request};
-
     let Some(terminal_id) = session_env() else {
         return;
     };
@@ -5480,29 +5380,24 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
         "claude"
     };
     let artifact_dir = (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.clone());
-    let request = Request::AgentSessionMeta {
+    let request = crate::control_plane_daemon::ControlPlaneRequest::AgentSessionMeta {
         terminal_id,
         agent: agent.to_string(),
         conversation_id: input.session_id.clone(),
         artifact_dir,
     };
     let _ = within_budget(Duration::from_millis(300), move || {
-        if let Some(owner) = reach_owner(&dir, Duration::from_millis(250)) {
-            let _ = owner.forward(&request);
-        }
+        let _ = crate::control_plane_daemon::client::send_request_at(
+            &dir,
+            &request,
+            Duration::from_millis(250),
+            false,
+        );
     });
 }
 
-#[cfg(not(target_os = "macos"))]
-fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
-
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
 /// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -5510,8 +5405,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -5533,8 +5426,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -5593,10 +5484,7 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
     }
 }
 
-#[cfg(target_os = "macos")]
 fn report_agent_touched_file(input: &HookInput) {
-    use crate::desktop::instance::{reach_owner, Request};
-
     let Some(terminal_id) = session_env() else {
         return;
     };
@@ -5609,7 +5497,7 @@ fn report_agent_touched_file(input: &HookInput) {
     let Some(dir) = scan_profile(&report.repo) else {
         return;
     };
-    let request = Request::AgentTouchedFile {
+    let request = crate::control_plane_daemon::ControlPlaneRequest::AgentTouchedFile {
         terminal_id,
         repo: report.repo,
         path: report.path,
@@ -5619,14 +5507,14 @@ fn report_agent_touched_file(input: &HookInput) {
         return;
     }
     let _ = within_budget(Duration::from_millis(250), move || {
-        if let Some(owner) = reach_owner(&dir, Duration::from_millis(200)) {
-            let _ = owner.forward(&request);
-        }
+        let _ = crate::control_plane_daemon::client::send_request_at(
+            &dir,
+            &request,
+            Duration::from_millis(200),
+            false,
+        );
     });
 }
-
-#[cfg(not(target_os = "macos"))]
-fn report_agent_touched_file(_input: &HookInput) {}
 
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 

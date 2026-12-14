@@ -1022,12 +1022,10 @@ fn gitpulse_state_nested_repos_and_symlinked_ignores_are_counted_not_captured() 
     assert_eq!(names, vec!["tracked.txt".to_string()]);
 }
 
-// ── the app handler and the mailbox ──────────────────────────────────────────
+// ── the control-plane handler and daemon IPC ─────────────────────────────────
 
-// The handler and its requests exist on macOS only (`desktop::instance`).
-#[cfg(target_os = "macos")]
-fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
-    crate::desktop::instance::Request::RecordTurnCheckpoint {
+fn request(root: &Path, event: &str) -> crate::control_plane_daemon::ControlPlaneRequest {
+    crate::control_plane_daemon::ControlPlaneRequest::RecordTurnCheckpoint {
         id: "turn-test-1".into(),
         cwd: root.to_str().unwrap().into(),
         session_id: Some("sess-9".into()),
@@ -1038,19 +1036,38 @@ fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
 
 /// The handler with the setting on, without reading the developer's real
 /// `tools.json`.
-#[cfg(target_os = "macos")]
-fn serve_on(request: &crate::desktop::instance::Request) -> Result<serde_json::Value, String> {
-    serve_turn_checkpoint_with(request, &|| true)
+fn serve_on(
+    request: &crate::control_plane_daemon::ControlPlaneRequest,
+) -> Result<serde_json::Value, String> {
+    let crate::control_plane_daemon::ControlPlaneRequest::RecordTurnCheckpoint {
+        cwd,
+        session_id,
+        event,
+        label,
+        ..
+    } = request
+    else {
+        return Err("expected RecordTurnCheckpoint".into());
+    };
+    serve_turn_checkpoint_fields_with(cwd, session_id.as_deref(), event, label.as_deref(), &|| {
+        true
+    })
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_app_refuses_to_capture_when_the_setting_is_off() {
     let dir = init();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::write(root.join("new.txt"), "n\n").unwrap();
     for event in ["turn_start", "turn_end"] {
-        let reply = serve_turn_checkpoint_with(&request(&root, event), &|| false).unwrap();
+        let reply = serve_turn_checkpoint_fields_with(
+            root.to_str().unwrap(),
+            Some("sess-9"),
+            event,
+            Some("a label"),
+            &|| false,
+        )
+        .unwrap();
         assert_eq!(reply["outcome"], "skipped", "{reply}");
         assert!(
             reply["reason"]
@@ -1076,17 +1093,22 @@ fn the_app_refuses_to_capture_when_the_setting_is_off() {
     // `skipped` for being off, not failed for being unreadable by git.
     let nowhere = tempfile::TempDir::new().unwrap();
     let nowhere_root = std::fs::canonicalize(nowhere.path()).unwrap();
-    let reply =
-        serve_turn_checkpoint_with(&request(&nowhere_root, "turn_start"), &|| false).unwrap();
+    let reply = serve_turn_checkpoint_fields_with(
+        nowhere_root.to_str().unwrap(),
+        Some("sess-9"),
+        "turn_start",
+        Some("a label"),
+        &|| false,
+    )
+    .unwrap();
     assert_eq!(reply["outcome"], "skipped");
     assert!(reply["reason"].as_str().unwrap().contains("are off"));
 
     // The same request with the setting on is served.
-    let reply = serve_turn_checkpoint_with(&request(&root, "turn_start"), &|| true).unwrap();
+    let reply = serve_on(&request(&root, "turn_start")).unwrap();
     assert_eq!(reply["outcome"], "captured", "{reply}");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn every_attempt_that_reaches_the_app_leaves_one_ledger_row_with_its_outcome() {
     let dir = init();
@@ -1143,14 +1165,13 @@ fn every_attempt_that_reaches_the_app_leaves_one_ledger_row_with_its_outcome() {
         .contains("unborn"));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn an_unknown_event_is_refused_by_the_handler() {
     let dir = init();
     assert!(serve_on(&request(dir.path(), "turn_middle")).is_err());
     assert!(request(dir.path(), "turn_middle").validate().is_err());
     assert!(request(dir.path(), "turn_end").validate().is_ok());
-    let relative = crate::desktop::instance::Request::RecordTurnCheckpoint {
+    let relative = crate::control_plane_daemon::ControlPlaneRequest::RecordTurnCheckpoint {
         id: "x".into(),
         cwd: "relative/path".into(),
         session_id: None,
@@ -1158,7 +1179,7 @@ fn an_unknown_event_is_refused_by_the_handler() {
         label: None,
     };
     assert!(relative.validate().is_err());
-    let oversized = crate::desktop::instance::Request::RecordTurnCheckpoint {
+    let oversized = crate::control_plane_daemon::ControlPlaneRequest::RecordTurnCheckpoint {
         id: "x".into(),
         cwd: dir.path().to_str().unwrap().into(),
         session_id: None,
@@ -1168,94 +1189,54 @@ fn an_unknown_event_is_refused_by_the_handler() {
     assert!(oversized.validate().is_err());
 }
 
-#[cfg(target_os = "macos")]
 mod mailbox {
     use super::*;
-    use crate::desktop::instance::{claim, reach_owner, Claim, SOCKET_FILE};
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
+    use crate::control_plane_daemon::{ControlPlaneDaemon, DaemonConfig, StartOutcome};
 
-    fn primary(profile: &Path) -> crate::desktop::instance::Primary {
-        match claim(profile, Duration::from_secs(2)) {
-            Claim::Primary(primary) => primary,
-            _ => panic!("expected to own the mailbox"),
+    fn start_daemon(profile: &Path) -> ControlPlaneDaemon {
+        std::fs::write(
+            profile.join("tools.json"),
+            r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#,
+        )
+        .unwrap();
+        match ControlPlaneDaemon::start(DaemonConfig {
+            config_dir: profile.to_path_buf(),
+            idle_exit: None,
+            connect_ptyd: false,
+        })
+        .expect("start control-plane daemon")
+        {
+            StartOutcome::Started(daemon) => daemon,
+            StartOutcome::AlreadyOwned => panic!("expected to own the control-plane daemon"),
         }
     }
 
     #[test]
     fn the_owner_answers_a_request_on_its_connection_and_coalesces_a_second() {
         let profile = tempfile::tempdir().unwrap();
-        let owner = primary(profile.path());
-        owner.attach_turn_checkpointer(Arc::new(serve_on));
+        let _daemon = start_daemon(profile.path());
         let dir = init();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let reply = reach_owner(profile.path(), Duration::from_secs(2))
-            .expect("owner")
-            .record_turn_checkpoint(&request(&root, "turn_start"), Duration::from_secs(30))
-            .unwrap();
+        let reply = crate::control_plane_daemon::client::send_request_at(
+            profile.path(),
+            &request(&root, "turn_start"),
+            Duration::from_secs(30),
+            false,
+        )
+        .unwrap();
         assert_eq!(reply["outcome"], "captured", "{reply}");
 
         let held = CaptureGuard::try_acquire(&root).unwrap();
-        let reply = reach_owner(profile.path(), Duration::from_secs(2))
-            .expect("owner")
-            .record_turn_checkpoint(&request(&root, "turn_end"), Duration::from_secs(30))
-            .unwrap();
+        let reply = crate::control_plane_daemon::client::send_request_at(
+            profile.path(),
+            &request(&root, "turn_end"),
+            Duration::from_secs(30),
+            false,
+        )
+        .unwrap();
         assert_eq!(reply["outcome"], "coalesced", "{reply}");
         drop(held);
         assert_eq!(refs_under(dir.path(), TURN_REF_PREFIX).len(), 1);
-    }
-
-    #[test]
-    fn an_owner_without_the_sink_refuses_cleanly() {
-        let profile = tempfile::tempdir().unwrap();
-        let _owner = primary(profile.path());
-        let dir = init();
-        let started = std::time::Instant::now();
-        let err = reach_owner(profile.path(), Duration::from_secs(2))
-            .expect("owner")
-            .record_turn_checkpoint(&request(dir.path(), "turn_start"), Duration::from_secs(10))
-            .unwrap_err();
-        assert!(err.contains("not attached"), "{err}");
-        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(5)));
-    }
-
-    /// The other mixed-version direction: an owner that does not know the
-    /// request's `kind` (an older app) refuses the frame with an answer, does
-    /// not hang, and keeps serving what it does know.
-    #[test]
-    fn an_owner_that_does_not_know_the_kind_refuses_without_hanging_or_dying() {
-        let profile = tempfile::tempdir().unwrap();
-        let owner = primary(profile.path());
-        owner.attach_turn_checkpointer(Arc::new(serve_on));
-        let mut stream = UnixStream::connect(profile.path().join(SOCKET_FILE)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut hello = String::new();
-        reader.read_line(&mut hello).unwrap();
-        let version = serde_json::from_str::<serde_json::Value>(&hello).unwrap()["v"].clone();
-        let frame = serde_json::json!({
-            "v": version,
-            "request": {"kind": "record_turn_checkpoint_from_the_future", "id": "x"}
-        });
-        writeln!(stream, "{frame}").unwrap();
-        let mut ack = String::new();
-        reader.read_line(&mut ack).unwrap();
-        let ack: serde_json::Value = serde_json::from_str(&ack).unwrap();
-        assert_eq!(ack["accepted"], false, "{ack}");
-        assert!(ack["reason"]
-            .as_str()
-            .unwrap()
-            .contains("malformed request"));
-
-        let dir = init();
-        let reply = reach_owner(profile.path(), Duration::from_secs(2))
-            .expect("the owner survives")
-            .record_turn_checkpoint(&request(dir.path(), "turn_start"), Duration::from_secs(30))
-            .unwrap();
-        assert_eq!(reply["outcome"], "captured");
     }
 }
 

@@ -5605,61 +5605,7 @@ fn resolve_orchestrate_context_by(
 fn ask_app_to_orchestrate(
     call: crate::terminal::orchestrate::OrchestrateCall,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = crate::browser::profile_dir()
-            .ok_or("Waylode's profile directory is unknown (no HOME)")?;
-        if let Some(owner) =
-            crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
-        {
-            let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let req_id = format!("mcp-{}-{seq}", std::process::id());
-            return owner.orchestrate(&req_id, call);
-        }
-        #[cfg(not(test))]
-        {
-            if matches!(
-                call,
-                crate::terminal::orchestrate::OrchestrateCall::OpenFile { .. }
-            ) {
-                return Err(
-                    "Waylode desktop window is not running, so the split-pane file viewer cannot open"
-                        .to_string(),
-                );
-            }
-            static HEADLESS_SESSIONS: std::sync::OnceLock<
-                Result<crate::terminal::TerminalSessions, String>,
-            > = std::sync::OnceLock::new();
-            let sessions = HEADLESS_SESSIONS.get_or_init(|| {
-                let s = crate::terminal::TerminalSessions::from_settings();
-                s.connect_host()?;
-                Ok(s)
-            });
-            let state = sessions.as_ref().map_err(Clone::clone)?;
-            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
-            let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
-            crate::terminal::orchestrate::execute_with_shell_reads(
-                state,
-                &ui,
-                call,
-                allow_shell_reads,
-            )
-        }
-        #[cfg(test)]
-        {
-            let _ = call;
-            Err("Waylode is not running, so there is no terminal orchestrator to reach".to_string())
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
-    }
+    crate::control_plane_daemon::client::terminal_orchestrate("mcp", call)
 }
 
 /// The prefix this server lists its own tools under.
@@ -7349,23 +7295,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_awake_status" => {
             let a: AwakeStatusArgs = parse(name, arguments)?;
             let _ = a.repo_path;
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(dir) = crate::browser::profile_dir() {
-                    if let Some(owner) = crate::desktop::instance::reach_owner(
-                        &dir,
-                        std::time::Duration::from_secs(1),
-                    ) {
-                        let req = crate::desktop::instance::Request::AwakeStatus {
-                            id: format!("mcp-awake-status-{}", std::process::id()),
-                        };
-                        if let Ok(snap) =
-                            owner.awake_status(&req, std::time::Duration::from_secs(5))
-                        {
-                            return Ok(snap);
-                        }
-                    }
-                }
+            let req = crate::control_plane_daemon::ControlPlaneRequest::AwakeStatus {
+                id: crate::control_plane_daemon::client::next_request_id("mcp-awake-status"),
+            };
+            if let Ok(snap) = crate::control_plane_daemon::client::send_request(
+                &req,
+                std::time::Duration::from_secs(5),
+            ) {
+                return Ok(snap);
             }
             serde_json::to_value(crate::desktop::awake::status_from_disk())
                 .map_err(|e| format!("Failed to serialize Keep Awake status: {e}"))
@@ -7373,27 +7310,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_awake_session" => {
             let a: AwakeSessionArgs = parse(name, arguments)?;
             let _ = a.repo_path;
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (a.action, a.duration_secs, a.auto_agents, a.screen_awake);
-                Err("Keep Awake session control is available on macOS only for now".to_string())
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let dir = crate::browser::profile_dir()
-                    .ok_or("Waylode's profile directory is unknown (no HOME)")?;
-                let owner =
-                    crate::desktop::instance::reach_owner(&dir, std::time::Duration::from_secs(2))
-                        .ok_or("Waylode is not running, so there is no Keep Awake session host")?;
-                let req = crate::desktop::instance::Request::AwakeSession {
-                    id: format!("mcp-awake-session-{}", std::process::id()),
-                    action: a.action,
-                    duration_secs: a.duration_secs,
-                    auto_agents: a.auto_agents,
-                    screen_awake: a.screen_awake,
-                };
-                owner.awake_session(&req, std::time::Duration::from_secs(25))
-            }
+            let req = crate::control_plane_daemon::ControlPlaneRequest::AwakeSession {
+                id: crate::control_plane_daemon::client::next_request_id("mcp-awake-session"),
+                action: a.action,
+                duration_secs: a.duration_secs,
+                auto_agents: a.auto_agents,
+                screen_awake: a.screen_awake,
+            };
+            crate::control_plane_daemon::client::send_request(
+                &req,
+                std::time::Duration::from_secs(25),
+            )
         }
         _ => Err(format!("Unknown tool: {requested}")),
     }

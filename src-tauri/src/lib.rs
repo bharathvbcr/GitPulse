@@ -25,6 +25,7 @@ pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod control_plane_daemon;
 pub(crate) mod coverage_toolchain;
 pub mod daemon;
 pub mod daemon_lock;
@@ -60,6 +61,7 @@ pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
 pub mod listeners;
+pub mod local_ipc;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
@@ -246,6 +248,90 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
     matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
         || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
 }
+/// Attaches Waylode Desktop as a live UI event sink on `wayloded`'s local
+/// control-plane daemon, auto-starting `wayloded --control-plane` on demand
+/// when absent. Control-plane logic (A2A delivery, terminal orchestration,
+/// approval brokering, hooks) lives in `wayloded`; Desktop only receives
+/// UI-specific events (tab focus, split-pane open, file-follow, browser dock).
+#[cfg(feature = "gui")]
+fn start_control_plane_ui_client(app: &tauri::AppHandle) {
+    use tauri::{Emitter as _, Manager as _};
+    let Some(config_dir) = control_plane_daemon::client::default_config_dir() else {
+        log::warn!(
+            target: "control_plane",
+            "no per-user config directory; Desktop is not attached to wayloded"
+        );
+        return;
+    };
+    let handle = app.clone();
+    match control_plane_daemon::client::attach_ui_client(config_dir, true, move |event| {
+        let app_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || match event {
+            control_plane_daemon::UiEvent::PeerInbox { payload } => {
+                let _ = app_handle.emit(desktop::PEER_INBOX_EVENT, payload);
+            }
+            control_plane_daemon::UiEvent::AgentKickoff { payload } => {
+                let _ = desktop::deliver_to_main(
+                    &app_handle,
+                    desktop::AGENT_KICKOFF_EVENT,
+                    payload,
+                    false,
+                );
+            }
+            control_plane_daemon::UiEvent::TerminalChildSpawned { payload } => {
+                let _ = desktop::deliver_to_main(
+                    &app_handle,
+                    terminal::orchestrate::CHILD_SPAWNED_EVENT,
+                    payload,
+                    false,
+                );
+            }
+            control_plane_daemon::UiEvent::TerminalChildClosed { payload } => {
+                let _ = desktop::deliver_to_main(
+                    &app_handle,
+                    terminal::orchestrate::CHILD_CLOSED_EVENT,
+                    payload,
+                    false,
+                );
+            }
+            control_plane_daemon::UiEvent::TerminalOpenFileRequest { payload } => {
+                let _ = app_handle.emit(terminal::orchestrate::OPEN_FILE_REQUEST_EVENT, payload);
+            }
+            control_plane_daemon::UiEvent::AgentSessionMeta { payload } => {
+                let sessions = app_handle.state::<terminal::TerminalSessions>();
+                sessions.record_agent_meta(
+                    &payload.id,
+                    terminal::AgentSessionMeta {
+                        agent: payload.agent.clone(),
+                        conversation_id: payload.conversation_id.clone(),
+                        artifact_dir: payload.artifact_dir.clone(),
+                    },
+                );
+                sessions.session_ledger().emit_view(&app_handle);
+                let _ = app_handle.emit(terminal::AGENT_META_EVENT, payload);
+            }
+            control_plane_daemon::UiEvent::AgentTouchedFile { payload } => {
+                let _ = app_handle.emit(terminal::AGENT_TOUCHED_FILE_EVENT, payload);
+            }
+            control_plane_daemon::UiEvent::Browse { repo, url } => {
+                let req = browser::BrowseRequest { repo, url };
+                let _ = desktop::deliver_to_main(&app_handle, browser::BROWSE_EVENT, req, true);
+            }
+            control_plane_daemon::UiEvent::Ping => {}
+        });
+    }) {
+        Ok(ui_client) => {
+            app.manage(ui_client);
+        }
+        Err(error) => {
+            log::warn!(
+                target: "control_plane",
+                "Desktop UI client failed to attach to wayloded: {error}"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -658,6 +744,9 @@ pub fn run() {
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            // Attach Desktop as a UI event client on `wayloded`'s unified
+            // cross-platform local control-plane daemon (auto-starting it if absent).
+            start_control_plane_ui_client(app.handle());
             Ok(())
         })
         .on_menu_event(|app, event| {

@@ -6838,24 +6838,14 @@ impl GitWriter {
         }
     }
 
-    /// Handles [`crate::desktop::instance::Request::RecordGitOp`] inside the
-    /// primary desktop process. Snapshot failures append `"unsnapshotted"` to
-    /// the ledger and return `snapshotted: false` so the hook never stays silent.
-    ///
-    /// `not_after_send` is an instant no later than the asker's send (the
-    /// mailbox takes it before greeting the asker). The asker waits a full
-    /// [`crate::desktop::instance::OP_RECORD_DEADLINE`] after its send, so the
-    /// same budget counted from this instant ends no later than the asker's
-    /// wait does: app start <= asker's send, asker waits >= budget after send,
-    /// so the app's deadline never falls after the asker gave up. A refusal for a passed deadline is
-    /// logged like any other failure (under the request's id), which is also
-    /// what settles the hook's "unknown" row for the same write.
-    #[cfg(target_os = "macos")]
+    /// Handles [`crate::control_plane_daemon::ControlPlaneRequest::RecordGitOp`]
+    /// inside `wayloded`. Snapshot failures append `"unsnapshotted"` to the
+    /// ledger and return `snapshotted: false` so the hook never stays silent.
     pub fn serve_op_record(
-        request: &crate::desktop::instance::Request,
+        request: &crate::control_plane_daemon::ControlPlaneRequest,
         not_after_send: Instant,
     ) -> Result<serde_json::Value, String> {
-        let crate::desktop::instance::Request::RecordGitOp {
+        let crate::control_plane_daemon::ControlPlaneRequest::RecordGitOp {
             id,
             cwd,
             command,
@@ -6872,29 +6862,7 @@ impl GitWriter {
             session_id.as_deref(),
             task_id.as_deref(),
             not_after_send,
-            crate::desktop::instance::OP_RECORD_DEADLINE,
-        )
-    }
-
-    /// Non-macOS entrypoint for op-record snapshot handling (delegates to
-    /// [`Self::serve_op_record_fields`] with the 2s default op-record budget).
-    #[cfg(not(target_os = "macos"))]
-    pub fn serve_op_record(
-        id: &str,
-        cwd: &str,
-        command: &str,
-        session_id: Option<&str>,
-        task_id: Option<&str>,
-        not_after_send: Instant,
-    ) -> Result<serde_json::Value, String> {
-        Self::serve_op_record_fields(
-            id,
-            cwd,
-            command,
-            session_id,
-            task_id,
-            not_after_send,
-            Duration::from_secs(2),
+            crate::control_plane_daemon::OP_RECORD_DEADLINE,
         )
     }
 }
@@ -12460,11 +12428,10 @@ mod bound_to_checked_state {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn serve_op_record_answers_snapshotted_when_only_the_prune_failed() {
         let (_dir, repo) = repo_with_unprunable_expired_snapshot();
-        let request = crate::desktop::instance::Request::RecordGitOp {
+        let request = crate::control_plane_daemon::ControlPlaneRequest::RecordGitOp {
             id: "op-1".to_string(),
             cwd: repo.clone(),
             command: "git reset --hard HEAD".to_string(),
@@ -13167,8 +13134,7 @@ mod adv_tests;
 #[path = "git_writer_adv_l1_tests.rs"]
 mod adv_l1_tests;
 
-// Every case builds a `desktop::instance::Request`, which exists on macOS only.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "git_writer_op_deadline_tests.rs"]
 mod op_deadline_tests;
 

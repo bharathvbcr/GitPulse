@@ -30,7 +30,7 @@ fn probe() -> (
     Arc<AtomicBool>,
     impl FnOnce(
             PathBuf,
-            crate::desktop::instance::Request,
+            crate::control_plane_daemon::ControlPlaneRequest,
             Duration,
         ) -> Result<serde_json::Value, String>
         + Send
@@ -42,7 +42,7 @@ fn probe() -> (
         flag.store(true, Ordering::SeqCst);
         assert!(matches!(
             request,
-            crate::desktop::instance::Request::RecordTurnCheckpoint { .. }
+            crate::control_plane_daemon::ControlPlaneRequest::RecordTurnCheckpoint { .. }
         ));
         Ok(serde_json::json!({"outcome": "captured"}))
     })
@@ -125,7 +125,7 @@ fn an_owner_that_does_not_know_the_request_reads_as_not_captured() {
     );
     assert_eq!(
         outcome,
-        Outcome::NotCaptured("not captured: app does not support checkpoints".into())
+        Outcome::NotCaptured("not captured: daemon does not support checkpoints".into())
     );
 }
 
@@ -168,7 +168,7 @@ struct Wired {
     _env: crate::test_support::env::EnvBinding<'static>,
     _home: tempfile::TempDir,
     _profile: tempfile::TempDir,
-    _owner: crate::desktop::instance::Primary,
+    _daemon: crate::control_plane_daemon::ControlPlaneDaemon,
     _registered: Box<dyn std::any::Any>,
     _repo_dir: tempfile::TempDir,
     repo: PathBuf,
@@ -218,23 +218,25 @@ fn wired(enabled: bool, trusted: bool) -> Wired {
         format!(r#"{{"version":1,"turn_checkpoints":{{"enabled":{enabled}}}}}"#),
     )
     .unwrap();
-    let crate::desktop::instance::Claim::Primary(owner) =
-        crate::desktop::instance::claim(profile.path(), Duration::from_secs(2))
+    let crate::control_plane_daemon::StartOutcome::Started(daemon) =
+        crate::control_plane_daemon::ControlPlaneDaemon::start(
+            crate::control_plane_daemon::DaemonConfig {
+                config_dir: profile.path().to_path_buf(),
+                idle_exit: None,
+                connect_ptyd: false,
+            },
+        )
+        .expect("start control-plane daemon")
     else {
-        panic!("expected to own the mailbox");
+        panic!("expected to own the control-plane daemon");
     };
-    // The app's own setting read is injected: this fixture's `tools.json` is
-    // the hook's, and the developer's real one must not be consulted.
-    owner.attach_turn_checkpointer(std::sync::Arc::new(|request| {
-        crate::engine::turn_checkpoint::serve_turn_checkpoint_with(request, &|| true)
-    }));
     let registered: Box<dyn std::any::Any> =
         Box::new(super::super::test_apps::register(&repo, profile.path()));
     Wired {
         _env: env,
         _home: home,
         _profile: profile,
-        _owner: owner,
+        _daemon: daemon,
         _registered: registered,
         _repo_dir: repo_dir,
         repo,

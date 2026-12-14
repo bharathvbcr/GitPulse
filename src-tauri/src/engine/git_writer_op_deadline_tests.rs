@@ -381,8 +381,8 @@ fn a_second_request_that_waited_out_the_first_is_refused_while_the_first_stands(
     assert_eq!(detail(&rows[0])["request_id"], "op-first");
 }
 
-fn request(id: &str, cwd: &str) -> crate::desktop::instance::Request {
-    crate::desktop::instance::Request::RecordGitOp {
+fn request(id: &str, cwd: &str) -> crate::control_plane_daemon::ControlPlaneRequest {
+    crate::control_plane_daemon::ControlPlaneRequest::RecordGitOp {
         id: id.to_string(),
         cwd: cwd.to_string(),
         command: "git reset --hard HEAD".to_string(),
@@ -395,7 +395,7 @@ fn request(id: &str, cwd: &str) -> crate::desktop::instance::Request {
 fn serving_a_request_received_too_long_ago_answers_the_deadline_and_logs_it_under_the_id() {
     let (_dir, repo) = repo();
     let received = Instant::now()
-        .checked_sub(crate::desktop::instance::OP_RECORD_DEADLINE + Duration::from_secs(1))
+        .checked_sub(crate::control_plane_daemon::OP_RECORD_DEADLINE + Duration::from_secs(1))
         .expect("the host has been up longer than the op-snapshot budget");
 
     let answer = GitWriter::serve_op_record(&request("op-6", &repo), received).expect("served");

@@ -554,43 +554,34 @@ pub(crate) fn insights_document_from_facets(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn ask_app_facets(repo: &str) -> Result<crate::insights::AppFacets, String> {
-    let profile = crate::browser::profile_dir()
-        .ok_or_else(|| "no profile directory to find the app in".to_string())?;
-    ask_app_facets_in(&profile, repo, std::time::Duration::from_secs(2))
+    let config_dir = crate::browser::profile_dir()
+        .ok_or_else(|| "no profile directory to find wayloded in".to_string())?;
+    ask_app_facets_in(&config_dir, repo, std::time::Duration::from_secs(2))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ask_app_facets(_repo: &str) -> Result<crate::insights::AppFacets, String> {
-    Err("only the macOS app answers an insights read".into())
-}
-
-#[cfg(target_os = "macos")]
 fn ask_app_facets_in(
-    profile: &std::path::Path,
+    config_dir: &std::path::Path,
     repo: &str,
     deadline: std::time::Duration,
 ) -> Result<crate::insights::AppFacets, String> {
-    use crate::desktop::instance::{reach_owner, Request};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
-    let owner =
-        reach_owner(profile, deadline).ok_or_else(|| "no GitPulse is answering".to_string())?;
-    let seq = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
-    let request = Request::InsightsRead {
-        id: format!("mcp-insights-{}-{seq}", std::process::id()),
+    let request = crate::control_plane_daemon::ControlPlaneRequest::InsightsRead {
+        id: crate::control_plane_daemon::client::next_request_id("mcp-insights"),
         repo: repo.to_string(),
     };
-    let answer = owner.insights(&request, deadline)?;
+    let answer = crate::control_plane_daemon::client::send_request_at(
+        config_dir,
+        &request,
+        deadline,
+        !cfg!(test),
+    )?;
     let facets: crate::insights::AppFacets = serde_json::from_value(answer)
         .map_err(|error| format!("the answer is malformed: {error}"))?;
     let asked_about =
         std::fs::canonicalize(repo).map_err(|error| format!("cannot resolve {repo}: {error}"))?;
     if std::path::Path::new(&facets.repo) != asked_about {
         return Err(format!(
-            "the app answered about {}, not {}",
+            "the control plane answered about {}, not {}",
             facets.repo,
             asked_about.display()
         ));
@@ -598,7 +589,7 @@ fn ask_app_facets_in(
     let max_age_ms = 2 * crate::insights::APP_FACETS_TTL.as_millis() as u64;
     if facets.age_ms > max_age_ms {
         return Err(format!(
-            "the app's answer is {} ms old; {max_age_ms} is the most believed",
+            "the control plane's answer is {} ms old; {max_age_ms} is the most believed",
             facets.age_ms
         ));
     }

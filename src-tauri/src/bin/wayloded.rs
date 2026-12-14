@@ -77,14 +77,19 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_REPOS: usize = 32;
 
 const USAGE: &str = "\
-wayloded — Waylode attribution and remote relay daemon
+wayloded — Waylode local control-plane, attribution, and remote relay daemon
 
 USAGE:
     wayloded [OPTIONS] <REPO>...
+    wayloded --control-plane [--config-dir <DIR>] [--idle-exit-ms <MS>]
     wayloded --relay [--once] [--config-dir <DIR>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
+With --control-plane, hosts the unified local control-plane IPC endpoint
+(control-plane.sock / Windows Named Pipe) and ApprovalBrokerServer under
+control-plane.lock, serving A2A delivery, terminal orchestration, hook helpers,
+and human-issuance verification for waylode, waylode-mcp, and waylode-hook.
 With --relay, runs the outbound-only paid remote-control sidecar using its own
 single-owner lock (wayloded-relay.lock), reading workspace_registry and
 repository_trust dynamically. On the free tier or when remote_control opt-in is
@@ -95,12 +100,14 @@ ARGS:
     <REPO>...   Absolute paths to git repositories (at most 32; catch-up mode)
 
 OPTIONS:
-    --interval <SECS>   Seconds between cycles (default 300, min 15, max 86400)
-    --once              Run one cycle (or relay preflight check) and exit
-    --relay             Run in outbound-only remote control relay mode (paid opt-in)
-    --config-dir <DIR>  Absolute config directory override for --relay mode
-    --version           Print version and exit
-    --help              Print this message
+    --interval <SECS>      Seconds between cycles (default 300, min 15, max 86400)
+    --once                 Run one cycle (or relay preflight check) and exit
+    --control-plane        Run the unified local control-plane daemon
+    --idle-exit-ms <MS>    Idle timeout in milliseconds for --control-plane (0 disables)
+    --relay                Run in outbound-only remote control relay mode (paid opt-in)
+    --config-dir <DIR>     Absolute config directory override for --control-plane or --relay
+    --version              Print version and exit
+    --help                 Print this message
 
 OUTPUT:
     One NDJSON object per repository per cycle on stdout:
@@ -164,10 +171,17 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct ControlPlaneCliConfig {
+    config_dir: Option<std::path::PathBuf>,
+    idle_exit_ms: Option<u64>,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
+    ControlPlane(ControlPlaneCliConfig),
     Relay(RelayCliConfig),
     Help,
     Version,
@@ -182,6 +196,8 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval = DEFAULT_INTERVAL;
     let mut interval_set = false;
     let mut once = false;
+    let mut control_plane = false;
+    let mut idle_exit_ms: Option<u64> = None;
     let mut relay = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
@@ -191,6 +207,19 @@ fn parse(argv: &[String]) -> Parsed {
             "--help" | "-h" => return Parsed::Help,
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
+            "--control-plane" => control_plane = true,
+            "--idle-exit-ms" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--idle-exit-ms needs a number of milliseconds".into());
+                };
+                let Ok(ms) = raw.parse::<u64>() else {
+                    return Parsed::Error(format!(
+                        "--idle-exit-ms: {raw:?} is not a number of milliseconds"
+                    ));
+                };
+                idle_exit_ms = Some(ms);
+                i += 1;
+            }
             "--relay" => relay = true,
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
@@ -238,6 +267,30 @@ fn parse(argv: &[String]) -> Parsed {
         i += 1;
     }
 
+    if control_plane && relay {
+        return Parsed::Error("--control-plane cannot be combined with --relay".into());
+    }
+
+    if control_plane {
+        if !repos.is_empty() {
+            return Parsed::Error("--control-plane does not accept <REPO> arguments".into());
+        }
+        if interval_set {
+            return Parsed::Error("--interval cannot be combined with --control-plane".into());
+        }
+        if once {
+            return Parsed::Error("--once cannot be combined with --control-plane".into());
+        }
+        return Parsed::ControlPlane(ControlPlaneCliConfig {
+            config_dir,
+            idle_exit_ms,
+        });
+    }
+
+    if idle_exit_ms.is_some() {
+        return Parsed::Error("--idle-exit-ms is only valid with --control-plane".into());
+    }
+
     if relay {
         if !repos.is_empty() {
             return Parsed::Error(
@@ -252,7 +305,7 @@ fn parse(argv: &[String]) -> Parsed {
     }
 
     if config_dir.is_some() {
-        return Parsed::Error("--config-dir is only valid with --relay".into());
+        return Parsed::Error("--config-dir is only valid with --control-plane or --relay".into());
     }
 
     if repos.is_empty() {
@@ -489,6 +542,45 @@ fn main() {
         Parsed::Error(reason) => {
             log::error!(target: "wayloded", "{reason}; run wayloded --help for usage");
             waylode_lib::procguard::exit(2);
+        }
+        Parsed::ControlPlane(cp_cfg) => {
+            let config_dir = match cp_cfg
+                .config_dir
+                .or_else(waylode_lib::control_plane_daemon::client::default_config_dir)
+            {
+                Some(dir) => dir,
+                None => {
+                    log::error!(
+                        target: "wayloded",
+                        "application config directory unavailable; cannot start --control-plane"
+                    );
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            let mut daemon_cfg = waylode_lib::control_plane_daemon::DaemonConfig::new(config_dir);
+            if let Some(ms) = cp_cfg.idle_exit_ms {
+                daemon_cfg.idle_exit = if ms == 0 {
+                    None
+                } else {
+                    Some(Duration::from_millis(ms))
+                };
+            }
+            match waylode_lib::control_plane_daemon::ControlPlaneDaemon::start(daemon_cfg) {
+                Ok(waylode_lib::control_plane_daemon::StartOutcome::Started(daemon)) => {
+                    daemon.wait();
+                }
+                Ok(waylode_lib::control_plane_daemon::StartOutcome::AlreadyOwned) => {
+                    log::info!(
+                        target: "wayloded",
+                        "control-plane already owned by another process; exiting"
+                    );
+                    waylode_lib::procguard::exit(3);
+                }
+                Err(err) => {
+                    log::error!(target: "wayloded", "failed to start control-plane daemon: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            }
         }
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
@@ -1008,6 +1100,44 @@ mod tests {
         ));
         assert!(USAGE.contains("--relay"));
         assert!(USAGE.contains("4  --relay refused"));
+    }
+
+    #[test]
+    fn parses_control_plane_mode_and_refuses_incompatible_args() {
+        let dir = abs("tmp/gp-cp");
+        let Parsed::ControlPlane(cfg) = parse(&args(&[
+            "--control-plane",
+            "--config-dir",
+            &dir,
+            "--idle-exit-ms",
+            "5000",
+        ])) else {
+            panic!("expected control-plane config");
+        };
+        assert_eq!(cfg.config_dir, Some(std::path::PathBuf::from(&dir)));
+        assert_eq!(cfg.idle_exit_ms, Some(5000));
+
+        assert!(matches!(
+            parse(&args(&["--control-plane", "--relay"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--control-plane", &abs("repo")])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--control-plane", "--interval", "60"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--control-plane", "--once"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--idle-exit-ms", "1000", &abs("repo")])),
+            Parsed::Error(_)
+        ));
+        assert!(USAGE.contains("--control-plane"));
     }
 
     #[test]
