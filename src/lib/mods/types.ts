@@ -8,7 +8,7 @@ export interface ModPaletteCommand {
   readonly shortcut?: string | null;
 }
 
-export type ModSlotNode =
+export type SlotNode =
   | { readonly kind: "text"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }
   | { readonly kind: "badge"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }
   | {
@@ -28,7 +28,7 @@ export interface ModSlotContributionManifest {
   readonly slot: string;
   readonly priority?: number | null;
   readonly requires_feature?: string | null;
-  readonly node: ModSlotNode;
+  readonly node: SlotNode;
 }
 
 export interface ModManifest {

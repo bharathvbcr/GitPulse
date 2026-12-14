@@ -1,9 +1,9 @@
-import type { InstalledModView, ModSlotNode, ModsSnapshot } from "./types";
+import type { InstalledModView, ModsSnapshot, SlotNode } from "./types";
 
 export const MOD_CHANGED_MESSAGE = "This mod changed; review it again";
 
 /** One line naming what a slot contribution shows and, for a button, what it runs. */
-export function describeSlotNode(node: ModSlotNode | Readonly<Record<string, unknown>>): string {
+export function describeSlotNode(node: SlotNode | Readonly<Record<string, unknown>>): string {
   const record = node as Readonly<Record<string, unknown>>;
   const kind = typeof record.kind === "string" ? record.kind : "item";
   const text = (key: string): string | null =>
