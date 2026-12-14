@@ -127,7 +127,8 @@ export function restoreEndedScrollback(
   }
   if (!tail) return "none";
   const viewportEmpty = !retained.trim();
-  if (!viewportEmpty && tail.trimEnd().length <= retained.trimEnd().length) {
+  const trimmedTail = tail.trimEnd();
+  if (!viewportEmpty && retained.trimEnd().includes(trimmedTail)) {
     return "none";
   }
   if (!viewportEmpty) term.reset();

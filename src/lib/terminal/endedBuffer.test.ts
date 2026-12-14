@@ -164,10 +164,12 @@ describe("ended terminal scrollback", () => {
       expect(restoreEndedScrollback(term, visual, endedTail("tab-1"), trimmed)).toBe("visual");
       await flushWrites(term);
 
+      const expectedLines = Array.from(
+        { length: 24 },
+        (_, i) => `line-${String(i + 1).padStart(2, "0")}`,
+      );
       const restored = readRetained(term);
-      expect(restored).toContain("line-01");
-      expect(restored).toContain("line-24");
-      expect(restored.match(/line-24/g)).toHaveLength(1);
+      expect(restored.split("\n")).toEqual(expectedLines);
       // ANSI SGR color sequences survive the round-trip.
       expect(serialize.serialize()).toContain("\x1b[32m");
     } finally {
@@ -203,10 +205,11 @@ describe("ended terminal scrollback", () => {
       expect(restoreEndedScrollback(term, null, endedTail("tab-evicted"), trimmed)).toBe("tail");
       await flushWrites(term);
 
-      const restored = readRetained(term);
-      expect(restored).toContain("entry-01");
-      expect(restored).toContain("entry-20");
-      expect(restored.match(/entry-20/g)).toHaveLength(1);
+      const expectedLines = Array.from(
+        { length: 20 },
+        (_, i) => `entry-${String(i + 1).padStart(2, "0")}`,
+      );
+      expect(readRetained(term).split("\n")).toEqual(expectedLines);
     } finally {
       term.dispose();
     }
@@ -225,10 +228,18 @@ describe("ended terminal scrollback", () => {
     reset.mockClear();
     write.mockClear();
 
-    // Non-empty viewport with same or more content than tail: no-op.
+    // Non-empty viewport that already contains the saved tail: no-op.
     expect(restoreEndedScrollback(fakeTerm, null, "line-a\nline-b", "line-a\nline-b")).toBe("none");
     expect(reset).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
+
+    // Non-empty viewport of equal length with different content: resets and writes tail.
+    expect(restoreEndedScrollback(fakeTerm, null, "line-a\nline-b", "other1\nother2")).toBe("tail");
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith("line-a\r\nline-b");
+
+    reset.mockClear();
+    write.mockClear();
 
     // Neither visual nor tail: no-op.
     expect(restoreEndedScrollback(fakeTerm, null, undefined, "line-a")).toBe("none");
@@ -246,6 +257,10 @@ describe("ended terminal scrollback", () => {
         { length: 24 },
         (_, i) => `\x1b[36mcycle-${String(i + 1).padStart(2, "0")}\x1b[0m\r\n`,
       ).join("");
+      const expectedLines = Array.from(
+        { length: 24 },
+        (_, i) => `cycle-${String(i + 1).padStart(2, "0")}`,
+      );
       await new Promise<void>((resolve) => term.write(lines, () => resolve()));
 
       for (let cycle = 0; cycle < 3; cycle += 1) {
@@ -260,11 +275,7 @@ describe("ended terminal scrollback", () => {
         expect(restoreEndedScrollback(term, visual, endedTail("tab-repeat"), readRetained(term))).toBe("visual");
         await flushWrites(term);
 
-        const restored = readRetained(term);
-        expect(restored, `cycle ${cycle}`).toContain("cycle-01");
-        expect(restored, `cycle ${cycle}`).toContain("cycle-24");
-        expect(restored.match(/cycle-01/g), `cycle ${cycle}`).toHaveLength(1);
-        expect(restored.match(/cycle-24/g), `cycle ${cycle}`).toHaveLength(1);
+        expect(readRetained(term).split("\n"), `cycle ${cycle}`).toEqual(expectedLines);
       }
     } finally {
       term.dispose();
