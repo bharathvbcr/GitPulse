@@ -5,7 +5,7 @@
    * Governs progressive Stage 1 shedding (releasing off-screen GPU terminal
    * contexts, inactive repository graphs, listings, and hidden surfaces) and
    * Stage 2 WebView hibernation while keeping terminal shells and agents alive
-   * inside `gitpulse-ptyd`.
+   * inside `waylode-ptyd`.
    */
   import SettingSegment from "./SettingSegment.svelte";
   import { explainError } from "../workbench/client";
