@@ -42,6 +42,7 @@ export interface CodeGraphTheme {
   dead: string;
   unwired: string;
   entry: string;
+  boundary?: string;
 }
 
 export const DEFAULT_CODE_GRAPH_THEME: CodeGraphTheme = {
@@ -56,6 +57,7 @@ export const DEFAULT_CODE_GRAPH_THEME: CodeGraphTheme = {
   dead: "#e35d6a",
   unwired: "#f0ad4e",
   entry: "#34d399",
+  boundary: "#a78bfa",
 };
 
 /**
@@ -138,6 +140,7 @@ function flagColor(node: LaidOutNode, theme: CodeGraphTheme): string | null {
   if (flags.some((f) => f.flag === "dead")) return theme.dead;
   if (flags.some((f) => f.flag === "unwired")) return theme.unwired;
   if (flags.some((f) => f.flag === "entry") || node.entry) return theme.entry;
+  if (flags.some((f) => f.flag === "boundary_hub") || node.boundary_hub) return theme.boundary ?? theme.selection;
   return null;
 }
 
@@ -207,6 +210,11 @@ export function paintCodeGraph(
     }
   }
 
+  const collapsedCommunities = new Set<string>();
+  for (const node of model.nodes) {
+    if (node.supernode && node.community) collapsedCommunities.add(node.community);
+  }
+
   if (globe) {
     // The limb: a faint outline so the sphere reads as a sphere.
     ctx.globalAlpha = 0.35;
@@ -220,7 +228,7 @@ export function paintCodeGraph(
     // Subtle group fields keep disconnected files understandable without
     // inventing edges. Captions use paths while the legend retains group IDs.
     for (const group of model.communities) {
-      if (!group.bounds || group.shown < 2) continue;
+      if (!group.bounds || group.shown < 2 || collapsedCommunities.has(group.name)) continue;
       const visibleCount = req.visibleIds ? visibleCommunities.get(group.name) ?? 0 : group.shown;
       if (!visibleCount) continue;
       const { x, y, radius } = group.bounds;
@@ -253,7 +261,15 @@ export function paintCodeGraph(
     const front = isFront(i);
     const lit = emphasized(node);
     ctx.globalAlpha = front ? (lit ? 1 : 0.16) : (lit ? GLOBE_BACK_ALPHA : GLOBE_BACK_ALPHA / 2);
-    if (selected || hovered) {
+    if (node.supernode) {
+      ctx.beginPath();
+      ctx.arc(x, y, r + 4 / scale, 0, Math.PI * 2);
+      ctx.fillStyle = color + "24";
+      ctx.fill();
+      ctx.strokeStyle = selected || hovered ? theme.selection : color;
+      ctx.lineWidth = (selected || hovered ? 2.2 : 1.4) / scale;
+      ctx.stroke();
+    } else if (selected || hovered) {
       ctx.beginPath();
       ctx.arc(x, y, r + 5 / scale, 0, Math.PI * 2);
       ctx.fillStyle = color + "30";
@@ -264,8 +280,8 @@ export function paintCodeGraph(
     ctx.fillStyle = color;
     ctx.fill();
     const flag = flagColor(node, theme);
-    if (selected || hovered || flag) {
-      ctx.strokeStyle = selected || hovered ? theme.selection : flag || color;
+    if (selected || hovered || flag || node.supernode) {
+      ctx.strokeStyle = selected || hovered ? theme.selection : flag || theme.plate;
       ctx.lineWidth = (selected || hovered ? 2 : 1.5) / scale;
       ctx.stroke();
     }
@@ -353,7 +369,7 @@ export function paintCodeGraph(
     if (proj && proj[i].depth <= GLOBE_LABEL_MIN_DEPTH) continue;
     const x = nx(i) * scale + panX, y = ny(i) * scale + panY;
     if (x >= 0 && x <= widthCss && y >= 0 && y <= heightCss &&
-      (n.id === focus || n.id === req.hoveredId ||
+      (n.id === focus || n.id === req.hoveredId || n.supernode === true ||
       (req.showLabels !== false && emphasized(n) && (Boolean(focus) || model.nodes.length <= 40 || scale >= 1.8 || n.radius >= 6)))) {
       candidates.push(n);
       index.set(n.id, i);

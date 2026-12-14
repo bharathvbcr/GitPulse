@@ -53,8 +53,10 @@ describe("CodeGraphCanvas", () => {
 });
 
 describe("CodeGraphCanvas interaction cost and recovery", () => {
-  it("lays out in a fixed content space, so a resize never re-lays out", () => {
-    expect(source).toContain("buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT)");
+  it("lays out in a fixed content space via the async worker controller, so a resize never re-lays out", () => {
+    expect(source).toContain("createGraphWorkerController");
+    expect(source).toContain("width: CODE_GRAPH_LAYOUT_WIDTH");
+    expect(source).toContain("height: CODE_GRAPH_LAYOUT_HEIGHT");
     expect(source).not.toMatch(/buildCodeGraphModel\(payload,\s*width,\s*height\)/);
     expect(source).toContain('from "../codeintel/codeMap"');
     expect(source).not.toContain("vendored/");
@@ -219,8 +221,15 @@ describe("CodeGraphCanvas globe, focus and design-rule pins", () => {
     expect(source).toContain("let globeChoice = false;");
     expect(source).toContain("let globeOn = $state(globeChoice);");
     expect(source).toContain("const globeActive = $derived(globeOn && globeAvailable);");
-    // The sphere layout runs only while the globe is showing.
-    expect(source).toMatch(/unitPoints = \$derived\.by\(\(\) => globeActive \? layoutOnSphere\(model\) : \[\]\)/);
+    // The sphere layout is computed on demand in the worker when the globe is enabled.
+    expect(source).toContain("setSphereEnabled(true)");
+  });
+
+  it("supports hierarchical supernode expand/collapse on click, double-click, chip, zoom threshold, and search", () => {
+    expect(source).toContain("toggleSupernodeCommunity");
+    expect(source).toContain("maybeExpandSupernodeOnZoom");
+    expect(source).toContain("expandForNode");
+    expect(source).toContain("workerController?.destroy()");
   });
 
   it("rotates on drag and arrow keys, faces the focused node, and jumps under reduced motion", () => {

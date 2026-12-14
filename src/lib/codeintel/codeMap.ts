@@ -56,6 +56,23 @@ export {
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/nodeLabel";
 export {
+  createGraphWorkerController,
+  isSupernodeId,
+  reconstructModelFromTransfer,
+  supernodeCommunityName,
+  SUPERNODE_ID_PREFIX,
+  type GraphWorkerController,
+  type GraphWorkerControllerOptions,
+  type WorkerLoadOptions,
+  type WorkerSearchFilters,
+  type WorkerSearchMatch,
+  type WorkerSearchResult,
+  type WorkerTraceConnection,
+  type WorkerTraceDirection,
+  type WorkerTraceResult,
+  type WorkerViewSnapshot,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphWorkerClient";
+export {
   DEFAULT_CODE_GRAPH_THEME,
   GLOBE_LABEL_MIN_DEPTH,
   type CodeGraphGlobeFrame,

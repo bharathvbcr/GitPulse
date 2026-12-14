@@ -104,12 +104,17 @@ export function normalizeCounts(raw: unknown): GraphVizCounts | null {
   if (!value) return null;
   const nodes_shown = count(value.nodes_shown);
   const nodes_total = Math.max(nodes_shown, count(value.nodes_total));
+  const nodes_collapsed = value.nodes_collapsed != null ? count(value.nodes_collapsed) : undefined;
+  const nodes_navigable = value.nodes_navigable != null ? count(value.nodes_navigable) : undefined;
+  const effectiveNavigable = nodes_navigable ?? nodes_shown;
   return {
     nodes_shown, nodes_total,
-    nodes_truncated: value.nodes_truncated === true || nodes_shown < nodes_total,
+    nodes_truncated: value.nodes_truncated === true || effectiveNavigable < nodes_total,
     links_shown: value.links_shown != null ? count(value.links_shown) : undefined,
     links_total: value.links_total != null ? Math.max(count(value.links_shown), count(value.links_total)) : undefined,
     max_nodes: value.max_nodes != null ? count(value.max_nodes) : undefined,
+    ...(nodes_collapsed != null ? { nodes_collapsed } : {}),
+    ...(nodes_navigable != null ? { nodes_navigable } : {}),
   };
 }
 
@@ -142,10 +147,14 @@ export function truncationLegend(
     };
   }
 
-  const nodesTruncated = counts.nodes_truncated || counts.nodes_shown < counts.nodes_total;
+  const navigable = counts.nodes_navigable ?? counts.nodes_shown;
+  const collapsed = counts.nodes_collapsed ?? 0;
+  const nodesTruncated = counts.nodes_truncated || navigable < counts.nodes_total;
   const nodesLabel = nodesTruncated
-    ? `${counts.nodes_shown} of ${counts.nodes_total} nodes`
-    : `${counts.nodes_total} nodes`;
+    ? `${navigable} of ${counts.nodes_total} nodes`
+    : collapsed > 0
+      ? `${counts.nodes_total} nodes (${counts.nodes_shown} shown, ${collapsed} collapsed)`
+      : `${counts.nodes_total} nodes`;
 
   let linksLabel: string | null = null;
   if (counts.links_shown != null && counts.links_total != null) {
@@ -160,8 +169,8 @@ export function truncationLegend(
   const maxNodes = counts.max_nodes ?? null;
   let honesty = nodesTruncated
     ? maxNodes != null
-      ? `Showing ${counts.nodes_shown} of ${counts.nodes_total} nodes (cap ${maxNodes}). This is not the whole graph.`
-      : `Showing ${counts.nodes_shown} of ${counts.nodes_total}. This is not the whole graph.`
+      ? `Showing ${navigable} of ${counts.nodes_total} nodes (cap ${maxNodes}). This is not the whole graph.`
+      : `Showing ${navigable} of ${counts.nodes_total}. This is not the whole graph.`
     : null;
 
   if (counts.links_shown != null && counts.links_total != null && counts.links_shown < counts.links_total) {
@@ -436,7 +445,10 @@ export function buildCodeGraphModel(
       community: textValue(row.community), area: textValue(row.area), language: textValue(row.language), lang: textValue(row.lang),
       degree: Math.max(0, asFinite(row.degree, asFinite(row.val, 1))),
       val: asFinite(row.val), file_count: count(row.file_count), summary: textValue(row.summary),
-      line: count(row.line), entry: row.entry === true, flags,
+      line: count(row.line), entry: row.entry === true,
+      boundary_hub: row.boundary_hub === true,
+      boundary_count: count(row.boundary_count),
+      flags,
       documentation: row.documentation === true,
       x: typeof row.x === "number" && Number.isFinite(row.x) && Math.abs(row.x) <= 1e7 ? row.x : undefined,
       y: typeof row.y === "number" && Number.isFinite(row.y) && Math.abs(row.y) <= 1e7 ? row.y : undefined,
@@ -456,7 +468,12 @@ export function buildCodeGraphModel(
   const indexById = new Map(nodesRaw.map((n, i) => [n.id, i]));
 
   const links: CodeGraphModel["links"] = [];
-  const linkKeys = new Set<string>();
+  const stride = Math.max(1, nodesRaw.length);
+  const useBigIntKeys = stride * stride * 1024 > Number.MAX_SAFE_INTEGER;
+  const linkKeysNum = useBigIntKeys ? null : new Set<number>();
+  const linkKeysBig = useBigIntKeys ? new Set<bigint>() : null;
+  const kindIds = new Map<string, number>();
+  let nextKindId = 0;
   let invalidLinks = 0, duplicateLinks = 0;
   const scanLinks = Math.min(linkRows.length, 500_000);
   for (let i = 0; i < scanLinks; i++) {
@@ -466,9 +483,22 @@ export function buildCodeGraphModel(
     const sourceIndex = indexById.get(source), targetIndex = indexById.get(target);
     if (sourceIndex == null || targetIndex == null) continue;
     const kind = textValue(row.kind);
-    const key = JSON.stringify([source, target, kind ?? ""]);
-    if (linkKeys.has(key)) { duplicateLinks++; continue; }
-    linkKeys.add(key);
+    const kindKey = kind ?? "";
+    let kindId = kindIds.get(kindKey);
+    if (kindId === undefined) {
+      kindId = nextKindId++;
+      kindIds.set(kindKey, kindId);
+    }
+    if (linkKeysNum) {
+      const key = (kindId * stride + sourceIndex) * stride + targetIndex;
+      if (linkKeysNum.has(key)) { duplicateLinks++; continue; }
+      linkKeysNum.add(key);
+    } else {
+      const strideBig = BigInt(stride);
+      const key = (BigInt(kindId) * strideBig + BigInt(sourceIndex)) * strideBig + BigInt(targetIndex);
+      if (linkKeysBig!.has(key)) { duplicateLinks++; continue; }
+      linkKeysBig!.add(key);
+    }
     if (links.length >= 50_000) continue;
     const confidence = typeof row.confidence === "number" && Number.isFinite(row.confidence) && row.confidence >= 0 && row.confidence <= 1 ? row.confidence : null;
     links.push({ source, target, sourceIndex, targetIndex, kind, confidence,

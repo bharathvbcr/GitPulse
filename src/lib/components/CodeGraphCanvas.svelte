@@ -16,20 +16,24 @@
     paintCodeGraph,
     type CodeGraphGlobeFrame,
     type CodeGraphTheme,
-    buildCodeGraphModel,
     CODE_GRAPH_LAYOUT_HEIGHT,
     CODE_GRAPH_LAYOUT_WIDTH,
+    createGraphWorkerController,
     graphLanguageLegend,
+    supernodeCommunityName,
     truncationLegend,
     type CodeGraphModel,
+    type GraphWorkerController,
+    type WorkerSearchMatch,
+    type WorkerViewSnapshot,
     clampPitch,
-    layoutOnSphere,
     lerpRotation,
     projectOrthographic,
     rotateByDrag,
     rotationToFace,
     type GlobeView,
     type ProjectedPoint,
+    type SpherePoint,
     buildGraphIndex,
     filterGraphNodes,
     fitGraphView,
@@ -82,6 +86,11 @@
   const FOCUS_TWEEN_MS = 280;
   const KEY_ROTATION = (10 * Math.PI) / 180;
   const GLOBE_ZOOM_MIN = 0.4, GLOBE_ZOOM_MAX = 4;
+  const ZOOM_EXPAND_FLAT_SCALE = 2.2, ZOOM_EXPAND_GLOBE_SCALE = 2.0;
+
+  function emptyCodeGraphModel(): CodeGraphModel {
+    return { nodes: [], links: [], communities: [], counts: null, level: null, generationId: null, warnings: [] };
+  }
 
   let canvasEl: HTMLCanvasElement | null = $state(null);
   let hostEl: HTMLDivElement | null = $state(null);
@@ -135,16 +144,38 @@
   const hoverScheduler = createFrameScheduler();
   let gpuCtx: CanvasRenderingContext2D | null = null;
   let stopResize: (() => void) | null = null;
+  let workerController: GraphWorkerController | null = null;
+  let workerLoadSeq = 0;
+  let workerSearchSeq = 0;
+  let zoomExpandInFlight = false;
 
   const payload = $derived(
     load?.available ? load.payload ?? null : null,
   );
-  // Laid out once per payload in a fixed content space. The viewport is only
-  // a pan/zoom window onto it, so a splitter drag repaints but never re-lays
-  // out (up to 100k nodes and millions of neighbour visits per frame).
-  const model = $derived.by((): CodeGraphModel =>
-    buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT),
-  );
+  // Laid out once per payload in a fixed content space inside the inline Blob
+  // Web Worker so large graphs never freeze the main thread and viewport
+  // resizes never re-lay out.
+  let model = $state<CodeGraphModel>(emptyCodeGraphModel());
+  let unitPoints = $state<SpherePoint[]>([]);
+  let expandedCommunities = $state<ReadonlySet<string>>(new Set());
+  let hierarchical = $state(false);
+  let workerLoading = $state(false);
+  let workerSearchMatches = $state<WorkerSearchMatch[] | null>(null);
+  let workerSearchTotal = $state(0);
+
+  function getWorkerController(): GraphWorkerController {
+    if (!workerController) workerController = createGraphWorkerController();
+    return workerController;
+  }
+
+  function applyWorkerSnapshot(snapshot: WorkerViewSnapshot): void {
+    model = snapshot.model;
+    unitPoints = snapshot.unitPoints;
+    expandedCommunities = snapshot.expandedCommunities;
+    hierarchical = snapshot.hierarchical;
+    workerLoading = false;
+  }
+
   const legend = $derived(
     truncationLegend(
       model.counts,
@@ -158,8 +189,6 @@
   // the doc graph supplies its own coordinates, so both stay flat.
   const globeAvailable = $derived(/^(?:file|symbol)s?$/.test(model.level ?? ""));
   const globeActive = $derived(globeOn && globeAvailable);
-  // Laid out on the sphere only while the globe is showing.
-  const unitPoints = $derived.by(() => globeActive ? layoutOnSphere(model) : []);
   const nodeOrder = $derived(new Map(model.nodes.map((node, i) => [node.id, i])));
 
   const matches = $derived(filterGraphNodes(model, index, {query, community:activeCommunity, language:selectedLanguage, hideTests, hideGenerated, hideNotes, connectedOnly}));
@@ -214,7 +243,7 @@
 
   /** The unit layout projected for the current rotation, into one reused array. */
   function globeFrame(): CodeGraphGlobeFrame | null {
-    if (!globeActive) return null;
+    if (!globeActive || unitPoints.length !== model.nodes.length) return null;
     const view = globeView();
     return { projection: projectOrthographic(unitPoints, view, projectionScratch), cx: view.cx, cy: view.cy, radius: view.radius * view.zoom };
   }
@@ -316,6 +345,71 @@
     hoveredId = null;
   }
 
+  function toggleSupernodeCommunity(community: string) {
+    void getWorkerController()
+      .toggleCommunity(community, globeActive)
+      .then((snapshot) => {
+        applyWorkerSnapshot(snapshot);
+        schedulePaint();
+      })
+      .catch(() => {});
+  }
+
+  function setSupernodeCommunityExpanded(community: string, expanded: boolean) {
+    void getWorkerController()
+      .setCommunityExpanded(community, expanded, globeActive)
+      .then((snapshot) => {
+        applyWorkerSnapshot(snapshot);
+        schedulePaint();
+      })
+      .catch(() => {});
+  }
+
+  function maybeExpandSupernodeOnZoom() {
+    if (!hierarchical || zoomExpandInFlight || workerLoading) return;
+    const threshold = globeActive ? ZOOM_EXPAND_GLOBE_SCALE : ZOOM_EXPAND_FLAT_SCALE;
+    const currentZoom = globeActive ? globeZoom : scale;
+    if (currentZoom < threshold) return;
+    const cx = width / 2;
+    const cy = height / 2;
+    const globe = globeFrame();
+    let bestCommunity: string | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < model.nodes.length; i++) {
+      const node = model.nodes[i];
+      if (!node.supernode || !node.community || !visibleIds.has(node.id)) continue;
+      let sx: number;
+      let sy: number;
+      if (globe) {
+        const pt = globe.projection[i];
+        if (!pt || !pt.front) continue;
+        sx = pt.x;
+        sy = pt.y;
+      } else {
+        sx = node.x * scale + panX;
+        sy = node.y * scale + panY;
+      }
+      if (sx < 0 || sx > width || sy < 0 || sy > height) continue;
+      const d = Math.hypot(sx - cx, sy - cy);
+      if (d < bestDist) {
+        bestDist = d;
+        bestCommunity = node.community;
+      }
+    }
+    if (!bestCommunity) return;
+    zoomExpandInFlight = true;
+    void getWorkerController()
+      .setCommunityExpanded(bestCommunity, true, globeActive)
+      .then((snapshot) => {
+        zoomExpandInFlight = false;
+        applyWorkerSnapshot(snapshot);
+        schedulePaint();
+      })
+      .catch(() => {
+        zoomExpandInFlight = false;
+      });
+  }
+
   function onClick(e: MouseEvent) {
     if (!canvasEl || dragDistance > 4) return;
     const rect = canvasEl.getBoundingClientRect();
@@ -329,12 +423,19 @@
       visibleIds,
       globeFrame(),
     );
+    if (hit?.kind === "node" && hit.node?.supernode) {
+      const comm = hit.node.community ?? supernodeCommunityName(hit.id);
+      if (comm) {
+        toggleSupernodeCommunity(comm);
+        return;
+      }
+    }
     selectedId = hit?.kind === "node" ? hit.id : null;
     schedulePaint();
   }
 
   function onDblClick(e: MouseEvent) {
-    if (!canvasEl || !onOpenNode) return;
+    if (!canvasEl) return;
     const rect = canvasEl.getBoundingClientRect();
     const hit = hitTestCodeGraph(
       model,
@@ -346,7 +447,12 @@
       visibleIds,
       globeFrame(),
     );
-    if (hit?.kind === "node" && hit.node) {
+    if (hit?.kind === "node" && hit.node?.supernode) {
+      const comm = hit.node.community ?? supernodeCommunityName(hit.id);
+      if (comm) toggleSupernodeCommunity(comm);
+      return;
+    }
+    if (onOpenNode && hit?.kind === "node" && hit.node) {
       const path = graphNodeOpenPath(hit.node);
       if (path) onOpenNode(path, hit.node.id);
     }
@@ -357,6 +463,7 @@
     if (globeActive) {
       globeZoom = Math.min(GLOBE_ZOOM_MAX, Math.max(GLOBE_ZOOM_MIN, globeZoom * factor));
       schedulePaint();
+      maybeExpandSupernodeOnZoom();
       return;
     }
     const next = Math.min(5, Math.max(0.000001, scale * factor));
@@ -364,6 +471,7 @@
     panY = y - (y - panY) * next / scale;
     scale = next;
     schedulePaint();
+    maybeExpandSupernodeOnZoom();
   }
 
   function onWheel(e: WheelEvent) {
@@ -425,9 +533,25 @@
 
   function focusNode(id: string) {
     const node = index.nodes.get(id);
-    if (!node || !visibleIds.has(id)) return;
+    if (!node) {
+      if (hierarchical) {
+        void getWorkerController()
+          .expandForNode(id, globeActive)
+          .then((res) => {
+            if (!res.found) return;
+            applyWorkerSnapshot(res.snapshot);
+            if (!visibleIds.has(id)) clearFilters();
+            focusNode(id);
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (!visibleIds.has(id)) return;
     selectedId = id;
     query = "";
+    workerSearchMatches = null;
+    workerSearchTotal = 0;
     showNodeList = false;
     connectionPage = 0;
     fitFollowsStage = false;
@@ -447,7 +571,16 @@
     globeOn = on;
     globeChoice = on;
     hoveredId = null;
-    if (on && globeAvailable && selectedId) faceNode(selectedId);
+    if (on && globeAvailable) {
+      void getWorkerController()
+        .setSphereEnabled(true)
+        .then((snapshot) => {
+          applyWorkerSnapshot(snapshot);
+          if (selectedId) faceNode(selectedId);
+          schedulePaint();
+        })
+        .catch(() => {});
+    }
     schedulePaint();
   }
 
@@ -511,6 +644,8 @@
     cancelTween();
     stopResize?.();
     stopResize = null;
+    workerController?.destroy();
+    workerController = null;
     gpuCtx = null;
   });
 
@@ -529,6 +664,63 @@
     dismiss: { inside: "[data-map-filters]", escape: "bubble" as const },
     onDismiss: () => { filtersOpen = false; },
   };
+
+  $effect(() => {
+    const currentPayload = payload;
+    const sphereWanted = untrack(() => globeOn);
+    const seq = ++workerLoadSeq;
+    if (!currentPayload) {
+      model = emptyCodeGraphModel();
+      unitPoints = [];
+      expandedCommunities = new Set();
+      hierarchical = false;
+      workerLoading = false;
+      return;
+    }
+    workerLoading = true;
+    void getWorkerController()
+      .load(currentPayload, {
+        width: CODE_GRAPH_LAYOUT_WIDTH,
+        height: CODE_GRAPH_LAYOUT_HEIGHT,
+        includeSphere: sphereWanted,
+      })
+      .then((snapshot) => {
+        if (seq !== workerLoadSeq) return;
+        applyWorkerSnapshot(snapshot);
+      })
+      .catch(() => {
+        if (seq !== workerLoadSeq) return;
+        workerLoading = false;
+      });
+  });
+
+  $effect(() => {
+    if (!hierarchical || !query.trim()) {
+      workerSearchMatches = null;
+      workerSearchTotal = 0;
+      return;
+    }
+    const seq = ++workerSearchSeq;
+    const filters = {
+      query,
+      community: activeCommunity,
+      language: selectedLanguage,
+      hideTests,
+      hideGenerated,
+      hideNotes,
+      connectedOnly,
+      limit: 30,
+      offset: currentPage * 30,
+    };
+    void getWorkerController()
+      .search(filters)
+      .then((res) => {
+        if (seq !== workerSearchSeq) return;
+        workerSearchMatches = res.matches;
+        workerSearchTotal = res.total;
+      })
+      .catch(() => {});
+  });
 
   $effect(() => {
     const nextModel = model;
@@ -571,9 +763,10 @@
   $effect(() => {
     const wanted = focusNodeId;
     const present = wanted ? index.nodes.has(wanted) : false;
+    const isHier = hierarchical;
     untrack(() => {
       if (!wanted) { appliedFocusId = null; return; }
-      if (!present || appliedFocusId === wanted) return;
+      if ((!present && !isHier) || appliedFocusId === wanted) return;
       appliedFocusId = wanted;
       if (!visibleIds.has(wanted)) clearFilters();
       focusNode(wanted);
@@ -616,7 +809,7 @@
           ><Info size={12} strokeWidth={1.8} aria-hidden="true" /></button>
         {/if}
       </span>
-      {#if loading}
+      {#if loading || workerLoading}
         <Skeleton variant="text" width="12rem" height="0.75rem" class="mt-1.5" />
       {:else}
         <div class="map-counts" role="status" data-testid="code-graph-legend">
@@ -636,7 +829,12 @@
       <label class="map-search gp-field flex items-center gap-2 text-textMuted">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>
         <input class="w-44 min-w-0 bg-transparent outline-hidden text-textPrimary" aria-label="Find a file or symbol" placeholder="Find a file or symbol…" bind:value={query} oninput={filtersChanged}
-          onkeydown={(e) => { if (e.key === "Enter" && matches[0]) focusNode(matches[0].id); }} />
+          onkeydown={(e) => {
+            if (e.key === "Enter") {
+              const first = workerSearchMatches?.[0]?.id ?? matches[0]?.id;
+              if (first) focusNode(first);
+            }
+          }} />
         {#if query}<button type="button" class="gp-icon-btn -mr-1.5 p-0.5" aria-label="Clear search" onclick={() => query = ""}>×</button>{/if}
       </label>
       <button type="button" class="gp-btn" data-size="sm" data-testid="map-nodes-toggle" class:text-accent={showNodeList} aria-pressed={showNodeList} onclick={() => showNodeList = !showNodeList}>Nodes</button>
@@ -689,11 +887,30 @@
     <div class="map-communities" aria-label="Communities">
       <button type="button" class="gp-chip shrink-0 max-w-[220px] cursor-pointer {activeCommunity ? 'text-textMuted hover:bg-surfaceHover' : ''}" data-tone={!activeCommunity ? "accent" : undefined} data-map-group="" aria-pressed={!activeCommunity} onclick={() => { activeCommunity = null; filtersChanged(); }}>All groups</button>
       {#each model.communities.slice(currentCommunityPage * 40, (currentCommunityPage + 1) * 40) as community (community.name)}
+        {@const isExpanded = expandedCommunities.has(community.name)}
         <button type="button" class="gp-chip shrink-0 max-w-[220px] cursor-pointer {activeCommunity === community.name ? '' : 'text-textMuted hover:bg-surfaceHover'}" data-tone={activeCommunity === community.name ? "accent" : undefined} data-map-group={community.name}
           aria-pressed={activeCommunity === community.name}
           title={`${community.name} · ${community.shown} shown of ${community.count}`}
-          onclick={() => { activeCommunity = activeCommunity === community.name ? null : community.name; filtersChanged(); }}>
-          <span class="min-w-0 truncate">{community.label}</span><span class="chip-count">{community.shown}</span>
+          onclick={() => {
+            if (hierarchical) {
+              if (!isExpanded) {
+                activeCommunity = community.name;
+                setSupernodeCommunityExpanded(community.name, true);
+                filtersChanged();
+              } else if (activeCommunity === community.name) {
+                activeCommunity = null;
+                setSupernodeCommunityExpanded(community.name, false);
+                filtersChanged();
+              } else {
+                activeCommunity = community.name;
+                filtersChanged();
+              }
+              return;
+            }
+            activeCommunity = activeCommunity === community.name ? null : community.name;
+            filtersChanged();
+          }}>
+          <span class="min-w-0 truncate">{hierarchical ? `${isExpanded ? "▾ " : "▸ "}${community.label}` : community.label}</span><span class="chip-count">{community.shown}</span>
         </button>
       {/each}
     </div>
@@ -717,19 +934,29 @@
 
     {#if query.trim() || showNodeList}
       <div class="map-results" role="region" aria-label={query.trim() ? "Search results" : "Node browser"}>
-        <div class="result-heading">{matches.length} {query.trim() ? "matches" : "nodes"} · {matches.length ? currentPage * 30 + 1 : 0}–{Math.min(matches.length, (currentPage + 1) * 30)} shown</div>
-        {#each matches.slice(currentPage * 30, (currentPage + 1) * 30) as node (node.id)}
-          <button type="button" onclick={() => focusNode(node.id)} class="gp-menu-item" class:bg-surfaceHover={selectedId === node.id} title={nodePathText(node)}>
-            <span class="community-dot" style={`background:${getCodeGraphColor(node, light)}`}></span>
-            <span class="result-copy"><strong>{node.label}</strong><small>{nodePathText(node)}</small></span>
-          </button>
-        {/each}
-        {#if matches.length === 0}<p>No nodes match the current filters.</p>{/if}
-        {#if pageCount > 1}<div class="map-pagination">
-          <button type="button" class="gp-btn" data-size="sm" aria-label="Previous nodes" disabled={currentPage === 0} onclick={() => page = currentPage - 1}>Previous</button>
-          <span>{currentPage + 1} / {pageCount}</span>
-          <button type="button" class="gp-btn" data-size="sm" aria-label="Next nodes" disabled={currentPage + 1 >= pageCount} onclick={() => page = currentPage + 1}>Next</button>
-        </div>{/if}
+        {#if query.trim() && hierarchical && workerSearchMatches !== null}
+          <div class="result-heading">{workerSearchTotal} matches · {workerSearchTotal ? currentPage * 30 + 1 : 0}–{Math.min(workerSearchTotal, currentPage * 30 + workerSearchMatches.length)} shown</div>
+          {#each workerSearchMatches as match (match.id)}
+            <button type="button" onclick={() => focusNode(match.id)} class="gp-menu-item" class:bg-surfaceHover={selectedId === match.id} title={nodePathText(match)}>
+              <span class="result-copy"><strong>{match.label}</strong><small>{nodePathText(match)}{match.collapsed ? " · collapsed group" : ""}</small></span>
+            </button>
+          {/each}
+          {#if workerSearchTotal === 0}<p>No nodes match the current filters.</p>{/if}
+        {:else}
+          <div class="result-heading">{matches.length} {query.trim() ? "matches" : "nodes"} · {matches.length ? currentPage * 30 + 1 : 0}–{Math.min(matches.length, (currentPage + 1) * 30)} shown</div>
+          {#each matches.slice(currentPage * 30, (currentPage + 1) * 30) as node (node.id)}
+            <button type="button" onclick={() => focusNode(node.id)} class="gp-menu-item" class:bg-surfaceHover={selectedId === node.id} title={nodePathText(node)}>
+              <span class="community-dot" style={`background:${getCodeGraphColor(node, light)}`}></span>
+              <span class="result-copy"><strong>{node.label}</strong><small>{nodePathText(node)}</small></span>
+            </button>
+          {/each}
+          {#if matches.length === 0}<p>No nodes match the current filters.</p>{/if}
+          {#if pageCount > 1}<div class="map-pagination">
+            <button type="button" class="gp-btn" data-size="sm" aria-label="Previous nodes" disabled={currentPage === 0} onclick={() => page = currentPage - 1}>Previous</button>
+            <span>{currentPage + 1} / {pageCount}</span>
+            <button type="button" class="gp-btn" data-size="sm" aria-label="Next nodes" disabled={currentPage + 1 >= pageCount} onclick={() => page = currentPage + 1}>Next</button>
+          </div>{/if}
+        {/if}
       </div>
     {:else if selectedNode}
       <aside class="map-neighbors" aria-label="Node connections">
