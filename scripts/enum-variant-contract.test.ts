@@ -177,6 +177,14 @@ const NO_TS_MIRROR = new Map<string, string>([
     "part of a terminal host spawn request (app to gitpulse-ptyd); the frontend spawns with repoPath/startDir or a task run id and never sees it",
   ],
   [
+    "ClientRole",
+    "terminal::host::proto wire type: negotiated between HostClient and waylode-ptyd over the terminal host socket (HelloPeer/SetRole); both ends are Rust and it never crosses Tauri IPC to the frontend",
+  ],
+  [
+    "ResizePolicy",
+    "terminal::host::proto wire type: session resize arbitration policy exchanged between HostClient and waylode-ptyd over the terminal host socket (SetResizePolicy); both ends are Rust and it never crosses Tauri IPC to the frontend",
+  ],
+  [
     "LaneRole",
     "campaign model (engine/campaign_formal.rs): read by agents over MCP (`waylode_campaign_audit`, waylode://campaign) and by the waylode-worktree CLI; no Tauri command returns it and the frontend has no consumer",
   ],
