@@ -21,6 +21,7 @@ pub mod alerts;
 pub mod analyzer;
 pub mod browser;
 pub mod campaigns;
+pub mod capability_supervisor;
 pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]
@@ -412,13 +413,18 @@ pub fn run() {
                     "launch-agent-check",
                     "launch agent check",
                     move || {
+                        let _ = crate::capability_supervisor::global();
                         #[cfg(target_os = "macos")]
-                        match storage::hygiene::background::refresh_if_stale() {
-                            Ok(desktop::launch_agent::Registration::Stale { registered }) => {
-                                log::warn!(target: "setup", "the cleaner LaunchAgent started {registered:?}; it now starts this app");
+                        if crate::capability_supervisor::global().is_enabled(
+                            crate::capability_supervisor::CAP_STORAGE_HYGIENE_BACKGROUND,
+                        ) {
+                            match storage::hygiene::background::refresh_if_stale() {
+                                Ok(desktop::launch_agent::Registration::Stale { registered }) => {
+                                    log::warn!(target: "setup", "the cleaner LaunchAgent started {registered:?}; it now starts this app");
+                                }
+                                Ok(_) => {}
+                                Err(error) => log::warn!(target: "setup", "cleaner LaunchAgent check: {error}", error = error.message()),
                             }
-                            Ok(_) => {}
-                            Err(error) => log::warn!(target: "setup", "cleaner LaunchAgent check: {error}", error = error.message()),
                         }
                         desktop::launch_agent::migrate_and_refresh_autostart(&name, || {
                             handle.autolaunch().enable().map_err(|e| e.to_string())
@@ -1084,6 +1090,7 @@ pub fn run() {
             cmd_config_export,
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
+            supervisor::cmd_disabled_subsystems,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,

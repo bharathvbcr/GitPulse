@@ -15,7 +15,7 @@
  */
 
 import { get, writable } from "svelte/store";
-import { interfaceStore } from "../stores/interfaceStore";
+import { navigateToFeature } from "../features/navigate";
 import { getTaskRun, type TaskRun } from "./client";
 
 const pending = writable<string | null>(null);
@@ -29,8 +29,8 @@ export function isTaskId(value: unknown): value is string {
 /** Queues `taskId` and shows the Tasks surface, where the board opens it. */
 export function requestTaskOpen(taskId: string): void {
   if (!isTaskId(taskId)) throw new Error("That task cannot be opened: its id is not valid.");
+  if (!navigateToFeature({ surface: "tasks" })) return;
   pending.set(taskId);
-  interfaceStore.setGlobalSurface("tasks");
 }
 
 /** Takes the pending request, if it is still `taskId`. Returns whether it was. */

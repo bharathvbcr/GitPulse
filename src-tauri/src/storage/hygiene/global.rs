@@ -2729,6 +2729,11 @@ pub(super) fn scheduled_wait_reason() -> Option<String> {
 /// the loop calls this and nothing else, so a test of it is a test of what the
 /// loop does.
 pub(super) fn scheduler_tick(cleaner: &Arc<Cleaner>, now: u64) {
+    if !crate::capability_supervisor::global()
+        .is_enabled(crate::capability_supervisor::CAP_STORAGE_HYGIENE_GLOBAL)
+    {
+        return;
+    }
     cleaner.clock_tick(
         scheduled_wait_reason(),
         crate::sysload::disk_remedy_due(),
@@ -2741,11 +2746,14 @@ pub fn start_scheduler() -> Result<(), CommandError> {
     if SCHEDULER_STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    crate::supervisor::spawn_loop(
-        "gitpulse-cleaner-clock",
-        Duration::from_secs(30),
-        move || scheduler_tick(&cleaner, super::now()),
-    )
+    crate::supervisor::spawn_service("gitpulse-cleaner-clock", move || {
+        let supervisor = crate::capability_supervisor::global();
+        loop {
+            let gen = supervisor.generation();
+            scheduler_tick(&cleaner, super::now());
+            let _ = supervisor.wait_for_change(gen, Duration::from_secs(30));
+        }
+    })
     .map_err(|e| {
         SCHEDULER_STARTED.store(false, Ordering::SeqCst);
         e.to_string()

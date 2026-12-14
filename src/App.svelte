@@ -64,7 +64,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { elementHidden, featureReason, isCodeMapLiveRefreshEnabled, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -1366,7 +1366,10 @@
       metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
       // Live index: gated incremental `devmap build` when the map is stale
       // (or the watcher dirty signal forces it) and no build is in flight.
-      codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
+      codeIndex: (repo: string) => {
+        if (!isCodeMapLiveRefreshEnabled(get(featureStore).disabled)) return;
+        liveIndex.onRepoChanged(repo);
+      },
       docs: (repo: string) => onDocsRepoChanged(repo),
     };
     track(

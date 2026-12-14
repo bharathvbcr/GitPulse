@@ -376,7 +376,7 @@ export const CONTRACTS = Object.freeze([
   { label: "log-forward", rustPath: rust("logging", "forward.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["ForwardOutcome"] },
   // A degraded subsystem and a mismatched daemon are only ever shown, so a
   // dropped field would silently stop saying so.
-  { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded"] },
+  { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded", "Disabled"] },
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },

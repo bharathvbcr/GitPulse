@@ -32,10 +32,29 @@ pub struct Degraded {
     pub stopped: bool,
 }
 
+/// A background capability intentionally paused by the user's feature settings.
+/// Kept separate from [`Degraded`] so Diagnostics renders intentional off-states
+/// neutrally instead of as internal errors.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Disabled {
+    pub capability: String,
+    pub label: String,
+    pub reason: String,
+    pub feature_id: String,
+    pub since_unix: u64,
+}
+
 static DEGRADED: Mutex<Vec<Degraded>> = Mutex::new(Vec::new());
+static DISABLED: Mutex<Vec<Disabled>> = Mutex::new(Vec::new());
 
 fn records() -> std::sync::MutexGuard<'static, Vec<Degraded>> {
     DEGRADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn disabled_records() -> std::sync::MutexGuard<'static, Vec<Disabled>> {
+    DISABLED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -56,6 +75,11 @@ pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Every subsystem currently degraded, oldest first.
 pub fn degraded() -> Vec<Degraded> {
     records().clone()
+}
+
+/// Every background capability intentionally disabled by the user, oldest first.
+pub fn disabled() -> Vec<Disabled> {
+    disabled_records().clone()
 }
 
 pub(crate) fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -207,6 +231,51 @@ pub fn note_recovered(subsystem: &str) {
     recover(subsystem);
 }
 
+/// Records a background capability as intentionally disabled by the user so
+/// Diagnostics lists it neutrally outside [`degraded`].
+pub fn note_disabled(capability: &str, label: &str, reason: &str, feature_id: &str) {
+    let clean_reason: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_REASON_CHARS)
+        .collect();
+    let mut all = disabled_records();
+    if let Some(existing) = all.iter_mut().find(|d| d.capability == capability) {
+        if existing.label == label
+            && existing.reason == clean_reason
+            && existing.feature_id == feature_id
+        {
+            return;
+        }
+        existing.label = label.to_owned();
+        existing.reason = clean_reason;
+        existing.feature_id = feature_id.to_owned();
+        return;
+    }
+    if all.len() >= MAX_RECORDS {
+        all.remove(0);
+    }
+    log::info!(target: "supervisor", "{capability} paused by user setting ({feature_id}): {clean_reason}");
+    all.push(Disabled {
+        capability: capability.to_owned(),
+        label: label.to_owned(),
+        reason: clean_reason,
+        feature_id: feature_id.to_owned(),
+        since_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    });
+}
+
+/// Clears a record made by [`note_disabled`] once the capability is enabled again.
+pub fn note_enabled(capability: &str) {
+    let mut all = disabled_records();
+    if let Some(at) = all.iter().position(|d| d.capability == capability) {
+        all.remove(at);
+        log::info!(target: "supervisor", "{capability} resumed by user setting");
+    }
+}
+
 /// Records that a supervised-in-spirit thread caught its own panic and ended,
 /// for a body that has its own cleanup and so handles the unwind itself.
 pub fn note_stopped(subsystem: &str, payload: &(dyn std::any::Any + Send)) {
@@ -277,6 +346,12 @@ fn spawn_once_recovering(
 #[cfg_attr(feature = "gui", tauri::command)]
 pub fn cmd_degraded_subsystems() -> Vec<Degraded> {
     degraded()
+}
+
+/// Background capabilities intentionally disabled by user feature settings.
+#[cfg_attr(feature = "gui", tauri::command)]
+pub fn cmd_disabled_subsystems() -> Vec<Disabled> {
+    disabled()
 }
 
 #[cfg(test)]
@@ -431,5 +506,27 @@ mod tests {
         assert!(entry.reason.chars().count() <= MAX_REASON_CHARS);
         assert!(!entry.reason.chars().any(char::is_control));
         recover("supervisor-test-bounded");
+    }
+
+    #[test]
+    fn disabled_capabilities_are_tracked_separately_from_degraded() {
+        const CAP: &str = "supervisor-test-disabled-cap";
+        note_disabled(CAP, "Test worker", "Turned off in Settings", "bg:ci-watch");
+        // Idempotent repeat does not duplicate.
+        note_disabled(CAP, "Test worker", "Turned off in Settings", "bg:ci-watch");
+        let off: Vec<_> = disabled()
+            .into_iter()
+            .filter(|d| d.capability == CAP)
+            .collect();
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].label, "Test worker");
+        assert_eq!(off[0].reason, "Turned off in Settings");
+        assert_eq!(off[0].feature_id, "bg:ci-watch");
+        assert!(
+            degraded().iter().all(|d| d.subsystem != CAP),
+            "intentionally disabled capability must not appear in degraded()"
+        );
+        note_enabled(CAP);
+        assert!(disabled().iter().all(|d| d.capability != CAP));
     }
 }

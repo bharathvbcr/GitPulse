@@ -19,6 +19,8 @@
   } from "@lucide/svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
+  import FeatureGate from "../features/FeatureGate.svelte";
+  import type { Snippet } from "svelte";
   import { formatAge } from "../storage/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
@@ -47,6 +49,7 @@
     initialGroupMode?: "auto" | "repo" | "flat";
     initialFilter?: DockAgentFilter;
     onOpenGlobalAgents?: () => void;
+    globalAgentsAction?: Snippet;
     onSelect: (id: string) => void;
     onGoTo: (id: string) => void;
     onLaunch: (kind: SessionKind) => void;
@@ -64,6 +67,7 @@
     initialGroupMode = "auto",
     initialFilter = "all",
     onOpenGlobalAgents = undefined,
+    globalAgentsAction = undefined,
     onSelect,
     onGoTo,
     onLaunch,
@@ -417,18 +421,22 @@
           <Eye size={12} aria-hidden="true" />
           Follow edits
         </button>
-        {#if onOpenGlobalAgents}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="dock-agents-open-global"
-            title="Open the full Agents view"
-            onclick={onOpenGlobalAgents}
-          >
-            Open Agents
-            <ArrowUpRight size={12} aria-hidden="true" />
-          </button>
+        {#if globalAgentsAction}
+          {@render globalAgentsAction()}
+        {:else if onOpenGlobalAgents}
+          <FeatureGate feature="surface:agents">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="dock-agents-open-global"
+              title="Open the full Agents view"
+              onclick={onOpenGlobalAgents}
+            >
+              Open Agents
+              <ArrowUpRight size={12} aria-hidden="true" />
+            </button>
+          </FeatureGate>
         {/if}
       </div>
     </div>

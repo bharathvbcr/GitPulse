@@ -2,7 +2,7 @@ import type { RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
-import { applyFeatureClamp } from "../features/clamp";
+import { applyFeatureClamp, isCodeMapEnabled } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
 import { formatErrorRaw } from "../ui/formatError";
 import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure";
@@ -223,10 +223,32 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     projected = state;
     setPublished(applyFeatureClamp(state, disabledNow));
   }
+  let lastLiveScopeKey: string | null = null;
+  let lastLiveTrusted: { activeKey: string | null; liveKeys: readonly string[]; visible: boolean } = {
+    activeKey: null,
+    liveKeys: [],
+    visible: false,
+  };
+  function syncLiveIndexScope() {
+    const enabled = isCodeMapEnabled(disabledNow);
+    const scope = enabled
+      ? {
+          activeKey: lastLiveTrusted.activeKey,
+          retainedKeys: lastLiveTrusted.liveKeys,
+          visible: lastLiveTrusted.visible,
+        }
+      : { activeKey: null, retainedKeys: [] as readonly string[], visible: false };
+    const liveKey = JSON.stringify([enabled, scope.activeKey, scope.retainedKeys]);
+    if (liveKey !== lastLiveScopeKey) {
+      lastLiveScopeKey = liveKey;
+      liveIndex.setScope(scope);
+    }
+  }
   featureStore.subscribe(({ disabled }) => {
     if (disabled === disabledNow) return;
     disabledNow = disabled;
     setPublished(applyFeatureClamp(projected, disabled));
+    syncLiveIndexScope();
   });
 
   function field<T>(select: (state: RepoState) => T): Readable<T> {
@@ -253,7 +275,6 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let lastWorkspaceSyncKey: string | null = null;
   const commitDrafts = createCommitDraftStore({ storage });
   let draftTabs: readonly { id: string }[] | null = null;
-  let lastLiveScopeKey: string | null = null;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let workspaceEpoch = 0;
   let droppedPaths: string[] = [];
@@ -316,15 +337,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         visible,
       });
     }
-    const liveKey = JSON.stringify([trusted.activeKey, trusted.liveKeys]);
-    if (liveKey !== lastLiveScopeKey) {
-      lastLiveScopeKey = liveKey;
-      liveIndex.setScope({
-        activeKey: trusted.activeKey,
-        retainedKeys: trusted.liveKeys,
-        visible,
-      });
-    }
+    lastLiveTrusted = {
+      activeKey: trusted.activeKey,
+      liveKeys: trusted.liveKeys,
+      visible,
+    };
+    syncLiveIndexScope();
   }
 
   function commitEdit(closed: readonly string[] = []) {

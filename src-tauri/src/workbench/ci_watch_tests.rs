@@ -1092,26 +1092,38 @@ fn turning_the_watcher_back_on_clears_turned_off_even_with_no_profile_open() {
     let _serial = crate::harness::sidecar::test_serial();
     let fake = Fake::new();
     let mut watcher = Watcher::default();
-    let listed = || {
+    let listed_degraded = || {
         crate::supervisor::degraded()
             .into_iter()
             .any(|entry| entry.subsystem == SUBSYSTEM)
     };
+    let listed_disabled = || {
+        crate::supervisor::disabled()
+            .into_iter()
+            .filter(|entry| entry.capability == crate::capability_supervisor::CAP_CI_WATCH)
+            .collect::<Vec<_>>()
+    };
     assert!(watcher.tick(false, None, &fake).is_none());
     assert!(watcher.tick(false, None, &fake).is_none());
-    let off: Vec<_> = crate::supervisor::degraded()
-        .into_iter()
-        .filter(|entry| entry.subsystem == SUBSYSTEM)
-        .collect();
-    assert_eq!(off.len(), 1, "off is listed in Diagnostics");
-    assert_eq!(
-        off[0].panics, 1,
-        "an unchanged health is recorded once, not once per wake"
+    assert!(
+        !listed_degraded(),
+        "an intentionally turned-off watcher must not be reported as degraded"
     );
+    let off = listed_disabled();
+    assert_eq!(
+        off.len(),
+        1,
+        "off is listed once in Diagnostics' disabled list"
+    );
+    assert_eq!(off[0].feature_id, FEATURE_ID);
     assert!(watcher.tick(true, None, &fake).is_none());
     assert!(
-        !listed(),
+        listed_disabled().is_empty(),
         "back on, the turned-off entry is cleared though no profile is open"
+    );
+    assert!(
+        !listed_degraded(),
+        "back on with no fault, nothing is listed as degraded"
     );
     assert_eq!(
         (fake.asked.get(), fake.remote_asked.get(), fake.wakes.get()),

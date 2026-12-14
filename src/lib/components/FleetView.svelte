@@ -92,6 +92,10 @@
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import FeatureGate from "../features/FeatureGate.svelte";
+  import { navigateToFeature } from "../features/navigate";
+  import { isFeatureAvailable } from "../features/clamp";
+  import { disabledFeatures } from "../features/featureStore";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
   import { buildFleetRows } from "../fleet/row";
@@ -588,9 +592,10 @@
    * narrowed to it only once it did. The scope chip there clears it.
    */
   async function openAgents(row: FleetRow) {
+    if (!isFeatureAvailable("surface:agents", disabledFeatures())) return;
     if (!(await repoStore.openRepo(row.path))) return;
     setAgentsRepositoryScope(row.path);
-    interfaceStore.setGlobalSurface("agents");
+    navigateToFeature({ surface: "agents" });
   }
 
   async function removeRow(row: FleetRow | undefined) {
@@ -1203,23 +1208,35 @@
               <td class="{cellPad} align-top">
                 <FleetCell cell={row.work} label="Worktrees and agents">
                   {#if row.work.kind === "read"}
+                    {@const workValue = row.work.value}
                     <span class="inline-flex items-center gap-1 text-textPrimary">
-                      <Trees size={10} class="shrink-0" />{row.work.value.worktrees}
+                      <Trees size={10} class="shrink-0" />{workValue.worktrees}
                     </span>
-                    {#if row.work.value.agentSessions > 0}
-                      <button
-                        type="button"
-                        class="gp-chip cursor-pointer hover:text-accent"
-                        data-kind="label"
-                        data-tone="neutral"
-                        data-testid="fleet-open-agents"
-                        title={agentKindsTitle(row.work.value.agentKinds)}
-                        onclick={(e) => {
-                          e.stopPropagation();
-                          void openAgents(row);
-                        }}
-                        >{agentSessionsLabel(row.work.value.agentSessions)}</button
-                      >
+                    {#if workValue.agentSessions > 0}
+                      <FeatureGate feature="surface:agents">
+                        <button
+                          type="button"
+                          class="gp-chip cursor-pointer hover:text-accent"
+                          data-kind="label"
+                          data-tone="neutral"
+                          data-testid="fleet-open-agents"
+                          title={agentKindsTitle(workValue.agentKinds)}
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            void openAgents(row);
+                          }}
+                          >{agentSessionsLabel(workValue.agentSessions)}</button
+                        >
+                        {#snippet fallback()}
+                          <span
+                            class="gp-chip"
+                            data-kind="label"
+                            data-tone="neutral"
+                            data-testid="fleet-agents-summary"
+                            >{agentSessionsLabel(workValue.agentSessions)}</span
+                          >
+                        {/snippet}
+                      </FeatureGate>
                     {/if}
                   {/if}
                 </FleetCell>

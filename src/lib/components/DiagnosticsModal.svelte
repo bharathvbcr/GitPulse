@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { DaemonStatus, Degraded, PersistedLog as PersistedLogShape } from "../diagnostics/types";
+  import type { DaemonStatus, Degraded, Disabled, PersistedLog as PersistedLogShape } from "../diagnostics/types";
   import type { DiagnosticEntry, DiagnosticGroup, DiagnosticSeverity } from "../diagnostics/diagnostics";
 
   export type BackendDiagnosticStatus =
@@ -148,6 +148,7 @@
   let memoryReadError = $state<string | null>(null);
   let daemonNotice = $state<string | null>(null);
   let degradedSubsystems = $state<{ subsystem: string; reason: string; panics: number; stopped: boolean }[]>([]);
+  let disabledCapabilities = $state<Disabled[]>([]);
   let backendLoadGeneration = 0;
   let backendLoad: Promise<void> | null = null;
   const diagnosticHealth = diagnostics.health;
@@ -218,11 +219,19 @@
     return `A wayloded daemon from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
   }
 
+  function openFeaturesSettings(): void {
+    onClose?.();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: "features" }));
+    }
+  }
+
   async function loadBackendContext(generation: number): Promise<void> {
-    const [memoryResult, persistedResult, degradedResult, daemonResult] = await Promise.allSettled([
+    const [memoryResult, persistedResult, degradedResult, disabledResult, daemonResult] = await Promise.allSettled([
       invoke<string[]>("cmd_diagnostic_log_tail", {}),
       invoke<PersistedLog>("cmd_diagnostic_persisted_log", {}),
       invoke<Degraded[]>("cmd_degraded_subsystems", {}),
+      invoke<Disabled[]>("cmd_disabled_subsystems", {}),
       invoke<DaemonStatus>("cmd_daemon_status", {}),
     ]);
     if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
@@ -256,6 +265,16 @@
             stopped: d.stopped === true,
           }))
         : [];
+    disabledCapabilities =
+      disabledResult.status === "fulfilled" && Array.isArray(disabledResult.value)
+        ? disabledResult.value.map((d) => ({
+            capability: redactDiagnosticText(String(d.capability)),
+            label: redactDiagnosticText(String(d.label)),
+            reason: redactDiagnosticText(String(d.reason)),
+            feature_id: redactDiagnosticText(String(d.feature_id)),
+            since_unix: Number(d.since_unix) || 0,
+          }))
+        : [];
     daemonNotice =
       daemonResult.status === "fulfilled" ? daemonNoticeFor(daemonResult.value) : null;
     backendStatus = classifyBackendDiagnostics(memoryReadError, backendLines, persistedLog);
@@ -268,6 +287,7 @@
     persistedLog = null;
     memoryReadError = null;
     degradedSubsystems = [];
+    disabledCapabilities = [];
     daemonNotice = null;
     const request = loadBackendContext(generation);
     backendLoad = request;
@@ -656,6 +676,33 @@
               {degraded.subsystem} hit an internal error{degraded.panics > 1 ? ` ${degraded.panics} times` : ""} and {degraded.stopped ? "has stopped; restart Waylode to bring it back" : "is retrying"}: {degraded.reason}
             </p>
           {/each}
+          {#if disabledCapabilities.length > 0}
+            <div
+              class="rounded-xl border border-edgeSoft bg-surface overflow-hidden"
+              data-testid="diagnostics-disabled-capabilities"
+              aria-label="Disabled by user"
+            >
+              <div class="px-3 py-2 flex items-center justify-between gap-2 bg-surfaceHover/40">
+                <span class="text-xs font-medium text-textPrimary">Disabled by user</span>
+                <button
+                  type="button"
+                  class="text-micro font-medium text-accent hover:underline focus-visible:underline cursor-pointer"
+                  data-testid="diagnostics-open-features"
+                  onclick={openFeaturesSettings}
+                >Open Features</button>
+              </div>
+              <div class="p-2 space-y-1.5">
+                {#each disabledCapabilities as cap (cap.capability)}
+                  <div class="px-2.5 py-1.5 rounded-lg bg-surfaceHover/20 flex items-center justify-between gap-3" data-testid="diagnostics-disabled-row">
+                    <span class="text-xs text-textPrimary wrap-break-word">
+                      {cap.label} — <span class="text-textMuted">{cap.reason}</span>
+                    </span>
+                    <span class="gp-chip shrink-0 font-mono" data-kind="label" data-tone="neutral">Paused</span>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
           {#if persistedLog?.degraded}
             <p class="text-meta text-warn wrap-break-word">Durable log is incomplete: {persistedLog.degraded}</p>
           {/if}

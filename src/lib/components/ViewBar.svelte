@@ -23,6 +23,7 @@
   import { fade } from "svelte/transition";
   import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
+  import FeatureGate from "../features/FeatureGate.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
   import { hostPlatform } from "../stores/platformStore";
@@ -275,7 +276,9 @@
       <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
     </button>
 
-    <TerminalPill />
+    <FeatureGate feature="hide:terminal">
+      <TerminalPill />
+    </FeatureGate>
 
     {#if dirty > 0}
       <button

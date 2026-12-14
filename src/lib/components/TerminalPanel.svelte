@@ -1,5 +1,7 @@
 <script lang="ts">
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
+  import FeatureGate from "../features/FeatureGate.svelte";
+  import { navigateToFeature } from "../features/navigate";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -82,6 +84,7 @@
     Bookmark,
     BookmarkPlus,
     AlertTriangle,
+    ArrowUpRight,
   } from "@lucide/svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import {
@@ -8451,12 +8454,27 @@
         canFollow={Boolean(repoPath)}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
-        onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
         onSelect={selectAgentRow}
         onGoTo={goToAgentSession}
         onLaunch={launchAgent}
         onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
-      />
+      >
+        {#snippet globalAgentsAction()}
+          <FeatureGate feature="surface:agents">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="dock-agents-open-global"
+              title="Open the full Agents view"
+              onclick={() => navigateToFeature({ surface: "agents" })}
+            >
+              Open Agents
+              <ArrowUpRight size={12} aria-hidden="true" />
+            </button>
+          </FeatureGate>
+        {/snippet}
+      </DockAgentsSection>
     </div>
   {/if}
 

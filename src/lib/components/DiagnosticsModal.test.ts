@@ -182,6 +182,22 @@ describe("DiagnosticsModal backend log context", () => {
     expect(source.slice(effect, copy)).toContain("void beginBackendLoad()");
   });
 
+  it("loads intentionally disabled capabilities separately and renders a neutral Disabled by user card", () => {
+    expect(source).toContain('"cmd_disabled_subsystems"');
+    expect(source).toContain('data-testid="diagnostics-disabled-capabilities"');
+    expect(source).toContain("Disabled by user");
+    expect(source).toContain("Open Features");
+    expect(source).toContain("Paused");
+    const disabledCard = source.slice(
+      source.indexOf('data-testid="diagnostics-disabled-capabilities"'),
+      source.indexOf("{#if persistedLog?.degraded}"),
+    );
+    expect(disabledCard).not.toContain("text-warn");
+    expect(disabledCard).not.toContain("text-danger");
+    expect(disabledCard).not.toContain("border-danger");
+    expect(disabledCard).not.toContain("border-warn");
+  });
+
   it("classifies healthy, empty, degraded and wholly unavailable reads distinctly", () => {
     expect(classifyBackendDiagnostics(null, ["current"], persisted("/logs/app.log"))).toBe(
       "healthy",

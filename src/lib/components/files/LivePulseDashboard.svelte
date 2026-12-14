@@ -21,6 +21,8 @@
     MessagesSquare,
   } from "@lucide/svelte";
   import { maviStore } from "../../mavi/store.svelte";
+  import { showMaviThread } from "../../mavi/navigate";
+  import FeatureGate from "../../features/FeatureGate.svelte";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
@@ -101,8 +103,7 @@
   let agentByPath = $derived(new Map(agentEdits.map((e) => [e.path, e])));
 
   function openThread(key: string) {
-    repoStore.setActiveTab("mavi");
-    void maviStore.open(key);
+    void showMaviThread(key);
   }
 
   let rawStatuses = $derived($repoStore.statuses);
@@ -358,20 +359,36 @@
     {#if agentThreads.length}
       <div class="space-y-1.5" aria-label="Agents editing this repository">
         {#each agentThreads as thread (thread.key)}
-          <button
-            type="button"
-            class="w-full p-2 rounded-xl border border-edgeSoft bg-surface/50 hover:border-border flex items-center gap-2 text-left"
-            onclick={() => openThread(thread.key)}
-            title="Open this conversation in Mavi"
-          >
-            <MessagesSquare size={13} class="shrink-0 {thread.waiting ? 'text-warn' : thread.working ? 'text-accent' : 'text-textMuted'}" />
-            <span class="min-w-0 flex-1">
-              <span class="block text-xs text-textPrimary truncate">{thread.title}</span>
-              <span class="block text-micro {thread.waiting ? 'text-warn' : 'text-textMuted'}">
-                {thread.waiting ? "Waiting for your answer" : thread.working ? "Editing now" : "Idle"} · {thread.files} {thread.files === 1 ? "file" : "files"} edited
+          <FeatureGate feature="view:mavi">
+            <button
+              type="button"
+              class="w-full p-2 rounded-xl border border-edgeSoft bg-surface/50 hover:border-border flex items-center gap-2 text-left"
+              onclick={() => openThread(thread.key)}
+              title="Open this conversation in Mavi"
+            >
+              <MessagesSquare size={13} class="shrink-0 {thread.waiting ? 'text-warn' : thread.working ? 'text-accent' : 'text-textMuted'}" />
+              <span class="min-w-0 flex-1">
+                <span class="block text-xs text-textPrimary truncate">{thread.title}</span>
+                <span class="block text-micro {thread.waiting ? 'text-warn' : 'text-textMuted'}">
+                  {thread.waiting ? "Waiting for your answer" : thread.working ? "Editing now" : "Idle"} · {thread.files} {thread.files === 1 ? "file" : "files"} edited
+                </span>
               </span>
-            </span>
-          </button>
+            </button>
+            {#snippet fallback()}
+              <div
+                class="w-full p-2 rounded-xl border border-edgeSoft bg-surface/50 flex items-center gap-2 text-left"
+                data-testid="live-pulse-agent-readonly"
+              >
+                <MessagesSquare size={13} class="shrink-0 {thread.waiting ? 'text-warn' : thread.working ? 'text-accent' : 'text-textMuted'}" />
+                <span class="min-w-0 flex-1">
+                  <span class="block text-xs text-textPrimary truncate">{thread.title}</span>
+                  <span class="block text-micro {thread.waiting ? 'text-warn' : 'text-textMuted'}">
+                    {thread.waiting ? "Waiting for your answer" : thread.working ? "Editing now" : "Idle"} · {thread.files} {thread.files === 1 ? "file" : "files"} edited
+                  </span>
+                </span>
+              </div>
+            {/snippet}
+          </FeatureGate>
         {/each}
       </div>
     {/if}

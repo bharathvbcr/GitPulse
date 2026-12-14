@@ -611,7 +611,11 @@ pub async fn cmd_features_save(
 ) -> Result<crate::tool_config::FeaturesView, IpcError> {
     off_thread(move || {
         crate::tool_config::set_features(disabled).map_err(CommandError::from)?;
-        Ok(crate::tool_config::features_view())
+        let view = crate::tool_config::features_view();
+        if !view.unreadable {
+            crate::capability_supervisor::global().notify_features_saved(&view.disabled);
+        }
+        Ok(view)
     })
     .await
 }

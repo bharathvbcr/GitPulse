@@ -41,6 +41,19 @@ export interface Degraded {
 }
 
 /**
+ * A background capability intentionally paused by the user's feature settings,
+ * as `cmd_disabled_subsystems` returns it. Mirrors `Disabled` in
+ * src-tauri/src/supervisor.rs; the pairing is pinned by `npm run check:types`.
+ */
+export interface Disabled {
+  capability: string;
+  label: string;
+  reason: string;
+  feature_id: string;
+  since_unix: number;
+}
+
+/**
  * The attribution daemon, as `cmd_daemon_status` returns it. Mirrors
  * `DaemonStatus` in src-tauri/src/daemon_lock.rs.
  */

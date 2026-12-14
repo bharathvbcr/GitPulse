@@ -335,6 +335,7 @@ impl Watcher {
 
     /// What Diagnostics lists for the watcher: that the person turned it off,
     /// which is neither healthy nor a fault of CI, or else [`Self::fault`].
+    #[cfg(test)]
     pub(crate) fn health(&self, enabled: bool) -> Option<String> {
         if enabled {
             self.fault()
@@ -344,8 +345,26 @@ impl Watcher {
     }
 
     /// Hands [`Self::health`] to Diagnostics when it changed since the last report.
+    /// An intentionally disabled watcher is recorded neutrally under
+    /// [`crate::supervisor::note_disabled`] rather than as a degraded fault.
     fn report_health(&mut self, enabled: bool) {
-        let health = self.health(enabled);
+        if !enabled {
+            let off_state = Some(TURNED_OFF.to_owned());
+            if self.reported.as_ref() == Some(&off_state) {
+                return;
+            }
+            crate::supervisor::note_recovered(SUBSYSTEM);
+            crate::supervisor::note_disabled(
+                crate::capability_supervisor::CAP_CI_WATCH,
+                "CI watch",
+                "Turned off in Settings",
+                FEATURE_ID,
+            );
+            self.reported = Some(off_state);
+            return;
+        }
+        crate::supervisor::note_enabled(crate::capability_supervisor::CAP_CI_WATCH);
+        let health = self.fault();
         if self.reported.as_ref() == Some(&health) {
             return;
         }
@@ -1060,14 +1079,24 @@ pub(crate) fn install(host: WorkbenchState) {
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
+        let supervisor = crate::capability_supervisor::global();
         while host.check_open().is_ok() {
-            let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
+            let gen = supervisor.generation();
+            let enabled = supervisor.is_enabled(crate::capability_supervisor::CAP_CI_WATCH);
+            if !enabled {
+                // Release the SQLite connection/file lock before pausing.
+                held = None;
+            }
+            let open = if enabled {
+                watcher_store(&host, &mut held)
+            } else {
+                None
+            };
             let report = watcher.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            let _ = supervisor.wait_for_change(gen, SWEEP_PERIOD);
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");

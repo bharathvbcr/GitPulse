@@ -70,6 +70,33 @@ export function sectionDisabled(
   return viewDisabled(view, disabled) || sectionOff(view, section, disabled);
 }
 
+/**
+ * True when a feature door or capability is available given `disabled`.
+ * For `section:<view>:<section>`, also requires the parent `view:<view>` to be enabled.
+ */
+export function isFeatureAvailable(id: string, disabled: readonly string[]): boolean {
+  if (id.startsWith("section:")) {
+    const [, view, section] = id.split(":");
+    if (view && section) {
+      return !sectionDisabled(view as ViewTab, section, disabled);
+    }
+  }
+  return !isFeatureDisabled(id, disabled);
+}
+
+/** True when Code → Map is reachable (neither `view:code` nor `section:code:map` is disabled). */
+export function isCodeMapEnabled(disabled: readonly string[]): boolean {
+  return !sectionDisabled("code", "map", disabled);
+}
+
+/**
+ * True when watcher-driven live Code map refresh is enabled (Code → Map is reachable
+ * and `bg:devmap-live-refresh` is not disabled).
+ */
+export function isCodeMapLiveRefreshEnabled(disabled: readonly string[]): boolean {
+  return isCodeMapEnabled(disabled) && !isFeatureDisabled("bg:devmap-live-refresh", disabled);
+}
+
 /** Views still on, in registry order. */
 export function enabledViews(disabled: readonly string[]): ViewTab[] {
   return REGISTERED_VIEWS.map((view) => view.id).filter((id) => !viewDisabled(id, disabled));

@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const live = vi.hoisted(() => ({ disabled: [] as string[] }));
 vi.mock("./featureStore", async (importOriginal) => ({
@@ -16,11 +19,17 @@ import {
   enabledSectionIds,
   featureReason,
   featureReasonForItem,
+  isCodeMapEnabled,
+  isCodeMapLiveRefreshEnabled,
+  isFeatureAvailable,
   reconcileDisabled,
   surfaceDisabled,
   viewDisabled,
   withFeatureState,
 } from "./clamp";
+import { navigateToFeature } from "./navigate";
+import { interfaceStore } from "../stores/interfaceStore";
+import { repoStore } from "../stores/repoStore";
 import { buildMenuState } from "../desktop/menuState";
 import { emptyProjected } from "../repos/projection";
 import type { InterfacePrefs } from "../stores/interfaceStore";
@@ -264,5 +273,111 @@ describe("hide ids only hide, and say so", () => {
       }
       expect(surfaceDisabled("agents", hidden)).toBe(false);
     }
+  });
+});
+
+function walkSourceFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      walkSourceFiles(full, out);
+    } else if (
+      (entry.endsWith(".svelte") || entry.endsWith(".ts")) &&
+      !entry.endsWith(".test.ts") &&
+      !entry.endsWith(".spec.ts")
+    ) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe("declarative FeatureGate doors and static navigation guard", () => {
+  const srcRoot = fileURLToPath(new URL("../../", import.meta.url));
+  const files = walkSourceFiles(srcRoot);
+
+  it("wraps all five optional UI doors with declarative <FeatureGate>", () => {
+    const requiredDoors = [
+      ["lib/components/ViewBar.svelte", 'feature="hide:terminal"'],
+      ["lib/components/TaskBoard.svelte", 'feature="surface:tasks"'],
+      ["lib/components/TerminalPanel.svelte", 'feature="surface:agents"'],
+      ["lib/components/FleetView.svelte", 'feature="surface:agents"'],
+      ["lib/components/files/LivePulseDashboard.svelte", 'feature="view:mavi"'],
+    ] as const;
+    for (const [rel, gate] of requiredDoors) {
+      const content = readFileSync(join(srcRoot, rel), "utf8");
+      expect(content, `${rel} must import FeatureGate`).toContain("FeatureGate.svelte");
+      expect(content, `${rel} must render <FeatureGate ${gate}>`).toContain(`<FeatureGate ${gate}>`);
+    }
+  });
+
+  it("rejects direct ungated calls to optional global surfaces or Mavi view", () => {
+    const surfaceAllowlist = new Set([
+      "lib/features/navigate.ts",
+      "lib/palette/actionRegistry.ts",
+      "lib/palette/catalog.ts",
+      "lib/stores/interfaceStore.ts",
+    ]);
+    const maviAllowlist = new Set([
+      "lib/features/navigate.ts",
+      "lib/palette/actionRegistry.ts",
+    ]);
+    const surfaceRe = /interfaceStore\.setGlobalSurface\(\s*["'](fleet|tasks|agents)["']\s*\)/;
+    const maviRe = /repoStore\.setActiveTab\(\s*["']mavi["']/;
+
+    const surfaceViolations: string[] = [];
+    const maviViolations: string[] = [];
+
+    for (const file of files) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      const content = readFileSync(file, "utf8");
+      if (!surfaceAllowlist.has(rel) && surfaceRe.test(content)) {
+        surfaceViolations.push(rel);
+      }
+      if (!maviAllowlist.has(rel) && maviRe.test(content)) {
+        maviViolations.push(rel);
+      }
+    }
+
+    expect(surfaceViolations, "Use navigateToFeature({ surface }) instead of direct setGlobalSurface").toEqual([]);
+    expect(maviViolations, "Use navigateToFeature({ view: 'mavi' }) / showMaviThread instead of direct setActiveTab('mavi')").toEqual([]);
+  });
+
+  it("navigateToFeature blocks disabled surfaces and views and allows enabled ones", () => {
+    const surfaceSpy = vi.spyOn(interfaceStore, "setGlobalSurface").mockImplementation(() => {});
+    const tabSpy = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    try {
+      expect(navigateToFeature({ surface: "tasks" }, ["surface:tasks"])).toBe(false);
+      expect(navigateToFeature({ surface: "agents" }, ["surface:agents"])).toBe(false);
+      expect(navigateToFeature({ view: "mavi" }, ["view:mavi"])).toBe(false);
+      expect(navigateToFeature({ view: "code", section: "map" }, ["section:code:map"])).toBe(false);
+      expect(navigateToFeature({ view: "code", section: "map" }, ["view:code"])).toBe(false);
+      expect(surfaceSpy).not.toHaveBeenCalled();
+      expect(tabSpy).not.toHaveBeenCalled();
+
+      expect(navigateToFeature({ surface: "tasks" }, [])).toBe(true);
+      expect(surfaceSpy).toHaveBeenCalledWith("tasks");
+
+      expect(navigateToFeature({ view: "mavi" }, [])).toBe(true);
+      expect(surfaceSpy).toHaveBeenCalledWith("repository");
+      expect(tabSpy).toHaveBeenCalledWith("mavi", undefined);
+    } finally {
+      surfaceSpy.mockRestore();
+      tabSpy.mockRestore();
+    }
+  });
+
+  it("isFeatureAvailable and Code map capability helpers respect parent features", () => {
+    expect(isFeatureAvailable("section:code:map", [])).toBe(true);
+    expect(isFeatureAvailable("section:code:map", ["section:code:map"])).toBe(false);
+    expect(isFeatureAvailable("section:code:map", ["view:code"])).toBe(false);
+    expect(isCodeMapEnabled([])).toBe(true);
+    expect(isCodeMapEnabled(["section:code:map"])).toBe(false);
+    expect(isCodeMapEnabled(["view:code"])).toBe(false);
+    expect(isCodeMapLiveRefreshEnabled([])).toBe(true);
+    expect(isCodeMapLiveRefreshEnabled(["bg:devmap-live-refresh"])).toBe(false);
+    expect(isCodeMapLiveRefreshEnabled(["section:code:map"])).toBe(false);
+    expect(isCodeMapLiveRefreshEnabled(["view:code"])).toBe(false);
   });
 });

@@ -1172,26 +1172,37 @@ pub fn maybe_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// status probe is bounded the same way: it runs on its own thread and the call
 /// waits at most [`PROBE_GRACE`] for it (see "Off the IPC path").
 pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome {
-    start_refresh_if(
-        repo_path,
-        repo_changed,
-        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
-    )
+    let sup = crate::capability_supervisor::global();
+    let parents_on = sup.parents_enabled(crate::capability_supervisor::CAP_DEVMAP_LIVE);
+    let live_on = sup.is_enabled(crate::capability_supervisor::CAP_DEVMAP_LIVE);
+    start_refresh_with_capabilities(repo_path, repo_changed, parents_on, live_on)
 }
 
-/// The feature id Settings → Features turns watcher-driven refresh off by.
-const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
-
 /// [`start_refresh`] with the feature's state given, so a test states it.
-/// Only a watcher tick (`repo_changed`) is refused when it is off: activation
-/// and worktree seeding pass `false` and still build a stale index.
+/// Only a watcher tick (`repo_changed`) is refused when `bg:devmap-live-refresh`
+/// is off while parent features (`view:code`, `section:code:map`) remain on.
+#[cfg_attr(not(test), allow(dead_code))]
 fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
-    live_refresh_gated(
+    start_refresh_with_capabilities(repo_path, repo_changed, true, enabled)
+}
+
+/// [`start_refresh`] with explicit parent (`view:code` / `section:code:map`)
+/// and live-refresh (`bg:devmap-live-refresh`) capability flags. When a parent
+/// feature is off, both queued watcher ticks and activation builds halt
+/// immediately without retaining a writer permit.
+fn start_refresh_with_capabilities(
+    repo_path: &str,
+    repo_changed: bool,
+    parents_enabled: bool,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
+    live_refresh_gated_with_parents(
         repo_path,
         repo_changed,
         Instant::now(),
         LiveBuildRun::Detached,
-        enabled,
+        parents_enabled,
+        edits_refresh,
     )
 }
 
@@ -1460,6 +1471,17 @@ fn live_refresh_gated(
     run: LiveBuildRun,
     edits_refresh: bool,
 ) -> LiveRefreshOutcome {
+    live_refresh_gated_with_parents(repo_path, repo_changed, now, run, true, edits_refresh)
+}
+
+fn live_refresh_gated_with_parents(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    parents_enabled: bool,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
     // whatever this ask was for. It is stored before the writer slot is
     // released, so no ask can find the repository idle with it still pending.
@@ -1503,7 +1525,8 @@ fn live_refresh_gated(
             probe_pending: false,
         };
     }
-    if repo_changed && !edits_refresh {
+    if !parents_enabled || (repo_changed && !edits_refresh) {
+        drop(permit);
         return skip_disabled_outcome();
     }
 
@@ -5155,6 +5178,28 @@ exit 2
         assert_eq!(
             serde_json::to_value(LiveRefreshKind::CooledDown).unwrap(),
             serde_json::json!("cooled_down")
+        );
+    }
+
+    #[test]
+    fn parent_feature_disabled_halts_queued_and_activation_builds_and_releases_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let path = dir.path().to_str().unwrap();
+
+        // When parent features (view:code / section:code:map) are off, both
+        // watcher ticks (repo_changed=true) and activation builds (repo_changed=false)
+        // must halt immediately.
+        let watcher_out = start_refresh_with_capabilities(path, true, false, true);
+        assert_eq!(watcher_out.decision, LiveRefreshDecision::SkipDisabled);
+
+        let activation_out = start_refresh_with_capabilities(path, false, false, true);
+        assert_eq!(activation_out.decision, LiveRefreshDecision::SkipDisabled);
+
+        // Writer permit must have been released, never leaked.
+        assert!(
+            cli::claim_build(path).is_ok(),
+            "writer permit was not released when capability was disabled"
         );
     }
 }

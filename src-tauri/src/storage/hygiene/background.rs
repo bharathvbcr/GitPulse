@@ -156,6 +156,11 @@ fn launchctl(args: &[&str]) -> Result<bool, CommandError> {
 #[cfg(target_os = "macos")]
 pub fn refresh_if_stale() -> Result<crate::desktop::launch_agent::Registration, CommandError> {
     use crate::desktop::launch_agent::{inspect, is_translocated, Registration};
+    if !crate::capability_supervisor::global()
+        .is_enabled(crate::capability_supervisor::CAP_STORAGE_HYGIENE_BACKGROUND)
+    {
+        return Ok(Registration::Absent);
+    }
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     // An agent from before the rename means the user turned closed-app
     // cleaning on: write the new one first, then retire the old ones, so a

@@ -4,13 +4,11 @@
  * way: the repository surface, the Mavi view, and the thread (or the new
  * thread form, prefilled).
  */
-import { interfaceStore } from "../stores/interfaceStore";
-import { repoStore } from "../stores/repoStore";
+import { navigateToFeature } from "../features/navigate";
 import { maviStore } from "./store.svelte";
 
 export function showMaviThread(key: string): Promise<void> {
-  interfaceStore.setGlobalSurface("repository");
-  repoStore.setActiveTab("mavi");
+  if (!navigateToFeature({ view: "mavi" })) return Promise.resolve();
   return maviStore.open(key);
 }
 
@@ -22,13 +20,13 @@ export function showMaviThread(key: string): Promise<void> {
 export async function showMaviSession(sessionId: string): Promise<boolean> {
   const record = maviStore.recordFor(sessionId);
   if (!record) return false;
-  await showMaviThread(record.key);
+  if (!navigateToFeature({ view: "mavi" })) return false;
+  await maviStore.open(record.key);
   return true;
 }
 
 /** Opens the new-thread form, with `message` as the start of the first message. */
 export function composeMaviThread(message = "", options: { newWorktree?: boolean } = {}): void {
-  interfaceStore.setGlobalSurface("repository");
-  repoStore.setActiveTab("mavi");
+  if (!navigateToFeature({ view: "mavi" })) return;
   maviStore.requestCompose(message, options);
 }
