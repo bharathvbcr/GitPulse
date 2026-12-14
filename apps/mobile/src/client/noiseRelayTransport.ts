@@ -1,6 +1,7 @@
 import {
   WaylodeCrypto,
   assertNoRawKeyMaterial,
+  normalizeDualRelayAuthHeaders,
 } from "@waylode/crypto";
 import type { OuterFrame, SignedRevocationList } from "../protocol/types";
 import type {
@@ -287,7 +288,8 @@ export function createNoiseRelayTransport(
 
     const signed = await crypto.signRelayRequest(method, normalizedPath, now(), bodyB64);
     assertNoRawKeyMaterial(signed, "signRelayRequest");
-    const authHeaders: Record<string, string> = { ...signed, ...(extraHeaders ?? {}) };
+    const dualSigned = normalizeDualRelayAuthHeaders(signed);
+    const authHeaders: Record<string, string> = { ...dualSigned, ...(extraHeaders ?? {}) };
 
     const fetchFn =
       options.fetchImpl ??
@@ -435,7 +437,8 @@ export function createNoiseRelayTransport(
         try {
           const signed = await crypto.signRelayRequest("GET", requestUri, now(), "");
           assertNoRawKeyMaterial(signed, "signRelayRequest");
-          authHeaders = { ...(extraHeaders ?? {}), ...signed };
+          const dualSigned = normalizeDualRelayAuthHeaders(signed);
+          authHeaders = { ...(extraHeaders ?? {}), ...dualSigned };
         } catch (err) {
           failClosedClose(1008, "relay_auth_sign_failed", err);
           return;

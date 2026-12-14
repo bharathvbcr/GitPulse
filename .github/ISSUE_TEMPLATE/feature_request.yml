@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for proposing an improvement.
 
-        GitPulse has two standing constraints that shape what can be accepted, so it
+        Waylode has two standing constraints that shape what can be accepted, so it
         is worth knowing them up front:
 
         - **Local-first, zero telemetry.** Nothing phones home. Features that require
@@ -24,7 +24,7 @@ body:
       label: What problem does this solve?
       description: |
         Describe the situation you are in, not the solution you have in mind. What are
-        you trying to do, and where does GitPulse get in the way today?
+        you trying to do, and where does Waylode get in the way today?
     validations:
       required: true
 
@@ -32,7 +32,7 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: What should GitPulse do instead? Sketch the interaction if it has UI.
+      description: What should Waylode do instead? Sketch the interaction if it has UI.
     validations:
       required: true
 
@@ -61,7 +61,7 @@ body:
     attributes:
       label: Alternatives considered
       description: |
-        Including "do nothing" — what happens if GitPulse does not add this? Existing
+        Including "do nothing" — what happens if Waylode does not add this? Existing
         workarounds are useful context.
 
   - type: checkboxes

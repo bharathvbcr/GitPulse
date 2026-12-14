@@ -19,7 +19,7 @@ import WaylodeProtocol
 ///    Lock-screen Approve is strictly forbidden (Opus M1): tapping opens the app to the native full-bytes sheet.
 final class NotificationService: UNNotificationServiceExtension {
     private static let appGroup = "__APP_GROUP__"
-    private static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
+    private static let x25519KeyAccount = "waylode.identity.x25519.v1"
     private static let approvalCategoryIdentifier = "WAYLODE_APPROVAL"
     private static let maxPreviewCiphertextBytes = 2048
 
@@ -63,7 +63,7 @@ final class NotificationService: UNNotificationServiceExtension {
             mutableContent.interruptionLevel = .timeSensitive
             if let ticketId = preview.ticketId {
                 mutableContent.userInfo["ticket_id"] = ticketId
-                mutableContent.userInfo["deep_link"] = "gitpulse://approvals/\(ticketId)"
+                mutableContent.userInfo["deep_link"] = "waylode://approvals/\(ticketId)"
             }
         } catch {
             applyGenericFallback(to: mutableContent)
@@ -116,7 +116,7 @@ final class NotificationService: UNNotificationServiceExtension {
             x25519Secret.resetBytes(in: 0..<x25519Secret.count)
         }
         let senderEd25519Pub = try loadSharedKeychainItem(
-            account: "gitpulse.host.\(expectedSenderDeviceId).ed25519_pub"
+            account: "waylode.host.\(expectedSenderDeviceId).ed25519_pub"
         )
 
         #if canImport(WaylodeProtocol)

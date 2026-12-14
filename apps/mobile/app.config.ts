@@ -1,9 +1,10 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
-export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";
-export const WAYLODE_BUNDLE_ID = "com.gitpulse.mobile";
-export const WAYLODE_NSE_BUNDLE_ID = "com.gitpulse.mobile.NotificationService";
-export const WAYLODE_ANDROID_PACKAGE = "com.gitpulse.mobile";
+export const WAYLODE_IOS_APP_GROUP = "group.dev.vbcr.waylode.mobile";
+export const WAYLODE_LEGACY_IOS_APP_GROUP = "group.com.gitpulse.mobile";
+export const WAYLODE_BUNDLE_ID = "dev.vbcr.waylode.mobile";
+export const WAYLODE_NSE_BUNDLE_ID = "dev.vbcr.waylode.mobile.NotificationService";
+export const WAYLODE_ANDROID_PACKAGE = "dev.vbcr.waylode.mobile";
 export const WAYLODE_CODE_SIGNING_CERT_PATH = "./certificates/code-signing-certificate.pem";
 
 export interface WaylodeUpdatesConfig {
@@ -32,14 +33,14 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
   const config: WaylodeMobileConfig = {
     ...base,
     name: "Waylode",
-    slug: "gitpulse-mobile",
+    slug: "waylode-mobile",
     // The OTA runtime (policy "appVersion" below): one value per Expo SDK major, so an update
     // built for one SDK never reaches a binary built for another. Moving the SDK major means
     // a new value here, in package.json, in plugins/templates/ios/Info.plist and in
     // __tests__/runtime-identity.test.ts. https://docs.expo.dev/eas-update/runtime-versions/
     version: "0.2.0",
     orientation: "portrait",
-    scheme: "gitpulse",
+    scheme: "waylode",
     userInterfaceStyle: "dark",
     // React Native New Architecture (Fabric + TurboModules) mandatory for JSI/Expo Modules
     newArchEnabled: true,
@@ -92,14 +93,14 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
       [
         "expo-updates",
         {
-          username: "gitpulse",
+          username: "waylode",
         },
       ],
       [
         "expo-notifications",
         {
           color: "#0F172A",
-          defaultChannel: "gitpulse_approvals",
+          defaultChannel: "waylode_approvals",
         },
       ],
       [

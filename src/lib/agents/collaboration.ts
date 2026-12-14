@@ -319,7 +319,7 @@ export function buildInboxHandoffPrompt(
     lines.push(`Latest message: ${thread.latest_msg.body}`);
   }
   lines.push(
-    `Coordinate progress and post updates on GitPulse inbox thread "${thread.thread_key}".`
+    `Coordinate progress and post updates on Waylode inbox thread "${thread.thread_key}".`
   );
 
   const joined = lines.join("\n").replace(/\u0000/g, "").trim();

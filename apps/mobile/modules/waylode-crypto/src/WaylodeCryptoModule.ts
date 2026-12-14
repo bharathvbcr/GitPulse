@@ -2,17 +2,18 @@ import {
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  normalizeDualRelayAuthHeaders,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
   type DecryptedPushPreview,
   type DenyOnlySignRequest,
   type DevicePublicKeys,
+  type DualRelayAuthHeaders,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
-  type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
@@ -78,7 +79,7 @@ export const WaylodeCrypto = {
     requestUri: string,
     timestampMs: number,
     bodyBytesB64: string,
-  ): Promise<RelayAuthHeaders> {
+  ): Promise<DualRelayAuthHeaders> {
     const headers = await resolveNativeBinding().signRelayRequest(
       method,
       requestUri,
@@ -86,7 +87,7 @@ export const WaylodeCrypto = {
       bodyBytesB64,
     );
     assertNoRawKeyMaterial(headers, "signRelayRequest");
-    return headers;
+    return normalizeDualRelayAuthHeaders(headers);
   },
 
   async openPreview(

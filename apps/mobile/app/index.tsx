@@ -27,7 +27,8 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const { state, legacyMigration, repairingRequired, dismissRepairingPrompt, dismissBanner, resyncNow } =
+    useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
@@ -68,6 +69,25 @@ export default function UnifiedInboxScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* Guided Re-Pairing Prompt after com.gitpulse.mobile -> dev.vbcr.waylode.mobile upgrade */}
+      {repairingRequired && legacyMigration.title && legacyMigration.message && (
+        <View style={[styles.banner, styles.bannerWarn]} testID="legacy-repairing-prompt">
+          <View style={styles.bannerHeader}>
+            <Text style={styles.bannerTitle}>{legacyMigration.title}</Text>
+            <Pressable onPress={dismissRepairingPrompt}>
+              <Text style={styles.dismiss}>Later</Text>
+            </Pressable>
+          </View>
+          <Text style={styles.bannerMsg}>{legacyMigration.message}</Text>
+          <Pressable
+            style={styles.repairBtn}
+            onPress={() => router.push("/pair")}
+          >
+            <Text style={styles.repairBtnText}>Re-pair via QR Code</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
       {state.banners.map((banner) => (
@@ -251,6 +271,15 @@ const styles = StyleSheet.create({
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
   dismiss: { color: colors.textMuted, fontSize: 12 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
+  repairBtn: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 4,
+    alignSelf: "flex-start",
+  },
+  repairBtnText: { color: colors.text, fontSize: 12, fontWeight: "800" },
   section: { marginTop: spacing.md },
   sectionTitle: {
     fontSize: 12,

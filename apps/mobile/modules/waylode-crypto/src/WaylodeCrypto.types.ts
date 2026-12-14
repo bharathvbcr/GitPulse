@@ -35,12 +35,46 @@ export interface DevicePublicKeys {
   /** True if backed by iOS Secure Enclave or Android StrongBox; false if TEE fallback. */
   readonly hardware_backed: boolean;
   readonly key_storage_backend: "ios_secure_enclave" | "android_strongbox" | "android_tee";
+  /** True when fresh Waylode keys were generated on this launch (no existing dev.vbcr.waylode.mobile key). */
+  readonly keys_regenerated?: boolean;
+  /** True when native storage detected inaccessible legacy keys from group.com.gitpulse.mobile or gitpulse_device_meta. */
+  readonly legacy_migration_required?: boolean;
 }
 
 export interface RelayAuthHeaders {
+  readonly "X-Waylode-Device"?: string;
+  readonly "X-Waylode-Timestamp"?: string;
+  readonly "X-Waylode-Signature"?: string;
+  readonly "X-GitPulse-Device"?: string;
+  readonly "X-GitPulse-Timestamp"?: string;
+  readonly "X-GitPulse-Signature"?: string;
+}
+
+export interface DualRelayAuthHeaders {
+  readonly "X-Waylode-Device": string;
+  readonly "X-Waylode-Timestamp": string;
+  readonly "X-Waylode-Signature": string;
   readonly "X-GitPulse-Device": string;
   readonly "X-GitPulse-Timestamp": string;
   readonly "X-GitPulse-Signature": string;
+}
+
+/**
+ * Ensures outbound relay requests carry both canonical `X-Waylode-*` and legacy
+ * `X-GitPulse-*` headers during the coordinated relay transition window.
+ */
+export function normalizeDualRelayAuthHeaders(headers: RelayAuthHeaders): DualRelayAuthHeaders {
+  const device = headers["X-Waylode-Device"] ?? headers["X-GitPulse-Device"] ?? "";
+  const timestamp = headers["X-Waylode-Timestamp"] ?? headers["X-GitPulse-Timestamp"] ?? "";
+  const signature = headers["X-Waylode-Signature"] ?? headers["X-GitPulse-Signature"] ?? "";
+  return {
+    "X-Waylode-Device": device,
+    "X-Waylode-Timestamp": timestamp,
+    "X-Waylode-Signature": signature,
+    "X-GitPulse-Device": device,
+    "X-GitPulse-Timestamp": timestamp,
+    "X-GitPulse-Signature": signature,
+  };
 }
 
 export interface DecryptedPushPreview {

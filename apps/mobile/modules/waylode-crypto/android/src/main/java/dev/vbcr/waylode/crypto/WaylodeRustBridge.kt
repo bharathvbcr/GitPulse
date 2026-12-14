@@ -1,4 +1,4 @@
-package com.gitpulse.crypto
+package dev.vbcr.waylode.crypto
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -25,8 +25,8 @@ import javax.crypto.spec.GCMParameterSpec
  */
 object WaylodeRustBridge {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-    private const val WRAP_KEY_ALIAS = "com.gitpulse.mobile.identity.wrap.aes256.v1"
-    private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
+    private const val WRAP_KEY_ALIAS = "dev.vbcr.waylode.mobile.identity.wrap.aes256.v1"
+    private const val PREFS_NAME = "waylode_wrapped_identity_keys"
     private const val GCM_TAG_BITS = 128
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
@@ -145,7 +145,18 @@ object WaylodeRustBridge {
         val secret = unwrapIdentitySecret(context, "ed25519_v1")
             ?: throw IllegalStateException("Ed25519 identity key not initialized")
         return try {
-            nativeSignRelayRequest(deviceId, secret, method, requestUri, timestampMs, bodyBytes)
+            val raw = nativeSignRelayRequest(deviceId, secret, method, requestUri, timestampMs, bodyBytes)
+            val resolvedDevice = raw["X-Waylode-Device"] ?: raw["X-GitPulse-Device"] ?: deviceId
+            val resolvedTimestamp = raw["X-Waylode-Timestamp"] ?: raw["X-GitPulse-Timestamp"] ?: timestampMs.toString()
+            val resolvedSignature = raw["X-Waylode-Signature"] ?: raw["X-GitPulse-Signature"] ?: ""
+            linkedMapOf(
+                "X-Waylode-Device" to resolvedDevice,
+                "X-Waylode-Timestamp" to resolvedTimestamp,
+                "X-Waylode-Signature" to resolvedSignature,
+                "X-GitPulse-Device" to resolvedDevice,
+                "X-GitPulse-Timestamp" to resolvedTimestamp,
+                "X-GitPulse-Signature" to resolvedSignature,
+            )
         } finally {
             Arrays.fill(secret, 0.toByte())
         }

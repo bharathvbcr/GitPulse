@@ -1,4 +1,4 @@
-package com.gitpulse.crypto
+package dev.vbcr.waylode.crypto
 
 import android.app.AlertDialog
 import android.graphics.Color

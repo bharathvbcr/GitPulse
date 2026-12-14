@@ -13,18 +13,20 @@ import UIKit
 ///    (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `.biometryCurrentSet`, `.privateKeyUsage`).
 ///    Used EXCLUSIVELY for signing `approval.decide` payloads.
 /// 2. Identity Keys (Ed25519 + X25519): Stored in shared App Group Keychain
-///    (`group.com.gitpulse.mobile`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) so the
+///    (`group.dev.vbcr.waylode.mobile`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) so the
 ///    iOS Notification Service Extension can decrypt `<=2KiB` previews without Hermes.
 /// 3. Pinned Account IdentityKey Pub: Stored in Keychain (Opus #15 trust boundary).
 ///
 /// Invariant: Raw private key bytes NEVER cross the JS bridge.
 public final class WaylodeCryptoModule: Module {
-    static let appGroup = "group.com.gitpulse.mobile"
-    static let approvalP256Tag = "com.gitpulse.mobile.approval.p256.v1"
-    static let ed25519KeyAccount = "gitpulse.identity.ed25519.v1"
-    static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
-    static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
-    static let deviceIdAccount = "gitpulse.device.id.v1"
+    static let appGroup = "group.dev.vbcr.waylode.mobile"
+    static let legacyAppGroup = "group.com.gitpulse.mobile"
+    static let approvalP256Tag = "dev.vbcr.waylode.mobile.approval.p256.v1"
+    static let ed25519KeyAccount = "waylode.identity.ed25519.v1"
+    static let x25519KeyAccount = "waylode.identity.x25519.v1"
+    static let pinnedAccountIdentityPubAccount = "waylode.account.identity_pub_ed25519.v1"
+    static let deviceIdAccount = "waylode.device.id.v1"
+    static let legacyDeviceIdAccount = "gitpulse.device.id.v1"
 
     public func definition() -> ModuleDefinition {
         Name("WaylodeCrypto")
@@ -301,6 +303,9 @@ public final class WaylodeCryptoModule: Module {
     // MARK: - Two-Key Hardware Storage (Opus M2)
 
     private func ensureOrCreateDeviceKeys() throws -> [String: Any] {
+        let hadExistingWaylodeIdentity = (try? loadSharedKeychainSecret(account: Self.deviceIdAccount)) != nil
+        let legacyMigrationRequired = !hadExistingWaylodeIdentity && detectLegacyAppGroupMigrationNeeded()
+
         let deviceId = try ensureDeviceId()
         let p256Key = try ensureSecureEnclaveP256Key()
         guard let p256Pub = SecKeyCopyPublicKey(p256Key) else {
@@ -323,7 +328,26 @@ public final class WaylodeCryptoModule: Module {
             "approval_pub_p256_b64": sec1P256Pub.base64EncodedString(),
             "hardware_backed": true,
             "key_storage_backend": "ios_secure_enclave",
+            "keys_regenerated": !hadExistingWaylodeIdentity,
+            "legacy_migration_required": legacyMigrationRequired,
         ]
+    }
+
+    /// Probes whether the device previously held keys under `group.com.gitpulse.mobile`
+    /// that cannot be read under the migrated `group.dev.vbcr.waylode.mobile` App Group.
+    private func detectLegacyAppGroupMigrationNeeded() -> Bool {
+        let legacyQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.legacyAppGroup,
+            kSecAttrAccount as String: Self.legacyDeviceIdAccount,
+            kSecAttrAccessGroup as String: Self.legacyAppGroup,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(legacyQuery as CFDictionary, &item)
+        // Either a legacy record is found or the new bundle lacks entitlement for the legacy group.
+        return status == errSecSuccess || status == errSecMissingEntitlement
     }
 
     private func ensureSecureEnclaveP256Key() throws -> SecKey {

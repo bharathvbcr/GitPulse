@@ -105,15 +105,16 @@ export function describePushExtensionsPlan(
   options: WithNsePluginOptions = {},
 ): ConfigPluginManifestResult {
   assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
+  const androidPackage = options.androidPackage ?? "dev.vbcr.waylode.mobile";
   return {
     iosExtensionName: "WaylodeNotificationService",
     iosBundleIdentifier:
-      options.nseBundleIdentifier ?? "com.gitpulse.mobile.NotificationService",
-    iosAppGroup: options.appGroup ?? "group.com.gitpulse.mobile",
+      options.nseBundleIdentifier ?? "dev.vbcr.waylode.mobile.NotificationService",
+    iosAppGroup: options.appGroup ?? "group.dev.vbcr.waylode.mobile",
     iosUsesHermes: false,
     iosMemoryBudgetMb: 24,
-    androidMessagingServiceClass: "com.gitpulse.mobile.push.WaylodeMessagingService",
-    androidActionReceiverClass: "com.gitpulse.mobile.push.WaylodeNotificationActionReceiver",
+    androidMessagingServiceClass: `${androidPackage}.push.WaylodeMessagingService`,
+    androidActionReceiverClass: `${androidPackage}.push.WaylodeNotificationActionReceiver`,
     androidBudgetSeconds: 10,
     androidAlwaysPostsVisibleNotification: true,
     notificationCategories: NOTIFICATION_CATEGORIES,
@@ -199,7 +200,7 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
         "android",
         async (modConfig) => {
           const templateDir = path.resolve(__dirname, "templates/android");
-          const pkgPath = (options.androidPackage ?? "com.gitpulse.mobile").replaceAll(".", "/");
+          const pkgPath = (options.androidPackage ?? "dev.vbcr.waylode.mobile").replaceAll(".", "/");
           const targetDir = path.join(
             modConfig.modRequest.platformProjectRoot,
             "app/src/main/java",

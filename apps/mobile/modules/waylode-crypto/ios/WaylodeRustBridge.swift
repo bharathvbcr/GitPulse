@@ -174,6 +174,9 @@ final class WaylodeRustBridge {
             body: body
         )
         return [
+            "X-Waylode-Device": headers.device,
+            "X-Waylode-Timestamp": headers.timestamp,
+            "X-Waylode-Signature": headers.signature,
             "X-GitPulse-Device": headers.device,
             "X-GitPulse-Timestamp": headers.timestamp,
             "X-GitPulse-Signature": headers.signature,

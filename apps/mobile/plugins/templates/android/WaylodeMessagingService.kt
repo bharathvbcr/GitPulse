@@ -1,4 +1,4 @@
-package com.gitpulse.mobile.push
+package dev.vbcr.waylode.mobile.push
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,7 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import androidx.core.app.NotificationCompat
-import com.gitpulse.crypto.WaylodeRustBridge
+import dev.vbcr.waylode.crypto.WaylodeRustBridge
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.runBlocking
@@ -32,13 +32,13 @@ import org.json.JSONObject
 class WaylodeMessagingService : FirebaseMessagingService() {
 
     companion object {
-        const val CHANNEL_ID = "gitpulse_approvals"
+        const val CHANNEL_ID = "waylode_approvals"
         const val CHANNEL_NAME = "Waylode Approval Requests"
         const val MAX_PREVIEW_CT_BYTES = 2048
         const val DECRYPT_BUDGET_MS = 8_000L
 
-        const val ACTION_DENY = "com.gitpulse.mobile.action.DENY"
-        const val ACTION_DENY_AND_INTERRUPT = "com.gitpulse.mobile.action.DENY_AND_INTERRUPT"
+        const val ACTION_DENY = "dev.vbcr.waylode.mobile.action.DENY"
+        const val ACTION_DENY_AND_INTERRUPT = "dev.vbcr.waylode.mobile.action.DENY_AND_INTERRUPT"
         const val EXTRA_TICKET_ID = "ticket_id"
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_INPUT_SHA256 = "input_sha256"
@@ -85,7 +85,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             return null
         }
         val hostPubPrefs = applicationContext.getSharedPreferences(
-            "gitpulse_pinned_hosts",
+            "waylode_pinned_hosts",
             Context.MODE_PRIVATE,
         )
         val senderPubB64 = hostPubPrefs.getString("ed25519_pub_$hostDevice", null) ?: return null
@@ -117,7 +117,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
     ) {
         val notificationId = if (ticketId.isNotEmpty()) ticketId.hashCode() else System.currentTimeMillis().toInt()
         val deepLinkUri = Uri.parse(
-            if (ticketId.isNotEmpty()) "gitpulse://approvals/$ticketId" else "gitpulse://",
+            if (ticketId.isNotEmpty()) "waylode://approvals/$ticketId" else "waylode://",
         )
         val openAppIntent = Intent(Intent.ACTION_VIEW, deepLinkUri).apply {
             setPackage(packageName)

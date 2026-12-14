@@ -1,7 +1,8 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { applyExpectations, EXPECTATIONS, kindOf, plan, readerRanges, renameIn } from "./brand-rename.mjs";
 
-function applyRename(source: string, kind: "ts" | "rust" | "svelte" | "html" | "md", path = ""): string {
+function applyRename(source: string, kind: "ts" | "rust" | "svelte" | "html" | "md" | "yaml", path = ""): string {
   const { ranges } = readerRanges(source, kind, path);
   return renameIn(source, ranges).text;
 }
@@ -179,9 +180,15 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
     expect(out).toContain("/* GitPulse */");
   });
 
-  it("scopes the rename to app copy and user docs", () => {
+  it("scopes the rename to app copy, HTML, YAML templates, CLI hooks, prompts, and user docs", () => {
     expect(kindOf("src/lib/ui/formatError.ts")).toBe("ts");
+    expect(kindOf("src/lib/health/agentPrompts.ts")).toBe("ts");
     expect(kindOf("src/lib/ui/formatError.test.ts")).toBeNull();
+    expect(kindOf("index.html")).toBe("html");
+    expect(kindOf("status.html")).toBe("html");
+    expect(kindOf(".github/ISSUE_TEMPLATE/bug_report.yml")).toBe("yaml");
+    expect(kindOf("src-tauri/src/bin/waylode-hook.rs")).toBe("rust");
+    expect(kindOf("src-tauri/src/hooks/signal_guard.rs")).toBe("rust");
     expect(kindOf("src-tauri/src/mcp/mod.rs")).toBeNull();
     expect(kindOf("src-tauri/src/hooks/mod.rs")).toBeNull();
     expect(kindOf("src-tauri/src/desktop/tray.rs")).toBe("rust");
@@ -190,5 +197,62 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
     expect(kindOf("docs/RELEASE_NOTES_v0.2.0.md")).toBeNull();
     expect(kindOf("CLAUDE.md")).toBeNull();
     expect(kindOf("docs/INSTALLATION.md")).toBe("md");
+  });
+
+  it("renames YAML issue template prose while preserving comments and GitHub repo URLs", () => {
+    const yaml = [
+      "# GitPulse comment stays untouched",
+      "description: Something in GitPulse behaves incorrectly.",
+      "url: https://github.com/bharathvbcr/GitPulse/issues",
+      "note: Run `GitPulse --help` to inspect.",
+    ].join("\n");
+    const out = applyRename(yaml, "yaml", ".github/ISSUE_TEMPLATE/bug_report.yml");
+    expect(out).toContain("# GitPulse comment stays untouched");
+    expect(out).toContain("description: Something in Waylode behaves incorrectly.");
+    expect(out).toContain("url: https://github.com/bharathvbcr/GitPulse/issues");
+    expect(out).toContain("note: Run `GitPulse --help` to inspect.");
+  });
+
+  it("keeps index.html, status.html, and desktop settings free of legacy domains and binary names", () => {
+    const indexHtml = readFileSync("index.html", "utf8");
+    expect(indexHtml).not.toContain("gitpulse.vbcr.dev");
+    expect(indexHtml).toContain("https://waylode.vbcr.dev/");
+
+    const statusHtml = readFileSync("status.html", "utf8");
+    expect(statusHtml).not.toContain("GitPulse");
+    expect(statusHtml).toContain("Waylode Status");
+
+    const idleMemory = readFileSync("src/lib/components/IdleMemorySetting.svelte", "utf8");
+    expect(idleMemory).not.toContain("<code>gitpulse-ptyd</code>");
+    expect(idleMemory).toContain("<code>waylode-ptyd</code>");
+  });
+
+  it("enforces Waylode mobile bundle IDs, App Group, NSE, native crypto modules, and relay host", () => {
+    const appConfig = readFileSync("apps/mobile/app.config.ts", "utf8");
+    expect(appConfig).toContain('WAYLODE_IOS_APP_GROUP = "group.dev.vbcr.waylode.mobile"');
+    expect(appConfig).toContain('WAYLODE_BUNDLE_ID = "dev.vbcr.waylode.mobile"');
+    expect(appConfig).toContain('WAYLODE_NSE_BUNDLE_ID = "dev.vbcr.waylode.mobile.NotificationService"');
+    expect(appConfig).toContain('WAYLODE_ANDROID_PACKAGE = "dev.vbcr.waylode.mobile"');
+    expect(appConfig).toContain('slug: "waylode-mobile"');
+    expect(appConfig).toContain('scheme: "waylode"');
+    expect(appConfig).toContain('defaultChannel: "waylode_approvals"');
+
+    const withNse = readFileSync("apps/mobile/plugins/with-nse.ts", "utf8");
+    expect(withNse).toContain("dev.vbcr.waylode.mobile.NotificationService");
+    expect(withNse).toContain("group.dev.vbcr.waylode.mobile");
+    expect(withNse).not.toContain("com.gitpulse.mobile");
+
+    const expoModuleConfig = readFileSync("apps/mobile/modules/waylode-crypto/expo-module.config.json", "utf8");
+    expect(expoModuleConfig).toContain("dev.vbcr.waylode.crypto.WaylodeCryptoModule");
+    expect(expoModuleConfig).not.toContain("com.gitpulse.crypto");
+
+    const iosBridge = readFileSync("apps/mobile/modules/waylode-crypto/ios/WaylodeRustBridge.swift", "utf8");
+    expect(iosBridge).toContain('"X-Waylode-Device"');
+    expect(iosBridge).toContain('"X-GitPulse-Device"');
+
+    const controlPlane = readFileSync("apps/mobile/src/state/ControlPlaneContext.tsx", "utf8");
+    expect(controlPlane).not.toContain("relay.gitpulse.dev");
+    const legacyMigration = readFileSync("apps/mobile/src/state/legacyMigration.ts", "utf8");
+    expect(legacyMigration).toContain("wss://relay.waylode.dev/v1/tunnel/ws");
   });
 });

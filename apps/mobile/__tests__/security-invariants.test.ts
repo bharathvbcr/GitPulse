@@ -4,7 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildMobileAppConfig,
+  WAYLODE_ANDROID_PACKAGE,
+  WAYLODE_BUNDLE_ID,
   WAYLODE_IOS_APP_GROUP,
+  WAYLODE_NSE_BUNDLE_ID,
   validateMobileAppConfig,
 } from "../app.config";
 import {
@@ -74,6 +77,9 @@ function makeMockBinding(
     },
     async signRelayRequest() {
       return {
+        "X-Waylode-Device": "ios-dev-1",
+        "X-Waylode-Timestamp": "1700000000000",
+        "X-Waylode-Signature": "sigB64==",
         "X-GitPulse-Device": "ios-dev-1",
         "X-GitPulse-Timestamp": "1700000000000",
         "X-GitPulse-Signature": "sigB64==",
@@ -229,7 +235,7 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
   });
 
   it("withWaylodePushExtensions executes iOS NSE + Android FCM mods and enforces AndroidManifest hygiene", async () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gitpulse-nse-test-"));
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "waylode-nse-test-"));
     const iosRoot = path.join(tmpRoot, "ios");
     const androidRoot = path.join(tmpRoot, "android");
     fs.mkdirSync(iosRoot, { recursive: true });
@@ -239,8 +245,8 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
       const base = buildMobileAppConfig({});
       const modded = withWaylodePushExtensions(base, {
         appGroup: WAYLODE_IOS_APP_GROUP,
-        nseBundleIdentifier: "com.gitpulse.mobile.NotificationService",
-        androidPackage: "com.gitpulse.mobile",
+        nseBundleIdentifier: WAYLODE_NSE_BUNDLE_ID,
+        androidPackage: WAYLODE_ANDROID_PACKAGE,
       }) as unknown as {
         mods?: {
           ios?: {
@@ -277,13 +283,13 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
       );
       expect(renderedSwift).toContain(`appGroup = "${WAYLODE_IOS_APP_GROUP}"`);
       expect(renderedSwift).not.toContain("__APP_GROUP__");
-      expect(renderedPlist).toContain("com.gitpulse.mobile.NotificationService");
+      expect(renderedPlist).toContain("dev.vbcr.waylode.mobile.NotificationService");
       expect(renderedEntitlements).toContain(WAYLODE_IOS_APP_GROUP);
 
       await modded.mods!.android!.dangerous!({
         modRequest: { projectRoot: tmpRoot, platformProjectRoot: androidRoot },
       });
-      const pushDir = path.join(androidRoot, "app/src/main/java/com/gitpulse/mobile/push");
+      const pushDir = path.join(androidRoot, "app/src/main/java/dev/vbcr/waylode/mobile/push");
       expect(fs.existsSync(path.join(pushDir, "WaylodeMessagingService.kt"))).toBe(true);
       expect(fs.existsSync(path.join(pushDir, "WaylodeNotificationActionReceiver.kt"))).toBe(true);
 
@@ -520,7 +526,7 @@ describe("Opus M2: JS bridge never exposes raw key bytes & enforces two-key hard
     const kotlinModule = fs.readFileSync(
       path.join(
         MOBILE_ROOT,
-        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeCryptoModule.kt",
+        "modules/waylode-crypto/android/src/main/java/dev/vbcr/waylode/crypto/WaylodeCryptoModule.kt",
       ),
       "utf8",
     );
@@ -535,6 +541,13 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
   it("default mobile config passes validation with New Arch, code signing, App Group, and no full-screen intent", () => {
     const cfg = buildMobileAppConfig({});
     expect(cfg.newArchEnabled).toBe(true);
+    expect(cfg.slug).toBe("waylode-mobile");
+    expect(cfg.scheme).toBe("waylode");
+    expect(cfg.ios?.bundleIdentifier).toBe(WAYLODE_BUNDLE_ID);
+    expect(cfg.android?.package).toBe(WAYLODE_ANDROID_PACKAGE);
+    expect(WAYLODE_BUNDLE_ID).toBe("dev.vbcr.waylode.mobile");
+    expect(WAYLODE_IOS_APP_GROUP).toBe("group.dev.vbcr.waylode.mobile");
+    expect(WAYLODE_NSE_BUNDLE_ID).toBe("dev.vbcr.waylode.mobile.NotificationService");
     expect(cfg.updates.codeSigningCertificate).toBe("./certificates/code-signing-certificate.pem");
     expect(cfg.updates.codeSigningMetadata.alg).toBe("rsa-v1_5-sha256");
     expect(
@@ -740,7 +753,7 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     const kotlinSheet = fs.readFileSync(
       path.join(
         MOBILE_ROOT,
-        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeSteeringSheetView.kt",
+        "modules/waylode-crypto/android/src/main/java/dev/vbcr/waylode/crypto/WaylodeSteeringSheetView.kt",
       ),
       "utf8",
     );

@@ -1208,7 +1208,7 @@ fn plan_with(command: &str, env: EnvFn, dialect: Dialect) -> Plan {
     if command.len() > MAX_COMMAND_BYTES {
         if contains_kill(command) {
             plan.unparsed = Some(format!(
-                "the command is longer than the {MAX_COMMAND_BYTES} bytes GitPulse reads"
+                "the command is longer than the {MAX_COMMAND_BYTES} bytes Waylode reads"
             ));
         }
         return plan;
@@ -2383,7 +2383,7 @@ impl Cx<'_> {
                         self.unevaluable(
                             text,
                             r.elevated,
-                            "the shell runs a script piped into it, which GitPulse does not \
+                            "the shell runs a script piped into it, which Waylode does not \
                              read, and the pipeline names a signal tool"
                                 .into(),
                         );
@@ -2431,7 +2431,7 @@ impl Cx<'_> {
                 text,
                 false,
                 "which program runs, or what script it is given, is built from something \
-                 GitPulse cannot expand, on a line that names a signal tool"
+                 Waylode cannot expand, on a line that names a signal tool"
                     .into(),
             );
         }
@@ -2736,7 +2736,7 @@ impl Cx<'_> {
                 Ok(p) if p.prog == "{}" => self.unevaluable(
                     text.to_string(),
                     r.elevated || p.elevated,
-                    "`find -exec {}` runs each file it finds as a program, so GitPulse cannot \
+                    "`find -exec {}` runs each file it finds as a program, so Waylode cannot \
                      tell what it would do"
                         .into(),
                 ),
@@ -2745,7 +2745,7 @@ impl Cx<'_> {
                     r.elevated || p.elevated,
                     format!(
                         "`find -exec {}` runs it once for each file it finds, with the file \
-                         named in the arguments, so GitPulse cannot tell which processes it \
+                         named in the arguments, so Waylode cannot tell which processes it \
                          would signal",
                         p.prog
                     ),
@@ -2782,8 +2782,8 @@ impl Cx<'_> {
             self.unevaluable(
                 text,
                 r.elevated,
-                "`ssh` to this machine (or to a host GitPulse cannot name) runs the signal \
-                 command in a shell GitPulse does not read"
+                "`ssh` to this machine (or to a host Waylode cannot name) runs the signal \
+                 command in a shell Waylode does not read"
                     .into(),
             );
         }
@@ -2822,7 +2822,7 @@ impl Cx<'_> {
             self.unevaluable(
                 text.to_string(),
                 elevated,
-                "the pids come from a command GitPulse could not read".into(),
+                "the pids come from a command Waylode could not read".into(),
             );
             return;
         };
@@ -2906,7 +2906,7 @@ impl Cx<'_> {
             other => self.unevaluable(
                 format!("{text} (pids from `{source}`)"),
                 elevated,
-                format!("the pids come from `{other}`, which GitPulse cannot evaluate"),
+                format!("the pids come from `{other}`, which Waylode cannot evaluate"),
             ),
         }
     }
@@ -2998,7 +2998,7 @@ impl Cx<'_> {
                     self.unevaluable(
                         text.to_string(),
                         elevated,
-                        "the pids come from a variable GitPulse could not follow, on a line \
+                        "the pids come from a variable Waylode could not follow, on a line \
                          that runs pgrep or pidof"
                             .into(),
                     );
@@ -3233,7 +3233,7 @@ fn parse_pgrep_bsd(all: &[Word], pkill: bool) -> Parsed<PgrepSpec> {
             }
             'G' | 't' => {
                 return Parsed::Unevaluable(format!(
-                    "`-{flag}` selects by {}, which is not in the process table GitPulse reads",
+                    "`-{flag}` selects by {}, which is not in the process table Waylode reads",
                     if *flag == 'G' { "group id" } else { "terminal" }
                 ));
             }
@@ -3253,7 +3253,7 @@ fn parse_pgrep_bsd(all: &[Word], pkill: bool) -> Parsed<PgrepSpec> {
         let w = &args[i];
         if w.dynamic {
             return Parsed::Unevaluable(format!(
-                "the pattern `{}` is built from a variable GitPulse cannot expand",
+                "the pattern `{}` is built from a variable Waylode cannot expand",
                 w.src
             ));
         }
@@ -3297,7 +3297,7 @@ fn parse_killall_bsd(args: &[Word]) -> Parsed<KillallSpec> {
             'c' => spec.only = arg.clone(),
             't' => {
                 return Parsed::Unevaluable(
-                    "`-t` selects by terminal, which is not in the process table GitPulse reads"
+                    "`-t` selects by terminal, which is not in the process table Waylode reads"
                         .into(),
                 )
             }
@@ -3317,7 +3317,7 @@ fn parse_killall_bsd(args: &[Word]) -> Parsed<KillallSpec> {
         let w = &args[i];
         if w.dynamic {
             return Parsed::Unevaluable(format!(
-                "the name `{}` is built from a variable GitPulse cannot expand",
+                "the name `{}` is built from a variable Waylode cannot expand",
                 w.src
             ));
         }
@@ -3428,7 +3428,7 @@ fn resolve_long<'a>(name: &str, longs: &'a [Long]) -> Result<&'a Long, String> {
     let mut candidates = longs.iter().filter(|l| l.name.starts_with(name));
     match (candidates.next(), candidates.next()) {
         (Some(only), None) if !name.is_empty() => Ok(only),
-        (None, _) => Err(format!("`{name}` is not an option GitPulse reads")),
+        (None, _) => Err(format!("`{name}` is not an option Waylode reads")),
         _ => Err(format!("`{name}` abbreviates more than one option")),
     }
 }
@@ -3534,7 +3534,7 @@ fn gnu_options(
                 out.opts.push((*c, None));
             } else {
                 return Err(Reject::Unevaluable(format!(
-                    "`{t}` is not an option GitPulse reads, and the Linux tools also read a \
+                    "`{t}` is not an option Waylode reads, and the Linux tools also read a \
                      signal written like one"
                 )));
             }
@@ -3581,19 +3581,19 @@ fn procps_signal(spec: &str) -> Option<bool> {
 /// select by something the process table does not carry.
 fn procps_unmodelled(letter: char) -> &'static str {
     match letter {
-        'w' => "`-w` lists threads, which are not in the process table GitPulse reads",
-        'H' => "`-H` selects by signal handler, which is not in the process table GitPulse reads",
-        'O' => "`-O` selects by process age, which GitPulse does not evaluate",
-        's' => "`-s` selects by session id, which is not in the process table GitPulse reads",
-        'G' => "`-G` selects by group id, which is not in the process table GitPulse reads",
-        't' => "`-t` selects by terminal, which is not in the process table GitPulse reads",
-        'r' => "`-r` selects by run state, which is not in the process table GitPulse reads",
+        'w' => "`-w` lists threads, which are not in the process table Waylode reads",
+        'H' => "`-H` selects by signal handler, which is not in the process table Waylode reads",
+        'O' => "`-O` selects by process age, which Waylode does not evaluate",
+        's' => "`-s` selects by session id, which is not in the process table Waylode reads",
+        'G' => "`-G` selects by group id, which is not in the process table Waylode reads",
+        't' => "`-t` selects by terminal, which is not in the process table Waylode reads",
+        'r' => "`-r` selects by run state, which is not in the process table Waylode reads",
         'C' => {
-            "`--cgroup` selects by control group, which is not in the process table GitPulse reads"
+            "`--cgroup` selects by control group, which is not in the process table Waylode reads"
         }
         _ => {
             "`--ns` and `--nslist` select by namespace, which is not in the process table \
-              GitPulse reads"
+              Waylode reads"
         }
     }
 }
@@ -3604,7 +3604,7 @@ fn parse_pgrep_procps(all: &[Word], pkill: bool) -> Parsed<PgrepSpec> {
     // GitPulse cannot expand is not something to guess at.
     if all.iter().any(|w| w.dynamic) {
         return Parsed::Unevaluable(
-            "an argument is built from a variable GitPulse cannot expand".into(),
+            "an argument is built from a variable Waylode cannot expand".into(),
         );
     }
     let mut words: Vec<&Word> = all.iter().collect();
@@ -3726,7 +3726,7 @@ fn parse_pgrep_procps(all: &[Word], pkill: bool) -> Parsed<PgrepSpec> {
 fn parse_killall_procps(args: &[Word]) -> Parsed<KillallSpec> {
     if args.iter().any(|w| w.dynamic) {
         return Parsed::Unevaluable(
-            "an argument is built from a variable GitPulse cannot expand".into(),
+            "an argument is built from a variable Waylode cannot expand".into(),
         );
     }
     let words: Vec<&Word> = args.iter().collect();
@@ -3767,19 +3767,19 @@ fn parse_killall_procps(args: &[Word]) -> Parsed<KillallSpec> {
             }
             'y' | 'o' => {
                 return Parsed::Unevaluable(
-                    "`-y` and `-o` select by process age, which GitPulse does not evaluate".into(),
+                    "`-y` and `-o` select by process age, which Waylode does not evaluate".into(),
                 )
             }
             'n' => {
                 return Parsed::Unevaluable(
-                    "`-n` selects by namespace, which is not in the process table GitPulse reads"
+                    "`-n` selects by namespace, which is not in the process table Waylode reads"
                         .into(),
                 )
             }
             _ => {
                 return Parsed::Unevaluable(
                     "`-Z` selects by security context, which is not in the process table \
-                     GitPulse reads"
+                     Waylode reads"
                         .into(),
                 )
             }
@@ -3802,7 +3802,7 @@ fn parse_killall_procps(args: &[Word]) -> Parsed<KillallSpec> {
         if !spec.regex && text.contains('/') {
             return Parsed::Unevaluable(format!(
                 "the name `{text}` is a path, which killall matches against the executable's \
-                 inode, not the table GitPulse reads"
+                 inode, not the table Waylode reads"
             ));
         }
         spec.names.push(text.clone());
@@ -4178,12 +4178,12 @@ fn compile(dialect: Dialect, pattern: &str, icase: bool, exact: bool) -> Result<
         .dot_matches_new_line(procps)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|e| format!("the pattern `{pattern}` is not one GitPulse can evaluate ({e})"))?;
+        .map_err(|e| format!("the pattern `{pattern}` is not one Waylode can evaluate ({e})"))?;
     let mut uncertain = procps.then(|| ere_uncertainty(pattern)).flatten();
     if procps && icase && !pattern.is_ascii() && uncertain.is_none() {
         uncertain = Some(
             "`-i` folds case by the locale's rules for a pattern outside ASCII (`ı` is an `I` to \
-             glibc), which GitPulse's engine does differently"
+             glibc), which Waylode's engine does differently"
                 .to_string(),
         );
     }
@@ -4229,7 +4229,7 @@ fn row_uncertainty(
     if icase && subjects.iter().any(|s| !s.is_ascii()) {
         return Some(
             "`-i` folds case by the locale's rules for a name or command line outside ASCII \
-             (`ı` is an `I` to glibc), which GitPulse's engine does differently"
+             (`ı` is an `I` to glibc), which Waylode's engine does differently"
                 .to_string(),
         );
     }
@@ -4240,7 +4240,7 @@ fn row_uncertainty(
     {
         return Some(
             "a name or command line holds bytes that are not valid UTF-8: the procps tools \
-             count them one character at a time (or as one, for a surrogate), and GitPulse holds \
+             count them one character at a time (or as one, for a surrogate), and Waylode holds \
              them replaced, so a `.` or a bracket may count differently"
                 .to_string(),
         );
@@ -4320,7 +4320,7 @@ fn ere_uncertainty(pattern: &str) -> Option<String> {
                 Some(c) => {
                     return Some(format!(
                         "`\\{c}` is a different thing to glibc's regcomp, which the tools use, \
-                         than to the regular-expression engine GitPulse evaluates with"
+                         than to the regular-expression engine Waylode evaluates with"
                     ))
                 }
                 None => return Some("the pattern ends in a backslash".to_string()),
@@ -4368,7 +4368,7 @@ fn bracket_end(chars: &[char], start: usize) -> Result<usize, String> {
     let unlike = |what: &str| {
         Err(format!(
             "{what} in a bracket expression is read differently by glibc's regcomp, which the \
-             tools use, and by the regular-expression engine GitPulse evaluates with"
+             tools use, and by the regular-expression engine Waylode evaluates with"
         ))
     };
     let mut i = start + 1;
@@ -4404,7 +4404,7 @@ fn uids(facts: &Facts, names: &[String]) -> Result<Vec<u32>, String> {
             n.parse::<u32>()
                 .ok()
                 .or_else(|| facts.users.get(n).copied())
-                .ok_or_else(|| format!("GitPulse could not look up the user `{n}`"))
+                .ok_or_else(|| format!("Waylode could not look up the user `{n}`"))
         })
         .collect()
 }
@@ -4923,12 +4923,12 @@ fn describe_killall(spec: &KillallSpec) -> String {
 }
 
 fn deny_reason(finding: &Finding, why: &str, tally: Option<&Tally>, advice: &str) -> String {
-    let mut reason = format!("GitPulse's signal guard refused `{}`: {why}", finding.text);
+    let mut reason = format!("Waylode's signal guard refused `{}`: {why}", finding.text);
     if let Some(t) = tally {
         reason.push_str(&format!(
-            "\nIt would signal {} of your processes: {} agent session{} ({} hosted by GitPulse), \
-             {} GitPulse process{} (the app, its terminal host gitpulse-ptyd, gitpulsed, \
-             gitpulse-mcp), {} terminal session{} GitPulse hosts, and {} in a GitPulse \
+            "\nIt would signal {} of your processes: {} agent session{} ({} hosted by Waylode), \
+             {} Waylode process{} (the app, its terminal host waylode-ptyd, wayloded, \
+             waylode-mcp), {} terminal session{} Waylode hosts, and {} in a Waylode \
              terminal tree. The bound for a pattern kill is {MAX_MATCHES}.",
             t.total,
             t.agents,
@@ -4957,7 +4957,7 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
     let reach = match &finding.sel {
         Sel::Unevaluable(why) => {
             return Verdict::Ask(format!(
-                "GitPulse could not tell which processes `{}` would signal: {why}.",
+                "Waylode could not tell which processes `{}` would signal: {why}.",
                 finding.text
             ))
         }
@@ -4968,7 +4968,7 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
                      session that started the command"
                 }
                 "-1" => {
-                    "every process this user can signal: all agent sessions, GitPulse and every \
+                    "every process this user can signal: all agent sessions, Waylode and every \
                      terminal"
                 }
                 _ => {
@@ -4992,7 +4992,7 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
         Ok(reach) => reach,
         Err(why) => {
             return Verdict::Ask(format!(
-                "GitPulse could not tell which processes `{}` would signal: {why}.",
+                "Waylode could not tell which processes `{}` would signal: {why}.",
                 finding.text
             ))
         }
@@ -5024,7 +5024,7 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
     }
     if let Some(why) = &reach.uncertain {
         return Verdict::Ask(format!(
-            "GitPulse could not tell which processes `{}` would signal: {why}.",
+            "Waylode could not tell which processes `{}` would signal: {why}.",
             finding.text
         ));
     }
@@ -5033,8 +5033,8 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
     // agent under a spelling it chose: asked about, never passed by that spelling.
     if t.unknown_identity > 0 {
         return Verdict::Ask(format!(
-            "`{}` reaches {} whose executable GitPulse could not read, so it cannot tell \
-             whether {} GitPulse or an agent session.",
+            "`{}` reaches {} whose executable Waylode could not read, so it cannot tell \
+             whether {} Waylode or an agent session.",
             finding.text,
             plural(t.unknown_identity, "process", "processes"),
             if t.unknown_identity == 1 {
@@ -5049,7 +5049,7 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
     // against may be exactly the one it picks.
     if reach.unread > 0 && sender_is_root(facts) {
         return Verdict::Ask(format!(
-            "`{}` runs as root, so it can signal the {} process{} whose command line GitPulse \
+            "`{}` runs as root, so it can signal the {} process{} whose command line Waylode \
              could not read, and `-f` was not tested against {}.",
             finding.text,
             reach.unread,
@@ -5059,8 +5059,8 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
     }
     if finding.elevated {
         return Verdict::Ask(format!(
-            "`{}` runs as root, which can signal processes GitPulse cannot see; it found {} of \
-             your own and none of them an agent session or GitPulse.",
+            "`{}` runs as root, which can signal processes Waylode cannot see; it found {} of \
+             your own and none of them an agent session or Waylode.",
             finding.text,
             plural(t.total, "process", "processes")
         ));
@@ -5068,7 +5068,7 @@ fn judge(finding: &Finding, facts: &Facts) -> Verdict {
     let mut notes = Vec::new();
     if reach.unread > 0 {
         notes.push(format!(
-            "GitPulse could not read the arguments of {} of your processes, so `{}` was not \
+            "Waylode could not read the arguments of {} of your processes, so `{}` was not \
              tested against them.",
             reach.unread, finding.text
         ));
@@ -5122,7 +5122,7 @@ fn finish(plan: &Plan, verdicts: Vec<Verdict>) -> HookOutput {
             ));
         }
         let system = format!(
-            "GitPulse refused a command whose signals would reach too many of your processes: {}",
+            "Waylode refused a command whose signals would reach too many of your processes: {}",
             reason.lines().next().unwrap_or_default()
         );
         return refusal(reason, system);
@@ -5136,7 +5136,7 @@ fn finish(plan: &Plan, verdicts: Vec<Verdict>) -> HookOutput {
         .collect();
     if let Some(why) = &plan.unparsed {
         questions.push(format!(
-            "GitPulse could not read this command well enough to tell what it signals ({why}), \
+            "Waylode could not read this command well enough to tell what it signals ({why}), \
              and it mentions `kill`."
         ));
     }
@@ -5189,7 +5189,7 @@ fn unread(plan: &Plan, why: &str) -> HookOutput {
         .map(|f| judge(f, &Facts::default()))
         .collect();
     verdicts.push(Verdict::Ask(format!(
-        "GitPulse could not read the process table ({why}), so it could not tell which \
+        "Waylode could not read the process table ({why}), so it could not tell which \
          processes this command would signal."
     )));
     finish(plan, verdicts)
@@ -5222,7 +5222,7 @@ fn guarded(
     let owned = command.to_string();
     let Some(plan) = super::within_budget(budget, move || planner(&owned)) else {
         return question(format!(
-            "GitPulse could not finish reading this command within {}s, so it could not tell \
+            "Waylode could not finish reading this command within {}s, so it could not tell \
              which processes it would signal. Confirm before it runs.",
             budget.as_secs_f32()
         ));
@@ -5503,10 +5503,10 @@ mod tests {
         );
         assert!(reason.contains("full command line (-f)"), "{reason}");
         assert!(
-            reason.contains("5 hosted by GitPulse"),
+            reason.contains("5 hosted by Waylode"),
             "counts the hosted sessions it would hit: {reason}"
         );
-        assert!(reason.contains("3 GitPulse processes"), "{reason}");
+        assert!(reason.contains("3 Waylode processes"), "{reason}");
         assert!(
             reason.contains(r#"pkill -f -u someone "sleep 60""#),
             "carries the corrected command: {reason}"
@@ -5613,7 +5613,7 @@ mod tests {
         }
         let reason = reason_of(&run_in("pkill -x zsh", &facts));
         assert!(
-            reason.contains("1 terminal session GitPulse hosts"),
+            reason.contains("1 terminal session Waylode hosts"),
             "{reason}"
         );
     }

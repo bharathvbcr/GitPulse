@@ -69,7 +69,7 @@ function createHarness() {
   let scheduledTimers: Array<{ fn: () => void; ms: number }> = [];
 
   const client = new ControlPlaneClient({
-    relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+    relayWsBaseUrl: "wss://relay.waylode.dev/v1/tunnel/ws",
     deviceId: "ios-device-1",
     now: () => 1_700_000_000_000,
     random: () => 0.5,
@@ -307,8 +307,8 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
   };
 
   it("enforces non-loopback https:// / wss:// only and allows http:// / ws:// strictly for loopback", () => {
-    expect(() => assertSecureRelayUrl("https://relay.gitpulse.dev")).not.toThrow();
-    expect(() => assertSecureRelayUrl("wss://relay.gitpulse.dev/v1/tunnel/ws")).not.toThrow();
+    expect(() => assertSecureRelayUrl("https://relay.waylode.dev")).not.toThrow();
+    expect(() => assertSecureRelayUrl("wss://relay.waylode.dev/v1/tunnel/ws")).not.toThrow();
     expect(() => assertSecureRelayUrl("http://127.0.0.1:8080")).not.toThrow();
     expect(() => assertSecureRelayUrl("ws://127.0.0.1:8080/v1/tunnel/ws")).not.toThrow();
     expect(() => assertSecureRelayUrl("http://localhost:8080")).not.toThrow();
@@ -317,12 +317,12 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(() => assertSecureRelayUrl("ws://[::1]:8080/v1/tunnel/ws")).not.toThrow();
 
     for (const bad of [
-      "ws://relay.gitpulse.dev/v1/tunnel/ws",
-      "http://relay.gitpulse.dev",
+      "ws://relay.waylode.dev/v1/tunnel/ws",
+      "http://relay.waylode.dev",
       "ws://192.168.1.10:8080/v1/tunnel/ws",
       "http://127.0.0.2:8080",
       "ws://evil.localhost:8080/v1/tunnel/ws",
-      "ftp://relay.gitpulse.dev",
+      "ftp://relay.waylode.dev",
       "",
     ]) {
       expect(() => assertSecureRelayUrl(bad)).toThrow(/SECURITY VIOLATION/i);
@@ -338,13 +338,13 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     let rawSocket: RawCarrierSocketLike | null = null;
 
     const transport = createNoiseRelayTransport({
-      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      relayBaseUrl: "wss://relay.waylode.dev/v1/tunnel/ws",
       getDeviceId: () => "ios-dev-42",
       getHostEpoch: () => 7,
       getPairedHost: () => ({
         hostId: "mac-studio-1",
         hostLabel: "Mac Studio",
-        relayUrl: "wss://relay.gitpulse.dev",
+        relayUrl: "wss://relay.waylode.dev",
         remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
         deviceCertJson: '{"version":2,"device_id":"ios-dev-42"}',
       }),
@@ -378,6 +378,9 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         async signRelayRequest(method, requestUri) {
           tunnelCalls.push(`sign:${method}:${requestUri}`);
           return {
+            "X-Waylode-Device": "ios-dev-42",
+            "X-Waylode-Timestamp": "1700000000000",
+            "X-Waylode-Signature": "ed25519SigB64==",
             "X-GitPulse-Device": "ios-dev-42",
             "X-GitPulse-Timestamp": "1700000000000",
             "X-GitPulse-Signature": "ed25519SigB64==",
@@ -408,7 +411,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     });
 
     const client = new ControlPlaneClient({
-      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      relayWsBaseUrl: "wss://relay.waylode.dev/v1/tunnel/ws",
       deviceId: "ios-dev-42",
       transport,
     });
@@ -416,16 +419,22 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
 
     await new Promise((r) => setTimeout(r, 15));
     expect(capturedUrls[0]).toBe(
-      "wss://relay.gitpulse.dev/v1/tunnel/ws?role=client&after_epoch=0&after_seq=0",
+      "wss://relay.waylode.dev/v1/tunnel/ws?role=client&after_epoch=0&after_seq=0",
     );
     expect(capturedHeaders[0]).toMatchObject({
+      "X-Waylode-Device": "ios-dev-42",
+      "X-Waylode-Timestamp": "1700000000000",
+      "X-Waylode-Signature": "ed25519SigB64==",
       "X-GitPulse-Device": "ios-dev-42",
+      "X-GitPulse-Timestamp": "1700000000000",
       "X-GitPulse-Signature": "ed25519SigB64==",
     });
 
     rawSocket!.onopen?.();
     await new Promise((r) => setTimeout(r, 15));
     expect(fetchedHeaders[0]).toMatchObject({
+      "X-Waylode-Device": "ios-dev-42",
+      "X-Waylode-Signature": "ed25519SigB64==",
       "X-GitPulse-Device": "ios-dev-42",
       "X-GitPulse-Signature": "ed25519SigB64==",
     });
@@ -527,7 +536,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(
       () =>
         new ControlPlaneClient({
-          relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+          relayWsBaseUrl: "wss://relay.waylode.dev/v1/tunnel/ws",
           deviceId: "ios-dev-1",
           transport: {
             connect: () => {
@@ -540,10 +549,10 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(
       () =>
         new ControlPlaneClient({
-          relayWsBaseUrl: "ws://relay.gitpulse.dev/v1/tunnel/ws",
+          relayWsBaseUrl: "ws://relay.waylode.dev/v1/tunnel/ws",
           deviceId: "ios-dev-1",
           transport: createNoiseRelayTransport({
-            relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+            relayBaseUrl: "wss://relay.waylode.dev/v1/tunnel/ws",
             getDeviceId: () => "ios-dev-1",
             getPairedHost: () => null,
             getHostEpoch: () => 0,
@@ -553,7 +562,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
 
     let rawSocketOpened = false;
     const brokenCryptoTransport = createNoiseRelayTransport({
-      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      relayBaseUrl: "wss://relay.waylode.dev/v1/tunnel/ws",
       getDeviceId: () => "ios-dev-1",
       getHostEpoch: () => 1,
       getPairedHost: () => ({

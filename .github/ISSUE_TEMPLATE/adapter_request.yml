@@ -1,12 +1,12 @@
 name: Language / Coverage Adapter Request
-description: Request support for a language, framework, or test-coverage runner GitPulse does not yet detect.
+description: Request support for a language, framework, or test-coverage runner Waylode does not yet detect.
 title: "adapter: "
 labels: ["adapter", "enhancement", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        GitPulse detects languages and drives coverage runners through pluggable
+        Waylode detects languages and drives coverage runners through pluggable
         adapters. Adding one is a well-scoped, self-contained change — these requests
         frequently make good first issues.
 
@@ -59,7 +59,7 @@ body:
       label: Coverage command and report format
       description: |
         For coverage adapters only. The exact command, and the report file it writes
-        with its format (LCOV, Cobertura XML, JSON summary, …). GitPulse only runs
+        with its format (LCOV, Cobertura XML, JSON summary, …). Waylode only runs
         commands on its allowlist, so the invocation needs to be precise.
       placeholder: |
         Command: zig build test --summary all

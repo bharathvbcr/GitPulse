@@ -58,8 +58,14 @@ const RUST_EXCLUDED = [
   "src-tauri/src/desktop/identity_migration.rs",
 ];
 
-/** Frontend files whose text is written for an agent to read (Phase 2). */
-const AGENT_FACING_TS = /(agentPrompt|agentConnect|collaboration|selectionContent|sendToAgent|taskCompose|handoff)[^/]*\.ts$/;
+/**
+ * Specific CLI/hook Rust files whose user-facing error and refusal messages
+ * are scanned even though their parent directories are otherwise excluded.
+ */
+const RUST_INCLUDED_OVERRIDES = new Set([
+  "src-tauri/src/bin/waylode-hook.rs",
+  "src-tauri/src/hooks/signal_guard.rs",
+]);
 
 /**
  * A string holding one of these is a marker or a value something reads back
@@ -125,7 +131,7 @@ const MD_EXCLUDED = new Set([
 ]);
 
 /** @typedef {[number, number]} Range  half-open [start, end) offsets */
-/** @typedef {"ts" | "rust" | "svelte" | "html" | "md"} Kind */
+/** @typedef {"ts" | "rust" | "svelte" | "html" | "md" | "yaml"} Kind */
 /** @typedef {{ ranges: Range[], kept: number[] }} Scan */
 
 /**
@@ -135,13 +141,17 @@ const MD_EXCLUDED = new Set([
  */
 export function kindOf(path) {
   if (TEST_FILE.test(path)) return null;
-  if (path === "index.html") return "html";
+  if (path === "index.html" || path === "status.html") return "html";
+  if (path.startsWith(".github/ISSUE_TEMPLATE/") && (path.endsWith(".yml") || path.endsWith(".yaml"))) {
+    return "yaml";
+  }
   if (path.startsWith("src/")) {
     if (path.endsWith(".svelte")) return "svelte";
-    if (path.endsWith(".ts")) return AGENT_FACING_TS.test(path) ? null : "ts";
+    if (path.endsWith(".ts")) return "ts";
     return null;
   }
   if (path.startsWith("src-tauri/src/") && path.endsWith(".rs")) {
+    if (RUST_INCLUDED_OVERRIDES.has(path)) return "rust";
     return RUST_EXCLUDED.some((dir) => path.startsWith(dir)) ? null : "rust";
   }
   if (path.endsWith(".md")) {
@@ -173,6 +183,8 @@ export function readerRanges(text, kind, path = "") {
       return { ranges: outsideHtmlComments(text, 0, text.length), kept: [] };
     case "md":
       return { ranges: markdownProse(text), kept: [] };
+    case "yaml":
+      return { ranges: yamlProse(text), kept: [] };
     default:
       return { ranges: [], kept: [] };
   }
@@ -600,6 +612,34 @@ function markdownProse(text) {
 }
 
 /**
+ * YAML prose: every line up to a `#` comment (outside inline code spans),
+ * so GitHub issue form titles, descriptions, and placeholders are scanned
+ * while `#` comments stay untouched.
+ * @param {string} text
+ * @returns {Range[]}
+ */
+function yamlProse(text) {
+  /** @type {Range[]} */
+  const ranges = [];
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const trimmed = line.trimStart();
+    if (!trimmed.startsWith("#")) {
+      const commentIdx = line.search(/\s#/);
+      const end = commentIdx >= 0 ? offset + commentIdx : offset + line.length;
+      let i = offset;
+      for (const span of line.slice(0, end - offset).matchAll(/(`+)[\s\S]*?\1/g)) {
+        ranges.push([i, offset + span.index]);
+        i = offset + span.index + span[0].length;
+      }
+      if (i < end) ranges.push([i, end]);
+    }
+    offset += line.length + 1;
+  }
+  return ranges;
+}
+
+/**
  * @param {Range[]} a
  * @param {Range[]} b
  * @returns {Range[]}
@@ -685,6 +725,22 @@ export const EXPECTATIONS = {
   "src/lib/terminal/sessionContext.test.ts": ["GitPulse couldn't tell whether"],
   "src/lib/components/health/HostLoadSection.test.ts": ["available to GitPulse"],
   "src/lib/stores/__tests__/harnessStore.test.ts": ["inside GitPulse. Details"],
+  "src/lib/commit/agentCommit.test.ts": ["[GitPulse context clipped; inspect the repository for the remaining details.]"],
+  "src/lib/commit/agentCommit.stress.test.ts": ["[GitPulse context clipped; inspect the repository for the remaining details.]"],
+  "src/lib/health/agentPrompts.test.ts": [
+    "GitPulse Health did not attach a dependency report",
+    "GitPulse Health did not attach a secrets scan",
+    "GitPulse Health attached the in-process and Kingfisher secrets scan it is showing",
+    "GitPulse Health did not attach a storage scan",
+    "[GitPulse context clipped;",
+  ],
+  "src/lib/workbench/sendToAgent.test.ts": ["No GitPulse hook was waiting"],
+  "src/lib/workbench/taskCompose.test.ts": ["Unsaved GitPulse task draft"],
+  "src-tauri/src/hooks/signal_guard.rs": [
+    "5 hosted by GitPulse",
+    "3 GitPulse processes",
+    "1 terminal session GitPulse hosts",
+  ],
   "src-tauri/src/workbench/profile_owner_tests.rs": ['contains("restart GitPulse")'],
   "src-tauri/src/ai/tests/manvi_route_tests.rs": ["Update Manvi to run GitPulse's AI features through it."],
   "src-tauri/src/workbench/reconcile_tests.rs": ['r.contains("Another running GitPulse")'],

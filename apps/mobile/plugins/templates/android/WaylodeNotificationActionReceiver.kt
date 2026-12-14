@@ -1,4 +1,4 @@
-package com.gitpulse.mobile.push
+package dev.vbcr.waylode.mobile.push
 
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
@@ -24,7 +24,7 @@ class WaylodeNotificationActionReceiver : BroadcastReceiver() {
         val inputSha256 = intent.getStringExtra(WaylodeMessagingService.EXTRA_INPUT_SHA256).orEmpty()
 
         // Queue pending deny intent for the control-plane relay sender / background worker
-        val prefs = context.getSharedPreferences("gitpulse_pending_denials", Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences("waylode_pending_denials", Context.MODE_PRIVATE)
         prefs.edit()
             .putString(ticketId, "$decision|$hostId|$inputSha256|${System.currentTimeMillis()}")
             .apply()

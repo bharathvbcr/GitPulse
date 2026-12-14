@@ -4,6 +4,6 @@
     "modules": ["WaylodeCryptoModule"]
   },
   "android": {
-    "modules": ["com.gitpulse.crypto.WaylodeCryptoModule"]
+    "modules": ["dev.vbcr.waylode.crypto.WaylodeCryptoModule"]
   }
 }

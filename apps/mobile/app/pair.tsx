@@ -9,7 +9,8 @@ import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const { state, deviceKeys, legacyMigration, repairingRequired, dismissRepairingPrompt, revokeDevice } =
+    useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
@@ -30,6 +31,18 @@ export default function PairAndDevicesScreen() {
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      {/* Guided Migration Notice when upgrading from group.com.gitpulse.mobile */}
+      {repairingRequired && legacyMigration.title && legacyMigration.message && (
+        <View style={styles.migrationCard} testID="legacy-migration-card">
+          <Text style={styles.migrationTitle}>{legacyMigration.title}</Text>
+          <Text style={styles.migrationMsg}>{legacyMigration.message}</Text>
+          <Text style={styles.hint}>
+            Scanning a new desktop QR code enrolls your fresh hardware P-256 key on
+            wss://relay.waylode.dev/v1/tunnel/ws without leaving stale approvals behind.
+          </Text>
+        </View>
+      )}
+
       {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
@@ -113,6 +126,7 @@ export default function PairAndDevicesScreen() {
                 setStatusMessage(
                   `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
                 );
+                dismissRepairingPrompt();
                 setPendingPair(null);
               }}
             >
@@ -171,6 +185,16 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.md,
   },
+  migrationCard: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  migrationTitle: { color: colors.warning, fontWeight: "800", fontSize: 13, marginBottom: 4 },
+  migrationMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
   sectionTitle: {
     fontSize: 12,
     fontWeight: "800",

@@ -84,8 +84,8 @@ export function composeSelectionContent(input: SelectionContentInput): Selection
     const left = lines.length - count;
     const range = `lines ${first + count}-${last}`;
     return count === 0
-      ? `${header}\n[GitPulse: ${left} ${left === 1 ? "line" : "lines"} not included (${range}); the first line alone exceeds the ${AGENT_MESSAGE_MAX_BYTES}-byte limit]`
-      : `${block}\n[GitPulse: ${left} more ${left === 1 ? "line" : "lines"} not included (${range}); ${AGENT_MESSAGE_MAX_BYTES}-byte limit]`;
+      ? `${header}\n[Waylode: ${left} ${left === 1 ? "line" : "lines"} not included (${range}); the first line alone exceeds the ${AGENT_MESSAGE_MAX_BYTES}-byte limit]`
+      : `${block}\n[Waylode: ${left} more ${left === 1 ? "line" : "lines"} not included (${range}); ${AGENT_MESSAGE_MAX_BYTES}-byte limit]`;
   };
 
   // Lines past the bound cannot fit, so only a prefix of them is a candidate.
@@ -105,7 +105,7 @@ export function composeSelectionContent(input: SelectionContentInput): Selection
   let text = build(lo);
   if (byteLength(text) > AGENT_MESSAGE_MAX_BYTES) {
     // Only a header too long to fit even alone gets here (a path of thousands of characters).
-    const note = `[GitPulse: ${lines.length} lines not included]`;
+    const note = `[Waylode: ${lines.length} lines not included]`;
     text = `${safeText(input.path).slice(0, 512)}\n${note}`;
     return { text, omittedLines: lines.length };
   }

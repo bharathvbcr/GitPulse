@@ -201,7 +201,7 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       JSON.stringify({
         v: 1,
         host_id: "mac-1",
-        relay_url: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+        relay_url: "wss://relay.waylode.dev/v1/tunnel/ws",
         host_x25519_pub_b64: Buffer.alloc(32, 1).toString("base64"),
         pairing_token: Buffer.alloc(16, 2).toString("base64url"),
         safety_code: "482-910",

@@ -87,7 +87,7 @@ describe("agentCommit", () => {
 
       const byteLength = new TextEncoder().encode(prompt).byteLength;
       expect(byteLength).toBeLessThanOrEqual(AGENT_PROMPT_MAX_BYTES);
-      expect(prompt).toContain("[GitPulse context clipped; inspect the repository for the remaining details.]");
+      expect(prompt).toContain("[Waylode context clipped; inspect the repository for the remaining details.]");
       expect(prompt).toContain("Inspect the working directory changes and record an accurate Git commit.");
     });
   });

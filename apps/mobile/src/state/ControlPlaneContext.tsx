@@ -24,6 +24,11 @@ import {
 } from "../protocol/types";
 import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
+  DEFAULT_WAYLODE_RELAY_WS_URL,
+  evaluateLegacyKeyMigration,
+  type LegacyKeyMigrationState,
+} from "./legacyMigration";
+import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
   assertNoLockScreenApproveActions,
@@ -34,6 +39,9 @@ export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
   readonly client: ControlPlaneClient;
+  readonly legacyMigration: LegacyKeyMigrationState;
+  readonly repairingRequired: boolean;
+  readonly dismissRepairingPrompt: () => void;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -60,7 +68,7 @@ export interface ControlPlaneContextValue {
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
 export function ControlPlaneProvider({
-  relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
+  relayWsBaseUrl = DEFAULT_WAYLODE_RELAY_WS_URL,
   pairedHost = null,
   children,
 }: {
@@ -71,6 +79,8 @@ export function ControlPlaneProvider({
   assertSecureRelayUrl(relayWsBaseUrl);
 
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
+  const [keyInitError, setKeyInitError] = useState<string | null>(null);
+  const [repairingDismissed, setRepairingDismissed] = useState(false);
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
@@ -117,11 +127,15 @@ export function ControlPlaneProvider({
         if (active) {
           deviceIdRef.current = keys.device_id;
           setDeviceKeys(keys);
+          setKeyInitError(null);
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         // Native module unavailable in non-dev-client preview environment;
         // Noise IK transport fails closed if connect() is attempted without native crypto.
+        if (active) {
+          setKeyInitError(err instanceof Error ? err.message : String(err));
+        }
       });
     return () => {
       active = false;
@@ -186,11 +200,25 @@ export function ControlPlaneProvider({
     };
   }, [client]);
 
+  const legacyMigration = useMemo(
+    () =>
+      evaluateLegacyKeyMigration({
+        deviceKeys,
+        pairedHost,
+        keyInitError,
+      }),
+    [deviceKeys, pairedHost, keyInitError],
+  );
+  const repairingRequired = legacyMigration.required && !repairingDismissed;
+
   const value = useMemo<ControlPlaneContextValue>(
     () => ({
       state,
       deviceKeys,
       client,
+      legacyMigration,
+      repairingRequired,
+      dismissRepairingPrompt: () => setRepairingDismissed(true),
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
@@ -248,7 +276,7 @@ export function ControlPlaneProvider({
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, client, legacyMigration, repairingRequired],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

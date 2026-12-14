@@ -161,7 +161,7 @@ describe("agent copy", () => {
       acceptance_criteria: ["Both repository checks pass"],
       repositoryNames: ["GitPulse"],
     });
-    expect(copy).toContain("Unsaved GitPulse task draft");
+    expect(copy).toContain("Unsaved Waylode task draft");
     expect(copy).not.toMatch(/revision \d/);
     expect(copy?.startsWith(AGENT_COPY_COMPLETION)).toBe(true);
     // Shaped like the store's brief: the guidance section, then the task.

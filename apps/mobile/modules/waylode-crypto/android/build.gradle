@@ -3,14 +3,14 @@ plugins {
   id 'expo-module-gradle-plugin'
 }
 
-group = 'com.gitpulse.crypto'
+group = 'dev.vbcr.waylode.crypto'
 version = '0.1.0'
 
 // expo-module-gradle-plugin supplies compileSdk, the Kotlin plugin (only while AGP 9's built-in
 // Kotlin is off, as in Expo's template; `kotlin-android` must not be applied on top of it) and the
 // expo-modules-core dependency.
 android {
-  namespace "com.gitpulse.crypto"
+  namespace "dev.vbcr.waylode.crypto"
 
   defaultConfig {
     minSdk 28

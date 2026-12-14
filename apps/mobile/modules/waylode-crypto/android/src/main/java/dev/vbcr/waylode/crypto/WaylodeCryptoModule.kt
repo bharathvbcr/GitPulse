@@ -1,4 +1,4 @@
-package com.gitpulse.crypto
+package dev.vbcr.waylode.crypto
 
 import android.content.Context
 import android.os.Build
@@ -30,8 +30,10 @@ import java.util.UUID
 class WaylodeCryptoModule : Module() {
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val APPROVAL_P256_ALIAS = "com.gitpulse.mobile.approval.p256.v1"
-        private const val META_PREFS = "gitpulse_device_meta"
+        private const val APPROVAL_P256_ALIAS = "dev.vbcr.waylode.mobile.approval.p256.v1"
+        private const val LEGACY_APPROVAL_P256_ALIAS = "com.gitpulse.mobile.approval.p256.v1"
+        private const val META_PREFS = "waylode_device_meta"
+        private const val LEGACY_META_PREFS = "gitpulse_device_meta"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_STRONGBOX_BACKED = "strongbox_backed"
     }
@@ -320,6 +322,10 @@ class WaylodeCryptoModule : Module() {
     }
 
     private fun ensureOrCreateDeviceKeys(): Map<String, Any> {
+        val prefs = reactContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
+        val hadExistingWaylodeIdentity = !prefs.getString(KEY_DEVICE_ID, null).isNullOrEmpty()
+        val legacyMigrationRequired = !hadExistingWaylodeIdentity && detectLegacyAndroidMigrationNeeded()
+
         val deviceId = ensureDeviceId()
         val strongBoxBacked = ensureApprovalP256KeyPair()
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -347,7 +353,22 @@ class WaylodeCryptoModule : Module() {
             "approval_pub_p256_b64" to Base64.encodeToString(sec1P256, Base64.NO_WRAP),
             "hardware_backed" to strongBoxBacked,
             "key_storage_backend" to if (strongBoxBacked) "android_strongbox" else "android_tee",
+            "keys_regenerated" to !hadExistingWaylodeIdentity,
+            "legacy_migration_required" to legacyMigrationRequired,
         )
+    }
+
+    private fun detectLegacyAndroidMigrationNeeded(): Boolean {
+        val legacyPrefs = reactContext.getSharedPreferences(LEGACY_META_PREFS, Context.MODE_PRIVATE)
+        if (!legacyPrefs.getString(KEY_DEVICE_ID, null).isNullOrEmpty()) {
+            return true
+        }
+        return try {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            ks.containsAlias(LEGACY_APPROVAL_P256_ALIAS)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun encodeUncompressedSec1P256(pub: ECPublicKey): ByteArray {
