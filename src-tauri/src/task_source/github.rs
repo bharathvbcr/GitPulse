@@ -215,8 +215,11 @@ fn normalize_next_link_for_remote(url: &str, remote: &GitHubRepoRef) -> Option<S
     let rest = trimmed.strip_prefix("https://")?;
     let (authority, path_and_query) = rest.split_once('/')?;
     let host = authority.split(':').next().unwrap_or(authority);
+    let ghe_api_host = format!("api.{}", remote.host);
     let expected_host = if remote.host.eq_ignore_ascii_case("github.com") {
         "api.github.com"
+    } else if remote.host.to_ascii_lowercase().ends_with(".ghe.com") {
+        ghe_api_host.as_str()
     } else {
         remote.host.as_str()
     };
@@ -510,7 +513,20 @@ impl<'a> TaskSource for GitHubIssuesSource<'a> {
             });
         }
 
-        let next_cursor = max_updated_at.map(|cursor| SourceCursor {
+        // When results are truncated under `direction=desc`, older matching
+        // issues were omitted. Do not advance `next_cursor` past the incoming
+        // cursor or the next sync would skip those older issues permanently.
+        let next_cursor_value = if truncated {
+            filter
+                .since_cursor
+                .as_ref()
+                .map(|c| c.cursor.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            max_updated_at
+        };
+
+        let next_cursor = next_cursor_value.map(|cursor| SourceCursor {
             source_kind: TaskSourceKind::Github.as_str().to_string(),
             account_id: slug.clone(),
             cursor,
@@ -621,7 +637,7 @@ mod tests {
                     author: "bob".into(),
                 },
             ],
-            truncated: true,
+            truncated: false,
             recorded_filters: RefCell::new(Vec::new()),
         };
 
@@ -639,16 +655,64 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.fetched, 1);
-        assert!(
-            report.truncated,
-            "SourceSyncReport must preserve truncated flag from transport"
-        );
+        assert!(!report.truncated);
         assert_eq!(report.tasks[0].external_id, "acme/widgets#101");
         assert!(!report.tasks[0].title_clean.contains('\u{202E}'));
         assert!(!report.tasks[0].title_clean.contains(fake_gh_token));
         assert_eq!(
             report.next_cursor.as_ref().unwrap().cursor,
             "2026-11-18T10:00:00Z"
+        );
+    }
+
+    #[test]
+    fn github_issues_source_preserves_truncated_and_holds_cursor() {
+        let transport = MockIssueTransport {
+            slug: "acme/widgets".into(),
+            issues: vec![IssueInfo {
+                number: 101,
+                title: "Newest issue".into(),
+                state: "OPEN".into(),
+                url: "https://github.com/acme/widgets/issues/101".into(),
+                labels: vec!["sync".into()],
+                updated_at: "2026-11-18T10:00:00Z".into(),
+                author: "alice".into(),
+            }],
+            truncated: true,
+            recorded_filters: RefCell::new(Vec::new()),
+        };
+
+        let source = GitHubIssuesSource::with_transport(&transport);
+
+        // Without an incoming cursor, a truncated sync must not invent one
+        // from the newest returned issue (older issues were omitted).
+        let report_no_cursor = source
+            .fetch_tasks("/tmp/repo", &TaskFilter::default(), None)
+            .unwrap();
+        assert!(report_no_cursor.truncated);
+        assert!(report_no_cursor.next_cursor.is_none());
+
+        // With an incoming cursor, a truncated sync preserves it instead of
+        // advancing past omitted older issues.
+        let report_with_cursor = source
+            .fetch_tasks(
+                "/tmp/repo",
+                &TaskFilter {
+                    since_cursor: Some(SourceCursor {
+                        source_kind: "github".into(),
+                        account_id: "acme/widgets".into(),
+                        cursor: "2026-11-17T00:00:00Z".into(),
+                        updated_at: 1_700_000_000,
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(report_with_cursor.truncated);
+        assert_eq!(
+            report_with_cursor.next_cursor.as_ref().unwrap().cursor,
+            "2026-11-17T00:00:00Z"
         );
     }
 
@@ -763,6 +827,20 @@ mod tests {
                 &remote
             ),
             None
+        );
+
+        // Case 3: *.ghe.com remotes accept api.<tenant>.ghe.com Link headers.
+        let ghe_cloud_remote = GitHubRepoRef {
+            host: "acme.ghe.com".into(),
+            owner: "acme".into(),
+            name: "widgets".into(),
+        };
+        assert_eq!(
+            parse_next_link(
+                "Link: <https://api.acme.ghe.com/repositories/7/issues?page=2>; rel=\"next\"",
+                &ghe_cloud_remote
+            ),
+            Some("/repositories/7/issues?page=2".to_string())
         );
     }
 }

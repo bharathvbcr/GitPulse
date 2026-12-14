@@ -7562,6 +7562,18 @@ fn task_view(a: TaskViewArgs) -> Result<Value, String> {
             }
         }
     }
+    if a.tasks_cursor
+        .as_deref()
+        .is_some_and(|c| c.trim().is_empty())
+    {
+        return Err("tasks_cursor must not be blank".to_string());
+    }
+    if a.runs_cursor
+        .as_deref()
+        .is_some_and(|c| c.trim().is_empty())
+    {
+        return Err("runs_cursor must not be blank".to_string());
+    }
     out["board"] = read_reconciled_board_view(
         &a.repo_path,
         a.task_id.as_deref(),
@@ -7702,15 +7714,21 @@ fn read_reconciled_board_view(
                     String::new(),
                 )
             }
-            Err(err) => (
-                Vec::new(),
-                0usize,
-                false,
-                None,
-                None,
-                None,
-                workbench_message(err),
-            ),
+            Err(err) => {
+                let repo_id = intake::resolve(repo_path)
+                    .ok()
+                    .and_then(|local| intake::find(&store, &local.identity).ok().flatten())
+                    .and_then(|repo| repo.get("id").and_then(Value::as_str).map(str::to_string));
+                (
+                    Vec::new(),
+                    0usize,
+                    false,
+                    None,
+                    None,
+                    repo_id,
+                    workbench_message(err),
+                )
+            }
         },
     };
 

@@ -104,7 +104,7 @@ pub fn stack_hierarchy(
         .iter()
         .filter(|node| node.parent_branch_name.is_none() && node.branch_name != default_branch)
         .collect();
-    let mut unresolved_branches = 0;
+    let mut unfinished_branches: HashSet<String> = HashSet::new();
     let mut cut_short = false;
     let mut enriched = false;
     if !candidates.is_empty() {
@@ -152,13 +152,17 @@ pub fn stack_hierarchy(
                             enriched = true;
                         }
                         FirstParentChain::Rooted => {}
-                        FirstParentChain::Unfinished => unresolved_branches += 1,
+                        FirstParentChain::Unfinished => {
+                            unfinished_branches.insert(node.branch_name.clone());
+                        }
                     }
                 }
             }
             Err(_) => {
                 cut_short = true;
-                unresolved_branches = candidates.len();
+                for node in &candidates {
+                    unfinished_branches.insert(node.branch_name.clone());
+                }
             }
         }
     }
@@ -170,6 +174,16 @@ pub fn stack_hierarchy(
             &persisted_meta,
         );
     }
+    let unresolved_branches = if unfinished_branches.is_empty() {
+        0
+    } else {
+        nodes
+            .iter()
+            .filter(|node| {
+                unfinished_branches.contains(&node.branch_name) && node.parent_branch_name.is_none()
+            })
+            .count()
+    };
 
     // The breadcrumb trail describes the checked-out branch's ancestry;
     // with nothing checked out it degrades to the default branch.
