@@ -130,6 +130,19 @@ describe("OperationBanner bisect controls", () => {
     expect(body).toContain("Skip");
     expect(body).toContain("End bisect");
   });
+
+  it("uses native bisect store actions instead of cmd_terminal_run and wires CommitDetails Start bisect picker", () => {
+    const bannerSource = readFileSync(new URL("./OperationBanner.svelte", import.meta.url), "utf8");
+    expect(bannerSource).not.toContain("cmd_terminal_run");
+    expect(bannerSource).toContain("repoStore.bisectStep");
+    expect(bannerSource).toContain("repoStore.bisectStatus");
+    expect(bannerSource).toContain("repoStore.bisectReset");
+
+    const commitSource = readFileSync(new URL("./CommitDetails.svelte", import.meta.url), "utf8");
+    expect(commitSource).toContain('data-testid="commit-start-bisect"');
+    expect(commitSource).toContain('data-testid="bisect-start-picker"');
+    expect(commitSource).toContain("repoStore.bisectStart");
+  });
 });
 
 describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, ConflictEditor, RebaseModal, MaviBridge, StatusBar", () => {

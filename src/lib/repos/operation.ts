@@ -30,6 +30,42 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Mirrors the Rust `BisectVerdict` under `rename_all = "lowercase"`. */
+export type BisectVerdict = "good" | "bad" | "skip";
+
+/** Mirrors the Rust `BisectCommitSummary`. */
+export interface BisectCommitSummary {
+  oid: string;
+  subject: string;
+}
+
+/** Mirrors the Rust `BisectLogEntry`. */
+export interface BisectLogEntry {
+  action: string;
+  oid: string | null;
+  subject: string | null;
+}
+
+/** Wire shape of `cmd_bisect_status`, `cmd_bisect_start`, `cmd_bisect_step`, and `cmd_bisect_reset`. */
+export interface BisectStatus {
+  active: boolean;
+  start_ref: string | null;
+  current_oid: string | null;
+  current_commit: string | null;
+  current_step: number | null;
+  total_steps: number | null;
+  remaining_commits: number | null;
+  estimated_steps_remaining: number | null;
+  bad_oid: string | null;
+  good_oids: string[];
+  skipped_oids: string[];
+  culprit: BisectCommitSummary | null;
+  possible_culprits: BisectCommitSummary[];
+  only_skipped_left: boolean;
+  log: BisectLogEntry[];
+  warnings?: string[];
+}
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -140,7 +176,7 @@ function branchPreposition(kind: OperationKind): string {
  */
 export function nextStep(op: RepoOperation): string {
   if (op.kind === "Bisect") {
-    return "Mark commits good or bad in a terminal, or end the bisect to return to where you started.";
+    return "Mark the current commit Good, Bad, or Skip below, or choose End bisect to return to where you started.";
   }
   const n = op.conflicted_total;
   if (n > 0) {

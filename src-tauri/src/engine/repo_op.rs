@@ -117,6 +117,108 @@ impl OperationAction {
     }
 }
 
+/// Verdict passed to `git bisect <verdict>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BisectVerdict {
+    Good,
+    Bad,
+    Skip,
+}
+
+impl BisectVerdict {
+    /// The git subcommand argument for this verdict.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BisectVerdict::Good => "good",
+            BisectVerdict::Bad => "bad",
+            BisectVerdict::Skip => "skip",
+        }
+    }
+}
+
+/// Summary of a commit referenced by git bisect (e.g., culprit or candidate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BisectCommitSummary {
+    pub oid: String,
+    pub subject: String,
+}
+
+/// One structured entry parsed from `BISECT_LOG`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BisectLogEntry {
+    /// Bisect verb recorded in the log (`start`, `good`, `bad`, `skip`).
+    pub action: String,
+    /// Commit OID associated with this step, if any.
+    pub oid: Option<String>,
+    /// Commit subject captured from git's preceding comment line, if any.
+    pub subject: Option<String>,
+}
+
+/// Structured state of a per-worktree git bisect session.
+///
+/// Read directly from the worktree's private git directory (`BISECT_LOG`,
+/// `BISECT_START`, `BISECT_EXPECTED_REV`) and `refs/bisect/*` so the UI never
+/// scrapes raw terminal output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BisectStatus {
+    pub active: bool,
+    /// Branch name or commit OID recorded in `BISECT_START`.
+    pub start_ref: Option<String>,
+    /// Commit OID currently checked out for testing (`BISECT_EXPECTED_REV`).
+    pub current_oid: Option<String>,
+    /// Short human-facing description (`abc1234 subject`) of `current_oid`.
+    pub current_commit: Option<String>,
+    /// 1-based step counter when both good and bad bounds are set.
+    pub current_step: Option<usize>,
+    /// Estimated total steps for the bisect when both bounds are set.
+    pub total_steps: Option<usize>,
+    /// Number of untested commits remaining in the suspect range.
+    pub remaining_commits: Option<usize>,
+    /// Rough remaining step count (`ceil(log2(remaining_commits))`).
+    pub estimated_steps_remaining: Option<usize>,
+    /// Current `refs/bisect/bad` OID, if set.
+    pub bad_oid: Option<String>,
+    /// Current `refs/bisect/good-*` OIDs.
+    pub good_oids: Vec<String>,
+    /// Current `refs/bisect/skip-*` OIDs.
+    pub skipped_oids: Vec<String>,
+    /// First bad commit identified by git bisect, when concluded.
+    pub culprit: Option<BisectCommitSummary>,
+    /// Possible first bad commits when only skipped commits remain.
+    pub possible_culprits: Vec<BisectCommitSummary>,
+    /// True when git reported that only skipped commits are left to test.
+    pub only_skipped_left: bool,
+    /// Structured entries parsed from `BISECT_LOG` in chronological order.
+    pub log: Vec<BisectLogEntry>,
+    /// Non-fatal read degradations encountered while inspecting bisect state.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl BisectStatus {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            start_ref: None,
+            current_oid: None,
+            current_commit: None,
+            current_step: None,
+            total_steps: None,
+            remaining_commits: None,
+            estimated_steps_remaining: None,
+            bad_oid: None,
+            good_oids: Vec::new(),
+            skipped_oids: Vec::new(),
+            culprit: None,
+            possible_culprits: Vec::new(),
+            only_skipped_left: false,
+            log: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
 /// A parked operation and everything the UI needs to describe and escape it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOperation {
@@ -191,6 +293,7 @@ const IDX_SQUASH_MSG: usize = 3;
 const IDX_CHERRY_PICK_HEAD: usize = 4;
 const IDX_REVERT_HEAD: usize = 5;
 const IDX_SEQUENCER: usize = 6;
+const IDX_BISECT_LOG: usize = 7;
 
 /// Reports the operation `repo`'s worktree is parked in, or `None` when it is
 /// idle.
@@ -204,7 +307,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         return Ok(None);
     };
 
-    let (current_step, total_steps) = progress(kind, &paths, marker, &mut warnings);
+    let (current_step, total_steps) = progress(repo, kind, &paths, marker, &mut warnings);
     let head_ref = head_ref_for(repo, kind, &paths, &mut warnings);
     let incoming_ref = incoming_ref_for(repo, kind, &paths, &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
@@ -492,6 +595,7 @@ fn count_todo_steps(raw: &str) -> usize {
 
 /// Derives `(current, total)` for the operation.
 fn progress(
+    repo: &Path,
     kind: OperationKind,
     paths: &[PathBuf],
     marker: &Path,
@@ -532,8 +636,326 @@ fn progress(
             }
             (Some(done + 1), Some(total))
         }
-        OperationKind::Merge | OperationKind::SquashMerge | OperationKind::Bisect => (None, None),
+        OperationKind::Bisect => {
+            let Some(private) = paths[IDX_BISECT_LOG].parent() else {
+                return (None, None);
+            };
+            let status = bisect_status_from_private(repo, private);
+            warnings.extend(status.warnings);
+            (status.current_step, status.total_steps)
+        }
+        OperationKind::Merge | OperationKind::SquashMerge => (None, None),
     }
+}
+
+fn is_hex_oid(value: &str) -> bool {
+    let trimmed = value.trim();
+    (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Parses a `[<oid>] <subject>` fragment written by git into `BISECT_LOG`.
+fn parse_bracketed_commit(raw: &str) -> Option<BisectCommitSummary> {
+    let rest = raw.trim().strip_prefix('[')?;
+    let (oid, subject) = rest.split_once(']')?;
+    let oid = oid.trim();
+    if oid.is_empty() || oid.len() > 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(BisectCommitSummary {
+        oid: oid.to_string(),
+        subject: subject.trim().to_string(),
+    })
+}
+
+/// Parses `BISECT_LOG` into structured entries, culprit, and skipped-only candidates.
+fn parse_bisect_log(
+    raw: &str,
+) -> (
+    Vec<BisectLogEntry>,
+    Option<BisectCommitSummary>,
+    Vec<BisectCommitSummary>,
+    bool,
+    usize,
+) {
+    let mut entries: Vec<BisectLogEntry> = Vec::new();
+    let mut culprit: Option<BisectCommitSummary> = None;
+    let mut possible_culprits: Vec<BisectCommitSummary> = Vec::new();
+    let mut only_skipped_left = false;
+    let mut verdict_steps: usize = 0;
+    let mut last_comment_subject: Option<(String, String)> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix('#') {
+            let comment = comment.trim();
+            if comment.eq_ignore_ascii_case("only skipped commits left to test") {
+                only_skipped_left = true;
+                continue;
+            }
+            if let Some(rest) = comment
+                .strip_prefix("first 'bad' commit:")
+                .or_else(|| comment.strip_prefix("first bad commit:"))
+            {
+                if let Some(summary) = parse_bracketed_commit(rest) {
+                    culprit = Some(summary);
+                }
+                continue;
+            }
+            if let Some(rest) = comment
+                .strip_prefix("possible first 'bad' commit:")
+                .or_else(|| comment.strip_prefix("possible first bad commit:"))
+            {
+                if let Some(summary) = parse_bracketed_commit(rest) {
+                    if !possible_culprits.iter().any(|c| c.oid == summary.oid) {
+                        possible_culprits.push(summary);
+                    }
+                }
+                continue;
+            }
+            for prefix in ["bad:", "good:", "skip:"] {
+                if let Some(rest) = comment.strip_prefix(prefix) {
+                    if let Some(summary) = parse_bracketed_commit(rest) {
+                        last_comment_subject = Some((summary.oid, summary.subject));
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("git bisect ") {
+            let mut parts = rest.split_whitespace();
+            let Some(verb) = parts.next() else {
+                continue;
+            };
+            match verb {
+                "start" => {
+                    entries.push(BisectLogEntry {
+                        action: "start".to_string(),
+                        oid: None,
+                        subject: None,
+                    });
+                    last_comment_subject = None;
+                }
+                "good" | "bad" | "skip" => {
+                    verdict_steps += 1;
+                    let raw_oid = parts
+                        .next()
+                        .map(|s| s.trim_matches('\'').trim_matches('"').to_string());
+                    let subject = match (&raw_oid, &last_comment_subject) {
+                        (Some(oid), Some((comment_oid, subj))) if comment_oid == oid => {
+                            Some(subj.clone())
+                        }
+                        _ => None,
+                    };
+                    entries.push(BisectLogEntry {
+                        action: verb.to_string(),
+                        oid: raw_oid,
+                        subject,
+                    });
+                    last_comment_subject = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !possible_culprits.is_empty() {
+        only_skipped_left = true;
+    }
+
+    (
+        entries,
+        culprit,
+        possible_culprits,
+        only_skipped_left,
+        verdict_steps,
+    )
+}
+
+/// Reads `refs/bisect/*` for the current worktree into `(bad, goods, skips)`.
+fn read_bisect_refs(
+    repo: &Path,
+    warnings: &mut Vec<String>,
+) -> (Option<String>, Vec<String>, Vec<String>) {
+    let raw = match git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/bisect/",
+        ],
+    ) {
+        Ok(text) => text,
+        Err(err) => {
+            warnings.push(format!(
+                "cannot read refs/bisect/: {err}",
+                err = err.message()
+            ));
+            return (None, Vec::new(), Vec::new());
+        }
+    };
+
+    let mut bad = None;
+    let mut goods = Vec::new();
+    let mut skips = Vec::new();
+    for line in raw.lines() {
+        let Some((refname, oid)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let oid = oid.trim();
+        if !is_hex_oid(oid) {
+            continue;
+        }
+        if refname == "refs/bisect/bad" {
+            bad = Some(oid.to_string());
+        } else if refname.starts_with("refs/bisect/good-") {
+            goods.push(oid.to_string());
+        } else if refname.starts_with("refs/bisect/skip-") {
+            skips.push(oid.to_string());
+        }
+    }
+    (bad, goods, skips)
+}
+
+/// Counts untested commits in `(good, bad]` excluding `bad` itself and skipped OIDs.
+fn count_remaining_bisect_commits(
+    repo: &Path,
+    bad_oid: &str,
+    good_oids: &[String],
+    skipped_oids: &[String],
+    warnings: &mut Vec<String>,
+) -> Option<usize> {
+    if good_oids.is_empty() {
+        return None;
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(good_oids.len() + 3);
+    args.push("rev-list");
+    args.push(bad_oid);
+    args.push("--not");
+    for good in good_oids {
+        args.push(good.as_str());
+    }
+    match git_text(repo, &args) {
+        Ok(raw) => {
+            let count = raw
+                .lines()
+                .map(str::trim)
+                .filter(|oid| {
+                    !oid.is_empty()
+                        && *oid != bad_oid
+                        && !skipped_oids.iter().any(|skip| skip == oid)
+                })
+                .count();
+            Some(count)
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "cannot count remaining bisect commits: {err}",
+                err = err.message()
+            ));
+            None
+        }
+    }
+}
+
+/// Reads structured bisect status from a worktree's private git directory.
+fn bisect_status_from_private(repo: &Path, private: &Path) -> BisectStatus {
+    let bisect_log_path = private.join("BISECT_LOG");
+    if !bisect_log_path.exists() {
+        return BisectStatus::inactive();
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let log_raw = read_control(&bisect_log_path, &mut warnings);
+    let start_ref = read_control(&private.join("BISECT_START"), &mut warnings)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let current_oid = read_control(&private.join("BISECT_EXPECTED_REV"), &mut warnings)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            git_text(repo, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_hex_oid(s))
+        });
+    let current_commit = current_oid
+        .as_deref()
+        .and_then(|oid| describe_oid(repo, oid));
+
+    let (log, culprit, possible_culprits, only_skipped_left, verdict_steps) = match log_raw {
+        Some(raw) => parse_bisect_log(&raw),
+        None => (Vec::new(), None, Vec::new(), false, 0),
+    };
+
+    let (bad_oid, good_oids, skipped_oids) = read_bisect_refs(repo, &mut warnings);
+
+    let (remaining_commits, estimated_steps_remaining, current_step, total_steps) =
+        if culprit.is_some() || only_skipped_left {
+            let done = verdict_steps.max(1);
+            (Some(0), Some(0), Some(done), Some(done))
+        } else if let Some(ref bad) = bad_oid {
+            if let Some(untested) =
+                count_remaining_bisect_commits(repo, bad, &good_oids, &skipped_oids, &mut warnings)
+            {
+                let est_after = if untested <= 1 {
+                    0
+                } else {
+                    ((untested - 1) as f64).log2().ceil() as usize
+                };
+                let steps_including_current = if untested == 0 {
+                    1
+                } else {
+                    (untested as f64).log2().ceil().max(1.0) as usize
+                };
+                let current = verdict_steps + 1;
+                let total = verdict_steps + steps_including_current;
+                (
+                    Some(untested.saturating_sub(1)),
+                    Some(est_after),
+                    Some(current),
+                    Some(total.max(current)),
+                )
+            } else {
+                (None, None, None, None)
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+    BisectStatus {
+        active: true,
+        start_ref,
+        current_oid,
+        current_commit,
+        current_step,
+        total_steps,
+        remaining_commits,
+        estimated_steps_remaining,
+        bad_oid,
+        good_oids,
+        skipped_oids,
+        culprit,
+        possible_culprits,
+        only_skipped_left,
+        log,
+        warnings,
+    }
+}
+
+/// Returns the structured state of an active git bisect in `repo`, or an
+/// inactive [`BisectStatus`] when no bisect is in progress.
+///
+/// `repo` must already be a validated repository path. Reads bisect control
+/// files from the worktree's private git directory so linked worktrees stay
+/// isolated.
+pub fn bisect_status(repo: &Path) -> Result<BisectStatus, CommandError> {
+    let (private, _common) = crate::repository_trust::git_directories(repo)?;
+    Ok(bisect_status_from_private(repo, &private))
 }
 
 /// The sequencer lives beside the other control files in the same git dir; its
@@ -567,12 +989,15 @@ fn head_ref_for(
         OperationKind::RebaseApply | OperationKind::ApplyMailbox => {
             Some(paths[IDX_REBASE_APPLY].join("head-name"))
         }
+        OperationKind::Bisect => paths[IDX_BISECT_LOG]
+            .parent()
+            .map(|dir| dir.join("BISECT_START")),
         _ => None,
     };
     if let Some(path) = marker_head_name {
         if let Some(raw) = read_control(&path, warnings) {
             let name = short_ref(&raw);
-            if !name.is_empty() && name != "detached HEAD" {
+            if !name.is_empty() && name != "detached HEAD" && !is_hex_oid(&name) {
                 return Some(name);
             }
         }
@@ -640,7 +1065,12 @@ fn incoming_ref_for(
                     .and_then(|oid| describe_oid(repo, oid))
             })
         }
-        OperationKind::Bisect => None,
+        OperationKind::Bisect => {
+            let expected = paths[IDX_BISECT_LOG]
+                .parent()
+                .map(|dir| dir.join("BISECT_EXPECTED_REV"))?;
+            read_control(&expected, warnings).and_then(|raw| describe_oid(repo, raw.trim()))
+        }
     }
 }
 
@@ -872,6 +1302,7 @@ mod tests {
         assert_eq!(PROBE_ORDER[IDX_CHERRY_PICK_HEAD], "CHERRY_PICK_HEAD");
         assert_eq!(PROBE_ORDER[IDX_REVERT_HEAD], "REVERT_HEAD");
         assert_eq!(PROBE_ORDER[IDX_SEQUENCER], "sequencer");
+        assert_eq!(PROBE_ORDER[IDX_BISECT_LOG], "BISECT_LOG");
     }
 
     #[test]
@@ -1498,6 +1929,142 @@ mod tests {
         assert!(
             warnings[0].contains("cannot read the checked-out branch"),
             "{warnings:?}"
+        );
+    }
+
+    fn make_bisect_fixture(count: usize) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+        git(&["init", "-q", "-b", "main", "."]);
+        git(&["config", "user.email", "t@gitpulse.local"]);
+        git(&["config", "user.name", "Tester"]);
+        let mut oids = Vec::with_capacity(count);
+        for i in 1..=count {
+            std::fs::write(repo.join("f.txt"), format!("{i}\n")).unwrap();
+            git(&["add", "f.txt"]);
+            git(&["commit", "-qm", &format!("commit {i}")]);
+            let oid = git_text(repo, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            oids.push(oid);
+        }
+        crate::test_support::trust_repo(repo);
+        (dir, oids)
+    }
+
+    #[test]
+    fn bisect_status_reports_progress_incoming_ref_log_and_culprit() {
+        let (dir, oids) = make_bisect_fixture(5);
+        let repo = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+
+        let idle = bisect_status(repo).unwrap();
+        assert!(!idle.active);
+
+        git(&["bisect", "start", &oids[4], &oids[0]]);
+        let op = detect(repo).unwrap().expect("bisect detected");
+        assert_eq!(op.kind, OperationKind::Bisect);
+        assert_eq!(op.head_ref.as_deref(), Some("main"));
+        assert!(op.current_step.is_some());
+        assert!(op.total_steps.is_some());
+        assert!(op.current_step.unwrap() <= op.total_steps.unwrap());
+        assert!(
+            op.incoming_ref
+                .as_deref()
+                .is_some_and(|s| s.contains("commit 3")),
+            "expected incoming_ref to describe commit 3, got {:?}",
+            op.incoming_ref
+        );
+
+        let status = bisect_status(repo).unwrap();
+        assert!(status.active);
+        assert_eq!(status.start_ref.as_deref(), Some("main"));
+        assert_eq!(status.current_oid.as_deref(), Some(oids[2].as_str()));
+        assert_eq!(status.remaining_commits, Some(2));
+        assert!(status.culprit.is_none());
+        assert_eq!(status.log.len(), 1);
+        assert_eq!(status.log[0].action, "start");
+
+        // Mark commit 3 bad, then commit 2 good -> commit 3 is first bad commit.
+        git(&["bisect", "bad"]);
+        git(&["bisect", "good"]);
+        let done = bisect_status(repo).unwrap();
+        assert!(done.active);
+        let culprit = done.culprit.as_ref().expect("culprit should be identified");
+        assert_eq!(culprit.oid, oids[2]);
+        assert_eq!(culprit.subject, "commit 3");
+        assert_eq!(done.remaining_commits, Some(0));
+        assert!(done.log.iter().any(|e| e.action == "bad"));
+        assert!(done.log.iter().any(|e| e.action == "good"));
+
+        git(&["bisect", "reset"]);
+        assert!(!bisect_status(repo).unwrap().active);
+    }
+
+    #[test]
+    fn bisect_status_reports_skipped_only_ambiguity() {
+        let (dir, oids) = make_bisect_fixture(4);
+        let repo = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(repo, args);
+
+        git(&["bisect", "start", &oids[3], &oids[0]]);
+        git(&["bisect", "skip"]);
+        // Final skip exits 2 when only skipped commits remain.
+        let run = crate::engine::git_cli::git_captured(repo, &["bisect", "skip"]).unwrap();
+        assert_eq!(run.status_code, 2);
+
+        let status = bisect_status(repo).unwrap();
+        assert!(status.active);
+        assert!(status.only_skipped_left);
+        assert!(status.culprit.is_none());
+        assert!(
+            status.possible_culprits.len() >= 2,
+            "expected multiple possible culprits, got {:?}",
+            status.possible_culprits
+        );
+    }
+
+    #[test]
+    fn bisect_status_is_isolated_per_worktree() {
+        let (dir, oids) = make_bisect_fixture(4);
+        let repo = dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("linked");
+        crate::test_support::git_in(
+            repo,
+            &["worktree", "add", "-b", "side", wt.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt);
+
+        crate::test_support::git_in(&wt, &["bisect", "start", &oids[3], &oids[0]]);
+        assert!(bisect_status(&wt).unwrap().active);
+        assert!(
+            !bisect_status(repo).unwrap().active,
+            "main worktree must not see linked worktree bisect"
+        );
+        crate::test_support::git_in(&wt, &["bisect", "reset"]);
+    }
+
+    #[test]
+    fn oversized_bisect_log_records_warning_instead_of_panicking() {
+        let (dir, oids) = make_bisect_fixture(3);
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["bisect", "start", &oids[2], &oids[0]]);
+        // Overwrite BISECT_LOG with a file exceeding MAX_CONTROL_FILE_BYTES.
+        let oversized = vec![b'#'; (MAX_CONTROL_FILE_BYTES as usize) + 16];
+        std::fs::write(repo.join(".git/BISECT_LOG"), oversized).unwrap();
+
+        let status = bisect_status(repo).unwrap();
+        assert!(status.active);
+        assert!(
+            status
+                .warnings
+                .iter()
+                .any(|w| w.contains("control-file cap")),
+            "expected cap warning, got {:?}",
+            status.warnings
         );
     }
 }

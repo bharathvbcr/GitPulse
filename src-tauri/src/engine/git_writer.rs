@@ -5241,6 +5241,183 @@ pub fn validate_oid_or_revision(rev: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+// ── Native interactive git bisect writers ────────────────────────────────────
+
+/// Builds and validates the exact argv for `git bisect start <bad> <good>`.
+///
+/// Both revisions are checked through [`validate_oid_or_revision`] so flags,
+/// ranges, and shell metacharacters cannot reach `git`.
+pub fn bisect_start_argv(bad: &str, good: &str) -> Result<Vec<String>, CommandError> {
+    let bad = bad.trim();
+    let good = good.trim();
+    validate_oid_or_revision(bad)?;
+    validate_oid_or_revision(good)?;
+    Ok(vec![
+        "git".into(),
+        "bisect".into(),
+        "start".into(),
+        bad.into(),
+        good.into(),
+    ])
+}
+
+/// Builds and validates the exact argv for `git bisect <good|bad|skip> [rev]`.
+pub fn bisect_step_argv(
+    verdict: crate::engine::repo_op::BisectVerdict,
+    revision: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
+    let mut argv = vec!["git".into(), "bisect".into(), verdict.as_str().into()];
+    if let Some(rev) = revision.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_oid_or_revision(rev)?;
+        argv.push(rev.into());
+    }
+    Ok(argv)
+}
+
+/// Builds and validates the exact argv for `git bisect reset [target]`.
+pub fn bisect_reset_argv(target: Option<&str>) -> Result<Vec<String>, CommandError> {
+    let mut argv = vec!["git".into(), "bisect".into(), "reset".into()];
+    if let Some(rev) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_oid_or_revision(rev)?;
+        argv.push(rev.into());
+    }
+    Ok(argv)
+}
+
+/// Starts a git bisect session between `bad` and `good`, judging the exact
+/// argv under [`repo_mutation_lock`] before executing it.
+///
+/// Rejects starting when another parked operation is active or when tracked
+/// working-tree changes would block or contaminate checkout.
+pub fn bisect_start_with<J, V>(
+    repo_path: &str,
+    bad: &str,
+    good: &str,
+    judge: J,
+) -> Result<(V, crate::engine::repo_op::BisectStatus), CommandError>
+where
+    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+{
+    let argv = bisect_start_argv(bad, good)?;
+    let repo = validate_repo(repo_path)?;
+    let lock = repo_mutation_lock(&repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if let Some(kind) = crate::engine::repo_op::detect_kind(&repo)? {
+        return Err(format!(
+            "Cannot start bisect while a {} is in progress. Finish or abort it first.",
+            kind.label()
+        )
+        .into());
+    }
+
+    let dirty = crate::engine::git_cli::git_text(
+        &repo,
+        &["status", "--porcelain", "--untracked-files=no"],
+    )?;
+    if !dirty.trim().is_empty() {
+        return Err(
+            "Cannot start bisect with uncommitted changes in the working tree. Commit or stash your changes first."
+                .into(),
+        );
+    }
+
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let policy = judge(&argv_refs)?;
+    git_text(&repo, &argv_refs[1..])?;
+    let status = crate::engine::repo_op::bisect_status(&repo)?;
+    Ok((policy, status))
+}
+
+/// Records a `good`, `bad`, or `skip` bisect verdict, judging the exact argv
+/// under [`repo_mutation_lock`] before executing it.
+///
+/// Git exits with code `2` when `git bisect skip` leaves only skipped commits
+/// to test; that state is returned as a structured [`BisectStatus`] with
+/// `only_skipped_left = true` rather than an error.
+pub fn bisect_step_with<J, V>(
+    repo_path: &str,
+    verdict: crate::engine::repo_op::BisectVerdict,
+    revision: Option<&str>,
+    judge: J,
+) -> Result<(V, crate::engine::repo_op::BisectStatus), CommandError>
+where
+    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+{
+    let argv = bisect_step_argv(verdict, revision)?;
+    let repo = validate_repo(repo_path)?;
+    let lock = repo_mutation_lock(&repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if crate::engine::repo_op::detect_kind(&repo)?
+        != Some(crate::engine::repo_op::OperationKind::Bisect)
+    {
+        return Err("No git bisect is in progress in this repository.".into());
+    }
+
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let policy = judge(&argv_refs)?;
+    let run = crate::engine::git_cli::git_captured(&repo, &argv_refs[1..])?;
+    if !run.success {
+        if run.status_code == 2 {
+            let status = crate::engine::repo_op::bisect_status(&repo)?;
+            if status.only_skipped_left || !status.possible_culprits.is_empty() {
+                return Ok((policy, status));
+            }
+        }
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!(
+                "git bisect {} failed with exit code {}",
+                verdict.as_str(),
+                run.status_code
+            )
+            .into()
+        } else {
+            detail.into()
+        });
+    }
+
+    let status = crate::engine::repo_op::bisect_status(&repo)?;
+    Ok((policy, status))
+}
+
+/// Ends an active git bisect via `git bisect reset [target]`, judging the exact
+/// argv under [`repo_mutation_lock`] before executing it.
+pub fn bisect_reset_with<J, V>(
+    repo_path: &str,
+    target: Option<&str>,
+    judge: J,
+) -> Result<(V, crate::engine::repo_op::BisectStatus), CommandError>
+where
+    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+{
+    let argv = bisect_reset_argv(target)?;
+    let repo = validate_repo(repo_path)?;
+    let lock = repo_mutation_lock(&repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if crate::engine::repo_op::detect_kind(&repo)?
+        != Some(crate::engine::repo_op::OperationKind::Bisect)
+    {
+        return Err("No git bisect is in progress in this repository.".into());
+    }
+
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let policy = judge(&argv_refs)?;
+    git_text(&repo, &argv_refs[1..])?;
+    let status = crate::engine::repo_op::bisect_status(&repo)?;
+    Ok((policy, status))
+}
+
 // ── Agent git operation log (`refs/gitpulse/ops/*`) & CAS undo ─────────────────
 //
 // Security-Impact Statement (`refs/gitpulse/ops/*`):
@@ -13156,6 +13333,184 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn bisect_argv_builders_validate_revisions() {
+        assert_eq!(
+            bisect_start_argv("HEAD", "abc1234").unwrap(),
+            vec!["git", "bisect", "start", "HEAD", "abc1234"]
+        );
+        assert_eq!(
+            bisect_step_argv(crate::engine::repo_op::BisectVerdict::Good, None).unwrap(),
+            vec!["git", "bisect", "good"]
+        );
+        assert_eq!(
+            bisect_step_argv(crate::engine::repo_op::BisectVerdict::Skip, Some("abc1234")).unwrap(),
+            vec!["git", "bisect", "skip", "abc1234"]
+        );
+        assert_eq!(
+            bisect_reset_argv(None).unwrap(),
+            vec!["git", "bisect", "reset"]
+        );
+        assert_eq!(
+            bisect_reset_argv(Some("main")).unwrap(),
+            vec!["git", "bisect", "reset", "main"]
+        );
+
+        for bad in ["-f", "--term-bad=x", "a..b", "HEAD;rm", "", "HEAD@{1}"] {
+            assert!(
+                bisect_start_argv(bad, "HEAD").is_err(),
+                "expected bad rev {bad:?} to be rejected"
+            );
+            assert!(
+                bisect_start_argv("HEAD", bad).is_err(),
+                "expected good rev {bad:?} to be rejected"
+            );
+            if !bad.is_empty() {
+                assert!(
+                    bisect_step_argv(crate::engine::repo_op::BisectVerdict::Bad, Some(bad))
+                        .is_err(),
+                    "expected step rev {bad:?} to be rejected"
+                );
+                assert!(
+                    bisect_reset_argv(Some(bad)).is_err(),
+                    "expected reset target {bad:?} to be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bisect_full_workflow_start_step_culprit_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(root, args);
+        git(&["init", "-q", "-b", "main", "."]);
+        git(&["config", "user.email", "t@gitpulse.local"]);
+        git(&["config", "user.name", "Tester"]);
+        let mut oids = Vec::new();
+        for i in 1..=5 {
+            std::fs::write(root.join("val.txt"), format!("{i}\n")).unwrap();
+            git(&["add", "val.txt"]);
+            git(&["commit", "-qm", &format!("step {i}")]);
+            oids.push(
+                git_text(root, &["rev-parse", "HEAD"])
+                    .unwrap()
+                    .trim()
+                    .to_string(),
+            );
+        }
+        crate::test_support::trust_repo(root);
+        let repo_str = root.to_str().unwrap();
+
+        // Dirty working tree blocks bisect start before the judge runs.
+        std::fs::write(root.join("val.txt"), "dirty\n").unwrap();
+        let mut judged = false;
+        let dirty_err = bisect_start_with(repo_str, &oids[4], &oids[0], |_| {
+            judged = true;
+            Ok(())
+        })
+        .expect_err("dirty tree must block bisect start");
+        assert!(!judged, "gate must not run when dirty tree rejects start");
+        assert!(dirty_err.message().contains("uncommitted changes"));
+        git(&["checkout", "--", "val.txt"]);
+
+        // Start bisect between step 5 (bad) and step 1 (good).
+        let (start_argv, started) = bisect_start_with(repo_str, &oids[4], &oids[0], |argv| {
+            Ok(argv.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+        })
+        .unwrap();
+        assert_eq!(
+            start_argv,
+            vec!["git", "bisect", "start", &oids[4], &oids[0]]
+        );
+        assert!(started.active);
+        assert_eq!(started.current_oid.as_deref(), Some(oids[2].as_str()));
+
+        // Starting a second bisect while one is active is rejected.
+        let nested_err = bisect_start_with(repo_str, &oids[4], &oids[0], |_| Ok(()))
+            .expect_err("nested bisect must be rejected");
+        assert!(nested_err.message().contains("bisect is in progress"));
+
+        // Step bad on commit 3, then good on commit 2 -> culprit is commit 3.
+        let (_, after_bad) = bisect_step_with(
+            repo_str,
+            crate::engine::repo_op::BisectVerdict::Bad,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(after_bad.culprit.is_none());
+
+        let (_, after_good) = bisect_step_with(
+            repo_str,
+            crate::engine::repo_op::BisectVerdict::Good,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            after_good.culprit.as_ref().map(|c| c.oid.as_str()),
+            Some(oids[2].as_str())
+        );
+
+        // Reset restores main and clears bisect state.
+        let (reset_argv, after_reset) = bisect_reset_with(repo_str, None, |argv| {
+            Ok(argv.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+        })
+        .unwrap();
+        assert_eq!(reset_argv, vec!["git", "bisect", "reset"]);
+        assert!(!after_reset.active);
+        assert_eq!(
+            git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap()
+                .trim(),
+            "main"
+        );
+    }
+
+    #[test]
+    fn bisect_step_skip_handles_exit_code_2_only_skipped_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(root, args);
+        git(&["init", "-q", "-b", "main", "."]);
+        git(&["config", "user.email", "t@gitpulse.local"]);
+        git(&["config", "user.name", "Tester"]);
+        let mut oids = Vec::new();
+        for i in 1..=4 {
+            std::fs::write(root.join("val.txt"), format!("{i}\n")).unwrap();
+            git(&["add", "val.txt"]);
+            git(&["commit", "-qm", &format!("step {i}")]);
+            oids.push(
+                git_text(root, &["rev-parse", "HEAD"])
+                    .unwrap()
+                    .trim()
+                    .to_string(),
+            );
+        }
+        crate::test_support::trust_repo(root);
+        let repo_str = root.to_str().unwrap();
+
+        bisect_start_with(repo_str, &oids[3], &oids[0], |_| Ok(())).unwrap();
+        bisect_step_with(
+            repo_str,
+            crate::engine::repo_op::BisectVerdict::Skip,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let (_, skipped_out) = bisect_step_with(
+            repo_str,
+            crate::engine::repo_op::BisectVerdict::Skip,
+            None,
+            |_| Ok(()),
+        )
+        .expect("exit code 2 with only skipped commits must return structured status");
+        assert!(skipped_out.only_skipped_left);
+        assert!(skipped_out.possible_culprits.len() >= 2);
+        bisect_reset_with(repo_str, None, |_| Ok(())).unwrap();
     }
 }
 

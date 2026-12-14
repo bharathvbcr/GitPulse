@@ -394,6 +394,7 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
     assert_eq!(
         REPLAY_SAFE_READS,
         [
+            "cmd_bisect_status",
             "cmd_branch_stats",
             "cmd_get_commit_bodies",
             "cmd_get_commit_details",

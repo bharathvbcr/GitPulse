@@ -67,6 +67,7 @@ export const SHARED_READ_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_list_branches",
   "cmd_list_tags",
   "cmd_repo_operation",
+  "cmd_bisect_status",
   "cmd_stash_list",
   "cmd_last_fetch_at",
   "cmd_branch_stats",

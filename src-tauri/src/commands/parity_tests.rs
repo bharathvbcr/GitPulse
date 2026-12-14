@@ -572,3 +572,95 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
 }
+
+#[cfg(unix)]
+#[test]
+fn bisect_commands_run_only_their_judged_argv_and_stop_when_denied() {
+    // 1. Denied start mutates nothing and leaves bisect inactive.
+    let fx = Fixture::new(DENY);
+    std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: second"]);
+    std::fs::write(fx.path().join("app.txt"), "three\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: third"]);
+    let good = git_out(fx.path(), &["rev-parse", "HEAD~2"])
+        .trim()
+        .to_string();
+    let bad = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let repo = fx.repo.clone();
+
+    let (result, seen) = fx.observe(cmd_bisect_start(repo.clone(), bad.clone(), good.clone()));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("denied bisect start");
+    assert!(!fx.path().join(".git/BISECT_LOG").exists());
+    drop(fx);
+
+    // 2. Allowed start, step, and reset each run their exact judged argv.
+    let fx = Fixture::new(ALLOW);
+    std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: second"]);
+    std::fs::write(fx.path().join("app.txt"), "three\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: third"]);
+    let good = git_out(fx.path(), &["rev-parse", "HEAD~2"])
+        .trim()
+        .to_string();
+    let bad = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let repo = fx.repo.clone();
+
+    let (started, seen) = fx.observe(cmd_bisect_start(repo.clone(), bad, good));
+    let started = started.expect("bisect start allowed").output;
+    assert!(started.active);
+    seen.assert_run_as_judged("bisect start", 1);
+
+    let (stepped, seen) = fx.observe(cmd_bisect_step(
+        repo.clone(),
+        crate::engine::BisectVerdict::Good,
+        None,
+    ));
+    let stepped = stepped.expect("bisect step allowed").output;
+    assert!(stepped.culprit.is_some());
+    seen.assert_run_as_judged("bisect step", 1);
+
+    let (reset, seen) = fx.observe(cmd_bisect_reset(repo.clone(), None));
+    let reset = reset.expect("bisect reset allowed").output;
+    assert!(!reset.active);
+    seen.assert_run_as_judged("bisect reset", 1);
+
+    // 3. Denied step and denied reset run nothing.
+    drop(fx);
+    let fx = Fixture::new(DENY);
+    std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: second"]);
+    std::fs::write(fx.path().join("app.txt"), "three\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: third"]);
+    let good = git_out(fx.path(), &["rev-parse", "HEAD~2"])
+        .trim()
+        .to_string();
+    let bad = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    git(fx.path(), &["bisect", "start", &bad, &good]);
+    let repo = fx.repo.clone();
+
+    let (step_denied, seen) = fx.observe(cmd_bisect_step(
+        repo.clone(),
+        crate::engine::BisectVerdict::Bad,
+        None,
+    ));
+    assert_blocked(step_denied);
+    seen.assert_nothing_mutated("denied bisect step");
+
+    let (reset_denied, seen) = fx.observe(cmd_bisect_reset(repo, None));
+    assert_blocked(reset_denied);
+    seen.assert_nothing_mutated("denied bisect reset");
+    assert!(fx.path().join(".git/BISECT_LOG").exists());
+}

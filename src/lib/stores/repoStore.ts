@@ -66,6 +66,8 @@ import { hasUnstagedChanges } from "../files/fileStatus";
 import { indexSelectionPaths } from "../repos/bulkOps";
 import {
   operationStatesEqual,
+  type BisectStatus,
+  type BisectVerdict,
   type OperationAction,
   type OperationState,
   type RepoOperation,
@@ -1234,6 +1236,23 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     operationAction: async (action: OperationAction) =>
       runMutating(`operation-${action}`, action, (path) =>
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
+      ),
+    bisectStart: async (bad: string, good: string) =>
+      runMutating<BisectStatus>("bisect-start", `${good}..${bad}`, (path) =>
+        invokeFn("cmd_bisect_start", { repoPath: path, bad, good }),
+      ),
+    bisectStep: async (verdict: BisectVerdict, revision?: string) =>
+      runMutating<BisectStatus>(`bisect-${verdict}`, revision ?? verdict, (path) =>
+        invokeFn("cmd_bisect_step", { repoPath: path, verdict, revision }),
+      ),
+    bisectStatus: async (): Promise<BisectStatus | null> => {
+      const session = activeSession();
+      if (!session) return null;
+      return invokeFn<BisectStatus>("cmd_bisect_status", { repoPath: session.path });
+    },
+    bisectReset: async (target?: string) =>
+      runMutating<BisectStatus>("bisect-reset", target ?? "reset", (path) =>
+        invokeFn("cmd_bisect_reset", { repoPath: path, target }),
       ),
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
       runMutating("rebase", ontoCommit, (path) =>

@@ -74,7 +74,10 @@ pub use git_writer::{
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
-pub use repo_op::{OperationAction, OperationKind, RepoOperation};
+pub use repo_op::{
+    BisectCommitSummary, BisectLogEntry, BisectStatus, BisectVerdict, OperationAction,
+    OperationKind, RepoOperation,
+};
 pub use stash::{StashAction, StashEntry};
 pub use submodules::{SubmoduleChange, SubmoduleInfo, SubmoduleList, SubmoduleState};
 pub use worktree::{

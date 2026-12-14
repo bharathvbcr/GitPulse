@@ -110,6 +110,121 @@ describe("OperationBanner", () => {
     expect(body).not.toContain("Abort bisect");
   });
 
+  it("renders structured bisect progress, current commit, and collapsible log", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Bisect",
+            current_step: 2,
+            total_steps: 4,
+            head_ref: "main",
+            incoming_ref: "abc1234 feat: parser",
+            available: ["abort"],
+          }),
+        }),
+        bisectStatus: {
+          active: true,
+          start_ref: "main",
+          current_oid: "abc1234567890abcdef1234567890abcdef12345",
+          current_commit: "abc1234 feat: parser",
+          current_step: 2,
+          total_steps: 4,
+          remaining_commits: 3,
+          estimated_steps_remaining: 2,
+          bad_oid: "bad0000000000000000000000000000000000000",
+          good_oids: ["good000000000000000000000000000000000000"],
+          skipped_oids: [],
+          culprit: null,
+          possible_culprits: [],
+          only_skipped_left: false,
+          log: [
+            { action: "start", oid: null, subject: null },
+            { action: "good", oid: "11111112222222", subject: "fix: seed" },
+          ],
+          warnings: [],
+        },
+      },
+    });
+    expect(body).toContain("Bisect in progress — step 2 of 4, on main");
+    expect(body).toContain('data-testid="bisect-current-commit"');
+    expect(body).toContain("abc1234 feat: parser");
+    expect(body).toContain("3 revisions left after this");
+    expect(body).toContain('data-testid="bisect-log"');
+    expect(body).toContain("Bisect log (2)");
+    expect(body).toContain("fix: seed");
+  });
+
+  it("renders a culprit banner when bisect identifies the first bad commit", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({ kind: "Bisect", current_step: 3, total_steps: 3, available: ["abort"] }),
+        }),
+        bisectStatus: {
+          active: true,
+          start_ref: "main",
+          current_oid: "deadbeef1234567890abcdef1234567890abcdef",
+          current_commit: "deadbee break: regression",
+          current_step: 3,
+          total_steps: 3,
+          remaining_commits: 0,
+          estimated_steps_remaining: 0,
+          bad_oid: "deadbeef1234567890abcdef1234567890abcdef",
+          good_oids: [],
+          skipped_oids: [],
+          culprit: {
+            oid: "deadbeef1234567890abcdef1234567890abcdef",
+            subject: "break: regression",
+          },
+          possible_culprits: [],
+          only_skipped_left: false,
+          log: [],
+          warnings: [],
+        },
+      },
+    });
+    expect(body).toContain('data-testid="bisect-culprit"');
+    expect(body).toContain("First bad commit found");
+    expect(body).toContain("deadbeef");
+    expect(body).toContain("break: regression");
+  });
+
+  it("renders possible culprits when only skipped commits remain", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({ kind: "Bisect", available: ["abort"] }),
+        }),
+        bisectStatus: {
+          active: true,
+          start_ref: "main",
+          current_oid: null,
+          current_commit: null,
+          current_step: 2,
+          total_steps: 2,
+          remaining_commits: 0,
+          estimated_steps_remaining: 0,
+          bad_oid: null,
+          good_oids: [],
+          skipped_oids: [],
+          culprit: null,
+          possible_culprits: [
+            { oid: "aaaa111122223333444455556666777788889999", subject: "commit A" },
+            { oid: "bbbb111122223333444455556666777788889999", subject: "commit B" },
+          ],
+          only_skipped_left: true,
+          log: [],
+          warnings: [],
+        },
+      },
+    });
+    expect(body).toContain('data-testid="bisect-possible-culprits"');
+    expect(body).toContain("Only skipped commits left to test");
+    expect(body).toContain("commit A");
+    expect(body).toContain("commit B");
+  });
+
   it("shows what is being applied when the backend knows", () => {
     const { body } = render(OperationBanner, {
       props: {

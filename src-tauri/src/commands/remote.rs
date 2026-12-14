@@ -331,6 +331,72 @@ pub async fn cmd_repo_operation_action(
     .await
 }
 
+/// Reports the structured state of an active git bisect in this worktree, or an
+/// inactive status when no bisect is running.
+///
+/// Read-only and replay-safe: inspects per-worktree bisect control files and
+/// `refs/bisect/*` without mutating the repository.
+#[tauri::command(async)]
+pub async fn cmd_bisect_status(repo_path: String) -> Result<BisectStatus, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        crate::engine::repo_op::bisect_status(&repo)
+    })
+    .await
+}
+
+/// Starts an interactive git bisect between `bad` and `good`.
+#[tauri::command(async)]
+pub async fn cmd_bisect_start(
+    repo_path: String,
+    bad: String,
+    good: String,
+) -> Result<Guarded<BisectStatus>, IpcError> {
+    off_thread(move || {
+        let (policy, output) =
+            crate::engine::git_writer::bisect_start_with(&repo_path, &bad, &good, |argv| {
+                guard(&repo_path, argv).map_err(CommandError::from)
+            })?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Marks the current (or specified) bisect commit `good`, `bad`, or `skip`.
+#[tauri::command(async)]
+pub async fn cmd_bisect_step(
+    repo_path: String,
+    verdict: BisectVerdict,
+    revision: Option<String>,
+) -> Result<Guarded<BisectStatus>, IpcError> {
+    off_thread(move || {
+        let (policy, output) = crate::engine::git_writer::bisect_step_with(
+            &repo_path,
+            verdict,
+            revision.as_deref(),
+            |argv| guard(&repo_path, argv).map_err(CommandError::from),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Ends an active git bisect and returns to the original branch/commit or `target`.
+#[tauri::command(async)]
+pub async fn cmd_bisect_reset(
+    repo_path: String,
+    target: Option<String>,
+) -> Result<Guarded<BisectStatus>, IpcError> {
+    off_thread(move || {
+        let (policy, output) =
+            crate::engine::git_writer::bisect_reset_with(&repo_path, target.as_deref(), |argv| {
+                guard(&repo_path, argv).map_err(CommandError::from)
+            })?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "remote_adv_l1_tests.rs"]
 mod adv_l1_tests;

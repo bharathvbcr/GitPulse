@@ -21,6 +21,8 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    ArrowLeftRight,
+    GitCompareArrows,
   } from "@lucide/svelte";
   import { createBranchAt, resetKeepTo } from "../branches/commitActions";
   import { historySelectionLabel, labelFor } from "../views/historyList";
@@ -390,6 +392,50 @@
   // The label comes from the separate one-commit verification the store runs
   // after the details land: the details themselves carry no verdict, so
   // `signature_check` is `undefined` while that runs and `null` if it failed.
+
+  let bisectPickerOpen = $state(false);
+  let bisectBadRev = $state("HEAD");
+  let bisectGoodRev = $state("");
+  let bisectStarting = $state(false);
+  let bisectStartError = $state<string | null>(null);
+
+  function openBisectPicker(commitId: string) {
+    bisectBadRev = "HEAD";
+    bisectGoodRev = commitId;
+    bisectStartError = null;
+    bisectPickerOpen = true;
+  }
+
+  function swapBisectRevisions() {
+    const prevBad = bisectBadRev;
+    bisectBadRev = bisectGoodRev;
+    bisectGoodRev = prevBad;
+  }
+
+  async function confirmStartBisect() {
+    const bad = bisectBadRev.trim();
+    const good = bisectGoodRev.trim();
+    if (!bad || !good) {
+      bisectStartError = "Enter both a bad revision and a good revision.";
+      return;
+    }
+    bisectStarting = true;
+    bisectStartError = null;
+    try {
+      const outcome = await repoStore.bisectStart(bad, good);
+      if (!outcome.ok) {
+        const copy = describeFailure({ verb: "start", object: "git bisect" }, outcome.error);
+        bisectStartError = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        toastStore.error(bisectStartError);
+      } else {
+        bisectPickerOpen = false;
+        const first = outcome.output?.current_commit;
+        toastStore.info(first ? `Bisect started — testing ${first}` : "Bisect started.");
+      }
+    } finally {
+      bisectStarting = false;
+    }
+  }
 </script>
 
 {#if selectedCommit}
@@ -514,8 +560,87 @@
         >
           <Bug size={13} /> Suspects since
         </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() => openBisectPicker(selectedCommit.id)}
+          data-testid="commit-start-bisect"
+          title="Start an interactive git bisect using this commit as the good (or bad) bound"
+        >
+          <GitCompareArrows size={13} /> Start bisect
+        </button>
       </div>
     </div>
+
+    {#if bisectPickerOpen}
+      <div
+        class="flex flex-wrap items-center gap-2 bg-accent/5 px-4 py-2 text-meta"
+        data-testid="bisect-start-picker"
+      >
+        <span class="font-medium text-textPrimary shrink-0">Bisect range</span>
+        <label class="flex items-center gap-1.5 text-micro text-textMuted">
+          <span>Bad</span>
+          <input
+            type="text"
+            bind:value={bisectBadRev}
+            disabled={bisectStarting}
+            data-testid="bisect-bad-input"
+            placeholder="HEAD"
+            class="w-36 rounded border border-edge bg-background px-2 py-0.5 font-mono text-micro text-textPrimary"
+          />
+        </label>
+        <button
+          type="button"
+          onclick={swapBisectRevisions}
+          disabled={bisectStarting}
+          class="gp-icon-btn"
+          data-size="sm"
+          title="Swap bad and good revisions"
+          aria-label="Swap bad and good revisions"
+        >
+          <ArrowLeftRight size={12} />
+        </button>
+        <label class="flex items-center gap-1.5 text-micro text-textMuted">
+          <span>Good</span>
+          <input
+            type="text"
+            bind:value={bisectGoodRev}
+            disabled={bisectStarting}
+            data-testid="bisect-good-input"
+            placeholder="commit SHA or ref"
+            class="w-36 rounded border border-edge bg-background px-2 py-0.5 font-mono text-micro text-textPrimary"
+          />
+        </label>
+        <button
+          type="button"
+          onclick={() => void confirmStartBisect()}
+          disabled={bisectStarting}
+          data-testid="bisect-start-confirm"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="primary"
+        >
+          {bisectStarting ? "Starting…" : "Start bisect"}
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            bisectPickerOpen = false;
+            bisectStartError = null;
+          }}
+          disabled={bisectStarting}
+          class="gp-btn"
+          data-size="sm"
+        >
+          Cancel
+        </button>
+        {#if bisectStartError}
+          <span class="w-full text-micro text-danger" data-testid="bisect-start-error">
+            {bisectStartError}
+          </span>
+        {/if}
+      </div>
+    {/if}
 
     {#if suspect}
       <!-- The Suspects verdict on this commit, under whichever list selected it.

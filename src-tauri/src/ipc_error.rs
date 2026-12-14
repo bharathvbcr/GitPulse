@@ -357,6 +357,7 @@ impl PartialEq<String> for CommandError {
 /// Pinned by `replay_safe_reads_are_exactly_the_reviewed_list` and checked
 /// against the command sources by `every_replay_safe_read_is_a_command`.
 pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
+    "cmd_bisect_status",
     "cmd_branch_stats",
     "cmd_get_commit_bodies",
     "cmd_get_commit_details",

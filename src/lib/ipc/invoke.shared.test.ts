@@ -206,7 +206,7 @@ describe("the shared-read allowlist", () => {
     for (const cmd of SHARED_READ_COMMANDS) {
       expect(source, `${cmd} is not a command any more`).toMatch(new RegExp(`fn ${cmd}\\b`));
       expect(cmd, `${cmd} does not read as a read`).toMatch(
-        /^cmd_(get_|list_|stash_list$|repo_operation$|last_fetch_at$|branch_stats$)/,
+        /^cmd_(get_|list_|stash_list$|repo_operation$|bisect_status$|last_fetch_at$|branch_stats$)/,
       );
     }
   });
