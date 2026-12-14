@@ -310,7 +310,7 @@
 <script lang="ts">
   import { linesToClearOverlay, overlayRowsFor } from "../terminal/findClearance";
   import { onMount, tick, untrack } from "svelte";
-  import { listen } from "@tauri-apps/api/event";
+  import { subscribePeerInbox, subscribeThemeMutations } from "../terminal/sessionHubs";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
@@ -374,7 +374,6 @@
   import {
     fetchPeerInboxPending,
     newestWakeFor,
-    parsePeerWake,
     peerWakeMatchesTab,
     peerWakeSender,
     persistPeerAutoWake,
@@ -843,7 +842,7 @@
   let searchKey: string | null = null;
   let linkProvider: { dispose(): void } | null = null;
   let stopResize: (() => void) | null = null;
-  let themeObserver: MutationObserver | null = null;
+  let stopThemeObserver: (() => void) | null = null;
   let lifecycle: ReturnType<typeof createSessionLifecycle> | null = null;
   /**
    * Set once the component is gone. A spawn IPC in flight at that moment still
@@ -3246,35 +3245,25 @@
       refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
-    // the actual class/style commit too, including accent and glass changes.
-    themeObserver = new MutationObserver(applyTheme);
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
+    // the actual class/style commit too, including accent and glass changes,
+    // via one shared singleton MutationObserver across all mounted sessions.
+    stopThemeObserver = subscribeThemeMutations(applyTheme);
     lifecycle = createLifecycle();
-    let unlistenPeerInbox: (() => void) | null = null;
-    if (isTauri()) {
-      void listen("gitpulse-peer-inbox", (event) => {
-        if (disposed || !launcher) return;
-        const wake = parsePeerWake(event.payload);
-        if (!wake) return;
-        const currentProvider =
-          (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ??
-          hostedId;
-        if (
-          !peerWakeMatchesTab(wake, {
-            sessionId: nativeSessionId || null,
-            providerSessionId: currentProvider ?? null,
-          })
-        ) {
-          return;
-        }
-        showPeerWake(wake);
-      })
-        .then((stop) => {
-          if (disposed) stop();
-          else unlistenPeerInbox = stop;
+    let unlistenPeerInbox: (() => void) | null = subscribePeerInbox((wake) => {
+      if (disposed || !launcher) return;
+      const currentProvider =
+        (nativeSessionId ? sessionActivity.peek(nativeSessionId)?.providerSessionId : null) ??
+        hostedId;
+      if (
+        !peerWakeMatchesTab(wake, {
+          sessionId: nativeSessionId || null,
+          providerSessionId: currentProvider ?? null,
         })
-        .catch(() => {});
-    }
+      ) {
+        return;
+      }
+      showPeerWake(wake);
+    });
     // Awaited before the spawn so the launch reflects the saved default mode
     // rather than the one the store starts at.
     void Promise.allSettled([loadAgentDefaults()])
@@ -3343,8 +3332,8 @@
       linkProvider = null;
       stopResize?.();
       stopResize = null;
-      themeObserver?.disconnect();
-      themeObserver = null;
+      stopThemeObserver?.();
+      stopThemeObserver = null;
       scrollFeel?.detach();
       scrollFeel = null;
       // Before the terminal: the addon gives its slot back to the shared pool.
@@ -3680,7 +3669,7 @@
     terminalAttendance.report(nativeSessionId, visible);
   });
 
-  const liveActivity = $derived(activePtyId ? $sessionActivity.get(activePtyId) : undefined);
+  const liveActivity = $derived(activePtyId ? sessionActivity.getStructural(activePtyId) : undefined);
   /** The prompt box waits while the agent is asking something (`composerHold`). */
   const composerHoldReason = $derived(
     launcher === "shell"
@@ -3847,9 +3836,10 @@
     }
     const act = liveActivity;
     if (!act || !act.fullyIdle || act.dirtyPrompt) return;
+    const lastOutputAt = activePtyId ? sessionActivity.getLastOutputAt(activePtyId) : null;
     const now = Date.now();
     const waitInput = act.lastInputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastInputAt));
-    const waitOutput = act.lastOutputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastOutputAt));
+    const waitOutput = lastOutputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - lastOutputAt));
     const delay = Math.max(waitInput, waitOutput);
     const sessionId = activePtyId;
     const gen = peerInboxGeneration;
@@ -3862,7 +3852,7 @@
             await invoke<unknown>("cmd_terminal_context", { sessionId }),
           );
           if (disposed) return;
-          const fresh = get(sessionActivity).get(sessionId);
+          const fresh = sessionActivity.peek(sessionId);
           if (
             canAutoWakePeerInbox({
               autoWake: peerAutoWake,

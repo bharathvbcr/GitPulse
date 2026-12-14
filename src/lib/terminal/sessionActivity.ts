@@ -27,8 +27,9 @@
  * programs rewrite their title on every spinner frame.
  */
 
-import { writable, type Readable } from "svelte/store";
+import type { Readable } from "svelte/store";
 import hiddenCodepoints from "../../../scripts/fixtures/hidden-codepoints.json";
+import { createSessionActivityCells } from "./sessionActivity.svelte";
 import { MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 
 /** The renderer event the native notifier announces attention on. */
@@ -556,35 +557,70 @@ export function sameApartFromOutput(
 
 export function createSessionActivity(clock: () => number = () => Date.now()) {
   const entries = new Map<string, SessionActivity>();
+  const cells = createSessionActivityCells();
   /** When the last throttled publish went out, whichever session caused it. */
   let lastThrottled = -Infinity;
   /** When each session's attention last changed here, for `replay`. */
   const changed = new Map<string, number>();
-  const store = writable<ReadonlyMap<string, SessionActivity>>(new Map());
+  const plainSubscribers = new Set<(value: ReadonlyMap<string, SessionActivity>) => void>();
+  const structuralSubscribers = new Set<(value: ReadonlyMap<string, SessionActivity>) => void>();
+  const dirtyStructural = new Set<string>();
+  const dirtyOutput = new Set<string>();
   let pending: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    const hadStructural = dirtyStructural.size > 0;
+    const hadOutput = dirtyOutput.size > 0;
+    if (hadStructural) {
+      for (const id of dirtyStructural) {
+        const entry = entries.get(id);
+        if (entry) cells.writeStructural(id, entry);
+        else cells.clear(id);
+      }
+      dirtyStructural.clear();
+    }
+    if (hadOutput) {
+      for (const id of dirtyOutput) {
+        const entry = entries.get(id);
+        cells.writeLastOutputAt(id, entry?.lastOutputAt ?? null);
+      }
+      dirtyOutput.clear();
+    }
+    if (!hadStructural && !hadOutput) return;
+    if (plainSubscribers.size > 0) {
+      for (const run of [...plainSubscribers]) run(entries);
+    }
+    if (hadStructural && structuralSubscribers.size > 0) {
+      for (const run of [...structuralSubscribers]) run(entries);
+    }
+  };
 
   const publish = () => {
     if (pending) { clearTimeout(pending); pending = null; }
-    store.set(new Map(entries));
+    flush();
   };
   /**
-   * Publishes now, or once the throttle window has passed. The window is
-   * shared by every session: each publish copies the whole map and re-runs
-   * every subscriber, so a per-session window let N chattering sessions cost
-   * N publishes a second. One trailing publish carries every session's latest.
+   * Publishes now, or once the throttle window has passed. Updates only the
+   * dirty per-session reactive cells and notifies compatibility subscribers
+   * without cloning the full activity map.
    */
   const publishThrottled = (now: number) => {
     if (now - lastThrottled >= ACTIVITY_PUBLISH_MS) {
       lastThrottled = now;
       publish();
     } else if (!pending) {
-      pending = setTimeout(() => { pending = null; lastThrottled = clock(); store.set(new Map(entries)); }, ACTIVITY_PUBLISH_MS - (now - lastThrottled));
+      pending = setTimeout(() => {
+        pending = null;
+        lastThrottled = clock();
+        flush();
+      }, ACTIVITY_PUBLISH_MS - (now - lastThrottled));
     }
   };
-  const update = (session: string, change: (current: SessionActivity) => SessionActivity): boolean => {
-    if (!SESSION_ID.test(session)) return false;
+  const update = (session: string, change: (current: SessionActivity) => SessionActivity): { ok: boolean; isNew: boolean } => {
+    if (!SESSION_ID.test(session)) return { ok: false, isNew: false };
+    const isNew = !entries.has(session);
     const current = entries.get(session) ?? EMPTY;
-    if (!entries.has(session) && entries.size >= MAX_TRACKED_ACTIVITY) {
+    if (isNew && entries.size >= MAX_TRACKED_ACTIVITY) {
       // The longest-quiet session gives way.
       let oldest: string | null = null;
       let oldestAt = Infinity;
@@ -592,32 +628,68 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
         const at = Math.max(value.lastOutputAt ?? 0, value.lastInputAt ?? 0, value.attention?.at ?? 0);
         if (at < oldestAt) { oldest = key; oldestAt = at; }
       }
-      if (oldest) { entries.delete(oldest); changed.delete(oldest); }
+      if (oldest) {
+        entries.delete(oldest);
+        changed.delete(oldest);
+        dirtyStructural.add(oldest);
+        dirtyOutput.add(oldest);
+      }
     }
     entries.set(session, change(current));
-    return true;
+    return { ok: true, isNew };
   };
 
   return {
-    subscribe: store.subscribe as Readable<ReadonlyMap<string, SessionActivity>>["subscribe"],
+    /**
+     * Compatibility whole-map Readable subscription for non-Svelte `.ts` callers
+     * and legacy consumers. New Svelte components should read `getStructural` /
+     * `getLastOutputAt` directly for O(1) per-session reactivity.
+     */
+    subscribe: ((run: (value: ReadonlyMap<string, SessionActivity>) => void) => {
+      plainSubscribers.add(run);
+      run(entries);
+      return () => {
+        plainSubscribers.delete(run);
+      };
+    }) as Readable<ReadonlyMap<string, SessionActivity>>["subscribe"],
     /**
      * Like `subscribe`, but `run` is not called for a publish whose only
      * difference is a session's `lastOutputAt` moving (the once-a-second
-     * output tick). For subscribers that never read it: a menu or a header
-     * count has nothing to recompute when a session merely printed.
+     * output tick). For non-Svelte subscribers such as `headerPlane` and
+     * `menuStateStore`.
      */
     subscribeStructural(run: (value: ReadonlyMap<string, SessionActivity>) => void): () => void {
-      let last: ReadonlyMap<string, SessionActivity> | null = null;
-      return store.subscribe((value) => {
-        if (last && sameApartFromOutput(last, value)) { last = value; return; }
-        last = value;
-        run(value);
-      });
+      structuralSubscribers.add(run);
+      run(entries);
+      return () => {
+        structuralSubscribers.delete(run);
+      };
+    },
+    /** Fine-grained reactive getter for a single session's structural fields (excludes `lastOutputAt`). */
+    getStructural(sessionId: string): SessionActivity | undefined {
+      return cells.getStructural(sessionId);
+    },
+    /** Fine-grained reactive getter for a single session's `lastOutputAt` timestamp. */
+    getLastOutputAt(sessionId: string): number | null {
+      return cells.getLastOutputAt(sessionId);
+    },
+    /** Fine-grained reactive getter for a single session's combined activity record. */
+    get(sessionId: string): SessionActivity | undefined {
+      return cells.get(sessionId);
+    },
+    /** Non-reactive snapshot lookup for event handlers and timers. */
+    peek(sessionId: string): SessionActivity | undefined {
+      return entries.get(sessionId);
     },
     /** The session printed something. */
     output(session: string) {
       const now = clock();
-      if (update(session, (current) => ({ ...current, lastOutputAt: now }))) publishThrottled(now);
+      const res = update(session, (current) => ({ ...current, lastOutputAt: now }));
+      if (res.ok) {
+        if (res.isNew) dirtyStructural.add(session);
+        dirtyOutput.add(session);
+        publishThrottled(now);
+      }
     },
     /** The program renamed itself; a rename is also a sign of life. */
     title(session: string, value: string) {
@@ -628,7 +700,13 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       if (existing && existing.title === title && existing.lastOutputAt !== null && now - existing.lastOutputAt < ACTIVITY_PUBLISH_MS) {
         return;
       }
-      if (update(session, (current) => ({ ...current, title, lastOutputAt: now }))) publishThrottled(now);
+      const titleChanged = !existing || existing.title !== title;
+      const res = update(session, (current) => ({ ...current, title, lastOutputAt: now }));
+      if (res.ok) {
+        if (titleChanged || res.isNew) dirtyStructural.add(session);
+        dirtyOutput.add(session);
+        publishThrottled(now);
+      }
     },
     /**
      * The reader typed into the session: whatever it asked is answered, and
@@ -648,16 +726,18 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       // entry in place and publishes nothing. Its readers of `lastInputAt`
       // (the peer auto-wake) are already shut out by the latched flag.
       const flips = hadAttention || entries.get(session)?.dirtyPrompt !== true;
-      if (
-        update(session, (current) => ({
-          ...current,
-          lastInputAt: now,
-          dirtyPrompt: true,
-          attention: answers ? null : current.attention,
-        }))
-      ) {
+      const res = update(session, (current) => ({
+        ...current,
+        lastInputAt: now,
+        dirtyPrompt: true,
+        attention: answers ? null : current.attention,
+      }));
+      if (res.ok) {
         if (hadAttention) changed.set(session, now);
-        if (flips) publish();
+        if (flips) {
+          dirtyStructural.add(session);
+          publish();
+        }
       }
       return hadAttention;
     },
@@ -698,16 +778,16 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
         nextProviderSessionId !== (currentEntry?.providerSessionId ?? null);
       if (parsed.attention === null && !current && !metaChanged) return true;
       changed.set(parsed.session, now);
-      if (
-        update(parsed.session, (entry) => ({
-          ...entry,
-          attention: parsed.attention,
-          dirtyPrompt: nextDirtyPrompt,
-          fullyIdle: nextFullyIdle,
-          lastPromptSubmittedAt: nextPromptSubmittedAt,
-          providerSessionId: nextProviderSessionId,
-        }))
-      ) {
+      const res = update(parsed.session, (entry) => ({
+        ...entry,
+        attention: parsed.attention,
+        dirtyPrompt: nextDirtyPrompt,
+        fullyIdle: nextFullyIdle,
+        lastPromptSubmittedAt: nextPromptSubmittedAt,
+        providerSessionId: nextProviderSessionId,
+      }));
+      if (res.ok) {
+        dirtyStructural.add(parsed.session);
         publish();
       }
       return true;
@@ -737,17 +817,17 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
             ? rec.provider_session_id.toLowerCase()
             : undefined;
         const attention = { ...parsed.attention, at };
-        if (
-          update(parsed.session, (entry) => ({
-            ...entry,
-            attention,
-            fullyIdle:
-              rawEvent === "turn_finished" || rawEvent === "agent_completed"
-                ? rawFullyIdle === true
-                : entry.fullyIdle,
-            providerSessionId: rawProviderSessionId ?? entry.providerSessionId,
-          }))
-        ) {
+        const res = update(parsed.session, (entry) => ({
+          ...entry,
+          attention,
+          fullyIdle:
+            rawEvent === "turn_finished" || rawEvent === "agent_completed"
+              ? rawFullyIdle === true
+              : entry.fullyIdle,
+          providerSessionId: rawProviderSessionId ?? entry.providerSessionId,
+        }));
+        if (res.ok) {
+          dirtyStructural.add(parsed.session);
           applied += 1;
         }
       }
@@ -766,12 +846,12 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       if (!current || asksForReader(current)) return false;
       const now = clock();
       changed.set(session, now);
-      if (
-        update(session, (entry) => ({
-          ...entry,
-          attention: null,
-        }))
-      ) {
+      const res = update(session, (entry) => ({
+        ...entry,
+        attention: null,
+      }));
+      if (res.ok) {
+        dirtyStructural.add(session);
         publish();
         return true;
       }
@@ -780,7 +860,13 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
     /** The session ended or its tab closed. */
     forget(session: string) {
       changed.delete(session);
-      if (entries.delete(session)) publish();
+      if (entries.delete(session)) {
+        dirtyStructural.add(session);
+        dirtyOutput.add(session);
+        publish();
+      } else {
+        cells.clear(session);
+      }
     },
   };
 }

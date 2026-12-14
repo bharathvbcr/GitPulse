@@ -26,8 +26,8 @@
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
-  import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
-  import { fetchAgentPeers } from "../agents/collaboration";
+  import { createSplitPublisher, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import { splitPeerStore } from "../terminal/splitPeerStore";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import {
     dockExplorerMove,
@@ -1663,7 +1663,6 @@
   });
   let prevEffectiveAgentStatuses: Record<string, AgentOscStatus | null> = {};
   const effectiveAgentStatuses = $derived.by(() => {
-    const activityMap = $sessionActivity;
     const next: Record<string, AgentOscStatus | null> = {};
     for (const tab of tabState.tabs) {
       if (tabStatuses[tab.id] === "exited") continue;
@@ -1673,7 +1672,7 @@
         continue;
       }
       const backendId = backendSessionIdByTabId[tab.id];
-      const fallback = backendId ? activityToAgentStatus(activityMap.get(backendId)) : null;
+      const fallback = backendId ? activityToAgentStatus(sessionActivity.getStructural(backendId)) : null;
       if (fallback) next[tab.id] = fallback;
     }
     const prevKeys = Object.keys(prevEffectiveAgentStatuses);
@@ -1740,6 +1739,20 @@
     const publisher = splitPublisher;
     if (publisher) publisher.update(untrack(() => splitPublish));
   });
+  const hasSplitGroups = $derived(splitPublish.groups.length > 0);
+  const splitPeerConsumer = splitPeerStore.register({
+    repoPath: untrack(() => repoPath ?? null),
+    visible: untrack(() => visible),
+    hasSplitGroups: untrack(() => hasSplitGroups),
+  });
+  onDestroy(() => splitPeerConsumer.dispose());
+  $effect(() => {
+    splitPeerConsumer.update({
+      repoPath: repoPath ?? null,
+      visible,
+      hasSplitGroups,
+    });
+  });
   $effect(() => {
     void splitPublishKey;
     const path = repoPath;
@@ -1749,30 +1762,14 @@
       splitPeerIds = {};
       return;
     }
-    let cancelled = false;
-    const load = () =>
-      fetchAgentPeers(path).then(
-        (snapshot) => {
-          if (cancelled) return;
-          const byTerminal = livePeerIdsByTerminal(snapshot.peers);
-          splitPeerIds = byTerminal;
-          splitReach = reachableAgentsByGroup(groups, byTerminal);
-        },
-        () => {
-          if (cancelled) return;
-          splitReach = {};
-          splitPeerIds = {};
-        },
-      );
-    // Peers register a moment after their pane starts: look again shortly, then now and then.
-    const soon = setTimeout(load, 1_500);
-    const stopEvery = createAdaptiveTimer(() => void load(), 30_000);
-    void load();
-    return () => {
-      cancelled = true;
-      clearTimeout(soon);
-      stopEvery();
-    };
+    const stop = splitPeerStore.subscribeRepo(path, (byTerminal) => {
+      splitPeerIds = byTerminal;
+      splitReach = reachableAgentsByGroup(groups, byTerminal);
+    });
+    if (untrack(() => visible)) {
+      splitPeerStore.notifySplitChanged(path);
+    }
+    return stop;
   });
   let collisionSummary = $state<CollisionRisk | null>(null);
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */
@@ -1812,7 +1809,7 @@
         const agentStatus = effectiveAgentStatuses[tab.id];
         const display = tabDisplayTitle(tab, agentStatus, tabBrowserStates[tab.id]);
         const backendId = backendSessionIdByTabId[tab.id];
-        const act = backendId ? $sessionActivity.get(backendId) : undefined;
+        const act = backendId ? sessionActivity.getStructural(backendId) : undefined;
         const actStatus = activityToAgentStatus(act);
         const tabStatus = tabStatuses[tab.id];
         const attention =
@@ -1854,7 +1851,7 @@
           running,
           done,
           attentionDetail: act?.attention?.detail ?? (attention ? (agentStatus?.detail ?? null) : null),
-          lastActivityAt: act?.lastOutputAt ?? null,
+          lastActivityAt: visible && section === "agents" && backendId ? sessionActivity.getLastOutputAt(backendId) : null,
           parentSessionId: tab.parentSessionId ?? null,
           childAlias: tab.childAlias ?? null,
           isolation: tabIsolation[tab.id] ?? null,
@@ -1872,7 +1869,7 @@
   const agentRowsElsewhere = $derived.by<DockAgentRow[]>(() =>
     agentSessionsElsewhere.map((session) => {
       const info = sessionRow(session, repoPath, checkouts, pathOpts);
-      const live = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
+      const live = session.sessionId ? sessionActivity.getStructural(session.sessionId) : undefined;
       const liveStatus = activityToAgentStatus(live);
       const cleaned = (raw: string | null | undefined) =>
         raw ? stripTitleSpinner(raw).replace(/^[✳✦★•]+\s+/u, "").trim() : "";
@@ -1919,7 +1916,7 @@
         running,
         done,
         attentionDetail: live?.attention?.detail ?? null,
-        lastActivityAt: live?.lastOutputAt ?? null,
+        lastActivityAt: visible && section === "agents" && session.sessionId ? sessionActivity.getLastOutputAt(session.sessionId) : null,
         parentSessionId: session.parentSessionId ?? null,
         childAlias: session.childAlias ?? null,
         isolation: session.isolation ?? null,
@@ -5331,8 +5328,8 @@
               {@const where = session.checkout ?? session.repoPath}
               {@const index = sessionListFlat.findIndex((candidate) => candidate.key === session.key)}
               {@const focused = session.key === activeId && sessionInfo.here}
-              {@const rowLiveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined}
-              {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel($sessionActivity.get(session.sessionId)) : null)}
+              {@const rowLiveAct = session.sessionId ? sessionActivity.getStructural(session.sessionId) : undefined}
+              {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel(rowLiveAct) : null)}
               {@const rowLauncher = session.launcher ?? "shell"}
               {@const cleanedSessionTitle = session.title ? stripTitleSpinner(session.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
               {@const cleanedLiveTitle = rowLiveAct?.title ? stripTitleSpinner(rowLiveAct.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}

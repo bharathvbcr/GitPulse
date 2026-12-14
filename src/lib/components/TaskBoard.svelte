@@ -1218,7 +1218,7 @@
       records: $terminalSessions,
       requests: $taskTerminalRequests,
       capacityFull: $terminalSessions.length >= $terminalSessionLimit,
-      activity: (sessionId) => $sessionActivity.get(sessionId),
+      activity: (sessionId) => sessionActivity.getStructural(sessionId),
       pending: (runId) => read.pending.get(runId),
       notices: (runId) => $attemptNotices.get(runId),
       now: read.readAt,

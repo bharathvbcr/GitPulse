@@ -16,8 +16,10 @@ import { loadWork } from "../work/load";
 import { createWorkRefresh } from "../work/refresh";
 import {
   GITHUB_CONTEXT_FRESH_MS,
+  GITHUB_CONTEXT_RETURN_BLUR_MS,
   githubContextDegraded,
   invalidateGitHubContext,
+  invalidateOnReturn,
   readGitHubContext,
   sharedGitHubContext,
 } from "./githubContext";
@@ -253,5 +255,148 @@ describe("Work's GitHub read goes through the shared owner", () => {
       expect(projection.sources.github.detail).toContain("gh exploded");
     }
     expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+  });
+});
+
+describe("stale-while-revalidate on window focus return", () => {
+  it("serves the cached clean payload on return after an extended blur and triggers one deduplicated background refresh", async () => {
+    let clock = 1_000;
+    const target = new EventTarget();
+    const stop = invalidateOnReturn(target, { now: () => clock });
+    try {
+      const firstPayload = { ...clean, owner: "first" };
+      const refreshedPayload = { ...clean, owner: "refreshed" };
+      let reads = 0;
+      let resolveRefresh!: (value: typeof clean) => void;
+
+      const initial = await sharedGitHubContext(
+        "/swr",
+        async () => {
+          reads += 1;
+          return firstPayload;
+        },
+        { now: () => clock },
+      );
+      expect(initial).toBe(firstPayload);
+      expect(reads).toBe(1);
+
+      // Extended blur past GITHUB_CONTEXT_FRESH_MS marks the clean entry stale without wiping it.
+      target.dispatchEvent(new Event("blur"));
+      clock += Math.max(GITHUB_CONTEXT_RETURN_BLUR_MS, GITHUB_CONTEXT_FRESH_MS) + 500;
+      target.dispatchEvent(new Event("focus"));
+
+      const slowRefresh = () => {
+        reads += 1;
+        return new Promise<typeof clean>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      };
+
+      // Two concurrent callers on return both get the cached clean payload immediately,
+      // and only ONE deduplicated background refresh is started.
+      const [a, b] = await Promise.all([
+        sharedGitHubContext("/swr", slowRefresh, { now: () => clock }),
+        sharedGitHubContext("/swr", slowRefresh, { now: () => clock }),
+      ]);
+      expect(a).toBe(firstPayload);
+      expect(b).toBe(firstPayload);
+      expect(reads).toBe(2);
+
+      // Once the background refresh completes cleanly, subsequent reads see the refreshed payload.
+      resolveRefresh(refreshedPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+      const after = await sharedGitHubContext("/swr", slowRefresh, { now: () => clock });
+      expect(after).toBe(refreshedPayload);
+      expect(reads).toBe(2);
+    } finally {
+      stop();
+    }
+  });
+
+  it("keeps { force: true } synchronous even when a stale entry is cached", async () => {
+    let clock = 1_000;
+    const target = new EventTarget();
+    const stop = invalidateOnReturn(target, { now: () => clock });
+    try {
+      const firstPayload = { ...clean, owner: "first" };
+      const forcedPayload = { ...clean, owner: "forced" };
+      await sharedGitHubContext("/swr-force", async () => firstPayload, { now: () => clock });
+
+      target.dispatchEvent(new Event("blur"));
+      clock += GITHUB_CONTEXT_FRESH_MS + 1_000;
+      target.dispatchEvent(new Event("focus"));
+
+      const forced = await sharedGitHubContext("/swr-force", async () => forcedPayload, {
+        force: true,
+        now: () => clock,
+      });
+      expect(forced).toBe(forcedPayload);
+    } finally {
+      stop();
+    }
+  });
+
+  it("never caches or serves degraded or rejected payloads from stale-while-revalidate", async () => {
+    let clock = 1_000;
+    const target = new EventTarget();
+    const stop = invalidateOnReturn(target, { now: () => clock });
+    try {
+      const firstPayload = { ...clean, owner: "first" };
+      const partial = { ...clean, releases_error: "rate limited" };
+      await sharedGitHubContext("/swr-degraded", async () => firstPayload, { now: () => clock });
+
+      // Mark stale on focus return.
+      target.dispatchEvent(new Event("blur"));
+      clock += GITHUB_CONTEXT_FRESH_MS + 1_000;
+      target.dispatchEvent(new Event("focus"));
+
+      // Background refresh returns a degraded payload -> cached entry is evicted.
+      const immediate = await sharedGitHubContext("/swr-degraded", async () => partial, { now: () => clock });
+      expect(immediate).toBe(firstPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Next caller must read fresh (not serve degraded or stale data from cache).
+      let reads = 0;
+      const next = await sharedGitHubContext(
+        "/swr-degraded",
+        async () => {
+          reads += 1;
+          return { ...clean, owner: "recovered" };
+        },
+        { now: () => clock },
+      );
+      expect(reads).toBe(1);
+      expect(next.owner).toBe("recovered");
+
+      // Now test rejected background refresh -> entry is evicted and next caller observes rejection.
+      target.dispatchEvent(new Event("blur"));
+      clock += GITHUB_CONTEXT_FRESH_MS + 1_000;
+      target.dispatchEvent(new Event("focus"));
+
+      const cached = await sharedGitHubContext<typeof clean>(
+        "/swr-degraded",
+        async () => {
+          throw new Error("gh auth expired");
+        },
+        { now: () => clock },
+      );
+      expect(cached.owner).toBe("recovered");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await expect(
+        sharedGitHubContext(
+          "/swr-degraded",
+          async () => {
+            throw new Error("gh auth expired");
+          },
+          { now: () => clock },
+        ),
+      ).rejects.toThrow("gh auth expired");
+    } finally {
+      stop();
+    }
   });
 });

@@ -21,11 +21,18 @@ import { invoke } from "./invoke";
  * a wait does not abandon the read the others are sharing.
  */
 export const GITHUB_CONTEXT_FRESH_MS = 15_000;
+/** Minimum blur duration before focus return marks aged entries stale. */
+export const GITHUB_CONTEXT_RETURN_BLUR_MS = 1_000;
 
 interface Entry {
-  promise: Promise<unknown>;
-  /** When the read finished cleanly; null while it is in flight. */
+  /** Active in-flight read promise, if any. */
+  inFlight: Promise<unknown> | null;
+  /** Last clean (non-degraded) payload; never stores degraded or rejected results. */
+  cleanPayload?: unknown;
+  /** When `cleanPayload` finished cleanly; null when no clean payload is cached. */
   keptAt: number | null;
+  /** True when focus return marked this clean entry stale for stale-while-revalidate. */
+  stale: boolean;
 }
 
 const entries = new Map<string, Entry>();
@@ -40,22 +47,29 @@ export function githubContextDegraded(payload: unknown): boolean {
   return false;
 }
 
-export function sharedGitHubContext<T>(
+function startRead<T>(
   repoPath: string,
   read: () => Promise<T>,
-  options: { force?: boolean; now?: () => number } = {},
-): Promise<T> {
-  const now = options.now ?? Date.now;
-  const held = entries.get(repoPath);
-  if (held && !options.force && (held.keptAt === null || now() - held.keptAt < GITHUB_CONTEXT_FRESH_MS)) {
-    return held.promise as Promise<T>;
-  }
-  const entry: Entry = { keptAt: null, promise: Promise.resolve() };
-  entry.promise = read().then(
+  now: () => number,
+  existingClean?: { cleanPayload: unknown; keptAt: number },
+): Entry {
+  const entry: Entry = {
+    inFlight: null,
+    cleanPayload: existingClean?.cleanPayload,
+    keptAt: existingClean?.keptAt ?? null,
+    stale: existingClean !== undefined,
+  };
+  const promise = read().then(
     (payload) => {
       if (entries.get(repoPath) === entry) {
-        if (githubContextDegraded(payload)) entries.delete(repoPath);
-        else entry.keptAt = now();
+        entry.inFlight = null;
+        if (githubContextDegraded(payload)) {
+          entries.delete(repoPath);
+        } else {
+          entry.cleanPayload = payload;
+          entry.keptAt = now();
+          entry.stale = false;
+        }
       }
       return payload;
     },
@@ -64,8 +78,42 @@ export function sharedGitHubContext<T>(
       throw error;
     },
   );
+  entry.inFlight = promise;
   entries.set(repoPath, entry);
-  return entry.promise as Promise<T>;
+  return entry;
+}
+
+export function sharedGitHubContext<T>(
+  repoPath: string,
+  read: () => Promise<T>,
+  options: { force?: boolean; now?: () => number } = {},
+): Promise<T> {
+  const now = options.now ?? Date.now;
+  const held = entries.get(repoPath);
+  if (held && !options.force) {
+    if (held.keptAt !== null && held.stale) {
+      // Stale-while-revalidate: serve the last clean payload immediately and
+      // kick off at most one deduplicated background refresh.
+      if (held.inFlight === null) {
+        const refreshed = startRead(repoPath, read, now, {
+          cleanPayload: held.cleanPayload,
+          keptAt: held.keptAt,
+        });
+        // Prevent unhandled rejection if the background refresh fails; entry is
+        // removed on failure so the next caller observes the failure directly.
+        void refreshed.inFlight?.catch(() => {});
+      }
+      return Promise.resolve(held.cleanPayload as T);
+    }
+    if (held.inFlight !== null) {
+      return held.inFlight as Promise<T>;
+    }
+    if (held.keptAt !== null && now() - held.keptAt < GITHUB_CONTEXT_FRESH_MS) {
+      return Promise.resolve(held.cleanPayload as T);
+    }
+  }
+  const entry = startRead(repoPath, read, now);
+  return entry.inFlight as Promise<T>;
 }
 
 /** Forget one repository's answer, or all of them (a refresh the person asked for). */
@@ -75,15 +123,48 @@ export function invalidateGitHubContext(repoPath?: string): void {
 }
 
 /**
- * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
- * in a terminal), so the app is never told. The only signal there is is the
- * person coming back to the window, so a held answer for the previous identity
- * is dropped then, and the next read asks `gh` again.
+ * Mark clean cached entries older than `GITHUB_CONTEXT_FRESH_MS` as stale so
+ * the next read serves the cached payload immediately while refreshing once in
+ * the background.
  */
-export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
-  const clear = () => invalidateGitHubContext();
-  target.addEventListener("focus", clear);
-  return () => target.removeEventListener("focus", clear);
+export function markGitHubContextStale(now: number = Date.now()): void {
+  for (const entry of entries.values()) {
+    if (entry.keptAt !== null && now - entry.keptAt >= GITHUB_CONTEXT_FRESH_MS) {
+      entry.stale = true;
+    }
+  }
+}
+
+/**
+ * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
+ * in a terminal), so the app is never told. On focus return after an extended
+ * blur, keep clean entries available for immediate rendering and mark entries
+ * older than `GITHUB_CONTEXT_FRESH_MS` stale for stale-while-revalidate refresh.
+ */
+export function invalidateOnReturn(
+  target: Pick<EventTarget, "addEventListener" | "removeEventListener">,
+  options: { now?: () => number; extendedBlurMs?: number } = {},
+): () => void {
+  const now = options.now ?? Date.now;
+  const extendedBlurMs = options.extendedBlurMs ?? GITHUB_CONTEXT_RETURN_BLUR_MS;
+  let blurredAt: number | null = null;
+  const onBlur = () => {
+    if (blurredAt === null) blurredAt = now();
+  };
+  const onFocus = () => {
+    if (blurredAt === null) return;
+    const elapsed = now() - blurredAt;
+    blurredAt = null;
+    if (elapsed >= extendedBlurMs) {
+      markGitHubContextStale(now());
+    }
+  };
+  target.addEventListener("blur", onBlur);
+  target.addEventListener("focus", onFocus);
+  return () => {
+    target.removeEventListener("blur", onBlur);
+    target.removeEventListener("focus", onFocus);
+  };
 }
 
 if (typeof window !== "undefined") invalidateOnReturn(window);
