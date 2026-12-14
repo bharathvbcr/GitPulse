@@ -123,13 +123,12 @@ export function invalidateGitHubContext(repoPath?: string): void {
 }
 
 /**
- * Mark clean cached entries older than `GITHUB_CONTEXT_FRESH_MS` as stale so
- * the next read serves the cached payload immediately while refreshing once in
- * the background.
+ * Mark clean cached entries as stale so the next read serves the cached
+ * payload immediately while refreshing once in the background.
  */
-export function markGitHubContextStale(now: number = Date.now()): void {
+export function markGitHubContextStale(): void {
   for (const entry of entries.values()) {
-    if (entry.keptAt !== null && now - entry.keptAt >= GITHUB_CONTEXT_FRESH_MS) {
+    if (entry.keptAt !== null) {
       entry.stale = true;
     }
   }
@@ -138,8 +137,9 @@ export function markGitHubContextStale(now: number = Date.now()): void {
 /**
  * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
  * in a terminal), so the app is never told. On focus return after an extended
- * blur, keep clean entries available for immediate rendering and mark entries
- * older than `GITHUB_CONTEXT_FRESH_MS` stale for stale-while-revalidate refresh.
+ * blur (or a focus event without an observed blur), keep clean entries
+ * available for immediate rendering and mark them stale for
+ * stale-while-revalidate refresh.
  */
 export function invalidateOnReturn(
   target: Pick<EventTarget, "addEventListener" | "removeEventListener">,
@@ -152,12 +152,12 @@ export function invalidateOnReturn(
     if (blurredAt === null) blurredAt = now();
   };
   const onFocus = () => {
-    if (blurredAt === null) return;
-    const elapsed = now() - blurredAt;
-    blurredAt = null;
-    if (elapsed >= extendedBlurMs) {
-      markGitHubContextStale(now());
+    if (blurredAt !== null) {
+      const elapsed = now() - blurredAt;
+      blurredAt = null;
+      if (elapsed < extendedBlurMs) return;
     }
+    markGitHubContextStale();
   };
   target.addEventListener("blur", onBlur);
   target.addEventListener("focus", onFocus);

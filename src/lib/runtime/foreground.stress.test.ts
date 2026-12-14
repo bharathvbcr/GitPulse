@@ -1,8 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   addForegroundListener,
   bindForegroundChanges,
-  BLUR_GRACE_MS,
   isBackgroundDocument,
   noteForegroundFocus,
   readBackgroundDocument,
@@ -41,76 +40,24 @@ describe("foreground predicate", () => {
   });
 
   it("lets a focus event win over a stale hasFocus reading", () => {
-    vi.useFakeTimers();
-    try {
-      const doc = new EventTarget() as EventTarget & ForegroundDocument;
-      doc.hidden = false;
-      doc.visibilityState = "visible";
-      doc.hasFocus = () => true;
-      const frame = new EventTarget();
-      let calls = 0;
-      const unbind = bindForegroundChanges(doc, frame, () => { calls += 1; });
-      frame.dispatchEvent(new Event("blur"));
-      // Within the grace window, the visible window stays foreground.
-      expect(calls).toBe(0);
-      expect(isBackgroundDocument(doc)).toBe(false);
-      vi.advanceTimersByTime(BLUR_GRACE_MS);
-      expect(calls).toBe(1);
-      expect(isBackgroundDocument(doc)).toBe(true);
-      doc.hasFocus = () => false;
-      frame.dispatchEvent(new Event("focus"));
-      expect(calls).toBe(2);
-      expect(isBackgroundDocument(doc)).toBe(false);
-      doc.hasFocus = () => { throw new Error("stale"); };
-      expect(isBackgroundDocument(doc)).toBe(false);
-      unbind();
-      unbind();
-      frame.dispatchEvent(new Event("blur"));
-      vi.advanceTimersByTime(BLUR_GRACE_MS);
-      expect(calls).toBe(2);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("cancels a transient blur shorter than the grace window and hides immediately when document.hidden flips", () => {
-    vi.useFakeTimers();
-    try {
-      const doc = new EventTarget() as EventTarget & ForegroundDocument;
-      doc.hidden = false;
-      doc.visibilityState = "visible";
-      doc.hasFocus = () => true;
-      const frame = new EventTarget();
-      let backgroundEvents = 0;
-      const unbind = bindForegroundChanges(doc, frame, () => {
-        if (isBackgroundDocument(doc)) backgroundEvents += 1;
-      });
-
-      // Transient blur + focus shorter than BLUR_GRACE_MS never goes background.
-      doc.hasFocus = () => false;
-      frame.dispatchEvent(new Event("blur"));
-      vi.advanceTimersByTime(BLUR_GRACE_MS - 1);
-      expect(isBackgroundDocument(doc)).toBe(false);
-      expect(backgroundEvents).toBe(0);
-
-      doc.hasFocus = () => true;
-      frame.dispatchEvent(new Event("focus"));
-      vi.advanceTimersByTime(BLUR_GRACE_MS * 2);
-      expect(isBackgroundDocument(doc)).toBe(false);
-      expect(backgroundEvents).toBe(0);
-
-      // Hiding the document takes effect immediately, even during a blur grace window.
-      frame.dispatchEvent(new Event("blur"));
-      doc.hidden = true;
-      doc.visibilityState = "hidden";
-      doc.dispatchEvent(new Event("visibilitychange"));
-      expect(isBackgroundDocument(doc)).toBe(true);
-      expect(backgroundEvents).toBe(1);
-
-      unbind();
-    } finally {
-      vi.useRealTimers();
-    }
+    const doc = new EventTarget() as EventTarget & ForegroundDocument;
+    doc.hasFocus = () => true;
+    const frame = new EventTarget();
+    let calls = 0;
+    const unbind = bindForegroundChanges(doc, frame, () => { calls += 1; });
+    frame.dispatchEvent(new Event("blur"));
+    expect(calls).toBe(1);
+    expect(isBackgroundDocument(doc)).toBe(true);
+    doc.hasFocus = () => false;
+    frame.dispatchEvent(new Event("focus"));
+    expect(calls).toBe(2);
+    expect(isBackgroundDocument(doc)).toBe(false);
+    doc.hasFocus = () => { throw new Error("stale"); };
+    expect(isBackgroundDocument(doc)).toBe(false);
+    unbind();
+    unbind();
+    frame.dispatchEvent(new Event("blur"));
+    expect(calls).toBe(2);
   });
 
   it("holds the matrix across 20,000 hostile documents", () => {

@@ -20,35 +20,26 @@ export interface ForegroundDocument {
 }
 
 /**
- * Grace window before an unfocused-but-visible window counts as background.
- * Transient OS popups, notification dismissals, and Space flickers steal focus
- * for under a second; waiting briefly avoids tearing down and re-arming every
- * active timer on a flicker. Hidden-document transitions stay immediate.
+ * Grace window before an unfocused-but-visible window tears down coordinated
+ * adaptive timers. Transient OS popups, notification dismissals, and Space
+ * flickers steal focus for under a second; waiting briefly inside the adaptive
+ * timer coordinator avoids tearing down and re-arming every active timer on a
+ * flicker while keeping `isBackgroundDocument` and immediate foreground
+ * listeners (`backgroundScope`, `statusPoller`, `liveLoader`, `idleShedder`)
+ * synchronous.
  */
 export const BLUR_GRACE_MS = 1_000;
 
 /** `null` until a focus or blur event is observed. */
 let focusOverride: boolean | null = null;
-let blurGraceTimer: ReturnType<typeof setTimeout> | null = null;
-const pendingBlurListeners = new Set<() => void>();
-
-function cancelBlurGrace(): void {
-  if (blurGraceTimer !== null) {
-    clearTimeout(blurGraceTimer);
-    blurGraceTimer = null;
-  }
-  pendingBlurListeners.clear();
-}
 
 /** Record a focus or blur event before listeners read the document. */
 export function noteForegroundFocus(focused: boolean): void {
-  cancelBlurGrace();
   focusOverride = focused;
 }
 
 /** Test isolation. Production has one window, so the override lives for the page. */
 export function resetForegroundFocus(): void {
-  cancelBlurGrace();
   focusOverride = null;
 }
 
@@ -121,15 +112,6 @@ export function whenDocumentShown(signal?: AbortSignal): Promise<void> {
 
 const wrappers = new WeakMap<() => void, Map<string, { target: EventTarget; wrapped: () => void }>>();
 
-export interface ForegroundListenerOptions {
-  /**
-   * Override the blur grace window in milliseconds. Defaults to `BLUR_GRACE_MS`.
-   * Pass `0` only for callers that run their own multi-minute debounce (such as
-   * `idleShedder`) and must not mutate the global focus override prematurely.
-   */
-  blurGraceMs?: number;
-}
-
 /**
  * Subscribe to one foreground event.
  * Focus and blur land on `frame` (the window). Everything else lands on `doc`.
@@ -140,7 +122,6 @@ export function addForegroundListener(
   frame: EventTarget | null,
   type: string,
   listener: () => void,
-  options: ForegroundListenerOptions = {},
 ): void {
   const target = type === "focus" || type === "blur" ? frame : doc;
   if (target == null) return;
@@ -150,42 +131,9 @@ export function addForegroundListener(
     wrappers.set(listener, byType);
   }
   if (byType.has(type)) return;
-  const blurGraceMs = options.blurGraceMs ?? BLUR_GRACE_MS;
   const wrapped = () => {
-    if (type === "blur") {
-      if (blurGraceMs <= 0) {
-        listener();
-        return;
-      }
-      if (isHiddenDocument(doc as ForegroundDocument)) {
-        noteForegroundFocus(false);
-        listener();
-        return;
-      }
-      // Keep the document foreground during the short grace window even if
-      // `doc.hasFocus()` has already flipped false, so transient focus flickers
-      // do not clear and re-arm active timers.
-      focusOverride = true;
-      pendingBlurListeners.add(listener);
-      if (blurGraceTimer === null) {
-        blurGraceTimer = setTimeout(() => {
-          blurGraceTimer = null;
-          focusOverride = false;
-          const toNotify = [...pendingBlurListeners];
-          pendingBlurListeners.clear();
-          for (const fn of toNotify) fn();
-        }, blurGraceMs);
-      }
-      return;
-    }
-    if (type === "focus") {
-      noteForegroundFocus(true);
-      listener();
-      return;
-    }
-    if (type === "visibilitychange" && isHiddenDocument(doc as ForegroundDocument)) {
-      cancelBlurGrace();
-    }
+    if (type === "blur") noteForegroundFocus(false);
+    else if (type === "focus") noteForegroundFocus(true);
     listener();
   };
   byType.set(type, { target, wrapped });
@@ -200,13 +148,6 @@ export function removeForegroundListener(type: string, listener: () => void): vo
   if (!entry) return;
   entry.target.removeEventListener(type, entry.wrapped);
   byType.delete(type);
-  if (type === "blur") {
-    pendingBlurListeners.delete(listener);
-    if (pendingBlurListeners.size === 0 && blurGraceTimer !== null) {
-      clearTimeout(blurGraceTimer);
-      blurGraceTimer = null;
-    }
-  }
 }
 
 /**

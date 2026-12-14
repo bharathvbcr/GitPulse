@@ -5,10 +5,10 @@
 
 import {
   addForegroundListener,
-  createForegroundBinding,
+  BLUR_GRACE_MS,
   readBackgroundDocument,
+  readHiddenDocument,
   removeForegroundListener,
-  type ForegroundBinding,
 } from "./foreground";
 import { decideCadence, LAG_HARD_MS, LAG_STRETCH_MS, readEventLoopDelay } from "./loadCadence";
 
@@ -19,6 +19,13 @@ export interface AdaptiveHost {
   removeEventListener(type: string, listener: () => void): void;
   /** True while background work should stop. */
   isHidden(): boolean;
+  /**
+   * Optional monotonic/wall clock in milliseconds for overdue detection on
+   * custom hosts. Defaults to `Date.now()` on the browser host; when omitted
+   * on a custom host, rejoin cannot assume `Date.now()` tracks the host's
+   * virtual clock.
+   */
+  now?: () => number;
 }
 
 /** Maximum overdue timers executed in one staggered focus-rejoin slice when quiet. */
@@ -88,9 +95,20 @@ function sliceLimitsForLag(lagMs: number): { maxTimers: number; delayMs: number 
 function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean): HostCoordinator {
   const entries = new Set<ManagedTimer>();
   const rejoinQueue: ManagedTimer[] = [];
+  const readNow = host.now ?? (isDefaultBrowserHost ? () => Date.now() : null);
+  const useStaggeredRejoin = isDefaultBrowserHost || host.now !== undefined;
   let drainHandle: unknown = null;
+  let blurGraceHandle: unknown = null;
   let bound = false;
-  let foregroundBinding: ForegroundBinding | null = null;
+
+  const cancelBlurGrace = () => {
+    if (blurGraceHandle !== null) {
+      host.clearTimeout(blurGraceHandle);
+      blurGraceHandle = null;
+    }
+  };
+
+  const isEffectivelyHidden = () => (blurGraceHandle !== null ? readHiddenDocument() : host.isHidden());
 
   const clearEntryHandle = (entry: ManagedTimer) => {
     if (entry.handle === null) return;
@@ -108,7 +126,7 @@ function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean
   };
 
   const arm = (entry: ManagedTimer, minRemainingMs?: number) => {
-    if (entry.disposed || entry.handle !== null || entry.queued || host.isHidden()) return;
+    if (entry.disposed || entry.handle !== null || entry.queued || isEffectivelyHidden()) return;
     const decision = decideCadence({
       baseMs: entry.baseMs,
       maxMs: entry.maxMs,
@@ -123,32 +141,32 @@ function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean
         : decision.delayMs;
     entry.handle = host.setTimeout(() => {
       entry.handle = null;
-      if (entry.disposed || host.isHidden()) return;
+      if (entry.disposed || isEffectivelyHidden()) return;
       try {
         entry.tick();
       } finally {
-        entry.lastTickAt = Date.now();
-        if (!entry.disposed && !host.isHidden()) arm(entry);
+        entry.lastTickAt = readNow ? readNow() : null;
+        if (!entry.disposed && !isEffectivelyHidden()) arm(entry);
       }
     }, delayMs);
   };
 
   const scheduleDrain = () => {
-    if (drainHandle !== null || rejoinQueue.length === 0 || host.isHidden()) return;
+    if (drainHandle !== null || rejoinQueue.length === 0 || isEffectivelyHidden()) return;
     const { delayMs } = sliceLimitsForLag(readEventLoopDelay());
     drainHandle = host.setTimeout(() => {
       drainHandle = null;
-      if (host.isHidden()) {
+      if (isEffectivelyHidden()) {
         clearDrain();
         return;
       }
       const { maxTimers } = sliceLimitsForLag(readEventLoopDelay());
-      const sliceStart = Date.now();
+      const sliceStart = readNow ? readNow() : Date.now();
       let ran = 0;
       try {
         while (rejoinQueue.length > 0 && ran < maxTimers) {
-          if (ran > 0 && Date.now() - sliceStart >= REJOIN_SLICE_BUDGET_MS) break;
-          if (host.isHidden()) {
+          if (ran > 0 && (readNow ? readNow() : Date.now()) - sliceStart >= REJOIN_SLICE_BUDGET_MS) break;
+          if (isEffectivelyHidden()) {
             clearDrain();
             return;
           }
@@ -166,24 +184,42 @@ function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean
           try {
             entry.tick();
           } finally {
-            entry.lastTickAt = Date.now();
-            if (!entry.disposed && !host.isHidden()) arm(entry);
+            entry.lastTickAt = readNow ? readNow() : null;
+            if (!entry.disposed && !isEffectivelyHidden()) arm(entry);
           }
         }
       } finally {
-        if (rejoinQueue.length > 0 && !host.isHidden()) scheduleDrain();
+        if (rejoinQueue.length > 0 && !isEffectivelyHidden()) scheduleDrain();
       }
     }, delayMs);
   };
 
   const onForeground = () => {
     if (entries.size === 0) return;
-    if (host.isHidden()) {
+    if (isEffectivelyHidden()) {
       clearDrain();
       for (const entry of entries) clearEntryHandle(entry);
       return;
     }
-    const now = Date.now();
+    if (!useStaggeredRejoin) {
+      for (const entry of entries) {
+        if (entry.disposed || entry.handle !== null || entry.queued) continue;
+        const decision = decideCadence({
+          baseMs: entry.baseMs,
+          maxMs: entry.maxMs,
+          lagMs: entry.readLag(),
+          paused: false,
+        });
+        if (!decision.run || !Number.isFinite(decision.delayMs) || decision.delayMs <= 0) continue;
+        try {
+          entry.tick();
+        } finally {
+          if (!entry.disposed && !isEffectivelyHidden()) arm(entry);
+        }
+      }
+      return;
+    }
+    const now = readNow!();
     for (const entry of entries) {
       if (entry.disposed || entry.handle !== null || entry.queued) continue;
       const decision = decideCadence({
@@ -206,12 +242,48 @@ function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean
     if (rejoinQueue.length > 0) scheduleDrain();
   };
 
+  const onVisibilityChange = () => {
+    if (readHiddenDocument()) cancelBlurGrace();
+    onForeground();
+  };
+
+  const onFocus = () => {
+    cancelBlurGrace();
+    onForeground();
+  };
+
+  const onBlur = () => {
+    if (entries.size === 0) return;
+    if (readHiddenDocument()) {
+      cancelBlurGrace();
+      clearDrain();
+      for (const entry of entries) clearEntryHandle(entry);
+      return;
+    }
+    // Keep active timers intact during a brief unfocused-but-visible blur so
+    // transient Cmd+Tab / OS popup flickers do not tear down and re-arm every
+    // active timer. Hidden-document transitions stay immediate.
+    if (blurGraceHandle === null) {
+      blurGraceHandle = host.setTimeout(() => {
+        blurGraceHandle = null;
+        if (host.isHidden()) {
+          clearDrain();
+          for (const entry of entries) clearEntryHandle(entry);
+        }
+      }, BLUR_GRACE_MS);
+    }
+  };
+
   const bind = () => {
     if (bound) return;
     bound = true;
     if (isDefaultBrowserHost) {
-      foregroundBinding = createForegroundBinding(onForeground);
-      foregroundBinding.bind();
+      if (typeof document !== "undefined") {
+        const frame = typeof window === "undefined" ? null : window;
+        addForegroundListener(document, frame, "visibilitychange", onVisibilityChange);
+        addForegroundListener(document, frame, "focus", onFocus);
+        addForegroundListener(document, frame, "blur", onBlur);
+      }
     } else {
       host.addEventListener("visibilitychange", onForeground);
       host.addEventListener("focus", onForeground);
@@ -222,10 +294,12 @@ function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean
   const unbind = () => {
     if (!bound) return;
     bound = false;
+    cancelBlurGrace();
     clearDrain();
-    if (foregroundBinding) {
-      foregroundBinding.unbind();
-      foregroundBinding = null;
+    if (isDefaultBrowserHost) {
+      removeForegroundListener("visibilitychange", onVisibilityChange);
+      removeForegroundListener("focus", onFocus);
+      removeForegroundListener("blur", onBlur);
     } else {
       host.removeEventListener("visibilitychange", onForeground);
       host.removeEventListener("focus", onForeground);
@@ -237,8 +311,8 @@ function createHostCoordinator(host: AdaptiveHost, isDefaultBrowserHost: boolean
     add(entry) {
       if (entries.size === 0) bind();
       entries.add(entry);
-      if (!host.isHidden()) {
-        entry.lastTickAt = Date.now();
+      if (!isEffectivelyHidden()) {
+        entry.lastTickAt = readNow ? readNow() : null;
         arm(entry);
       }
     },

@@ -399,4 +399,30 @@ describe("stale-while-revalidate on window focus return", () => {
       stop();
     }
   });
+
+  it("ignores brief blurs shorter than GITHUB_CONTEXT_RETURN_BLUR_MS", async () => {
+    let clock = 1_000;
+    const target = new EventTarget();
+    const stop = invalidateOnReturn(target, { now: () => clock });
+    try {
+      let reads = 0;
+      const fetchClean = async () => {
+        reads += 1;
+        return { ...clean, owner: `read-${reads}` };
+      };
+      const first = await sharedGitHubContext("/swr-brief", fetchClean, { now: () => clock });
+      expect(first.owner).toBe("read-1");
+      expect(reads).toBe(1);
+
+      target.dispatchEvent(new Event("blur"));
+      clock += GITHUB_CONTEXT_RETURN_BLUR_MS - 1;
+      target.dispatchEvent(new Event("focus"));
+
+      const afterBriefBlur = await sharedGitHubContext("/swr-brief", fetchClean, { now: () => clock });
+      expect(afterBriefBlur.owner).toBe("read-1");
+      expect(reads).toBe(1);
+    } finally {
+      stop();
+    }
+  });
 });

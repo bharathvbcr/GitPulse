@@ -8,7 +8,7 @@ import {
 import { BLUR_GRACE_MS, resetForegroundFocus } from "./foreground";
 import { LAG_HARD_MS, noteEventLoopDelay, resetEventLoopDelay } from "./loadCadence";
 
-function fakeHost(startHidden = false) {
+function fakeHost(startHidden = false, options: { withClock?: boolean } = {}) {
   let hidden = startHidden;
   const listeners = new Set<() => void>();
   type Job = { handler: () => void; ms: number };
@@ -31,6 +31,7 @@ function fakeHost(startHidden = false) {
       listeners.delete(listener);
     },
     isHidden: () => hidden,
+    ...(options.withClock ? { now: () => Date.now() } : {}),
   };
 
   return {
@@ -79,7 +80,7 @@ describe("createAdaptiveTimer", () => {
   it("does not arm while hidden, catches up on a staggered turn on return, and skips when within baseMs", () => {
     vi.useFakeTimers();
     try {
-      const env = fakeHost(true);
+      const env = fakeHost(true, { withClock: true });
       let ticks = 0;
       createAdaptiveTimer(() => (ticks += 1), 1_000, env.host);
       expect(env.pending).toBe(0);
@@ -112,7 +113,7 @@ describe("createAdaptiveTimer", () => {
   it("drains 30 overdue timers across multiple macrotask slices and skips timers within baseMs", () => {
     vi.useFakeTimers();
     try {
-      const env = fakeHost(false);
+      const env = fakeHost(false, { withClock: true });
       const disposes: Array<() => void> = [];
       let overdueTicks = 0;
       let freshTicks = 0;
@@ -280,6 +281,20 @@ describe("browser adaptive host", () => {
     // Hiding the document clears handles immediately without waiting for BLUR_GRACE_MS.
     env.doc.hidden = true;
     env.doc.visibilityState = "hidden";
+    env.doc.dispatchEvent(new Event("visibilitychange"));
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Returning visibility while still unfocused after an interrupted blur grace does not resume polling.
+    env.doc.hidden = false;
+    env.doc.visibilityState = "visible";
+    env.setFocused(false);
+    env.frame.dispatchEvent(new Event("blur"));
+    env.doc.hidden = true;
+    env.doc.visibilityState = "hidden";
+    env.doc.dispatchEvent(new Event("visibilitychange"));
+    expect(vi.getTimerCount()).toBe(0);
+    env.doc.hidden = false;
+    env.doc.visibilityState = "visible";
     env.doc.dispatchEvent(new Event("visibilitychange"));
     expect(vi.getTimerCount()).toBe(0);
 

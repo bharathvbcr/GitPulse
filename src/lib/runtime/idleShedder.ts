@@ -202,9 +202,8 @@ export function createIdleShedder(
     }
   };
 
-  let localBlurred = false;
   const isHidden = () => isHiddenDocument(doc);
-  const isUnfocused = () => localBlurred || isHidden() || isBackgroundDocument(doc);
+  const isUnfocused = () => isHidden() || isBackgroundDocument(doc);
 
   const enterActive = () => {
     clearTimers();
@@ -386,12 +385,11 @@ export function createIdleShedder(
   };
 
   const onFocus = () => {
-    localBlurred = false;
     noteForegroundFocus(true);
     evaluate();
   };
   const onBlur = () => {
-    localBlurred = true;
+    noteForegroundFocus(false);
     evaluate();
   };
   const onVisibility = () => {
@@ -400,7 +398,7 @@ export function createIdleShedder(
 
   if (doc) {
     addForegroundListener(doc, win, "focus", onFocus);
-    addForegroundListener(doc, win, "blur", onBlur, { blurGraceMs: 0 });
+    addForegroundListener(doc, win, "blur", onBlur);
     addForegroundListener(doc, win, "visibilitychange", onVisibility);
   }
 
