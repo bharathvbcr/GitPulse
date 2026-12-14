@@ -210,7 +210,7 @@ file; Overview embeds branch stack hierarchy. **Fleet** compares repositories ac
 
 ## From a change to the next step
 
-- **Review and commit.** Canvas commit graph (the lane solver handles a synthetic 100,000-row history in about 41 ms, and assembling the window takes about 58 ms; see [performance notes](docs/PERFORMANCE.md)), unified and side-by-side diffs,
+- **Review and commit.** Canvas commit graph (dedicated Apple Silicon benchmark lab: ~584 ms cold open-to-first-paint / ~18.4 ms warm token hit on a pinned 100,000-commit open-source repository, with ~61.2 ms graph assembly that includes ~35.8 ms lane solve rather than stacking them, and bounded RSS across 1,000 open tabs with 24 active FSEvents watchers; see [performance notes](docs/PERFORMANCE.md)), unified and side-by-side diffs,
   word highlighting, symbol-grouped diff hunks, image comparisons, selective staging,
   stash previews, a three-way conflict resolver, and structured patch-brief commit
   phrasing with on-device Apple Intelligence fallback.

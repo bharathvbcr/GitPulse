@@ -532,12 +532,14 @@ fn main() {
             }
             for (obs, arm) in [(&pair.a, pair.first), (&pair.b, pair.second)] {
                 let mut ns: Vec<u64> = obs.iter().map(|o| o.ns).collect();
+                let noise_floor_delta_ns = common::paired_noise_floor_ns(&ns);
                 ns.sort_unstable();
                 debug_assert!(percentile(&ns, 0.5) > 0);
                 rows.push(Row {
                     name: format!("{label} {} {}", pair.name, Pair::label(arm)),
                     time_gated: false,
                     ns,
+                    noise_floor_delta_ns,
                     counters: Default::default(),
                     metrics: Default::default(),
                     // No metrics, so no ranges beside them.

@@ -140,3 +140,127 @@ jobs:
             exit 0
           fi
           node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
+
+  dedicated-macos-benchmark:
+    name: Dedicated Apple Silicon full benchmark lab
+    # Security guardrail: self-hosted runner only executes trusted main branch
+    # scheduled runs or maintainer-triggered workflow_dispatch on main, never
+    # untrusted pull requests.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, macOS, ARM64, benchmark-quiet]
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GITPULSE_BENCH_RUNNER_CLASS: macos-dedicated-aarch64
+      GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results-dedicated
+      GITPULSE_BENCH_MIN_SAMPLES: "25"
+      GITPULSE_BENCH_REAL_REPO_DIR: /Users/runner/bench-fixtures/cpython
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pre-run quiet-host and thermal verification
+        id: pre_host
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          if node scripts/bench-host-check.mjs --phase pre-run --max-load-per-cpu 0.25 --json "$GITPULSE_BENCH_JSON_DIR/host-pre.json"; then
+            echo "quiet=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=Contaminated host::Pre-run host load >= 0.25/core or thermal throttling active; run will be marked contaminated and excluded from automated doc updates."
+            echo "quiet=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache and verify pinned 100k-commit open-source fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bench-fixture-repo.mjs \
+            --dir "$GITPULSE_BENCH_REAL_REPO_DIR" \
+            --min-commits 100000 \
+            --json "$GITPULSE_BENCH_JSON_DIR/fixture-repo.json"
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      - name: Build release app, PTY helper, and trust seeder
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode --bin waylode-ptyd
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --example e2e_seed_trust
+          echo "GITPULSE_PTYD=$PWD/src-tauri/target/release/waylode-ptyd" >> "$GITHUB_ENV"
+          echo "GITPULSE_E2E_BINARY=$PWD/src-tauri/target/release/waylode" >> "$GITHUB_ENV"
+          echo "GITPULSE_E2E_SEED_BIN=$PWD/src-tauri/target/release/examples/e2e_seed_trust" >> "$GITHUB_ENV"
+
+      - name: Run full-sample (N >= 25) Rust benchmarks
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          for bench in graph_diff graph_window real_repo_graph; do
+            echo "::group::cargo bench --bench $bench (N >= 25)"
+            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --min-samples 25 || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+      - name: Run live desktop 1,000-tab profiling harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bench-thousand-tabs.mjs \
+            --binary "$GITPULSE_E2E_BINARY" \
+            --seed-bin "$GITPULSE_E2E_SEED_BIN" \
+            --samples 25 \
+            --runner-class "$GITPULSE_BENCH_RUNNER_CLASS" \
+            --output "$GITPULSE_BENCH_JSON_DIR/thousand_tabs.json"
+
+      - name: Run competitor comparison harness (git log + eligible desktop peers)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bench-competitors.mjs \
+            --repo "$GITPULSE_BENCH_REAL_REPO_DIR" \
+            --samples 25 \
+            --runner-class "$GITPULSE_BENCH_RUNNER_CLASS" \
+            --output "$GITPULSE_BENCH_JSON_DIR/competitors.json"
+
+      - name: Post-run quiet-host and thermal verification
+        id: post_host
+        shell: bash
+        run: |
+          set -uo pipefail
+          if node scripts/bench-host-check.mjs --phase post-run --max-load-per-cpu 0.25 --json "$GITPULSE_BENCH_JSON_DIR/host-post.json"; then
+            echo "quiet=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=Contaminated host::Post-run host load >= 0.25/core or thermal throttling active; excluding from automated doc updates."
+            echo "quiet=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload dedicated benchmark reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-macos-dedicated-aarch64
+          path: bench-results-dedicated/*.json
+          if-no-files-found: error
+
+      - name: Compare against dedicated baseline and publish when quiet
+        if: steps.pre_host.outputs.quiet == 'true' && steps.post_host.outputs.quiet == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="src-tauri/benches/baselines/macos-dedicated-aarch64.json"
+          node scripts/bench-compare.mjs \
+            --results "$GITPULSE_BENCH_JSON_DIR" \
+            --baseline "$baseline" \
+            --require-quiet \
+            --max-load-per-cpu 0.25
+          node scripts/bench-publish.mjs --baseline "$baseline" --release-gate

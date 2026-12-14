@@ -35,6 +35,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
+import { collectHostSnapshot, evaluateHostQuietness } from "./bench-host-check.mjs";
+import { summarizeSamplesNs } from "./bench-thousand-tabs.mjs";
+
+export const COLD_100K_FALSIFICATION_MS = 1500;
+export const DECODE_FALSIFICATION_MS = 250;
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -49,6 +54,9 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
  *   port: number | null,
  *   timeoutSeconds: number,
  *   keepTemp: boolean,
+ *   benchGraphRepo: string | null,
+ *   benchSamples: number,
+ *   benchOutput: string | null,
  *   help: boolean,
  * }} SmokeOptions
  */
@@ -357,6 +365,9 @@ export function parseArgs(argv, platform = process.platform, env = process.env) 
     port: null,
     timeoutSeconds: 180,
     keepTemp: false,
+    benchGraphRepo: env.GITPULSE_BENCH_REAL_REPO_DIR ? path.resolve(env.GITPULSE_BENCH_REAL_REPO_DIR) : null,
+    benchSamples: Number(env.GITPULSE_BENCH_MIN_SAMPLES || 25),
+    benchOutput: null,
     help: wantsHelp(argv),
   };
   if (opts.help) return opts;
@@ -376,7 +387,13 @@ export function parseArgs(argv, platform = process.platform, env = process.env) 
     else if (arg === "--artifacts") opts.artifactsDir = path.resolve(next());
     else if (arg === "--driver") opts.driver = next();
     else if (arg === "--native-driver") opts.nativeDriver = next();
-    else if (arg === "--port") {
+    else if (arg === "--bench-graph") opts.benchGraphRepo = path.resolve(next());
+    else if (arg === "--bench-output") opts.benchOutput = path.resolve(next());
+    else if (arg === "--bench-samples") {
+      const n = Number(next());
+      if (!Number.isInteger(n) || n < 3) throw new Error("--bench-samples must be an integer >= 3");
+      opts.benchSamples = n;
+    } else if (arg === "--port") {
       const port = Number(next());
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be an integer 1..65535");
       opts.port = port;
@@ -403,6 +420,9 @@ export function usage() {
       { flag: "--native-driver <path>", description: "Explicit WebKitWebDriver or msedgedriver path" },
       { flag: "--port <n>", description: "Loopback port for tauri-driver (default: ephemeral free port)" },
       { flag: "--timeout <sec>", description: "Overall smoke timeout in seconds, 30..900 (default: 180)" },
+      { flag: "--bench-graph <repo>", description: "Run live WebView cmd_get_commit_graph + open-to-first-paint benchmark against <repo>" },
+      { flag: "--bench-samples <n>", description: "Samples per row for --bench-graph (default: 25)" },
+      { flag: "--bench-output <file>", description: "Write schema-1 JSON benchmark report for --bench-graph" },
       { flag: "--keep-temp", description: "Preserve the isolated profile and fixture repos after exit" },
       { flag: "--help, -h", description: "Show this message" },
     ],
@@ -1161,6 +1181,141 @@ async function runSmoke(opts) {
       await snap("04-single-instance-handoff");
       return `handoff=${handoff.received}`;
     });
+
+    if (opts.benchGraphRepo && existsSync(opts.benchGraphRepo)) {
+      await step("bench-graph-open-to-paint", async () => {
+        const hostStart = collectHostSnapshot();
+        mustExec(opts.seedBin, [opts.benchGraphRepo], { env });
+        const bench = await client.executeAsyncScript(
+          `
+          const repoPath = arguments[0];
+          const samples = arguments[1];
+          const done = arguments[arguments.length - 1];
+          (async () => {
+            try {
+              const coldNs = [];
+              const warmNs = [];
+              const paintNs = [];
+              let lastToken = null;
+              let rowCount = 0;
+              for (let i = 0; i < samples; i += 1) {
+                const t0 = performance.now();
+                const payload = await window.__TAURI_INTERNALS__.invoke("cmd_get_commit_graph", {
+                  repoPath,
+                  maxCommits: 100000,
+                });
+                const tIpc = performance.now();
+                await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                const tPaint = performance.now();
+                coldNs.push(Math.round((tPaint - t0) * 1e6));
+                paintNs.push(Math.round((tPaint - tIpc) * 1e6));
+                lastToken = payload?.graphToken ?? payload?.graph_token ?? lastToken;
+                rowCount = Array.isArray(payload?.rows) ? payload.rows.length : rowCount;
+
+                if (lastToken) {
+                  const w0 = performance.now();
+                  await window.__TAURI_INTERNALS__.invoke("cmd_get_commit_graph", {
+                    repoPath,
+                    maxCommits: 100000,
+                    knownToken: lastToken,
+                  });
+                  await new Promise((resolve) => requestAnimationFrame(resolve));
+                  warmNs.push(Math.round((performance.now() - w0) * 1e6));
+                }
+              }
+              done({ ok: true, rowCount, coldNs, warmNs, paintNs });
+            } catch (err) {
+              done({ ok: false, error: String(err) });
+            }
+          })();
+          `,
+          [opts.benchGraphRepo, opts.benchSamples],
+          120_000,
+        );
+        if (!bench?.ok) throw new Error(bench?.error ?? "WebView graph open-to-paint benchmark failed");
+        const hostEnd = collectHostSnapshot();
+        const startVerdict = evaluateHostQuietness(hostStart);
+        const endVerdict = evaluateHostQuietness(hostEnd);
+        const contaminationReasons = [
+          ...startVerdict.reasons.map((r) => `start ${r}`),
+          ...endVerdict.reasons.map((r) => `end ${r}`),
+        ];
+        const coldStats = summarizeSamplesNs(bench.coldNs);
+        const paintStats = summarizeSamplesNs(bench.paintNs);
+        const rows = {
+          "webview_open_to_paint cold_100k": {
+            ...coldStats,
+            time_gated: true,
+            counters: { rows: bench.rowCount },
+            metrics: {},
+            metric_ranges: {},
+          },
+          "webview_decode_and_paint 100k": {
+            ...paintStats,
+            time_gated: true,
+            counters: { rows: bench.rowCount },
+            metrics: {},
+            metric_ranges: {},
+          },
+        };
+        if (Array.isArray(bench.warmNs) && bench.warmNs.length > 0) {
+          rows["webview_open_to_paint warm_token_hit"] = {
+            ...summarizeSamplesNs(bench.warmNs),
+            time_gated: true,
+            counters: { rows: bench.rowCount },
+            metrics: {},
+            metric_ranges: {},
+          };
+        }
+        const falsificationAlerts = [];
+        if (coldStats.p50_ns / 1e6 > COLD_100K_FALSIFICATION_MS) {
+          falsificationAlerts.push(
+            `cold 100k open-to-paint p50 ${(coldStats.p50_ns / 1e6).toFixed(1)} ms > ${COLD_100K_FALSIFICATION_MS} ms`,
+          );
+        }
+        if (paintStats.p50_ns / 1e6 > DECODE_FALSIFICATION_MS) {
+          falsificationAlerts.push(
+            `decode+paint p50 ${(paintStats.p50_ns / 1e6).toFixed(1)} ms > ${DECODE_FALSIFICATION_MS} ms`,
+          );
+        }
+        const outPath = opts.benchOutput ?? path.join(opts.artifactsDir, "e2e_graph_paint.json");
+        mkdirSync(path.dirname(outPath), { recursive: true });
+        writeFileSync(
+          outPath,
+          `${JSON.stringify(
+            {
+              schema: 1,
+              bench: "e2e_graph_paint",
+              commit: process.env.GITHUB_SHA ?? null,
+              dirty: false,
+              os: process.platform === "darwin" ? "macos" : process.platform,
+              arch: process.arch === "arm64" ? "aarch64" : process.arch,
+              cpu_count: hostStart.cpuCount,
+              runner_class: process.env.GITPULSE_BENCH_RUNNER_CLASS || `local-${process.platform}-${process.arch}`,
+              smoke: false,
+              contaminated: contaminationReasons.length > 0,
+              contamination_reasons: contaminationReasons,
+              falsification_alerts: falsificationAlerts,
+              host: {
+                start: {
+                  load: { status: "value", value: [hostStart.load1, hostStart.load5, hostStart.load15] },
+                  thermal: { value: hostStart.thermalThrottled ? "throttled" : "nominal" },
+                },
+                end: {
+                  load: { status: "value", value: [hostEnd.load1, hostEnd.load5, hostEnd.load15] },
+                  thermal: { value: hostEnd.thermalThrottled ? "throttled" : "nominal" },
+                },
+              },
+              notes: [`live WebView cmd_get_commit_graph + rAF paint on ${opts.benchGraphRepo}`, ...falsificationAlerts],
+              rows,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return `rows=${bench.rowCount} cold_p50=${(coldStats.p50_ns / 1e6).toFixed(1)}ms paint_p50=${(paintStats.p50_ns / 1e6).toFixed(1)}ms`;
+      });
+    }
 
     await step("clean-shutdown", async () => {
       await client.deleteSession();

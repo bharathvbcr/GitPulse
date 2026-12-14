@@ -63,17 +63,28 @@ pub const SMOKE_WARMUP: usize = 1;
 pub struct Opts {
     pub smoke: bool,
     pub json: Option<PathBuf>,
+    pub min_samples: Option<usize>,
 }
 
 impl Opts {
     pub fn from_args(bench: &str) -> Self {
         let mut smoke = false;
         let mut json = None;
+        let mut min_samples = std::env::var("GITPULSE_BENCH_MIN_SAMPLES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0);
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--smoke" => smoke = true,
                 "--json" => json = args.next().map(PathBuf::from),
+                "--min-samples" => {
+                    min_samples = args
+                        .next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&n| n > 0);
+                }
                 // `--bench` (appended by `cargo bench`) and anything a wrapper
                 // adds: none of it changes what is measured.
                 _ => {}
@@ -83,15 +94,22 @@ impl Opts {
             json = std::env::var_os("GITPULSE_BENCH_JSON_DIR")
                 .map(|dir| PathBuf::from(dir).join(format!("{bench}.json")));
         }
-        Self { smoke, json }
+        Self {
+            smoke,
+            json,
+            min_samples,
+        }
     }
 
     /// `full` samples, or [`SMOKE_SAMPLES`] under `--smoke`.
+    /// When `GITPULSE_BENCH_MIN_SAMPLES` / `--min-samples` is set in full mode
+    /// (e.g. `25` on the dedicated Apple Silicon runner), raises `full` to at
+    /// least that floor.
     pub fn samples(&self, full: usize) -> usize {
         if self.smoke {
             SMOKE_SAMPLES.min(full)
         } else {
-            full
+            full.max(self.min_samples.unwrap_or(0))
         }
     }
 
@@ -164,6 +182,9 @@ pub struct Row {
     pub time_gated: bool,
     /// Sorted ascending, nanoseconds.
     pub ns: Vec<u64>,
+    /// Paired noise-floor delta in nanoseconds (median |x_{2i+1} - x_{2i}| in
+    /// execution order, or an explicit null-pair delta).
+    pub noise_floor_delta_ns: u64,
     pub counters: BTreeMap<&'static str, u64>,
     /// Median of each metric across samples.
     pub metrics: BTreeMap<&'static str, f64>,
@@ -189,7 +210,12 @@ impl Row {
         Duration::from_nanos(*self.ns.last().expect("a row has samples"))
     }
 
+    pub fn ci95(&self) -> (u64, u64) {
+        ci95_ns(&self.ns)
+    }
+
     fn to_json(&self) -> Value {
+        let (ci95_low_ns, ci95_high_ns) = self.ci95();
         json!({
             "n": self.ns.len(),
             "time_gated": self.time_gated,
@@ -197,11 +223,69 @@ impl Row {
             "p50_ns": percentile(&self.ns, 0.50),
             "p95_ns": percentile(&self.ns, 0.95),
             "max_ns": self.ns.last(),
+            "ci95_low_ns": ci95_low_ns,
+            "ci95_high_ns": ci95_high_ns,
+            "noise_floor_delta_ns": self.noise_floor_delta_ns,
             "counters": self.counters,
             "metrics": self.metrics,
             "metric_ranges": self.metric_ranges,
         })
     }
+}
+
+/// Student-t two-sided 95% critical value for degrees of freedom `df`.
+fn t_crit_95(df: usize) -> f64 {
+    const TABLE: [f64; 30] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+        2.052, 2.048, 2.045, 2.042,
+    ];
+    if df == 0 {
+        0.0
+    } else if df <= TABLE.len() {
+        TABLE[df - 1]
+    } else {
+        1.96
+    }
+}
+
+/// 95% confidence interval `(low_ns, high_ns)` for the sample mean in
+/// nanoseconds. Clamped at `>= 0` on the lower bound.
+pub fn ci95_ns(samples: &[u64]) -> (u64, u64) {
+    if samples.is_empty() {
+        return (0, 0);
+    }
+    if samples.len() == 1 {
+        return (samples[0], samples[0]);
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().map(|&x| x as f64).sum::<f64>() / n;
+    let variance = samples
+        .iter()
+        .map(|&x| {
+            let d = x as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let half = t_crit_95(samples.len() - 1) * (variance.sqrt() / n.sqrt());
+    let low = (mean - half).max(0.0).round() as u64;
+    let high = (mean + half).max(0.0).round() as u64;
+    (low, high)
+}
+
+/// Paired noise-floor delta in nanoseconds: median of `|x_{2i+1} - x_{2i}|`
+/// across consecutive pairs in execution order.
+pub fn paired_noise_floor_ns(raw_order: &[u64]) -> u64 {
+    if raw_order.len() < 2 {
+        return 0;
+    }
+    let mut deltas: Vec<u64> = raw_order
+        .chunks_exact(2)
+        .map(|pair| pair[0].abs_diff(pair[1]))
+        .collect();
+    deltas.sort_unstable();
+    percentile(&deltas, 0.50)
 }
 
 /// Nearest-rank percentile of an ascending slice (`q` in `0..=1`).
@@ -259,6 +343,7 @@ pub fn interleave(cases: Vec<Case<'_>>, rounds: usize, warmup: usize) -> Vec<Row
         .zip(counters)
         .zip(metrics)
         .map(|(((case, mut ns), counters), metrics)| {
+            let noise_floor_delta_ns = paired_noise_floor_ns(&ns);
             ns.sort_unstable();
             let metric_ranges = metrics
                 .iter()
@@ -272,6 +357,7 @@ pub fn interleave(cases: Vec<Case<'_>>, rounds: usize, warmup: usize) -> Vec<Row
                 name: case.name,
                 time_gated: case.time_gated,
                 ns,
+                noise_floor_delta_ns,
                 counters: counters.unwrap_or_default(),
                 metrics: metrics
                     .into_iter()
@@ -368,6 +454,33 @@ pub fn cpu_count() -> usize {
 /// 1-minute load average from a [`host_snapshot`], when it was readable.
 fn load1(host: &Value) -> Option<f64> {
     host.pointer("/load/value/0").and_then(Value::as_f64)
+}
+
+/// Maximum load-per-CPU allowed for an uncontaminated quiet-host run.
+pub const QUIET_LOAD_PER_CPU_LIMIT: f64 = 0.25;
+
+/// Evaluates whether a run was contaminated by host load (`load1 / cpu_count >= 0.25`)
+/// or thermal throttling at start or end.
+pub fn host_contamination(start: &Value, end: &Value, cpus: usize) -> (bool, Vec<String>) {
+    let mut reasons = Vec::new();
+    let cpu_f = cpus.max(1) as f64;
+    for (phase, snap) in [("start", start), ("end", end)] {
+        if let Some(load) = load1(snap) {
+            let ratio = load / cpu_f;
+            if ratio >= QUIET_LOAD_PER_CPU_LIMIT {
+                reasons.push(format!(
+                    "{phase} load1/cpu_count={ratio:.3} >= {QUIET_LOAD_PER_CPU_LIMIT:.2} (load1={load:.2}, cpus={cpus})"
+                ));
+            }
+        }
+        if let Some(thermal) = snap.pointer("/thermal/value").and_then(Value::as_str) {
+            let lower = thermal.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "nominal" | "ok" | "none" | "normal") {
+                reasons.push(format!("{phase} thermal state is {thermal}"));
+            }
+        }
+    }
+    (!reasons.is_empty(), reasons)
 }
 
 /// The runner class a baseline is keyed on: `GITPULSE_BENCH_RUNNER_CLASS`
@@ -514,6 +627,9 @@ impl Report {
             );
         }
         let host_end = host_snapshot();
+        let cpus = cpu_count();
+        let (contaminated, contamination_reasons) =
+            host_contamination(&self.host_start, &host_end, cpus);
         let (commit, dirty) = commit();
         let rows: BTreeMap<&str, Value> = self
             .rows
@@ -527,9 +643,11 @@ impl Report {
             "dirty": dirty,
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
-            "cpu_count": cpu_count(),
+            "cpu_count": cpus,
             "runner_class": runner_class(),
             "smoke": self.opts.smoke,
+            "contaminated": contaminated,
+            "contamination_reasons": contamination_reasons,
             "wall_seconds": self.started.elapsed().as_secs_f64(),
             "host": { "start": self.host_start, "end": host_end },
             "notes": self.notes,

@@ -35,6 +35,7 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_RATIO = 1.5;
 export const DEFAULT_FLOOR_US = 50;
+export const DEFAULT_MAX_LOAD_PER_CPU = 0.25;
 export const SCHEMA = 1;
 
 /** @param {unknown} error */
@@ -90,8 +91,39 @@ export function validateReport(report, where) {
 }
 
 /**
- * Collapse a run into a committed baseline: the min and counters per row, and
- * enough provenance to judge how much to trust it.
+ * Evaluates whether a report was contaminated by host load (`load1 / cpu_count >= maxLoadPerCpu`)
+ * or thermal throttling.
+ * @param {any} report
+ * @param {number} [maxLoadPerCpu]
+ */
+export function detectReportContamination(report, maxLoadPerCpu = DEFAULT_MAX_LOAD_PER_CPU) {
+  /** @type {string[]} */
+  const reasons = [];
+  if (Array.isArray(report.contamination_reasons) && report.contamination_reasons.length > 0) {
+    reasons.push(...report.contamination_reasons);
+  }
+  const cpus = Math.max(1, Number(report.cpu_count) || 1);
+  for (const phase of ["start", "end"]) {
+    const snap = report.host?.[phase];
+    const load1 = snap?.load?.value?.[0];
+    if (typeof load1 === "number" && load1 / cpus >= maxLoadPerCpu) {
+      const msg = `${phase} load1/cpu_count=${(load1 / cpus).toFixed(3)} >= ${maxLoadPerCpu.toFixed(2)}`;
+      if (!reasons.some((r) => r.includes(`${phase} load1`))) reasons.push(msg);
+    }
+    const thermal = snap?.thermal?.value;
+    if (typeof thermal === "string" && !["nominal", "ok", "none", "normal"].includes(thermal.toLowerCase())) {
+      const msg = `${phase} thermal state is ${thermal}`;
+      if (!reasons.some((r) => r.includes(`${phase} thermal`))) reasons.push(msg);
+    }
+  }
+  const contaminated = Boolean(report.contaminated) || reasons.length > 0;
+  return { contaminated, reasons };
+}
+
+/**
+ * Collapse a run into a committed baseline: min, p50, p95, 95% confidence
+ * intervals, paired noise-floor deltas, and counters per row, plus host
+ * provenance to judge how much to trust it.
  * @param {Record<string, any>} results
  */
 export function buildBaseline(results) {
@@ -101,23 +133,40 @@ export function buildBaseline(results) {
   const sample = reports[0];
   /** @type {Record<string, any>} */
   const benches = {};
+  let anyContaminated = false;
   for (const report of reports) {
     /** @type {Record<string, any>} */
     const rows = {};
     for (const [name, row] of Object.entries(report.rows)) {
       const r = /** @type {any} */ (row);
-      rows[name] = {
+      /** @type {Record<string, any>} */
+      const entry = {
         n: r.n,
         time_gated: r.time_gated !== false,
         min_ns: r.min_ns,
         counters: r.counters ?? {},
       };
+      if (Number.isFinite(r.p50_ns)) entry.p50_ns = r.p50_ns;
+      if (Number.isFinite(r.p95_ns)) entry.p95_ns = r.p95_ns;
+      if (Number.isFinite(r.ci95_low_ns)) entry.ci95_low_ns = r.ci95_low_ns;
+      if (Number.isFinite(r.ci95_high_ns)) entry.ci95_high_ns = r.ci95_high_ns;
+      if (Number.isFinite(r.noise_floor_delta_ns)) entry.noise_floor_delta_ns = r.noise_floor_delta_ns;
+      if (r.metrics && Object.keys(r.metrics).length > 0) entry.metrics = r.metrics;
+      rows[name] = entry;
     }
+    const load1 = report.host?.start?.load?.value?.[0] ?? null;
+    const load1PerCpu =
+      typeof load1 === "number" && report.cpu_count > 0 ? Number((load1 / report.cpu_count).toFixed(4)) : null;
+    const contam = detectReportContamination(report);
+    if (contam.contaminated) anyContaminated = true;
     benches[report.bench] = {
       commit: report.commit ?? null,
       smoke: Boolean(report.smoke),
       cpu_count: report.cpu_count,
-      load1: report.host?.start?.load?.value?.[0] ?? null,
+      load1,
+      load1_per_cpu: load1PerCpu,
+      contaminated: contam.contaminated,
+      ...(contam.reasons.length > 0 ? { contamination_reasons: contam.reasons } : {}),
       rows,
     };
   }
@@ -126,13 +175,14 @@ export function buildBaseline(results) {
     runner_class: sample.runner_class,
     os: sample.os,
     arch: sample.arch,
+    contaminated: anyContaminated,
     benches,
   };
 }
 
 /**
- * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean }} Options
- * @typedef {{ code: 0 | 1 | 2, failures: string[], notes: string[] }} Verdict
+ * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean, requireQuiet?: boolean, maxLoadPerCpu?: number }} Options
+ * @typedef {{ code: 0 | 1 | 2, failures: string[], notes: string[], contaminated?: boolean }} Verdict
  */
 
 /**
@@ -174,6 +224,12 @@ export function compare(baseline, results, options = {}) {
       notes.push(
         `${bench}: host load ${load1.toFixed(1)} on ${run.cpu_count} cpus; wall-clock rows are inflated, counters are not`,
       );
+    }
+    if (options.requireQuiet) {
+      const contam = detectReportContamination(run, options.maxLoadPerCpu ?? DEFAULT_MAX_LOAD_PER_CPU);
+      if (contam.contaminated) {
+        failures.push(`${bench}: contaminated run (${contam.reasons.join("; ")})`);
+      }
     }
     for (const [name, baseRow] of Object.entries(/** @type {any} */ (base).rows)) {
       const row = run.rows[name];
@@ -227,8 +283,8 @@ function fmt(ns) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
-  const out = { strictNew: false };
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean, requireQuiet: boolean, maxLoadPerCpu?: number }} */
+  const out = { strictNew: false, requireQuiet: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -241,15 +297,20 @@ export function parseArgs(argv) {
     else if (arg === "--write-baseline") out.writeBaseline = value();
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
+    else if (arg === "--max-load-per-cpu") out.maxLoadPerCpu = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
+    else if (arg === "--require-quiet") out.requireQuiet = true;
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!out.results) throw new Error("--results <dir> is required");
   if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
     throw new Error("exactly one of --baseline <file> or --write-baseline <file> is required");
   }
-  for (const key of /** @type {const} */ (["ratio", "floorUs"])) {
-    if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
+  for (const key of /** @type {const} */ (["ratio", "floorUs", "maxLoadPerCpu"])) {
+    if (out[key] !== undefined && !(out[key] > 0)) {
+      const flag = key === "ratio" ? "ratio" : key === "floorUs" ? "floor-us" : "max-load-per-cpu";
+      throw new Error(`--${flag} must be positive`);
+    }
   }
   return out;
 }
@@ -299,7 +360,13 @@ export function main(argv) {
     console.error(`bench-compare: ${baselinePath}: ${messageOf(error)}`);
     return 2;
   }
-  const verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
+  const verdict = compare(baseline, results, {
+    ratio: args.ratio,
+    floorUs: args.floorUs,
+    strictNew: args.strictNew,
+    requireQuiet: args.requireQuiet,
+    maxLoadPerCpu: args.maxLoadPerCpu,
+  });
   for (const note of verdict.notes) console.log(`note: ${note}`);
   for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
   if (verdict.code === 0) {

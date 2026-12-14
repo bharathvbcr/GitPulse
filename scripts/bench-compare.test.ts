@@ -151,6 +151,52 @@ describe("compare: the regression gate", () => {
     const verdict = compare(baselineOf(base), runOf(loaded));
     expect(verdict.notes.join("\n")).toMatch(/host load 40\.0 on 8 cpus/);
   });
+
+  it("preserves p50, p95, CI95, and paired noise-floor deltas in built baselines and enforces --require-quiet", () => {
+    const rich = report(
+      "graph_diff",
+      {
+        "solve 100k": {
+          n: 25,
+          min_ns: 34_510_041,
+          p50_ns: 35_820_000,
+          p95_ns: 37_410_000,
+          ci95_low_ns: 35_210_000,
+          ci95_high_ns: 36_430_000,
+          noise_floor_delta_ns: 410_000,
+        } as any,
+      },
+      {
+        runner_class: "macos-dedicated-aarch64",
+        cpu_count: 18,
+        host: { start: { load: { status: "value", value: [2.16, 2.0, 1.9] }, thermal: { value: "nominal" } } },
+      },
+    );
+    const built = buildBaseline(runOf(rich));
+    expect(built.contaminated).toBe(false);
+    expect(built.benches.graph_diff.rows["solve 100k"]).toMatchObject({
+      min_ns: 34_510_041,
+      p50_ns: 35_820_000,
+      p95_ns: 37_410_000,
+      ci95_low_ns: 35_210_000,
+      ci95_high_ns: 36_430_000,
+      noise_floor_delta_ns: 410_000,
+    });
+    expect(compare(built, runOf(rich), { requireQuiet: true }).code).toBe(0);
+
+    const noisy = report(
+      "graph_diff",
+      { "solve 100k": { n: 25, min_ns: 34_510_041 } },
+      {
+        runner_class: "macos-dedicated-aarch64",
+        cpu_count: 18,
+        host: { start: { load: { status: "value", value: [5.4, 4.0, 3.0] }, thermal: { value: "nominal" } } },
+      },
+    );
+    const noisyVerdict = compare(built, runOf(noisy), { requireQuiet: true });
+    expect(noisyVerdict.code).toBe(1);
+    expect(noisyVerdict.failures.join("\n")).toMatch(/contaminated run/);
+  });
 });
 
 describe("report validation and baseline building", () => {
