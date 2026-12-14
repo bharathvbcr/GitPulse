@@ -32,6 +32,7 @@ interface Field {
 interface ServeContract {
   protocol: number;
   ops: { always: string[]; optional: string[] };
+  unknown_request_fields?: Record<string, string>;
   types: Record<string, Field>;
 }
 
@@ -281,9 +282,25 @@ describe("what GitPulse sends is declared by the contract", () => {
 
   it("HelloResult reads the per-op deadlines Manvi advertises, and only fields Go sends", () => {
     expect(structFields(protocolRs, "HelloResult")).toContain("op_limits");
+    expect(structFields(protocolRs, "HelloResult")).toContain("strict_ops");
     const limit = structFields(protocolRs, "OpLimit");
     expect(limit).toEqual(expect.arrayContaining(["lane", "deadline_ms"]));
     expect(undeclared(limit, "OpLimit")).toEqual([]);
+  });
+
+  it("unknown_request_fields declares harness.resolve strict and non-security ops lenient", () => {
+    expect(contract.unknown_request_fields?.["harness.resolve"]).toBe("reject");
+    for (const op of [
+      "hello",
+      "serve.stop_all",
+      "work.scan.gaps",
+      "work.verify.task",
+      "work.assist.complete",
+      "work.runs.managed.prepare",
+      "work.runs.managed.continue",
+    ]) {
+      expect(contract.unknown_request_fields?.[op], op).toBe("ignore");
+    }
   });
 
   it("the sidecar sizes its timeouts from the advertised deadlines and says when it falls back", () => {

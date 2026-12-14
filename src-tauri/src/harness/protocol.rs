@@ -1,9 +1,12 @@
 //! Wire types for the MANVI host plane (`manvi serve`).
 //!
 //! The transport is NDJSON in both directions: one request object per line on
-//! the child's stdin, exactly one response object per line on its stdout. The
-//! harness ignores unknown request fields and we ignore unknown result fields,
-//! so a newer sidecar can add result fields without breaking this build.
+//! the child's stdin, exactly one response object per line on its stdout. Under
+//! protocol 1 the harness ignores unknown request fields by default (except on
+//! declared strict operations advertised in `hello.strict_ops`, such as
+//! `harness.resolve` and the nested `harness` object in
+//! `work.runs.managed.prepare`) and we ignore unknown result fields, so a newer
+//! sidecar can add result fields without breaking this build.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,6 +88,12 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Served operations that reject unknown top-level request fields instead of
+    /// ignoring them under protocol 1 (such as `harness.resolve`). `None` means
+    /// this Manvi build predates the field and did not advertise strictness —
+    /// treat it as unknown, never as "no strict ops".
+    #[serde(default)]
+    pub strict_ops: Option<Vec<String>>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -294,6 +303,28 @@ mod managed_adapter_tests {
         )
         .unwrap();
         assert_eq!(new.managed_adapter("codex"), ManagedAdapter::Present);
+    }
+
+    #[test]
+    fn strict_ops_is_optional_and_absent_means_unknown() {
+        let old: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(old.strict_ops, None);
+
+        let null: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"host","strict_ops":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null.strict_ops, None);
+
+        let advertised: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello","harness.resolve"],"posture":"host","strict_ops":["harness.resolve"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            advertised.strict_ops,
+            Some(vec!["harness.resolve".to_string()])
+        );
     }
 }
 
