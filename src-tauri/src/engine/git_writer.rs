@@ -378,8 +378,10 @@ pub enum MergeMode {
     Squash,
 }
 
-/// Options for [`GitWriter::clone_repo_with`]. The default is a plain clone.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Options for [`GitWriter::clone_repo_with`]. The default skips Git LFS
+/// smudge filters (`GIT_LFS_SKIP_SMUDGE=1`) to avoid running untrusted filter
+/// binaries during clone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CloneOptions {
     /// Check out this branch (or tag) instead of the remote's default.
@@ -389,9 +391,20 @@ pub struct CloneOptions {
     /// Also clone and check out every submodule.
     pub recurse_submodules: bool,
     /// Do not fetch Git LFS objects during the clone (`GIT_LFS_SKIP_SMUDGE=1`):
-    /// files stay as pointer files. For a clone whose content is untrusted and
-    /// only read, such as a mod.
+    /// files stay as pointer files. Defaults to `true` so untrusted remotes
+    /// cannot execute LFS smudge filters during clone unless explicitly opted in.
     pub skip_lfs_smudge: bool,
+}
+
+impl Default for CloneOptions {
+    fn default() -> Self {
+        Self {
+            branch: None,
+            depth: None,
+            recurse_submodules: false,
+            skip_lfs_smudge: true,
+        }
+    }
 }
 
 /// Deepest history a shallow clone may ask for; deeper is a full clone.
@@ -4310,6 +4323,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
             };
             return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
         }
+        // Quarantine the newly published repository behind an `always_ask`
+        // record so opening it inside a Trusted Folder prompts for explicit
+        // confirmation instead of silently granting `TrustScope::Folder`.
+        // Fail closed if the quarantine record cannot be written.
+        crate::repository_trust::mark_always_ask(&clone_str).map_err(|err| {
+            CommandError::from(format!(
+                "Repository was cloned to {}, but failed to record quarantine trust state (always_ask): {}",
+                clone_path.display(),
+                err.message()
+            ))
+        })?;
         Ok(clone_str)
     }
 }
@@ -11196,15 +11220,59 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_skips_lfs_smudge_only_when_asked() {
-        assert!(CloneOptions::default().child_env().is_empty());
-        let options = CloneOptions {
-            skip_lfs_smudge: true,
+    fn a_clone_skips_lfs_smudge_by_default_and_allows_opt_in() {
+        assert!(CloneOptions::default().skip_lfs_smudge);
+        assert_eq!(
+            CloneOptions::default().child_env(),
+            vec![("GIT_LFS_SKIP_SMUDGE", "1")]
+        );
+        // Deserializing an empty JSON object must also default skip_lfs_smudge to true.
+        let deserialized: CloneOptions = serde_json::from_str("{}").unwrap();
+        assert!(deserialized.skip_lfs_smudge);
+        assert_eq!(deserialized.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
+
+        let opt_in = CloneOptions {
+            skip_lfs_smudge: false,
             ..CloneOptions::default()
         };
-        assert_eq!(options.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
+        assert!(opt_in.child_env().is_empty());
         // The option is not part of git's argv: it travels as environment.
-        assert_eq!(options.argv(), CloneOptions::default().argv());
+        assert_eq!(opt_in.argv(), CloneOptions::default().argv());
+    }
+
+    #[test]
+    fn clone_repo_with_records_always_ask_quarantine_over_trusted_folder() {
+        let src = init_repo_with_commit();
+        let parent = tempfile::TempDir::new().unwrap();
+        // Trust the parent folder first.
+        let places = crate::repository_trust::folder::Places::default();
+        let folder_preview =
+            crate::repository_trust::folder::inspect_with(parent.path().to_str().unwrap(), &places)
+                .unwrap();
+        crate::repository_trust::folder::grant_confirmed_with(
+            &folder_preview.path,
+            &folder_preview.identity,
+            crate::repository_trust::GrantSource::Desktop,
+            &places,
+            &|_, _| true,
+        )
+        .unwrap();
+
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("cloned-repo").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let preview = crate::repository_trust::inspect(&cloned).unwrap();
+        assert_eq!(preview.scope, crate::repository_trust::TrustScope::None);
+        assert!(
+            preview.always_ask,
+            "newly cloned repo inside a Trusted Folder must resolve always_ask=true: {preview:?}"
+        );
     }
 
     #[test]

@@ -115,6 +115,7 @@
   import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
+  import SecurityTrustSettings from "./SecurityTrustSettings.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
@@ -808,6 +809,7 @@
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    security: ShieldCheck,
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
@@ -1930,11 +1932,6 @@
                     <WatchScopeSetting />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
-                  <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
-                    <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
@@ -2123,6 +2120,24 @@
                     />
                   </div>
                 </section>
+                </div>
+              {:else if entry.id === "security"}
+                <div class="flex flex-col gap-4" data-testid="security-trust-settings">
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
+                    <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
+                      <TrustedFoldersSetting active={isOpen && activeSection === "security"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["local-trust-status"])}>
+                    <div data-setting="local-trust-status" hidden={!shown("local-trust-status")}>
+                      <SecurityTrustSettings mode="trust" active={isOpen && activeSection === "security"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["safe-clone-defaults"])}>
+                    <div data-setting="safe-clone-defaults" hidden={!shown("safe-clone-defaults")}>
+                      <SecurityTrustSettings mode="clone" active={isOpen && activeSection === "security"} />
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings

@@ -17,6 +17,7 @@ export const EN = {
   "setup.step.install": "Install",
   "setup.step.verify": "Verify",
   "setup.step.connect": "Connect agent",
+  "setup.step.security": "Security",
   "setup.step.done": "Done",
   "setup.checking": "Checking prerequisites…",
   "setup.complete": "Setup complete for this session.",

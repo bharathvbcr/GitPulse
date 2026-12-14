@@ -32,6 +32,7 @@
   let branch = $state("");
   let depthText = $state("");
   let recurseSubmodules = $state(false);
+  let allowLfsSmudge = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
 
   const MAX_CLONE_DEPTH = 1_000_000;
@@ -83,6 +84,7 @@
           branch: branch.trim() || null,
           depth,
           recurse_submodules: recurseSubmodules,
+          skip_lfs_smudge: !allowLfsSmudge,
         },
         progressId,
       });
@@ -181,6 +183,26 @@
               {:else if depth !== null}<p class="mt-1 text-micro text-textMuted">Shallow clone: only the last {depth} {depth === 1 ? "commit" : "commits"}.</p>{/if}
             </div>
             <label class="inline-flex items-center gap-1.5"><Checkbox ariaLabel="Also clone submodules" checked={recurseSubmodules} disabled={isCloning} onchange={(next) => (recurseSubmodules = next)} />Also clone submodules</label>
+            <div class="space-y-1 pt-1" data-testid="clone-lfs-smudge-control">
+              <label class="inline-flex items-center gap-1.5">
+                <Checkbox
+                  ariaLabel="Download Git LFS objects during clone"
+                  checked={allowLfsSmudge}
+                  disabled={isCloning}
+                  onchange={(next) => (allowLfsSmudge = next)}
+                />
+                <span>Download Git LFS objects during clone (run LFS smudge filter)</span>
+              </label>
+              {#if allowLfsSmudge}
+                <p class="text-micro text-warn" role="alert" data-testid="clone-lfs-smudge-warning">
+                  Warning: Enabling LFS smudge runs filter executables while checking out the repository. Only enable this for repositories you trust; untrusted repositories can execute arbitrary code via smudge filters.
+                </p>
+              {:else}
+                <p class="text-micro text-textMuted" data-testid="clone-lfs-smudge-safe-note">
+                  Safe default: Git LFS smudge is skipped (<code class="font-mono">GIT_LFS_SKIP_SMUDGE=1</code>) and newly cloned repositories require explicit trust confirmation before running hooks or agents.
+                </p>
+              {/if}
+            </div>
           </div>
         </details>
 

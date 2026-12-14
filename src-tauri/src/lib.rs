@@ -800,6 +800,7 @@ pub fn run() {
             cmd_pull,
             cmd_pull_rebase_config,
             cmd_git_preflight,
+            cmd_git_credential_helper_status,
             cmd_cancel_git_hooks,
             cmd_git_identity,
             cmd_set_git_identity,

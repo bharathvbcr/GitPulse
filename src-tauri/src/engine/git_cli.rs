@@ -37,8 +37,9 @@ pub use hooks::{
 
 mod preflight;
 pub use preflight::{
-    git_preflight, require_git_for_clone, GitPreflight, GitPreflightStatus, MIN_CLONE_GIT_VERSION,
-    MIN_GIT_VERSION, MIN_SUBMODULE_GIT_VERSION,
+    git_credential_helper_status, git_preflight, require_git_for_clone, GitCredentialHelperStatus,
+    GitPreflight, GitPreflightStatus, MIN_CLONE_GIT_VERSION, MIN_GIT_VERSION,
+    MIN_SUBMODULE_GIT_VERSION,
 };
 pub(crate) use preflight::{
     git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,

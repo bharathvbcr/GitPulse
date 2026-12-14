@@ -184,6 +184,64 @@ pub fn git_preflight() -> GitPreflight {
     answer
 }
 
+/// Summary of local Git credential helper configuration (`credential.helper`),
+/// read without touching any repository so first-run security onboarding can
+/// confirm whether credentials are stored via a helper instead of plaintext URLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCredentialHelperStatus {
+    pub configured: bool,
+    pub helpers: Vec<String>,
+    pub detail: String,
+}
+
+/// Probes `git config --get-all credential.helper` with a bounded timeout.
+pub fn git_credential_helper_status() -> GitCredentialHelperStatus {
+    let cmd = git_command(None, &["config", "--get-all", "credential.helper"]);
+    match run_bounded(cmd, "git", PROBE_TIMEOUT, None) {
+        Ok(run) if run.success => {
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let helpers: Vec<String> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if helpers.is_empty() {
+                GitCredentialHelperStatus {
+                    configured: false,
+                    helpers,
+                    detail: "No Git credential helper configured. Configure one (e.g. `git config --global credential.helper osxkeychain` or `manager`) to avoid plaintext tokens.".into(),
+                }
+            } else {
+                let detail = format!("Configured: {}", helpers.join(", "));
+                GitCredentialHelperStatus {
+                    configured: true,
+                    helpers,
+                    detail,
+                }
+            }
+        }
+        Ok(run) if run.status_code == 1 => GitCredentialHelperStatus {
+            configured: false,
+            helpers: Vec::new(),
+            detail: "No Git credential helper configured. Configure one (e.g. `git config --global credential.helper osxkeychain` or `manager`) to avoid plaintext tokens.".into(),
+        },
+        Ok(run) => GitCredentialHelperStatus {
+            configured: false,
+            helpers: Vec::new(),
+            detail: format!(
+                "Could not read Git credential helper configuration (exit {}).",
+                run.status_code
+            ),
+        },
+        Err(err) => GitCredentialHelperStatus {
+            configured: false,
+            helpers: Vec::new(),
+            detail: format!("Could not check Git credential helper: {}", err.message()),
+        },
+    }
+}
+
 /// Whether `preflight`'s git may run a clone (`submodules` false) or any
 /// operation that fetches and checks out submodules (`submodules` true).
 ///

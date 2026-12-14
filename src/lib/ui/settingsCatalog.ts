@@ -593,9 +593,21 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   {
     id: "trusted-folders",
-    section: "agents",
+    section: "security",
     label: "Trusted folders",
-    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
+    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove security",
+  },
+  {
+    id: "local-trust-status",
+    section: "security",
+    label: "Local repository trust status",
+    keywords: "trust repository repositories approved revoke always_ask security status",
+  },
+  {
+    id: "safe-clone-defaults",
+    section: "security",
+    label: "Safe clone defaults & credential helper",
+    keywords: "clone quarantine lfs smudge GIT_LFS_SKIP_SMUDGE credential helper security defaults",
   },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.

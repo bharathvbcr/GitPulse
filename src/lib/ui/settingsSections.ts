@@ -21,6 +21,7 @@ export const SETTINGS_SECTION_IDS = [
   "analysis",
   "keybindings",
   "agents",
+  "security",
   "permissions",
   "hygiene",
   "awake",
@@ -98,6 +99,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Agents",
     summary:
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+  },
+  {
+    id: "security",
+    label: "Security & Trust",
+    summary: "Trusted folders, local repository trust status, and safe clone defaults.",
   },
   {
     id: "permissions",

@@ -126,8 +126,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
+  { section: "agents", label: "Plugins", settings: ["mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+
+  { section: "security", label: "Trusted folders", settings: ["trusted-folders"] },
+  { section: "security", label: "Local trust & clone defaults", settings: ["local-trust-status", "safe-clone-defaults"] },
 
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },

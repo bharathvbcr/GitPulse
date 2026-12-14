@@ -199,6 +199,7 @@
     "allow-cmd-get-status-state",
     "allow-cmd-git-identity",
     "allow-cmd-git-preflight",
+    "allow-cmd-git-credential-helper-status",
     "allow-cmd-github-cancel-run",
     "allow-cmd-github-checkout-pr",
     "allow-cmd-github-code-scanning-alerts",

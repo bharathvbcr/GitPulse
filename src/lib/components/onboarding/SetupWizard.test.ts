@@ -84,4 +84,17 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("includes a local security step before done with TrustedFoldersSetting and no account prompt", () => {
+    const securityIdx = source.indexOf('{ id: "security"');
+    const doneIdx = source.indexOf('{ id: "done"');
+    expect(securityIdx).toBeGreaterThan(-1);
+    expect(doneIdx).toBeGreaterThan(securityIdx);
+    expect(source).toContain('data-testid="setup-security-step"');
+    expect(source).toContain('data-testid="setup-security-credential-helper"');
+    expect(source).toContain('data-testid="setup-security-trusted-folders"');
+    expect(source).toContain("<TrustedFoldersSetting");
+    expect(source).toContain("GIT_LFS_SKIP_SMUDGE=1");
+    expect(source).toContain("no account required");
+  });
 });

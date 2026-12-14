@@ -2358,6 +2358,44 @@ pub fn revoke(repo_path: &str) -> Result<(), CommandError> {
     )
 }
 
+/// Records an `always_ask` quarantine marker for a repository (for example,
+/// immediately after cloning) so opening it inside a Trusted Folder prompts
+/// for explicit confirmation instead of silently granting `TrustScope::Folder`.
+///
+/// Unlike [`revoke`], this fails closed if the repository identity cannot be
+/// resolved or if the `always_ask` record cannot be persisted.
+pub fn mark_always_ask(repo_path: &str) -> Result<(), CommandError> {
+    mark_always_ask_with_fallback(
+        &persistent_root()?,
+        legacy_persistent_root().as_deref(),
+        repo_path,
+    )
+}
+
+fn mark_always_ask_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+    repo_path: &str,
+) -> Result<(), CommandError> {
+    materialize_from_legacy_if_needed(primary, legacy)?;
+    mark_always_ask_at(primary, repo_path)
+}
+
+pub(crate) fn mark_always_ask_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
+    let _repo = crate::engine::git_cli::validate_repo_path(repo_path)?;
+    let resolved = identity(repo_path)?;
+    fs::create_dir_all(root).map_err(|e| format!("Cannot create repository trust storage: {e}"))?;
+    with_store_lock(root, || {
+        always_ask::write_locked(root, &resolved.common_dir)
+    })?;
+    log::info!(
+        target: "trust",
+        "repository marked always_ask (quarantined): repository={}",
+        resolved.common_dir.path.display()
+    );
+    Ok(())
+}
+
 /// Parent-level lock file serializing first-time legacy trust materialization
 /// so concurrent `grant` / `revoke` calls cannot race on creating `primary`.
 const MATERIALIZE_LOCK: &str = ".repository-trust-v1.materialize.lock";

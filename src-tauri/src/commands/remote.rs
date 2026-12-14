@@ -47,6 +47,15 @@ pub async fn cmd_git_preflight() -> Result<crate::engine::git_cli::GitPreflight,
     off_thread(|| Ok(crate::engine::git_cli::git_preflight())).await
 }
 
+/// Summary of local Git credential helper configuration (`credential.helper`),
+/// read without touching any repository so first-run security onboarding can
+/// confirm whether credentials are stored via a helper instead of plaintext URLs.
+#[tauri::command(async)]
+pub async fn cmd_git_credential_helper_status(
+) -> Result<crate::engine::git_cli::GitCredentialHelperStatus, IpcError> {
+    off_thread(|| Ok(crate::engine::git_cli::git_credential_helper_status())).await
+}
+
 /// Stops the hook-running git command (commit, merge, rebase, …) in flight
 /// in this repository, its hook included. Returns how many were stopped;
 /// zero when nothing was running, which the UI says rather than pretends.

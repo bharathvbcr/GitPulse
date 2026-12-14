@@ -1,7 +1,8 @@
 <script lang="ts">
   /**
-   * Resumable setup wizard for optional `devmap` (DevCouncil) and `manvi` CLIs.
-   * Steps: explain → source → preflight → install → verify → connect → done.
+   * Resumable setup wizard for optional `devmap` (DevCouncil) and `manvi` CLIs
+   * plus first-run local security and repository trust defaults.
+   * Steps: explain → source → preflight → install → verify → connect → security → done.
    */
   import {
     X,
@@ -13,6 +14,7 @@
     Terminal,
     AlertTriangle,
     FolderOpen,
+    ShieldCheck,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeError } from "../../ui/copy/describeFailure";
@@ -48,6 +50,11 @@
     buildManviInstallCommand,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
+  import TrustedFoldersSetting from "../TrustedFoldersSetting.svelte";
+  import {
+    readGitCredentialHelperStatus,
+    type GitCredentialHelperStatus,
+  } from "../../repos/securityReadiness";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
@@ -81,6 +88,7 @@
     { id: "install", label: t("setup.step.install") },
     { id: "verify", label: t("setup.step.verify") },
     { id: "connect", label: t("setup.step.connect") },
+    { id: "security", label: t("setup.step.security") },
     { id: "done", label: t("setup.step.done") },
   ];
 
@@ -88,6 +96,27 @@
   let cloneNote = $state<string | null>(null);
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
+  let credentialHelper = $state<GitCredentialHelperStatus | null>(null);
+  let credentialHelperLoading = $state(false);
+  let credentialHelperError = $state<string | null>(null);
+
+  async function refreshCredentialHelper() {
+    credentialHelperLoading = true;
+    credentialHelperError = null;
+    try {
+      credentialHelper = await readGitCredentialHelperStatus();
+    } catch (e) {
+      credentialHelperError = describeError(e, "setup-wizard");
+    } finally {
+      credentialHelperLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if ($wizard.open && $wizard.step === "security") {
+      void refreshCredentialHelper();
+    }
+  });
 
   const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
 
@@ -829,6 +858,54 @@
         {:else if $wizard.step === "connect"}
           <AgentConnectPanel />
 
+        {:else if $wizard.step === "security"}
+          <div class="space-y-3" data-testid="setup-security-step">
+            <div class="gp-notice" data-tone="ok">
+              <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="font-medium">Safe clone defaults active (no account required)</div>
+                <p class="text-micro opacity-90">
+                  Cloned repositories skip Git LFS smudge filters by default (<code class="font-mono">GIT_LFS_SKIP_SMUDGE=1</code>) and are quarantined with an ask-before-trust marker so hooks and agents never run until you explicitly approve them.
+                </p>
+              </div>
+            </div>
+
+            <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-2" data-testid="setup-security-credential-helper">
+              <div class="flex items-center justify-between gap-2">
+                <span class="gp-label">Git credential helper readiness</span>
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={credentialHelper?.configured ? "ok" : "warn"}
+                    data-kind="label"
+                  >
+                    {credentialHelper?.configured ? "Configured" : credentialHelperLoading ? "Checking…" : "Not configured"}
+                  </span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={credentialHelperLoading}
+                    onclick={() => void refreshCredentialHelper()}
+                  >
+                    Refresh
+                  </button>
+                </div>
+              </div>
+              {#if credentialHelperError}
+                <p class="text-micro text-warn">{credentialHelperError}</p>
+              {:else if credentialHelper}
+                <p class="text-micro text-textMuted">{credentialHelper.detail}</p>
+              {:else}
+                <p class="text-micro text-textMuted">Checking local Git credential helper configuration…</p>
+              {/if}
+            </div>
+
+            <div class="rounded-xl border border-edge bg-background/50 p-3" data-testid="setup-security-trusted-folders">
+              <TrustedFoldersSetting active={$wizard.open && $wizard.step === "security"} />
+            </div>
+          </div>
+
         {:else}
           {#if outcome === "passed"}
             <div class="gp-notice" data-tone="ok">
@@ -921,6 +998,10 @@
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "connect"}
+            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("security")}>
+              Continue <ChevronRight size={12} />
+            </button>
+          {:else if $wizard.step === "security"}
             <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("done")}>
               Continue <ChevronRight size={12} />
             </button>
