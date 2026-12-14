@@ -10,10 +10,11 @@
  * A live session is left alone: it is still taking output, and hiding it is
  * what keeps its scrollback across a switch. An ended session nobody is
  * looking at drops its scrollback. xterm keeps the last screen in the
- * viewport, so that screen stays. A short plain-text tail is remembered for
- * a viewport that is empty (a recreated terminal), and it is not written
- * onto a screen that already shows the end. The tail store is
- * process-global, so the bound does not grow with repository tabs.
+ * viewport while hidden, and returning resets that trimmed viewport and
+ * restores the visual ANSI snapshot (or falls back to the short plain-text
+ * tail when the snapshot was evicted and the tail holds lost lines above the
+ * viewport). The tail store is process-global, so the bound does not grow
+ * with repository tabs.
  */
 
 /** Characters of an ended transcript kept after its scrollback is released. */
@@ -95,4 +96,42 @@ export interface ScrollbackTerminal {
 export function releaseEndedScrollback(term: ScrollbackTerminal, limit: number): void {
   term.options.scrollback = 0;
   term.options.scrollback = limit;
+}
+
+/** The bit of an xterm that scrollback restoration touches. */
+export interface RestorableTerminal {
+  reset(): void;
+  write(data: string): void;
+}
+
+/**
+ * Restores scrollback for an ended terminal returning to the screen.
+ *
+ * `releaseEndedScrollback` trims offscreen rows while leaving the final screen
+ * in the viewport. When a visual ANSI snapshot is available, the terminal is
+ * reset before writing so the full history replaces the trimmed viewport
+ * without duplicating the last screen. When the visual snapshot was evicted,
+ * the plain-text tail is written if the viewport is empty, or after a reset
+ * when the tail carries more output than the trimmed viewport currently holds.
+ */
+export function restoreEndedScrollback(
+  term: RestorableTerminal,
+  visual: string | null | undefined,
+  tail: string | undefined,
+  retained: string,
+): "visual" | "tail" | "none" {
+  if (visual) {
+    term.reset();
+    term.write(visual);
+    return "visual";
+  }
+  if (!tail) return "none";
+  const viewportEmpty = !retained.trim();
+  if (!viewportEmpty && tail.trimEnd().length <= retained.trimEnd().length) {
+    return "none";
+  }
+  if (!viewportEmpty) term.reset();
+  // convertEol is off, and retainedOutput joins lines with a bare \n.
+  term.write(tail.replace(/\r?\n/g, "\r\n"));
+  return "tail";
 }

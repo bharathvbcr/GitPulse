@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ENDED_TAIL_CHARS,
   MAX_ENDED_TAILS,
@@ -10,20 +10,49 @@ import {
   releaseEndedScrollback,
   rememberEndedTail,
   resetEndedTails,
+  restoreEndedScrollback,
   shouldReleaseEndedBuffer,
 } from "./endedBuffer";
+import { createScrollbackSnapshots } from "./scrollbackSnapshot";
 
 const require = createRequire(import.meta.url);
-const { Terminal } = require("@xterm/xterm") as {
-  Terminal: new (options: { cols: number; rows: number; scrollback: number; allowProposedApi: boolean }) => {
-    options: { scrollback?: number };
-    rows: number;
-    write(data: string, callback: () => void): void;
-    resize(cols: number, rows: number): void;
-    dispose(): void;
-    _core: { _bufferService: { buffer: { ydisp: number; ybase: number; lines: { length: number; get(i: number): { _data: { byteLength: number } } | undefined } } } };
+interface TestTerminal {
+  options: { scrollback?: number };
+  rows: number;
+  buffer: {
+    active: {
+      length: number;
+      getLine(i: number): { isWrapped: boolean; translateToString(trimRight?: boolean): string } | undefined;
+    };
   };
+  loadAddon(addon: unknown): void;
+  reset(): void;
+  write(data: string, callback?: () => void): void;
+  resize(cols: number, rows: number): void;
+  dispose(): void;
+  _core: { _bufferService: { buffer: { ydisp: number; ybase: number; lines: { length: number; get(i: number): { _data: { byteLength: number } } | undefined } } } };
+}
+const { Terminal } = require("@xterm/xterm") as {
+  Terminal: new (options: { cols: number; rows: number; scrollback: number; allowProposedApi: boolean }) => TestTerminal;
 };
+const { SerializeAddon } = require("@xterm/addon-serialize") as {
+  SerializeAddon: new () => { serialize(): string };
+};
+
+function readRetained(term: TestTerminal): string {
+  const buffer = term.buffer.active;
+  const lines: string[] = [];
+  for (let i = 0; i < buffer.length; i += 1) {
+    const line = buffer.getLine(i);
+    const next = buffer.getLine(i + 1);
+    lines.push((line?.translateToString(!next?.isWrapped) ?? "") + (next?.isWrapped ? "" : "\n"));
+  }
+  return lines.join("").trimEnd();
+}
+
+function flushWrites(term: TestTerminal): Promise<void> {
+  return new Promise<void>((resolve) => term.write("", resolve));
+}
 
 afterEach(() => resetEndedTails());
 
@@ -102,6 +131,140 @@ describe("ended terminal scrollback", () => {
         const at = `${cols}x${rows}`;
         expect(buffer().ybase + term.rows, at).toBeLessThanOrEqual(buffer().lines.length);
         expect(buffer().ydisp + term.rows, at).toBeLessThanOrEqual(buffer().lines.length);
+      }
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("resets the trimmed viewport and restores the full visual ANSI snapshot without duplicating the last screen", async () => {
+    const term = new Terminal({ cols: 80, rows: 6, scrollback: 500, allowProposedApi: true });
+    const serialize = new SerializeAddon();
+    term.loadAddon(serialize);
+    const snapshots = createScrollbackSnapshots();
+    try {
+      const lines = Array.from(
+        { length: 24 },
+        (_, i) => `\x1b[32mline-${String(i + 1).padStart(2, "0")}\x1b[0m\r\n`,
+      ).join("");
+      await new Promise<void>((resolve) => term.write(lines, () => resolve()));
+
+      // Hide: capture visual snapshot and plain-text tail, then release offscreen rows.
+      expect(snapshots.capture("tab-1", () => serialize.serialize())).toBe(true);
+      rememberEndedTail("tab-1", clipEndedTail(readRetained(term)));
+      releaseEndedScrollback(term, 500);
+
+      // Viewport still holds the final screen, but earlier scrollback is gone.
+      const trimmed = readRetained(term);
+      expect(trimmed).not.toContain("line-01");
+      expect(trimmed).toContain("line-24");
+
+      // Return: restore replaces the trimmed viewport with the full ANSI history.
+      const visual = snapshots.take("tab-1");
+      expect(restoreEndedScrollback(term, visual, endedTail("tab-1"), trimmed)).toBe("visual");
+      await flushWrites(term);
+
+      const restored = readRetained(term);
+      expect(restored).toContain("line-01");
+      expect(restored).toContain("line-24");
+      expect(restored.match(/line-24/g)).toHaveLength(1);
+      // ANSI SGR color sequences survive the round-trip.
+      expect(serialize.serialize()).toContain("\x1b[32m");
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("falls back to the plain-text tail when the visual snapshot was evicted", async () => {
+    const term = new Terminal({ cols: 80, rows: 6, scrollback: 500, allowProposedApi: true });
+    const serialize = new SerializeAddon();
+    term.loadAddon(serialize);
+    const snapshots = createScrollbackSnapshots({ maxEntries: 1 });
+    try {
+      const lines = Array.from(
+        { length: 20 },
+        (_, i) => `entry-${String(i + 1).padStart(2, "0")}\r\n`,
+      ).join("");
+      await new Promise<void>((resolve) => term.write(lines, () => resolve()));
+
+      snapshots.capture("tab-evicted", () => serialize.serialize());
+      rememberEndedTail("tab-evicted", clipEndedTail(readRetained(term)));
+      releaseEndedScrollback(term, 500);
+
+      // Evict tab-evicted's visual snapshot by capturing another tab past maxEntries.
+      snapshots.capture("tab-other", () => "other output");
+      expect(snapshots.take("tab-evicted")).toBeNull();
+
+      const trimmed = readRetained(term);
+      expect(trimmed).not.toContain("entry-01");
+      expect(trimmed).toContain("entry-20");
+
+      // Tail is longer than trimmed viewport -> resets and writes plain-text tail without duplication.
+      expect(restoreEndedScrollback(term, null, endedTail("tab-evicted"), trimmed)).toBe("tail");
+      await flushWrites(term);
+
+      const restored = readRetained(term);
+      expect(restored).toContain("entry-01");
+      expect(restored).toContain("entry-20");
+      expect(restored.match(/entry-20/g)).toHaveLength(1);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("writes plain-text tail directly on an empty viewport and skips when viewport already has all lines", () => {
+    const reset = vi.fn();
+    const write = vi.fn();
+    const fakeTerm = { reset, write };
+
+    // Empty viewport: writes tail directly without resetting.
+    expect(restoreEndedScrollback(fakeTerm, null, "line-a\nline-b", "")).toBe("tail");
+    expect(reset).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledWith("line-a\r\nline-b");
+
+    reset.mockClear();
+    write.mockClear();
+
+    // Non-empty viewport with same or more content than tail: no-op.
+    expect(restoreEndedScrollback(fakeTerm, null, "line-a\nline-b", "line-a\nline-b")).toBe("none");
+    expect(reset).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+
+    // Neither visual nor tail: no-op.
+    expect(restoreEndedScrollback(fakeTerm, null, undefined, "line-a")).toBe("none");
+    expect(reset).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("preserves full scrollback across repeated hide-and-show cycles", async () => {
+    const term = new Terminal({ cols: 80, rows: 6, scrollback: 500, allowProposedApi: true });
+    const serialize = new SerializeAddon();
+    term.loadAddon(serialize);
+    const snapshots = createScrollbackSnapshots();
+    try {
+      const lines = Array.from(
+        { length: 24 },
+        (_, i) => `\x1b[36mcycle-${String(i + 1).padStart(2, "0")}\x1b[0m\r\n`,
+      ).join("");
+      await new Promise<void>((resolve) => term.write(lines, () => resolve()));
+
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        // Hide: re-capture from xterm and release offscreen rows.
+        expect(snapshots.capture("tab-repeat", () => serialize.serialize())).toBe(true);
+        rememberEndedTail("tab-repeat", clipEndedTail(readRetained(term)));
+        releaseEndedScrollback(term, 500);
+        expect(readRetained(term)).not.toContain("cycle-01");
+
+        // Show: pop snapshot and restore.
+        const visual = snapshots.take("tab-repeat");
+        expect(restoreEndedScrollback(term, visual, endedTail("tab-repeat"), readRetained(term))).toBe("visual");
+        await flushWrites(term);
+
+        const restored = readRetained(term);
+        expect(restored, `cycle ${cycle}`).toContain("cycle-01");
+        expect(restored, `cycle ${cycle}`).toContain("cycle-24");
+        expect(restored.match(/cycle-01/g), `cycle ${cycle}`).toHaveLength(1);
+        expect(restored.match(/cycle-24/g), `cycle ${cycle}`).toHaveLength(1);
       }
     } finally {
       term.dispose();

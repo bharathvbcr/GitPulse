@@ -390,6 +390,7 @@
     forgetEndedTail,
     releaseEndedScrollback,
     rememberEndedTail,
+    restoreEndedScrollback,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
@@ -3544,11 +3545,12 @@
 
   /**
    * An ended session nobody is looking at does not keep its scrollback.
-   * The last screen stays in the viewport. A plain-text tail is written back
-   * only when that viewport is empty, so it is not appended onto the screen
-   * the trim already kept. A live session, hidden or not, is not touched.
-   * The release restores the scrollback setting once the trim is done; it is
-   * read untracked, so a settings change does not re-run the release.
+   * The last screen stays in the viewport while hidden; returning resets the
+   * trimmed viewport and restores the visual ANSI snapshot (or falls back to
+   * the plain-text tail when the snapshot was evicted and the tail holds lost
+   * lines). A live session, hidden or not, is not touched. The release
+   * restores the scrollback setting once the trim is done; it is read
+   * untracked, so a settings change does not re-run the release.
    */
   let endedReleased = false;
   let endedReplayed = false;
@@ -3578,14 +3580,7 @@
       // this session's output.
       const visual = scrollbackSnapshots.take(id);
       if (!exited) { forgetEndedTail(id); return; }
-      if (retainedOutput().trim()) return;
-      if (visual) {
-        current.write(visual);
-        return;
-      }
-      const tail = endedTail(id);
-      // convertEol is off, and retainedOutput joins lines with a bare \n.
-      if (tail) current.write(tail.replace(/\r?\n/g, "\r\n"));
+      restoreEndedScrollback(current, visual, endedTail(id), retainedOutput());
     });
   });
 

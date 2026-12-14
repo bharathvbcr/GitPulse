@@ -151,13 +151,13 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // The trim keeps the last screen. Replaying the tail on top of it would
-    // duplicate the transcript, so the write is gated on an empty viewport.
-    expect(source).toContain("if (retainedOutput().trim()) return;");
+    // Returning to an exited tab delegates to restoreEndedScrollback instead of
+    // exiting early on the trimmed non-empty viewport.
+    expect(source).not.toContain("if (retainedOutput().trim()) return;");
     // A restart or resume reset the screen before `exited` went false; the
     // ended tail must not be written into the new session.
     expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
-    expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
+    expect(source).toContain("restoreEndedScrollback(current, visual, endedTail(id), retainedOutput())");
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
